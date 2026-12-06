@@ -134,4 +134,64 @@ final class ShortcutRecorderTests: XCTestCase {
         // Snippets escape quotes and backslashes safely.
         XCTAssertEqual(KeybindingCatalogEntry.escapeStringLiteral("a\"b\\c"), "a\\\"b\\\\c")
     }
+
+    func testCmdBindingToCommandOrLuaActionEntersEngineAndDisplacesMenuShortcut() {
+        _ = NSApplication.shared
+        let main = MainMenu.build()
+        defer { MainMenu.applyKeys([:], commands: [], in: main) }
+
+        XCTAssertNotNil(MainMenu.keyedItem("t", [.command], in: main))
+        let warnings = MainMenu.applyKeys(
+            ["cmd+t": "Deploy", "cmd+shift+g": "git.sync"],
+            commands: [UserCommand(name: "Deploy", key: "")],
+            in: main
+        )
+        XCTAssertTrue(warnings.allSatisfy { !$0.contains("\"Deploy\"") })
+        // Binding cmd+t to an external command displaces the built-in New Tab menu equivalent.
+        XCTAssertNil(MainMenu.keyedItem("t", [.command], in: main))
+
+        let defaults: [(action: String, title: String, category: String, spec: String)] = [
+            ("new_tab", "New Tab", "Shell", "cmd+t"),
+        ]
+        let remoteHost = HostId("remote-box")
+        let (_, engineBindings, _) = KeybindingCatalog.build(
+            defaults: defaults,
+            configKeybindings: ["cmd+shift+g": "git.sync", "cmd+t": "Deploy"],
+            overlayKeybindings: [:],
+            commands: [UserCommand(name: "Deploy", key: "")],
+            luaBindings: [
+                Extensions.Binding(key: "cmd+shift+l", action: "Deploy", source: "config", host: remoteHost),
+            ],
+            luaActions: [
+                Extensions.Action(name: "git.sync", title: "Git Sync", category: "Git",
+                                  source: "plugin:git", hidden: false),
+            ]
+        )
+
+        // Non-default command/Lua single-stroke cmd bindings enter engineBindings so KeySequenceController fires them.
+        XCTAssertTrue(engineBindings.contains { $0.rawSpec == "shift+cmd+g" })
+        XCTAssertTrue(engineBindings.contains { $0.rawSpec == "cmd+t" })
+        // Remote config binding (host != localHost) is preserved.
+        XCTAssertTrue(engineBindings.contains { $0.rawSpec == "shift+cmd+l" })
+    }
+
+    func testRecorderCoordinatorResignsFieldEditorFocusWhenStarting() {
+        _ = NSApplication.shared
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 240),
+                              styleMask: [.titled], backing: .buffered, defer: false)
+        let textField = NSTextField(frame: NSRect(x: 10, y: 10, width: 200, height: 24))
+        window.contentView?.addSubview(textField)
+        window.makeFirstResponder(textField)
+        XCTAssertTrue(window.firstResponder is NSText || window.firstResponder is NSTextField || window.firstResponder is NSTextView)
+
+        let coordinator = RecorderMonitorCoordinator()
+        coordinator.attach(window: window)
+        var cancelled = false
+        coordinator.start(initialSpec: "") { cancelled = true }
+        defer { coordinator.stopMonitor() }
+
+        XCTAssertFalse(cancelled)
+        XCTAssertFalse(window.firstResponder is NSText || window.firstResponder is NSTextField || window.firstResponder is NSTextView)
+        XCTAssertTrue(coordinator.session.isRecording)
+    }
 }

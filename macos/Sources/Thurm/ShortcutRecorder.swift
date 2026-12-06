@@ -133,7 +133,7 @@ struct ShortcutRecorderSession: Equatable {
 }
 
 @MainActor
-private final class RecorderMonitorCoordinator: ObservableObject {
+final class RecorderMonitorCoordinator: ObservableObject {
     @Published var session = ShortcutRecorderSession()
     private static weak var active: RecorderMonitorCoordinator?
     private weak var hostWindow: NSWindow?
@@ -159,6 +159,13 @@ private final class RecorderMonitorCoordinator: ObservableObject {
         cancelHandler = onCancel
         session.start(initialSpec: initialSpec)
 
+        if hostWindow == nil {
+            hostWindow = NSApp.keyWindow
+        }
+        if let w = hostWindow,
+           w.firstResponder is NSText || w.firstResponder is NSTextField || w.firstResponder is NSTextView {
+            w.makeFirstResponder(nil)
+        }
         let nc = NotificationCenter.default
         if let w = hostWindow {
             observers.append(nc.addObserver(forName: NSWindow.didResignKeyNotification, object: w, queue: .main) { [weak self] _ in
@@ -391,7 +398,7 @@ struct ShortcutRecorder: View {
                             .foregroundStyle(.secondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
-                    if conflicts.contains(where: { $0.secondLayer == .lua }) {
+                    if conflicts.contains(where: { $0.firstLayer == .lua || $0.secondLayer == .lua }) {
                         Text("Note: Lua bindings take precedence over settings.toml at runtime.")
                             .font(.caption)
                             .foregroundStyle(.orange)

@@ -149,7 +149,7 @@ final class KeySequenceController {
     private let engine = KeySequenceEngine()
     private let hud = PendingKeysIndicatorController()
     private var timeoutWork: DispatchWorkItem?
-    private var lastPassthroughEventID: ObjectIdentifier?
+    private weak var lastPassthroughEvent: NSEvent?
 
     init(windowController: TerminalWindowController) {
         self.windowController = windowController
@@ -184,14 +184,14 @@ final class KeySequenceController {
 
     func focusLost() {
         cancelTimeout()
-        lastPassthroughEventID = nil
+        lastPassthroughEvent = nil
         engine.cancelAll()
         hud.dismiss(immediate: true)
     }
 
     func teardown() {
         cancelTimeout()
-        lastPassthroughEventID = nil
+        lastPassthroughEvent = nil
         engine.cancelAll()
         hud.dismiss(immediate: true)
         KeySequenceRegistry.shared.unregister(self)
@@ -206,16 +206,15 @@ final class KeySequenceController {
               window.attachedSheet == nil
         else { return false }
 
-        let eventID = ObjectIdentifier(event)
         switch phase {
         case .sendEvent:
-            if lastPassthroughEventID == eventID {
-                lastPassthroughEventID = nil
+            if lastPassthroughEvent === event {
+                lastPassthroughEvent = nil
                 return false
             }
-            lastPassthroughEventID = nil
+            lastPassthroughEvent = nil
         case .performKeyEquivalent, .direct:
-            lastPassthroughEventID = nil
+            lastPassthroughEvent = nil
         }
 
         // Never hijack typing inside search/text fields or active IME composition.
@@ -242,7 +241,7 @@ final class KeySequenceController {
         switch result {
         case .passthrough:
             if phase == .performKeyEquivalent {
-                lastPassthroughEventID = eventID
+                lastPassthroughEvent = event
             }
             syncHUD()
             scheduleNextTimeout()

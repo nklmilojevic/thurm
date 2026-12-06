@@ -75,10 +75,7 @@ enum MainMenu {
                         // A typo, or a blank, leaves the combination's default alone.
                         warnings.append("keybindings: unknown action \"\(name)\"")
                         continue
-                    } else {
-                        // Valid external/command/Lua action without a static menu item.
-                        continue
-                    }
+                    } // Valid external/command/Lua action without a static menu item: still displace any colliding menu shortcut below.
                 }
                 displace(chord(key, mods), in: main)
                 if let target { bind(target, key, mods) }

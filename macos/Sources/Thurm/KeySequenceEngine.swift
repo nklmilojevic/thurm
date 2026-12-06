@@ -245,6 +245,7 @@ enum KeySequenceParser {
 
     private static func isLatinKeyScalar(_ scalar: Unicode.Scalar) -> Bool {
         let v = scalar.value
+        guard v != 0x3E else { return false } // '>' separates key sequences
         return (v >= 0x21 && v <= 0x7E) || (v >= 0x00C0 && v <= 0x024F)
     }
 
@@ -278,7 +279,7 @@ enum KeySequenceParser {
                 keyName = symbolToName[ch] ?? String(ch)
             } else if let s = layoutLower, s.unicodeScalars.count == 1,
                       let scalar = s.unicodeScalars.first,
-                      scalar.value >= 0x20, !(scalar.value >= 0x7F && scalar.value <= 0x9F),
+                      scalar.value >= 0x20, scalar.value != 0x3E, !(scalar.value >= 0x7F && scalar.value <= 0x9F),
                       !(scalar.value >= 0xF700 && scalar.value <= 0xF8FF),
                       !rejectedKeyScalarCategories.contains(scalar.properties.generalCategory) {
                 let ch = Character(scalar)
@@ -830,7 +831,7 @@ enum KeybindingCatalog {
             layerRecords.append(rec)
         }
 
-        for b in luaBindings where b.source != "config" {
+        for b in luaBindings where !(b.source == "config" && (b.host == nil || b.host == localHost)) {
             let isLuaSource = b.source.hasPrefix("plugin:")
             let layer: KeybindingLayer = isLuaSource ? .lua : .config
             guard let steps = KeySequenceParser.parse(b.key) else { continue }
@@ -916,7 +917,9 @@ enum KeybindingCatalog {
         }
 
         // Engine bindings: all active (non-"none") sequences (>1 step), mode triggers, non-cmd
-        // single chords, and any cmd single chord shadowed as a sequence prefix.
+        // single chords, non-default command/Lua actions (which have no static menu item), and any
+        // cmd single chord shadowed as a sequence prefix.
+        let defaultActionNames = Set(defaults.map(\.action))
         let activeForEngine = byChord.values.filter { $0.action != "none" }
         var engineBindings: [ResolvedKeyBinding] = []
         for rec in activeForEngine {
@@ -925,12 +928,13 @@ enum KeybindingCatalog {
             let isMultiStep = rec.steps.count > 1
             let isMode = rec.action.hasPrefix("mode:")
             let hasCmd = rec.steps.first?.mods.contains(.cmd) == true
-            // Single-stroke `cmd+...` non-mode actions are dispatched by MainMenu / AppKit directly,
+            let isNonDefaultAction = !defaultActionNames.contains(rec.action)
+            // Single-stroke `cmd+...` built-in actions are dispatched by MainMenu / AppKit directly,
             // EXCEPT if another active binding uses it as a prefix (handled by engine trie naturally!).
             let isPrefix = activeForEngine.contains {
                 $0.steps.count > rec.steps.count && Array($0.steps.prefix(rec.steps.count)) == rec.steps
             }
-            if isMultiStep || isMode || !hasCmd || isPrefix {
+            if isMultiStep || isMode || !hasCmd || isPrefix || isNonDefaultAction {
                 let title = actionMeta[rec.action]?.title ?? target.displayTitle
                 engineBindings.append(ResolvedKeyBinding(
                     sequence: rec.steps,

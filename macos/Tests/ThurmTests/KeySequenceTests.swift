@@ -57,6 +57,10 @@ final class KeySequenceTests: XCTestCase {
             KeySequenceParser.chord(from: cyrillicQ, unshiftedLayoutCharacters: { $0.charactersIgnoringModifiers })?.canonical,
             "ctrl+q"
         )
+
+        // Sequence separator '>' is never emitted as a live chord key.
+        let separatorEvent = keyEvent(0x0A, chars: ">", mods: [.command])
+        XCTAssertNil(KeySequenceParser.chord(from: separatorEvent, unshiftedLayoutCharacters: { $0.charactersIgnoringModifiers }))
     }
 
     func testSequenceEnginePendingFireEscapeUnmatchedAndDeterministicTimeout() {
