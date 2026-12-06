@@ -80,6 +80,11 @@ final class SettingsStore: ObservableObject {
         let text = raw.map { String(cString: $0) } ?? ""
         if let raw { thurm_string_free(raw) }
         doc = SettingsDocument(json: text)
+        let overlayMap = (doc?.settings.first(where: { $0.key == "keybindings" })?.overlayValue as? [String: String]) ?? [:]
+        let cfg = SessionManager.shared.config
+        KeySequenceRegistry.shared.reload(configKeybindings: cfg.keybindings,
+                                          commands: cfg.commands,
+                                          overlayKeybindings: overlayMap)
         let ids = sections.map(\.id)
         if !query.isEmpty {
             if sectionBeforeSearch.map(ids.contains) != true { sectionBeforeSearch = ids.first }
@@ -93,9 +98,7 @@ final class SettingsStore: ObservableObject {
         doc?.settings.first { $0.key == key }
     }
 
-    /// The setting `key` as the control holds it: `value`, or NSNull to reset it.
-    func commit(_ key: String, _ value: Any) {
-        let raw = thurm_settings_set(key, JSON.encode(value))
+    private func finishCommit(_ raw: UnsafeMutablePointer<CChar>?, failureTitle: String) -> Bool {
         var failure: String?
         if let raw {
             failure = String(cString: raw)
@@ -103,14 +106,29 @@ final class SettingsStore: ObservableObject {
         }
         if let failure {
             let alert = NSAlert()
-            alert.messageText = "The setting was not saved"
+            alert.messageText = failureTitle
             alert.informativeText = failure
             if let window { alert.beginSheetModal(for: window) } else { alert.runModal() }
             reload()
-            return
+            return false
         }
         SessionManager.shared.reloadConfig(notifyDaemon: true)
         reload()
+        return true
+    }
+
+    /// The setting `key` as the control holds it: `value`, or NSNull to reset it.
+    func commit(_ key: String, _ value: Any) {
+        _ = finishCommit(thurm_settings_set(key, JSON.encode(value)),
+                         failureTitle: "The setting was not saved")
+    }
+
+    /// Saves or clears a single `[keybindings]` entry (`chord` -> `action`, or `nil` to remove
+    /// from `settings.toml`) and reloads the config.
+    @discardableResult
+    func commitKeybinding(chord: String, action: String?) -> Bool {
+        finishCommit(thurm_settings_set_keybinding(chord, action),
+                     failureTitle: "The keybinding was not saved")
     }
 
     func revealFiles() {

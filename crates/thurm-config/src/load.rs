@@ -185,6 +185,19 @@ impl Config {
             }
             problem.is_none()
         });
+        self.keybindings.retain(|key, action| {
+            let problem = if let Err(err) = crate::parse_key_sequence(key) {
+                Some(err)
+            } else if action.trim().is_empty() {
+                Some("has no action".to_owned())
+            } else {
+                None
+            };
+            if let Some(p) = &problem {
+                warnings.push(format!("keybindings {key:?} {p}; ignored"));
+            }
+            problem.is_none()
+        });
     }
 
     fn validate(&self) -> Result<(), String> {

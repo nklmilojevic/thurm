@@ -312,6 +312,7 @@ impl Daemon {
                 Ok(json!(ext::Actions {
                     actions: reg.actions(),
                     bindings: reg.bindings(),
+                    modes: reg.modes(),
                 }))
             }
             method::ACTIONS_REGISTER => {
@@ -353,6 +354,33 @@ impl Daemon {
                 if self.ext.registry.lock().unbind(client.id, key) {
                     self.actions_changed();
                 }
+                Ok(Value::Null)
+            }
+            method::MODES_DEFINE => {
+                let mode: ext::ModeInfo = params(p)?;
+                let source = self.ext_source(client);
+                self.ext_registry(client)?
+                    .define_mode(client.id, &source, mode)?;
+                self.actions_changed();
+                Ok(Value::Null)
+            }
+            method::MODES_REMOVE => {
+                let name = str_param(&p, "name")?;
+                if self.ext.registry.lock().remove_mode(client.id, name) {
+                    self.actions_changed();
+                }
+                Ok(Value::Null)
+            }
+            method::MODES_ENTER => {
+                let name = str_param(&p, "name")?;
+                if !self.ext.registry.lock().has_mode(name) {
+                    return Err(format!("unknown mode {name:?}"));
+                }
+                self.send_mode_change(Some(name));
+                Ok(Value::Null)
+            }
+            method::MODES_EXIT => {
+                self.send_mode_change(None);
                 Ok(Value::Null)
             }
             method::EVENTS_SUBSCRIBE => self.ext_subscribe(client, names(&p)),
@@ -1337,6 +1365,17 @@ impl Daemon {
         for c in clients {
             if c.ext.load(Ordering::Relaxed) || c.mobile_ext_ui.load(Ordering::Relaxed) {
                 send_ext(&c, notice::ACTIONS_CHANGED, &json!({}));
+            }
+        }
+    }
+
+    /// Tells desktop UI apps to enter `mode` (or leave any active mode when `None`).
+    fn send_mode_change(&self, mode: Option<&str>) {
+        let clients: Vec<_> = self.clients.lock().values().cloned().collect();
+        let payload = json!({ "mode": mode });
+        for c in clients {
+            if c.ext_ui.load(Ordering::Relaxed) {
+                send_ext(&c, notice::MODE_CHANGE, &payload);
             }
         }
     }

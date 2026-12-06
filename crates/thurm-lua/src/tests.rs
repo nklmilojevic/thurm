@@ -1849,3 +1849,219 @@ fn ui_open_forwards_target_pane_leaf_and_invocation() {
     assert_eq!(calls[1]["invocation"], json!(91));
     assert!(calls[1].get("leaf").is_none());
 }
+
+#[test]
+fn mode_api_registers_bindings_functions_and_enter_exit() {
+    struct ModeHost {
+        calls: Mutex<Vec<(String, Value)>>,
+        results: crossbeam_channel::Sender<Value>,
+    }
+
+    impl Host for ModeHost {
+        fn call(&self, _instance: u64, method: &str, params: Value) -> Result<Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), params.clone()));
+            if method == "actions.result" {
+                let _ = self.results.send(params);
+            }
+            Ok(Value::Null)
+        }
+
+        fn report(&self, _instance: u64, error: &str) {
+            panic!("unexpected plugin error: {error}");
+        }
+    }
+
+    let (res_tx, res_rx) = unbounded();
+    let host = Arc::new(ModeHost {
+        calls: Mutex::new(Vec::new()),
+        results: res_tx,
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+    let done = rt.load(Spec {
+        instance: 64,
+        name: "modes".into(),
+        source: r#"
+            thurm.mode("resize", {
+              title = "Resize Splits",
+              sticky = true,
+              exclusive = true,
+              timeout_ms = 5000,
+              bindings = {
+                h = "resize_left",
+                j = { "resize_down", title = "Shrink Down" },
+                k = function(ctx) return "up:" .. tostring(ctx.pane) end,
+              }
+            })
+            thurm.mode("quick", {
+              sticky = false,
+              c = "new_tab",
+            })
+            thurm.bind("ctrl+a>r", "mode:resize")
+            thurm.enter_mode("resize")
+            thurm.exit_mode()
+            thurm.unmode("quick")
+        "#
+        .into(),
+        file: "modes.lua".into(),
+        dir: None,
+        modules: Default::default(),
+        settings: json!({}),
+        args: Vec::new(),
+        pane: None,
+        log: None,
+        script: false,
+    });
+    assert_eq!(done.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(Value::Null));
+
+    let calls = host.calls.lock().unwrap().clone();
+    let define_resize = calls
+        .iter()
+        .find(|(m, p)| m == "modes.define" && p["name"] == json!("resize"))
+        .expect("resize mode defined");
+    assert_eq!(define_resize.1["title"], json!("Resize Splits"));
+    assert_eq!(define_resize.1["sticky"], json!(true));
+    assert_eq!(define_resize.1["exclusive"], json!(true));
+    assert_eq!(define_resize.1["timeout_ms"], json!(5000));
+    let bindings = define_resize.1["bindings"].as_array().unwrap();
+    assert_eq!(bindings.len(), 3);
+    assert_eq!(bindings[0]["key"], json!("h"));
+    assert_eq!(bindings[0]["action"], json!("resize_left"));
+    assert_eq!(bindings[1]["key"], json!("j"));
+    assert_eq!(bindings[1]["action"], json!("resize_down"));
+    assert_eq!(bindings[1]["title"], json!("Shrink Down"));
+    assert_eq!(bindings[2]["key"], json!("k"));
+    let fn_action = bindings[2]["action"].as_str().unwrap().to_owned();
+    assert!(fn_action.starts_with("modes.key."));
+
+    let define_quick = calls
+        .iter()
+        .find(|(m, p)| m == "modes.define" && p["name"] == json!("quick"))
+        .expect("quick mode defined");
+    assert_eq!(define_quick.1["sticky"], json!(false));
+    assert_eq!(define_quick.1["bindings"][0]["key"], json!("c"));
+    assert_eq!(define_quick.1["bindings"][0]["action"], json!("new_tab"));
+
+    assert!(calls.iter().any(|(m, p)| {
+        m == "keys.bind" && p["key"] == json!("ctrl+a>r") && p["action"] == json!("mode:resize")
+    }));
+    assert!(calls.iter().any(|(m, p)| m == "modes.enter" && p["name"] == json!("resize")));
+    assert!(calls.iter().any(|(m, _)| m == "modes.exit"));
+    assert!(calls.iter().any(|(m, p)| m == "modes.remove" && p["name"] == json!("quick")));
+
+    // Invoking the function action inside the mode executes the Lua callback.
+    rt.notice(
+        64,
+        notice::ACTION_INVOKE,
+        json!({ "id": 101, "name": fn_action, "ctx": { "pane": 7 } }),
+    );
+    let result = res_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(result["result"], json!("up:7"));
+}
+
+#[test]
+fn mode_and_bind_rollback_and_cleanup_on_failure_redefine_and_unmode() {
+    struct RollbackHost {
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl Host for RollbackHost {
+        fn call(&self, _instance: u64, method: &str, params: Value) -> Result<Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), params.clone()));
+            if method == "keys.bind" && params["key"] == json!("bad>") {
+                return Err("empty step".into());
+            }
+            if method == "modes.define" && params["name"] == json!("exit") {
+                return Err("invalid mode name".into());
+            }
+            Ok(Value::Null)
+        }
+
+        fn report(&self, _instance: u64, error: &str) {
+            panic!("unexpected plugin error: {error}");
+        }
+    }
+
+    let host = Arc::new(RollbackHost {
+        calls: Mutex::new(Vec::new()),
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+    let done = rt.load(Spec {
+        instance: 65,
+        name: "rollback".into(),
+        source: r#"
+            -- Invalid binding inside mode must fail BEFORE any actions.register RPC.
+            local ok_pre = pcall(thurm.mode, "pre", {
+              a = function() end,
+              b = 123,
+            })
+            assert(not ok_pre)
+
+            -- Daemon failure on keys.bind unregisters the function action.
+            local ok_bind = pcall(thurm.bind, "bad>", function() end)
+            assert(not ok_bind)
+
+            -- Daemon failure on modes.define unregisters batched mode function actions.
+            local ok_mode = pcall(thurm.mode, "exit", {
+              a = function() end,
+              b = function() end,
+            })
+            assert(not ok_mode)
+
+            -- Batching, redefinition cleanup, and unmode cleanup.
+            thurm.mode("nav", {
+              a = function() end,
+              b = function() end,
+            })
+            thurm.mode("nav", {
+              c = "new_tab",
+            })
+            thurm.mode("temp", {
+              x = function() end,
+            })
+            thurm.unmode("temp")
+        "#
+        .into(),
+        file: "rollback.lua".into(),
+        dir: None,
+        modules: Default::default(),
+        settings: json!({}),
+        args: Vec::new(),
+        pane: None,
+        log: None,
+        script: false,
+    });
+    assert_eq!(done.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(Value::Null));
+
+    let calls = host.calls.lock().unwrap().clone();
+    let reg_calls: Vec<&Value> = calls
+        .iter()
+        .filter(|(m, _)| m == "actions.register")
+        .map(|(_, p)| p)
+        .collect();
+    // 1 for bad keys.bind, 1 batched (2 actions) for failed "exit" mode,
+    // 1 batched (2 actions) for "nav", 1 (1 action) for "temp".
+    // Zero registrations from the pre-validation error in "pre"!
+    assert_eq!(reg_calls.len(), 4, "{reg_calls:?}");
+    assert_eq!(reg_calls[1]["actions"].as_array().unwrap().len(), 2);
+    assert_eq!(reg_calls[2]["actions"].as_array().unwrap().len(), 2);
+
+    let unreg_names: Vec<String> = calls
+        .iter()
+        .filter(|(m, _)| m == "actions.unregister")
+        .flat_map(|(_, p)| {
+            p["names"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+        })
+        .collect();
+    // Every registered function action (1 + 2 + 2 + 1 = 6) was unregistered.
+    assert_eq!(unreg_names.len(), 6, "{unreg_names:?}");
+}

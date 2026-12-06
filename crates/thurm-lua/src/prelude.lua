@@ -131,20 +131,144 @@ function thurm.actions()
   return call("actions.list")
 end
 
+local mode_actions = {}
+
+local function unregister_actions(names)
+  if not names or #names == 0 then
+    return
+  end
+  pcall(call, "actions.unregister", { names = names })
+  for _, act in ipairs(names) do
+    P.remove_action(act)
+  end
+end
+
 function thurm.bind(key, target, args)
   check(type(key) == "string" and (type(target) == "string" or type(target) == "function"),
     "usage: thurm.bind(\"cmd+shift+g\", \"action.name\" or function(ctx) ... end)")
   local name = target
+  local registered_fn = false
   if type(target) == "function" then
     name = P.plugin .. ".key." .. P.next_id()
     call("actions.register", { actions = { { name = name, title = key, hidden = true } } })
     P.set_action(name, target)
+    registered_fn = true
   end
-  call("keys.bind", { key = key, action = name, args = args })
+  local ok, err = pcall(call, "keys.bind", { key = key, action = name, args = args })
+  if not ok then
+    if registered_fn then
+      unregister_actions({ name })
+    end
+    error(err, 2)
+  end
 end
 
 function thurm.unbind(key)
   call("keys.unbind", { key = key })
+end
+
+function thurm.mode(name_or_spec, spec)
+  local name
+  if type(name_or_spec) == "table" and spec == nil then
+    spec = name_or_spec
+    name = spec.name
+  else
+    name = name_or_spec
+  end
+  check(type(name) == "string" and type(spec) == "table",
+    "usage: thurm.mode(\"resize\", { h = \"resize_left\", ... })")
+  check(spec.title == nil or type(spec.title) == "string",
+    "usage: mode title must be a string")
+
+  local mode_option_keys = {
+    name = true, title = true, sticky = true, exclusive = true, timeout_ms = true, bindings = true,
+  }
+  local raw_bindings = type(spec.bindings) == "table" and spec.bindings or spec
+  local keys = {}
+  for k in pairs(raw_bindings) do
+    if type(spec.bindings) == "table" or not mode_option_keys[k] then
+      check(type(k) == "string", "usage: mode binding keys must be strings")
+      keys[#keys + 1] = k
+    end
+  end
+  table.sort(keys)
+
+  -- Validate every binding before registering any anonymous function actions.
+  local parsed = {}
+  local pending_actions = {}
+  local pending_fns = {}
+  for _, k in ipairs(keys) do
+    local v = raw_bindings[k]
+    if type(v) == "string" then
+      parsed[#parsed + 1] = { key = k, action = v }
+    elseif type(v) == "function" then
+      local act = P.plugin .. ".key." .. P.next_id()
+      pending_actions[#pending_actions + 1] = { name = act, title = k, hidden = true }
+      pending_fns[#pending_fns + 1] = { name = act, fn = v }
+      parsed[#parsed + 1] = { key = k, action = act }
+    elseif type(v) == "table" then
+      local target = v.action or v[1]
+      local title = v.title
+      check(title == nil or type(title) == "string", "usage: mode binding title must be a string")
+      local fn = type(v.run) == "function" and v.run or (type(target) == "function" and target or nil)
+      if fn then
+        local act = P.plugin .. ".key." .. P.next_id()
+        pending_actions[#pending_actions + 1] = { name = act, title = title or k, hidden = true }
+        pending_fns[#pending_fns + 1] = { name = act, fn = fn }
+        target = act
+      end
+      check(type(target) == "string",
+        "usage: mode binding value must be an action name, function, or { action/run, title?, args? }")
+      parsed[#parsed + 1] = { key = k, action = target, args = v.args, title = title }
+    else
+      check(false, "usage: mode binding value must be an action name, function, or table")
+    end
+  end
+
+  local registered_names = {}
+  if #pending_actions > 0 then
+    call("actions.register", { actions = pending_actions })
+    for _, item in ipairs(pending_fns) do
+      P.set_action(item.name, item.fn)
+      registered_names[#registered_names + 1] = item.name
+    end
+  end
+
+  local ok, err = pcall(call, "modes.define", {
+    name = name,
+    title = spec.title,
+    sticky = spec.sticky ~= false,
+    exclusive = spec.exclusive ~= false,
+    timeout_ms = spec.timeout_ms,
+    bindings = parsed,
+  })
+  if not ok then
+    unregister_actions(registered_names)
+    error(err, 2)
+  end
+
+  local prev = mode_actions[name]
+  mode_actions[name] = #registered_names > 0 and registered_names or nil
+  if prev then
+    unregister_actions(prev)
+  end
+end
+
+function thurm.unmode(name)
+  check(type(name) == "string", "usage: thurm.unmode(\"resize\")")
+  call("modes.remove", { name = name })
+  local prev = mode_actions[name]
+  mode_actions[name] = nil
+  unregister_actions(prev)
+end
+
+function thurm.enter_mode(name)
+  check(type(name) == "string", "usage: thurm.enter_mode(\"resize\")")
+  call("modes.enter", { name = name })
+end
+
+function thurm.exit_mode()
+  call("modes.exit", {})
 end
 
 -- Events --------------------------------------------------------------------------------------

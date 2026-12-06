@@ -345,7 +345,11 @@ fn set_path(table: &mut Table, path: &[String], value: Value) {
             // An empty table names a setting without a value: it must not clear what is there.
             Some(Value::Table(existing)) if matches!(&value, Value::Table(_)) => {
                 if let Value::Table(new) = &value {
-                    merge_tables(existing, new);
+                    if last == "keybindings" {
+                        merge_keybindings_tables(existing, new);
+                    } else {
+                        merge_tables(existing, new);
+                    }
                 }
             }
             _ => {
@@ -360,15 +364,45 @@ fn set_path(table: &mut Table, path: &[String], value: Value) {
                 *child = Value::Table(Table::new());
             }
             if let Value::Table(child) = child {
+                if first == "keybindings"
+                    && let [leaf] = rest
+                    && let Ok(norm) = crate::normalize_key_sequence(leaf)
+                {
+                    child.retain(|k, _| {
+                        crate::normalize_key_sequence(k)
+                            .ok()
+                            .is_none_or(|n| n != norm)
+                    });
+                }
                 set_path(child, rest, value);
             }
         }
     }
 }
 
+fn merge_keybindings_tables(base: &mut Table, overlay: &Table) {
+    let overlay_norms: std::collections::HashSet<String> = overlay
+        .keys()
+        .filter_map(|k| crate::normalize_key_sequence(k).ok())
+        .collect();
+    if !overlay_norms.is_empty() {
+        base.retain(|k, _| {
+            crate::normalize_key_sequence(k)
+                .ok()
+                .is_none_or(|n| !overlay_norms.contains(&n))
+        });
+    }
+    for (key, value) in overlay {
+        base.insert(key.clone(), value.clone());
+    }
+}
+
 fn merge_tables(base: &mut Table, overlay: &Table) {
     for (key, value) in overlay {
         match (base.get_mut(key), value) {
+            (Some(Value::Table(b)), Value::Table(o)) if key == "keybindings" => {
+                merge_keybindings_tables(b, o);
+            }
             (Some(Value::Table(b)), Value::Table(o)) => merge_tables(b, o),
             _ => {
                 base.insert(key.clone(), value.clone());
@@ -716,5 +750,23 @@ mod tests {
         ensure(&config).unwrap();
         assert!(holds(&std::fs::read_to_string(&file).unwrap(), "font.size"));
         std::fs::remove_dir_all(config.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn keybindings_overlay_replaces_case_and_modifier_aliases() {
+        let base = "[keybindings]\n\"Cmd+Shift+D\" = \"split_down\"\n\"cmd+t\" = \"new_tab\"\n";
+        let overlay = "[keybindings]\n\"shift+cmd+d\" = \"split_right\"\n";
+        let merged = merge(base, overlay).unwrap();
+        assert!(merged.warnings.is_empty(), "{:?}", merged.warnings);
+        let cfg = Config::parse(&merged.text).unwrap();
+        assert!(!cfg.keybindings.contains_key("Cmd+Shift+D"));
+        assert_eq!(
+            cfg.keybindings.get("shift+cmd+d").map(String::as_str),
+            Some("split_right")
+        );
+        assert_eq!(
+            cfg.keybindings.get("cmd+t").map(String::as_str),
+            Some("new_tab")
+        );
     }
 }

@@ -309,6 +309,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private var layoutObservation: NSKeyValueObservation?
+    lazy var keySequenceController = KeySequenceController(windowController: self)
     let cursorEffectRouter = CursorEffectRouter()
     private var _cursorEffectOverlay: CursorEffectOverlayView?
     var cursorEffectOverlayIfLoaded: CursorEffectOverlayView? { _cursorEffectOverlay }
@@ -966,6 +967,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowWillClose(_ notification: Notification) {
+        keySequenceController.teardown()
         if let overlay = _cursorEffectOverlay {
             overlay.stopAndHide()
             overlay.removeFromSuperview()
@@ -994,10 +996,12 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             window.makeFirstResponder(view)
         }
         SessionManager.shared.controllerBecameKey(self)
+        KeySequenceRegistry.shared.activeController = keySequenceController
         content.focusedView?.reportFocus()
     }
 
     func windowDidResignKey(_ notification: Notification) {
+        keySequenceController.focusLost()
         if !tabsTransferred {
             content.focusedView?.reportFocus()
         }

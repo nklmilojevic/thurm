@@ -8,6 +8,7 @@ mod agents;
 mod agy;
 mod edit;
 pub mod hooks;
+mod keybindings;
 mod load;
 mod migrate;
 mod notifications;
@@ -32,6 +33,10 @@ pub use agents::{AgentDef, builtin_agents};
 pub use edit::{
     config_read_only, edit_config, replace_file, value_literal, with_setting, with_theme,
     write_setting, write_theme,
+};
+pub use keybindings::{
+    ConflictKind, KeybindingConflict, MAX_SEQUENCE_STEPS, find_keybinding_conflicts,
+    normalize_key_sequence, parse_chord, parse_key_sequence,
 };
 pub use load::set_session_theme;
 #[cfg(test)]

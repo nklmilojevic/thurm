@@ -53,6 +53,8 @@ struct SettingItem {
     let defaultValue: Any?
     /// What config.toml itself sets (`nil` when it doesn't), whatever settings.toml says.
     let fileValue: Any?
+    /// What settings.toml itself sets (`nil` when it doesn't), populated for table items like `keybindings`.
+    let overlayValue: Any?
     let source: SettingSource
     let doc: String
     let options: [String]
@@ -75,6 +77,7 @@ struct SettingItem {
         value = json["value"]
         defaultValue = json["default"]
         fileValue = json["file_value"] is NSNull ? nil : json["file_value"]
+        overlayValue = json["overlay_value"] is NSNull ? nil : json["overlay_value"]
         source = jsonString(json["source"]).flatMap(SettingSource.init(rawValue:)) ?? .default
         doc = jsonString(json["doc"]) ?? ""
         options = (json["options"] as? [String]) ?? []

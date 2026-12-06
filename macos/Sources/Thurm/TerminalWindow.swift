@@ -331,6 +331,10 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
             TitlebarDoubleClick.current.perform(on: self)
             return
         }
+        if event.type == .keyDown,
+           (windowController as? TerminalWindowController)?.keySequenceController.handleKeyEvent(event, phase: .sendEvent) == true {
+            return
+        }
         super.sendEvent(event)
     }
 
@@ -345,7 +349,10 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        super.performKeyEquivalent(with: event) || MainMenu.physicalFallback(event)
+        if (windowController as? TerminalWindowController)?.keySequenceController.handleKeyEvent(event, phase: .performKeyEquivalent) == true {
+            return true
+        }
+        return super.performKeyEquivalent(with: event) || MainMenu.physicalFallback(event)
     }
 
     override func becomeMain() {

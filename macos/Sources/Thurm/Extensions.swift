@@ -23,12 +23,34 @@ final class Extensions {
         let action: String
         /// What the action gets on this key, as JSON; `nil` for none.
         var args: String? = nil
+        /// Who bound it (`config`, `plugin:init`, ...).
+        var source: String = ""
+        /// Host that owns this binding (`nil` means local host).
+        var host: HostId? = nil
+    }
+
+    struct ModalBinding: Equatable, Sendable {
+        let key: String
+        let action: String
+        var args: String? = nil
+        var title: String = ""
+    }
+
+    struct ModalMapInfo: Equatable, Sendable {
+        let name: String
+        let title: String
+        let sticky: Bool
+        let exclusive: Bool
+        let timeoutMs: Int?
+        let bindings: [ModalBinding]
+        let source: String
     }
 
     private struct HostState {
         var available = false
         var actions: [Action] = []
         var bindings: [Binding] = []
+        var modes: [ModalMapInfo] = []
         /// Bumped with every connection to this host's daemon: an answer to a question of an
         /// earlier one is not sent (its ids may name another plugin's question now).
         var connection = 0
@@ -41,16 +63,20 @@ final class Extensions {
     /// The host whose pane currently holds focus; drives which host's actions/bindings populate
     /// the Commands menu and palette.
     private(set) var activeHost: HostId = localHost
+    /// Invoked when the daemon sends `keys.mode` (`thurm.enter_mode` / `thurm.exit_mode`).
+    var onModeChange: ((String?) -> Void)?
 
     /// This Mac's daemon answers the extension API (an older one does not: the Commands menu
     /// then comes from `[[commands]]` in the config file).
     var available: Bool { hosts[localHost]?.available ?? false }
     var actions: [Action] { hosts[localHost]?.actions ?? [] }
     var bindings: [Binding] { hosts[localHost]?.bindings ?? [] }
+    var modes: [ModalMapInfo] { hosts[localHost]?.modes ?? [] }
 
     func isAvailable(for host: HostId) -> Bool { hosts[host]?.available ?? false }
     func actions(for host: HostId) -> [Action] { hosts[host]?.actions ?? [] }
     func bindings(for host: HostId) -> [Binding] { hosts[host]?.bindings ?? [] }
+    func modes(for host: HostId) -> [ModalMapInfo] { hosts[host]?.modes ?? [] }
 
     func hasAction(_ name: String, on host: HostId) -> Bool {
         hosts[host]?.actions.contains { $0.name == name && $0.source != "Thurm.app" } ?? false
@@ -199,11 +225,12 @@ final class Extensions {
     func disconnected(host: HostId = localHost) {
         invalidateQuestions(for: host)
         let prev = hosts[host]
-        let had = prev.map { $0.available || !$0.actions.isEmpty || !$0.bindings.isEmpty } ?? false
+        let had = prev.map { $0.available || !$0.actions.isEmpty || !$0.bindings.isEmpty || !$0.modes.isEmpty } ?? false
         var state = prev ?? HostState()
         state.available = false
         state.actions = []
         state.bindings = []
+        state.modes = []
         state.refreshQueued = false
         state.refreshFailures = 0
         hosts[host] = state
@@ -276,7 +303,27 @@ final class Extensions {
             let bindings = (list["bindings"] as? [[String: Any]] ?? []).compactMap { b -> Binding? in
                 guard let key = jsonString(b["key"]), let action = jsonString(b["action"]) else { return nil }
                 let args = b["args"].flatMap { $0 is NSNull ? nil : JSON.encode($0) }
-                return Binding(key: key, action: action, args: args)
+                let source = jsonString(b["source"]) ?? ""
+                return Binding(key: key, action: action, args: args, source: source)
+            }
+            let modes = (list["modes"] as? [[String: Any]] ?? []).compactMap { m -> ModalMapInfo? in
+                guard let name = jsonString(m["name"]) else { return nil }
+                let modeBindings = (m["bindings"] as? [[String: Any]] ?? []).compactMap { mb -> ModalBinding? in
+                    guard let key = jsonString(mb["key"]), let action = jsonString(mb["action"]) else { return nil }
+                    let args = mb["args"].flatMap { $0 is NSNull ? nil : JSON.encode($0) }
+                    return ModalBinding(key: key, action: action, args: args, title: jsonString(mb["title"]) ?? "")
+                }
+                let rawTimeout = jsonInt(m["timeout_ms"])
+                let timeoutMs = rawTimeout.flatMap { $0 > 0 ? min($0, 600_000) : nil }
+                return ModalMapInfo(
+                    name: name,
+                    title: jsonString(m["title"]) ?? "",
+                    sticky: jsonBool(m["sticky"]) ?? true,
+                    exclusive: jsonBool(m["exclusive"]) ?? true,
+                    timeoutMs: timeoutMs,
+                    bindings: modeBindings,
+                    source: jsonString(m["source"]) ?? ""
+                )
             }
             let prev = self.hosts[host] ?? HostState()
             if host == localHost {
@@ -284,8 +331,8 @@ final class Extensions {
                 // or a plugin can take a name over, and where a key goes follows.
                 let owned = Set(actions.filter { $0.source == "Thurm.app" }.map(\.name))
                 let changed = !prev.available || actions != prev.actions || bindings != prev.bindings
-                    || owned != self.appActions
-                self.load(host: localHost, actions: actions, bindings: bindings, appActions: owned)
+                    || modes != prev.modes || owned != self.appActions
+                self.load(host: localHost, actions: actions, bindings: bindings, modes: modes, appActions: owned)
                 if changed && self === Extensions.shared { SessionManager.shared.applyKeys() }
                 // Names of the app's that were taken and are free again (a plugin that had one
                 // left): offer them now.
@@ -295,7 +342,8 @@ final class Extensions {
                 }
             } else {
                 let changed = !prev.available || actions != prev.actions || bindings != prev.bindings
-                self.load(host: host, actions: actions, bindings: bindings)
+                    || modes != prev.modes
+                self.load(host: host, actions: actions, bindings: bindings, modes: modes)
                 if changed && host == self.activeHost && self === Extensions.shared {
                     SessionManager.shared.applyKeys()
                 }
@@ -303,12 +351,14 @@ final class Extensions {
         }
     }
 
-    /// Takes a host daemon's actions and bindings (and, for tests, the local app's action names).
-    func load(host: HostId = localHost, actions: [Action], bindings: [Binding], appActions: Set<String>? = nil) {
+    /// Takes a host daemon's actions, bindings, and modes (and, for tests, the local app's action names).
+    func load(host: HostId = localHost, actions: [Action], bindings: [Binding],
+              modes: [ModalMapInfo] = [], appActions: Set<String>? = nil) {
         var state = hosts[host] ?? HostState()
         state.available = true
         state.actions = actions
         state.bindings = bindings
+        state.modes = modes
         hosts[host] = state
         if host == localHost, let appActions { self.appActions = appActions }
     }
@@ -420,6 +470,7 @@ final class Extensions {
         var remoteShownKey: [String: String] = [:]
         var remoteExtra: [UserCommand] = []
         for b in remote.bindings {
+            if b.key.contains(">") || b.action.hasPrefix("mode:") { continue }
             guard let action = remoteKnown[b.action] else { continue }
             if b.args == nil, remoteShownKey[b.action] == nil, !action.hidden {
                 remoteShownKey[b.action] = b.key
@@ -474,6 +525,10 @@ final class Extensions {
         var extra: [UserCommand] = []
         let known = Dictionary(actions.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
         for b in bindings {
+            let isSequenceOrMode = b.key.contains(">") || b.action.hasPrefix("mode:")
+            if isSequenceOrMode {
+                continue
+            }
             if appActions.contains(b.action) {
                 // The app's actions take no arguments: a key bound with some is not taken
                 // as a plain one.
@@ -544,6 +599,9 @@ final class Extensions {
             // Only this Mac's daemon holds the app's own menu actions.
             guard host == localHost else { return }
             invoke(payload)
+        case "keys.mode":
+            guard host == localHost else { return }
+            onModeChange?(jsonString(payload["mode"]))
         case "ui.request":
             if jsonString(payload["kind"])?.hasPrefix("forward_") == true {
                 guard host == localHost else { return }

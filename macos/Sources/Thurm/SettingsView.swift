@@ -119,6 +119,8 @@ private struct DetailPane: View {
                                         RemoteHostRows(item: item, store: store)
                                     } else if item.key == "tailscale.enabled" {
                                         TailscaleRows(item: item, store: store)
+                                    } else if item.key == "keybindings" {
+                                        KeybindingsRows(item: item, store: store)
                                     } else {
                                         SettingRow(item: item, store: store)
                                     }
