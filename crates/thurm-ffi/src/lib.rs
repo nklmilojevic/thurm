@@ -21,7 +21,7 @@ use ::thurm_client::{Client, ClientError, ConnectOptions};
 use parking_lot::{ArcMutexGuard, Condvar, Mutex, RawMutex};
 use thurm_proto::{
     Event, Frame, ImagePlacement, Key, KeyAction, KeyEvent, MouseButton, MouseEvent, MouseKind,
-    NamedKey, PaneId, PaneSize, Request, Response,
+    NamedKey, PaneId, PaneSize, PermissionAction, Request, Response,
 };
 use thurm_term::keys::{StandaloneKeyEncoder, key_mode};
 use thurm_term::vt::CompressOutcome;
@@ -3375,6 +3375,9 @@ pub unsafe extern "C" fn thurm_request_async(
 struct RequestCaps {
     idempotency: bool,
     undo_close: bool,
+    pending_prompt: bool,
+    permission_actions: bool,
+    agent_interrupt: bool,
 }
 
 impl RequestCaps {
@@ -3382,8 +3385,28 @@ impl RequestCaps {
         Self {
             idempotency: client.has_capability(thurm_proto::CAP_IDEMPOTENCY),
             undo_close: client.has_capability(thurm_proto::CAP_UNDO_CLOSE),
+            pending_prompt: client.has_capability(thurm_proto::CAP_PENDING_PROMPT),
+            permission_actions: client.has_capability(thurm_proto::CAP_PERMISSION_ACTIONS),
+            agent_interrupt: client.has_capability(thurm_proto::CAP_AGENT_INTERRUPT),
         }
     }
+}
+
+const MAX_DENIAL_REASON_BYTES: usize = 4096;
+
+fn sanitize_denial_reason(reason: &str) -> Result<String, &'static str> {
+    let normalized = reason.replace("\r\n", " ").replace(['\r', '\n'], " ");
+    if normalized.chars().any(|c| c.is_control()) {
+        return Err("invalid denial reason");
+    }
+    let trimmed = normalized.trim();
+    if trimmed.is_empty() {
+        return Err("invalid denial reason");
+    }
+    if trimmed.len() > MAX_DENIAL_REASON_BYTES {
+        return Err("denial reason is too long");
+    }
+    Ok(trimmed.to_owned())
 }
 
 fn parse_request_str(json: &str, caps: RequestCaps) -> Result<Request, String> {
@@ -3464,6 +3487,41 @@ fn parse_request_str(json: &str, caps: RequestCaps) -> Result<Request, String> {
                 Ok(Request::UndoClose)
             } else {
                 Err("this daemon does not support undo_close".into())
+            }
+        }
+        Request::GetPendingPrompt { pane } => {
+            if caps.pending_prompt {
+                Ok(Request::GetPendingPrompt { pane })
+            } else {
+                Err("this daemon does not support pending-prompt inspection".into())
+            }
+        }
+        Request::AnswerPermissionWith {
+            pane,
+            prompt,
+            action,
+        } => {
+            if !caps.permission_actions {
+                return Err("this daemon does not support extended permission actions".into());
+            }
+            let action = match action {
+                PermissionAction::DenyWithReason { reason } => PermissionAction::DenyWithReason {
+                    reason: sanitize_denial_reason(&reason)
+                        .map_err(|e| format!("bad request: {e}"))?,
+                },
+                other => other,
+            };
+            Ok(Request::AnswerPermissionWith {
+                pane,
+                prompt,
+                action,
+            })
+        }
+        Request::InterruptAgent { pane } => {
+            if caps.agent_interrupt {
+                Ok(Request::InterruptAgent { pane })
+            } else {
+                Err("this daemon does not support agent interrupt".into())
             }
         }
         other => Ok(other),
@@ -3720,6 +3778,140 @@ pub unsafe extern "C" fn thurm_undo_close(client: *mut thurm_client) -> *mut c_c
             .unwrap_or(std::ptr::null_mut()),
         _ => std::ptr::null_mut(),
     }
+}
+
+/// Whether the connected daemon advertises [`thurm_proto::CAP_PENDING_PROMPT`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_supports_pending_prompt(client: *mut thurm_client) -> bool {
+    unsafe { client_ref(client) }
+        .is_some_and(|c| c.client.has_capability(thurm_proto::CAP_PENDING_PROMPT))
+}
+
+/// Whether the connected daemon advertises [`thurm_proto::CAP_PERMISSION_ACTIONS`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_supports_permission_actions(client: *mut thurm_client) -> bool {
+    unsafe { client_ref(client) }
+        .is_some_and(|c| c.client.has_capability(thurm_proto::CAP_PERMISSION_ACTIONS))
+}
+
+/// Whether the connected daemon advertises [`thurm_proto::CAP_AGENT_INTERRUPT`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_supports_agent_interrupt(client: *mut thurm_client) -> bool {
+    unsafe { client_ref(client) }
+        .is_some_and(|c| c.client.has_capability(thurm_proto::CAP_AGENT_INTERRUPT))
+}
+
+/// Fetches pending permission prompt metadata (including verbatim request when available) for
+/// `pane`. Synchronous helper waiting up to 10s; returns heap-allocated JSON or `NULL` on NULL
+/// `client`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_get_pending_prompt(
+    client: *mut thurm_client,
+    pane: u64,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    if !c.client.has_capability(thurm_proto::CAP_PENDING_PROMPT) {
+        return into_c(error_json(
+            "this daemon does not support pending-prompt inspection",
+        ));
+    }
+    into_c(daemon_request(
+        &c.shared,
+        &c.client,
+        Request::GetPendingPrompt { pane },
+        10_000,
+        direct_host(c),
+    ))
+}
+
+/// Answers permission `prompt` in `pane` with `action` (`"allow_once"`, `"allow_for_session"`,
+/// `"deny"`, or `"deny_with_reason"`). Synchronous helper waiting up to 10s; returns
+/// heap-allocated JSON or `NULL` on NULL `client`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_answer_permission_with(
+    client: *mut thurm_client,
+    pane: u64,
+    prompt: u64,
+    action: *const c_char,
+    reason: *const c_char,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    let parsed_action = match unsafe { opt_str(action) } {
+        Some("allow_once") => PermissionAction::AllowOnce,
+        Some("allow_for_session") => PermissionAction::AllowForSession,
+        Some("deny") => PermissionAction::Deny,
+        Some("deny_with_reason") => {
+            let Some(raw) = (unsafe { opt_str(reason) }) else {
+                return into_c(error_json("invalid denial reason"));
+            };
+            match sanitize_denial_reason(raw) {
+                Ok(clean) => PermissionAction::DenyWithReason { reason: clean },
+                Err(e) => return into_c(error_json(e)),
+            }
+        }
+        _ => return into_c(error_json("unknown permission action")),
+    };
+    let req = if c
+        .client
+        .has_capability(thurm_proto::CAP_PERMISSION_ACTIONS)
+    {
+        Request::AnswerPermissionWith {
+            pane,
+            prompt,
+            action: parsed_action,
+        }
+    } else {
+        match parsed_action {
+            PermissionAction::AllowOnce => Request::AnswerPermission {
+                pane,
+                prompt,
+                allow: true,
+            },
+            PermissionAction::Deny => Request::AnswerPermission {
+                pane,
+                prompt,
+                allow: false,
+            },
+            PermissionAction::AllowForSession | PermissionAction::DenyWithReason { .. } => {
+                return into_c(error_json(
+                    "this daemon does not support extended permission actions",
+                ));
+            }
+        }
+    };
+    into_c(daemon_request(
+        &c.shared,
+        &c.client,
+        req,
+        10_000,
+        direct_host(c),
+    ))
+}
+
+/// Interrupts a working agent in `pane`. Synchronous helper waiting up to 10s; returns
+/// heap-allocated JSON or `NULL` on NULL `client`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_interrupt_agent(
+    client: *mut thurm_client,
+    pane: u64,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    if !c.client.has_capability(thurm_proto::CAP_AGENT_INTERRUPT) {
+        return into_c(error_json("this daemon does not support agent interrupt"));
+    }
+    into_c(daemon_request(
+        &c.shared,
+        &c.client,
+        Request::InterruptAgent { pane },
+        10_000,
+        direct_host(c),
+    ))
 }
 
 impl thurm_client {
@@ -5814,10 +6006,16 @@ mod tests {
         let caps_all = RequestCaps {
             idempotency: true,
             undo_close: true,
+            pending_prompt: true,
+            permission_actions: true,
+            agent_interrupt: true,
         };
         let caps_none = RequestCaps {
             idempotency: false,
             undo_close: false,
+            pending_prompt: false,
+            permission_actions: false,
+            agent_interrupt: false,
         };
         assert!(matches!(
             parse_request_str(
@@ -11386,5 +11584,406 @@ mod tests {
             Request::Hello { capabilities, .. } => capabilities.clone(),
             other => panic!("expected Hello, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn permission_and_interrupt_parse_request_gating_and_sanitization() {
+        let caps_all = RequestCaps {
+            idempotency: true,
+            undo_close: true,
+            pending_prompt: true,
+            permission_actions: true,
+            agent_interrupt: true,
+        };
+        let caps_none = RequestCaps {
+            idempotency: false,
+            undo_close: false,
+            pending_prompt: false,
+            permission_actions: false,
+            agent_interrupt: false,
+        };
+
+        // Gating when capability is absent.
+        assert!(parse_request_str(r#"{"GetPendingPrompt":{"pane":7}}"#, caps_none).is_err());
+        assert!(
+            parse_request_str(
+                r#"{"AnswerPermissionWith":{"pane":7,"prompt":42,"action":"AllowOnce"}}"#,
+                caps_none,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_request_str(
+                r#"{"AnswerPermissionWith":{"pane":7,"prompt":42,"action":"AllowForSession"}}"#,
+                caps_none,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_request_str(
+                r#"{"AnswerPermissionWith":{"pane":7,"prompt":42,"action":{"DenyWithReason":{"reason":"use rg"}}}}"#,
+                caps_none,
+            )
+            .is_err()
+        );
+        assert!(parse_request_str(r#"{"InterruptAgent":{"pane":7}}"#, caps_none).is_err());
+
+        // Accepted when capability is present.
+        assert!(matches!(
+            parse_request_str(r#"{"GetPendingPrompt":{"pane":7}}"#, caps_all),
+            Ok(Request::GetPendingPrompt { pane: 7 })
+        ));
+        assert!(matches!(
+            parse_request_str(r#"{"InterruptAgent":{"pane":7}}"#, caps_all),
+            Ok(Request::InterruptAgent { pane: 7 })
+        ));
+        assert!(matches!(
+            parse_request_str(
+                r#"{"AnswerPermissionWith":{"pane":7,"prompt":42,"action":{"DenyWithReason":{"reason":"  line1\r\nline2\nline3  "}}}}"#,
+                caps_all,
+            ),
+            Ok(Request::AnswerPermissionWith {
+                pane: 7,
+                prompt: 42,
+                action: PermissionAction::DenyWithReason { reason },
+            }) if reason == "line1 line2 line3"
+        ));
+
+        // Invalid denial reasons rejected: empty/whitespace, C0, DEL, C1, >4096 bytes.
+        for bad in [
+            "",
+            "   \r\n ",
+            "bad\x07bell",
+            "bad\x1besc",
+            "bad\x7fdel",
+            "bad\u{0085}nel",
+            &"a".repeat(4097),
+        ] {
+            let json = serde_json::json!({
+                "AnswerPermissionWith": {
+                    "pane": 7,
+                    "prompt": 42,
+                    "action": { "DenyWithReason": { "reason": bad } }
+                }
+            })
+            .to_string();
+            assert!(
+                parse_request_str(&json, caps_all).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+
+        // Exact 4096-byte boundary accepted.
+        let ok_4096 = "a".repeat(4096);
+        let json = serde_json::json!({
+            "AnswerPermissionWith": {
+                "pane": 7,
+                "prompt": 42,
+                "action": { "DenyWithReason": { "reason": ok_4096 } }
+            }
+        })
+        .to_string();
+        assert!(parse_request_str(&json, caps_all).is_ok());
+    }
+
+    #[test]
+    fn permission_and_interrupt_ffi_helpers_respect_capabilities_and_no_downgrade() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, PendingPrompt, ServerMessage, codec};
+
+        unsafe fn take_json(ptr: *mut c_char) -> serde_json::Value {
+            assert!(!ptr.is_null());
+            let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            unsafe { thurm_string_free(ptr) };
+            serde_json::from_str(&s).unwrap_or_else(|e| panic!("invalid JSON {s:?}: {e}"))
+        }
+
+        // 1. Null client contracts.
+        assert!(!unsafe { thurm_supports_pending_prompt(std::ptr::null_mut()) });
+        assert!(!unsafe { thurm_supports_permission_actions(std::ptr::null_mut()) });
+        assert!(!unsafe { thurm_supports_agent_interrupt(std::ptr::null_mut()) });
+        assert!(unsafe { thurm_get_pending_prompt(std::ptr::null_mut(), 1) }.is_null());
+        assert!(
+            unsafe {
+                thurm_answer_permission_with(
+                    std::ptr::null_mut(),
+                    1,
+                    2,
+                    c"allow_once".as_ptr(),
+                    std::ptr::null(),
+                )
+            }
+            .is_null()
+        );
+        assert!(unsafe { thurm_interrupt_agent(std::ptr::null_mut(), 1) }.is_null());
+
+        // 2. Legacy daemon lacking pending-prompt, permission-actions, agent-interrupt.
+        let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+        let legacy_reqs = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let legacy_log = legacy_reqs.clone();
+        let legacy_server = std::thread::spawn(move || {
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_stream) {
+                let resp = match &env.request {
+                    Request::Hello { .. } => Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "legacy".into(),
+                        capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()],
+                    },
+                    other => {
+                        legacy_log
+                            .lock()
+                            .push(serde_json::to_value(other).unwrap());
+                        Response::Ok
+                    }
+                };
+                if codec::write_message(
+                    &mut s_stream,
+                    &ServerMessage::Response {
+                        id: env.id,
+                        result: Ok(resp),
+                    },
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let legacy_client = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            let cl = Client::from_stream(c_stream, "ffi-legacy", false, &[], on_ev, on_disc)
+                .map_err(|e| e.to_string())?;
+            Ok((cl, None))
+        })
+        .unwrap();
+
+        assert!(!unsafe { thurm_supports_pending_prompt(legacy_client) });
+        assert!(!unsafe { thurm_supports_permission_actions(legacy_client) });
+        assert!(!unsafe { thurm_supports_agent_interrupt(legacy_client) });
+
+        // Capability errors must return lowercase {"error":...} WITHOUT sending wire frames.
+        let v = unsafe { take_json(thurm_get_pending_prompt(legacy_client, 7)) };
+        assert!(v.get("error").and_then(|e| e.as_str()).is_some(), "{v}");
+
+        let v = unsafe {
+            take_json(thurm_answer_permission_with(
+                legacy_client,
+                7,
+                42,
+                c"allow_for_session".as_ptr(),
+                std::ptr::null(),
+            ))
+        };
+        assert!(v.get("error").and_then(|e| e.as_str()).is_some(), "{v}");
+
+        let v = unsafe {
+            take_json(thurm_answer_permission_with(
+                legacy_client,
+                7,
+                42,
+                c"deny_with_reason".as_ptr(),
+                c"use rg".as_ptr(),
+            ))
+        };
+        assert!(v.get("error").and_then(|e| e.as_str()).is_some(), "{v}");
+
+        let v = unsafe { take_json(thurm_interrupt_agent(legacy_client, 7)) };
+        assert!(v.get("error").and_then(|e| e.as_str()).is_some(), "{v}");
+
+        assert!(
+            legacy_reqs.lock().is_empty(),
+            "legacy capability refusals must not emit wire frames"
+        );
+
+        // Plain allow_once and deny fall back cleanly to legacy Request::AnswerPermission.
+        let v = unsafe {
+            take_json(thurm_answer_permission_with(
+                legacy_client,
+                7,
+                42,
+                c"allow_once".as_ptr(),
+                std::ptr::null(),
+            ))
+        };
+        assert_eq!(v, serde_json::json!("Ok"));
+        let v = unsafe {
+            take_json(thurm_answer_permission_with(
+                legacy_client,
+                7,
+                43,
+                c"deny".as_ptr(),
+                std::ptr::null(),
+            ))
+        };
+        assert_eq!(v, serde_json::json!("Ok"));
+        assert_eq!(
+            *legacy_reqs.lock(),
+            vec![
+                serde_json::json!({ "AnswerPermission": { "pane": 7, "prompt": 42, "allow": true } }),
+                serde_json::json!({ "AnswerPermission": { "pane": 7, "prompt": 43, "allow": false } }),
+            ]
+        );
+        unsafe { thurm_disconnect(legacy_client) };
+        legacy_server.join().unwrap();
+
+        // 3. Modern daemon with all capabilities.
+        let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+        let modern_reqs = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let modern_log = modern_reqs.clone();
+        let modern_server = std::thread::spawn(move || {
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_stream) {
+                let result = match &env.request {
+                    Request::Hello { .. } => {
+                        let mut caps: Vec<String> = thurm_proto::CAPABILITIES
+                            .iter()
+                            .copied()
+                            .map(str::to_owned)
+                            .collect();
+                        caps.push(thurm_proto::CAP_PENDING_PROMPT.to_owned());
+                        Ok(Response::Hello {
+                            version: thurm_proto::PROTOCOL_VERSION,
+                            daemon_pid: 1,
+                            restored: false,
+                            build: "modern".into(),
+                            capabilities: caps,
+                        })
+                    }
+                    Request::GetPendingPrompt { pane: 7 } => {
+                        modern_log
+                            .lock()
+                            .push(serde_json::to_value(&env.request).unwrap());
+                        Ok(Response::PendingPrompt(Some(PendingPrompt {
+                            pane: 7,
+                            prompt: 42,
+                            title: "Claude Code".into(),
+                            body: "Run tool".into(),
+                            request: Some("Bash: git status".into()),
+                        })))
+                    }
+                    Request::GetPendingPrompt { .. } => {
+                        modern_log
+                            .lock()
+                            .push(serde_json::to_value(&env.request).unwrap());
+                        Ok(Response::PendingPrompt(None))
+                    }
+                    Request::AnswerPermissionWith { .. } | Request::InterruptAgent { .. } => {
+                        modern_log
+                            .lock()
+                            .push(serde_json::to_value(&env.request).unwrap());
+                        Ok(Response::Ok)
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                if codec::write_message(
+                    &mut s_stream,
+                    &ServerMessage::Response { id: env.id, result },
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let modern_client = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            let cl = Client::from_stream(c_stream, "ffi-modern", false, &[], on_ev, on_disc)
+                .map_err(|e| e.to_string())?;
+            Ok((cl, None))
+        })
+        .unwrap();
+
+        assert!(unsafe { thurm_supports_pending_prompt(modern_client) });
+        assert!(unsafe { thurm_supports_permission_actions(modern_client) });
+        assert!(unsafe { thurm_supports_agent_interrupt(modern_client) });
+
+        let v = unsafe { take_json(thurm_get_pending_prompt(modern_client, 7)) };
+        assert_eq!(v["PendingPrompt"]["pane"], 7);
+        assert_eq!(v["PendingPrompt"]["prompt"], 42);
+        assert_eq!(v["PendingPrompt"]["request"], "Bash: git status");
+
+        let v = unsafe { take_json(thurm_get_pending_prompt(modern_client, 8)) };
+        assert_eq!(v, serde_json::json!({ "PendingPrompt": null }));
+
+        // Invalid actions & denial reasons rejected without hitting the wire.
+        let pre_len = modern_reqs.lock().len();
+        let v = unsafe {
+            take_json(thurm_answer_permission_with(
+                modern_client,
+                7,
+                42,
+                std::ptr::null(),
+                std::ptr::null(),
+            ))
+        };
+        assert!(v.get("error").is_some(), "{v}");
+        let v = unsafe {
+            take_json(thurm_answer_permission_with(
+                modern_client,
+                7,
+                42,
+                c"deny_with_reason".as_ptr(),
+                c"bad\u{0085}reason".as_ptr(),
+            ))
+        };
+        assert!(v.get("error").is_some(), "{v}");
+        let v = unsafe {
+            take_json(thurm_answer_permission_with(
+                modern_client,
+                7,
+                42,
+                c"deny_with_reason".as_ptr(),
+                std::ptr::null(),
+            ))
+        };
+        assert!(v.get("error").is_some(), "{v}");
+        assert_eq!(modern_reqs.lock().len(), pre_len);
+
+        // Valid extended actions normalize reason and emit AnswerPermissionWith.
+        let v = unsafe {
+            take_json(thurm_answer_permission_with(
+                modern_client,
+                7,
+                42,
+                c"allow_for_session".as_ptr(),
+                std::ptr::null(),
+            ))
+        };
+        assert_eq!(v, serde_json::json!("Ok"));
+        let v = unsafe {
+            take_json(thurm_answer_permission_with(
+                modern_client,
+                7,
+                42,
+                c"deny_with_reason".as_ptr(),
+                c"  use\r\nrg instead  ".as_ptr(),
+            ))
+        };
+        assert_eq!(v, serde_json::json!("Ok"));
+        let v = unsafe { take_json(thurm_interrupt_agent(modern_client, 7)) };
+        assert_eq!(v, serde_json::json!("Ok"));
+
+        let sent = modern_reqs.lock().clone();
+        assert_eq!(
+            &sent[pre_len..],
+            &[
+                serde_json::json!({
+                    "AnswerPermissionWith": {
+                        "pane": 7,
+                        "prompt": 42,
+                        "action": "AllowForSession"
+                    }
+                }),
+                serde_json::json!({
+                    "AnswerPermissionWith": {
+                        "pane": 7,
+                        "prompt": 42,
+                        "action": { "DenyWithReason": { "reason": "use rg instead" } }
+                    }
+                }),
+                serde_json::json!({ "InterruptAgent": { "pane": 7 } }),
+            ]
+        );
+        unsafe { thurm_disconnect(modern_client) };
+        modern_server.join().unwrap();
     }
 }

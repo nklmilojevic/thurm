@@ -241,6 +241,39 @@ bool thurm_close_panes_undoable(thurm_client *client, const thurm_pane_id *panes
 char *thurm_undo_close(thurm_client *client);
 
 /* ---------------------------------------------------------------------------------------
+ * Agent Permission Prompts & Interrupts.
+ * ------------------------------------------------------------------------------------- */
+
+/* Whether the connected daemon advertises the `pending-prompt` capability. */
+bool thurm_supports_pending_prompt(thurm_client *client);
+
+/* Whether the connected daemon advertises the `permission-actions` capability. */
+bool thurm_supports_permission_actions(thurm_client *client);
+
+/* Whether the connected daemon advertises the `agent-interrupt` capability. */
+bool thurm_supports_agent_interrupt(thurm_client *client);
+
+/* Fetch pending permission prompt metadata (verbatim request when available) for `pane`.
+ * Synchronous helper waiting up to 10s (non-blocking callers should use `thurm_request_async`).
+ * Returns heap-allocated JSON (`{"PendingPrompt":{...}}`, `{"PendingPrompt":null}`, or
+ * `{"error":"..."}`; free with thurm_string_free()), or NULL only on NULL client. */
+char *thurm_get_pending_prompt(thurm_client *client, thurm_pane_id pane);
+
+/* Answer `prompt` in `pane` using extended action (`action`: "allow_once" |
+ * "allow_for_session" | "deny" | "deny_with_reason"). `reason` is required for
+ * "deny_with_reason" and ignored (may be NULL) otherwise. Synchronous helper waiting up to 10s
+ * (non-blocking callers should use `thurm_request_async`). Returns heap-allocated JSON
+ * (`"Ok"` or `{"error":"..."}`; free with thurm_string_free()), or NULL only on NULL client. */
+char *thurm_answer_permission_with(thurm_client *client, thurm_pane_id pane,
+                                   uint64_t prompt, const char *action,
+                                   const char *reason);
+
+/* Interrupt a working agent in `pane`. Synchronous helper waiting up to 10s (non-blocking
+ * callers should use `thurm_request_async`). Returns heap-allocated JSON (`"Ok"` or
+ * `{"error":"..."}`; free with thurm_string_free()), or NULL only on NULL client. */
+char *thurm_interrupt_agent(thurm_client *client, thurm_pane_id pane);
+
+/* ---------------------------------------------------------------------------------------
  * Hot paths (asynchronous, no JSON).
  * ------------------------------------------------------------------------------------- */
 

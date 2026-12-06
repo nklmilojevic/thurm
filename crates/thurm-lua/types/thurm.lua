@@ -3,6 +3,21 @@
 -- for lua-language-server. Calls that wait (run a program, an action, ask the user, sleep)
 -- work in the main chunk, actions, event handlers and timers. Errors are raised.
 
+---@class thurm.PendingPrompt
+---@field pane integer
+---@field prompt integer
+---@field title string
+---@field body string
+---@field request string? Exact un-summarized tool/command request text from the agent hook, when available.
+
+---@alias thurm.PermissionAction "allow_once"|"allow_for_session"|"deny"|"deny_with_reason"
+
+---@class thurm.AnswerOptions
+---@field pane integer? Defaults to `thurm.pane` or `thurm.focused()`.
+---@field prompt integer? Defaults to the active pending prompt in `pane`.
+---@field action thurm.PermissionAction
+---@field reason string? Required when `action == "deny_with_reason"`.
+
 ---@class thurm.Pane
 ---@field id integer
 ---@field title string
@@ -68,6 +83,21 @@
 ---@field address string Where it listens: `127.0.0.1`, `::1`, `0.0.0.0`, `::`, `*` (every address, on macOS); empty when the system did not say.
 ---@field pid integer
 ---@field command string The listening process's command line.
+
+---@class thurm.PendingPrompt
+---@field pane integer
+---@field prompt integer
+---@field title string
+---@field body string
+---@field request string? Exact un-summarized tool/command request text from the agent hook, when available.
+
+---@alias thurm.PermissionAction "allow_once"|"allow_for_session"|"deny"|"deny_with_reason"
+
+---@class thurm.AnswerOptions
+---@field pane integer? Defaults to `thurm.pane` or `thurm.focused()`.
+---@field prompt integer? Defaults to the active pending prompt in `pane`.
+---@field action thurm.PermissionAction
+---@field reason string? Required when `action == "deny_with_reason"`.
 
 ---@class thurm.PanePorts
 ---@field pane integer
@@ -240,6 +270,22 @@ function thurm.close(pane) end
 
 ---@param pane integer
 function thurm.focus(pane) end
+
+--- Returns the pane's active untouched permission prompt (with verbatim `request` when available),
+--- or `nil` when none is pending.
+---@param pane integer? Defaults to `thurm.pane` or `thurm.focused()`.
+---@return thurm.PendingPrompt?
+function thurm.pending(pane) end
+
+--- Answers an agent's active permission prompt with an extended action.
+---@param opts thurm.AnswerOptions
+---@return boolean
+function thurm.answer(opts) end
+
+--- Interrupts a currently working agent in `pane` with its native interrupt key sequence.
+---@param pane integer? Defaults to `thurm.pane` or `thurm.focused()`.
+---@return boolean
+function thurm.interrupt(pane) end
 
 --- Waits until the pane's command finishes (default), or `match` (a regex) shows, it is `idle`
 --- for some seconds, its process `exit`s, or its `agent` is free. True when it came (with the
