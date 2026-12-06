@@ -320,15 +320,21 @@ impl StreamFilter {
 
     /// Whether feeding `incoming` could begin or continue a Kitty graphics APC (`\x1b_G...`).
     pub fn may_receive_kitty_apc(&self, incoming: &[u8]) -> bool {
+        if incoming.windows(3).any(|w| w == b"\x1b_G") {
+            return true;
+        }
         match self.state {
-            State::Esc => incoming.starts_with(b"_G"),
+            State::Esc
+            | State::OscEsc
+            | State::OscPassEsc
+            | State::OscPrivatePassEsc
+            | State::ApcPassEsc
+            | State::DiscardOscEsc => incoming.starts_with(b"_G"),
             State::ApcCtl => {
                 self.buf.starts_with(b"G") || (self.buf.is_empty() && incoming.starts_with(b"G"))
             }
-            State::Apc | State::ApcEsc => self.buf.starts_with(b"G"),
-            State::Ground | State::Csi | State::OscPass | State::ApcPass => {
-                incoming.windows(3).any(|w| w == b"\x1b_G")
-            }
+            State::Apc => self.buf.starts_with(b"G"),
+            State::ApcEsc => self.buf.starts_with(b"G") || incoming.starts_with(b"_G"),
             _ => false,
         }
     }
@@ -661,18 +667,13 @@ impl StreamFilter {
                         self.state = State::Esc;
                         pass_start = i;
                     } else {
-                        // ESC aborted the OSC: replay it raw and reprocess ESC + b.
+                        // ESC aborted the OSC: replay it raw and reprocess ESC + b through normal
+                        // escape handling so CSI/RIS/OSC/APC state stays in sync with libghostty-vt.
                         let mut raw = b"\x1b]".to_vec();
                         raw.append(&mut self.buf);
                         out.push(Chunk::Pass(Cow::Owned(raw)));
-                        out.push(Chunk::Pass(Cow::Owned(vec![0x1b])));
-                        self.state = State::Ground;
+                        self.state = State::Esc;
                         pass_start = i;
-                        if b == b']' || b == b'_' {
-                            // Pop the ESC we just emitted and treat this as a new sequence.
-                            out.pop();
-                            self.state = State::Esc;
-                        }
                     }
                 }
                 State::ApcCtl => {
@@ -1747,5 +1748,36 @@ mod tests {
         let (pass_split, _, other_split) = feed_parts(&[a, b]);
         assert!(!other_split);
         assert_eq!(pass_split, b"\x1b[1mafter");
+    }
+
+    #[test]
+    fn non_private_osc_abort_reprocesses_ed3_ris_and_tracks_kitty_apc_across_states() {
+        let mut f = StreamFilter::new();
+        let mut out = Vec::new();
+        f.feed(b"\x1b]133;A\x1b[3J", &mut out);
+        assert!(f.take_scrollback_cleared(), "aborted OSC followed by ED 3 must clear scrollback");
+        assert!(f.take_broke_scroll_boundary());
+
+        let mut f2 = StreamFilter::new();
+        let mut out2 = Vec::new();
+        f2.feed(b"\x1b]133;A\x1bc", &mut out2);
+        assert!(f2.take_scrollback_cleared(), "aborted OSC followed by RIS must clear scrollback");
+        assert!(f2.take_broke_scroll_boundary());
+
+        // may_receive_kitty_apc in State::Esc / State::Osc / *Esc states
+        let mut f_esc = StreamFilter::new();
+        f_esc.feed(b"\x1b", &mut Vec::new());
+        assert!(f_esc.may_receive_kitty_apc(b"[0m\x1b_Ga=T"));
+        assert!(f_esc.may_receive_kitty_apc(b"_Ga=T"));
+        assert!(!f_esc.may_receive_kitty_apc(b"[0m"));
+
+        let mut f_osc = StreamFilter::new();
+        f_osc.feed(b"\x1b]2;title", &mut Vec::new());
+        assert!(f_osc.may_receive_kitty_apc(b"\x07\x1b_Ga=T"));
+        assert!(!f_osc.may_receive_kitty_apc(b"\x07ok"));
+
+        let mut f_oscesc = StreamFilter::new();
+        f_oscesc.feed(b"\x1b]2;title\x1b", &mut Vec::new());
+        assert!(f_oscesc.may_receive_kitty_apc(b"_Ga=T"));
     }
 }

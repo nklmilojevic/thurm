@@ -3408,9 +3408,11 @@ impl Terminal {
         self.at_prompt = false;
         self.alt_screen = false;
 
-        if snap_clustered {
-            self.vt.write(b"\x1b[?2027h");
-        }
+        self.vt.write(if snap_clustered {
+            b"\x1b[?2027h"
+        } else {
+            b"\x1b[?2027l"
+        });
         self.advance(vt_bytes);
         if size_changed {
             self.vt.resize(
@@ -3464,9 +3466,11 @@ impl Terminal {
         if saved_mode_2031 {
             self.vt.write(b"\x1b[?2031h");
         }
-        if saved_mode_2027 {
-            self.vt.write(b"\x1b[?2027h");
-        }
+        self.vt.write(if saved_mode_2027 {
+            b"\x1b[?2027h"
+        } else {
+            b"\x1b[?2027l"
+        });
         if saved_mode_2026 {
             self.vt.write(b"\x1b[?2026h");
         }
@@ -4155,14 +4159,35 @@ fn byte_offset_of_column(text: &str, col: usize, clustered: bool) -> usize {
             k += n;
         }
         match chars.next() {
-            // Skip a CSI sequence.
-            Some(_) => {
-                for (_, d) in chars.by_ref() {
-                    if d.is_ascii_alphabetic() {
-                        break;
+            Some(_) => match chars.peek().copied() {
+                Some((_, ']')) => {
+                    // Skip OSC (`ESC ] ... BEL` or `ESC ] ... ESC \`).
+                    chars.next();
+                    while let Some((_, d)) = chars.next() {
+                        if d == '\x07' {
+                            break;
+                        }
+                        if d == '\x1b' && chars.peek().is_some_and(|&(_, n)| n == '\\') {
+                            chars.next();
+                            break;
+                        }
                     }
                 }
-            }
+                Some((_, '[')) => {
+                    // Skip CSI (`ESC [ <params/intermediates> <0x40..=0x7e>`).
+                    chars.next();
+                    for (_, d) in chars.by_ref() {
+                        if ('\x40'..='\x7e').contains(&d) {
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    // Other 2-byte ESC sequence.
+                    chars.next();
+                }
+                None => return text.len(),
+            },
             None => return text.len(),
         }
     }

@@ -3692,8 +3692,97 @@ fn stream_filter_detects_ed3_ris_and_split_kitty_apc() {
     assert!(t.may_receive_kitty_apc(b"abc\x1b_Ga=T"));
     t.advance(b"\x1b");
     assert!(!t.may_receive_kitty_apc(b"[31mred"));
+    assert!(t.may_receive_kitty_apc(b"[0m\x1b_Ga=T"));
     assert!(t.may_receive_kitty_apc(b"_Ga=T"));
     t.advance(b"_");
     assert!(t.may_receive_kitty_apc(b"Ga=T,f=24;"));
     assert!(!t.may_receive_kitty_apc(b"other"));
+
+    let mut t2 = term(40, 5);
+    t2.advance(b"\x1b]2;title");
+    assert!(t2.may_receive_kitty_apc(b"\x07\x1b_Ga=T"));
+}
+
+#[test]
+fn osc133_and_osc8_hyperlinks_coexist_across_attach_and_scrollback_suspend() {
+    let mut t = term(80, 6);
+    let mut reference = term(80, 6);
+
+    let mut data = String::new();
+    for i in 0..25 {
+        // Row with BOTH OSC 8 hyperlink at col 0 AND mid-row OSC 8 hyperlink mixed with OSC 133 A/B/C.
+        data.push_str(&format!(
+            "\x1b]133;A\x07\x1b]8;;https://prompt.example/{i}\x07$ \x1b]8;;\x07\x1b]133;B\x07open \x1b]8;;file:///tmp/path-{i}\x07link-{i}\x1b]8;;\x07\r\n\x1b]133;C\x07out-{i}\r\n"
+        ));
+    }
+    data.push_str(
+        "\x1b]133;A\x07\x1b]8;;https://prompt.example/cur\x07$ \x1b]8;;\x07\x1b]133;B\x07cur \x1b]8;;file:///tmp/cur\x07curlink\x1b]8;;\x07",
+    );
+
+    t.advance(data.as_bytes());
+    reference.advance(data.as_bytes());
+
+    // 1. AttachSnapshot replay preserves screen text (no leaked URL fragments) and links.
+    let attach_bytes = t.capture_attach_snapshot().serialize();
+    let mut attach_copy = term(80, 6);
+    attach_copy.replay(&attach_bytes);
+    assert_eq!(
+        attach_copy.capture(&CaptureOpts {
+            lines: None,
+            scrollback: true,
+            ansi: false,
+        }),
+        reference.capture(&CaptureOpts {
+            lines: None,
+            scrollback: true,
+            ansi: false,
+        })
+    );
+
+    // 2. ScrollbackSnapshot suspend & restore preserves text, OSC 8 links, and OSC 133 marks cleanly.
+    let snap = t.capture_scrollback_snapshot(16).expect("should capture");
+    let serialized = snap.serialize();
+    t.discard_scrollback();
+    t.restore_scrollback(&serialized).unwrap();
+
+    let restored_plain = t.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    let expected_plain = reference.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    assert_eq!(restored_plain, expected_plain);
+    assert!(!restored_plain.contains("thurm=replay"));
+    assert!(!restored_plain.contains("https://"));
+    assert!(!restored_plain.contains("file:///tmp/"));
+
+    // Verify restored scrollback retains both OSC 8 links AND OSC 133 prompt/input/output semantics.
+    let history = t.scrollback_rows() as i32;
+    let mut saw_prompt_link = false;
+    let mut saw_mid_link = false;
+    let mut saw_input_sem = false;
+    for line in -history..0 {
+        let row = t.read_row(line);
+        for (col, c) in row.cells.iter().enumerate() {
+            if c.link.as_deref() == Some("https://prompt.example/0") {
+                saw_prompt_link = true;
+            }
+            if c.link.as_deref() == Some("file:///tmp/path-0") {
+                saw_mid_link = true;
+                if let Some(r0) = t.row_ref(line) {
+                    let s = vt::cell_semantic(&GridRef { x: col as u16, ..r0 });
+                    if s == vt::Semantic::INPUT {
+                        saw_input_sem = true;
+                    }
+                }
+            }
+        }
+    }
+    assert!(saw_prompt_link, "col-0 prompt OSC 8 link missing");
+    assert!(saw_mid_link, "mid-row OSC 8 link missing");
+    assert!(saw_input_sem, "OSC 133 INPUT semantic on mid-row link missing");
 }
