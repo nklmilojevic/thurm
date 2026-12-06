@@ -1118,7 +1118,7 @@ impl AgentStream {
                             let mut attachments = Vec::new();
                             let v2_clean = extract_user_prompt_images(
                                 &clean,
-                                effective_cwd,
+                                cwd,
                                 &mut self.media_store,
                                 &mut attachments,
                             );
@@ -1152,7 +1152,7 @@ impl AgentStream {
                                         }
                                         let v2_clean = extract_user_prompt_images(
                                             &clean,
-                                            effective_cwd,
+                                            cwd,
                                             &mut self.media_store,
                                             &mut attachments,
                                         );
@@ -1173,7 +1173,7 @@ impl AgentStream {
                                 "image" => {
                                     if let Some(media) = extract_media_from_block(
                                         block,
-                                        effective_cwd,
+                                        cwd,
                                         Some(origin),
                                         &mut self.media_store,
                                     ) {
@@ -1198,7 +1198,7 @@ impl AgentStream {
                                                 Some("image" | "file")
                                             ) && let Some(media) = extract_media_from_block(
                                                 rb,
-                                                effective_cwd,
+                                                cwd,
                                                 Some(origin),
                                                 &mut self.media_store,
                                             ) {
@@ -1290,7 +1290,7 @@ impl AgentStream {
                                     }
                                     extract_markdown_images(
                                         &text,
-                                        effective_cwd,
+                                        cwd,
                                         &mut self.media_store,
                                         &mut attachments,
                                     );
@@ -1310,7 +1310,7 @@ impl AgentStream {
                         "image" => {
                             if let Some(media) = extract_media_from_block(
                                 block,
-                                effective_cwd,
+                                cwd,
                                 Some(origin),
                                 &mut self.media_store,
                             ) {
@@ -3521,6 +3521,14 @@ fn extract_media_from_block(
 
 /// Collects inline base64 images from a single JSON value (for off-lock JSONL re-hydration).
 fn collect_inline_images_in_value(val: &Value, target_id: &str) -> Option<(&'static str, Vec<u8>)> {
+    collect_inline_images_in_value_depth(val, target_id, 0)
+}
+
+fn collect_inline_images_in_value_depth(
+    val: &Value,
+    target_id: &str,
+    depth: u8,
+) -> Option<(&'static str, Vec<u8>)> {
     match val {
         Value::Object(map) => {
             if let Some(data_str) = map.get("data").and_then(Value::as_str) {
@@ -3553,7 +3561,7 @@ fn collect_inline_images_in_value(val: &Value, target_id: &str) -> Option<(&'sta
                 }
             }
             for child in map.values() {
-                if let Some(found) = collect_inline_images_in_value(child, target_id) {
+                if let Some(found) = collect_inline_images_in_value_depth(child, target_id, depth) {
                     return Some(found);
                 }
             }
@@ -3561,9 +3569,18 @@ fn collect_inline_images_in_value(val: &Value, target_id: &str) -> Option<(&'sta
         }
         Value::Array(items) => {
             for child in items {
-                if let Some(found) = collect_inline_images_in_value(child, target_id) {
+                if let Some(found) = collect_inline_images_in_value_depth(child, target_id, depth) {
                     return Some(found);
                 }
+            }
+            None
+        }
+        Value::String(s) if depth < 4 => {
+            let trimmed = s.trim();
+            if (trimmed.starts_with('[') || trimmed.starts_with('{'))
+                && let Ok(parsed) = serde_json::from_str::<Value>(trimmed)
+            {
+                return collect_inline_images_in_value_depth(&parsed, target_id, depth + 1);
             }
             None
         }
@@ -3571,16 +3588,130 @@ fn collect_inline_images_in_value(val: &Value, target_id: &str) -> Option<(&'sta
     }
 }
 
-fn unquote_path_token(raw: &str) -> &str {
+fn unescape_posix_shell_word(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(next) = chars.next()
+        {
+            if matches!(
+                next,
+                ' ' | '\t'
+                    | '\\'
+                    | '\''
+                    | '"'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | '&'
+                    | '|'
+                    | ';'
+                    | '$'
+                    | '`'
+                    | '*'
+                    | '?'
+                    | '!'
+                    | '#'
+                    | '~'
+                    | '='
+                    | ','
+            ) {
+                out.push(next);
+            } else {
+                out.push('\\');
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn unescape_double_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\'
+            && let Some(next) = chars.next()
+        {
+            if matches!(next, '\\' | '"' | '$' | '`') {
+                out.push(next);
+            } else {
+                out.push('\\');
+                out.push(next);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn unquote_path_token(raw: &str) -> String {
     let s = raw.trim();
     let s = s.strip_prefix('@').unwrap_or(s);
-    if ((s.starts_with('"') && s.ends_with('"')) || (s.starts_with('\'') && s.ends_with('\'')))
-        && s.len() >= 2
-    {
-        &s[1..s.len() - 1]
+    if s.starts_with('\'') && s.ends_with('\'') && s.len() >= 2 {
+        s[1..s.len() - 1].to_owned()
+    } else if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+        unescape_double_quoted(&s[1..s.len() - 1])
     } else {
-        s
+        unescape_posix_shell_word(s)
     }
+}
+
+fn split_shell_whitespace(line: &str) -> Vec<&str> {
+    let bytes = line.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let start = i;
+        let mut quote: Option<u8> = None;
+        while i < bytes.len() {
+            let b = bytes[i];
+            match quote {
+                Some(q) => {
+                    if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b == q {
+                        quote = None;
+                    }
+                    i += 1;
+                }
+                None => {
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if b == b'"' || b == b'\'' {
+                        quote = Some(b);
+                        i += 1;
+                        continue;
+                    }
+                    if b.is_ascii_whitespace() {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
+        }
+        out.push(&line[start..i]);
+    }
+    out
 }
 
 fn is_candidate_path_token(tok: &str) -> bool {
@@ -3609,8 +3740,8 @@ fn try_extract_standalone_line_images(
         .and_then(|s| s.strip_suffix(']'))
     {
         let cand = unquote_path_token(inner);
-        if is_candidate_path_token(cand)
-            && let Some((resolved, mime, _fname)) = resolve_local_image_path(cand, cwd)
+        if is_candidate_path_token(&cand)
+            && let Some((resolved, mime, _fname)) = resolve_local_image_path(&cand, cwd)
         {
             push_unique_media_ref(
                 out,
@@ -3620,10 +3751,10 @@ fn try_extract_standalone_line_images(
         }
     }
 
-    // Whole line (possibly quoted or `@`-prefixed) is one path (allows spaces inside quotes or unquoted standalone line).
+    // Whole line (possibly quoted, `@`-prefixed, or shell-escaped) is one path.
     let whole = unquote_path_token(trimmed);
-    if is_candidate_path_token(whole)
-        && let Some((resolved, mime, _fname)) = resolve_local_image_path(whole, cwd)
+    if is_candidate_path_token(&whole)
+        && let Some((resolved, mime, _fname)) = resolve_local_image_path(&whole, cwd)
     {
         push_unique_media_ref(
             out,
@@ -3632,18 +3763,18 @@ fn try_extract_standalone_line_images(
         return true;
     }
 
-    // Multiple whitespace-separated paths on a standalone line.
-    let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+    // Multiple whitespace-separated paths on a standalone line (respecting shell escapes/quotes).
+    let tokens = split_shell_whitespace(trimmed);
     if tokens.is_empty() {
         return false;
     }
     let mut parsed = Vec::with_capacity(tokens.len());
     for raw_tok in tokens {
         let tok = unquote_path_token(raw_tok.trim_end_matches(','));
-        if !is_candidate_path_token(tok) {
+        if !is_candidate_path_token(&tok) {
             return false;
         }
-        let Some(res) = resolve_local_image_path(tok, cwd) else {
+        let Some(res) = resolve_local_image_path(&tok, cwd) else {
             return false;
         };
         parsed.push(res);
@@ -3670,9 +3801,9 @@ fn scan_prose_line_images(
         if bytes[i] == b'"' || bytes[i] == b'\'' {
             let quote = bytes[i];
             if let Some(end_rel) = line[i + 1..].find(quote as char) {
-                let inner = &line[i + 1..i + 1 + end_rel];
-                if is_candidate_path_token(inner)
-                    && let Some((resolved, mime, _fname)) = resolve_local_image_path(inner, cwd)
+                let inner = unescape_double_quoted(&line[i + 1..i + 1 + end_rel]);
+                if is_candidate_path_token(&inner)
+                    && let Some((resolved, mime, _fname)) = resolve_local_image_path(&inner, cwd)
                 {
                     push_unique_media_ref(
                         out,
@@ -3686,12 +3817,13 @@ fn scan_prose_line_images(
         i += 1;
     }
 
-    // 2. Scan whitespace tokens (stripping trailing sentence punctuation).
-    for raw_tok in line.split_whitespace() {
+    // 2. Scan shell-whitespace tokens (preserving `\ ` and stripping trailing sentence punctuation).
+    for raw_tok in split_shell_whitespace(line) {
         let stripped = raw_tok
             .trim_start_matches(['(', '[', '<', '@'])
-            .trim_end_matches([')', ']', '>', ',', '.', ';', ':']);
+            .trim_end_matches([',', '.', ';', ':']);
         let tok = unquote_path_token(stripped);
+        let tok = tok.trim_end_matches([')', ']', '>']);
         if is_candidate_path_token(tok)
             && let Some((resolved, mime, _fname)) = resolve_local_image_path(tok, cwd)
         {
@@ -3743,8 +3875,8 @@ fn extract_agy_uploaded_media_paths(
             for line in block.lines() {
                 let cleaned = line.trim().trim_start_matches(['-', '*']).trim();
                 let cand = unquote_path_token(cleaned);
-                if is_candidate_path_token(cand)
-                    && let Some((resolved, mime, _fname)) = resolve_local_image_path(cand, cwd)
+                if is_candidate_path_token(&cand)
+                    && let Some((resolved, mime, _fname)) = resolve_local_image_path(&cand, cwd)
                 {
                     push_unique_media_ref(
                         out,
@@ -4088,7 +4220,9 @@ pub(crate) fn read_path_media(
     let mut trusted_roots = Vec::new();
     for raw in raw_candidates {
         if let Some(norm_raw) = lexical_normalize_path(&raw)
+            && norm_raw.parent().is_some()
             && let Ok(canon) = std::fs::canonicalize(&norm_raw)
+            && canon.parent().is_some()
         {
             trusted_roots.push((norm_raw, canon));
         }
@@ -5488,5 +5622,142 @@ mod tests {
         ));
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rehydrate_inline_media_finds_codex_json_stringified_output_images() {
+        use base64::Engine;
+        let dir = std::env::temp_dir().join(format!("thurm-rehyd-cxstr-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut big1 = minimal_png_2x3();
+        big1.resize(17 * 1024 * 1024, 0x41);
+        let mut big2 = minimal_png_2x3();
+        big2.resize(17 * 1024 * 1024, 0x42);
+        let b1 = base64::engine::general_purpose::STANDARD.encode(&big1);
+        let b2 = base64::engine::general_purpose::STANDARD.encode(&big2);
+        let id1 = sha256_hex(&big1);
+
+        let path = dir.join("codex-rehyd.jsonl");
+        let encoded_output = serde_json::json!([
+            {"type": "input_text", "text": "captured"},
+            {"type": "input_image", "image_url": format!("data:image/png;base64,{b1}")}
+        ])
+        .to_string();
+        append(
+            &path,
+            &format!(
+                "{}\n{}\n",
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "custom_tool_call_output",
+                        "call_id": "c1",
+                        "output": encoded_output
+                    }
+                }),
+                serde_json::json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "message",
+                        "role": "user",
+                        "content": [{"type": "input_image", "image_url": format!("data:image/png;base64,{b2}")}]
+                    }
+                }),
+            ),
+        );
+
+        let mut stream = AgentStream::new();
+        let _ = stream.sync_v2(
+            1,
+            Some(TranscriptSource {
+                agent_kind: "codex".into(),
+                session_id: Some("cx-rehyd".into()),
+                path: path.clone(),
+            }),
+            None,
+        );
+
+        // id1 was evicted from inline_blobs by the 32 MiB budget; InlineOrigin must still rehydrate it.
+        assert!(stream.media_store.read_inline_chunk(&id1, 0, 16).is_none());
+        let origin = stream.media_store.lookup_inline_origin(&id1).expect("origin recorded");
+        let (mime, bytes) = rehydrate_inline_media(&origin, &id1)
+            .expect("rehydrate_inline_media must parse JSON-stringified Codex output arrays");
+        assert_eq!(mime, "image/png");
+        assert_eq!(bytes, big1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_user_prompt_images_unescapes_shell_escaped_space_paths() {
+        let dir = std::env::temp_dir().join(format!("thurm-escaped-space-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let spaced_dir = dir.join("dir with spaces");
+        std::fs::create_dir_all(&spaced_dir).unwrap();
+
+        let png = minimal_png_2x3();
+        let img = spaced_dir.join("shot 1.png");
+        std::fs::write(&img, &png).unwrap();
+
+        let escaped = format!(
+            "{}/shot\\ 1.png",
+            spaced_dir.to_string_lossy().replace(' ', "\\ ")
+        );
+        let jsonl = dir.join("claude.jsonl");
+        append(
+            &jsonl,
+            &format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "user",
+                    "isSidechain": false,
+                    "message": {
+                        "role": "user",
+                        "content": format!("{escaped}\nInspect this screenshot")
+                    }
+                })
+            ),
+        );
+
+        let mut stream = AgentStream::new();
+        let delta = stream
+            .sync_v2(
+                1,
+                Some(TranscriptSource {
+                    agent_kind: "claude".into(),
+                    session_id: Some("sp".into()),
+                    path: jsonl,
+                }),
+                dir.to_str(),
+            )
+            .expect("delta");
+        assert_eq!(delta.items[0].attachments.len(), 1);
+        let id = media_ref_id(&delta.items[0].attachments[0]);
+        let entry = stream.media_store.lookup_path(id).expect("path entry");
+        let chunk = read_path_media(entry, id, 0, 1024, &[])
+            .expect("shell-escaped path with spaces must resolve and read cleanly");
+        assert_eq!(chunk.data, png);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_path_media_rejects_root_cwd_trusted_root_bypass() {
+        let entry = PathMediaEntry {
+            resolved_path: PathBuf::from("/etc/hosts.png"),
+            cwd: Some("/".into()),
+            mime: Some("image/png".into()),
+        };
+        let id = sha256_path_id(&entry.resolved_path, Some("/"));
+        let err = read_path_media(&entry, &id, 0, 1024, &[])
+            .expect_err("cwd='/' must never be accepted as a trusted root");
+        assert!(
+            err.contains("outside trusted roots"),
+            "expected trusted-roots rejection before filesystem open, got: {err}"
+        );
     }
 }
