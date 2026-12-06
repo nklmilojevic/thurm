@@ -588,7 +588,11 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         smoothResizeStart = 0
         renderer.clearResizeTransition()
         pendingFallbackTab = nil
-        clearCopyModeUI()
+        if isInCopyMode {
+            exitCopyModeSession()
+        } else {
+            clearCopyModeUI()
+        }
         closeCompletion()
         if smoothScroll.active {
             smoothScroll.reset()

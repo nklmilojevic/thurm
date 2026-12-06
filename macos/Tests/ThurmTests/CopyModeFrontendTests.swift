@@ -334,11 +334,13 @@ final class CopyModeFrontendTests: XCTestCase {
         view.applyCopyModeKeyResult(CopyModeKeyResult(outcome: .handled, snapshot: nil))
         XCTAssertFalse(view.isInCopyMode)
 
-        // Going offline clears Copy Mode cleanly.
+        // Going offline exits both UI and core Copy Mode cleanly.
         view.enterCopyMode(nil)
         XCTAssertTrue(view.isInCopyMode)
+        XCTAssertNotNil(activeCoreState)
         view.setOffline("Reconnecting")
         XCTAssertFalse(view.isInCopyMode)
+        XCTAssertNil(activeCoreState)
         view.setOffline(nil)
 
         // Re-enter and simulate external core exit (e.g. alt-screen transition).
@@ -381,12 +383,13 @@ final class CopyModeFrontendTests: XCTestCase {
                 findPending = false
                 return CopyModeKeyResult(outcome: .handled, snapshot: CopyModeState(pending: .none))
             }
-            return CopyModeKeyResult(outcome: .handled, snapshot: CopyModeState(pending: .none))
+            return CopyModeKeyResult(outcome: .exit)
         }
         view.applyCopyModeKeyResult(CopyModeKeyResult(outcome: .handled, snapshot: CopyModeState(pending: .f)))
         let beforeMultiChar = copyModeKeys.count
         view.dispatchCopyModeTextInput("xy")
         XCTAssertEqual(copyModeKeys.count, beforeMultiChar + 1, "Trailing chars after char-find completion must not run as Vim commands")
+        XCTAssertTrue(view.isInCopyMode)
 
         // Named keys (e.g. Backspace) while IME marked text is active in search route to interpretKeyEvents instead of deleting from search query directly.
         view.applyCopyModeKeyResult(CopyModeKeyResult(outcome: .handled, snapshot: CopyModeState(pending: .searchForward, searchQuery: "ab", searchForward: true)))
@@ -394,10 +397,9 @@ final class CopyModeFrontendTests: XCTestCase {
         let backspaceEv = try makeKeyEvent(characters: "\u{7f}", ignoringModifiers: "\u{7f}", keyCode: 0x33)
         let beforeMarkedBackspace = copyModeKeys.count
         view.keyDown(with: backspaceEv)
-        // Even if headless interpretKeyEvents ends marked text without calling keyCommandIssued, it must not leak to PTY.
+        XCTAssertEqual(copyModeKeys.count, beforeMarkedBackspace, "Backspace while IME marked text is active must go to IME, not directly to Copy Mode")
         XCTAssertTrue(ptyKeys.isEmpty)
         XCTAssertTrue(ptyInputs.isEmpty)
-        _ = beforeMarkedBackspace
         view.clearCopyModeUI()
         XCTAssertFalse(view.hasMarkedText())
 
@@ -405,9 +407,22 @@ final class CopyModeFrontendTests: XCTestCase {
         view.transientCopyPulseSpans = [CopyPulseSpan(row: 0, startCol: 0, endCol: 2)]
         view.copy(nil)
         XCTAssertTrue(view.transientCopyPulseSpans.isEmpty)
+
+        // Detaching while in Copy Mode exits both UI and core Copy Mode.
+        view.enterCopyMode(nil)
+        XCTAssertTrue(view.isInCopyMode)
+        XCTAssertNotNil(activeCoreState)
+        view.detach()
+        XCTAssertFalse(view.isInCopyMode)
+        XCTAssertNil(activeCoreState)
     }
 
     func testCopyModeOverlayAdaptsToZoomAndFloatingHeaders() throws {
+        let cfg = SessionManager.shared.config
+        let prevPaneHeaders = cfg.paneHeaders
+        cfg.paneHeaders = true
+        defer { cfg.paneHeaders = prevPaneHeaders }
+
         let p1 = PaneKey.local(1)
         let p2 = PaneKey.local(2)
         let p3 = PaneKey.local(3)
@@ -425,16 +440,14 @@ final class CopyModeFrontendTests: XCTestCase {
 
         // Multi-pane with headers: plain COPY mode lives in PaneHeader, no duplicate bottom pill.
         v1.enterCopyMode(nil)
-        if content.showsHeaders {
-            XCTAssertNil(v1.copyModePill)
-        }
+        XCTAssertTrue(content.showsHeaders)
+        XCTAssertNil(v1.copyModePill)
 
         // Zooming hides tiled headers (`showsHeaders == false`): bottom pill appears with "COPY"!
         content.zoomedPane = p1
         content.layoutPanes()
-        if !content.showsHeaders {
-            XCTAssertNotNil(v1.copyModePill)
-        }
+        XCTAssertFalse(content.showsHeaders)
+        XCTAssertNotNil(v1.copyModePill)
 
         // Floating pane ALWAYS has a header even when zoomed/headerless: no duplicate bottom pill!
         v3.enterCopyMode(nil)

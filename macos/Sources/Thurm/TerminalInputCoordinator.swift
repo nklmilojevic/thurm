@@ -268,7 +268,9 @@ extension TerminalView {
     func exitCopyModeSession() {
         _ = copyModeExitForTesting?(pane) ?? Core.shared.exitCopyMode(pane)
         clearCopyModeUI()
-        needsRender = true
+        if !isDetached {
+            needsRender = true
+        }
     }
 
     func clearCopyModeUI() {

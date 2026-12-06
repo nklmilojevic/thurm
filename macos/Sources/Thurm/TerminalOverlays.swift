@@ -227,7 +227,11 @@ extension TerminalView {
             offlineOverlay = nil
             return
         }
-        clearCopyModeUI()
+        if isInCopyMode {
+            exitCopyModeSession()
+        } else {
+            clearCopyModeUI()
+        }
         let overlay = offlineOverlay ?? OfflineOverlay()
         overlay.message = message
         if overlay.superview !== self {
