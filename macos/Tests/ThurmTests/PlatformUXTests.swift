@@ -4,6 +4,11 @@ import XCTest
 
 @MainActor
 final class PlatformUXTests: XCTestCase {
+    override func setUp() {
+        super.setUp()
+        _ = NSApplication.shared
+    }
+
     // MARK: - AppConfig & SettingsModel
 
     func testAppConfigDecodesNewPlatformSettings() {

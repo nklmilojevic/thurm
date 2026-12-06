@@ -415,6 +415,14 @@ final class Updater: NSObject, SPUUpdaterDelegate, @preconcurrency SPUStandardUs
         stopQuietRelaunchTimer()
     }
 
+    func updater(_ updater: SPUUpdater, didAbortWithError error: Error) {
+        isRelaunchingForUpdate = false
+    }
+
+    func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
+        isRelaunchingForUpdate = false
+    }
+
     // MARK: SPUStandardUserDriverDelegate
 
     var supportsGentleScheduledUpdateReminders: Bool { true }
