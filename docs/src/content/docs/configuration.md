@@ -148,6 +148,7 @@ the defaults alone.
 | `forward_port` | Shell > Forward Port… |
 | `close_pane` | Shell > Close Pane |
 | `close_tab` | Shell > Close Tab |
+| `undo_close` | Shell > Undo Close |
 | `copy` | Edit > Copy |
 | `enter_copy_mode` | Edit > Enter Copy Mode |
 | `paste` | Edit > Paste |

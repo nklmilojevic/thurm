@@ -310,6 +310,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         SessionManager.shared.newTab(from: SessionManager.shared.currentController)
     }
 
+    @objc func undoClose(_ sender: Any?) {
+        SessionManager.shared.undoClose()
+    }
+
     @objc func openConfig(_ sender: Any?) {
         SessionManager.shared.openConfigFile()
     }
@@ -464,6 +468,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     // MARK: NSMenuItemValidation
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(undoClose(_:)) {
+            return SessionManager.shared.canAttemptUndoClose
+        }
         if menuItem.action == #selector(toggleSecureInput(_:)) {
             menuItem.state = SecureInput.shared.globalEnabled ? .on : .off
         }

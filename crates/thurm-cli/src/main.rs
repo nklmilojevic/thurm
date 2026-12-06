@@ -474,8 +474,27 @@ enum Cmd {
         #[arg(short, long)]
         pane: Option<PaneId>,
     },
-    /// Close (kill) a pane.
-    Close { pane: Option<PaneId> },
+    /// Close (kill) one or more panes.
+    Close {
+        /// Pane ID(s) to close (defaults to $THURM_PANE_ID).
+        #[arg(value_name = "PANE")]
+        panes: Vec<PaneId>,
+        /// Target pane ID(s) (useful with `--undoable`).
+        #[arg(short, long = "pane", value_name = "PANE")]
+        pane_flag: Vec<PaneId>,
+        /// Keep pane(s) quarantined for SECS seconds (1-600, default 120) for `thurm undo-close`.
+        /// Pass an explicit duration as `--undoable=SECS` so positional pane IDs are never misparsed.
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "120",
+            value_name = "SECS"
+        )]
+        undoable: Option<u32>,
+    },
+    /// Restore the most recently undoably closed pane or pane group.
+    UndoClose,
     /// Set the tab title of a pane (empty to reset).
     Title {
         #[arg(short, long)]
@@ -2506,9 +2525,37 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
             let pane = current_pane(pane)?;
             c.request(Request::Ui(UiCommand::Equalize { pane }))?;
         }
-        Cmd::Close { pane } => {
-            let pane = current_pane(pane)?;
-            c.request(Request::ClosePane { pane })?;
+        Cmd::Close {
+            panes,
+            pane_flag,
+            undoable,
+        } => {
+            let targets = resolve_close_panes(panes, pane_flag)?;
+            let supports_undo = c.has_capability(thurm_proto::CAP_UNDO_CLOSE);
+            for req in build_close_requests(&targets, undoable, supports_undo)? {
+                c.request(req)?;
+            }
+        }
+        Cmd::UndoClose => {
+            if !c.has_capability(thurm_proto::CAP_UNDO_CLOSE) {
+                return Err(
+                    "daemon does not support undo-close (missing undo_close capability)".into(),
+                );
+            }
+            match c.request(Request::UndoClose)? {
+                Response::UndoRestored { panes } => {
+                    if json {
+                        println!("{}", serde_json::to_string_pretty(&panes_json(&panes))?);
+                    } else {
+                        for p in &panes {
+                            println!("{}", p.id);
+                        }
+                    }
+                }
+                other => {
+                    return Err(format!("unexpected response {other:?}").into());
+                }
+            }
         }
         Cmd::Title { pane, title } => {
             let pane = current_pane(pane)?;
@@ -2775,6 +2822,74 @@ fn pane_json(p: &PaneInfo) -> serde_json::Value {
         "restored": p.restored,
         "programs": p.programs,
     })
+}
+
+fn resolve_close_panes(
+    panes: Vec<PaneId>,
+    pane_flags: Vec<PaneId>,
+) -> Result<Vec<PaneId>, String> {
+    let mut targets = pane_flags;
+    targets.extend(panes);
+    if targets.is_empty() {
+        targets.push(current_pane(None)?);
+    }
+    Ok(targets)
+}
+
+fn validate_undoable_secs(secs: u32) -> Result<u32, String> {
+    if secs == 0 || secs > thurm_proto::MAX_UNDOABLE_FOR_SECS {
+        return Err(format!(
+            "--undoable seconds ({secs}) must be between 1 and {}",
+            thurm_proto::MAX_UNDOABLE_FOR_SECS
+        ));
+    }
+    Ok(secs)
+}
+
+fn build_close_requests(
+    panes: &[PaneId],
+    undoable_secs: Option<u32>,
+    supports_undo: bool,
+) -> Result<Vec<Request>, String> {
+    if panes.is_empty() {
+        return Err("no pane specified".into());
+    }
+    let Some(secs) = undoable_secs else {
+        return Ok(panes
+            .iter()
+            .copied()
+            .map(|pane| Request::ClosePane { pane })
+            .collect());
+    };
+    let secs = validate_undoable_secs(secs)?;
+    if !supports_undo {
+        return Err(
+            "daemon does not support undoable close (missing undo_close capability)".into(),
+        );
+    }
+    if panes.len() > thurm_proto::MAX_UNDO_GROUP_PANES {
+        return Err(format!(
+            "too many panes for undoable close ({} > {})",
+            panes.len(),
+            thurm_proto::MAX_UNDO_GROUP_PANES
+        ));
+    }
+    if panes.len() == 1 {
+        return Ok(vec![Request::ClosePaneUndoable {
+            pane: panes[0],
+            undoable_for_secs: secs,
+        }]);
+    }
+    let mut seen = std::collections::HashSet::with_capacity(panes.len());
+    for &id in panes {
+        if !seen.insert(id) {
+            return Err(format!("duplicate pane id: {id}"));
+        }
+    }
+    Ok(vec![Request::ClosePanesUndoable {
+        panes: panes.to_vec(),
+        undoable_for_secs: secs,
+    }])
 }
 
 fn panes_json(panes: &[PaneInfo]) -> serde_json::Value {
@@ -3342,5 +3457,121 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn close_undoable_and_undo_close_parse_and_validate() {
+        // Plain `close` keeps default behavior (undoable == None).
+        let c = Cli::try_parse_from(["thurm", "close", "7"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Close {
+                panes,
+                pane_flag,
+                undoable: None,
+            } if panes == [7] && pane_flag.is_empty()
+        ));
+
+        // `--undoable` without a value defaults to 120s.
+        let c = Cli::try_parse_from(["thurm", "close", "--undoable"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Close {
+                panes,
+                pane_flag,
+                undoable: Some(120),
+            } if panes.is_empty() && pane_flag.is_empty()
+        ));
+
+        // `require_equals = true` guarantees `--undoable 5` closes pane 5 (with 120s TTL)
+        // instead of consuming `5` as SECS and silently killing $THURM_PANE_ID.
+        let c = Cli::try_parse_from(["thurm", "close", "--undoable", "5"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Close {
+                panes,
+                pane_flag,
+                undoable: Some(120),
+            } if panes == [5] && pane_flag.is_empty()
+        ));
+
+        let c = Cli::try_parse_from(["thurm", "close", "--undoable", "5", "6"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Close {
+                panes,
+                pane_flag,
+                undoable: Some(120),
+            } if panes == [5, 6] && pane_flag.is_empty()
+        ));
+
+        let c = Cli::try_parse_from(["thurm", "close", "--undoable=60", "5"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Close {
+                panes,
+                pane_flag,
+                undoable: Some(60),
+            } if panes == [5] && pane_flag.is_empty()
+        ));
+
+        let c = Cli::try_parse_from(["thurm", "close", "--undoable=45", "9", "10"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Close {
+                panes,
+                pane_flag,
+                undoable: Some(45),
+            } if panes == [9, 10] && pane_flag.is_empty()
+        ));
+
+        // `undo-close` respects `--remote` and `--json`.
+        let c = Cli::try_parse_from(["thurm", "--remote", "devbox", "--json", "undo-close"])
+            .unwrap();
+        assert_eq!(c.remote.as_deref(), Some("devbox"));
+        assert!(c.json);
+        assert!(matches!(c.cmd, Cmd::UndoClose));
+
+        // Request builder validation & single vs group dispatch.
+        assert!(validate_undoable_secs(0).is_err());
+        assert!(validate_undoable_secs(thurm_proto::MAX_UNDOABLE_FOR_SECS + 1).is_err());
+        assert_eq!(validate_undoable_secs(1).unwrap(), 1);
+        assert_eq!(
+            validate_undoable_secs(thurm_proto::MAX_UNDOABLE_FOR_SECS).unwrap(),
+            thurm_proto::MAX_UNDOABLE_FOR_SECS
+        );
+
+        assert!(build_close_requests(&[7], Some(0), true).is_err());
+        assert!(
+            build_close_requests(&[7], Some(thurm_proto::MAX_UNDOABLE_FOR_SECS + 1), true).is_err()
+        );
+        assert!(build_close_requests(&[7], Some(120), false).is_err());
+        assert!(matches!(
+            build_close_requests(&[7], None, false).unwrap().as_slice(),
+            [Request::ClosePane { pane: 7 }]
+        ));
+        assert!(matches!(
+            build_close_requests(&[7], Some(60), true)
+                .unwrap()
+                .as_slice(),
+            [Request::ClosePaneUndoable {
+                pane: 7,
+                undoable_for_secs: 60
+            }]
+        ));
+        assert!(matches!(
+            build_close_requests(&[7, 8], Some(90), true)
+                .unwrap()
+                .as_slice(),
+            [Request::ClosePanesUndoable {
+                panes,
+                undoable_for_secs: 90
+            }] if panes == &[7, 8]
+        ));
+        assert!(build_close_requests(&[7, 7], Some(90), true).is_err());
+        let too_many: Vec<PaneId> = (1..=(thurm_proto::MAX_UNDO_GROUP_PANES as u64 + 1)).collect();
+        assert!(build_close_requests(&too_many, Some(60), true).is_err());
+
+        assert!(crate::migrate::normalize::is_valid_action("undo_close"));
     }
 }

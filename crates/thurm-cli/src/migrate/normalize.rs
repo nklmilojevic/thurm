@@ -28,6 +28,7 @@ const VALID_ACTIONS: &[&str] = &[
     "forward_port",
     "close_pane",
     "close_tab",
+    "undo_close",
     "copy",
     "paste",
     "insert_path",

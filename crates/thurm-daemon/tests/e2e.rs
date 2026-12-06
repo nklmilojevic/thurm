@@ -54,6 +54,8 @@ mod ports;
 mod transfer;
 #[path = "e2e/clipboard.rs"]
 mod clipboard;
+#[path = "e2e/undo_close.rs"]
+mod undo_close;
 
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};

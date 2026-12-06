@@ -209,10 +209,15 @@ extension SessionManager {
 
     func handleDisconnect(host: HostId) {
         guard !isTerminating else { return }
+        undoCloseHostEpochs[host, default: 0] += 1
+        inFlightUndoableCloses.removeValue(forKey: host)
+        undoCloseManager.removeAll(host: host)
+        suppressedCloseUntilSeq = suppressedCloseUntilSeq.filter { $0.key.host != host }
         clipboardSpool.cancel(host: host)
         TodoStore.shared.clearHost(host)
         if host != localHost {
             Remotes.shared.connectionLost(host)
+            drainQueuedUndoCloseIfReady()
             return
         }
         Extensions.shared.disconnected()
@@ -224,6 +229,7 @@ extension SessionManager {
         layoutFetchInFlight = false
         pendingExternalLayoutSync = false
         Core.shared.disconnect()
+        drainQueuedUndoCloseIfReady()
         HandoffCoordinator.shared.refreshFromSession()
         if replacingDaemon {
             tlog("lost connection to thurmd while replacing it")
@@ -299,6 +305,16 @@ extension SessionManager {
 
     func prepareForTermination() {
         guard !isTerminating else { return }
+        undoCloseGlobalEpoch += 1
+        inFlightUndoableCloses.removeAll()
+        isUndoingClose = false
+        let queued = queuedUndoCloses
+        queuedUndoCloses.removeAll()
+        undoCloseManager.removeAll()
+        suppressedCloseUntilSeq.removeAll()
+        for q in queued {
+            q?(false)
+        }
         clipboardSpool.cancel()
         NSObject.cancelPreviousPerformRequests(withTarget: self)
         saveLayoutNow(force: true, blocking: true)

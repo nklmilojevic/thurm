@@ -746,6 +746,52 @@ impl SendLanes {
         }
     }
 
+    /// Removes any still-queued `Event::PaneClosed` for `panes` before an `UndoClose` reply
+    /// leaves on `Lane::High`, returning `(removed_non_output_msgs, removed_non_output_bytes)`.
+    fn cancel_pane_closed(&mut self, panes: &HashSet<PaneId>) -> (usize, usize) {
+        let mut removed_msgs = 0usize;
+        let mut removed_bytes = 0usize;
+        let mut prune = |queue: &mut VecDeque<QueuedMsg>| {
+            let mut i = 0;
+            while i < queue.len() {
+                let is_match = matches!(
+                    &queue[i].msg,
+                    ServerMessage::Event(Event::PaneClosed { pane }) if panes.contains(pane)
+                );
+                if !is_match {
+                    i += 1;
+                    continue;
+                }
+                if let Some(item) = queue.remove(i) {
+                    if item.is_output {
+                        self.output_bytes = self.output_bytes.saturating_sub(item.weight);
+                        self.output_msgs = self.output_msgs.saturating_sub(1);
+                    } else {
+                        self.non_output_bytes = self.non_output_bytes.saturating_sub(item.weight);
+                        self.non_output_msgs = self.non_output_msgs.saturating_sub(1);
+                        removed_msgs += 1;
+                        removed_bytes = removed_bytes.saturating_add(item.weight);
+                    }
+                    if item.is_droppable_event {
+                        self.queued_droppable_events =
+                            self.queued_droppable_events.saturating_sub(1);
+                    }
+                    if let Some(p) = item.bulk_pane
+                        && let Some(count) = self.bulk_pane_counts.get_mut(&p)
+                    {
+                        *count = count.saturating_sub(1);
+                        if *count == 0 {
+                            self.bulk_pane_counts.remove(&p);
+                        }
+                    }
+                }
+            }
+        };
+        prune(&mut self.normal);
+        prune(&mut self.bulk);
+        (removed_msgs, removed_bytes)
+    }
+
     fn next_lane(&self) -> Option<Lane> {
         let has_high = !self.high.is_empty();
         let has_normal = !self.normal.is_empty();
@@ -1759,6 +1805,31 @@ impl Client {
         self.non_output_msgs.store(0, Ordering::Relaxed);
         self.unflushed.store(0, Ordering::Release);
         self.clip_queued.store(0, Ordering::SeqCst);
+    }
+
+    /// Drops any still-queued `Event::PaneClosed` for `panes` from this client's outbound lanes.
+    pub(super) fn cancel_queued_pane_closed(&self, panes: &HashSet<PaneId>) {
+        if panes.is_empty() {
+            return;
+        }
+        let (removed_msgs, removed_bytes) = self.queue.lanes.lock().cancel_pane_closed(panes);
+        if removed_msgs > 0 {
+            let _ = self.non_output_queued.try_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |v| Some(v.saturating_sub(removed_bytes)),
+            );
+            let _ = self.non_output_msgs.try_update(
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+                |v| Some(v.saturating_sub(removed_msgs)),
+            );
+            let _ = self
+                .unflushed
+                .try_update(Ordering::AcqRel, Ordering::Relaxed, |v| {
+                    Some(v.saturating_sub(removed_msgs))
+                });
+        }
     }
 
     /// The client is far enough behind that it should get fresh state instead of output.
@@ -3987,5 +4058,66 @@ impl crate::ports::Host for Daemon {
 
     fn watcher(&self) -> &crate::ports::Watcher {
         &self.ports
+    }
+}
+
+#[cfg(test)]
+mod undo_lane_tests {
+    use super::*;
+
+    #[test]
+    fn cancel_pane_closed_prunes_normal_and_bulk_lanes_with_exact_accounting() {
+        let mut lanes = SendLanes::default();
+        // Bulk output for pane 5 primes bulk_pane_counts[5] > 0.
+        lanes.push(
+            Lane::Bulk,
+            QueuedMsg {
+                msg: ServerMessage::Event(Event::Output {
+                    pane: 5,
+                    data: vec![b'x'; 128],
+                }),
+                is_output: true,
+                is_droppable_event: false,
+                weight: 128,
+                bulk_pane: None,
+            },
+        );
+        // PaneClosed for pane 5 pushed as Normal gets demoted to Bulk behind pane 5's output.
+        lanes.push(
+            Lane::Normal,
+            QueuedMsg {
+                msg: ServerMessage::Event(Event::PaneClosed { pane: 5 }),
+                is_output: false,
+                is_droppable_event: false,
+                weight: 64,
+                bulk_pane: None,
+            },
+        );
+        // PaneClosed for pane 6 stays in Normal and must remain untouched.
+        lanes.push(
+            Lane::Normal,
+            QueuedMsg {
+                msg: ServerMessage::Event(Event::PaneClosed { pane: 6 }),
+                is_output: false,
+                is_droppable_event: false,
+                weight: 64,
+                bulk_pane: None,
+            },
+        );
+        assert_eq!(lanes.bulk.len(), 2);
+        assert_eq!(lanes.normal.len(), 1);
+        assert_eq!(lanes.bulk_pane_counts.get(&5), Some(&2));
+
+        let restored: HashSet<PaneId> = [5].into_iter().collect();
+        let (removed_msgs, removed_bytes) = lanes.cancel_pane_closed(&restored);
+        assert_eq!(removed_msgs, 1);
+        assert_eq!(removed_bytes, 64);
+        assert_eq!(lanes.bulk.len(), 1);
+        assert_eq!(lanes.normal.len(), 1);
+        assert_eq!(lanes.bulk_pane_counts.get(&5), Some(&1));
+        assert_eq!(lanes.non_output_msgs, 1);
+        assert_eq!(lanes.non_output_bytes, 64);
+        assert_eq!(lanes.output_msgs, 1);
+        assert_eq!(lanes.output_bytes, 128);
     }
 }

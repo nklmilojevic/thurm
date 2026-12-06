@@ -441,6 +441,9 @@ final class Core {
 
     private nonisolated let dirtyTracker = DirtyTracker()
     nonisolated let prewarmWaiters = ActivePrewarmWaiters()
+    private nonisolated let eventSeqLock = NSLock()
+    private nonisolated(unsafe) var eventSeqByHost: [HostId: UInt64] = [:]
+    private(set) var dispatchingEventSequence: UInt64 = 0
 
     nonisolated private init() {}
 
@@ -652,7 +655,22 @@ final class Core {
 
     // MARK: Events
 
+    nonisolated private func nextEventSequence(for host: HostId) -> UInt64 {
+        eventSeqLock.lock()
+        defer { eventSeqLock.unlock() }
+        let next = (eventSeqByHost[host] ?? 0) &+ 1
+        eventSeqByHost[host] = next
+        return next
+    }
+
+    nonisolated func currentEventSequence(for host: HostId) -> UInt64 {
+        eventSeqLock.lock()
+        defer { eventSeqLock.unlock() }
+        return eventSeqByHost[host] ?? 0
+    }
+
     nonisolated fileprivate func receiveEvent(_ text: String, host: HostId, epoch eventEpoch: Int) {
+        let seq = nextEventSequence(for: host)
         DispatchQueue.main.async {
             MainActor.assumeIsolated {
                 let core = Core.shared
@@ -661,6 +679,9 @@ final class Core {
                     tlog("unparseable event: \(text.prefix(200))")
                     return
                 }
+                let prev = core.dispatchingEventSequence
+                core.dispatchingEventSequence = seq
+                defer { core.dispatchingEventSequence = prev }
                 core.delegate?.coreDidReceiveEvent(v.name, payload: v.payload, host: host)
             }
         }
@@ -1051,6 +1072,76 @@ final class Core {
 
     /// Whether `host`'s daemon takes and sends files on streams.
     func canTransfer(_ host: HostId) -> Bool { hasCapability(host, "transfer") }
+
+    // MARK: Undo Close
+
+    func supportsUndoClose(host: HostId = localHost) -> Bool {
+        guard let c = clients[host] else { return false }
+        return thurm_supports_undo_close(c)
+    }
+
+    func closePaneUndoableAsync(
+        _ pane: PaneKey,
+        undoableForSecs: UInt32 = 120,
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
+    ) {
+        let clamped = min(undoableForSecs, 600)
+        let payload: Any = clamped > 0 && supportsUndoClose(host: pane.host)
+            ? ["ClosePaneUndoable": ["pane": pane.number, "undoable_for_secs": clamped]]
+            : ["ClosePane": ["pane": pane.number]]
+        requestAsync(object: payload, host: pane.host, timeout: Core.mainThreadTimeout) { resp in
+            completion(JSON.variant(resp)?.name == "Ok")
+        }
+    }
+
+    func closePanesUndoableAsync(
+        _ panes: [PaneKey],
+        host: HostId,
+        undoableForSecs: UInt32 = 120,
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
+    ) {
+        guard !panes.isEmpty, panes.allSatisfy({ $0.host == host }) else {
+            completion(false)
+            return
+        }
+        if panes.count == 1 {
+            closePaneUndoableAsync(panes[0], undoableForSecs: undoableForSecs, completion: completion)
+            return
+        }
+        let clamped = min(undoableForSecs, 600)
+        guard clamped > 0, supportsUndoClose(host: host) else {
+            completion(false)
+            return
+        }
+        requestAsync(
+            object: ["ClosePanesUndoable": ["panes": panes.map(\.number), "undoable_for_secs": clamped]],
+            host: host,
+            timeout: Core.mainThreadTimeout
+        ) { resp in
+            completion(JSON.variant(resp)?.name == "Ok")
+        }
+    }
+
+    func undoCloseAsync(
+        host: HostId = localHost,
+        completion: @escaping @MainActor @Sendable ([PaneInfo]?) -> Void
+    ) {
+        guard isConnected(host), supportsUndoClose(host: host) else {
+            completion(nil)
+            return
+        }
+        requestAsync(object: "UndoClose", host: host, timeout: Core.mainThreadTimeout) { resp in
+            guard let v = JSON.variant(resp), v.name == "UndoRestored",
+                  let d = v.payload as? [String: Any],
+                  let list = d["panes"] as? [Any]
+            else {
+                completion(nil)
+                return
+            }
+            let restored = list.compactMap { PaneInfo(json: $0, host: host) }
+            completion(restored.isEmpty ? nil : restored)
+        }
+    }
 
     /// Sends `files` (local paths, each with the name to send it as, or nil for its own) to
     /// `pane`'s host as one batch; the daemon types their paths into the pane once all have
