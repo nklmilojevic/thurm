@@ -4260,18 +4260,7 @@ pub(crate) fn read_path_media(
             return Err("media MIME type not allowed".into());
         }
 
-        let want = (total - offset).min(max_bytes as u64) as usize;
-        let mut buf = vec![0u8; want];
-        let got = pread_exact_or_eof(fd, offset, &mut buf)
-            .map_err(|e| format!("failed to read media chunk: {e}"))?;
-        buf.truncate(got);
-        let eof = offset.checked_add(got as u64).unwrap_or(total) >= total;
-        Ok(AgentMediaChunk {
-            mime: detected.to_owned(),
-            data: buf,
-            total_bytes: total,
-            eof,
-        })
+        finalize_path_media_chunk(fd, detected, total, offset, max_bytes)
     }
 
     #[cfg(not(unix))]
@@ -4279,6 +4268,36 @@ pub(crate) fn read_path_media(
         let _ = (trusted_roots, norm_path);
         Err("path media reading is only supported on unix".into())
     }
+}
+
+#[cfg(unix)]
+fn finalize_path_media_chunk(
+    fd: std::os::unix::io::RawFd,
+    detected: &str,
+    total: u64,
+    offset: u64,
+    max_bytes: usize,
+) -> Result<AgentMediaChunk, String> {
+    let want = (total - offset).min(max_bytes as u64) as usize;
+    let mut buf = vec![0u8; want];
+    let got = pread_exact_or_eof(fd, offset, &mut buf)
+        .map_err(|e| format!("failed to read media chunk: {e}"))?;
+    buf.truncate(got);
+    if got == 0 && offset < total {
+        return Err("media file changed while reading".into());
+    }
+    let eof = got < want || offset.saturating_add(got as u64) >= total;
+    let total_bytes = if got < want {
+        offset.saturating_add(got as u64)
+    } else {
+        total
+    };
+    Ok(AgentMediaChunk {
+        mime: detected.to_owned(),
+        data: buf,
+        total_bytes,
+        eof,
+    })
 }
 
 #[cfg(test)]
@@ -5759,5 +5778,44 @@ mod tests {
             err.contains("outside trusted roots"),
             "expected trusted-roots rejection before filesystem open, got: {err}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn truncated_file_during_read_errors_on_empty_and_sets_eof_on_short_read() {
+        use std::os::unix::io::AsRawFd;
+
+        let dir = std::env::temp_dir().join(format!("thurm-stream-trunc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("shrinking.png");
+
+        let mut png = minimal_png_2x3();
+        png.resize(64, 0x22);
+        std::fs::write(&path, &png).unwrap();
+
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let stale_total = file.metadata().unwrap().len();
+        assert_eq!(stale_total, 64);
+
+        // Shrink file so offset=48 is past actual EOF (got == 0 while offset < stale_total).
+        file.set_len(32).unwrap();
+        let err = finalize_path_media_chunk(file.as_raw_fd(), "image/png", stale_total, 48, 32)
+            .expect_err("got == 0 with offset < total must fail instead of returning eof=false");
+        assert!(err.contains("changed while reading"));
+
+        // Short read (offset=16, want=32, file ends at 32 -> got=16 < want) must return eof=true.
+        let chunk = finalize_path_media_chunk(file.as_raw_fd(), "image/png", stale_total, 16, 32)
+            .expect("short read should succeed with eof=true");
+        assert!(chunk.eof);
+        assert_eq!(chunk.data.len(), 16);
+        assert_eq!(chunk.total_bytes, 32);
+
+        drop(file);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
