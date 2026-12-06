@@ -21,6 +21,9 @@ final class UndoCloseTests: XCTestCase {
         manager.config.confirmClose = false
         manager.workspaces = []
         manager.panes = [:]
+        manager.inFlightUndoableCloses.removeAll()
+        manager.isUndoingClose = false
+        manager.queuedUndoCloseCount = 0
         manager.undoCloseManager.removeAll()
         manager.suppressedCloseUntilSeq.removeAll()
         manager.undoCloseTransport = .live
@@ -31,6 +34,9 @@ final class UndoCloseTests: XCTestCase {
             c.closingWithoutConfirmation = true
             c.window?.close()
         }
+        manager.inFlightUndoableCloses.removeAll()
+        manager.isUndoingClose = false
+        manager.queuedUndoCloseCount = 0
         manager.undoCloseManager.removeAll()
         manager.suppressedCloseUntilSeq.removeAll()
         manager.undoCloseTransport = .live
@@ -163,19 +169,16 @@ final class UndoCloseTests: XCTestCase {
             localOnly, isQuick: false, isTerminating: false, isForceClose: false,
             isConnected: { _ in true }, supportsUndoClose: { _ in true }
         ))
-        // Multi-host tab rejected.
         XCTAssertFalse(UndoCloseManager.isEligibleGroup(
             [pane(1, host: localHost), pane(2, host: "devbox")],
             isQuick: false, isTerminating: false, isForceClose: false,
             isConnected: { _ in true }, supportsUndoClose: { _ in true }
         ))
-        // > 32 panes rejected.
         let tooMany = (1...33).map { pane(UInt64($0)) }
         XCTAssertFalse(UndoCloseManager.isEligibleGroup(
             tooMany, isQuick: false, isTerminating: false, isForceClose: false,
             isConnected: { _ in true }, supportsUndoClose: { _ in true }
         ))
-        // Quick terminal / terminating / force-close / unsupported daemon rejected.
         XCTAssertFalse(UndoCloseManager.isEligibleGroup(
             localOnly, isQuick: true, isTerminating: false, isForceClose: false,
             isConnected: { _ in true }, supportsUndoClose: { _ in true }
@@ -196,14 +199,16 @@ final class UndoCloseTests: XCTestCase {
 
     // MARK: - SessionManager UI restore integration tests
 
-    private final class MockDaemon {
+    private final class MockDaemon: @unchecked Sendable {
         var supportsUndo = true
+        var deferCompletions = false
         var stack: [(host: HostId, panes: [PaneInfo])] = []
         var closedSingle: [PaneKey] = []
         var closedGroups: [[PaneKey]] = []
         var immediateCloses: [PaneKey] = []
         var knownInfos: [PaneKey: PaneInfo] = [:]
         var eventSeq: [HostId: UInt64] = [:]
+        var deferredOps: [@MainActor @Sendable () -> Void] = []
 
         private func fallbackInfo(_ pane: PaneKey) -> PaneInfo {
             PaneInfo(
@@ -220,25 +225,44 @@ final class UndoCloseTests: XCTestCase {
             )!
         }
 
+        @MainActor
+        func flushNextDeferred() {
+            guard !deferredOps.isEmpty else { return }
+            let op = deferredOps.removeFirst()
+            op()
+        }
+
         func transport() -> UndoCloseTransport {
             UndoCloseTransport(
                 isConnected: { _ in true },
                 supportsUndoClose: { _ in self.supportsUndo },
-                closePaneUndoable: { pane, _ in
-                    self.closedSingle.append(pane)
-                    let info = self.knownInfos[pane] ?? self.fallbackInfo(pane)
-                    self.stack.append((pane.host, [info]))
-                    return true
+                closePaneUndoableAsync: { pane, _, completion in
+                    let work: @MainActor @Sendable () -> Void = {
+                        self.closedSingle.append(pane)
+                        let info = self.knownInfos[pane] ?? self.fallbackInfo(pane)
+                        self.stack.append((pane.host, [info]))
+                        completion(true)
+                    }
+                    if self.deferCompletions { self.deferredOps.append(work) } else { work() }
                 },
-                closePanesUndoable: { panes, host, _ in
-                    self.closedGroups.append(panes)
-                    let infos = panes.map { self.knownInfos[$0] ?? self.fallbackInfo($0) }
-                    self.stack.append((host, infos))
-                    return true
+                closePanesUndoableAsync: { panes, host, _, completion in
+                    let work: @MainActor @Sendable () -> Void = {
+                        self.closedGroups.append(panes)
+                        let infos = panes.map { self.knownInfos[$0] ?? self.fallbackInfo($0) }
+                        self.stack.append((host, infos))
+                        completion(true)
+                    }
+                    if self.deferCompletions { self.deferredOps.append(work) } else { work() }
                 },
-                undoClose: { host in
-                    guard let idx = self.stack.lastIndex(where: { $0.host == host }) else { return nil }
-                    return self.stack.remove(at: idx).panes
+                undoCloseAsync: { host, completion in
+                    let work: @MainActor @Sendable () -> Void = {
+                        guard let idx = self.stack.lastIndex(where: { $0.host == host }) else {
+                            completion(nil)
+                            return
+                        }
+                        completion(self.stack.remove(at: idx).panes)
+                    }
+                    if self.deferCompletions { self.deferredOps.append(work) } else { work() }
                 },
                 sendClosePane: { pane in
                     self.immediateCloses.append(pane)
@@ -250,7 +274,7 @@ final class UndoCloseTests: XCTestCase {
         }
     }
 
-    func testSinglePaneCloseAndUndoRestoresIntoOriginalTab() {
+    func testSinglePaneCloseAndUndoRestoresIntoOriginalTabAndPreservesZoom() {
         let mock = MockDaemon()
         mock.knownInfos[pane(1)] = info(1, title: "one")
         mock.knownInfos[pane(2)] = info(2, title: "two", icon: "neovim", color: 0x228833)
@@ -259,21 +283,25 @@ final class UndoCloseTests: XCTestCase {
 
         let ws = manager.makeWorkspace(name: "work")
         let root: SplitNode = .split(axis: .horizontal, ratio: 0.35, first: .leaf(pane(1)), second: .leaf(pane(2)))
-        let c = manager.makeController(root: root, focused: pane(2), zoomed: nil, title: nil, frame: nil)
+        let c = manager.makeController(root: root, focused: pane(2), zoomed: pane(2), title: nil, frame: nil)
         c.workspaceID = ws.id
         let originalTab = c.selectedTab
 
-        // Close pane 2 via Cmd+W (userClosePane).
+        // Close zoomed pane 2 via Cmd+W (userClosePane).
         manager.userClosePane(pane(2))
         XCTAssertEqual(mock.closedSingle, [pane(2)])
         XCTAssertEqual(originalTab.content.paneIds, [pane(1)])
+        XCTAssertNil(originalTab.content.zoomedPane)
         XCTAssertEqual(manager.undoCloseManager.entries.count, 1)
 
-        // Undo Close restores pane 2 into the same tab with its exact split layout and focuses it.
-        XCTAssertTrue(manager.undoClose())
+        // Undo Close restores pane 2 into the same tab with its exact split layout, focus, and zoom state.
+        var didRestore = false
+        manager.undoClose { didRestore = $0 }
+        XCTAssertTrue(didRestore)
         XCTAssertTrue(c.selectedTab === originalTab)
         XCTAssertEqual(originalTab.content.paneIds, [pane(1), pane(2)])
         XCTAssertEqual(originalTab.content.focusedPane, pane(2))
+        XCTAssertEqual(originalTab.content.zoomedPane, pane(2))
         if case .split(let dir, let ratio, _, _) = originalTab.content.root.layoutNode {
             XCTAssertEqual(dir, .right)
             XCTAssertEqual(ratio, 0.35, accuracy: 0.01)
@@ -306,7 +334,9 @@ final class UndoCloseTests: XCTestCase {
         XCTAssertEqual(originalTab.content.paneIds, [pane(1), pane(3)])
 
         // Undo still restores pane 2 cleanly into originalTab!
-        XCTAssertTrue(manager.undoClose())
+        var didRestore = false
+        manager.undoClose { didRestore = $0 }
+        XCTAssertTrue(didRestore)
         XCTAssertEqual(Set(originalTab.content.paneIds), Set([pane(1), pane(2), pane(3)]))
         XCTAssertEqual(originalTab.content.focusedPane, pane(2))
     }
@@ -344,7 +374,9 @@ final class UndoCloseTests: XCTestCase {
         XCTAssertEqual(mock.closedGroups, [[pane(2), pane(3), pane(5)]])
 
         // Undo Close recreates tab2 at index 1 with all metadata, splits, floating pane, icon/color.
-        XCTAssertTrue(manager.undoClose())
+        var didRestore = false
+        manager.undoClose { didRestore = $0 }
+        XCTAssertTrue(didRestore)
         XCTAssertEqual(c.tabs.count, 3)
         let restored = c.tabs[1]
         XCTAssertTrue(c.selectedTab === restored)
@@ -356,6 +388,83 @@ final class UndoCloseTests: XCTestCase {
         XCTAssertEqual(restored.content.floating.map(\.pane), [pane(5)])
         XCTAssertEqual(manager.panes[pane(2)]?.program?.icon, "cargo")
         XCTAssertEqual(manager.panes[pane(2)]?.program?.color, 0xAA5511)
+    }
+
+    func testClosingLastWindowReopensViaAppDelegateAndPreservesUnreadAndNativeTabMetadata() throws {
+        // (a) Sidebar mode: close the sole window's tab and reopen via AppDelegate.undoClose.
+        let mock = MockDaemon()
+        mock.knownInfos[pane(1)] = info(1, title: "last-win")
+        manager.panes = mock.knownInfos
+        manager.undoCloseTransport = mock.transport()
+
+        let ws = manager.makeWorkspace(name: "solo")
+        let tab = TabItem(root: .leaf(pane(1)), focused: pane(1), zoomed: nil, title: "Solo Tab")
+        tab.pinned = true
+        tab.muted = true
+        tab.unread = true
+        let c = manager.makeController(tabs: [tab], selectedIndex: 0, frame: nil)
+        c.workspaceID = ws.id
+
+        let win = try XCTUnwrap(c.window)
+        XCTAssertTrue(c.windowShouldClose(win))
+        win.close()
+        XCTAssertTrue(manager.liveControllers.isEmpty)
+
+        let delegate = AppDelegate()
+        delegate.undoClose(nil)
+        XCTAssertEqual(manager.liveControllers.count, 1)
+        let reopened = try XCTUnwrap(manager.liveControllers.first)
+        XCTAssertEqual(reopened.workspaceID, ws.id)
+        XCTAssertEqual(reopened.selectedTab.titleOverride, "Solo Tab")
+        XCTAssertTrue(reopened.selectedTab.pinned)
+        XCTAssertTrue(reopened.selectedTab.muted)
+        XCTAssertTrue(reopened.selectedTab.unread)
+        XCTAssertEqual(reopened.selectedTab.content.paneIds, [pane(1)])
+    }
+
+    func testNativeTabsRestoreWithExistingHiddenTabsPreservesWorkspaceIDAndFloatingHidden() {
+        manager.config.sidebarTabs = false
+        let mock = MockDaemon()
+        mock.knownInfos[pane(10)] = info(10, title: "hidden-existing")
+        mock.knownInfos[pane(11)] = info(11, title: "hidden-float")
+        mock.knownInfos[pane(12)] = info(12, title: "restored-native")
+        manager.panes = mock.knownInfos
+        manager.undoCloseTransport = mock.transport()
+
+        let ws = manager.makeWorkspace(name: "native-ws")
+        ws.hiddenTabs = [
+            TabLayout(
+                title: "Existing Native",
+                root: .pane(pane(10)),
+                focused: 10,
+                zoomed: nil,
+                floating: [FloatingPane(pane: pane(11), frame: [0.1, 0.1, 0.4, 0.4])],
+                floatingHidden: true
+            ),
+        ]
+        // Record a tab close at index 1 in `ws` while no regular window is open.
+        var closedTab = TabLayout(title: "Restored Native", root: .pane(pane(12)), focused: 12, zoomed: nil)
+        closedTab.unread = true
+        manager.undoCloseManager.recordTabClose(
+            host: localHost,
+            snapshot: UndoTabSnapshot(layout: closedTab, workspaceID: ws.id, workspaceName: ws.name, tabIndex: 1)
+        )
+        mock.stack.append((localHost, [info(12, title: "restored-native")]))
+
+        var didRestore = false
+        manager.undoClose { didRestore = $0 }
+        XCTAssertTrue(didRestore)
+
+        let regular = manager.regularControllers
+        XCTAssertEqual(regular.count, 2)
+        for ctrl in regular {
+            XCTAssertEqual(ctrl.workspaceID, ws.id, "every native tab controller must carry ws.id")
+        }
+        let existingCtrl = regular.first { $0.content.paneIds.contains(pane(10)) }
+        XCTAssertEqual(existingCtrl?.content.floatingHidden, true)
+        let restoredCtrl = regular.first { $0.content.paneIds == [pane(12)] }
+        XCTAssertEqual(restoredCtrl?.selectedTab.unread, true)
+        XCTAssertEqual(restoredCtrl?.selectedTab.titleOverride, "Restored Native")
     }
 
     func testPaneClosedBeforeTabCloseRestoresIntoNewTabWhenOriginalTabGone() throws {
@@ -376,23 +485,19 @@ final class UndoCloseTests: XCTestCase {
         let c = manager.makeController(tabs: [tab1, tab2], selectedIndex: 0, frame: nil)
         c.workspaceID = ws.id
 
-        // Close pane 2 (pane landing), then close pane 1 (tab landing, tab1 closes).
         manager.userClosePane(pane(2))
         manager.userClosePane(pane(1))
         XCTAssertEqual(c.tabs.count, 1)
 
-        // First undo restores [pane 1] tab.
-        XCTAssertTrue(manager.undoClose())
+        manager.undoClose()
         XCTAssertEqual(c.tabs.count, 2)
-        // Second undo pops pane 2 landing whose original tab1 is closed -> falls back to new tab!
-        XCTAssertTrue(manager.undoClose())
+        manager.undoClose()
         XCTAssertEqual(c.tabs.count, 3)
         XCTAssertEqual(c.selectedTab.content.paneIds, [pane(2)])
     }
 
-    func testCLIOriginatedUndoCloseWhenUIStackEmptyRestoresIntoNewTab() {
+    func testCLIOriginatedUndoCloseWhenUIStackEmptyOrRemoteStaleFallsBackToLocalHost() {
         let mock = MockDaemon()
-        // CLI closed pane 99 directly on the daemon; UI stack has nothing.
         mock.stack.append((localHost, [info(99, title: "cli-shell")]))
         manager.undoCloseTransport = mock.transport()
 
@@ -400,12 +505,74 @@ final class UndoCloseTests: XCTestCase {
         let c = manager.makeController(root: .leaf(pane(1)), focused: pane(1), zoomed: nil, title: nil, frame: nil)
         c.workspaceID = ws.id
 
-        XCTAssertTrue(manager.undoCloseManager.entries.isEmpty)
-        XCTAssertTrue(manager.canAttemptUndoClose)
-        XCTAssertTrue(manager.undoClose())
+        // Even if a stale remote UI landing fails/returns empty, fallbackHost (localHost) is still tried!
+        manager.undoCloseManager.recordTabClose(
+            host: "stale-remote",
+            snapshot: UndoTabSnapshot(
+                layout: TabLayout(title: nil, root: .pane(pane(50, host: "stale-remote")), focused: 50, zoomed: nil),
+                workspaceID: 999,
+                workspaceName: "remote",
+                tabIndex: 0
+            )
+        )
+
+        var didRestore = false
+        manager.undoClose { didRestore = $0 }
+        XCTAssertTrue(didRestore)
         XCTAssertEqual(c.tabs.count, 2)
         XCTAssertEqual(c.selectedTab.content.paneIds, [pane(99)])
         XCTAssertEqual(manager.panes[pane(99)]?.title, "cli-shell")
+    }
+
+    func testAsyncSerializationForCloseThenImmediateUndoAndRapidCmdShiftT() {
+        let mock = MockDaemon()
+        mock.deferCompletions = true
+        mock.knownInfos[pane(1)] = info(1)
+        mock.knownInfos[pane(2)] = info(2)
+        mock.knownInfos[pane(3)] = info(3)
+        manager.panes = mock.knownInfos
+        manager.undoCloseTransport = mock.transport()
+
+        let ws = manager.makeWorkspace(name: "work")
+        let tab1 = TabItem(root: .leaf(pane(1)), focused: pane(1), zoomed: nil)
+        let tab2 = TabItem(root: .leaf(pane(2)), focused: pane(2), zoomed: nil)
+        let tab3 = TabItem(root: .leaf(pane(3)), focused: pane(3), zoomed: nil)
+        let c = manager.makeController(tabs: [tab1, tab2, tab3], selectedIndex: 2, frame: nil)
+        c.workspaceID = ws.id
+
+        // Close pane 3 and pane 2 while daemon replies are still deferred.
+        manager.userClosePane(pane(3))
+        manager.userClosePane(pane(2))
+        XCTAssertEqual(manager.inFlightUndoableCloses[localHost], 2)
+        XCTAssertEqual(c.tabs.count, 1)
+
+        // Rapidly press Cmd+Shift+T twice before the closes even complete!
+        manager.undoClose()
+        manager.undoClose()
+        XCTAssertEqual(manager.queuedUndoCloseCount, 2)
+        XCTAssertFalse(manager.isUndoingClose)
+
+        // Complete close #1 (pane 3): close #2 is still in flight so undo waits.
+        mock.flushNextDeferred()
+        XCTAssertEqual(manager.inFlightUndoableCloses[localHost], 1)
+        XCTAssertEqual(c.tabs.count, 1)
+
+        // Complete close #2 (pane 2): undo #1 now automatically dispatches!
+        mock.flushNextDeferred()
+        XCTAssertNil(manager.inFlightUndoableCloses[localHost])
+        XCTAssertTrue(manager.isUndoingClose)
+        XCTAssertEqual(manager.queuedUndoCloseCount, 1)
+
+        // Complete undo #1 -> pane 2 restored, undo #2 automatically dispatches!
+        mock.flushNextDeferred()
+        XCTAssertEqual(c.tabs.count, 2)
+        XCTAssertTrue(manager.isUndoingClose)
+        XCTAssertEqual(manager.queuedUndoCloseCount, 0)
+
+        // Complete undo #2 -> pane 3 restored!
+        mock.flushNextDeferred()
+        XCTAssertEqual(c.tabs.count, 3)
+        XCTAssertFalse(manager.isUndoingClose)
     }
 
     func testQuickTerminalAndOlderDaemonFallbackToImmediateClose() {
@@ -415,7 +582,6 @@ final class UndoCloseTests: XCTestCase {
         manager.panes = mock.knownInfos
         manager.undoCloseTransport = mock.transport()
 
-        // Quick terminal must never push undo landings or send ClosePaneUndoable.
         let quick = manager.makeController(
             root: .leaf(pane(1)), focused: pane(1), zoomed: nil, title: nil, frame: nil, quick: true
         )
@@ -425,7 +591,6 @@ final class UndoCloseTests: XCTestCase {
         XCTAssertTrue(mock.closedSingle.isEmpty)
         XCTAssertTrue(manager.undoCloseManager.entries.isEmpty)
 
-        // Older daemon without CAP_UNDO_CLOSE falls back to sendClosePane.
         mock.supportsUndo = false
         let ws = manager.makeWorkspace(name: "legacy")
         let c = manager.makeController(root: .leaf(pane(2)), focused: pane(2), zoomed: nil, title: nil, frame: nil)
@@ -499,14 +664,12 @@ final class UndoCloseTests: XCTestCase {
         c.workspaceID = ws.id
 
         manager.userClosePane(pane(2))
-        // Simulate event #10 arriving asynchronously after undo already restored pane 2.
-        XCTAssertTrue(manager.undoClose())
+        manager.undoClose()
         XCTAssertEqual(c.selectedTab.content.paneIds, [pane(1), pane(2)])
 
         manager.handlePaneClosed(pane(2), eventSequence: 10)
         XCTAssertEqual(c.selectedTab.content.paneIds, [pane(1), pane(2)], "stale PaneClosed must not remove restored pane")
 
-        // A genuinely newer PaneClosed (#11 > cutoff 10) removes pane 2 as expected.
         manager.handlePaneClosed(pane(2), eventSequence: 11)
         XCTAssertEqual(c.selectedTab.content.paneIds, [pane(1)])
     }

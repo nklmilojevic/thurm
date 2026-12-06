@@ -483,7 +483,14 @@ enum Cmd {
         #[arg(short, long = "pane", value_name = "PANE")]
         pane_flag: Vec<PaneId>,
         /// Keep pane(s) quarantined for SECS seconds (1-600, default 120) for `thurm undo-close`.
-        #[arg(long, num_args = 0..=1, default_missing_value = "120", value_name = "SECS")]
+        /// Pass an explicit duration as `--undoable=SECS` so positional pane IDs are never misparsed.
+        #[arg(
+            long,
+            num_args = 0..=1,
+            require_equals = true,
+            default_missing_value = "120",
+            value_name = "SECS"
+        )]
         undoable: Option<u32>,
     },
     /// Restore the most recently undoably closed pane or pane group.
@@ -3476,15 +3483,36 @@ mod tests {
             } if panes.is_empty() && pane_flag.is_empty()
         ));
 
-        // `--undoable 60` and `--undoable=60` both parse explicit TTLs.
-        let c = Cli::try_parse_from(["thurm", "close", "--undoable", "60", "-p", "9"]).unwrap();
+        // `require_equals = true` guarantees `--undoable 5` closes pane 5 (with 120s TTL)
+        // instead of consuming `5` as SECS and silently killing $THURM_PANE_ID.
+        let c = Cli::try_parse_from(["thurm", "close", "--undoable", "5"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Close {
+                panes,
+                pane_flag,
+                undoable: Some(120),
+            } if panes == [5] && pane_flag.is_empty()
+        ));
+
+        let c = Cli::try_parse_from(["thurm", "close", "--undoable", "5", "6"]).unwrap();
+        assert!(matches!(
+            c.cmd,
+            Cmd::Close {
+                panes,
+                pane_flag,
+                undoable: Some(120),
+            } if panes == [5, 6] && pane_flag.is_empty()
+        ));
+
+        let c = Cli::try_parse_from(["thurm", "close", "--undoable=60", "5"]).unwrap();
         assert!(matches!(
             c.cmd,
             Cmd::Close {
                 panes,
                 pane_flag,
                 undoable: Some(60),
-            } if panes.is_empty() && pane_flag == [9]
+            } if panes == [5] && pane_flag.is_empty()
         ));
 
         let c = Cli::try_parse_from(["thurm", "close", "--undoable=45", "9", "10"]).unwrap();

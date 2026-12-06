@@ -718,6 +718,12 @@ struct PendingReplay {
     overflowed: bool,
 }
 
+#[derive(Default)]
+struct UndoCloseState {
+    pending_closes: HashMap<PaneId, usize>,
+    suppress_pane_closed: HashMap<PaneId, usize>,
+}
+
 struct Shared {
     pub(crate) id: u64,
     grids: Mutex<HashMap<PaneId, Arc<Mutex<Grid>>>>,
@@ -733,6 +739,7 @@ struct Shared {
     pending_attach_chunks: Mutex<HashMap<PaneId, AttachChunks>>,
     warm_queued_bytes: AtomicUsize,
     warm_cancelled: AtomicBool,
+    undo_close: Mutex<UndoCloseState>,
     engine: Mutex<Engine>,
     engine_gen: AtomicU64,
     retention_key: Mutex<Option<String>>,
@@ -758,6 +765,7 @@ impl Default for Shared {
             pending_attach_chunks: Default::default(),
             warm_queued_bytes: AtomicUsize::new(0),
             warm_cancelled: AtomicBool::new(false),
+            undo_close: Mutex::new(UndoCloseState::default()),
             engine: Mutex::new(Engine {
                 cfg: thurm_config::Config::load().unwrap_or_default(),
                 dark: true,
@@ -1527,10 +1535,12 @@ pub unsafe extern "C" fn thurm_write_temp_file_async(
     } else {
         timeout_ms
     };
+    let shared = c.shared.clone();
     let conn = c.client.clone();
     let direct = direct_host(c);
     if let Err(e) = write_temp_pool().try_submit(move || {
         let out = daemon_request(
+            &shared,
             &conn,
             Request::WriteTempFile { name, data },
             effective_timeout_ms,
@@ -3086,20 +3096,25 @@ fn handle_event(
         }
         other => {
             if let Event::PaneClosed { pane } = &other {
-                shared.subs.lock().remove_pane(*pane);
-                shared.pending_replays.lock().remove(pane);
-                shared.pending_replays_cv.notify_all();
-                shared.pending_attach_chunks.lock().remove(pane);
-                shared.retained_pending.lock().remove(pane);
-                shared.grids.lock().remove(pane);
-                if let Some(old) = shared.locals.lock().remove(pane) {
-                    old.cancel_warm(&shared.warm_queued_bytes);
+                {
+                    let mut undo = shared.undo_close.lock();
+                    if let Some(sup) = undo.suppress_pane_closed.get_mut(pane) {
+                        if *sup > 1 {
+                            *sup -= 1;
+                        } else {
+                            undo.suppress_pane_closed.remove(pane);
+                        }
+                        return;
+                    }
+                    if let Some(pending) = undo.pending_closes.get_mut(pane) {
+                        if *pending > 1 {
+                            *pending -= 1;
+                        } else {
+                            undo.pending_closes.remove(pane);
+                        }
+                    }
                 }
-                shared.images.lock().retain(|(p, _), _| p != pane);
-                sync_timer_worker().cancel_pane(shared.id, *pane);
-                let key = shared.retention_key.lock().clone();
-                let pid = shared.daemon_pid.load(Ordering::Acquire);
-                remove_retained_pane(key.as_deref(), pid, *pane);
+                evict_local_pane_cache(shared, *pane);
             }
             let reloaded =
                 matches!(other, Event::ConfigReloaded).then(|| shared.reload_engine(true));
@@ -3166,7 +3181,7 @@ pub unsafe extern "C" fn thurm_request(
         Ok(resp) => return into_c(serde_json::to_string(&resp).unwrap_or_else(error_json)),
         Err(req) => req,
     };
-    let out = match c.client.request(req) {
+    let out = match execute_daemon_request(&c.shared, &c.client, req, None, direct_host(c)) {
         Ok(resp) => serde_json::to_string(&resp).unwrap_or_else(error_json),
         Err(e) => error_json(e),
     };
@@ -3191,7 +3206,13 @@ pub unsafe extern "C" fn thurm_request_timeout(
         Ok(resp) => return into_c(serde_json::to_string(&resp).unwrap_or_else(error_json)),
         Err(req) => req,
     };
-    into_c(daemon_request(&c.client, req, timeout_ms, direct_host(c)))
+    into_c(daemon_request(
+        &c.shared,
+        &c.client,
+        req,
+        timeout_ms,
+        direct_host(c),
+    ))
 }
 
 /// Callback of [`thurm_request_async`]: the response JSON (freed with `thurm_string_free` by
@@ -3226,10 +3247,34 @@ pub unsafe extern "C" fn thurm_request_async(
         Ok(resp) => return reply(ctx, serde_json::to_string(&resp).unwrap_or_else(error_json)),
         Err(req) => req,
     };
+    // Register undoable close tracking synchronously before spawning so a fast immediate
+    // UndoClose or late PaneClosed cannot race with worker dispatch.
+    let undoable_panes = undoable_panes_for_request(&req);
+    begin_pending_undo_closes(&c.shared, &undoable_panes);
     // The Arc keeps the connection alive for the request, whatever the caller does.
+    let shared = c.shared.clone();
     let conn = c.client.clone();
     let direct = direct_host(c);
-    let task = move || reply(ctx, daemon_request(&conn, req, timeout_ms, direct));
+    let task = move || {
+        let timeout = (timeout_ms > 0).then(|| std::time::Duration::from_millis(timeout_ms));
+        let out = match conn.request_timeout(req, timeout) {
+            Ok(resp) => {
+                if let Response::UndoRestored { ref panes } = resp {
+                    finish_undo_restored(&shared, panes);
+                }
+                serde_json::to_string(&resp).unwrap_or_else(error_json)
+            }
+            Err(e) => {
+                rollback_pending_undo_closes(&shared, &undoable_panes);
+                if matches!(e, ::thurm_client::ClientError::Timeout) && direct {
+                    error_json("the host did not answer in time")
+                } else {
+                    error_json(e)
+                }
+            }
+        };
+        reply(ctx, out);
+    };
     // Unbounded requests (`timeout_ms == 0`) never pin a shared pool slot, and bounded requests
     // only take an immediately available pool worker (overflowing to a dedicated thread if all
     // pool workers are busy on a hung host) so slow peers can never starve healthy RPCs.
@@ -3370,13 +3415,124 @@ fn direct_host(_: &thurm_client) -> bool {
     false
 }
 
-fn daemon_request(client: &Client, req: Request, timeout_ms: u64, direct: bool) -> String {
-    let timeout = (timeout_ms > 0).then(|| std::time::Duration::from_millis(timeout_ms));
-    match client.request_timeout(req, timeout) {
-        Ok(resp) => serde_json::to_string(&resp).unwrap_or_else(error_json),
-        Err(::thurm_client::ClientError::Timeout) if direct => {
-            error_json("the host did not answer in time")
+fn evict_local_pane_cache(shared: &Shared, pane: PaneId) {
+    shared.subs.lock().remove_pane(pane);
+    shared.pending_replays.lock().remove(&pane);
+    shared.pending_replays_cv.notify_all();
+    shared.pending_attach_chunks.lock().remove(&pane);
+    shared.retained_pending.lock().remove(&pane);
+    shared.grids.lock().remove(&pane);
+    if let Some(old) = shared.locals.lock().remove(&pane) {
+        old.cancel_warm(&shared.warm_queued_bytes);
+    }
+    shared.images.lock().retain(|(p, _), _| *p != pane);
+    sync_timer_worker().cancel_pane(shared.id, pane);
+    let key = shared.retention_key.lock().clone();
+    let pid = shared.daemon_pid.load(Ordering::Acquire);
+    remove_retained_pane(key.as_deref(), pid, pane);
+}
+
+fn undoable_panes_for_request(req: &Request) -> Vec<PaneId> {
+    match req {
+        Request::ClosePaneUndoable {
+            pane,
+            undoable_for_secs,
+        } if *undoable_for_secs > 0 => vec![*pane],
+        Request::ClosePanesUndoable {
+            panes,
+            undoable_for_secs,
+        } if *undoable_for_secs > 0 => panes.clone(),
+        _ => Vec::new(),
+    }
+}
+
+fn begin_pending_undo_closes(shared: &Shared, panes: &[PaneId]) {
+    if panes.is_empty() {
+        return;
+    }
+    {
+        let mut undo = shared.undo_close.lock();
+        for &pane in panes {
+            *undo.pending_closes.entry(pane).or_insert(0) += 1;
         }
+    }
+    for &pane in panes {
+        evict_local_pane_cache(shared, pane);
+    }
+}
+
+fn rollback_pending_undo_closes(shared: &Shared, panes: &[PaneId]) {
+    if panes.is_empty() {
+        return;
+    }
+    let mut undo = shared.undo_close.lock();
+    for &pane in panes {
+        if let Some(count) = undo.pending_closes.get_mut(&pane) {
+            if *count > 1 {
+                *count -= 1;
+            } else {
+                undo.pending_closes.remove(&pane);
+            }
+        }
+    }
+}
+
+fn finish_undo_restored(shared: &Shared, panes: &[thurm_proto::PaneInfo]) {
+    if panes.is_empty() {
+        return;
+    }
+    {
+        let mut undo = shared.undo_close.lock();
+        for info in panes {
+            if let Some(pending) = undo.pending_closes.remove(&info.id)
+                && pending > 0
+            {
+                *undo.suppress_pane_closed.entry(info.id).or_insert(0) += pending;
+            }
+        }
+    }
+    for info in panes {
+        evict_local_pane_cache(shared, info.id);
+    }
+}
+
+fn execute_daemon_request(
+    shared: &Shared,
+    client: &Client,
+    req: Request,
+    timeout: Option<std::time::Duration>,
+    direct: bool,
+) -> Result<Response, String> {
+    let undoable_panes = undoable_panes_for_request(&req);
+    begin_pending_undo_closes(shared, &undoable_panes);
+    match client.request_timeout(req, timeout) {
+        Ok(resp) => {
+            if let Response::UndoRestored { ref panes } = resp {
+                finish_undo_restored(shared, panes);
+            }
+            Ok(resp)
+        }
+        Err(e) => {
+            rollback_pending_undo_closes(shared, &undoable_panes);
+            if matches!(e, ::thurm_client::ClientError::Timeout) && direct {
+                Err("the host did not answer in time".into())
+            } else {
+                Err(e.to_string())
+            }
+        }
+    }
+}
+
+fn daemon_request(
+    shared: &Shared,
+    client: &Client,
+    req: Request,
+    timeout_ms: u64,
+    direct: bool,
+) -> String {
+    let timeout = (timeout_ms > 0).then(|| std::time::Duration::from_millis(timeout_ms));
+    match execute_daemon_request(shared, client, req, timeout, direct) {
+        Ok(resp) => serde_json::to_string(&resp).unwrap_or_else(error_json),
         Err(e) => error_json(e),
     }
 }
@@ -3392,7 +3548,11 @@ pub unsafe extern "C" fn thurm_send(client: *mut thurm_client, json: *const c_ch
     match parse_request_str(json, RequestCaps::from_client(&c.client)) {
         Ok(req) => {
             if let Err(req) = c.local_request(req) {
-                send_checked(&c.client, req);
+                let undoable_panes = undoable_panes_for_request(&req);
+                begin_pending_undo_closes(&c.shared, &undoable_panes);
+                if !send_checked(&c.client, req) {
+                    rollback_pending_undo_closes(&c.shared, &undoable_panes);
+                }
             }
         }
         Err(e) => log::warn!("thurm_send: {e}"),
@@ -3429,8 +3589,13 @@ pub unsafe extern "C" fn thurm_close_pane_undoable(
         Request::ClosePane { pane }
     };
     matches!(
-        c.client
-            .request_timeout(req, Some(std::time::Duration::from_secs(10))),
+        execute_daemon_request(
+            &c.shared,
+            &c.client,
+            req,
+            Some(std::time::Duration::from_secs(10)),
+            direct_host(c),
+        ),
         Ok(Response::Ok)
     )
 }
@@ -3460,26 +3625,39 @@ pub unsafe extern "C" fn thurm_close_panes_undoable(
     if undoable_for_secs > 0 && c.client.has_capability(thurm_proto::CAP_UNDO_CLOSE) {
         let secs = undoable_for_secs.min(thurm_proto::MAX_UNDOABLE_FOR_SECS);
         matches!(
-            c.client.request_timeout(
+            execute_daemon_request(
+                &c.shared,
+                &c.client,
                 Request::ClosePanesUndoable {
                     panes: pane_ids,
                     undoable_for_secs: secs,
                 },
                 Some(std::time::Duration::from_secs(10)),
+                direct_host(c),
             ),
             Ok(Response::Ok)
         )
     } else {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let mut all_ok = true;
         for pane in pane_ids {
-            if !matches!(
-                c.client.request_timeout(
-                    Request::ClosePane { pane },
-                    Some(std::time::Duration::from_secs(10)),
-                ),
-                Ok(Response::Ok)
-            ) {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
                 all_ok = false;
+                break;
+            }
+            match c
+                .client
+                .request_timeout(Request::ClosePane { pane }, Some(remaining))
+            {
+                Ok(Response::Ok) => {}
+                Err(::thurm_client::ClientError::Timeout | ::thurm_client::ClientError::Disconnected) => {
+                    all_ok = false;
+                    break;
+                }
+                Ok(_) | Err(_) => {
+                    all_ok = false;
+                }
             }
         }
         all_ok
@@ -3497,9 +3675,12 @@ pub unsafe extern "C" fn thurm_undo_close(client: *mut thurm_client) -> *mut c_c
     if !c.client.has_capability(thurm_proto::CAP_UNDO_CLOSE) {
         return std::ptr::null_mut();
     }
-    match c.client.request_timeout(
+    match execute_daemon_request(
+        &c.shared,
+        &c.client,
         Request::UndoClose,
         Some(std::time::Duration::from_secs(10)),
+        direct_host(c),
     ) {
         Ok(Response::UndoRestored { panes }) if !panes.is_empty() => serde_json::to_string(&panes)
             .ok()
@@ -10255,6 +10436,267 @@ mod tests {
             thurm_disconnect(empty_c);
         }
         empty_srv.join().unwrap();
+    }
+
+    #[test]
+    fn ffi_late_pane_closed_after_undo_restore_is_suppressed_and_preserves_live_grid() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, Event, PaneInfo, PaneSize, ServerMessage, codec};
+
+        let (client_stream, mut peer) = UnixStream::pair().unwrap();
+        let events_seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let events_clone = events_seen.clone();
+
+        let (stage_tx, stage_rx) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+
+            let mut attach_count = 0usize;
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut peer) {
+                match env.request {
+                    Request::Subscribe { pane } | Request::SubscribeSince { pane, .. } => {
+                        attach_count += 1;
+                        codec::write_message(
+                            &mut peer,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::Ok),
+                            },
+                        )
+                        .unwrap();
+                        let state = if attach_count == 1 {
+                            b"BEFORE_CLOSE".to_vec()
+                        } else {
+                            b"RESTORED_LIVE".to_vec()
+                        };
+                        codec::write_message(
+                            &mut peer,
+                            &ServerMessage::Event(Event::Attach {
+                                pane,
+                                size: PaneSize {
+                                    cols: 40,
+                                    rows: 10,
+                                    cell_width: 8,
+                                    cell_height: 16,
+                                },
+                                state,
+                            }),
+                        )
+                        .unwrap();
+                        if attach_count == 2 {
+                            // Deliver the overtaken stale Event::PaneClosed AFTER re-attach!
+                            codec::write_message(
+                                &mut peer,
+                                &ServerMessage::Event(Event::PaneClosed { pane }),
+                            )
+                            .unwrap();
+                            // Followed by a Ping-like event / Output so the test can synchronize.
+                            codec::write_message(
+                                &mut peer,
+                                &ServerMessage::Event(Event::Output {
+                                    pane,
+                                    data: b"!".to_vec(),
+                                }),
+                            )
+                            .unwrap();
+                            let _ = stage_tx.send(());
+                        }
+                    }
+                    Request::ClosePaneUndoable { .. } => {
+                        // Intentionally omit Event::PaneClosed here so Response::Ok overtakes it.
+                        codec::write_message(
+                            &mut peer,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::Ok),
+                            },
+                        )
+                        .unwrap();
+                    }
+                    Request::UndoClose => {
+                        codec::write_message(
+                            &mut peer,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::UndoRestored {
+                                    panes: vec![PaneInfo {
+                                        id: 5,
+                                        title: "zsh".into(),
+                                        alive: true,
+                                        ..Default::default()
+                                    }],
+                                }),
+                            },
+                        )
+                        .unwrap();
+                    }
+                    _ => {
+                        codec::write_message(
+                            &mut peer,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::Ok),
+                            },
+                        )
+                        .unwrap();
+                    }
+                }
+            }
+        });
+
+        unsafe extern "C" fn on_ev(ctx: *mut c_void, json: *const c_char) {
+            let log = unsafe { &*(ctx as *const Mutex<Vec<String>>) };
+            let s = unsafe { CStr::from_ptr(json) }.to_string_lossy().into_owned();
+            log.lock().push(s);
+        }
+
+        let ev_ctx = Arc::into_raw(events_clone) as *mut c_void;
+
+        let c = new_connection(Some(on_ev), None, ev_ctx, |on_ev, on_disc| {
+            Client::from_stream(client_stream, "test", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+
+        unsafe {
+            thurm_subscribe(c, 5);
+            let mut info = std::mem::zeroed::<thurm_grid_info>();
+            let mut cells: *const thurm_cell = std::ptr::null();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            while !thurm_grid_lock(c, 5, &mut info, &mut cells) {
+                assert!(std::time::Instant::now() < deadline, "initial attach timeout");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            thurm_grid_unlock(c, 5);
+
+            // Async ClosePaneUndoable followed immediately by async UndoClose (tests requestAsync path too).
+            let close_req = CString::new(r#"{"ClosePaneUndoable":{"pane":5,"undoable_for_secs":60}}"#).unwrap();
+            let (done_tx, done_rx) = std::sync::mpsc::channel::<String>();
+            unsafe extern "C" fn async_cb(ctx: *mut c_void, json: *mut c_char) {
+                let tx = unsafe { Box::from_raw(ctx as *mut std::sync::mpsc::Sender<String>) };
+                let s = unsafe { CStr::from_ptr(json) }.to_string_lossy().into_owned();
+                unsafe { thurm_string_free(json) };
+                let _ = tx.send(s);
+            }
+            thurm_request_async(
+                c,
+                close_req.as_ptr(),
+                5000,
+                Some(async_cb),
+                Box::into_raw(Box::new(done_tx)) as *mut c_void,
+            );
+            assert_eq!(done_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap(), r#""Ok""#);
+
+            // Local cache for pane 5 must already be evicted before UndoClose.
+            assert!(!thurm_grid_lock(c, 5, &mut info, &mut cells));
+
+            let undo_req = CString::new(r#""UndoClose""#).unwrap();
+            let (undo_tx, undo_rx) = std::sync::mpsc::channel::<String>();
+            thurm_request_async(
+                c,
+                undo_req.as_ptr(),
+                5000,
+                Some(async_cb),
+                Box::into_raw(Box::new(undo_tx)) as *mut c_void,
+            );
+            let undo_resp = undo_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            assert!(undo_resp.contains("UndoRestored"), "{undo_resp}");
+
+            // Re-subscribe restored pane 5 and let the overtaken stale PaneClosed + Output arrive.
+            thurm_subscribe(c, 5);
+            stage_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            let ping = CString::new(r#""Ping""#).unwrap();
+            let ping_ptr = thurm_request_timeout(c, ping.as_ptr(), 5000);
+            thurm_string_free(ping_ptr);
+
+            // Wait until the post-PaneClosed Output ('!') reaches the grid, proving PaneClosed was processed & suppressed.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+            loop {
+                if thurm_grid_lock(c, 5, &mut info, &mut cells) {
+                    let row0: String = (0..info.cols as usize)
+                        .filter_map(|col| char::from_u32((*cells.add(col)).ch))
+                        .collect();
+                    thurm_grid_unlock(c, 5);
+                    if row0.contains("RESTORED_LIVE!") {
+                        break;
+                    }
+                }
+                assert!(std::time::Instant::now() < deadline, "restored grid lost or missing output");
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+
+            // No PaneClosed event may have leaked to the Swift/iOS callback!
+            assert!(
+                !events_seen.lock().iter().any(|e| e.contains("PaneClosed")),
+                "late PaneClosed leaked: {:?}",
+                *events_seen.lock()
+            );
+
+            // Fallback multi-pane close on disconnected legacy peer breaks immediately on first error.
+            thurm_disconnect(c);
+        }
+        server.join().unwrap();
+        drop(unsafe { Arc::from_raw(ev_ctx as *const Mutex<Vec<String>>) });
+
+        // Verify fallback loop breaks on first Disconnected without attempting remaining panes.
+        let (dc_stream, mut dc_peer) = UnixStream::pair().unwrap();
+        let reqs = Arc::new(Mutex::new(Vec::<Request>::new()));
+        let reqs_c = reqs.clone();
+        let dc_srv = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut dc_peer).unwrap().unwrap();
+            let caps: Vec<String> = thurm_proto::CAPABILITIES
+                .iter()
+                .filter(|&&c| c != thurm_proto::CAP_UNDO_CLOSE)
+                .map(|c| (*c).to_owned())
+                .collect();
+            codec::write_message(
+                &mut dc_peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: caps,
+                    }),
+                },
+            )
+            .unwrap();
+            if let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut dc_peer) {
+                reqs_c.lock().push(env.request);
+            }
+            drop(dc_peer);
+        });
+        let dc_c = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+            Client::from_stream(dc_stream, "test", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        let batch = [1u64, 2, 3, 4];
+        assert!(!unsafe { thurm_close_panes_undoable(dc_c, batch.as_ptr(), batch.len(), 120) });
+        unsafe { thurm_disconnect(dc_c) };
+        dc_srv.join().unwrap();
+        assert_eq!(reqs.lock().len(), 1);
     }
 
     #[test]

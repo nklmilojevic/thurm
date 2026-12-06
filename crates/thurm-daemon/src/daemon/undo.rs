@@ -580,6 +580,13 @@ impl Daemon {
             if restored_infos.is_empty() {
                 continue;
             }
+            let restored_ids: HashSet<PaneId> = restored_infos.iter().map(|i| i.id).collect();
+            {
+                let clients = self.clients.lock();
+                for c in clients.values() {
+                    c.cancel_queued_pane_closed(&restored_ids);
+                }
+            }
             for info in &restored_infos {
                 let key = thurm_proto::TodoListKey::Pane(info.id);
                 let list = self.todos.lock().get(&key);

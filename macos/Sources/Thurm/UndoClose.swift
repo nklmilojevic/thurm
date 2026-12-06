@@ -54,15 +54,31 @@ enum UndoCloseLandingKind: Equatable, Sendable {
 }
 
 struct UndoCloseLanding: Equatable, Sendable {
+    let id: UUID
     let host: HostId
     let paneKeys: [PaneKey]
     let expiresAt: Date
     let kind: UndoCloseLandingKind
+
+    init(
+        id: UUID = UUID(),
+        host: HostId,
+        paneKeys: [PaneKey],
+        expiresAt: Date,
+        kind: UndoCloseLandingKind
+    ) {
+        self.id = id
+        self.host = host
+        self.paneKeys = paneKeys
+        self.expiresAt = expiresAt
+        self.kind = kind
+    }
 }
 
 /// Bounded LIFO stack of UI close context matching daemon-side `UndoQuarantine` entries.
 final class UndoCloseManager {
     static let maxEntries = 32
+    static let maxGroupPanes = 32
     static let defaultTTL: TimeInterval = 120
     static let maxTTL: TimeInterval = 600
 
@@ -78,7 +94,7 @@ final class UndoCloseManager {
         supportsUndoClose: (HostId) -> Bool
     ) -> Bool {
         guard !isQuick, !isTerminating, !isForceClose else { return false }
-        guard !panes.isEmpty, panes.count <= maxEntries else { return false }
+        guard !panes.isEmpty, panes.count <= maxGroupPanes else { return false }
         guard Set(panes).count == panes.count else { return false }
         let hosts = Set(panes.map(\.host))
         guard hosts.count == 1, let host = hosts.first else { return false }
@@ -98,6 +114,7 @@ final class UndoCloseManager {
         }
     }
 
+    @discardableResult
     func recordPaneClose(
         host: HostId,
         tabDragID: UInt64,
@@ -106,11 +123,13 @@ final class UndoCloseManager {
         placement: UndoPanePlacement,
         ttl: TimeInterval = UndoCloseManager.defaultTTL,
         now: Date = Date()
-    ) {
+    ) -> UUID? {
         let clamped = min(max(0, ttl), Self.maxTTL)
-        guard clamped > 0 else { return }
+        guard clamped > 0 else { return nil }
+        let id = UUID()
         push(
             UndoCloseLanding(
+                id: id,
                 host: host,
                 paneKeys: [placement.pane],
                 expiresAt: now.addingTimeInterval(clamped),
@@ -123,18 +142,22 @@ final class UndoCloseManager {
             ),
             now: now
         )
+        return id
     }
 
+    @discardableResult
     func recordTabClose(
         host: HostId,
         snapshot: UndoTabSnapshot,
         ttl: TimeInterval = UndoCloseManager.defaultTTL,
         now: Date = Date()
-    ) {
+    ) -> UUID? {
         let clamped = min(max(0, ttl), Self.maxTTL)
-        guard clamped > 0 else { return }
+        guard clamped > 0, !snapshot.layout.panes.isEmpty else { return nil }
+        let id = UUID()
         push(
             UndoCloseLanding(
+                id: id,
                 host: host,
                 paneKeys: snapshot.layout.panes,
                 expiresAt: now.addingTimeInterval(clamped),
@@ -142,6 +165,11 @@ final class UndoCloseManager {
             ),
             now: now
         )
+        return id
+    }
+
+    func remove(id: UUID) {
+        entries.removeAll { $0.id == id }
     }
 
     func hasValidEntries(now: Date = Date()) -> Bool {

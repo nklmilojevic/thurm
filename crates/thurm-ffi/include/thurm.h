@@ -215,7 +215,7 @@ bool thurm_close_pane_undoable(thurm_client *client, thurm_pane_id pane,
  * (clamped to 600). Falls back to immediate `ClosePane` for each pane when
  * `undoable_for_secs == 0` or the daemon lacks `undo_close`. Returns false on NULL/invalid
  * arguments or error. */
-bool thurm_close_panes_undoable(thurm_client *client, const uint64_t *panes, size_t count,
+bool thurm_close_panes_undoable(thurm_client *client, const thurm_pane_id *panes, size_t count,
                                 uint32_t undoable_for_secs);
 
 /* Restore the most recently undoably closed pane or pane group for this caller on

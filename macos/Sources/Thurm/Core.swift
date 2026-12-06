@@ -679,9 +679,10 @@ final class Core {
                     tlog("unparseable event: \(text.prefix(200))")
                     return
                 }
+                let prev = core.dispatchingEventSequence
                 core.dispatchingEventSequence = seq
+                defer { core.dispatchingEventSequence = prev }
                 core.delegate?.coreDidReceiveEvent(v.name, payload: v.payload, host: host)
-                core.dispatchingEventSequence = 0
             }
         }
     }
@@ -1079,28 +1080,67 @@ final class Core {
         return thurm_supports_undo_close(c)
     }
 
-    func closePaneUndoable(_ pane: PaneKey, undoableForSecs: UInt32 = 120) -> Bool {
-        guard let c = clients[pane.host] else { return false }
-        return thurm_close_pane_undoable(c, pane.id, undoableForSecs)
-    }
-
-    func closePanesUndoable(_ panes: [PaneKey], host: HostId, undoableForSecs: UInt32 = 120) -> Bool {
-        guard let c = clients[host], !panes.isEmpty, panes.allSatisfy({ $0.host == host }) else {
-            return false
-        }
-        let ids = panes.map(\.id)
-        return ids.withUnsafeBufferPointer { buf in
-            guard let base = buf.baseAddress else { return false }
-            return thurm_close_panes_undoable(c, base, ids.count, undoableForSecs)
+    func closePaneUndoableAsync(
+        _ pane: PaneKey,
+        undoableForSecs: UInt32 = 120,
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
+    ) {
+        let clamped = min(undoableForSecs, 600)
+        let payload: Any = clamped > 0 && supportsUndoClose(host: pane.host)
+            ? ["ClosePaneUndoable": ["pane": pane.number, "undoable_for_secs": clamped]]
+            : ["ClosePane": ["pane": pane.number]]
+        requestAsync(object: payload, host: pane.host, timeout: Core.mainThreadTimeout) { resp in
+            completion(JSON.variant(resp)?.name == "Ok")
         }
     }
 
-    func undoClose(host: HostId = localHost) -> [PaneInfo]? {
-        guard let c = clients[host], let raw = thurm_undo_close(c) else { return nil }
-        defer { thurm_string_free(raw) }
-        guard let list = JSON.decode(String(cString: raw)) as? [Any] else { return nil }
-        let restored = list.compactMap { PaneInfo(json: $0, host: host) }
-        return restored.isEmpty ? nil : restored
+    func closePanesUndoableAsync(
+        _ panes: [PaneKey],
+        host: HostId,
+        undoableForSecs: UInt32 = 120,
+        completion: @escaping @MainActor @Sendable (Bool) -> Void
+    ) {
+        guard !panes.isEmpty, panes.allSatisfy({ $0.host == host }) else {
+            completion(false)
+            return
+        }
+        if panes.count == 1 {
+            closePaneUndoableAsync(panes[0], undoableForSecs: undoableForSecs, completion: completion)
+            return
+        }
+        let clamped = min(undoableForSecs, 600)
+        guard clamped > 0, supportsUndoClose(host: host) else {
+            completion(false)
+            return
+        }
+        requestAsync(
+            object: ["ClosePanesUndoable": ["panes": panes.map(\.number), "undoable_for_secs": clamped]],
+            host: host,
+            timeout: Core.mainThreadTimeout
+        ) { resp in
+            completion(JSON.variant(resp)?.name == "Ok")
+        }
+    }
+
+    func undoCloseAsync(
+        host: HostId = localHost,
+        completion: @escaping @MainActor @Sendable ([PaneInfo]?) -> Void
+    ) {
+        guard isConnected(host), supportsUndoClose(host: host) else {
+            completion(nil)
+            return
+        }
+        requestAsync(object: "UndoClose", host: host, timeout: Core.mainThreadTimeout) { resp in
+            guard let v = JSON.variant(resp), v.name == "UndoRestored",
+                  let d = v.payload as? [String: Any],
+                  let list = d["panes"] as? [Any]
+            else {
+                completion(nil)
+                return
+            }
+            let restored = list.compactMap { PaneInfo(json: $0, host: host) }
+            completion(restored.isEmpty ? nil : restored)
+        }
     }
 
     /// Sends `files` (local paths, each with the name to send it as, or nil for its own) to

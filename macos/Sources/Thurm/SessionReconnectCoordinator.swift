@@ -209,6 +209,8 @@ extension SessionManager {
 
     func handleDisconnect(host: HostId) {
         guard !isTerminating else { return }
+        undoCloseHostEpochs[host, default: 0] += 1
+        inFlightUndoableCloses.removeValue(forKey: host)
         undoCloseManager.removeAll(host: host)
         suppressedCloseUntilSeq = suppressedCloseUntilSeq.filter { $0.key.host != host }
         clipboardSpool.cancel(host: host)
@@ -301,6 +303,10 @@ extension SessionManager {
 
     func prepareForTermination() {
         guard !isTerminating else { return }
+        undoCloseGlobalEpoch += 1
+        inFlightUndoableCloses.removeAll()
+        isUndoingClose = false
+        queuedUndoCloseCount = 0
         undoCloseManager.removeAll()
         suppressedCloseUntilSeq.removeAll()
         clipboardSpool.cancel()

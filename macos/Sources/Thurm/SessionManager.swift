@@ -37,6 +37,11 @@ final class SessionManager: NSObject, CoreDelegate {
     let undoCloseManager = UndoCloseManager()
     var suppressedCloseUntilSeq: [PaneKey: UInt64] = [:]
     var undoCloseTransport = UndoCloseTransport.live
+    var inFlightUndoableCloses: [HostId: Int] = [:]
+    var isUndoingClose = false
+    var queuedUndoCloseCount = 0
+    var undoCloseHostEpochs: [HostId: Int] = [:]
+    var undoCloseGlobalEpoch = 0
     /// Every pane of every connected daemon (a disconnected host's keep their last state).
     var panes: [PaneKey: PaneInfo] = [:]
     /// Panes whose current agent state is on the Dock badge but the user has seen.

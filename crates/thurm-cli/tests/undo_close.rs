@@ -71,7 +71,7 @@ fn spawn_fake_daemon(
 
 #[test]
 fn close_undoable_and_undo_close_cli_roundtrip() {
-    // 1. `thurm close --undoable` (default 120s) and `--undoable 60`.
+    // 1. `thurm close --undoable` (default 120s), `--undoable 5` (pane 5!), `--undoable 5 6`, and `--undoable=60`.
     for (name, args, expected) in [
         (
             "default-ttl",
@@ -82,10 +82,26 @@ fn close_undoable_and_undo_close_cli_roundtrip() {
             },
         ),
         (
-            "explicit-ttl",
-            vec!["close", "--undoable", "60", "-p", "9"],
+            "positional-pane-after-undoable",
+            vec!["close", "--undoable", "5"],
             Request::ClosePaneUndoable {
-                pane: 9,
+                pane: 5,
+                undoable_for_secs: 120,
+            },
+        ),
+        (
+            "positional-panes-after-undoable",
+            vec!["close", "--undoable", "5", "6"],
+            Request::ClosePanesUndoable {
+                panes: vec![5, 6],
+                undoable_for_secs: 120,
+            },
+        ),
+        (
+            "explicit-ttl",
+            vec!["close", "--undoable=60", "5"],
+            Request::ClosePaneUndoable {
+                pane: 5,
                 undoable_for_secs: 60,
             },
         ),
@@ -132,7 +148,7 @@ fn close_undoable_and_undo_close_cli_roundtrip() {
         let srv = spawn_fake_daemon(listener, true, Ok(Response::Ok));
         let out = Command::new(env!("CARGO_BIN_EXE_thurm"))
             .env("THURM_SOCKET", &env.socket)
-            .args(["close", "--undoable", ttl, "-p", "7"])
+            .args(["close", &format!("--undoable={ttl}"), "-p", "7"])
             .output()
             .unwrap();
         assert!(!out.status.success(), "{name} should fail");

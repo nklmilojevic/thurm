@@ -1,21 +1,27 @@
 import AppKit
 
-/// Injectable FFI/Core boundary for undoable closes and `UndoClose` restoration.
+/// Injectable FFI/Core boundary for non-blocking undoable closes and `UndoClose` restoration.
 struct UndoCloseTransport: Sendable {
     var isConnected: @MainActor @Sendable (HostId) -> Bool
     var supportsUndoClose: @MainActor @Sendable (HostId) -> Bool
-    var closePaneUndoable: @MainActor @Sendable (PaneKey, UInt32) -> Bool
-    var closePanesUndoable: @MainActor @Sendable ([PaneKey], HostId, UInt32) -> Bool
-    var undoClose: @MainActor @Sendable (HostId) -> [PaneInfo]?
+    var closePaneUndoableAsync: @MainActor @Sendable (PaneKey, UInt32, @escaping @MainActor @Sendable (Bool) -> Void) -> Void
+    var closePanesUndoableAsync: @MainActor @Sendable ([PaneKey], HostId, UInt32, @escaping @MainActor @Sendable (Bool) -> Void) -> Void
+    var undoCloseAsync: @MainActor @Sendable (HostId, @escaping @MainActor @Sendable ([PaneInfo]?) -> Void) -> Void
     var sendClosePane: @MainActor @Sendable (PaneKey) -> Void
     var currentEventSeq: @MainActor @Sendable (HostId) -> UInt64
 
     static let live = UndoCloseTransport(
         isConnected: { Core.shared.isConnected($0) },
         supportsUndoClose: { Core.shared.supportsUndoClose(host: $0) },
-        closePaneUndoable: { Core.shared.closePaneUndoable($0, undoableForSecs: $1) },
-        closePanesUndoable: { Core.shared.closePanesUndoable($0, host: $1, undoableForSecs: $2) },
-        undoClose: { Core.shared.undoClose(host: $0) },
+        closePaneUndoableAsync: { pane, ttl, completion in
+            Core.shared.closePaneUndoableAsync(pane, undoableForSecs: ttl, completion: completion)
+        },
+        closePanesUndoableAsync: { panes, host, ttl, completion in
+            Core.shared.closePanesUndoableAsync(panes, host: host, undoableForSecs: ttl, completion: completion)
+        },
+        undoCloseAsync: { host, completion in
+            Core.shared.undoCloseAsync(host: host, completion: completion)
+        },
         sendClosePane: { id in
             Core.shared.send(object: ["ClosePane": ["pane": id.number]], host: id.host)
             DiagnosticsCollector.shared.recordEvent(
@@ -53,6 +59,33 @@ extension SessionManager {
         )
     }
 
+    private func beginInFlightUndoableClose(host: HostId) -> (hostEpoch: Int, globalEpoch: Int) {
+        inFlightUndoableCloses[host, default: 0] += 1
+        return (undoCloseHostEpochs[host] ?? 0, undoCloseGlobalEpoch)
+    }
+
+    private func finishInFlightUndoableClose(
+        host: HostId,
+        epochs: (hostEpoch: Int, globalEpoch: Int),
+        ok: Bool,
+        landingID: UUID?,
+        now: Date
+    ) {
+        guard undoCloseGlobalEpoch == epochs.globalEpoch,
+              (undoCloseHostEpochs[host] ?? 0) == epochs.hostEpoch
+        else { return }
+        let remaining = max(0, (inFlightUndoableCloses[host] ?? 1) - 1)
+        if remaining == 0 {
+            inFlightUndoableCloses.removeValue(forKey: host)
+        } else {
+            inFlightUndoableCloses[host] = remaining
+        }
+        if !ok, let landingID {
+            undoCloseManager.remove(id: landingID)
+        }
+        drainQueuedUndoCloseIfReady(now: now)
+    }
+
     func closePaneFromUser(_ id: PaneKey, now: Date = Date()) {
         let t = tab(for: id)
         let c = t?.windowController
@@ -71,44 +104,42 @@ extension SessionManager {
         let ttl = UInt32(UndoCloseManager.defaultTTL)
         let isLastPane = t.content.paneIds == [id]
         let wsName = workspace(c.workspaceID)?.name
-        if isLastPane {
-            let snapshot = makeUndoTabSnapshot(for: t, in: c)
-            evictWarmPane(id)
-            if undoCloseTransport.closePaneUndoable(id, ttl) {
-                undoCloseManager.recordTabClose(host: id.host, snapshot: snapshot, ttl: UndoCloseManager.defaultTTL, now: now)
-                DiagnosticsCollector.shared.recordEvent(
-                    direction: .request,
-                    host: id.host,
-                    kind: "ClosePaneUndoable",
-                    summary: "pane \(id.number)"
-                )
-                panes.removeValue(forKey: id)
-                return
-            }
+        let landingID: UUID? = if isLastPane {
+            undoCloseManager.recordTabClose(
+                host: id.host,
+                snapshot: makeUndoTabSnapshot(for: t, in: c),
+                ttl: UndoCloseManager.defaultTTL,
+                now: now
+            )
         } else {
-            let placement = UndoPanePlacement.capture(pane: id, in: t.content)
-            evictWarmPane(id)
-            if undoCloseTransport.closePaneUndoable(id, ttl) {
-                undoCloseManager.recordPaneClose(
-                    host: id.host,
-                    tabDragID: t.dragID,
-                    workspaceID: c.workspaceID,
-                    workspaceName: wsName,
-                    placement: placement,
-                    ttl: UndoCloseManager.defaultTTL,
-                    now: now
-                )
-                DiagnosticsCollector.shared.recordEvent(
-                    direction: .request,
-                    host: id.host,
-                    kind: "ClosePaneUndoable",
-                    summary: "pane \(id.number)"
-                )
-                panes.removeValue(forKey: id)
-                return
-            }
+            undoCloseManager.recordPaneClose(
+                host: id.host,
+                tabDragID: t.dragID,
+                workspaceID: c.workspaceID,
+                workspaceName: wsName,
+                placement: UndoPanePlacement.capture(pane: id, in: t.content),
+                ttl: UndoCloseManager.defaultTTL,
+                now: now
+            )
         }
-        sendClosePane(id)
+        evictWarmPane(id)
+        panes.removeValue(forKey: id)
+        DiagnosticsCollector.shared.recordEvent(
+            direction: .request,
+            host: id.host,
+            kind: "ClosePaneUndoable",
+            summary: "pane \(id.number)"
+        )
+        let epochs = beginInFlightUndoableClose(host: id.host)
+        undoCloseTransport.closePaneUndoableAsync(id, ttl) { [weak self] ok in
+            self?.finishInFlightUndoableClose(
+                host: id.host,
+                epochs: epochs,
+                ok: ok,
+                landingID: landingID,
+                now: now
+            )
+        }
     }
 
     func closeTabPanes(
@@ -132,62 +163,143 @@ extension SessionManager {
         }
         let snapshot = makeUndoTabSnapshot(for: tab, in: controller)
         let ttl = UInt32(UndoCloseManager.defaultTTL)
-        for id in paneIds { evictWarmPane(id) }
-        let ok: Bool = if paneIds.count == 1 {
-            undoCloseTransport.closePaneUndoable(paneIds[0], ttl)
-        } else {
-            undoCloseTransport.closePanesUndoable(paneIds, host, ttl)
+        let landingID = undoCloseManager.recordTabClose(
+            host: host,
+            snapshot: snapshot,
+            ttl: UndoCloseManager.defaultTTL,
+            now: now
+        )
+        for id in paneIds {
+            evictWarmPane(id)
+            panes.removeValue(forKey: id)
         }
-        if ok {
-            undoCloseManager.recordTabClose(host: host, snapshot: snapshot, ttl: UndoCloseManager.defaultTTL, now: now)
-            DiagnosticsCollector.shared.recordEvent(
-                direction: .request,
+        DiagnosticsCollector.shared.recordEvent(
+            direction: .request,
+            host: host,
+            kind: paneIds.count == 1 ? "ClosePaneUndoable" : "ClosePanesUndoable",
+            summary: "\(paneIds.count) pane(s)"
+        )
+        let epochs = beginInFlightUndoableClose(host: host)
+        let onDone: @MainActor @Sendable (Bool) -> Void = { [weak self] ok in
+            self?.finishInFlightUndoableClose(
                 host: host,
-                kind: paneIds.count == 1 ? "ClosePaneUndoable" : "ClosePanesUndoable",
-                summary: "\(paneIds.count) pane(s)"
+                epochs: epochs,
+                ok: ok,
+                landingID: landingID,
+                now: now
             )
-            for id in paneIds { panes.removeValue(forKey: id) }
+        }
+        if paneIds.count == 1 {
+            undoCloseTransport.closePaneUndoableAsync(paneIds[0], ttl, onDone)
         } else {
-            for id in paneIds { sendClosePane(id) }
+            undoCloseTransport.closePanesUndoableAsync(paneIds, host, ttl, onDone)
         }
     }
 
-    @discardableResult
-    func undoClose(now: Date = Date()) -> Bool {
+    func undoClose(
+        now: Date = Date(),
+        completion: (@MainActor @Sendable (Bool) -> Void)? = nil
+    ) {
+        undoCloseManager.pruneExpired(now: now)
+        let fallbackHost = currentRegularController.flatMap { workspace($0.workspaceID)?.host ?? $0.host } ?? localHost
+        let preferredHost = undoCloseManager.preferredUndoHost(fallback: fallbackHost, now: now)
+        if isUndoingClose || inFlightUndoableCloses[preferredHost, default: 0] > 0 {
+            if queuedUndoCloseCount < UndoCloseManager.maxEntries {
+                queuedUndoCloseCount += 1
+            }
+            return
+        }
+        isUndoingClose = true
+        performUndoClose(now: now, triedHosts: [], completion: completion)
+    }
+
+    private func drainQueuedUndoCloseIfReady(now: Date = Date()) {
+        guard !isUndoingClose, queuedUndoCloseCount > 0 else { return }
+        let fallbackHost = currentRegularController.flatMap { workspace($0.workspaceID)?.host ?? $0.host } ?? localHost
+        let preferredHost = undoCloseManager.preferredUndoHost(fallback: fallbackHost, now: now)
+        guard inFlightUndoableCloses[preferredHost, default: 0] == 0 else { return }
+        queuedUndoCloseCount -= 1
+        undoClose(now: now)
+    }
+
+    private func performUndoClose(
+        now: Date,
+        triedHosts: Set<HostId>,
+        completion: (@MainActor @Sendable (Bool) -> Void)?
+    ) {
         undoCloseManager.pruneExpired(now: now)
         let fallbackHost = currentRegularController.flatMap { workspace($0.workspaceID)?.host ?? $0.host } ?? localHost
 
-        while true {
-            let targetHost = undoCloseManager.preferredUndoHost(fallback: fallbackHost, now: now)
-            if undoCloseTransport.isConnected(targetHost),
-               undoCloseTransport.supportsUndoClose(targetHost),
-               let restored = undoCloseTransport.undoClose(targetHost),
-               !restored.isEmpty {
-                let cutoff = undoCloseTransport.currentEventSeq(targetHost)
+        let targetHost: HostId
+        if let entry = undoCloseManager.entries.last(where: { !triedHosts.contains($0.host) }) {
+            targetHost = entry.host
+        } else if !triedHosts.contains(fallbackHost) {
+            targetHost = fallbackHost
+        } else {
+            isUndoingClose = false
+            currentController?.content.focusedView?.showToast("Nothing to undo close")
+            completion?(false)
+            drainQueuedUndoCloseIfReady(now: now)
+            return
+        }
+
+        if inFlightUndoableCloses[targetHost, default: 0] > 0 {
+            isUndoingClose = false
+            if queuedUndoCloseCount < UndoCloseManager.maxEntries {
+                queuedUndoCloseCount += 1
+            }
+            return
+        }
+
+        var nextTried = triedHosts
+        nextTried.insert(targetHost)
+
+        guard undoCloseTransport.isConnected(targetHost),
+              undoCloseTransport.supportsUndoClose(targetHost)
+        else {
+            undoCloseManager.removeAll(host: targetHost)
+            performUndoClose(now: now, triedHosts: nextTried, completion: completion)
+            return
+        }
+
+        let hostEpoch = undoCloseHostEpochs[targetHost] ?? 0
+        let globalEpoch = undoCloseGlobalEpoch
+        undoCloseTransport.undoCloseAsync(targetHost) { [weak self] restored in
+            guard let self else { return }
+            guard self.undoCloseGlobalEpoch == globalEpoch else {
+                self.isUndoingClose = false
+                self.queuedUndoCloseCount = 0
+                completion?(false)
+                return
+            }
+            if (self.undoCloseHostEpochs[targetHost] ?? 0) != hostEpoch {
+                self.performUndoClose(now: now, triedHosts: nextTried, completion: completion)
+                return
+            }
+            if let restored, !restored.isEmpty {
+                let cutoff = self.undoCloseTransport.currentEventSeq(targetHost)
                 for info in restored {
-                    panes[info.key] = info
+                    self.panes[info.key] = info
                     if cutoff > 0 {
-                        suppressedCloseUntilSeq[info.key] = cutoff
+                        self.suppressedCloseUntilSeq[info.key] = cutoff
                     }
                 }
-                let landing = undoCloseManager.consumeMatchingLanding(
+                let landing = self.undoCloseManager.consumeMatchingLanding(
                     for: restored.map(\.key),
                     host: targetHost,
                     now: now
                 )
-                applyRestoredUndoClose(restored: restored, host: targetHost, landing: landing)
-                focusChanged()
-                refreshSidebars()
-                updateDockBadge()
-                scheduleLayoutSave()
-                return true
-            }
-
-            let hadEntriesForHost = undoCloseManager.entries.contains { $0.host == targetHost }
-            undoCloseManager.removeAll(host: targetHost)
-            if !hadEntriesForHost || undoCloseManager.entries.isEmpty {
-                currentController?.content.focusedView?.showToast("Nothing to undo close")
-                return false
+                self.applyRestoredUndoClose(restored: restored, host: targetHost, landing: landing)
+                self.focusChanged()
+                self.refreshSidebars()
+                self.updateDockBadge()
+                self.scheduleLayoutSave()
+                self.isUndoingClose = false
+                completion?(true)
+                self.drainQueuedUndoCloseIfReady(now: now)
+            } else {
+                self.undoCloseManager.removeAll(host: targetHost)
+                self.performUndoClose(now: now, triedHosts: nextTried, completion: completion)
             }
         }
     }
@@ -256,9 +368,6 @@ extension SessionManager {
             return
         }
         let tab = TabItem(layout: layout)
-        if tab.unread {
-            tab.keepUnreadUntilFocusLeavesOrInteracted = true
-        }
         restoreTab(
             tab,
             host: host,
@@ -297,6 +406,10 @@ extension SessionManager {
             )
         }
 
+        if placement.preCloseZoomed == paneKey, targetTab.content.root.contains(paneKey) {
+            targetTab.content.zoom(paneKey, true)
+        }
+
         if controller.usesSingleWindowTabs && group(of: controller).count == 1 {
             if controller.selectedTab !== targetTab {
                 controller.selectTab(targetTab, focus: true)
@@ -306,6 +419,12 @@ extension SessionManager {
         controller.updateTitle()
     }
 
+    private func applyPreservedUnread(to target: TabItem?, preserveUnread: Bool) {
+        guard preserveUnread, let target else { return }
+        target.keepUnreadUntilFocusLeavesOrInteracted = true
+        target.unread = true
+    }
+
     private func restoreTab(
         _ tab: TabItem,
         host: HostId,
@@ -313,10 +432,11 @@ extension SessionManager {
         preferredWorkspaceName: String?,
         preferredTabIndex: Int?
     ) {
+        let preserveUnread = tab.unread
         // 1. Restore into original workspace when it still exists on `host`.
         if let wsID = preferredWorkspaceID, let ws = workspace(wsID), ws.host == host {
             if let c = controllerShowing(ws) {
-                insertTab(tab, into: c, preferredIndex: preferredTabIndex)
+                insertTab(tab, into: c, preferredIndex: preferredTabIndex, preserveUnread: preserveUnread)
                 return
             }
             insertTab(tab, intoHiddenWorkspace: ws, preferredIndex: preferredTabIndex)
@@ -326,6 +446,7 @@ extension SessionManager {
             } else {
                 openWorkspaceInNewWindow(ws)
             }
+            applyPreservedUnread(to: controllerShowing(ws)?.selectedTab, preserveUnread: preserveUnread)
             return
         }
 
@@ -337,69 +458,31 @@ extension SessionManager {
         }
         if let c = matchingRegular {
             let fallbackIdx = preferredTabIndex ?? (c.usesSingleWindowTabs ? c.selectedTabIndex + 1 : nil)
-            insertTab(tab, into: c, preferredIndex: fallbackIdx)
+            insertTab(tab, into: c, preferredIndex: fallbackIdx, preserveUnread: preserveUnread)
             return
         }
 
         // 3. No regular window open for `host`: reopen a hidden workspace or create a new one.
         let ws = workspacesByRecency.first { $0.host == host && !isShown($0) }
             ?? makeWorkspace(name: preferredWorkspaceName, host: host)
-        if config.sidebarTabs {
-            var allTabs: [TabItem]
-            if let cached = ws.takeCachedTabs() {
-                allTabs = cached.tabs
-            } else {
-                allTabs = ws.hiddenTabs.map { TabItem(layout: $0) }
-                ws.hiddenTabs = []
-                ws.hiddenSelectedTab = 0
-            }
-            let pos = min(max(0, preferredTabIndex ?? allTabs.count), allTabs.count)
-            allTabs.insert(tab, at: pos)
-            let frame = currentRegularController?.window?.frame
-            let c = makeController(tabs: allTabs, selectedIndex: pos, frame: frame)
-            c.workspaceID = ws.id
-            ws.lastActive = Date()
-            showAsNewWindow(c, frame: frame)
-        } else {
-            let c = makeController(tabs: [tab], selectedIndex: 0, frame: nil)
-            c.workspaceID = ws.id
-            ws.lastActive = Date()
-            if !ws.hiddenTabs.isEmpty {
-                let frame = currentRegularController?.window?.frame
-                withWorkspaceSwitchBatch {
-                    showAsNewWindow(c, frame: frame)
-                    var previous = c
-                    for hidden in ws.hiddenTabs {
-                        let t = makeController(
-                            root: SplitNode(layout: hidden.root),
-                            focused: hidden.focusedKey,
-                            zoomed: hidden.zoomedKey,
-                            title: hidden.title,
-                            frame: nil,
-                            floating: hidden.floating
-                        )
-                        t.adopt(hidden)
-                        attachAsTab(t, to: previous)
-                        previous = t
-                    }
-                    ws.hiddenTabs = []
-                    c.window?.makeKeyAndOrderFront(nil)
-                }
-                (c.window as? TerminalWindow)?.finishWorkspaceSwitchSync()
-            } else {
-                showAsNewWindow(c, frame: nil)
-            }
-        }
+        insertTab(tab, intoHiddenWorkspace: ws, preferredIndex: preferredTabIndex)
+        openWorkspaceInNewWindow(ws, frame: currentRegularController?.window?.frame)
+        applyPreservedUnread(to: controllerShowing(ws)?.selectedTab, preserveUnread: preserveUnread)
     }
 
     private func insertTab(
         _ tab: TabItem,
         into controller: TerminalWindowController,
-        preferredIndex: Int?
+        preferredIndex: Int?,
+        preserveUnread: Bool
     ) {
+        if preserveUnread {
+            tab.keepUnreadUntilFocusLeavesOrInteracted = true
+        }
         if controller.usesSingleWindowTabs && group(of: controller).count == 1 {
             controller.insertTab(tab, at: preferredIndex, select: true)
             controller.window?.makeKeyAndOrderFront(nil)
+            applyPreservedUnread(to: tab, preserveUnread: preserveUnread)
         } else {
             let nc = makeController(tabs: [tab], selectedIndex: 0, frame: nil)
             nc.workspaceID = controller.workspaceID
@@ -412,6 +495,7 @@ extension SessionManager {
             let ordered: NSWindow.OrderingMode = (preferredIndex == 0) ? .below : .above
             attachAsTab(nc, to: anchor, ordered: ordered)
             nc.window?.makeKeyAndOrderFront(nil)
+            applyPreservedUnread(to: tab, preserveUnread: preserveUnread)
         }
     }
 
