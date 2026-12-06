@@ -127,7 +127,7 @@ fn canonical_key_name(raw: &str) -> Option<String> {
         return None;
     }
     let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.contains('>') {
+    if trimmed.is_empty() || (trimmed.contains('>') && trimmed != ">") {
         return None;
     }
     if trimmed.chars().count() == 1 {
@@ -148,6 +148,7 @@ fn canonical_key_name(raw: &str) -> Option<String> {
             '`' => Some("grave"),
             '[' => Some("left_bracket"),
             ']' => Some("right_bracket"),
+            '>' => Some("greater"),
             ' ' => Some("space"),
             '\t' => Some("tab"),
             _ => None,
@@ -179,6 +180,7 @@ fn canonical_key_name(raw: &str) -> Option<String> {
         "grave" | "backtick" => Some("grave"),
         "left_bracket" => Some("left_bracket"),
         "right_bracket" => Some("right_bracket"),
+        "greater" => Some("greater"),
         "enter" | "return" => Some("enter"),
         "esc" | "escape" => Some("esc"),
         "space" => Some("space"),
@@ -207,6 +209,26 @@ fn canonical_key_name(raw: &str) -> Option<String> {
     None
 }
 
+/// Splits a sequence on `>` separators while keeping `+>` (e.g. `cmd+>`) together as one step.
+fn split_sequence_steps(spec: &str) -> Vec<&str> {
+    let mut steps = Vec::new();
+    let mut start = 0;
+    let mut prev_non_space: Option<char> = None;
+    for (idx, ch) in spec.char_indices() {
+        if ch == '>' && prev_non_space != Some('+') {
+            steps.push(&spec[start..idx]);
+            start = idx + 1;
+            prev_non_space = Some('>');
+            continue;
+        }
+        if !ch.is_whitespace() {
+            prev_non_space = Some(ch);
+        }
+    }
+    steps.push(&spec[start..]);
+    steps
+}
+
 /// Parses a single chord or `>`-separated multi-key sequence (1 to [`MAX_SEQUENCE_STEPS`] steps).
 pub fn parse_key_sequence(spec: &str) -> Result<Vec<String>, String> {
     if has_disallowed_control(spec) {
@@ -216,7 +238,7 @@ pub fn parse_key_sequence(spec: &str) -> Result<Vec<String>, String> {
     if trimmed.is_empty() {
         return Err("empty keybinding".into());
     }
-    let raw_steps: Vec<&str> = trimmed.split('>').collect();
+    let raw_steps = split_sequence_steps(trimmed);
     if raw_steps.iter().any(|s| s.trim().is_empty()) {
         return Err(format!("empty step in key sequence {spec:?}"));
     }
@@ -309,6 +331,16 @@ mod tests {
             vec!["shift+cmd+l"]
         );
         assert_eq!(parse_key_sequence("cmd++").unwrap(), vec!["cmd+plus"]);
+        assert_eq!(parse_key_sequence("cmd+>").unwrap(), vec!["cmd+greater"]);
+        assert_eq!(parse_key_sequence("cmd+greater").unwrap(), vec!["cmd+greater"]);
+        assert_eq!(
+            parse_key_sequence("cmd+>>c").unwrap(),
+            vec!["cmd+greater", "c"]
+        );
+        assert_eq!(
+            parse_key_sequence("ctrl+a>cmd+>").unwrap(),
+            vec!["ctrl+a", "cmd+greater"]
+        );
         assert_eq!(
             parse_key_sequence("ctrl+a > c").unwrap(),
             vec!["ctrl+a", "c"]

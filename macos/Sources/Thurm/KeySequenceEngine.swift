@@ -68,14 +68,14 @@ enum KeySequenceParser {
     private static let symbolToName: [Character: String] = [
         "+": "plus", "-": "minus", "=": "equal", ",": "comma", ".": "period", "/": "slash",
         "\\": "backslash", ";": "semicolon", "'": "quote", "`": "grave", "[": "left_bracket",
-        "]": "right_bracket", " ": "space", "\t": "tab",
+        "]": "right_bracket", ">": "greater", " ": "space", "\t": "tab",
     ]
 
     private static let keyAliases: [String: String] = [
         "plus": "plus", "minus": "minus", "equal": "equal", "comma": "comma",
         "period": "period", "slash": "slash", "backslash": "backslash", "semicolon": "semicolon",
         "quote": "quote", "grave": "grave", "backtick": "grave",
-        "left_bracket": "left_bracket", "right_bracket": "right_bracket",
+        "left_bracket": "left_bracket", "right_bracket": "right_bracket", "greater": "greater",
         "enter": "enter", "return": "enter", "esc": "esc", "escape": "esc",
         "space": "space", "tab": "tab", "backspace": "backspace", "delete": "delete",
         "left": "left", "right": "right", "up": "up", "down": "down",
@@ -98,7 +98,7 @@ enum KeySequenceParser {
     private static let displayNames: [String: String] = [
         "plus": "+", "minus": "-", "equal": "=", "comma": ",", "period": ".", "slash": "/",
         "backslash": "\\", "semicolon": ";", "quote": "'", "grave": "`",
-        "left_bracket": "[", "right_bracket": "]",
+        "left_bracket": "[", "right_bracket": "]", "greater": ">",
         "enter": "↩", "tab": "⇥", "space": "Space", "esc": "⎋",
         "backspace": "⌫", "delete": "⌦",
         "left": "←", "right": "→", "up": "↑", "down": "↓",
@@ -146,7 +146,7 @@ enum KeySequenceParser {
     static func parseChord(_ spec: String) -> KeyChord? {
         guard !hasDisallowedScalar(spec) else { return nil }
         let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, !trimmed.contains(">") else { return nil }
+        guard !trimmed.isEmpty else { return nil }
 
         let rawMods: [String]
         let rawKey: String
@@ -197,7 +197,7 @@ enum KeySequenceParser {
     private static func canonicalKeyName(_ raw: String) -> String? {
         guard !hasDisallowedScalar(raw) else { return nil }
         let trimmed = raw.trimmingCharacters(in: .whitespaces)
-        guard !trimmed.isEmpty, !trimmed.contains(">") else { return nil }
+        guard !trimmed.isEmpty, !(trimmed.contains(">") && trimmed != ">") else { return nil }
         if trimmed.unicodeScalars.count == 1, let scalar = trimmed.unicodeScalars.first {
             let v = scalar.value
             if v < 0x20 || (v >= 0x7F && v <= 0x9F) { return nil }
@@ -214,11 +214,35 @@ enum KeySequenceParser {
         return nil
     }
 
+    /// Splits a sequence on `>` separators while keeping `+>` (e.g. `cmd+>`) together as one step.
+    static func splitSteps(_ spec: String) -> [String] {
+        var steps: [String] = []
+        var start = spec.startIndex
+        var prevNonSpace: Character?
+        var idx = spec.startIndex
+        while idx < spec.endIndex {
+            let ch = spec[idx]
+            if ch == ">" && prevNonSpace != "+" {
+                steps.append(String(spec[start..<idx]))
+                start = spec.index(after: idx)
+                prevNonSpace = ">"
+                idx = start
+                continue
+            }
+            if !ch.isWhitespace {
+                prevNonSpace = ch
+            }
+            idx = spec.index(after: idx)
+        }
+        steps.append(String(spec[start...]))
+        return steps
+    }
+
     static func parse(_ spec: String) -> [KeyChord]? {
         guard !hasDisallowedScalar(spec) else { return nil }
         let trimmed = spec.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return nil }
-        let rawSteps = trimmed.split(separator: ">", omittingEmptySubsequences: false)
+        let rawSteps = splitSteps(trimmed)
         guard (1...maxSteps).contains(rawSteps.count) else { return nil }
         var steps: [KeyChord] = []
         steps.reserveCapacity(rawSteps.count)
@@ -245,7 +269,6 @@ enum KeySequenceParser {
 
     private static func isLatinKeyScalar(_ scalar: Unicode.Scalar) -> Bool {
         let v = scalar.value
-        guard v != 0x3E else { return false } // '>' separates key sequences
         return (v >= 0x21 && v <= 0x7E) || (v >= 0x00C0 && v <= 0x024F)
     }
 
@@ -279,7 +302,7 @@ enum KeySequenceParser {
                 keyName = symbolToName[ch] ?? String(ch)
             } else if let s = layoutLower, s.unicodeScalars.count == 1,
                       let scalar = s.unicodeScalars.first,
-                      scalar.value >= 0x20, scalar.value != 0x3E, !(scalar.value >= 0x7F && scalar.value <= 0x9F),
+                      scalar.value >= 0x20, !(scalar.value >= 0x7F && scalar.value <= 0x9F),
                       !(scalar.value >= 0xF700 && scalar.value <= 0xF8FF),
                       !rejectedKeyScalarCategories.contains(scalar.properties.generalCategory) {
                 let ch = Character(scalar)

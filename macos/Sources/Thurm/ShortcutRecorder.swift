@@ -659,7 +659,7 @@ struct KeybindingsRows: View {
                     onSave: { recorded in
                         let action = newActionName.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !recorded.isEmpty, !action.isEmpty else { return }
-                        store.commitKeybinding(chord: recorded, action: action)
+                        guard store.commitKeybinding(chord: recorded, action: action) else { return }
                         newSpec = ""
                         addingCustom = false
                     },
@@ -674,18 +674,24 @@ struct KeybindingsRows: View {
     }
 
     private func save(entry: KeybindingCatalogEntry, newSpec: String) {
-        if let oldOverlay = entry.overlaySpec, oldOverlay != newSpec {
-            store.commitKeybinding(chord: oldOverlay, action: nil)
-        }
         if newSpec.isEmpty {
+            var noneChord: String?
             if let def = entry.defaultSpec, !def.isEmpty {
-                store.commitKeybinding(chord: def, action: "none")
+                guard store.commitKeybinding(chord: def, action: "none") else { return }
+                noneChord = def
             } else if let fileSpec = entry.fileSpec, !fileSpec.isEmpty {
-                store.commitKeybinding(chord: fileSpec, action: "none")
+                guard store.commitKeybinding(chord: fileSpec, action: "none") else { return }
+                noneChord = fileSpec
+            }
+            if let oldOverlay = entry.overlaySpec, oldOverlay != noneChord {
+                store.commitKeybinding(chord: oldOverlay, action: nil)
             }
             return
         }
-        store.commitKeybinding(chord: newSpec, action: entry.actionName)
+        guard store.commitKeybinding(chord: newSpec, action: entry.actionName) else { return }
+        if let oldOverlay = entry.overlaySpec, oldOverlay != newSpec {
+            store.commitKeybinding(chord: oldOverlay, action: nil)
+        }
     }
 
     private func reset(entry: KeybindingCatalogEntry) {

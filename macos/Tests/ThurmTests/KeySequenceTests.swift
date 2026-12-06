@@ -13,6 +13,10 @@ final class KeySequenceTests: XCTestCase {
     func testParserNormalizesChordsAndSequences() {
         XCTAssertEqual(KeySequenceParser.normalize("Shift+Cmd+L"), "shift+cmd+l")
         XCTAssertEqual(KeySequenceParser.normalize("cmd++"), "cmd+plus")
+        XCTAssertEqual(KeySequenceParser.normalize("cmd+>"), "cmd+greater")
+        XCTAssertEqual(KeySequenceParser.normalize("cmd+greater"), "cmd+greater")
+        XCTAssertEqual(KeySequenceParser.normalize("cmd+>>c"), "cmd+greater>c")
+        XCTAssertEqual(KeySequenceParser.displaySpec("cmd+>"), "⌘>")
         XCTAssertEqual(KeySequenceParser.normalize("ctrl+a > c"), "ctrl+a>c")
         XCTAssertEqual(KeySequenceParser.normalize("Ctrl+A > Alt+V > 1 > Shift+G"), "ctrl+a>alt+v>1>shift+g")
         XCTAssertEqual(KeySequenceParser.displaySpec("ctrl+a>c"), "⌃A › C")
@@ -58,9 +62,12 @@ final class KeySequenceTests: XCTestCase {
             "ctrl+q"
         )
 
-        // Sequence separator '>' is never emitted as a live chord key.
-        let separatorEvent = keyEvent(0x0A, chars: ">", mods: [.command])
-        XCTAssertNil(KeySequenceParser.chord(from: separatorEvent, unshiftedLayoutCharacters: { $0.charactersIgnoringModifiers }))
+        // Live '>' event resolves to canonical "greater" (never fails as an empty separator).
+        let greaterEvent = keyEvent(0x0A, chars: ">", mods: [.command])
+        XCTAssertEqual(
+            KeySequenceParser.chord(from: greaterEvent, unshiftedLayoutCharacters: { $0.charactersIgnoringModifiers })?.canonical,
+            "cmd+greater"
+        )
     }
 
     func testSequenceEnginePendingFireEscapeUnmatchedAndDeterministicTimeout() {
@@ -272,8 +279,16 @@ final class KeySequenceTests: XCTestCase {
             "ctrl+a>c": "new_tab",
             "ctrl+a>r": "mode:resize",
             "ctrl+a>d": "Deploy",
+            "cmd+>": "split_right",
         ], commands: [UserCommand(name: "Deploy", key: "")], in: main)
         XCTAssertEqual(warnings, [])
+        XCTAssertEqual(MainMenu.keyedItem(">", [.command], in: main)?.identifier,
+                       MainMenu.actionIdentifier("split_right"))
+
+        let greaterWarnings = MainMenu.applyKeys(["cmd+greater": "new_tab"], commands: [], in: main)
+        XCTAssertEqual(greaterWarnings, [])
+        XCTAssertEqual(MainMenu.keyedItem(">", [.command], in: main)?.identifier,
+                       MainMenu.actionIdentifier("new_tab"))
 
         let badMode = MainMenu.applyKeys(["ctrl+a>x": "mode:"], commands: [], in: main)
         XCTAssertEqual(badMode, ["keybindings: unknown action \"mode:\""])

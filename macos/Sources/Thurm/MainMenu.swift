@@ -45,7 +45,7 @@ enum MainMenu {
             }
             for (spec, action) in bindings.sorted(by: { $0.key < $1.key }) {
                 let name = action.trimmingCharacters(in: .whitespaces)
-                if spec.contains(">") {
+                if KeySequenceParser.splitSteps(spec).count > 1 {
                     guard KeySequenceParser.parse(spec) != nil else {
                         warnings.append("keybindings: cannot read \"\(spec)\"")
                         continue
@@ -185,7 +185,7 @@ enum MainMenu {
         let reverseNamed: [String: String] = [
             "+": "plus", "-": "minus", "=": "equal", ",": "comma", ".": "period", "/": "slash",
             "\\": "backslash", ";": "semicolon", "'": "quote", "`": "grave",
-            "[": "left_bracket", "]": "right_bracket", "\r": "enter", "\u{1b}": "esc",
+            "[": "left_bracket", "]": "right_bracket", ">": "greater", "\r": "enter", "\u{1b}": "esc",
             " ": "space", "\t": "tab", "\u{8}": "backspace",
             String(UnicodeScalar(NSDeleteFunctionKey)!): "delete",
             leftArrow: "left", rightArrow: "right", upArrow: "up", downArrow: "down",
@@ -358,7 +358,7 @@ enum MainMenu {
         let named: [String: String] = [
             "plus": "+", "minus": "-", "equal": "=", "comma": ",", "period": ".", "slash": "/",
             "backslash": "\\", "semicolon": ";", "quote": "'", "grave": "`", "backtick": "`",
-            "left_bracket": "[", "right_bracket": "]", "enter": "\r", "return": "\r",
+            "left_bracket": "[", "right_bracket": "]", ">": ">", "greater": ">", "enter": "\r", "return": "\r",
             "esc": "\u{1b}", "escape": "\u{1b}", "space": " ", "tab": "\t", "backspace": "\u{8}",
             "delete": function(NSDeleteFunctionKey), "left": leftArrow, "right": rightArrow,
             "up": upArrow, "down": downArrow, "pageup": function(NSPageUpFunctionKey),
