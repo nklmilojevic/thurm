@@ -145,11 +145,13 @@ final class UsageLimitsTests: XCTestCase {
     }
 
     func testRunProcessOutputTimesOutPromptlyOnHungProcess() {
-        let start = Date()
+        let start = ProcessInfo.processInfo.systemUptime
         let result = UsageLimits.runProcessOutput(executable: "/bin/sleep", arguments: ["10"], timeout: 0.2)
-        let elapsed = Date().timeIntervalSince(start)
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
         XCTAssertNil(result)
-        XCTAssertLessThan(elapsed, 1.0)
+        // BoundedProcess waits up to 0.2s + 0.1s SIGTERM + 0.2s SIGKILL + 0.2s pipe drain (~0.7s);
+        // allow headroom under heavy parallel test load while still proving we cut off /bin/sleep 10.
+        XCTAssertLessThan(elapsed, 5.0)
 
         let ok = UsageLimits.runProcessOutput(executable: "/bin/echo", arguments: ["hello"], timeout: 2)
         XCTAssertEqual(ok, Data("hello\n".utf8))

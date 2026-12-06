@@ -107,7 +107,7 @@ enum BoundedProcess {
         let limit = max(0, maxBytes)
         let buffer = OutputBuffer()
         let reader = pipe.fileHandleForReading
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             let fd = reader.fileDescriptor
             var chunk = [UInt8](repeating: 0, count: 8192)
             var remaining = limit
