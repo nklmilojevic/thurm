@@ -248,6 +248,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         if let application {
             let previous = currentPolicy
             if previous != disposition.activationPolicy {
+                let previousKey = application.keyWindow
                 application.setActivationPolicy(disposition.activationPolicy)
                 currentPolicy = disposition.activationPolicy
                 // Switching between .accessory and .regular can temporarily drop focus/key window;
@@ -256,8 +257,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
                     activateAppForWindowFocus(application: application)
                     DispatchQueue.main.async {
                         MainActor.assumeIsolated {
-                            let front = SessionManager.shared.currentRegularController?.window
+                            let front = previousKey
                                 ?? application.keyWindow
+                                ?? SessionManager.shared.currentRegularController?.window
                             front?.makeKeyAndOrderFront(nil)
                             MenuBarController.shared.activateAppForWindowFocus(application: application)
                         }

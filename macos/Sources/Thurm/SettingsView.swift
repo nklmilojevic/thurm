@@ -809,7 +809,7 @@ private struct TrustedURLSchemesRow: View {
                     HStack(spacing: 6) {
                         ForEach(schemes, id: \.self) { scheme in
                             HStack(spacing: 4) {
-                                Text("\(scheme)://")
+                                Text("\(scheme):")
                                     .font(.caption.monospaced())
                                 Button {
                                     store.commit(item.key, TrustedURLSchemeList.removing(scheme, from: schemes))
