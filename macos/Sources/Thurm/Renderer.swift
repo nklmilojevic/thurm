@@ -3604,7 +3604,9 @@ final class TerminalRenderer: MacOSMainActor {
                               fcw: fcw, fch: fch, padX: padX, padY: padY, anchorY: anchorY)
         }
 
-        if anySelected {
+        let hasTransientPulse = p.copyPulseProgress >= 0 && p.copyPulseProgress < 1
+            && p.copyPulseIntensity > 0 && !p.transientPulseSpans.isEmpty
+        if anySelected || hasTransientPulse {
             buildSelectionQuads(p, info: info, cols: cols, rows: rows,
                                 fcw: fcw, fch: fch, padX: padX, padY: padY + anchorY,
                                 activeBand: activeBand)
@@ -3810,6 +3812,10 @@ final class TerminalRenderer: MacOSMainActor {
             return spans
         }
 
+        let pulseExtra = p.copyPulseProgress >= 0 && p.copyPulseProgress < 1 && p.copyPulseIntensity > 0
+            ? p.transientPulseSpans
+            : []
+
         if let band = activeBand {
             let partialWidth = band.leftCol > 0 || band.rightCol < cols
             var nonBandSpans: [[(x0: Float, x1: Float)]] = Array(repeating: [], count: rows)
@@ -3836,6 +3842,30 @@ final class TerminalRenderer: MacOSMainActor {
                                                                        colStart: band.leftCol, colEnd: band.rightCol)
                 }
             }
+            for extra in pulseExtra where extra.row >= 0 && extra.row < rows {
+                let s = max(0, min(cols, extra.startCol))
+                let e = max(s, min(cols, extra.endCol))
+                guard s < e else { continue }
+                let r = extra.row
+                let inBand = r >= band.topRow && r < band.bottomRow
+                if inBand && !bandSpans.isEmpty {
+                    let bs = max(s, band.leftCol)
+                    let be = min(e, band.rightCol)
+                    if bs < be {
+                        bandSpans[r - minBandRow].append((x0: padX + Float(bs) * fcw, x1: padX + Float(be) * fcw))
+                    }
+                    if partialWidth {
+                        if s < band.leftCol {
+                            nonBandSpans[r].append((x0: padX + Float(s) * fcw, x1: padX + Float(min(e, band.leftCol)) * fcw))
+                        }
+                        if e > band.rightCol {
+                            nonBandSpans[r].append((x0: padX + Float(max(s, band.rightCol)) * fcw, x1: padX + Float(e) * fcw))
+                        }
+                    }
+                } else {
+                    nonBandSpans[r].append((x0: padX + Float(s) * fcw, x1: padX + Float(e) * fcw))
+                }
+            }
             let main = Self.selectionQuads(spansPerRow: nonBandSpans,
                                            rowY: { padY + Float($0) * fch },
                                            cellHeight: fch, radius: radius, color: color)
@@ -3851,9 +3881,6 @@ final class TerminalRenderer: MacOSMainActor {
         }
 
         let hasPeek = p.scrollY > 0 && snapshot.peekCells.count == cols
-        let pulseExtra = p.copyPulseProgress >= 0 && p.copyPulseProgress < 1 && p.copyPulseIntensity > 0
-            ? p.transientPulseSpans
-            : []
         var spans: [[(x0: Float, x1: Float)]] = []
         spans.reserveCapacity(rows + (hasPeek ? 1 : 0))
         if hasPeek {
@@ -3941,10 +3968,23 @@ final class TerminalRenderer: MacOSMainActor {
                                            color: SIMD4<Float>) -> (quads: [QuadInstance], bounds: SIMD4<Float>?) {
         var quads: [QuadInstance] = []
         var bounds: SIMD4<Float>? = nil
-        let normalizedSpans = spansPerRow.map { $0.count > 1 ? $0.sorted { $0.x0 < $1.x0 } : $0 }
+        let eps: Float = 1e-4
+        let normalizedSpans: [[(x0: Float, x1: Float)]] = spansPerRow.map { raw in
+            guard raw.count > 1 else { return raw }
+            let sorted = raw.sorted { $0.x0 == $1.x0 ? $0.x1 < $1.x1 : $0.x0 < $1.x0 }
+            var merged: [(x0: Float, x1: Float)] = []
+            merged.reserveCapacity(sorted.count)
+            for span in sorted {
+                if let last = merged.last, span.x0 <= last.x1 + eps {
+                    merged[merged.count - 1].x1 = max(last.x1, span.x1)
+                } else {
+                    merged.append(span)
+                }
+            }
+            return merged
+        }
         let rows = normalizedSpans.count
         let rMax = max(0, min(radius, cellHeight * 0.5))
-        let eps: Float = 1e-4
 
         @inline(__always)
         func packFilletRadii(_ tl: Float, _ tr: Float, _ br: Float, _ bl: Float) -> UInt32 {
