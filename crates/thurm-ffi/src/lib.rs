@@ -3392,23 +3392,6 @@ impl RequestCaps {
     }
 }
 
-const MAX_DENIAL_REASON_BYTES: usize = 4096;
-
-fn sanitize_denial_reason(reason: &str) -> Result<String, &'static str> {
-    let normalized = reason.replace("\r\n", " ").replace(['\r', '\n'], " ");
-    if normalized.chars().any(|c| c.is_control()) {
-        return Err("invalid denial reason");
-    }
-    let trimmed = normalized.trim();
-    if trimmed.is_empty() {
-        return Err("invalid denial reason");
-    }
-    if trimmed.len() > MAX_DENIAL_REASON_BYTES {
-        return Err("denial reason is too long");
-    }
-    Ok(trimmed.to_owned())
-}
-
 fn parse_request_str(json: &str, caps: RequestCaps) -> Result<Request, String> {
     let req: Request = serde_json::from_str(json).map_err(|e| format!("bad request: {e}"))?;
     match req {
@@ -3506,7 +3489,7 @@ fn parse_request_str(json: &str, caps: RequestCaps) -> Result<Request, String> {
             }
             let action = match action {
                 PermissionAction::DenyWithReason { reason } => PermissionAction::DenyWithReason {
-                    reason: sanitize_denial_reason(&reason)
+                    reason: thurm_proto::sanitize_denial_reason(&reason)
                         .map_err(|e| format!("bad request: {e}"))?,
                 },
                 other => other,
@@ -3848,7 +3831,7 @@ pub unsafe extern "C" fn thurm_answer_permission_with(
             let Some(raw) = (unsafe { opt_str(reason) }) else {
                 return into_c(error_json("invalid denial reason"));
             };
-            match sanitize_denial_reason(raw) {
+            match thurm_proto::sanitize_denial_reason(raw) {
                 Ok(clean) => PermissionAction::DenyWithReason { reason: clean },
                 Err(e) => return into_c(error_json(e)),
             }

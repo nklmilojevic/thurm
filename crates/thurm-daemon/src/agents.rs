@@ -289,7 +289,7 @@ impl AgentTracker {
                 Ok(keys)
             }
             thurm_proto::PermissionAction::DenyWithReason { reason } => {
-                let clean = sanitize_denial_reason(reason)?;
+                let clean = thurm_proto::sanitize_denial_reason(reason)?;
                 let digit = match_deny_with_reason(screen)
                     .ok_or("this permission prompt does not accept a denial reason")?;
                 let mut bytes = vec![digit];
@@ -1152,23 +1152,6 @@ pub fn verbatim_permission_request(message: Option<&str>) -> Option<String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
     (tool_ok && !detail.trim().is_empty()).then(|| trimmed.to_owned())
-}
-
-const MAX_DENIAL_REASON_BYTES: usize = 4096;
-
-pub(crate) fn sanitize_denial_reason(reason: &str) -> Result<String, &'static str> {
-    let normalized = reason.replace("\r\n", " ").replace(['\r', '\n'], " ");
-    if normalized.chars().any(|c| c.is_control()) {
-        return Err("invalid denial reason");
-    }
-    let trimmed = normalized.trim();
-    if trimmed.is_empty() {
-        return Err("invalid denial reason");
-    }
-    if trimmed.len() > MAX_DENIAL_REASON_BYTES {
-        return Err("denial reason is too long");
-    }
-    Ok(trimmed.to_owned())
 }
 
 fn parse_numbered_option(line: &str) -> Option<(u8, bool, &str)> {

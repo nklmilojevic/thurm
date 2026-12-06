@@ -291,6 +291,149 @@ export function withdrawExitedPaneNotices(notices: Notice[], pane: number): Noti
   return notices.filter((x) => !(x.pane === pane && x.permission !== null));
 }
 
+/** Lightweight signature of rendered notice fields so unchanged `PaneInfo` ticks avoid rebuilding `#notices` DOM. */
+export function noticesRenderSignature(notices: readonly Notice[]): string {
+  return JSON.stringify(
+    notices.map((n) => [
+      n.pane,
+      n.permission,
+      n.title,
+      n.body,
+      n.request ?? null,
+      Boolean(n.reasonOpen),
+      n.reasonDraft ?? "",
+      n.error ?? null,
+      Boolean(n.busy),
+    ]),
+  );
+}
+
+/** Reconciles `notices` against a `PaneInfo` update and reports whether any rendered notice changed. */
+export function applyPaneInfoToNotices(
+  notices: Notice[],
+  info: NoticePaneInfo,
+): { notices: Notice[]; changed: boolean } {
+  const next = ensurePanePermissionNotice(syncPanePermissionNotices(notices, info), info);
+  return {
+    notices: next,
+    changed: noticesRenderSignature(next) !== noticesRenderSignature(notices),
+  };
+}
+
+export const MAX_PENDING_PROMPT_HYDRATION_ATTEMPTS = 3;
+
+export class PendingPromptHydrationTracker {
+  private readonly inflight = new Map<number, number>();
+  private readonly attempts = new Map<number, { promptId: number; count: number }>();
+
+  begin(pane: number, promptId: number, maxAttempts = MAX_PENDING_PROMPT_HYDRATION_ATTEMPTS): boolean {
+    if (this.inflight.get(pane) === promptId) return false;
+    const prev = this.attempts.get(pane);
+    const count = prev && prev.promptId === promptId ? prev.count : 0;
+    if (count >= maxAttempts) return false;
+    this.inflight.set(pane, promptId);
+    this.attempts.set(pane, { promptId, count: count + 1 });
+    return true;
+  }
+
+  finishSuccess(pane: number, promptId: number): void {
+    if (this.inflight.get(pane) === promptId) {
+      this.inflight.delete(pane);
+    }
+    const prev = this.attempts.get(pane);
+    if (prev && prev.promptId === promptId) {
+      this.attempts.set(pane, { promptId, count: MAX_PENDING_PROMPT_HYDRATION_ATTEMPTS });
+    }
+  }
+
+  finishFailure(pane: number, promptId: number, errorMessage: string): void {
+    if (this.inflight.get(pane) === promptId) {
+      this.inflight.delete(pane);
+    }
+    if (isStalePermissionError(errorMessage)) {
+      this.clearPane(pane);
+      return;
+    }
+    if (errorMessage === "not connected" || errorMessage === "disconnected") {
+      const prev = this.attempts.get(pane);
+      if (prev && prev.promptId === promptId) {
+        if (prev.count <= 1) this.attempts.delete(pane);
+        else this.attempts.set(pane, { promptId, count: prev.count - 1 });
+      }
+    }
+  }
+
+  clearPane(pane: number): void {
+    this.inflight.delete(pane);
+    this.attempts.delete(pane);
+  }
+
+  clearAll(): void {
+    this.inflight.clear();
+    this.attempts.clear();
+  }
+}
+
+export type HydratePendingPromptEnv = {
+  capPendingPrompt: boolean;
+  tracker: PendingPromptHydrationTracker;
+  getEpoch: () => number;
+  getNotices: () => Notice[];
+  setNotices: (next: Notice[]) => void;
+  getPaneInfo: (pane: number) => NoticePaneInfo | undefined;
+  requestPendingPrompt: (pane: number) => Promise<{ PendingPrompt?: PendingPromptPayload | null }>;
+  renderNotices: () => void;
+};
+
+export async function hydratePendingPrompt(
+  pane: number,
+  promptId: number,
+  env: HydratePendingPromptEnv,
+): Promise<void> {
+  if (!env.capPendingPrompt) return;
+  if (env.getNotices().some((x) => x.pane === pane && x.permission === promptId && hasVerbatimRequest(x.request))) {
+    return;
+  }
+  if (!env.tracker.begin(pane, promptId)) return;
+  const epoch = env.getEpoch();
+  try {
+    const r = await env.requestPendingPrompt(pane);
+    if (env.getEpoch() !== epoch) return;
+    env.tracker.finishSuccess(pane, promptId);
+    const cur = env.getPaneInfo(pane);
+    if (!isPaneAlive(cur) || (cur?.agent?.permission ?? null) !== promptId) return;
+    const pending = (r?.PendingPrompt ?? null) as PendingPromptPayload | null;
+    if (!pending) {
+      const prev = env.getNotices();
+      const next = prev.filter((x) => !(x.pane === pane && x.permission === promptId));
+      if (next.length !== prev.length) {
+        env.setNotices(next);
+        env.renderNotices();
+      }
+      return;
+    }
+    if (pending.prompt !== promptId) return;
+    const prev = env.getNotices();
+    const next = applyPendingPrompt(prev, pending);
+    env.setNotices(next);
+    if (noticesRenderSignature(next) !== noticesRenderSignature(prev)) {
+      env.renderNotices();
+    }
+  } catch (err) {
+    if (env.getEpoch() !== epoch) return;
+    const message = err instanceof Error ? err.message : String(err);
+    env.tracker.finishFailure(pane, promptId, message);
+    if (isStalePermissionError(message)) {
+      const prev = env.getNotices();
+      const next = prev.filter((x) => !(x.pane === pane && x.permission === promptId));
+      if (next.length !== prev.length) {
+        env.setNotices(next);
+        env.renderNotices();
+      }
+    }
+  }
+}
+
 export function isolateControlEvents(el: HTMLElement): void {
   const stop = (e: Event) => e.stopPropagation();
   el.addEventListener("click", stop);

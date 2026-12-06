@@ -3,11 +3,9 @@
 use clap::{ArgGroup, Args, Subcommand, ValueEnum};
 use thurm_client::Client;
 use thurm_proto::{
-    AgentReport, AgentStatus, CAP_AGENT_INTERRUPT, CAP_PENDING_PROMPT, CAP_PERMISSION_ACTIONS,
-    PaneId, PermissionAction, Request, Response,
+    sanitize_denial_reason, AgentReport, AgentStatus, CAP_AGENT_INTERRUPT, CAP_PENDING_PROMPT,
+    CAP_PERMISSION_ACTIONS, PaneId, PermissionAction, Request, Response,
 };
-
-const MAX_DENIAL_REASON_BYTES: usize = 4096;
 
 #[derive(Subcommand)]
 pub enum AgentCmd {
@@ -118,21 +116,6 @@ enum Status {
     Idle,
     NeedsInput,
     Done,
-}
-
-pub(crate) fn sanitize_denial_reason(reason: &str) -> Result<String, &'static str> {
-    let normalized = reason.replace("\r\n", " ").replace(['\r', '\n'], " ");
-    if normalized.chars().any(|c| c.is_control()) {
-        return Err("invalid denial reason");
-    }
-    let trimmed = normalized.trim();
-    if trimmed.is_empty() {
-        return Err("invalid denial reason");
-    }
-    if trimmed.len() > MAX_DENIAL_REASON_BYTES {
-        return Err("denial reason is too long");
-    }
-    Ok(trimmed.to_owned())
 }
 
 fn action_label(action: &PermissionAction) -> &'static str {
@@ -576,7 +559,7 @@ mod tests {
         assert!(sanitize_denial_reason("bad\u{009f}apc").is_err());
         assert!(sanitize_denial_reason(&"a".repeat(4096)).is_ok());
         assert!(sanitize_denial_reason(&"a".repeat(4097)).is_err());
-        // Multi-byte UTF-8 boundary: 1365 * 3 = 4095 bytes (ok), 1366 * 3 = 4098 bytes (err).
+        // Multi-byte UTF-8 boundary: 2048 * 2 = 4096 bytes (ok), plus one byte = 4097 (err).
         assert!(sanitize_denial_reason(&"é".repeat(2048)).is_ok());
         assert!(sanitize_denial_reason(&format!("{}a", "é".repeat(2048))).is_err());
     }

@@ -2,13 +2,17 @@ import { describe, expect, test } from "bun:test";
 import {
   MAX_DENIAL_REASON_BYTES,
   type Notice,
+  type NoticePaneInfo,
   type WebPermissionAction,
+  PendingPromptHydrationTracker,
   addNotice,
+  applyPaneInfoToNotices,
   applyPendingPrompt,
   buildInterruptRequest,
   buildPermissionAnswerRequest,
   ensurePanePermissionNotice,
   hasVerbatimRequest,
+  hydratePendingPrompt,
   isStalePermissionError,
   renderNoticeElement,
   sanitizeDenialReason,
@@ -648,5 +652,217 @@ describe("notice DOM rendering & focus isolation (stopPropagation)", () => {
       card.dispatch("click");
       expect(focusedPaneCalls).toBe(1);
     });
+  });
+});
+
+describe("PendingPromptHydrationTracker & unchanged PaneInfo render stability", () => {
+  test("retries transient GetPendingPrompt errors up to 3 attempts and resets on prompt change or disconnect", async () => {
+    const tracker = new PendingPromptHydrationTracker();
+    let epoch = 1;
+    let notices: Notice[] = [
+      { pane: 7, title: "Claude", body: "Needs permission", permission: 42, request: null },
+    ];
+    let info: NoticePaneInfo = { id: 7, alive: true, agent: { name: "Claude", permission: 42 } };
+    let renderCalls = 0;
+    let rpcCalls = 0;
+    let outcome: "fail-transient" | "fail-disconnected" | "ok" = "fail-disconnected";
+
+    const runHydrate = () =>
+      hydratePendingPrompt(7, 42, {
+        capPendingPrompt: true,
+        tracker,
+        getEpoch: () => epoch,
+        getNotices: () => notices,
+        setNotices: (next) => {
+          notices = next;
+        },
+        getPaneInfo: () => info,
+        requestPendingPrompt: async () => {
+          rpcCalls++;
+          if (outcome === "fail-disconnected") throw new Error("not connected");
+          if (outcome === "fail-transient") throw new Error("request timed out");
+          return {
+            PendingPrompt: {
+              pane: 7,
+              prompt: info.agent!.permission!,
+              title: "Claude",
+              body: "Needs Bash",
+              request: "Bash: cargo test",
+            },
+          };
+        },
+        renderNotices: () => {
+          renderCalls++;
+        },
+      });
+
+    // "not connected" clears inflight without consuming retry budget.
+    await runHydrate();
+    expect(rpcCalls).toBe(1);
+
+    // Transient RPC failures retry up to 3 attempts, then succeed on attempt #3.
+    outcome = "fail-transient";
+    await runHydrate();
+    await runHydrate();
+    expect(rpcCalls).toBe(3);
+
+    outcome = "ok";
+    await runHydrate();
+    expect(rpcCalls).toBe(4);
+    expect(notices[0].request).toBe("Bash: cargo test");
+    expect(renderCalls).toBe(1);
+
+    // Exhausting all 3 transient attempts stops further retries for the same prompt ID.
+    notices = [{ pane: 7, title: "Claude", body: "Needs permission", permission: 43, request: null }];
+    info = { id: 7, alive: true, agent: { name: "Claude", permission: 43 } };
+    for (let i = 0; i < 5; i++) {
+      await hydratePendingPrompt(7, 43, {
+        capPendingPrompt: true,
+        tracker,
+        getEpoch: () => epoch,
+        getNotices: () => notices,
+        setNotices: (next) => {
+          notices = next;
+        },
+        getPaneInfo: () => info,
+        requestPendingPrompt: async () => {
+          rpcCalls++;
+          throw new Error("rpc timeout");
+        },
+        renderNotices: () => {
+          renderCalls++;
+        },
+      });
+    }
+    expect(rpcCalls).toBe(7); // 4 prior + 3 bounded attempts for prompt 43
+
+    // Disconnect (clearAll) / prompt change resets retry budget.
+    tracker.clearAll();
+    epoch++;
+    await hydratePendingPrompt(7, 43, {
+      capPendingPrompt: true,
+      tracker,
+      getEpoch: () => epoch,
+      getNotices: () => notices,
+      setNotices: (next) => {
+        notices = next;
+      },
+      getPaneInfo: () => info,
+      requestPendingPrompt: async () => {
+        rpcCalls++;
+        return {
+          PendingPrompt: { pane: 7, prompt: 43, title: "Claude", body: "Needs Bash", request: "Bash: ls" },
+        };
+      },
+      renderNotices: () => {
+        renderCalls++;
+      },
+    });
+    expect(rpcCalls).toBe(8);
+    expect(notices[0].request).toBe("Bash: ls");
+  });
+
+  test("unchanged PaneInfo does not rebuild #notices DOM buttons", () => {
+    let notices = addNotice(
+      [],
+      {
+        pane: 5,
+        title: "Claude",
+        body: "Needs permission",
+        permission: 99,
+        request: "Bash: git status",
+      },
+      null,
+    );
+
+    const prevDocument = (globalThis as { document?: unknown }).document;
+    const makeEl = (tagName: string) => {
+      const el: any = {
+        tagName: tagName.toUpperCase(),
+        className: "",
+        dataset: {},
+        children: [],
+        parent: null,
+        setAttribute: () => {},
+        addEventListener: () => {},
+        append: (...nodes: any[]) => {
+          for (const n of nodes) {
+            if (typeof n !== "string") {
+              n.parent = el;
+              el.children.push(n);
+            }
+          }
+        },
+        replaceChildren: (...nodes: any[]) => {
+          for (const c of el.children) c.parent = null;
+          el.children = [];
+          el.append(...nodes);
+        },
+      };
+      return el;
+    };
+    (globalThis as { document?: unknown }).document = { createElement: makeEl };
+
+    try {
+      const container = makeEl("div");
+      let renderCount = 0;
+      const renderIntoContainer = () => {
+        renderCount++;
+        const cards = notices.map((n) =>
+          renderNoticeElement(n, {
+            capPermissionActions: true,
+            onFocusPane: () => {},
+            onAnswer: () => {},
+            onToggleReason: () => {},
+          }),
+        );
+        container.replaceChildren(...cards);
+      };
+
+      renderIntoContainer();
+      const findAllowBtn = (node: any): any => {
+        if (node.className === "allow") return node;
+        for (const c of node.children ?? []) {
+          const found = findAllowBtn(c);
+          if (found) return found;
+        }
+        return null;
+      };
+      const initialAllowBtn = findAllowBtn(container);
+      expect(initialAllowBtn).not.toBeNull();
+      expect(renderCount).toBe(1);
+
+      // 1. First PaneInfo confirms permission 99 (clears internal awaitingPaneInfo) -> must NOT rebuild DOM!
+      const res1 = applyPaneInfoToNotices(notices, { id: 5, alive: true, agent: { name: "Claude", permission: 99 } });
+      notices = res1.notices;
+      expect(res1.changed).toBe(false);
+      if (res1.changed) renderIntoContainer();
+
+      // 2. Repeated PaneInfo ticks for same or unrelated panes -> must NOT detach/recreate allow button!
+      const res2 = applyPaneInfoToNotices(notices, { id: 5, alive: true, agent: { name: "Claude", permission: 99 } });
+      notices = res2.notices;
+      if (res2.changed) renderIntoContainer();
+
+      const res3 = applyPaneInfoToNotices(notices, { id: 6, alive: true, agent: { name: "Codex", permission: null } });
+      notices = res3.notices;
+      if (res3.changed) renderIntoContainer();
+
+      expect(renderCount).toBe(1);
+      expect(findAllowBtn(container)).toBe(initialAllowBtn);
+
+      // 3. Clearing permission on pane 5 DOES change notices and triggers re-render.
+      const res4 = applyPaneInfoToNotices(notices, { id: 5, alive: true, agent: { name: "Claude", permission: null } });
+      notices = res4.notices;
+      expect(res4.changed).toBe(true);
+      if (res4.changed) renderIntoContainer();
+      expect(renderCount).toBe(2);
+      expect(container.children).toHaveLength(0);
+    } finally {
+      if (prevDocument === undefined) {
+        delete (globalThis as { document?: unknown }).document;
+      } else {
+        (globalThis as { document?: unknown }).document = prevDocument;
+      }
+    }
   });
 });

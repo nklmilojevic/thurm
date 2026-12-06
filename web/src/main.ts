@@ -17,18 +17,20 @@ import {
   type Notice,
   type PendingPromptPayload,
   type WebPermissionAction,
+  PendingPromptHydrationTracker,
   addNotice,
-  applyPendingPrompt,
+  applyPaneInfoToNotices,
   buildInterruptRequest,
   buildPermissionAnswerRequest,
   ensurePanePermissionNotice,
   hasVerbatimRequest,
+  hydratePendingPrompt,
   isPaneAlive,
   isStalePermissionError,
   isolateControlEvents,
+  noticesRenderSignature,
   renderNoticeElement,
   syncAllPanePermissionNotices,
-  syncPanePermissionNotices,
   withdrawExitedPaneNotices,
   withdrawPaneReadNotices,
 } from "./notices";
@@ -229,8 +231,7 @@ let capPermissionActions = false;
 let capAgentInterrupt = false;
 let connEpoch = 0;
 let notices: Notice[] = [];
-const attemptedPromptHydrations = new Map<number, number>();
-const inflightPromptHydrations = new Map<number, number>();
+const promptHydrations = new PendingPromptHydrationTracker();
 const interruptBusyPanes = new Set<number>();
 const interruptErrors = new Map<number, string>();
 const dirty = new Set<number>();
@@ -1328,11 +1329,10 @@ function event(ev: Record<string, any> | string) {
     }
     const v = views.get(p.id);
     if (v) syncPaneChatToggle(p.id, v.el);
-    notices = syncPanePermissionNotices(notices, p);
-    notices = ensurePanePermissionNotice(notices, p);
+    const synced = applyPaneInfoToNotices(notices, p);
+    notices = synced.notices;
     if (!isPaneAlive(p) || p.agent?.permission == null) {
-      attemptedPromptHydrations.delete(p.id);
-      inflightPromptHydrations.delete(p.id);
+      promptHydrations.clearPane(p.id);
     } else if (
       !notices.some(
         (x) => x.pane === p.id && x.permission === p.agent!.permission && hasVerbatimRequest(x.request),
@@ -1344,7 +1344,9 @@ function event(ev: Record<string, any> | string) {
       interruptBusyPanes.delete(p.id);
       interruptErrors.delete(p.id);
     }
-    renderNotices();
+    if (synced.changed) {
+      renderNotices();
+    }
     renderWorkingAgents();
     // A pane new to this page: with no saved layout (no desktop app) it is a tab of its own.
     if (!known && !tabs.some((t) => leaves(t.root).includes(p.id))) void loadLayout();
@@ -1358,12 +1360,13 @@ function event(ev: Record<string, any> | string) {
     if (exitedInfo) {
       infos.set(exitedPane, { ...exitedInfo, alive: false });
     }
-    attemptedPromptHydrations.delete(exitedPane);
-    inflightPromptHydrations.delete(exitedPane);
+    promptHydrations.clearPane(exitedPane);
     interruptBusyPanes.delete(exitedPane);
     interruptErrors.delete(exitedPane);
-    notices = withdrawExitedPaneNotices(notices, exitedPane);
-    renderNotices();
+    const nextNotices = withdrawExitedPaneNotices(notices, exitedPane);
+    const noticesChanged = noticesRenderSignature(nextNotices) !== noticesRenderSignature(notices);
+    notices = nextNotices;
+    if (noticesChanged) renderNotices();
     renderWorkingAgents();
     renderTabs();
     if (exitedPane === focusedPane) renderProgramStatus();
@@ -1386,12 +1389,13 @@ function event(ev: Record<string, any> | string) {
     }
     if (findPane === closedPane) closeFindBar(false);
     infos.delete(closedPane);
-    attemptedPromptHydrations.delete(closedPane);
-    inflightPromptHydrations.delete(closedPane);
+    promptHydrations.clearPane(closedPane);
     interruptBusyPanes.delete(closedPane);
     interruptErrors.delete(closedPane);
-    notices = notices.filter((x) => x.pane !== closedPane);
-    renderNotices();
+    const nextNotices = notices.filter((x) => x.pane !== closedPane);
+    const noticesChanged = noticesRenderSignature(nextNotices) !== noticesRenderSignature(notices);
+    notices = nextNotices;
+    if (noticesChanged) renderNotices();
     renderWorkingAgents();
     if (closedPane === focusedPane) renderProgramStatus();
     void loadLayout();
@@ -1418,8 +1422,13 @@ function event(ev: Record<string, any> | string) {
     }
   } else if (ev.PaneRead) {
     const readPane = ev.PaneRead.pane as number;
-    notices = withdrawPaneReadNotices(notices, readPane, infos.get(readPane)?.agent?.permission ?? null);
-    renderNotices();
+    const nextNotices = withdrawPaneReadNotices(notices, readPane, infos.get(readPane)?.agent?.permission ?? null);
+    if (noticesRenderSignature(nextNotices) !== noticesRenderSignature(notices)) {
+      notices = nextNotices;
+      renderNotices();
+    } else {
+      notices = nextNotices;
+    }
   } else if (ev.TodoChanged) {
     todoStore.applyChanged(ev.TodoChanged.list, ev.TodoChanged.state ?? null);
     syncTodoToggle();
@@ -1435,49 +1444,19 @@ function event(ev: Record<string, any> | string) {
 }
 
 function hydratePendingPromptIfNeeded(pane: number, promptId: number) {
-  if (!capPendingPrompt) return;
-  if (notices.some((x) => x.pane === pane && x.permission === promptId && hasVerbatimRequest(x.request))) {
-    return;
-  }
-  if (inflightPromptHydrations.get(pane) === promptId || attemptedPromptHydrations.get(pane) === promptId) {
-    return;
-  }
-  inflightPromptHydrations.set(pane, promptId);
-  attemptedPromptHydrations.set(pane, promptId);
-  const epoch = connEpoch;
-  void conn
-    .request({ GetPendingPrompt: { pane } })
-    .then((r: any) => {
-      if (inflightPromptHydrations.get(pane) === promptId) {
-        inflightPromptHydrations.delete(pane);
-      }
-      if (connEpoch !== epoch) return;
-      const cur = infos.get(pane);
-      if (!isPaneAlive(cur) || (cur?.agent?.permission ?? null) !== promptId) return;
-      const pending = (r?.PendingPrompt ?? null) as PendingPromptPayload | null;
-      if (!pending) {
-        notices = notices.filter((x) => !(x.pane === pane && x.permission === promptId));
-        renderNotices();
-        return;
-      }
-      if (pending.prompt !== promptId) return;
-      notices = applyPendingPrompt(notices, pending);
-      renderNotices();
-    })
-    .catch((err: Error) => {
-      if (inflightPromptHydrations.get(pane) === promptId) {
-        inflightPromptHydrations.delete(pane);
-      }
-      if (connEpoch !== epoch) return;
-      if (isStalePermissionError(err.message)) {
-        notices = notices.filter((x) => !(x.pane === pane && x.permission === promptId));
-        renderNotices();
-      } else if (err.message === "not connected" || err.message === "disconnected") {
-        if (attemptedPromptHydrations.get(pane) === promptId) {
-          attemptedPromptHydrations.delete(pane);
-        }
-      }
-    });
+  void hydratePendingPrompt(pane, promptId, {
+    capPendingPrompt,
+    tracker: promptHydrations,
+    getEpoch: () => connEpoch,
+    getNotices: () => notices,
+    setNotices: (next) => {
+      notices = next;
+    },
+    getPaneInfo: (id) => infos.get(id),
+    requestPendingPrompt: (id) =>
+      conn.request({ GetPendingPrompt: { pane: id } }) as Promise<{ PendingPrompt?: PendingPromptPayload | null }>,
+    renderNotices: () => renderNotices(),
+  });
 }
 
 function focusNoticePane(pane: number) {
@@ -1724,8 +1703,7 @@ async function main() {
       }
       mediaBlobCache.revokeAll();
       connEpoch++;
-      attemptedPromptHydrations.clear();
-      inflightPromptHydrations.clear();
+      promptHydrations.clearAll();
       interruptBusyPanes.clear();
       interruptErrors.clear();
       daemonCapabilities = [];
