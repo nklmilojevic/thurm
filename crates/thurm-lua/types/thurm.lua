@@ -120,6 +120,18 @@ function thurm.call(method, params) end
 ---@return any
 function thurm.request(request) end
 
+--- Reads a configuration setting by dotted key (e.g. `"window.tab_style"`).
+---@param key string
+---@return any
+function thurm.get(key) end
+
+--- Updates a configuration setting by dotted key (`"window.focus_follows_mouse"`, `true`)
+--- and reloads the configuration. Local-only.
+---@param key string
+---@param value boolean|number|string|any[]
+---@return string config_path
+function thurm.set(key, value) end
+
 --- Adds an action: the command palette lists it, keys and `thurm action run` run it.
 ---@param spec thurm.ActionSpec
 function thurm.action(spec) end

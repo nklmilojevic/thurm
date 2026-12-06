@@ -486,3 +486,103 @@ struct RemoteHostEntry: Equatable, Identifiable {
         (value as? [[String: Any]] ?? []).compactMap(RemoteHostEntry.init(json:))
     }
 }
+
+/// Typed setting value carried by Command Palette actions so toggles/enums work identically on
+/// writable configs, read-only Nix/Home-Manager configs, and 3-part keys via `thurm_settings_set`.
+enum SettingPaletteValue: Equatable {
+    case bool(Bool)
+    case string(String)
+
+    var anyValue: Any {
+        switch self {
+        case .bool(let v): return v
+        case .string(let v): return v
+        }
+    }
+}
+
+/// Pure descriptor generated from `SettingsDocument` for Command Palette unified settings actions.
+struct SettingsPaletteActionDescriptor: Equatable {
+    enum Operation: Equatable {
+        case setValue(key: String, value: SettingPaletteValue)
+        case openInSettings(key: String)
+    }
+
+    let key: String
+    let section: String
+    let title: String
+    let detail: String
+    let searchText: String
+    let shortcut: String
+    let operation: Operation
+}
+
+/// Generates live, non-blocking Command Palette action descriptors directly from `SettingsDocument`.
+enum SettingsPaletteActions {
+    static func generate(from doc: SettingsDocument) -> [SettingsPaletteActionDescriptor] {
+        var out: [SettingsPaletteActionDescriptor] = []
+        for item in doc.settings {
+            let sectionLabel = doc.label(ofSection: item.section)
+            let displayLabel = item.row.map { "\(item.label) (\($0.capitalized))" } ?? item.label
+            let baseSearch = "\(item.label) \(item.key) \(sectionLabel) \(item.doc)"
+
+            switch item.kind {
+            case .bool:
+                let current = (item.value as? NSNumber)?.boolValue == true
+                let next = !current
+                let transition = current ? "On \u{2192} Off" : "Off \u{2192} On"
+                let detail = item.row == nil ? "Setting \u{00B7} \(sectionLabel)" : "Setting \u{00B7} \(sectionLabel) \u{00B7} \(SettingText.optionTitle(item.row ?? ""))"
+                out.append(SettingsPaletteActionDescriptor(
+                    key: item.key,
+                    section: item.section,
+                    title: "Setting: \(displayLabel) (\(transition))",
+                    detail: detail,
+                    searchText: "Setting \(displayLabel) \(baseSearch) toggle \(current ? "off disable" : "on enable")",
+                    shortcut: current ? "On" : "Off",
+                    operation: .setValue(key: item.key, value: .bool(next))
+                ))
+
+            case .enum where !item.options.isEmpty:
+                let current = item.text
+                let idx = item.options.firstIndex(of: current) ?? -1
+                let next = item.options[(idx + 1) % item.options.count]
+                let currentTitle = current.isEmpty ? "Default" : SettingText.optionTitle(current)
+                let nextTitle = SettingText.optionTitle(next)
+                out.append(SettingsPaletteActionDescriptor(
+                    key: item.key,
+                    section: item.section,
+                    title: "Setting: \(displayLabel) (\(currentTitle) \u{2192} \(nextTitle))",
+                    detail: "Setting \u{00B7} \(sectionLabel)",
+                    searchText: "Setting \(displayLabel) \(baseSearch) \(current) \(next) cycle",
+                    shortcut: currentTitle,
+                    operation: .setValue(key: item.key, value: .string(next))
+                ))
+                for option in item.options {
+                    let optionTitle = SettingText.optionTitle(option)
+                    out.append(SettingsPaletteActionDescriptor(
+                        key: item.key,
+                        section: item.section,
+                        title: "Setting: \(displayLabel): \(optionTitle)",
+                        detail: "Setting \u{00B7} \(sectionLabel)",
+                        searchText: "Setting \(displayLabel) \(optionTitle) \(option) \(baseSearch)",
+                        shortcut: option == current ? "current" : "",
+                        operation: .setValue(key: item.key, value: .string(option))
+                    ))
+                }
+
+            default:
+                let summary = item.kind == .table ? "Edit in Settings" : (item.text.isEmpty ? sectionLabel : "\(sectionLabel) \u{00B7} \(item.text)")
+                out.append(SettingsPaletteActionDescriptor(
+                    key: item.key,
+                    section: item.section,
+                    title: "Setting: \(displayLabel)\u{2026}",
+                    detail: "Setting \u{00B7} \(summary)",
+                    searchText: "Setting Open \(displayLabel) \(baseSearch) \(item.text)",
+                    shortcut: "",
+                    operation: .openInSettings(key: item.key)
+                ))
+            }
+        }
+        return out
+    }
+}

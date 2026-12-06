@@ -863,7 +863,7 @@ final class RendererPolishTests: XCTestCase {
         let ctx = try requireMetal()
         let shaper = try makeShaper(device: ctx.device)
         let cfg = SessionManager.shared.config
-        cfg.paneHeaders = true
+        cfg.paneHeaders = .always
         cfg.paddingExtend = .automatic
         cfg.programHeaderColor = true
         cfg.opacity = 1.0

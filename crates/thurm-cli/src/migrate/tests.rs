@@ -834,7 +834,7 @@ keybinds {
         cfg.terminal.shell.as_deref(),
         Some(["/bin/fish".to_owned()].as_slice())
     );
-    assert!(!cfg.window.pane_headers);
+    assert_eq!(cfg.window.pane_headers, thurm_config::PaneHeadersMode::Hidden);
     assert_eq!(
         cfg.keybindings.get("ctrl+t").map(String::as_str),
         Some("new_tab")

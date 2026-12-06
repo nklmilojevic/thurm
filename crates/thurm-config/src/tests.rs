@@ -1003,3 +1003,166 @@ quiet_update_relaunch = true
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn settings_ux_and_ergonomics_defaults_parse_and_roundtrip() {
+    let def = Config::default();
+    assert_eq!(def.window.option_as_alt, OptionAsAlt::None);
+    assert_eq!(def.window.pane_headers, PaneHeadersMode::Always);
+    assert_eq!(def.window.toolbar_visibility, ToolbarVisibility::Always);
+    assert!(!def.window.focus_follows_mouse);
+    assert!(def.window.pinch_to_zoom);
+    assert_eq!(def.terminal.terminal_anchor, TerminalAnchor::Top);
+
+    let shipped = Config::parse_strict(DEFAULT_CONFIG_TOML).unwrap();
+    assert_eq!(
+        Config {
+            config_version: 0,
+            ..shipped
+        },
+        def
+    );
+
+    let example = Config::parse_strict(include_str!("../../../config.example.toml")).unwrap();
+    assert_eq!(
+        Config {
+            config_version: 0,
+            ..example
+        },
+        def
+    );
+
+    // Backward-compatible boolean pane_headers.
+    assert_eq!(
+        Config::parse("[window]\npane_headers = true\n")
+            .unwrap()
+            .window
+            .pane_headers,
+        PaneHeadersMode::Always
+    );
+    assert_eq!(
+        Config::parse("[window]\npane_headers = false\n")
+            .unwrap()
+            .window
+            .pane_headers,
+        PaneHeadersMode::Hidden
+    );
+    assert_eq!(
+        Config::parse("[window]\npane_headers = \"hover\"\n")
+            .unwrap()
+            .window
+            .pane_headers,
+        PaneHeadersMode::Hover
+    );
+    assert!(Config::parse("[window]\npane_headers = \"never\"\n").is_err());
+
+    assert_eq!(
+        Config::parse("[window]\noption_as_alt = \"automatic\"\n")
+            .unwrap()
+            .window
+            .option_as_alt,
+        OptionAsAlt::Automatic
+    );
+    assert_eq!(
+        Config::parse("[window]\ntoolbar_visibility = \"hover\"\n")
+            .unwrap()
+            .window
+            .toolbar_visibility,
+        ToolbarVisibility::Hover
+    );
+    assert_eq!(
+        Config::parse("[window]\ntoolbar_visibility = \"hidden\"\n")
+            .unwrap()
+            .window
+            .toolbar_visibility,
+        ToolbarVisibility::Hidden
+    );
+    assert!(Config::parse("[window]\ntoolbar_visibility = \"never\"\n").is_err());
+
+    assert_eq!(
+        Config::parse("[terminal]\nterminal_anchor = \"bottom\"\n")
+            .unwrap()
+            .terminal
+            .terminal_anchor,
+        TerminalAnchor::Bottom
+    );
+    assert!(Config::parse("[terminal]\nterminal_anchor = \"center\"\n").is_err());
+
+    // Roundtrip via settings::set_at + view_at + value_of.
+    let dir = std::env::temp_dir().join(format!("thurm-settings-ux-cfg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(&cfg_path, DEFAULT_CONFIG_TOML).unwrap();
+
+    settings::set_at(
+        &cfg_path,
+        "window.option_as_alt",
+        &serde_json::json!("automatic"),
+    )
+    .unwrap();
+    settings::set_at(&cfg_path, "window.pane_headers", &serde_json::json!("hover")).unwrap();
+    settings::set_at(
+        &cfg_path,
+        "window.toolbar_visibility",
+        &serde_json::json!("hidden"),
+    )
+    .unwrap();
+    settings::set_at(
+        &cfg_path,
+        "window.focus_follows_mouse",
+        &serde_json::json!(true),
+    )
+    .unwrap();
+    settings::set_at(&cfg_path, "window.pinch_to_zoom", &serde_json::json!(false)).unwrap();
+    settings::set_at(
+        &cfg_path,
+        "terminal.terminal_anchor",
+        &serde_json::json!("bottom"),
+    )
+    .unwrap();
+
+    let (reloaded, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(reloaded.window.option_as_alt, OptionAsAlt::Automatic);
+    assert_eq!(reloaded.window.pane_headers, PaneHeadersMode::Hover);
+    assert_eq!(
+        reloaded.window.toolbar_visibility,
+        ToolbarVisibility::Hidden
+    );
+    assert!(reloaded.window.focus_follows_mouse);
+    assert!(!reloaded.window.pinch_to_zoom);
+    assert_eq!(reloaded.terminal.terminal_anchor, TerminalAnchor::Bottom);
+
+    assert_eq!(
+        settings::value_of(&reloaded, "window.pane_headers").unwrap(),
+        serde_json::json!("hover")
+    );
+    assert_eq!(
+        settings::value_of(&reloaded, "terminal.terminal_anchor").unwrap(),
+        serde_json::json!("bottom")
+    );
+    assert!(settings::value_of(&reloaded, "window.nope").is_err());
+
+    // Legacy boolean set via settings::set_at maps cleanly.
+    settings::set_at(&cfg_path, "window.pane_headers", &serde_json::json!(false)).unwrap();
+    let (legacy_off, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(legacy_off.window.pane_headers, PaneHeadersMode::Hidden);
+
+    let view = settings::view_at(&cfg_path);
+    let items = view["settings"].as_array().unwrap();
+    for key in [
+        "window.option_as_alt",
+        "window.pane_headers",
+        "window.toolbar_visibility",
+        "window.focus_follows_mouse",
+        "window.pinch_to_zoom",
+        "terminal.terminal_anchor",
+    ] {
+        let item = items.iter().find(|s| s["key"] == key).unwrap();
+        assert_eq!(item["source"], "overlay", "{key}");
+        assert!(!item["doc"].as_str().unwrap().is_empty(), "{key}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

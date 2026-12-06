@@ -84,6 +84,7 @@ private struct RenderStateStamp: Equatable {
     let copyPulseIntensity: Float
     let transientPulseSpans: [CopyPulseSpan]
     let smoothResizeProgress: Float
+    let terminalAnchorBottom: Bool
 }
 
 /// One terminal pane: a CAMetalLayer backed view that renders the daemon's grid and forwards
@@ -180,6 +181,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     // Mouse / scroll state.
     var wheelState = TerminalWheelState()
     var smoothScroll = TerminalSmoothScrollState()
+    var pinchZoom = PinchZoomAccumulator()
     var pressedButton: UInt8?
     var rightPressReported = false
     var trackingArea: NSTrackingArea?
@@ -364,7 +366,10 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     var accessibilitySnapshot: GridSnapshot { renderer.snapshot }
     var accessibilityCellSize: CGSize { cellSizePoints }
     var accessibilityPadding: CGPoint {
-        CGPoint(x: CGFloat(padXPixels) / backingScale, y: CGFloat(padYPixels) / backingScale)
+        CGPoint(
+            x: CGFloat(padXPixels) / backingScale,
+            y: CGFloat(padYPixels + terminalAnchorOffsetPixels) / backingScale
+        )
     }
 
     /// A cell, and the padding from a view's top left corner to its first cell, in points, of
@@ -1031,6 +1036,14 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         if render { renderNow() }
     }
 
+    /// Vertical offset in pixels applied when `terminal.terminal_anchor == "bottom"`.
+    var terminalAnchorOffsetPixels: Int {
+        guard let s = shaper else { return 0 }
+        return renderer.anchorOffsetPixels(anchorBottom: config.terminalAnchor == .bottom,
+                                           scrollY: smoothScrollY,
+                                           cellHeight: s.cellHeight)
+    }
+
     /// Pixels the grid is drawn below its rows while smooth scrolling.
     var smoothScrollY: Float {
         let info = renderer.snapshot.info
@@ -1273,7 +1286,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             copyPulseProgress: copyPulseProgress,
             copyPulseIntensity: copyPulseIntensity,
             transientPulseSpans: activeTransientPulseSpans,
-            smoothResizeProgress: smoothResizeProgress
+            smoothResizeProgress: smoothResizeProgress,
+            terminalAnchorBottom: config.terminalAnchor == .bottom
         )
         if hasDrawn, !renderer.wantsAnotherFrame, !resizeSettled, !resizeEndedNeedsRedraw, stamp == lastDrawnStamp {
             if perfEnabled {
@@ -1323,6 +1337,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
                                   transientPulseSpans: activeTransientPulseSpans,
                                   smoothResizeProgress: smoothResizeProgress,
                                   backgroundInLayer: backgroundInLayer,
+                                  terminalAnchorBottom: config.terminalAnchor == .bottom,
                                   onSubmit: submitHandler)
         let surfaceVec = renderer.surfaceColor(params: params)
         let components = [CGFloat(surfaceVec.x), CGFloat(surfaceVec.y), CGFloat(surfaceVec.z), CGFloat(surfaceVec.w)]
@@ -1403,8 +1418,9 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
                         let scale = backingScale
                         let fcw = CGFloat(s.cellWidth) / scale
                         let fch = CGFloat(s.cellHeight) / scale
+                        let anchorY = CGFloat(terminalAnchorOffsetPixels) / scale
                         let x = CGFloat(padXPixels) / scale + CGFloat(cursorCol) * fcw
-                        let y = CGFloat(padYPixels) / scale + CGFloat(cursorRow) * fch + CGFloat(scrollY) / scale
+                        let y = CGFloat(padYPixels) / scale + CGFloat(cursorRow) * fch + CGFloat(scrollY) / scale + anchorY
                         let w = info.cursor_wide ? fcw * 2 : fcw
                         let t = max(1 / scale, config.cursorThickness)
                         let rect: CGRect

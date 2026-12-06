@@ -33,12 +33,13 @@ struct TerminalCellPosition: Equatable {
 enum TerminalInputLogic {
     static func cellPosition(point: CGPoint, scale: CGFloat, padXPixels: Int, padYPixels: Int,
                              smoothScrollY: Float, cellWidth: Int, cellHeight: Int,
-                             gridCols: Int, gridRows: Int) -> TerminalCellPosition {
+                             gridCols: Int, gridRows: Int,
+                             anchorYOffsetPixels: Int = 0) -> TerminalCellPosition {
         guard cellWidth > 0, cellHeight > 0 else {
             return TerminalCellPosition(col: 0, row: 0, rightHalf: false, x: 0, y: 0, inGrid: false)
         }
         let x = point.x * scale - CGFloat(padXPixels)
-        let y = point.y * scale - CGFloat(padYPixels) - CGFloat(smoothScrollY)
+        let y = point.y * scale - CGFloat(padYPixels) - CGFloat(smoothScrollY) - CGFloat(anchorYOffsetPixels)
         let fcol = x / CGFloat(cellWidth)
         let frow = y / CGFloat(cellHeight)
         let col = min(max(0, gridCols - 1), max(0, Int(floor(fcol))))
@@ -52,6 +53,66 @@ enum TerminalInputLogic {
     /// Whether a fractional grid position falls on one of the cols × rows cells.
     static func isInGrid(col: CGFloat, row: CGFloat, cols: Int, rows: Int) -> Bool {
         col >= 0 && row >= 0 && col < CGFloat(cols) && row < CGFloat(rows)
+    }
+}
+
+/// Accumulates trackpad pinch magnification deltas (`NSEvent.magnification`) into discrete
+/// whole-point font size steps without jitter or spamming config reloads.
+struct PinchZoomAccumulator: Equatable {
+    var accumulated: CGFloat = 0
+    let threshold: CGFloat
+
+    init(threshold: CGFloat = 0.12) {
+        self.threshold = threshold
+    }
+
+    mutating func reset() {
+        accumulated = 0
+    }
+
+    mutating func consume(magnification: CGFloat) -> Int {
+        guard threshold > 0, magnification.isFinite else { return 0 }
+        accumulated += magnification
+        let steps = Int((accumulated / threshold).rounded(.towardZero))
+        if steps != 0 {
+            accumulated -= CGFloat(steps) * threshold
+        }
+        return steps
+    }
+}
+
+/// Pure eligibility gate for `window.focus_follows_mouse`.
+struct FocusFollowsMouseInput: Equatable {
+    var enabled: Bool
+    var appIsActive: Bool
+    var windowIsKey: Bool
+    var hasModalWindow: Bool
+    var hasAttachedSheet: Bool
+    var isTextInputFirstResponder: Bool
+    var isMenuTracking: Bool
+    var hasPressedMouseButtons: Bool
+    var isInteractivelyResizing: Bool
+    var isPaletteVisible: Bool
+    var isCompletionVisible: Bool
+    var targetIsHitView: Bool
+    var isAlreadyFocused: Bool
+}
+
+enum FocusFollowsMousePolicy {
+    static func shouldFocus(_ input: FocusFollowsMouseInput) -> Bool {
+        input.enabled
+            && input.appIsActive
+            && input.windowIsKey
+            && !input.hasModalWindow
+            && !input.hasAttachedSheet
+            && !input.isTextInputFirstResponder
+            && !input.isMenuTracking
+            && !input.hasPressedMouseButtons
+            && !input.isInteractivelyResizing
+            && !input.isPaletteVisible
+            && !input.isCompletionVisible
+            && input.targetIsHitView
+            && !input.isAlreadyFocused
     }
 }
 

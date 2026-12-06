@@ -562,7 +562,8 @@ pub fn validate_setting(key: &str, value: &toml::Value) -> Result<(), String> {
         | "font.thicken"
         | "window.confirm_close"
         | "window.quit_after_last_window"
-        | "window.pane_headers"
+        | "window.focus_follows_mouse"
+        | "window.pinch_to_zoom"
         | "cursor.blink"
         | "colors.bold_is_bright"
         | "terminal.copy_on_select" => {
@@ -584,8 +585,23 @@ pub fn validate_setting(key: &str, value: &toml::Value) -> Result<(), String> {
         "window.opacity" | "window.unfocused_split_dim" => check_f64(0.0, 1.0),
         "window.blur" => check_u64(0, 100),
         "window.columns" | "window.rows" => check_u64(1, 1000),
+        "window.pane_headers" => match value {
+            toml::Value::Boolean(_) => Ok(()),
+            toml::Value::String(s) if matches!(s.as_str(), "always" | "hover" | "hidden") => {
+                Ok(())
+            }
+            _ => Err(format!("{key}: invalid pane_headers")),
+        },
+        "window.toolbar_visibility" => match value.as_str() {
+            Some("always" | "hover" | "hidden") => Ok(()),
+            _ => Err(format!("{key}: invalid toolbar_visibility")),
+        },
+        "terminal.terminal_anchor" => match value.as_str() {
+            Some("top" | "bottom") => Ok(()),
+            _ => Err(format!("{key}: invalid terminal_anchor")),
+        },
         "window.option_as_alt" => match value.as_str() {
-            Some("none" | "left" | "right" | "both") => Ok(()),
+            Some("none" | "left" | "right" | "both" | "automatic") => Ok(()),
             _ => Err(format!("{key}: invalid option_as_alt")),
         },
         "cursor.style" => match value.as_str() {

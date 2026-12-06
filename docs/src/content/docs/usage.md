@@ -227,7 +227,9 @@ answer, Thurm uses the rest of the spec.
 ## Input and notifications
 
 The Option key is not Alt by default. Set `window.option_as_alt` to `left`,
-`right`, or `both` if your shell tools need Alt key combinations.
+`right`, `both`, or `automatic` (which sends Alt for shell/navigation keys while
+keeping international Option symbols and dead keys intact) if your shell tools
+need Alt key combinations.
 
 Thurm can enable Secure Keyboard Entry when it detects a password prompt.
 It releases this protection when the app is not in front. It can also ask before

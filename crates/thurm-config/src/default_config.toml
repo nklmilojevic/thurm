@@ -61,7 +61,7 @@ blur = 0
 # The backdrop of the chrome when opacity < 1: "theme" (the terminal background), "system" (blur),
 # "blend" (blur with the background over it) or "modern" (blur tinted as glass).
 material = "theme"
-# Treat Option as Alt/Meta: "none", "left", "right" or "both".
+# Treat Option as Alt/Meta: "none", "left", "right", "both", or "automatic".
 option_as_alt = "none"
 # Initial size of new windows, in cells.
 columns = 110
@@ -80,10 +80,16 @@ active_pane_border = false
 # Give the panes of a tab the same space again whenever one opens or closes (dragged dividers
 # stay until then). View > Equalize Splits does it on demand.
 auto_balance = true
-# Show the per-pane header strip with agent status in splits.
-pane_headers = true
+# Show the per-pane header strip with agent status in splits: "always", "hover", or "hidden".
+pane_headers = "always"
+# Show the top toolbar and tab strip: "always", "hover", or "hidden".
+toolbar_visibility = "always"
 # Space between split panes when pane headers show, in points.
 pane_gap = 6.0
+# Focus the split pane under the mouse pointer inside the active window.
+focus_follows_mouse = false
+# Zoom the terminal font size with trackpad pinch gestures.
+pinch_to_zoom = true
 # How fast panes open, close, move and zoom, and the sidebar, tab strip and toasts ease:
 # "normal", "slow" or "slower". macOS's Reduce motion turns them off whatever this says.
 animation_speed = "normal"
@@ -212,6 +218,8 @@ tab_completion = true
 custom_url_schemes = "ask"
 # Custom URL schemes allowed without prompting even when `custom_url_schemes = "ask"`.
 trusted_url_schemes = []
+# Where primary-screen output anchors when there are empty rows: "top" or "bottom".
+terminal_anchor = "top"
 
 # Variables for every shell and the programs it starts.
 [terminal.env]

@@ -53,6 +53,9 @@ final class SessionManager: NSObject, CoreDelegate {
     /// Monotonically incremented whenever theme/font/config changes are applied to the UI, so
     /// cached background `TabItem`s can refresh lazily when mounted.
     var configGeneration: UInt64 = 0
+    /// Cached settings descriptor document used by Command Palette (refreshed when `configGeneration` advances).
+    var cachedSettingsDocument: SettingsDocument?
+    var cachedSettingsDocGeneration: UInt64 = .max
     /// Re-entrant guard suppressing native `NSWindowTabGroup` KVO storms during batch switches.
     private var workspaceSwitchDepth = 0
     var isSwitchingWorkspace: Bool { workspaceSwitchDepth > 0 }

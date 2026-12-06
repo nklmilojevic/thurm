@@ -60,6 +60,57 @@ local function check(cond, usage)
   end
 end
 
+-- Settings ------------------------------------------------------------------------------------
+
+local function toml_escape_char(c)
+  if c == "\\" then return "\\\\"
+  elseif c == "\"" then return "\\\""
+  elseif c == "\n" then return "\\n"
+  elseif c == "\r" then return "\\r"
+  elseif c == "\t" then return "\\t"
+  else return string.format("\\u%04x", string.byte(c))
+  end
+end
+
+local function toml_literal(value, depth)
+  depth = depth or 0
+  check(depth <= 4, "setting value nested too deeply")
+  local t = type(value)
+  if t == "boolean" then
+    return value and "true" or "false"
+  elseif t == "number" then
+    check(value == value and value ~= math.huge and value ~= -math.huge,
+      "usage: setting number must be finite")
+    return tostring(value)
+  elseif t == "string" then
+    return "\"" .. value:gsub("[%z\1-\31\127\"\\]", toml_escape_char) .. "\""
+  elseif t == "table" then
+    local parts = {}
+    local n = #value
+    for k, _ in pairs(value) do
+      check(math.type(k) == "integer" and k >= 1 and k <= n,
+        "usage: thurm.set table value must be an array")
+    end
+    for i = 1, n do
+      parts[i] = toml_literal(value[i], depth + 1)
+    end
+    return "[" .. table.concat(parts, ", ") .. "]"
+  end
+  check(false, "usage: thurm.set(\"key\", boolean|number|string|array)")
+end
+
+function thurm.get(key)
+  check(type(key) == "string" and key ~= "", "usage: thurm.get(\"window.tab_style\")")
+  return call("settings.get", { key = key }).value
+end
+
+function thurm.set(key, value)
+  check(type(key) == "string" and key ~= "" and value ~= nil,
+    "usage: thurm.set(\"window.focus_follows_mouse\", true)")
+  local lit = toml_literal(value)
+  return request({ SetSetting = { key = key, value = lit } }).Text
+end
+
 -- Actions -------------------------------------------------------------------------------------
 
 local function normalize_keywords(kw)

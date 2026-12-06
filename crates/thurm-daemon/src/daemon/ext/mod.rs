@@ -646,6 +646,15 @@ impl Daemon {
                     forward,
                 })
             }
+            method::SETTINGS_GET => {
+                if !client.is_local_peer() {
+                    return Err("not allowed over the tailnet".into());
+                }
+                let key = str_param(&p, "key")?;
+                let cfg = self.config.read().clone();
+                let value = thurm_config::settings::value_of(&cfg, key)?;
+                Ok(json!({ "value": value }))
+            }
             other => self.plugin_method(client, other, p),
         }
     }

@@ -25,6 +25,14 @@ final class SettingsWindow: NSObject {
         store.selectedSection = section
     }
 
+    /// Opens Settings directly on `key`'s section, scrolls to that row, and pulses Search Spotlight.
+    func open(highlighting key: String) {
+        if window == nil { build() }
+        store.reload()
+        store.highlight(key)
+        window?.makeKeyAndOrderFront(nil)
+    }
+
     /// Re-reads the settings while the window is open (a host added or changed elsewhere).
     func reload() {
         if window?.isVisible == true { store.reload() }
@@ -69,8 +77,23 @@ final class SettingsStore: ObservableObject {
             }
         }
     }
+    struct SpotlightRequest: Equatable {
+        let key: String
+        let generation: UInt64
+    }
+
+    /// Row key currently highlighted via Search Spotlight or Command Palette jump, paired with a
+    /// monotonic generation so re-highlighting the same key re-scrolls reliably.
+    @Published private(set) var spotlightRequest: SpotlightRequest?
+    var spotlightKey: String? { spotlightRequest?.key }
     private var sectionBeforeSearch: String?
+    private nonisolated(unsafe) var spotlightWork: DispatchWorkItem?
+    private var spotlightGeneration: UInt64 = 0
     weak var window: NSWindow?
+
+    deinit {
+        spotlightWork?.cancel()
+    }
 
     var sections: [SettingSection] { doc?.populatedSections ?? [] }
 
@@ -96,6 +119,41 @@ final class SettingsStore: ObservableObject {
 
     func setting(_ key: String) -> SettingItem? {
         doc?.settings.first { $0.key == key }
+    }
+
+    /// Switches to `key`'s section, exits search, and triggers a transient Search Spotlight
+    /// highlight around that row.
+    func highlight(_ key: String, section explicitSection: String? = nil, autoClearAfter: TimeInterval = 1.8) {
+        spotlightWork?.cancel()
+        spotlightWork = nil
+        spotlightGeneration &+= 1
+        let targetSection = explicitSection ?? setting(key)?.section
+        if !query.isEmpty { query = "" }
+        if let targetSection { selectedSection = targetSection }
+        let gen = spotlightGeneration
+        spotlightRequest = SpotlightRequest(key: key, generation: gen)
+        let duration = Motion.reduced ? max(autoClearAfter, 2.0) : autoClearAfter
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.spotlightGeneration == gen else { return }
+                self.spotlightRequest = nil
+            }
+        }
+        spotlightWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration, execute: work)
+    }
+
+    /// Jumps from a Settings search result directly into its section and spotlights its row.
+    func selectSearchResult(_ item: SettingItem) {
+        highlight(item.key, section: item.section)
+    }
+
+    /// Loads Settings document for direct tests without mutating window visibility.
+    func loadForTesting(_ document: SettingsDocument) {
+        doc = document
+        if selectedSection == nil {
+            selectedSection = document.populatedSections.first?.id
+        }
     }
 
     private func finishCommit(_ raw: UnsafeMutablePointer<CChar>?, failureTitle: String) -> Bool {

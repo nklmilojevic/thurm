@@ -2065,3 +2065,100 @@ fn mode_and_bind_rollback_and_cleanup_on_failure_redefine_and_unmode() {
     // Every registered function action (1 + 2 + 2 + 1 = 6) was unregistered.
     assert_eq!(unreg_names.len(), 6, "{unreg_names:?}");
 }
+
+#[test]
+fn lua_get_and_set_serialize_toml_and_validate_inputs() {
+    struct SettingsHost {
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl Host for SettingsHost {
+        fn call(&self, _instance: u64, method: &str, params: Value) -> Result<Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), params.clone()));
+            match method {
+                "settings.get" => {
+                    if params["key"] == json!("window.pane_headers") {
+                        Ok(json!({ "value": "hover" }))
+                    } else {
+                        Err("unknown setting".into())
+                    }
+                }
+                "request" => {
+                    let req = &params["request"]["SetSetting"];
+                    if req["key"] == json!("window.nope") {
+                        return Err("unknown setting".into());
+                    }
+                    Ok(json!({ "Text": "/tmp/config.toml" }))
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn report(&self, _instance: u64, error: &str) {
+            panic!("unexpected plugin error: {error}");
+        }
+    }
+
+    let host = Arc::new(SettingsHost {
+        calls: Mutex::new(Vec::new()),
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+    let done = rt.load(Spec {
+        instance: 77,
+        name: "settings-test".into(),
+        source: r#"
+            assert(thurm.get("window.pane_headers") == "hover")
+            local ok_bad_get = pcall(thurm.get, "window.unknown")
+            assert(not ok_bad_get)
+            assert(not pcall(thurm.get, ""))
+
+            local path = thurm.set("window.focus_follows_mouse", true)
+            assert(path == "/tmp/config.toml")
+            thurm.set("font.size", 15.5)
+            thurm.set("window.pane_headers", "hover")
+            thurm.set("window.sidebar_host", "line1\n\"quoted\"\\box" .. string.char(127))
+            thurm.set("notifications.working.notify", true)
+            thurm.set("font.fallback", { "SF Mono", "Menlo" })
+
+            assert(not pcall(thurm.set, "font.size", nil))
+            assert(not pcall(thurm.set, "font.size", 0/0))
+            assert(not pcall(thurm.set, "font.fallback", { a = 1 }))
+            assert(not pcall(thurm.set, "window.nope", true))
+        "#
+        .into(),
+        file: "settings.lua".into(),
+        dir: None,
+        modules: Default::default(),
+        settings: json!({}),
+        args: Vec::new(),
+        pane: None,
+        log: None,
+        script: false,
+    });
+    assert_eq!(done.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(Value::Null));
+
+    let calls = host.calls.lock().unwrap().clone();
+    let set_reqs: Vec<Value> = calls
+        .into_iter()
+        .filter(|(m, _)| m == "request")
+        .map(|(_, p)| p["request"]["SetSetting"].clone())
+        .collect();
+    assert_eq!(set_reqs[0], json!({ "key": "window.focus_follows_mouse", "value": "true" }));
+    assert_eq!(set_reqs[1], json!({ "key": "font.size", "value": "15.5" }));
+    assert_eq!(set_reqs[2], json!({ "key": "window.pane_headers", "value": "\"hover\"" }));
+    assert_eq!(
+        set_reqs[3],
+        json!({ "key": "window.sidebar_host", "value": "\"line1\\n\\\"quoted\\\"\\\\box\\u007f\"" })
+    );
+    assert_eq!(
+        set_reqs[4],
+        json!({ "key": "notifications.working.notify", "value": "true" })
+    );
+    assert_eq!(
+        set_reqs[5],
+        json!({ "key": "font.fallback", "value": "[\"SF Mono\", \"Menlo\"]" })
+    );
+}

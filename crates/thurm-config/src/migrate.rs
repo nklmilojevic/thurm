@@ -13,7 +13,7 @@ pub const DEFAULT_CONFIG_TOML: &str = include_str!("default_config.toml");
 /// Append only; the file records how many it has had in `config_version`, which the default
 /// config sets to their number.
 const MIGRATIONS: &[(&str, &str)] = &[
-    ("window.pane_headers", "true"),
+    ("window.pane_headers", "\"always\""),
     ("window.auto_balance", "true"),
     ("window.material", "\"theme\""),
     (
@@ -125,7 +125,7 @@ pub(crate) fn migrate_config(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::NoticeState;
+    use crate::{NoticeState, PaneHeadersMode};
 
     const OLD_CONFIG: &str = "# Mine.\n\n[window]\n# Headers.\npane_headers = false # off\n";
 
@@ -133,7 +133,7 @@ mod tests {
     fn migrations_turn_features_on_once() {
         let out = migrate(OLD_CONFIG).unwrap().unwrap();
         let cfg = Config::parse(&out).unwrap();
-        assert!(cfg.window.pane_headers);
+        assert_eq!(cfg.window.pane_headers, PaneHeadersMode::Always);
         assert_eq!(cfg.config_version, MIGRATIONS.len());
         assert!(out.starts_with("# Mine.\n"), "{out}");
         assert!(out.contains("# Headers.") && out.contains("# off"));
@@ -168,7 +168,7 @@ mod tests {
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
         migrate_config(&path);
         let text = std::fs::read_to_string(&path).unwrap();
-        assert!(Config::parse(&text).unwrap().window.pane_headers);
+        assert_eq!(Config::parse(&text).unwrap().window.pane_headers, PaneHeadersMode::Always);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

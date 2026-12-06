@@ -1,5 +1,91 @@
 import AppKit
 
+/// Tracks active `NSMenu` sessions across the app using a balanced depth counter so
+/// `focus_follows_mouse` and hover-reveal chrome never fire while any menu is open.
+@MainActor
+final class MenuTrackingMonitor {
+    static let shared = MenuTrackingMonitor()
+    static let didChangeNotification = Notification.Name("ThurmMenuTrackingChanged")
+
+    private var depth = 0 {
+        didSet {
+            if (oldValue > 0) != (depth > 0) {
+                NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+            }
+        }
+    }
+    var isTracking: Bool { depth > 0 }
+    private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
+
+    private init() {
+        let nc = NotificationCenter.default
+        observers.append(nc.addObserver(forName: NSMenu.didBeginTrackingNotification, object: nil, queue: nil) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { self?.depth += 1 }
+            } else {
+                Task { @MainActor [weak self] in self?.depth += 1 }
+            }
+        })
+        observers.append(nc.addObserver(forName: NSMenu.didEndTrackingNotification, object: nil, queue: nil) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.depth = max(0, self.depth - 1)
+                }
+            } else {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.depth = max(0, self.depth - 1)
+                }
+            }
+        })
+    }
+
+    deinit {
+        for o in observers { NotificationCenter.default.removeObserver(o) }
+    }
+}
+
+/// Pure visibility state machine for `window.toolbar_visibility`.
+struct ToolbarHoverState: Equatable {
+    var visibility: ToolbarVisibility
+    var pointerInRevealStrip: Bool
+    var isDraggingTab: Bool
+    var hasOpenMenu: Bool
+    var wasShown: Bool = false
+
+    var shouldShowToolbar: Bool {
+        switch visibility {
+        case .always:
+            return true
+        case .hidden:
+            return false
+        case .hover:
+            // Keep an already-open toolbar visible during menu tracking, without opening a hidden
+            // toolbar on right-click context menus inside a terminal pane.
+            return pointerInRevealStrip || isDraggingTab || (hasOpenMenu && wasShown)
+        }
+    }
+}
+
+enum ToolbarHoverPolicy {
+    static let revealStripHeight: CGFloat = 38
+
+    static func isPointInRevealStrip(
+        windowPoint: CGPoint,
+        windowHeight: CGFloat,
+        titlebarHeight: CGFloat?,
+        inAuxiliaryTitlebarWindow: Bool = false
+    ) -> Bool {
+        if inAuxiliaryTitlebarWindow {
+            return titlebarHeight.map { windowPoint.y >= 0 && windowPoint.y <= $0 + 8 } ?? true
+        }
+        guard windowHeight > 0 else { return false }
+        let band = max(revealStripHeight, titlebarHeight ?? 0)
+        return windowPoint.y >= windowHeight - band && windowPoint.y <= windowHeight
+    }
+}
+
 /// Terminal window with macOS 26+ "tabs in the titlebar": the native tab bar is moved into the
 /// unified-compact toolbar row next to the traffic lights (glass tab pills, round "+" button),
 /// and the titlebar is tinted with the terminal background. Without tabs, a centered title
@@ -57,13 +143,37 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
     var tabStrip: TabStrip? {
         didSet {
             guard tabStrip !== oldValue else { return }
+            oldValue?.onDragStateChanged = nil
             oldValue?.removeFromSuperview()
+            tabStrip?.onDragStateChanged = { [weak self] _ in
+                self?.syncToolbarVisibility()
+            }
             for vc in titlebarAccessoryViewControllers where isTabBar(vc) {
                 vc.isHidden = hidesTabBar
             }
             installTabStrip()
             applyTabBarVisibility()
+            syncToolbarVisibility()
         }
+    }
+
+    /// Toolbar visibility policy (`window.toolbar_visibility`): `"always"`, `"hover"`, or `"hidden"`.
+    var toolbarVisibility: ToolbarVisibility = .always {
+        didSet {
+            guard toolbarVisibility != oldValue else { return }
+            if toolbarVisibility != .hover { pointerInToolbarRevealStrip = false }
+            installTitlebarHoverTracking()
+            syncToolbarVisibility()
+        }
+    }
+    private(set) var pointerInToolbarRevealStrip = false
+    private(set) var isToolbarChromeShown = true
+    private nonisolated(unsafe) var titlebarHoverArea: NSTrackingArea?
+    private nonisolated(unsafe) weak var titlebarHoverView: NSView?
+    private nonisolated(unsafe) var menuTrackingObserver: NSObjectProtocol?
+
+    var hasTitlebarHoverTrackingAreaForTesting: Bool {
+        titlebarHoverArea != nil && titlebarHoverView != nil
     }
 
     /// AppKit's tab bar stays installed but hidden under vertical tabs or the strip.
@@ -139,18 +249,107 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
     /// The tab bar lives in the toolbar row (see `setupTabBar`), outside the accessory's
     /// visibility: hide its container directly, and show the title instead.
     private func applyTabBarVisibility() {
-        let updated = titlebarView.map { AppKitSPI.setTabBarHidden(hidesTabBar, in: $0) } ?? false
+        let chromeShown = isToolbarChromeShown
+        let updated = titlebarView.map { AppKitSPI.setTabBarHidden(hidesTabBar || !chromeShown, in: $0) } ?? false
         guard updated else {
-            titleLabel.isHidden = hidesTitle || tabStrip != nil
+            titleLabel.isHidden = !chromeShown || hidesTitle || tabStrip != nil
             return
         }
-        titleLabel.isHidden = !suppressTabBar || hidesTitle || tabStrip != nil
-        if !hidesTabBar { scheduleTabBarBackgroundSync() }
+        titleLabel.isHidden = !chromeShown || !suppressTabBar || hidesTitle || tabStrip != nil
+        if !hidesTabBar && chromeShown { scheduleTabBarBackgroundSync() }
     }
 
     /// Vertical tabs with pane headers: each header names its pane, so the title stays empty.
     var hidesTitle = false {
         didSet { if hidesTitle != oldValue { applyTabBarVisibility() } }
+    }
+
+    /// Evaluates `ToolbarHoverState` and fades/hides the toolbar, tab strip, and title label
+    /// without altering window titlebar height or triggering terminal grid resizes.
+    func syncToolbarVisibility() {
+        let previousShown = isToolbarChromeShown
+        let state = ToolbarHoverState(
+            visibility: toolbarVisibility,
+            pointerInRevealStrip: pointerInToolbarRevealStrip,
+            isDraggingTab: tabStrip?.isDraggingTab ?? false,
+            hasOpenMenu: MenuTrackingMonitor.shared.isTracking,
+            wasShown: previousShown
+        )
+        let shown = state.shouldShowToolbar
+        isToolbarChromeShown = shown
+        let targetAlpha: CGFloat = shown ? 1 : 0
+        tabStrip?.isHidden = !shown
+        tabStrip?.alphaValue = targetAlpha
+        if let bar = titlebarView, let toolbarView = AppKitSPI.toolbarView(in: bar) {
+            toolbarView.isHidden = !shown
+            toolbarView.alphaValue = targetAlpha
+        }
+        applyTabBarVisibility()
+        if shown != previousShown {
+            (windowController as? TerminalWindowController)?.content.layoutPanes()
+        }
+    }
+
+    func updateToolbarHover(for event: NSEvent?) {
+        guard toolbarVisibility == .hover else { return }
+        guard let event, isKeyWindow else {
+            updateToolbarHover(forWindowPoint: nil, windowHeight: frame.height, inAuxiliaryTitlebarWindow: false)
+            return
+        }
+        let inAux = event.window != nil && event.window !== self && event.window === titlebarHoverView?.window
+        let targetHeight = event.window?.frame.height ?? frame.height
+        updateToolbarHover(forWindowPoint: event.locationInWindow, windowHeight: targetHeight, inAuxiliaryTitlebarWindow: inAux)
+    }
+
+    func updateToolbarHover(forWindowPoint point: NSPoint?, windowHeight: CGFloat? = nil, inAuxiliaryTitlebarWindow: Bool = false) {
+        guard toolbarVisibility == .hover else { return }
+        let inside = point.map {
+            ToolbarHoverPolicy.isPointInRevealStrip(
+                windowPoint: $0,
+                windowHeight: windowHeight ?? frame.height,
+                titlebarHeight: titlebarView?.frame.height,
+                inAuxiliaryTitlebarWindow: inAuxiliaryTitlebarWindow
+            )
+        } ?? false
+        guard inside != pointerInToolbarRevealStrip else { return }
+        pointerInToolbarRevealStrip = inside
+        syncToolbarVisibility()
+    }
+
+    private func removeTitlebarHoverTracking() {
+        if let old = titlebarHoverArea {
+            titlebarHoverView?.removeTrackingArea(old)
+            titlebarHoverArea = nil
+        }
+        titlebarHoverView = nil
+    }
+
+    private func installTitlebarHoverTracking() {
+        removeTitlebarHoverTracking()
+        guard toolbarVisibility == .hover, let bar = titlebarView else { return }
+        let area = NSTrackingArea(rect: bar.bounds,
+                                  options: [.mouseEnteredAndExited, .mouseMoved, .activeInActiveApp, .inVisibleRect],
+                                  owner: self, userInfo: nil)
+        bar.addTrackingArea(area)
+        titlebarHoverArea = area
+        titlebarHoverView = bar
+    }
+
+    override func close() {
+        removeTitlebarHoverTracking()
+        super.close()
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        updateToolbarHover(for: event)
+        super.mouseMoved(with: event)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if toolbarVisibility == .hover {
+            updateToolbarHover(for: nil)
+        }
+        super.mouseExited(with: event)
     }
 
     /// Right edge, in window coordinates, of the titlebar's leading controls: the traffic lights
@@ -237,10 +436,30 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
                        object: self)
         nc.addObserver(self, selector: #selector(fullScreenChanged(_:)), name: NSWindow.didExitFullScreenNotification,
                        object: self)
+        nc.addObserver(self, selector: #selector(windowKeyLostForHover(_:)), name: NSWindow.didResignKeyNotification,
+                       object: self)
+        menuTrackingObserver = nc.addObserver(
+            forName: MenuTrackingMonitor.didChangeNotification,
+            object: MenuTrackingMonitor.shared,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.syncToolbarVisibility() }
+        }
+    }
+
+    @objc private func windowKeyLostForHover(_ note: Notification) {
+        if toolbarVisibility == .hover {
+            updateToolbarHover(for: nil)
+        }
+        (windowController as? TerminalWindowController)?.content.updateHeaderHover(at: nil)
     }
 
     deinit {
+        if let area = titlebarHoverArea, let view = titlebarHoverView, Thread.isMainThread {
+            MainActor.assumeIsolated { view.removeTrackingArea(area) }
+        }
         if let tabBarObserver { NotificationCenter.default.removeObserver(tabBarObserver) }
+        if let menuTrackingObserver { NotificationCenter.default.removeObserver(menuTrackingObserver) }
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -253,6 +472,8 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
                 self?.installTitleLabel()
                 self?.installTabStrip()
                 self?.setupTabBar()
+                self?.installTitlebarHoverTracking()
+                self?.syncToolbarVisibility()
                 self?.scheduleTabBarBackgroundSync()
             }
         }
@@ -322,6 +543,9 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
             makeKeyAndOrderFront(nil)
             return
         }
+        if toolbarVisibility == .hover, event.type == .mouseMoved {
+            updateToolbarHover(for: event)
+        }
         if [.otherMouseDown, .otherMouseUp, .otherMouseDragged].contains(event.type),
            event.buttonNumber == 3 || event.buttonNumber == 4,
            SessionManager.shared.config.mouseNavigationButtons {
@@ -369,6 +593,10 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
         observeTabGroup()
         syncTitlebar()
         setupTabBar()
+        if toolbarVisibility == .hover, titlebarHoverArea == nil {
+            installTitlebarHoverTracking()
+        }
+        syncToolbarVisibility()
         scheduleTabBarBackgroundSync()
     }
 

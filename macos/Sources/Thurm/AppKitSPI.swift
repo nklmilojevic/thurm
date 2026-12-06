@@ -189,6 +189,11 @@ enum AppKitSPI {
         return true
     }
 
+    /// Discovers AppKit's `NSToolbarView` inside `titlebarView` when present.
+    static func toolbarView(in titlebarView: NSView) -> NSView? {
+        firstDescendant(in: titlebarView, className: ClassName.toolbarView)
+    }
+
     /// Re-anchors the native `NSTabBar` accessory container into `NSToolbarView` next to the
     /// traffic lights (macOS 26+ "tabs in the titlebar").
     ///

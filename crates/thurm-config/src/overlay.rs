@@ -448,7 +448,7 @@ fn leaves(table: &Table) -> Vec<(Vec<String>, Value)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{DEFAULT_CONFIG_TOML, TabStyle, migrate_config};
+    use crate::{DEFAULT_CONFIG_TOML, PaneHeadersMode, TabStyle, migrate_config};
 
     fn temp_config(name: &str, text: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("thurm-overlay-{name}-{}", std::process::id()));
@@ -584,7 +584,7 @@ mod tests {
         let cfg = Config::parse(&text).unwrap();
         assert_eq!((cfg.font.size, cfg.font.family.as_str()), (15.0, "Menlo"));
         assert_eq!(cfg.window.tab_style, TabStyle::Native);
-        assert!(cfg.window.pane_headers);
+        assert_eq!(cfg.window.pane_headers, PaneHeadersMode::Always);
     }
 
     #[test]
@@ -690,7 +690,7 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&file).unwrap(), overlay_before);
         let (cfg, warnings) = crate::Config::load_with_warnings_from(&config).unwrap();
         assert!(warnings.is_empty(), "{warnings:?}");
-        assert!(!cfg.window.pane_headers);
+        assert_eq!(cfg.window.pane_headers, PaneHeadersMode::Hidden);
         assert_eq!(cfg.font.family, "Menlo");
         std::fs::remove_dir_all(config.parent().unwrap()).unwrap();
     }

@@ -99,7 +99,10 @@ const NOTICE_FIELDS: &[(&str, &str, Kind)] = &[
 
 const WINDOW_MATERIAL: &[&str] = &["theme", "system", "blend", "modern"];
 const PADDING_EXTEND: &[&str] = &["off", "automatic", "always"];
-const OPTION_AS_ALT: &[&str] = &["none", "left", "right", "both"];
+const OPTION_AS_ALT: &[&str] = &["none", "left", "right", "both", "automatic"];
+const PANE_HEADERS: &[&str] = &["always", "hover", "hidden"];
+const TOOLBAR_VISIBILITY: &[&str] = &["always", "hover", "hidden"];
+const TERMINAL_ANCHOR: &[&str] = &["top", "bottom"];
 const TAB_STYLE: &[&str] = &["native", "sidebar"];
 const ANIMATION_SPEED: &[&str] = &["normal", "slow", "slower"];
 const CURSOR_STYLE: &[&str] = &["block", "beam", "underline"];
@@ -218,12 +221,23 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         Kind::Bool,
     ),
     ("window.auto_balance", "Balance splits", Kind::Bool),
-    ("window.pane_headers", "Pane headers", Kind::Bool),
+    ("window.pane_headers", "Pane headers", Kind::Enum(PANE_HEADERS)),
+    (
+        "window.toolbar_visibility",
+        "Toolbar visibility",
+        Kind::Enum(TOOLBAR_VISIBILITY),
+    ),
     (
         "window.pane_gap",
         "Gap between splits",
         Kind::Float(Some((0.0, 64.0))),
     ),
+    (
+        "window.focus_follows_mouse",
+        "Focus follows mouse",
+        Kind::Bool,
+    ),
+    ("window.pinch_to_zoom", "Pinch to zoom font size", Kind::Bool),
     (
         "window.animation_speed",
         "Animation speed",
@@ -387,6 +401,11 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         "terminal.trusted_url_schemes",
         "Trusted URL schemes",
         Kind::List,
+    ),
+    (
+        "terminal.terminal_anchor",
+        "Terminal anchor",
+        Kind::Enum(TERMINAL_ANCHOR),
     ),
     ("session.persist", "Restore layout and agents", Kind::Bool),
     (
@@ -747,6 +766,14 @@ pub fn set_at(config: &Path, key: &str, value: &Json) -> Result<(), String> {
                     .to_string(),
             )
         }
+        _ if key == "window.pane_headers" && value.is_boolean() => {
+            let mapped = if value.as_bool() == Some(true) {
+                "always"
+            } else {
+                "hidden"
+            };
+            Some(toml_edit::Value::from(mapped).to_string())
+        }
         _ => Some(literal(setting.kind, value).map_err(|e| format!("{key}: {e}"))?),
     };
     overlay::write(config, key, literal.as_deref())
@@ -794,6 +821,45 @@ fn set_notice(config: &Path, key: &str, state: &str, value: &Json) -> Result<(),
 /// [`set_at`] for the config file of this user.
 pub fn set(key: &str, value: &Json) -> Result<(), String> {
     set_at(&config_path(), key, value)
+}
+
+/// Returns the effective value of setting `key` in `cfg` as JSON, redacting table secrets.
+pub fn value_of(cfg: &Config, key: &str) -> Result<Json, String> {
+    if !schema().iter().any(|s| s.key == key) {
+        return Err(format!("{key:?} is not a setting"));
+    }
+    let mut root = serde_json::to_value(cfg).map_err(|e| e.to_string())?;
+    if key == "wireguard"
+        && let Some(wg) = root.get_mut("wireguard")
+    {
+        redact_json_secrets(wg);
+    }
+    let path: Vec<&str> = key.split('.').collect();
+    let val = lookup_json(&root, &path).cloned().unwrap_or(Json::Null);
+    if key == "colors.theme" && val.is_null() {
+        return Ok(json!(DEFAULT_THEME));
+    }
+    Ok(val)
+}
+
+fn redact_json_secrets(value: &mut Json) {
+    match value {
+        Json::Object(map) => {
+            for (k, v) in map.iter_mut() {
+                if matches!(k.as_str(), "private_key" | "preshared_key") {
+                    *v = Json::String("[REDACTED]".to_owned());
+                } else {
+                    redact_json_secrets(v);
+                }
+            }
+        }
+        Json::Array(items) => {
+            for item in items.iter_mut() {
+                redact_json_secrets(item);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Sets or clears one `[keybindings]` entry (`chord` -> `action`) in `settings.toml` beside

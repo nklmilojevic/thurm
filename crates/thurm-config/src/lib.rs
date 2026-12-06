@@ -51,7 +51,7 @@ pub use notifications::{NoticeState, NotificationConfig, StateNotice};
 pub use paths::{
     config_dir, config_path, daemon_id, expand_home, mark_remote_added, plugins_dir, remote_added,
     remote_added_path, remote_dir, remote_socket_path, remote_state_path, resume_key_dir,
-    state_dir, take_remote_added, which,
+    state_dir, take_remote_added, themes_dir, which,
 };
 pub use programs::{CATEGORIES, ProgramDef, builtin_programs, executable_name, identify, marks};
 pub use remote::{
@@ -70,10 +70,11 @@ pub use resume::{
 pub use schema::{
     AgentsConfig, AiConfig, AnimationSpeed, AppIconVisibility, ColorConfig, CommandConfig,
     ConfigError, CursorConfig, CursorShader, CursorStyle, CustomUrlSchemesMode, EventHook,
-    FontConfig, HookEvent, OptionAsAlt, Osc52Mode, PaddingExtend, PluginsConfig, ProgramsConfig,
-    PushConfig, QuickTerminalConfig, QuickTerminalPosition, QuickTerminalScreen, QuitBehavior,
-    SecurityConfig, SessionConfig, SshAgent, TabStyle, TailscaleConfig, TerminalConfig,
-    UpdateChannel, UpdatesConfig, WindowConfig, WindowMaterial,
+    FontConfig, HookEvent, OptionAsAlt, Osc52Mode, PaddingExtend, PaneHeadersMode, PluginsConfig,
+    ProgramsConfig, PushConfig, QuickTerminalConfig, QuickTerminalPosition, QuickTerminalScreen,
+    QuitBehavior, SecurityConfig, SessionConfig, SshAgent, TabStyle, TailscaleConfig,
+    TerminalAnchor, TerminalConfig, ToolbarVisibility, UpdateChannel, UpdatesConfig, WindowConfig,
+    WindowMaterial,
 };
 pub use socket::TAILNET_DIAL_SOCKET;
 #[cfg(unix)]
@@ -88,8 +89,9 @@ pub use ssh_agent::{
 };
 pub use ssh_agent::{validate_concrete_socket_str, validate_ssh_agent_socket_str};
 pub use themes::{
-    DEFAULT_THEME, Theme, ThemeInfo, ThemeSpec, builtin_theme, builtin_theme_names, is_own_theme,
-    load_theme, parse_color, theme_list,
+    DEFAULT_THEME, MAX_CUSTOM_THEME_NAME_LEN, Theme, ThemeInfo, ThemeSpec, builtin_theme,
+    builtin_theme_names, custom_themes_in, is_own_theme, load_custom_theme_in, load_theme,
+    parse_color, save_custom_theme, save_custom_theme_in, theme_list, validate_custom_theme_name,
 };
 pub use wireguard::{
     RedactedSecret, WG_DEFAULT_KEEPALIVE_SECS, WG_DEFAULT_MTU, WG_MAX_INTERFACE_ADDRESSES,

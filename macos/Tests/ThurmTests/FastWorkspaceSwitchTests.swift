@@ -873,7 +873,7 @@ final class FastWorkspaceSwitchTests: XCTestCase {
     func testParkedWorkspaceSidebarHeaderAndProgressRefreshOnUpdateAndRestore() throws {
         let savedHeaders = manager.config.paneHeaders
         defer { manager.config.paneHeaders = savedHeaders }
-        manager.config.paneHeaders = true
+        manager.config.paneHeaders = .always
         manager.config.sidebarAllWorkspaces = true
 
         let wsA = manager.makeWorkspace(name: "alpha")

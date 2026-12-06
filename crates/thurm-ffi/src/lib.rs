@@ -4983,6 +4983,53 @@ pub unsafe extern "C" fn thurm_preview_theme(
     into_c(serde_json::to_string(&shown).unwrap_or_default())
 }
 
+/// Show every pane in the in-memory `Theme` serialized as JSON without saving to disk;
+/// `NULL` clears the preview back to the configured theme. Returns the active theme JSON, or
+/// `NULL` if `theme_json` is invalid. Free the result.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_preview_theme_json(
+    client: *mut thurm_client,
+    theme_json: *const c_char,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    let theme = match unsafe { opt_str(theme_json) } {
+        Some(raw) => match serde_json::from_str::<thurm_config::Theme>(raw) {
+            Ok(t) => Some(t),
+            Err(_) => return std::ptr::null_mut(),
+        },
+        None => None,
+    };
+    let shown = {
+        let mut e = c.shared.engine.lock();
+        e.preview = theme;
+        e.engine_config().theme
+    };
+    for pane in c.shared.reload_engine(false) {
+        fire_frame(c.on_frame, &c.ctx, pane);
+    }
+    into_c(serde_json::to_string(&shown).unwrap_or_default())
+}
+
+/// Atomically save a custom `Theme` (JSON) into `<config_dir>/themes/<name>.toml` with strict
+/// name validation and symlink-safe atomic writes. Returns `NULL` on success, or an error string
+/// (free with `thurm_string_free()`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_save_custom_theme(theme_json: *const c_char) -> *mut c_char {
+    let Some(raw) = (unsafe { opt_str(theme_json) }) else {
+        return into_c("no theme JSON given".into());
+    };
+    let theme: thurm_config::Theme = match serde_json::from_str(raw) {
+        Ok(t) => t,
+        Err(e) => return into_c(e.to_string()),
+    };
+    match thurm_config::save_custom_theme(&theme) {
+        Ok(_) => std::ptr::null_mut(),
+        Err(e) => into_c(e),
+    }
+}
+
 /// Use theme `spec` (as `colors.theme`) in place of the config file's for the rest of this
 /// process, when the file cannot record it; `NULL` goes back to the file's. Reload the config
 /// and the engines afterwards. Returns `NULL`, or why `spec` is not a theme. Free the result.
@@ -5450,6 +5497,18 @@ mod tests {
         assert_eq!(t["palette"].as_array().unwrap().len(), 16);
         assert!(unsafe { thurm_theme_json(c"no such theme".as_ptr()) }.is_null());
         assert!(unsafe { thurm_theme_json(std::ptr::null()) }.is_null());
+    }
+
+    #[test]
+    fn save_custom_theme_validates_and_rejects_bad_input() {
+        let err = unsafe { thurm_save_custom_theme(std::ptr::null()) };
+        assert!(!err.is_null());
+        unsafe { thurm_string_free(err) };
+
+        let bad_json = std::ffi::CString::new(r#"{"name":"../evil","foreground":1,"background":2,"cursor":1,"cursor_text":2,"selection_foreground":2,"selection_background":1,"palette":[0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15]}"#).unwrap();
+        let err = unsafe { thurm_save_custom_theme(bad_json.as_ptr()) };
+        assert!(!err.is_null());
+        unsafe { thurm_string_free(err) };
     }
 
     #[test]
