@@ -3535,21 +3535,32 @@ thurm.action{
     )
     .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    loop {
+    let disable_seq = loop {
         let snap = call(&mobile_ui, method::UI_WIDGETS_LIST, json!({})).unwrap();
         if snap["badges"].as_array().unwrap().is_empty()
             && snap["panels"].as_array().unwrap().is_empty()
         {
-            break;
+            break snap["seq"].as_u64().unwrap();
         }
         assert!(Instant::now() < deadline, "widgets remained after plugin disable: {snap}");
         std::thread::sleep(Duration::from_millis(50));
+    };
+    // Skip any earlier startup `badges`/`panels` notices that arrived before `PLUGINS_DISABLE`,
+    // then assert the disable notice matches `kind == "all"` at `disable_seq`.
+    for (label, rx) in [("mobile_rx", &mobile_rx), ("web_rx", &web_rx)] {
+        let notice = loop {
+            let n = next(rx, notice::UI_WIDGETS_CHANGED);
+            if n["seq"].as_u64().unwrap_or(0) >= disable_seq {
+                break n;
+            }
+        };
+        assert_eq!(notice["kind"], "all", "{label}: {notice}");
+        assert_eq!(notice["seq"], disable_seq, "{label}: {notice}");
+        assert_eq!(
+            notice["plugin"], "plugin:widget-demo",
+            "{label}: {notice}"
+        );
     }
-    assert_eq!(
-        next(&mobile_rx, notice::UI_WIDGETS_CHANGED)["kind"],
-        "all"
-    );
-    assert_eq!(next(&web_rx, notice::UI_WIDGETS_CHANGED)["kind"], "all");
 
     // Two concurrent non-plugin callers with the same client_name get distinct `#<client_id>` tags.
     let (cli1, _) = ext_client(&env, "same-cli");
