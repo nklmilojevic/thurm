@@ -79,6 +79,8 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
     private var installedRulePort: Int?
     private var installedRuleHostIsRemote = false
     private var activeWaitCancelTokens: [UUID: () -> Void] = [:]
+    // KVO token invalidated in `teardown()` and `deinit`.
+    private nonisolated(unsafe) var titleObservation: NSKeyValueObservation?
 
     // Callbacks consumed by BrowserManager & M4 TabContentView
     var onTitleChanged: ((String) -> Void)?
@@ -162,6 +164,19 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
         wv.uiDelegate = self
         wv.translatesAutoresizingMaskIntoConstraints = false
         self.webView = wv
+        let syncLatestTitle: @MainActor @Sendable () -> Void = { [weak self] in
+            guard let self, let currentWebView = self.webView else { return }
+            self.syncTitle(currentWebView.title ?? "")
+        }
+        titleObservation = wv.observe(\.title, options: [.new]) { _, _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated { syncLatestTitle() }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { syncLatestTitle() }
+                }
+            }
+        }
     }
 
     private func setupToolbar() {
@@ -689,6 +704,8 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
         telemetryPopover?.close()
         telemetryPopover = nil
         telemetryPopoverController = nil
+        titleObservation?.invalidate()
+        titleObservation = nil
 
         if isViewLoaded, let wv = webView {
             wv.stopLoading()
@@ -702,6 +719,10 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
             ucc.removeAllContentRuleLists()
         }
         releaseActiveForward()
+    }
+
+    deinit {
+        titleObservation?.invalidate()
     }
 
     // MARK: - Toolbar Actions & NSTextFieldDelegate
@@ -924,12 +945,17 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         isLoading = false
         syncCommittedURLAndLeases()
-        let title = BrowserURLPolicy.sanitizedText(webView.title ?? "", maxScalars: 256)
-        if !title.isEmpty {
-            currentTitle = title
-            onTitleChanged?(title)
-        }
+        syncTitle(webView.title ?? "")
         updateToolbarState()
+        onStateChanged?()
+    }
+
+    private func syncTitle(_ rawTitle: String) {
+        guard !isClosed else { return }
+        let title = BrowserURLPolicy.sanitizedText(rawTitle, maxScalars: 256)
+        guard !title.isEmpty, title != currentTitle else { return }
+        currentTitle = title
+        onTitleChanged?(title)
         onStateChanged?()
     }
 

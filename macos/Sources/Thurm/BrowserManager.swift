@@ -636,14 +636,19 @@ final class BrowserManager {
         case .failure(let err):
             reply(nil, err.message)
         case .success(let (_, ctrl, _)):
+            var cancelledByHost = false
             let cancel = ctrl.clickElement(selector: selector, timeoutMs: timeoutMs) { [weak self] result in
                 self?.inFlightCancels.removeValue(forKey: key)
+                guard !cancelledByHost else { return }
                 switch result {
                 case .success(let payload): reply(payload, nil)
                 case .failure(let err): reply(nil, err.localizedDescription)
                 }
             }
-            inFlightCancels[key] = cancel
+            inFlightCancels[key] = {
+                cancelledByHost = true
+                cancel()
+            }
         }
     }
 
@@ -680,6 +685,7 @@ final class BrowserManager {
         case .failure(let err):
             reply(nil, err.message)
         case .success(let (_, ctrl, _)):
+            var cancelledByHost = false
             let cancel = ctrl.waitForCondition(
                 selector: selector,
                 visible: visible,
@@ -689,12 +695,16 @@ final class BrowserManager {
                 timeoutMs: timeoutMs
             ) { [weak self] result in
                 self?.inFlightCancels.removeValue(forKey: key)
+                guard !cancelledByHost else { return }
                 switch result {
                 case .success(let payload): reply(payload, nil)
                 case .failure(let err): reply(nil, err.localizedDescription)
                 }
             }
-            inFlightCancels[key] = cancel
+            inFlightCancels[key] = {
+                cancelledByHost = true
+                cancel()
+            }
         }
     }
 
