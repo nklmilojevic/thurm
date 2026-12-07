@@ -1804,10 +1804,24 @@ impl Client {
     ///   Noise-authenticated peer public key (`node`),
     /// - a same-user local peer whose process is an OpenSSH daemon (`sshd` / `sshd-session`), or
     /// - `THURM_TRUST_UI_CLIENTS=1` is set for local same-user peers (e.g. test harnesses).
+    #[cfg(test)]
     pub(super) fn is_trusted_remote_desktop_ui_with(
         &self,
         unverified_allowed: bool,
         is_tailnet_helper: impl FnOnce(u32) -> bool,
+    ) -> bool {
+        self.is_trusted_remote_desktop_ui_inner(
+            unverified_allowed,
+            is_tailnet_helper,
+            is_ssh_daemon_peer,
+        )
+    }
+
+    pub(super) fn is_trusted_remote_desktop_ui_inner(
+        &self,
+        unverified_allowed: bool,
+        is_tailnet_helper: impl FnOnce(u32) -> bool,
+        is_ssh_peer: impl FnOnce(Option<u32>) -> bool,
     ) -> bool {
         if !self.ui.load(Ordering::Relaxed)
             || self.mobile.load(Ordering::Relaxed)
@@ -1831,7 +1845,7 @@ impl Client {
             Some((thurm_proto::PrincipalKind::Peer, uid, _))
                 if uid == Some(unsafe { libc::getuid() }) =>
             {
-                is_ssh_daemon_peer(*self.peer_pid.lock()) || unverified_allowed
+                is_ssh_peer(*self.peer_pid.lock()) || unverified_allowed
             }
             _ => false,
         }
@@ -1866,10 +1880,20 @@ impl Client {
     ///   Noise-authenticated peer public key (`node`),
     /// - a same-user local peer whose process is an OpenSSH daemon (`sshd` / `sshd-session`), or
     /// - `THURM_TRUST_UI_CLIENTS=1` is set for local same-user peers (e.g. test harnesses).
+    #[cfg(test)]
     pub(super) fn is_trusted_mobile_ui_with(
         &self,
         unverified_allowed: bool,
         is_tailnet_helper: impl FnOnce(u32) -> bool,
+    ) -> bool {
+        self.is_trusted_mobile_ui_inner(unverified_allowed, is_tailnet_helper, is_ssh_daemon_peer)
+    }
+
+    pub(super) fn is_trusted_mobile_ui_inner(
+        &self,
+        unverified_allowed: bool,
+        is_tailnet_helper: impl FnOnce(u32) -> bool,
+        is_ssh_peer: impl FnOnce(Option<u32>) -> bool,
     ) -> bool {
         if !self.mobile.load(Ordering::Relaxed) {
             return false;
@@ -1892,7 +1916,7 @@ impl Client {
             Some((thurm_proto::PrincipalKind::Peer, uid, _))
                 if uid == Some(unsafe { libc::getuid() }) =>
             {
-                is_ssh_daemon_peer(*self.peer_pid.lock()) || unverified_allowed
+                is_ssh_peer(*self.peer_pid.lock()) || unverified_allowed
             }
             _ => false,
         }
@@ -2002,14 +2026,205 @@ impl Drop for Client {
     }
 }
 
+fn is_nixos_openssh_store_executable(canonical_exe: &Path) -> bool {
+    use std::path::Component;
+    let mut comps = canonical_exe.components();
+    let (
+        Some(Component::RootDir),
+        Some(Component::Normal(nix)),
+        Some(Component::Normal(store)),
+        Some(Component::Normal(pkg)),
+        Some(Component::Normal(subdir)),
+        Some(Component::Normal(bin)),
+        None,
+    ) = (
+        comps.next(),
+        comps.next(),
+        comps.next(),
+        comps.next(),
+        comps.next(),
+        comps.next(),
+        comps.next(),
+    )
+    else {
+        return false;
+    };
+    if nix != "nix" || store != "store" {
+        return false;
+    }
+    let (Some(pkg), Some(subdir), Some(bin)) = (pkg.to_str(), subdir.to_str(), bin.to_str()) else {
+        return false;
+    };
+    let Some((hash, rest)) = pkg.split_once('-') else {
+        return false;
+    };
+    if hash.len() != 32
+        || !hash
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return false;
+    }
+    if rest != "openssh" && !rest.strip_prefix("openssh-").is_some_and(|s| !s.is_empty()) {
+        return false;
+    }
+    (matches!(subdir, "bin" | "sbin") && bin == "sshd")
+        || (subdir == "libexec" && bin == "sshd-session")
+}
+
+pub(super) fn is_ssh_daemon_executable_for(canonical_exe: &Path, is_macos: bool) -> bool {
+    if !canonical_exe.is_absolute()
+        || canonical_exe.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )
+        })
+    {
+        return false;
+    }
+    let Some(raw) = canonical_exe.to_str() else {
+        return false;
+    };
+    if raw.contains("//") {
+        return false;
+    }
+    if is_macos {
+        matches!(raw, "/usr/sbin/sshd" | "/usr/libexec/sshd-session")
+    } else {
+        matches!(
+            raw,
+            "/usr/sbin/sshd"
+                | "/usr/bin/sshd"
+                | "/usr/lib/openssh/sshd-session"
+                | "/usr/libexec/openssh/sshd-session"
+                | "/usr/lib/ssh/sshd-session"
+                | "/usr/libexec/sshd-session"
+        ) || is_nixos_openssh_store_executable(canonical_exe)
+    }
+}
+
+#[cfg(test)]
 pub(super) fn is_ssh_daemon_executable(exe: &Path) -> bool {
-    exe.file_name()
-        .is_some_and(|n| n == "sshd" || n == "sshd-session")
+    is_ssh_daemon_executable_for(exe, cfg!(target_os = "macos"))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RootBinaryMeta {
+    pub(super) uid: u32,
+    pub(super) mode: u32,
+    pub(super) is_dir: bool,
+    pub(super) is_file: bool,
+}
+
+pub(super) fn is_trusted_root_binary_for(
+    canonical_exe: &Path,
+    allow_nix_store_sticky: bool,
+    meta: impl Fn(&Path) -> Option<RootBinaryMeta>,
+) -> bool {
+    if !canonical_exe.is_absolute()
+        || canonical_exe.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )
+        })
+    {
+        return false;
+    }
+    let Some(file) = meta(canonical_exe) else {
+        return false;
+    };
+    if !file.is_file || file.uid != 0 || (file.mode & 0o022) != 0 {
+        return false;
+    }
+    let mut has_ancestor = false;
+    for dir in canonical_exe.ancestors().skip(1) {
+        has_ancestor = true;
+        let Some(m) = meta(dir) else {
+            return false;
+        };
+        if !m.is_dir || m.uid != 0 || (m.mode & 0o002) != 0 {
+            return false;
+        }
+        if (m.mode & 0o020) != 0
+            && !(allow_nix_store_sticky && dir == Path::new("/nix/store") && (m.mode & 0o1000) != 0)
+        {
+            return false;
+        }
+    }
+    has_ancestor
+}
+
+#[cfg(test)]
+pub(super) fn is_trusted_root_binary_with(
+    canonical_exe: &Path,
+    meta: impl Fn(&Path) -> Option<RootBinaryMeta>,
+) -> bool {
+    is_trusted_root_binary_for(canonical_exe, !cfg!(target_os = "macos"), meta)
+}
+
+fn is_trusted_root_binary(canonical_exe: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    is_trusted_root_binary_for(canonical_exe, !cfg!(target_os = "macos"), |p| {
+        std::fs::symlink_metadata(p).ok().map(|m| RootBinaryMeta {
+            uid: m.uid(),
+            mode: m.mode(),
+            is_dir: m.is_dir(),
+            is_file: m.is_file(),
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn is_ssh_daemon_peer_with(
+    pid: Option<u32>,
+    is_macos: bool,
+    my_uid: u32,
+    exe_of: impl FnOnce(u32) -> Option<PathBuf>,
+    canonicalize_path: impl FnOnce(&Path) -> Option<PathBuf>,
+    is_trusted_bin: impl FnOnce(&Path) -> bool,
+    parent_of: impl FnOnce(u32) -> Option<u32>,
+    uids_of: impl FnOnce(u32) -> Option<(u32, u32)>,
+) -> bool {
+    let Some(pid) = pid.filter(|&p| p > 0 && p <= i32::MAX as u32) else {
+        return false;
+    };
+    let Some(exe) = exe_of(pid) else {
+        return false;
+    };
+    let Some(canonical) = canonicalize_path(&exe) else {
+        return false;
+    };
+    if !is_ssh_daemon_executable_for(&canonical, is_macos) {
+        return false;
+    }
+    if !is_trusted_bin(&canonical) {
+        return false;
+    }
+    let Some(ppid) = parent_of(pid).filter(|&p| p > 0 && p <= i32::MAX as u32 && p != pid) else {
+        return false;
+    };
+    if my_uid != 0 && ppid <= 1 {
+        return false;
+    }
+    let Some((parent_ruid, parent_euid)) = uids_of(ppid) else {
+        return false;
+    };
+    parent_ruid == 0 && parent_euid == 0
 }
 
 pub(super) fn is_ssh_daemon_peer(pid: Option<u32>) -> bool {
-    pid.and_then(crate::procinfo::exe_path)
-        .is_some_and(|exe| is_ssh_daemon_executable(&exe))
+    is_ssh_daemon_peer_with(
+        pid,
+        cfg!(target_os = "macos"),
+        unsafe { libc::geteuid() },
+        crate::procinfo::exe_path,
+        |p| std::fs::canonicalize(p).ok(),
+        is_trusted_root_binary,
+        crate::procinfo::parent,
+        crate::procinfo::process_uids,
+    )
 }
 
 pub(crate) fn deflate_mode_from(
@@ -3552,6 +3767,8 @@ pub struct Daemon {
     pub(super) push: Arc<crate::push::Pusher>,
     /// Serving over Tailscale.
     pub tailnet: Arc<crate::tailnet::Tailnet>,
+    #[cfg(test)]
+    test_ssh_peer_pids: Mutex<HashSet<u32>>,
     /// Shared count of connected Unix + WireGuard clients against `MAX_ACTIVE_CLIENTS`.
     pub active_clients: Arc<AtomicUsize>,
     /// Serving directly over userspace WireGuard (`[wireguard.listen]`).
@@ -3972,6 +4189,8 @@ impl Daemon {
             persistent_keyring,
             push,
             tailnet,
+            #[cfg(test)]
+            test_ssh_peer_pids: Mutex::new(HashSet::new()),
             active_clients,
             wireguard,
             unread: Mutex::new(HashSet::new()),
@@ -4397,16 +4616,39 @@ impl Daemon {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn set_test_ssh_peer_pid(&self, pid: u32) {
+        self.test_ssh_peer_pids.lock().insert(pid);
+    }
+
+    pub(super) fn is_ssh_peer_pid(&self, pid: Option<u32>) -> bool {
+        #[cfg(test)]
+        if let Some(p) = pid
+            && self.test_ssh_peer_pids.lock().contains(&p)
+        {
+            return true;
+        }
+        is_ssh_daemon_peer(pid)
+    }
+
+    pub(super) fn is_trusted_ssh_peer(&self, client: &Client) -> bool {
+        client.is_verified_local_peer() && self.is_ssh_peer_pid(*client.peer_pid.lock())
+    }
+
     pub(super) fn is_trusted_mobile_ui(&self, client: &Client) -> bool {
-        client.is_trusted_mobile_ui_with(ext::unverified_ui_allowed(), |pid| {
-            self.tailnet.is_helper_pid(pid)
-        })
+        client.is_trusted_mobile_ui_inner(
+            ext::unverified_ui_allowed(),
+            |pid| self.tailnet.is_helper_pid(pid),
+            |pid| self.is_ssh_peer_pid(pid),
+        )
     }
 
     pub(super) fn is_trusted_remote_desktop_ui(&self, client: &Client) -> bool {
-        client.is_trusted_remote_desktop_ui_with(ext::unverified_ui_allowed(), |pid| {
-            self.tailnet.is_helper_pid(pid)
-        })
+        client.is_trusted_remote_desktop_ui_inner(
+            ext::unverified_ui_allowed(),
+            |pid| self.tailnet.is_helper_pid(pid),
+            |pid| self.is_ssh_peer_pid(pid),
+        )
     }
 
     pub(super) fn is_host_book_authorized(&self, client: &Client) -> bool {

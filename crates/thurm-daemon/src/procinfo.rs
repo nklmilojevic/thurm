@@ -334,6 +334,18 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn process_uids_reads_own_and_root_processes_via_sysctl() {
+        let me = std::process::id();
+        let expected = unsafe { (libc::getuid(), libc::geteuid()) };
+        assert_eq!(process_uids(me), Some(expected));
+        // PID 1 (launchd) is root-owned; sysctl(KERN_PROC_PID) succeeds even for unprivileged callers.
+        assert_eq!(process_uids(1), Some((0, 0)));
+        assert_eq!(process_uids(0), None);
+        assert_eq!(process_uids(u32::MAX), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn procargs_retries_truncation_and_fails_closed_on_enomem_or_cap() {
         // Headroom: size=4096 starts with 5120 bytes rather than exact 4096.
         let mut caps = Vec::new();
@@ -1772,20 +1784,50 @@ pub fn process_uids(pid: u32) -> Option<(u32, u32)> {
     status_uids(&std::fs::read(format!("/proc/{pid}/status")).ok()?)
 }
 
+/// Subset of macOS `<sys/sysctl.h>` `struct kinfo_proc` (`sizeof` and field offsets verified
+/// for 64-bit Darwin on both arm64 and x86_64), which `libc` does not expose.
+#[cfg(target_os = "macos")]
+#[repr(C)]
+struct KinfoProc {
+    _pad0: [u64; 49],
+    p_ruid: libc::uid_t,
+    _pad1: [u32; 6],
+    cr_uid: libc::uid_t,
+    _pad2: [u32; 56],
+}
+
+#[cfg(target_os = "macos")]
+const _: () = {
+    assert!(std::mem::size_of::<KinfoProc>() == 648);
+    assert!(std::mem::align_of::<KinfoProc>() == 8);
+    assert!(std::mem::offset_of!(KinfoProc, p_ruid) == 392);
+    assert!(std::mem::offset_of!(KinfoProc, cr_uid) == 420);
+};
+
 #[cfg(target_os = "macos")]
 pub fn process_uids(pid: u32) -> Option<(u32, u32)> {
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of_val(&info) as i32;
-    let n = unsafe {
-        libc::proc_pidinfo(
-            pid as i32,
-            libc::PROC_PIDTBSDINFO,
+    if pid == 0 || pid > i32::MAX as u32 {
+        return None;
+    }
+    let mut mib = [
+        libc::CTL_KERN,
+        libc::KERN_PROC,
+        libc::KERN_PROC_PID,
+        pid as libc::c_int,
+    ];
+    let mut kp: KinfoProc = unsafe { std::mem::zeroed() };
+    let mut size: libc::size_t = std::mem::size_of::<KinfoProc>();
+    let rc = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            (&mut kp as *mut KinfoProc).cast(),
+            &mut size,
+            std::ptr::null_mut(),
             0,
-            (&mut info as *mut libc::proc_bsdinfo).cast(),
-            size,
         )
     };
-    (n == size).then_some((info.pbi_ruid, info.pbi_uid))
+    (rc == 0 && size == std::mem::size_of::<KinfoProc>()).then_some((kp.p_ruid, kp.cr_uid))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
