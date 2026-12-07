@@ -1693,6 +1693,16 @@ impl Client {
         })
     }
 
+    /// Strict fail-closed check for a verified local desktop Thurm app UI client.
+    pub fn is_local_desktop_app(&self) -> bool {
+        self.principal.lock().as_ref().is_some_and(|p| {
+            p.kind == thurm_proto::PrincipalKind::Peer && p.uid == Some(unsafe { libc::getuid() })
+        }) && self.ui.load(Ordering::Relaxed)
+            && !self.mobile.load(Ordering::Relaxed)
+            && !self.passive_ui.load(Ordering::Relaxed)
+            && self.ext_ui.load(Ordering::Relaxed)
+    }
+
     /// Whether this is the `thurm` CLI of this user on this machine: a local peer whose
     /// executable is named `thurm`. What only the CLI asks for and carries programs' arguments
     /// ([`Request::ResumeRecords`]) is for it alone: a same-user socket forward over SSH comes
@@ -3033,6 +3043,13 @@ pub enum AgentStreamVersion {
     V2,
 }
 
+/// Handle and terminal generation for a pane's latest persisted encrypted scrollback file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct PersistedScrollbackEntry {
+    pub(super) handle: crate::persist::SealedScrollbackHandle,
+    pub(super) term_generation: u64,
+}
+
 pub struct PaneState {
     pub term: Terminal,
     pub pty: Pty,
@@ -3131,6 +3148,8 @@ pub struct PaneState {
     pub(super) suspend_failures: u32,
     /// Earliest instant another idle suspend attempt may be queued after failures.
     pub(super) suspend_retry_after: Option<Instant>,
+    /// Latest persistent encrypted scrollback handle saved for this pane (`<state_dir>/scrollback-sealed`).
+    pub(super) persisted_scrollback: Option<PersistedScrollbackEntry>,
 }
 
 impl PaneState {
@@ -3389,6 +3408,11 @@ pub struct Daemon {
     pub(super) push_pool: WorkerPool,
     /// Ephemeral AES-256-GCM store for parked pane scrollback (`<state_dir>/suspend`).
     pub(super) seal_store: Option<Arc<crate::sealfile::SealStore>>,
+    /// Opt-in cross-reboot AES-256-GCM store for persisted scrollback (`<state_dir>/scrollback-sealed`).
+    /// Never locked across compression, crypto, Keychain/keyring I/O, disk I/O, or `pane.state`.
+    pub(super) persistent_seal: Mutex<Option<Arc<crate::sealfile::PersistentSealStore>>>,
+    #[cfg(test)]
+    pub(super) persistent_keyring: Arc<dyn crate::sealfile::KeyringBackend>,
     /// Agent notices to paired phones (declared AFTER worker pools so `push_pool` drains and
     /// joins its worker before `Daemon`'s `Arc<Pusher>` field drops).
     pub(super) push: Arc<crate::push::Pusher>,
@@ -3488,6 +3512,211 @@ impl Daemon {
         state_dir: PathBuf,
         stopping: Arc<AtomicBool>,
     ) -> Arc<Daemon> {
+        Self::new_inner(
+            config,
+            socket,
+            state_dir,
+            stopping,
+            #[cfg(test)]
+            Arc::new(crate::sealfile::InMemoryKeyring::new()),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_with_keyring(
+        config: Config,
+        socket: PathBuf,
+        state_dir: PathBuf,
+        stopping: Arc<AtomicBool>,
+        keyring: Arc<dyn crate::sealfile::KeyringBackend>,
+    ) -> Arc<Daemon> {
+        Self::new_inner(config, socket, state_dir, stopping, keyring)
+    }
+
+    fn build_persistent_seal_store(
+        state_dir: &Path,
+        #[cfg(test)] keyring: &Arc<dyn crate::sealfile::KeyringBackend>,
+    ) -> std::io::Result<Arc<crate::sealfile::PersistentSealStore>> {
+        #[cfg(test)]
+        {
+            Ok(Arc::new(
+                crate::sealfile::PersistentSealStore::with_keyring(
+                    state_dir.to_path_buf(),
+                    Arc::clone(keyring),
+                ),
+            ))
+        }
+        #[cfg(not(test))]
+        {
+            crate::sealfile::PersistentSealStore::new(state_dir.to_path_buf()).map(Arc::new)
+        }
+    }
+
+    pub(super) fn create_persistent_seal_store(
+        &self,
+    ) -> std::io::Result<Arc<crate::sealfile::PersistentSealStore>> {
+        Self::build_persistent_seal_store(
+            &self.state_dir,
+            #[cfg(test)]
+            &self.persistent_keyring,
+        )
+    }
+
+    fn ensure_private_state_dir(state_dir: &Path) {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::DirBuilderExt;
+        match std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(state_dir)
+        {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => {
+                log::warn!("cannot create private state dir {}: {e}", state_dir.display());
+                return;
+            }
+        }
+        let Ok(dir_c) = std::ffi::CString::new(state_dir.as_os_str().as_bytes()) else {
+            return;
+        };
+        let fd = unsafe {
+            libc::open(
+                dir_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            log::warn!(
+                "cannot open state dir {}: {}",
+                state_dir.display(),
+                std::io::Error::last_os_error()
+            );
+            return;
+        }
+        let owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(std::os::fd::AsRawFd::as_raw_fd(&owned), &mut st) } != 0 {
+            return;
+        }
+        let uid = unsafe { libc::geteuid() };
+        if st.st_uid == uid && (st.st_mode & 0o077) != 0 {
+            let mode = (st.st_mode & 0o700) as libc::mode_t;
+            if unsafe { libc::fchmod(std::os::fd::AsRawFd::as_raw_fd(&owned), mode) } != 0 {
+                log::warn!(
+                    "cannot tighten permissions on state dir {}: {}",
+                    state_dir.display(),
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
+    }
+
+    fn wipe_persistent_dir_at(
+        state_dir: &Path,
+        store: Option<&crate::sealfile::PersistentSealStore>,
+    ) -> usize {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::os::unix::ffi::OsStrExt;
+        let mut removed = 0usize;
+        if let Some(s) = store
+            && let Ok(n) = s.wipe_all_persistent()
+        {
+            removed = removed.saturating_add(n);
+        }
+        let Ok(state_c) = std::ffi::CString::new(state_dir.as_os_str().as_bytes()) else {
+            return removed;
+        };
+        let state_fd_raw = unsafe {
+            libc::open(
+                state_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if state_fd_raw < 0 {
+            return removed;
+        }
+        let state_fd = unsafe { OwnedFd::from_raw_fd(state_fd_raw) };
+        let mut state_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(state_fd.as_raw_fd(), &mut state_st) } != 0
+            || state_st.st_uid != unsafe { libc::geteuid() }
+        {
+            return removed;
+        }
+        let sub_c = std::ffi::CString::new("scrollback-sealed").expect("static");
+        let sub_fd_raw = unsafe {
+            libc::openat(
+                state_fd.as_raw_fd(),
+                sub_c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if sub_fd_raw < 0 {
+            let err = std::io::Error::last_os_error();
+            let errno = err.raw_os_error().unwrap_or(0);
+            if (errno == libc::ELOOP || errno == libc::ENOTDIR)
+                && unsafe { libc::unlinkat(state_fd.as_raw_fd(), sub_c.as_ptr(), 0) } == 0
+            {
+                removed = removed.saturating_add(1);
+            }
+            return removed;
+        }
+        let sub_fd = unsafe { OwnedFd::from_raw_fd(sub_fd_raw) };
+        let mut sub_st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(sub_fd.as_raw_fd(), &mut sub_st) } != 0
+            || sub_st.st_uid != unsafe { libc::geteuid() }
+        {
+            return removed;
+        }
+        let dup_fd = unsafe { libc::dup(sub_fd.as_raw_fd()) };
+        if dup_fd >= 0 {
+            let dirp = unsafe { libc::fdopendir(dup_fd) };
+            if dirp.is_null() {
+                unsafe { libc::close(dup_fd) };
+            } else {
+                loop {
+                    let ent = unsafe { libc::readdir(dirp) };
+                    if ent.is_null() {
+                        break;
+                    }
+                    let name_c = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+                    let bytes = name_c.to_bytes();
+                    if bytes == b"." || bytes == b".." {
+                        continue;
+                    }
+                    if unsafe { libc::unlinkat(sub_fd.as_raw_fd(), name_c.as_ptr(), 0) } == 0
+                        || unsafe {
+                            libc::unlinkat(sub_fd.as_raw_fd(), name_c.as_ptr(), libc::AT_REMOVEDIR)
+                        } == 0
+                    {
+                        removed = removed.saturating_add(1);
+                    }
+                }
+                unsafe { libc::closedir(dirp) };
+            }
+        }
+        drop(sub_fd);
+        let _ = unsafe { libc::unlinkat(state_fd.as_raw_fd(), sub_c.as_ptr(), libc::AT_REMOVEDIR) };
+        removed
+    }
+
+    pub(super) fn wipe_persistent_scrollback_dir(&self) -> usize {
+        let store = self.persistent_seal.lock().clone().or_else(|| {
+            self.create_persistent_seal_store()
+                .map_err(|e| log::warn!("persistent scrollback wipe unavailable: {e}"))
+                .ok()
+        });
+        Self::wipe_persistent_dir_at(&self.state_dir, store.as_deref())
+    }
+
+    fn new_inner(
+        config: Config,
+        socket: PathBuf,
+        state_dir: PathBuf,
+        stopping: Arc<AtomicBool>,
+        #[cfg(test)] persistent_keyring: Arc<dyn crate::sealfile::KeyringBackend>,
+    ) -> Arc<Daemon> {
         let integration_dir = shell::install_integration(&state_dir)
             .map_err(|e| log::warn!("shell integration unavailable: {e}"))
             .ok();
@@ -3503,6 +3732,32 @@ impl Daemon {
                 log::warn!("scrollback suspension unavailable: {e}");
                 None
             }
+        };
+        let persistent_enabled = config.session.persist
+            && config.session.persist_scrollback_encrypted
+            && config.session.persist_scrollback_ttl_secs > 0;
+        let persistent_seal = if persistent_enabled {
+            Self::ensure_private_state_dir(&state_dir);
+            match Self::build_persistent_seal_store(
+                &state_dir,
+                #[cfg(test)]
+                &persistent_keyring,
+            ) {
+                Ok(store) => Some(store),
+                Err(e) => {
+                    log::warn!("persistent encrypted scrollback unavailable: {e}");
+                    None
+                }
+            }
+        } else {
+            let store = Self::build_persistent_seal_store(
+                &state_dir,
+                #[cfg(test)]
+                &persistent_keyring,
+            )
+            .ok();
+            Self::wipe_persistent_dir_at(&state_dir, store.as_deref());
+            None
         };
         let store = config
             .session
@@ -3569,6 +3824,9 @@ impl Daemon {
             suspend_pool: WorkerPool::new("idle-suspend", 1, 64),
             push_pool: WorkerPool::new("push-dispatch", 1, 256),
             seal_store,
+            persistent_seal: Mutex::new(persistent_seal),
+            #[cfg(test)]
+            persistent_keyring,
             push,
             tailnet,
             active_clients,
@@ -3642,6 +3900,17 @@ impl Daemon {
         }
         if let Some(store) = &self.seal_store {
             let _ = store.sweep_stale_files();
+        }
+        let (persist_cfg, persist_enc, persist_ttl) = {
+            let c = self.config.read();
+            (
+                c.session.persist,
+                c.session.persist_scrollback_encrypted,
+                c.session.persist_scrollback_ttl_secs,
+            )
+        };
+        if !persist_cfg || !persist_enc || persist_ttl == 0 {
+            self.wipe_persistent_scrollback_dir();
         }
         self.flush_policy_audit();
         self.wake_shutdown_waiters();
@@ -4282,17 +4551,35 @@ impl Daemon {
     }
 
     pub fn apply_config(&self, cfg: Config) {
-        let resume_changed = {
+        let (
+            resume_changed,
+            prev_persist,
+            prev_persist_enc,
+            prev_persist_ttl,
+        ) = {
             let prev = self.config.read();
             if cfg.ai != prev.ai {
                 // Turned off, or on again: ask the model afresh (it may have become available).
                 self.ai.stop();
             }
-            cfg.session.resume_programs != prev.session.resume_programs
+            let r = cfg.session.resume_programs != prev.session.resume_programs
                 || cfg.session.resume_default_rules != prev.session.resume_default_rules
                 || cfg.session.resume_detect_foreground != prev.session.resume_detect_foreground
-                || cfg.session.resume_rules != prev.session.resume_rules
+                || cfg.session.resume_rules != prev.session.resume_rules;
+            (
+                r,
+                prev.session.persist,
+                prev.session.persist_scrollback_encrypted,
+                prev.session.persist_scrollback_ttl_secs,
+            )
         };
+        let prev_persist_sb_enabled =
+            prev_persist && prev_persist_enc && prev_persist_ttl > 0;
+        let new_persist_sb_enabled = cfg.session.persist
+            && cfg.session.persist_scrollback_encrypted
+            && cfg.session.persist_scrollback_ttl_secs > 0;
+        let new_persist_ttl = cfg.session.persist_scrollback_ttl_secs;
+        let resume_off = cfg.session.resume_programs == thurm_config::ResumeProgramsMode::Off;
         *self.engine.write() = EngineConfig::from_config(&cfg, self.dark.load(Ordering::Relaxed));
         *self.agent_defs.write() = cfg.agent_defs();
         *self.program_defs.write() = cfg.program_defs();
@@ -4311,6 +4598,9 @@ impl Daemon {
         }
         self.ext_config_applied();
         let engine = self.engine.read().clone();
+        let now_secs = persist::now_secs();
+        let mut stale_persistent_files = Vec::new();
+        let mut cleared_any_persisted = false;
         for pane in self.all_panes() {
             let mut st = pane.state.lock();
             st.term.set_config(engine.clone());
@@ -4321,7 +4611,73 @@ impl Daemon {
             if resume_changed {
                 st.resume.clear_foreground_probe();
             }
+            if resume_off {
+                st.resume.clear_restored_record();
+            }
+            if !new_persist_sb_enabled {
+                if st.take_persisted_scrollback().is_some() {
+                    cleared_any_persisted = true;
+                }
+            } else if let Some(ref entry) = st.persisted_scrollback {
+                let eff = entry
+                    .handle
+                    .expires_at
+                    .min(entry.handle.created_at.saturating_add(new_persist_ttl));
+                if (now_secs == 0
+                    || now_secs >= eff
+                    || entry.handle.created_at > now_secs.saturating_add(300))
+                    && let Some(file_name) = st.take_persisted_scrollback()
+                {
+                    stale_persistent_files.push(file_name);
+                }
+            }
             drop(st);
+        }
+        if !new_persist_sb_enabled {
+            let exited_panes: Vec<Arc<Pane>> = self
+                .just_exited
+                .lock()
+                .iter()
+                .map(|(pane, _)| Arc::clone(pane))
+                .collect();
+            for pane in exited_panes {
+                if pane.state.lock().take_persisted_scrollback().is_some() {
+                    cleared_any_persisted = true;
+                }
+            }
+            let old_store = self.persistent_seal.lock().take();
+            let wiped = Self::wipe_persistent_dir_at(&self.state_dir, old_store.as_deref());
+            if prev_persist_sb_enabled || cleared_any_persisted || wiped > 0 {
+                self.session_dirty.store(true, Ordering::Relaxed);
+                let _ = self.save_session();
+            }
+        } else {
+            let mut needs_save = !prev_persist_sb_enabled;
+            Self::ensure_private_state_dir(&self.state_dir);
+            let ensure_store = {
+                let mut guard = self.persistent_seal.lock();
+                if guard.is_none() {
+                    match self.create_persistent_seal_store() {
+                        Ok(store) => *guard = Some(store),
+                        Err(e) => {
+                            log::warn!("persistent encrypted scrollback unavailable: {e}");
+                        }
+                    }
+                }
+                guard.clone()
+            };
+            if !stale_persistent_files.is_empty() {
+                needs_save = true;
+                if let Some(store) = ensure_store {
+                    for file_name in stale_persistent_files {
+                        store.remove_persistent(&file_name);
+                    }
+                }
+            }
+            if needs_save {
+                self.session_dirty.store(true, Ordering::Relaxed);
+                let _ = self.save_session();
+            }
         }
         if resume_changed {
             self.drop_stale_tickets();

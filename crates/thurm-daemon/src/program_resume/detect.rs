@@ -547,6 +547,10 @@ pub struct ResumeHandoff {
     /// resurrecting them while the same process lives.
     #[serde(default)]
     pub cleared_owners: Vec<(u32, u64)>,
+    /// Post-reboot inspect-only summary preserved across in-place daemon upgrade until live
+    /// reports replace it.
+    #[serde(default)]
+    pub restored_record: Option<ResumeRecordInfoV2>,
 }
 
 /// Snapshot of [`ProgramResumeState`] taken under the pane lock so OSC 7577 verification and
@@ -597,6 +601,10 @@ pub struct ProgramResumeState {
     /// `pid -> birth` of processes that explicitly emitted OSC 7577 `Clear`, so foreground
     /// detection (`detect = true`) never resurrects a cleared process.
     pub(super) cleared_owners: HashMap<u32, u64>,
+    /// Inspect-only summary of the saved record evaluated on `restore_session()`, returned by
+    /// `inspect_v2` until any live OSC 7577 report or foreground detection arrives. Never saved
+    /// back into `session.json`.
+    restored_record: Option<ResumeRecordInfoV2>,
 }
 
 impl ProgramResumeState {
@@ -609,11 +617,20 @@ impl ProgramResumeState {
             saved_winner: None,
             last_fg_probe: None,
             cleared_owners: HashMap::new(),
+            restored_record: None,
         }
     }
 
     pub fn token(&self) -> Option<&str> {
         self.token.as_deref()
+    }
+
+    pub fn set_restored_record(&mut self, record: ResumeRecordInfoV2) {
+        self.restored_record = Some(record);
+    }
+
+    pub fn clear_restored_record(&mut self) {
+        self.restored_record = None;
     }
 
     pub fn handoff(&self) -> ResumeHandoff {
@@ -640,6 +657,7 @@ impl ProgramResumeState {
                 .iter()
                 .map(|(&pid, &birth)| (pid, birth))
                 .collect(),
+            restored_record: self.restored_record.clone(),
         }
     }
 
@@ -652,6 +670,7 @@ impl ProgramResumeState {
             .collect();
         self.next_order = h.next_order.max(1);
         self.cleared_owners = h.cleared_owners.into_iter().collect();
+        self.restored_record = h.restored_record;
     }
 
     pub fn cleared_owner_birth(&self, pid: u32) -> Option<u64> {
@@ -878,6 +897,7 @@ impl ProgramResumeState {
                     }
                     self.cleared_owners.insert(pid, birth);
                 }
+                self.restored_record = None;
                 self.remove_owner(pid)
             }
             PreparedReport::Accept {
@@ -979,6 +999,7 @@ impl ProgramResumeState {
     /// Stores `rec` as its owner's newest record. Returns `false` when it only repeats the
     /// newest record (its time and order move on, nothing worth saving changed).
     pub(super) fn upsert(&mut self, rec: ResumeRecord) -> bool {
+        self.restored_record = None;
         let repeat = self.records.last().is_some_and(|last| {
             last.exited_at_ms.is_none()
                 && ResumeRecord {
@@ -1096,6 +1117,9 @@ impl ProgramResumeState {
         detect_foreground: bool,
         running_as_root: bool,
     ) -> Vec<ResumeRecordInfoV2> {
+        if self.records.is_empty() {
+            return self.restored_record.iter().cloned().collect();
+        }
         let chosen_pid = self.chosen(foreground_pgrp).map(|r| r.pid);
         self.records
             .iter()

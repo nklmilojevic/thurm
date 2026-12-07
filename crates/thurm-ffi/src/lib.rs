@@ -3658,6 +3658,8 @@ struct RequestCaps {
     git_diff: bool,
     git_diff_scopes: bool,
     agent_policy: bool,
+    #[cfg(feature = "desktop")]
+    program_resume_v2: bool,
 }
 
 impl RequestCaps {
@@ -3671,6 +3673,8 @@ impl RequestCaps {
             git_diff: client.has_capability(thurm_proto::CAP_GIT_DIFF),
             git_diff_scopes: client.has_capability(thurm_proto::CAP_GIT_DIFF_SCOPES),
             agent_policy: client.has_capability(thurm_proto::CAP_AGENT_POLICY),
+            #[cfg(feature = "desktop")]
+            program_resume_v2: client.has_capability(thurm_proto::CAP_PROGRAM_RESUME_V2),
         }
     }
 }
@@ -3840,6 +3844,18 @@ fn parse_request_str(json: &str, caps: RequestCaps) -> Result<Request, String> {
                 Ok(Request::GetPendingPromptV2 { pane })
             } else {
                 Err("this daemon does not support agent policy inspection".into())
+            }
+        }
+        #[cfg(not(feature = "desktop"))]
+        Request::ResumeRecords { .. } | Request::ResumeRecordsV2 { .. } => {
+            Err("program resume inspection is only available on desktop".into())
+        }
+        #[cfg(feature = "desktop")]
+        Request::ResumeRecordsV2 { pane } => {
+            if caps.program_resume_v2 {
+                Ok(Request::ResumeRecordsV2 { pane })
+            } else {
+                Err("this daemon does not support program-resume-v2".into())
             }
         }
         other => Ok(other),
@@ -4385,6 +4401,93 @@ pub unsafe extern "C" fn thurm_git_commits(
 ) -> *mut c_char {
     sync_from_async(|cb, ctx| unsafe {
         thurm_git_commits_async(client, pane, limit, 0, cb, ctx);
+    })
+}
+
+#[cfg(feature = "desktop")]
+const DEFAULT_PROGRAM_RESUME_TIMEOUT_MS: u64 = 10_000;
+
+/// Whether the connected daemon advertises [`thurm_proto::CAP_PROGRAM_RESUME_V2`].
+/// Desktop-only (`desktop` feature).
+#[cfg(feature = "desktop")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_supports_program_resume_v2(client: *mut thurm_client) -> bool {
+    unsafe { client_ref(client) }
+        .is_some_and(|c| c.client.has_capability(thurm_proto::CAP_PROGRAM_RESUME_V2))
+}
+
+/// Asynchronously fetches Program Resume v2 records (`Response::ResumeRecordsV2`) for one pane
+/// (`!all_panes`) or all panes (`all_panes == true`). Desktop-only (`desktop` feature).
+///
+/// When `timeout_ms == 0`, defaults to `10_000` ms. Invokes `cb(ctx, json)` on every exit path
+/// (including NULL `client`, unsupported daemon, or spawn failure). Free `json` with
+/// `thurm_string_free()`.
+#[cfg(feature = "desktop")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_resume_records_v2_async(
+    client: *mut thurm_client,
+    all_panes: bool,
+    pane: u64,
+    timeout_ms: u64,
+    cb: thurm_response_cb,
+    ctx: *mut c_void,
+) {
+    let reply = move |ctx: Ctx, out: String| {
+        if let Some(cb) = cb {
+            unsafe { cb(ctx.0, into_c(out)) };
+        }
+    };
+    let ctx = Ctx(ctx);
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return reply(ctx, error_json("null client"));
+    };
+    if !c
+        .client
+        .has_capability(thurm_proto::CAP_PROGRAM_RESUME_V2)
+    {
+        return reply(
+            ctx,
+            error_json("this daemon does not support program-resume-v2"),
+        );
+    }
+    let effective_timeout_ms = if timeout_ms == 0 {
+        DEFAULT_PROGRAM_RESUME_TIMEOUT_MS
+    } else {
+        timeout_ms
+    };
+    dispatch_daemon_request_async(
+        c,
+        Request::ResumeRecordsV2 {
+            pane: (!all_panes).then_some(pane),
+        },
+        effective_timeout_ms,
+        cb,
+        ctx,
+    );
+}
+
+/// Synchronous convenience wrapper over [`thurm_resume_records_v2_async`] (10 s timeout).
+/// Desktop-only (`desktop` feature). Returns heap-allocated JSON (`{"ResumeRecordsV2":[...]}` or
+/// `{"error":"..."}`), or `NULL` if `client` is NULL. Free with `thurm_string_free()`.
+#[cfg(feature = "desktop")]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_resume_records_v2(
+    client: *mut thurm_client,
+    all_panes: bool,
+    pane: u64,
+) -> *mut c_char {
+    if unsafe { client_ref(client) }.is_none() {
+        return std::ptr::null_mut();
+    }
+    sync_from_async(|cb, ctx| unsafe {
+        thurm_resume_records_v2_async(
+            client,
+            all_panes,
+            pane,
+            DEFAULT_PROGRAM_RESUME_TIMEOUT_MS,
+            cb,
+            ctx,
+        );
     })
 }
 
@@ -6811,6 +6914,8 @@ mod tests {
             git_diff: true,
             git_diff_scopes: true,
             agent_policy: true,
+            #[cfg(feature = "desktop")]
+            program_resume_v2: true,
         };
         let caps_none = RequestCaps {
             idempotency: false,
@@ -6821,6 +6926,8 @@ mod tests {
             git_diff: false,
             git_diff_scopes: false,
             agent_policy: false,
+            #[cfg(feature = "desktop")]
+            program_resume_v2: false,
         };
         assert!(matches!(
             parse_request_str(
@@ -12470,6 +12577,8 @@ mod tests {
             git_diff: true,
             git_diff_scopes: true,
             agent_policy: true,
+            #[cfg(feature = "desktop")]
+            program_resume_v2: true,
         };
         let caps_none = RequestCaps {
             idempotency: false,
@@ -12480,6 +12589,8 @@ mod tests {
             git_diff: false,
             git_diff_scopes: false,
             agent_policy: false,
+            #[cfg(feature = "desktop")]
+            program_resume_v2: false,
         };
 
         // Gating when capability is absent.
@@ -12896,6 +13007,8 @@ mod tests {
             git_diff: true,
             git_diff_scopes: true,
             agent_policy: true,
+            #[cfg(feature = "desktop")]
+            program_resume_v2: true,
         };
         let caps_legacy_diff = RequestCaps {
             git_diff_scopes: false,
@@ -12910,6 +13023,8 @@ mod tests {
             git_diff: false,
             git_diff_scopes: false,
             agent_policy: false,
+            #[cfg(feature = "desktop")]
+            program_resume_v2: false,
         };
 
         // Fail closed when capabilities are absent.
@@ -13680,5 +13795,201 @@ command_glob = "sudo *"
 
         unsafe { thurm_disconnect(client) };
         server.join().unwrap();
+    }
+
+    #[test]
+    fn program_resume_v2_parse_request_gating() {
+        let caps_all = RequestCaps {
+            idempotency: true,
+            undo_close: true,
+            pending_prompt: true,
+            permission_actions: true,
+            agent_interrupt: true,
+            git_diff: true,
+            git_diff_scopes: true,
+            agent_policy: true,
+            #[cfg(feature = "desktop")]
+            program_resume_v2: true,
+        };
+        let caps_none = RequestCaps {
+            idempotency: false,
+            undo_close: false,
+            pending_prompt: false,
+            permission_actions: false,
+            agent_interrupt: false,
+            git_diff: false,
+            git_diff_scopes: false,
+            agent_policy: false,
+            #[cfg(feature = "desktop")]
+            program_resume_v2: false,
+        };
+
+        #[cfg(not(feature = "desktop"))]
+        {
+            assert!(parse_request_str(r#"{"ResumeRecords":{"pane":3}}"#, caps_all).is_err());
+            assert!(parse_request_str(r#"{"ResumeRecordsV2":{"pane":3}}"#, caps_all).is_err());
+            assert!(parse_request_str(r#"{"ResumeRecordsV2":{"pane":null}}"#, caps_none).is_err());
+        }
+        #[cfg(feature = "desktop")]
+        {
+            assert!(parse_request_str(r#"{"ResumeRecordsV2":{"pane":3}}"#, caps_none).is_err());
+            assert!(
+                parse_request_str(r#"{"ResumeRecordsV2":{"pane":null}}"#, caps_none).is_err()
+            );
+            assert!(matches!(
+                parse_request_str(r#"{"ResumeRecordsV2":{"pane":3}}"#, caps_all),
+                Ok(Request::ResumeRecordsV2 { pane: Some(3) })
+            ));
+            assert!(matches!(
+                parse_request_str(r#"{"ResumeRecordsV2":{"pane":null}}"#, caps_all),
+                Ok(Request::ResumeRecordsV2 { pane: None })
+            ));
+        }
+    }
+
+    #[cfg(feature = "desktop")]
+    #[test]
+    fn program_resume_v2_ffi_exports_capability_sync_and_async() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{
+            Envelope, PaneResumeRecordsV2, ResumeRecordInfoV2, ServerMessage, codec,
+        };
+
+        unsafe fn take_json(ptr: *mut c_char) -> serde_json::Value {
+            assert!(!ptr.is_null());
+            let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            unsafe { thurm_string_free(ptr) };
+            serde_json::from_str(&s).unwrap_or_else(|e| panic!("invalid JSON {s:?}: {e}"))
+        }
+
+        unsafe extern "C" fn collect_cb(ctx: *mut c_void, json: *mut c_char) {
+            let tx = unsafe { Box::from_raw(ctx as *mut std::sync::mpsc::Sender<serde_json::Value>) };
+            let val = unsafe { take_json(json) };
+            let _ = tx.send(val);
+        }
+
+        let call_async = |c: *mut thurm_client, all_panes: bool, pane: u64, timeout_ms: u64| -> serde_json::Value {
+            let (tx, rx) = std::sync::mpsc::channel();
+            unsafe {
+                thurm_resume_records_v2_async(
+                    c,
+                    all_panes,
+                    pane,
+                    timeout_ms,
+                    Some(collect_cb),
+                    Box::into_raw(Box::new(tx)) as *mut c_void,
+                );
+            }
+            rx.recv_timeout(std::time::Duration::from_secs(2))
+                .expect("async resume_records_v2 callback not invoked")
+        };
+
+        // 1. Null client checks.
+        assert!(!unsafe { thurm_supports_program_resume_v2(std::ptr::null_mut()) });
+        assert!(unsafe { thurm_resume_records_v2(std::ptr::null_mut(), true, 0) }.is_null());
+        let v = call_async(std::ptr::null_mut(), false, 7, 0);
+        assert!(v.get("error").and_then(|e| e.as_str()).is_some(), "{v}");
+
+        let spawn_mock = |caps: Vec<String>| {
+            let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+            let reqs = Arc::new(Mutex::new(Vec::<Request>::new()));
+            let reqs_log = reqs.clone();
+            let server = std::thread::spawn(move || {
+                while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_stream) {
+                    let resp = match &env.request {
+                        Request::Hello { .. } => Response::Hello {
+                            version: thurm_proto::PROTOCOL_VERSION,
+                            daemon_pid: 1,
+                            restored: false,
+                            build: "mock".into(),
+                            capabilities: caps.clone(),
+                        },
+                        Request::ResumeRecordsV2 { pane } => {
+                            reqs_log.lock().push(env.request.clone());
+                            Response::ResumeRecordsV2(vec![PaneResumeRecordsV2 {
+                                pane: pane.unwrap_or(5),
+                                records: vec![ResumeRecordInfoV2 {
+                                    pid: 0,
+                                    process_name: "nvim".into(),
+                                    argv: vec!["nvim".into(), "src/lib.rs".into()],
+                                    cwd: Some("/tmp/repo".into()),
+                                    cwd_from_report: true,
+                                    first_process: true,
+                                    reported_at: 1_700_000_000,
+                                    chosen: true,
+                                    trusted: true,
+                                    rule: Some("editors".into()),
+                                    untrusted_reason: None,
+                                    detected: false,
+                                    env_keys: vec!["EDITOR".into()],
+                                }],
+                            }])
+                        }
+                        other => {
+                            reqs_log.lock().push(other.clone());
+                            Response::Ok
+                        }
+                    };
+                    if codec::write_message(
+                        &mut s_stream,
+                        &ServerMessage::Response {
+                            id: env.id,
+                            result: Ok(resp),
+                        },
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let c = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+                let cl = Client::from_stream(c_stream, "ffi-resume", false, &[], on_ev, on_disc)
+                    .map_err(|e| e.to_string())?;
+                Ok((cl, None))
+            })
+            .unwrap();
+            (c, reqs, server)
+        };
+
+        // 2. Legacy daemon without CAP_PROGRAM_RESUME_V2 fails closed without wire dispatch.
+        let (legacy_c, legacy_reqs, legacy_srv) =
+            spawn_mock(vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()]);
+        assert!(!unsafe { thurm_supports_program_resume_v2(legacy_c) });
+        let v = unsafe { take_json(thurm_resume_records_v2(legacy_c, true, 0)) };
+        assert!(v.get("error").is_some(), "{v}");
+        let v = call_async(legacy_c, false, 7, 0);
+        assert!(v.get("error").is_some(), "{v}");
+        assert!(legacy_reqs.lock().is_empty());
+        unsafe { thurm_disconnect(legacy_c) };
+        legacy_srv.join().unwrap();
+
+        // 3. Modern daemon with CAP_PROGRAM_RESUME_V2 round-trips sync & async.
+        let (modern_c, modern_reqs, modern_srv) = spawn_mock(
+            thurm_proto::CAPABILITIES
+                .iter()
+                .map(|c| (*c).to_owned())
+                .collect(),
+        );
+        assert!(unsafe { thurm_supports_program_resume_v2(modern_c) });
+
+        let v = call_async(modern_c, false, 7, 0);
+        assert_eq!(v["ResumeRecordsV2"][0]["pane"], 7);
+        assert_eq!(v["ResumeRecordsV2"][0]["records"][0]["process_name"], "nvim");
+        assert_eq!(v["ResumeRecordsV2"][0]["records"][0]["trusted"], true);
+        assert_eq!(v["ResumeRecordsV2"][0]["records"][0]["env_keys"][0], "EDITOR");
+
+        let v = unsafe { take_json(thurm_resume_records_v2(modern_c, true, 99)) };
+        assert_eq!(v["ResumeRecordsV2"][0]["pane"], 5);
+
+        assert!(matches!(
+            modern_reqs.lock().as_slice(),
+            [
+                Request::ResumeRecordsV2 { pane: Some(7) },
+                Request::ResumeRecordsV2 { pane: None },
+            ]
+        ));
+        unsafe { thurm_disconnect(modern_c) };
+        modern_srv.join().unwrap();
     }
 }

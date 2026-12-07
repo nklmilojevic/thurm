@@ -36,7 +36,6 @@ use crate::persist::SealedScrollbackHandle;
 
 const MAGIC: &[u8; 8] = b"THURMSUS";
 const VERSION: u32 = 1;
-#[allow(dead_code)] // Consumed by M3 daemon persistence lifecycle.
 const VERSION_V2: u32 = 2;
 const KEY_LEN: usize = 32;
 pub(crate) const FILE_ID_LEN: usize = 16;
@@ -45,19 +44,13 @@ const FILE_SEQ_LEN: usize = 8;
 const TAG_LEN: usize = 16;
 const HEADER_LEN: usize = MAGIC.len() + 4 + FILE_ID_LEN + FILE_SEQ_LEN;
 const AAD_LEN: usize = MAGIC.len() + 4 + 8 + FILE_ID_LEN + 8 + 1;
-#[allow(dead_code)]
 const HEADER_V2_LEN: usize = 56;
-#[allow(dead_code)]
 const AAD_V2_LEN: usize = 73;
 const CHUNK_PLAIN_CAP: usize = 64 * 1024;
 const MAX_CHUNKS: u64 = 1_048_576;
-#[allow(dead_code)]
 const PERSIST_SUBDIR: &str = "scrollback-sealed";
-#[allow(dead_code)]
 const PERSIST_MASTER_PURPOSE: &[u8] = b"thurm-scrollback-persist-v1";
-#[allow(dead_code)]
 const PERSIST_FILE_KEY_PURPOSE: &[u8] = b"thurm-scrollback-file-key-v2";
-#[allow(dead_code)]
 const MAX_FUTURE_CREATED_SKEW_SECS: u64 = 300;
 
 pub(crate) const DEFAULT_MAX_SEALED_FILE_BYTES: u64 = 64 * 1024 * 1024;
@@ -100,7 +93,7 @@ impl SealKey {
         Ok(key)
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(crate) fn clone_key(&self) -> Self {
         let mut key = Self([0u8; KEY_LEN]);
         key.0.copy_from_slice(&self.0);
@@ -138,10 +131,10 @@ impl std::fmt::Display for KeyringError {
 
 impl std::error::Error for KeyringError {}
 
-#[allow(dead_code)] // Consumed by M3 daemon persistence lifecycle.
 pub(crate) trait KeyringBackend: Send + Sync {
     fn load_or_create_key(&self, account: &str) -> io::Result<SealKey>;
     fn load_key(&self, account: &str) -> io::Result<Option<SealKey>>;
+    #[allow(dead_code)]
     fn delete_key(&self, account: &str) -> io::Result<()>;
 }
 
@@ -182,11 +175,9 @@ fn resolve_existing_path(path: &Path) -> Option<PathBuf> {
 }
 
 #[cfg(target_os = "macos")]
-#[allow(dead_code)] // Consumed by M3 daemon persistence lifecycle via default_keyring().
 pub(crate) struct MacOsKeychain;
 
 #[cfg(target_os = "macos")]
-#[allow(dead_code)] // Consumed by M3 daemon persistence lifecycle via default_keyring().
 mod macos_keychain {
     use super::*;
     use std::ffi::c_void;
@@ -729,7 +720,6 @@ impl KeyringBackend for InMemoryKeyring {
     }
 }
 
-#[allow(dead_code)] // Consumed by M3 daemon persistence lifecycle via PersistentSealStore::new().
 pub(crate) fn default_keyring() -> io::Result<Arc<dyn KeyringBackend>> {
     #[cfg(target_os = "macos")]
     {
@@ -763,7 +753,6 @@ impl From<PersistentSealedFile> for SealedScrollbackHandle {
     }
 }
 
-#[allow(dead_code)] // Consumed by M3 daemon persistence lifecycle.
 #[derive(Debug)]
 pub(crate) enum PersistentUnsealError {
     Expired,
@@ -787,7 +776,6 @@ impl std::fmt::Display for PersistentUnsealError {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy)]
 struct HeaderV2 {
     file_id: [u8; FILE_ID_LEN],
@@ -798,7 +786,6 @@ struct HeaderV2 {
 }
 
 /// Cross-reboot persistent encrypted scrollback store rooted at `<state_dir>/scrollback-sealed`.
-#[allow(dead_code)] // Consumed by M3 daemon persistence lifecycle.
 pub(crate) struct PersistentSealStore {
     state_dir: PathBuf,
     account: String,
@@ -808,9 +795,8 @@ pub(crate) struct PersistentSealStore {
     max_plain_bytes: usize,
 }
 
-#[allow(dead_code)] // Consumed by M3 daemon persistence lifecycle.
 impl PersistentSealStore {
-    #[allow(dead_code)] // Consumed by M3 daemon persistence lifecycle.
+    #[cfg_attr(test, allow(dead_code))]
     pub(crate) fn new(state_dir: PathBuf) -> io::Result<Self> {
         let keyring = default_keyring()?;
         Ok(Self::with_keyring(state_dir, keyring))
@@ -1621,7 +1607,6 @@ fn read_random(buf: &mut [u8]) -> io::Result<()> {
     File::open("/dev/urandom")?.read_exact(buf)
 }
 
-#[allow(dead_code)]
 fn read_nonzero_u64() -> io::Result<u64> {
     let mut buf = [0u8; 8];
     for _ in 0..16 {
@@ -1642,7 +1627,6 @@ impl Drop for DirGuard {
     }
 }
 
-#[allow(dead_code)]
 fn open_dir_stream_from_fd(dir_fd: &OwnedFd) -> io::Result<DirGuard> {
     let dup_fd = unsafe { libc::fcntl(dir_fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
     if dup_fd < 0 {
@@ -1657,7 +1641,6 @@ fn open_dir_stream_from_fd(dir_fd: &OwnedFd) -> io::Result<DirGuard> {
     Ok(DirGuard(dirp))
 }
 
-#[allow(dead_code)]
 fn unlink_entry_at(dir_fd: &OwnedFd, name_c: &std::ffi::CStr) -> bool {
     if unsafe { libc::unlinkat(dir_fd.as_raw_fd(), name_c.as_ptr(), 0) } == 0 {
         return true;
@@ -1717,7 +1700,6 @@ fn open_or_create_private_lock_at(
     ))
 }
 
-#[allow(dead_code)]
 fn flock_retry(fd: RawFd, op: libc::c_int) -> io::Result<()> {
     loop {
         if unsafe { libc::flock(fd, op) } == 0 {
@@ -1731,7 +1713,6 @@ fn flock_retry(fd: RawFd, op: libc::c_int) -> io::Result<()> {
     }
 }
 
-#[allow(dead_code)]
 fn fsync_fd(fd: RawFd) -> io::Result<()> {
     if unsafe { libc::fsync(fd) } != 0 {
         return Err(io::Error::last_os_error());
@@ -1739,7 +1720,6 @@ fn fsync_fd(fd: RawFd) -> io::Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
 fn verify_private_dir_fd(fd: RawFd, label: &str) -> io::Result<()> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut st) } != 0 {
@@ -1761,7 +1741,6 @@ fn verify_private_dir_fd(fd: RawFd, label: &str) -> io::Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
 fn open_private_dir_nofollow(dir: &Path, label: &str) -> io::Result<OwnedFd> {
     let dir_c = CString::new(dir.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(ErrorKind::InvalidInput, "invalid directory path"))?;
@@ -1779,7 +1758,6 @@ fn open_private_dir_nofollow(dir: &Path, label: &str) -> io::Result<OwnedFd> {
     Ok(owned)
 }
 
-#[allow(dead_code)]
 fn open_private_dir_at_nofollow(
     parent_fd: &OwnedFd,
     name_c: &std::ffi::CStr,
@@ -1800,7 +1778,6 @@ fn open_private_dir_at_nofollow(
     Ok(owned)
 }
 
-#[allow(dead_code)]
 fn hmac_sha256(key: &SealKey, parts: &[&[u8]]) -> SealKey {
     let mut mac = <Hmac<Sha256> as HmacKeyInit>::new_from_slice(&key.0).expect("any key length");
     for part in parts {
@@ -1812,12 +1789,10 @@ fn hmac_sha256(key: &SealKey, parts: &[&[u8]]) -> SealKey {
     out
 }
 
-#[allow(dead_code)]
 fn derive_persist_master(keyring_key: &SealKey) -> SealKey {
     hmac_sha256(keyring_key, &[PERSIST_MASTER_PURPOSE])
 }
 
-#[allow(dead_code)]
 fn derive_file_key(
     persist_master: &SealKey,
     file_id: &[u8; FILE_ID_LEN],
@@ -1835,7 +1810,6 @@ fn derive_file_key(
     )
 }
 
-#[allow(dead_code)]
 fn is_expired_v2(
     handle_expires_at: u64,
     created_at: u64,
@@ -1855,7 +1829,6 @@ fn is_expired_v2(
     now_secs >= effective_deadline
 }
 
-#[allow(dead_code)]
 fn chunk_aad_v2(
     pane_id: u64,
     header: &HeaderV2,
@@ -1876,7 +1849,6 @@ fn chunk_aad_v2(
     aad
 }
 
-#[allow(dead_code)]
 #[allow(clippy::too_many_arguments)]
 fn encrypt_chunks_v2(
     key: &SealKey,
@@ -1953,7 +1925,6 @@ fn encrypt_chunks_v2(
     Ok(out)
 }
 
-#[allow(dead_code)]
 fn read_header_v2(reader: &mut impl Read) -> io::Result<HeaderV2> {
     let mut header = [0u8; HEADER_V2_LEN];
     reader.read_exact(&mut header)?;
@@ -1997,7 +1968,6 @@ fn read_header_v2(reader: &mut impl Read) -> io::Result<HeaderV2> {
     })
 }
 
-#[allow(dead_code)]
 fn decrypt_chunks_v2(
     key: &SealKey,
     reader: &mut impl Read,

@@ -349,6 +349,7 @@ impl Daemon {
                 suspended_flag,
                 suspend_failures: 0,
                 suspend_retry_after: None,
+                persisted_scrollback: None,
             }),
         });
         self.panes.lock().insert(id, pane.clone());
@@ -608,7 +609,7 @@ impl Daemon {
                     self.wake_pane(pane);
                 }
             }
-            let (events, pending_attach, quiet, stale_seal, wake_kitty_after) = {
+            let (events, pending_attach, quiet, stale_seal, stale_persist, wake_kitty_after) = {
                 let mut st = pane.state.lock();
                 if !slice.is_empty() {
                     st.note_activity();
@@ -617,10 +618,10 @@ impl Daemon {
                 let quiet = st.is_hidden();
                 // Forwarded even without subscribers: one may attach inside a sequence.
                 let data = st.term.advance_forward(slice);
-                let stale_seal = if st.term.take_scrollback_cleared() {
-                    st.take_suspended_file()
+                let (stale_seal, stale_persist) = if st.term.take_scrollback_cleared() {
+                    (st.take_suspended_file(), st.take_persisted_scrollback())
                 } else {
-                    None
+                    (None, None)
                 };
                 let wake_kitty_after = matches!(st.suspend, suspend::SuspendState::Suspended(_))
                     && st.term.has_kitty_graphics();
@@ -638,11 +639,16 @@ impl Daemon {
                     pending_attach,
                     quiet,
                     stale_seal,
+                    stale_persist,
                     wake_kitty_after,
                 )
             };
             if stale_seal.is_some() {
                 self.remove_sealed_file(stale_seal);
+            }
+            if stale_persist.is_some() {
+                self.remove_persistent_sealed_file(stale_persist);
+                self.session_dirty.store(true, Ordering::Relaxed);
             }
             if wake_kitty_after {
                 self.wake_pane(pane);
@@ -1220,10 +1226,9 @@ impl Daemon {
             Some(&info),
             serde_json::json!({ "exit_code": code }),
         );
+        self.prune_expired_just_exited();
         {
-            let mut recent = self.just_exited.lock();
-            recent.retain(|(_, at)| at.elapsed() < TEARDOWN_GRACE);
-            recent.push((pane.clone(), Instant::now()));
+            self.just_exited.lock().push((pane.clone(), Instant::now()));
         }
         self.broadcast(
             Event::PaneExited {
@@ -1234,8 +1239,19 @@ impl Daemon {
         );
         if hold {
         } else {
-            let stale_seal = pane.state.lock().take_suspended_file();
-            self.remove_sealed_file(stale_seal);
+            // When persistent encrypted scrollback is active, keep both ephemeral `Suspended` and
+            // `persisted_scrollback` intact while inside `just_exited` so a concurrent SIGTERM
+            // within `TEARDOWN_GRACE` can still wake/persist full scrollback. Otherwise unlink now.
+            let defer_seal_cleanup =
+                self.stopping.load(Ordering::Relaxed) || self.persistent_seal.lock().is_some();
+            if !defer_seal_cleanup {
+                let (stale_seal, stale_persist) = {
+                    let mut st = pane.state.lock();
+                    (st.take_suspended_file(), st.take_persisted_scrollback())
+                };
+                self.remove_sealed_file(stale_seal);
+                self.remove_persistent_sealed_file(stale_persist);
+            }
             self.panes.lock().remove(&pane.id);
             self.idempotency.invalidate_pane(pane.id);
             pane.clip_spool.lock().clear();
@@ -1246,6 +1262,37 @@ impl Daemon {
             }
         }
         self.state_notify.notify();
+    }
+
+    pub(super) fn prune_expired_just_exited(&self) {
+        if self.stopping.load(Ordering::Relaxed) {
+            return;
+        }
+        let expired: Vec<Arc<Pane>> = {
+            let mut recent = self.just_exited.lock();
+            let mut expired = Vec::new();
+            let mut i = 0;
+            while i < recent.len() {
+                if recent[i].1.elapsed() >= TEARDOWN_GRACE {
+                    expired.push(recent.swap_remove(i).0);
+                } else {
+                    i += 1;
+                }
+            }
+            expired
+        };
+        for p in expired {
+            let (stale_seal, stale_persist) = {
+                let mut st = p.state.lock();
+                if st.info.alive || st.hold {
+                    (None, None)
+                } else {
+                    (st.take_suspended_file(), st.take_persisted_scrollback())
+                }
+            };
+            self.remove_sealed_file(stale_seal);
+            self.remove_persistent_sealed_file(stale_persist);
+        }
     }
 
     /// Panes whose shell died within `TEARDOWN_GRACE` of a SIGTERM/SIGINT: part of the

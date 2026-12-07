@@ -1217,6 +1217,17 @@ extension SessionManager {
             navigate: { SettingsWindow.shared.open(highlighting: "colors.theme") },
             action: { ThemeTweakerWindowController.shared.show() }
         ))
+        if Core.shared.supportsProgramResumeV2() {
+            items.append(CommandPalette.Item(
+                title: "Program Resume\u{2026}",
+                detail: "Inspect or run resumable commands from restored panes",
+                searchText: "Program Resume Restore Command OSC 7577",
+                navigate: { SettingsWindow.shared.open(highlighting: "session.resume_programs") },
+                action: { [weak self] in
+                    self?.showProgramResumePicker()
+                }
+            ))
+        }
         items += remotePaletteItems()
         for preset in presets(for: currentHost) {
             let name = preset.name

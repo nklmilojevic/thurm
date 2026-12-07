@@ -305,7 +305,7 @@ fn main() {
         std::thread::sleep(Duration::from_millis(100));
         if term.load(Ordering::Relaxed) {
             log::info!("signal received, saving session");
-            let _ = daemon.save_session();
+            let _ = daemon.save_session_for_shutdown();
             break;
         }
         if daemon.shutdown.load(Ordering::Acquire) {
@@ -338,7 +338,7 @@ fn main() {
         };
         if socket_lost {
             log::warn!("socket removed or replaced, exiting");
-            let _ = daemon.save_session();
+            let _ = daemon.save_session_for_shutdown();
             break;
         }
     }

@@ -125,9 +125,19 @@ impl Daemon {
         self.save_session()
     }
 
-    /// Writes the layout and each pane's cwd, command and agent. Scrollback stays in memory:
-    /// it never reaches the disk, so a restart restores the panes without their history.
+    /// Writes the layout and each pane's cwd, command, agent, and (when opted in) encrypted
+    /// scrollback handles without waking idle-suspended panes.
     pub fn save_session(&self) -> std::io::Result<()> {
+        self.save_session_inner(false)
+    }
+
+    /// Shutdown/SIGTERM session save: wakes any idle-suspended panes first so their full
+    /// scrollback is captured and sealed before exit.
+    pub fn save_session_for_shutdown(&self) -> std::io::Result<()> {
+        self.save_session_inner(true)
+    }
+
+    fn save_session_inner(&self, wake_suspended: bool) -> std::io::Result<()> {
         let Some(store) = &self.store else {
             return Ok(());
         };
@@ -136,6 +146,9 @@ impl Daemon {
             return Ok(());
         }
         let _saving = self.save_lock.lock();
+        if !wake_suspended && !self.stopping.load(Ordering::Relaxed) {
+            self.prune_expired_just_exited();
+        }
         // Changes from here on (a hook during the save) make the session dirty again.
         let was_dirty = self.session_dirty.swap(false, Ordering::Relaxed);
         let mut panes = Vec::new();
@@ -147,19 +160,52 @@ impl Daemon {
             }
         }
         saving.sort_by_key(|p| p.id);
-        let (resume_mode, resume_rules, detect_foreground) = {
+        let (
+            resume_mode,
+            resume_rules,
+            detect_foreground,
+            persist_cfg,
+            persist_scrollback_encrypted,
+            persist_scrollback_ttl_secs,
+        ) = {
             let cfg = self.config.read();
             (
                 cfg.session.resume_programs,
                 cfg.resume_rules(),
                 cfg.session.resume_detect_foreground,
+                cfg.session.persist,
+                cfg.session.persist_scrollback_encrypted,
+                cfg.session.persist_scrollback_ttl_secs,
             )
         };
+        let persist_sb_active =
+            persist_cfg && persist_scrollback_encrypted && persist_scrollback_ttl_secs > 0;
+        let persistent_store = if persist_sb_active {
+            self.persistent_seal.lock().clone()
+        } else {
+            None
+        };
+        let now_secs = persist::now_secs();
+        let mut superseded_files: Vec<String> = Vec::new();
+
         for pane in saving {
+            let in_teardown = teardown.iter().any(|p| p.id == pane.id);
+            let sealed_scrollback = if let Some(ref pstore) = persistent_store {
+                self.capture_or_reuse_persistent_scrollback(
+                    &pane,
+                    pstore,
+                    in_teardown,
+                    wake_suspended,
+                    now_secs,
+                    persist_scrollback_ttl_secs,
+                    &mut superseded_files,
+                )
+            } else {
+                None
+            };
+
             let mut st = pane.state.lock();
-            if st.is_hidden()
-                || (!st.info.alive && !teardown.iter().any(|p| p.id == pane.id))
-            {
+            if st.is_hidden() || (!st.info.alive && !in_teardown) {
                 continue;
             }
             let foreground = st.pty.foreground_pgrp();
@@ -182,7 +228,7 @@ impl Daemon {
                     .map(str::to_owned),
                 agent_resume: st.agent.resume_argv().map(<[String]>::to_vec),
                 program_resume,
-                sealed_scrollback: None,
+                sealed_scrollback,
                 size: st.info.size.into(),
             });
         }
@@ -193,12 +239,270 @@ impl Daemon {
             panes,
             next_pane_id: self.next_pane.load(Ordering::Relaxed),
         };
-        store.save(&snap).inspect_err(|e| {
+        let res = store.save(&snap).inspect_err(|e| {
             log::warn!("failed to save session: {e}");
             if was_dirty {
                 self.session_dirty.store(true, Ordering::Relaxed);
             }
-        })
+        });
+        if res.is_ok()
+            && let Some(ref pstore) = persistent_store
+        {
+            for file_name in superseded_files {
+                pstore.remove_persistent(&file_name);
+            }
+        }
+        res
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_or_reuse_persistent_scrollback(
+        &self,
+        pane: &Arc<Pane>,
+        pstore: &Arc<crate::sealfile::PersistentSealStore>,
+        in_teardown: bool,
+        wake_suspended: bool,
+        now_secs: u64,
+        ttl_secs: u64,
+        superseded_files: &mut Vec<String>,
+    ) -> Option<persist::SealedScrollbackHandle> {
+        if wake_suspended {
+            let needs_wake = {
+                let st = pane.state.lock();
+                if st.is_hidden() || (!st.info.alive && !in_teardown) {
+                    return None;
+                }
+                let term_gen = st.term.generation();
+                let valid = st
+                    .persisted_scrollback
+                    .as_ref()
+                    .is_some_and(|e| is_valid_persisted_entry(e, term_gen, now_secs, ttl_secs));
+                !valid && matches!(st.suspend, suspend::SuspendState::Suspended(_))
+            };
+            if needs_wake {
+                self.wake_pane(pane);
+            }
+        }
+
+        enum CaptureWork {
+            Skip,
+            Reuse(persist::SealedScrollbackHandle),
+            Active {
+                term_gen: u64,
+                snap: Option<thurm_term::ScrollbackSnapshot>,
+            },
+            Parked {
+                term_gen: u64,
+                suspend_id: (String, [u8; crate::sealfile::FILE_ID_LEN]),
+                parked_plain: Option<Vec<u8>>,
+                live_attach: Box<thurm_term::AttachSnapshot>,
+                live_fallback: Option<thurm_term::ScrollbackSnapshot>,
+                term_size: PaneSize,
+            },
+        }
+
+        let work = {
+            let is_parked = {
+                let st = pane.state.lock();
+                if st.is_hidden() || (!st.info.alive && !in_teardown) {
+                    return None;
+                }
+                let term_gen = st.term.generation();
+                if let Some(ref entry) = st.persisted_scrollback
+                    && is_valid_persisted_entry(entry, term_gen, now_secs, ttl_secs)
+                {
+                    return Some(entry.handle.clone());
+                }
+                !wake_suspended && matches!(st.suspend, suspend::SuspendState::Suspended(_))
+            };
+
+            if is_parked {
+                // Hold `pane.wake_lock` only around `seal_store.unseal` so concurrent `wake_pane`
+                // cannot unlink the parked ephemeral file while reading it, never holding `pane.state`
+                // during disk or crypto I/O.
+                let _wake = pane.wake_lock.lock();
+                let (term_gen, suspended_info, live_attach, live_fallback, term_size) = {
+                    let mut st = pane.state.lock();
+                    if st.is_hidden() || (!st.info.alive && !in_teardown) {
+                        return None;
+                    }
+                    let term_gen = st.term.generation();
+                    if let Some(ref entry) = st.persisted_scrollback
+                        && is_valid_persisted_entry(entry, term_gen, now_secs, ttl_secs)
+                    {
+                        return Some(entry.handle.clone());
+                    }
+                    match &st.suspend {
+                        suspend::SuspendState::Suspended(s) => (
+                            term_gen,
+                            Some((s.file_name.clone(), s.file_id)),
+                            Some(st.term.capture_attach_snapshot()),
+                            st.term.capture_persistent_scrollback_snapshot(),
+                            st.term.size(),
+                        ),
+                        suspend::SuspendState::Active | suspend::SuspendState::Suspending => (
+                            term_gen,
+                            None,
+                            None,
+                            st.term.capture_persistent_scrollback_snapshot(),
+                            st.term.size(),
+                        ),
+                    }
+                };
+                if let (Some((file_name, file_id)), Some(live_attach)) =
+                    (suspended_info, live_attach)
+                {
+                    let parked_plain = self
+                        .seal_store
+                        .as_ref()
+                        .and_then(|s| match s.unseal(&file_name, pane.id, &file_id) {
+                            Ok(plain) => Some(plain),
+                            Err(e) => {
+                                log::warn!(
+                                    "pane {}: failed to read suspended scrollback ({file_name}) during autosave: {e}",
+                                    pane.id
+                                );
+                                None
+                            }
+                        });
+                    CaptureWork::Parked {
+                        term_gen,
+                        suspend_id: (file_name, file_id),
+                        parked_plain,
+                        live_attach: Box::new(live_attach),
+                        live_fallback,
+                        term_size,
+                    }
+                } else {
+                    CaptureWork::Active {
+                        term_gen,
+                        snap: live_fallback,
+                    }
+                }
+            } else {
+                let mut st = pane.state.lock();
+                if st.is_hidden() || (!st.info.alive && !in_teardown) {
+                    CaptureWork::Skip
+                } else {
+                    let term_gen = st.term.generation();
+                    if let Some(ref entry) = st.persisted_scrollback
+                        && is_valid_persisted_entry(entry, term_gen, now_secs, ttl_secs)
+                    {
+                        CaptureWork::Reuse(entry.handle.clone())
+                    } else {
+                        let snap = st.term.capture_persistent_scrollback_snapshot();
+                        CaptureWork::Active { term_gen, snap }
+                    }
+                }
+            }
+        };
+
+        let (captured_gen, captured_suspend_id, plaintext_opt) = match work {
+            CaptureWork::Skip => return None,
+            CaptureWork::Reuse(handle) => return Some(handle),
+            CaptureWork::Active { term_gen, snap } => {
+                (term_gen, None, snap.map(|s| s.serialize()))
+            }
+            CaptureWork::Parked {
+                term_gen,
+                suspend_id,
+                parked_plain,
+                live_attach,
+                live_fallback,
+                term_size,
+            } => {
+                let combined = match parked_plain {
+                    Some(parked) => {
+                        let engine = self.engine.read().clone();
+                        let mut temp = Terminal::new(term_size, engine);
+                        let live_bytes = live_attach.serialize();
+                        temp.replay(&live_bytes);
+                        match temp.restore_scrollback(&parked) {
+                            Ok(()) => temp
+                                .capture_persistent_scrollback_snapshot()
+                                .map(|s| s.serialize()),
+                            Err(err) => {
+                                log::warn!(
+                                    "pane {}: failed to merge parked scrollback during autosave: {err}",
+                                    pane.id
+                                );
+                                live_fallback.map(|s| s.serialize())
+                            }
+                        }
+                    }
+                    None => live_fallback.map(|s| s.serialize()),
+                };
+                (term_gen, Some(suspend_id), combined)
+            }
+        };
+
+        let empty_capture = plaintext_opt.is_none();
+        let sealed_opt = plaintext_opt.and_then(|plain| {
+            match pstore.seal_persistent_at(pane.id, &plain, now_secs, ttl_secs) {
+                Ok(sealed) => Some(sealed),
+                Err(e) => {
+                    log::warn!("pane {}: failed to seal persistent scrollback: {e}", pane.id);
+                    None
+                }
+            }
+        });
+
+        let mut discard_new_file = None;
+        let result = {
+            let mut st = pane.state.lock();
+            if st.is_hidden() || (!st.info.alive && !in_teardown) {
+                if let Some(sealed) = sealed_opt {
+                    discard_new_file = Some(sealed.file_name);
+                }
+                None
+            } else {
+                let cur_gen = st.term.generation();
+                let suspend_matches = match (&st.suspend, &captured_suspend_id) {
+                    (suspend::SuspendState::Suspended(s), Some((name, id))) => {
+                        &s.file_name == name && &s.file_id == id
+                    }
+                    (
+                        suspend::SuspendState::Active | suspend::SuspendState::Suspending,
+                        None,
+                    ) => true,
+                    _ => false,
+                };
+                match sealed_opt {
+                    Some(sealed) if cur_gen == captured_gen && suspend_matches => {
+                        let new_handle: persist::SealedScrollbackHandle = sealed.into();
+                        if let Some(old) = st.persisted_scrollback.replace(PersistedScrollbackEntry {
+                            handle: new_handle.clone(),
+                            term_generation: cur_gen,
+                        }) {
+                            superseded_files.push(old.handle.file_name);
+                        }
+                        Some(new_handle)
+                    }
+                    Some(sealed) => {
+                        discard_new_file = Some(sealed.file_name);
+                        st.persisted_scrollback
+                            .as_ref()
+                            .filter(|e| is_valid_persisted_entry(e, cur_gen, now_secs, ttl_secs))
+                            .map(|e| e.handle.clone())
+                    }
+                    None if empty_capture && cur_gen == captured_gen => {
+                        if let Some(old) = st.persisted_scrollback.take() {
+                            superseded_files.push(old.handle.file_name);
+                        }
+                        None
+                    }
+                    None => st
+                        .persisted_scrollback
+                        .as_ref()
+                        .filter(|e| is_valid_persisted_entry(e, cur_gen, now_secs, ttl_secs))
+                        .map(|e| e.handle.clone()),
+                }
+            }
+        };
+        if let Some(file_name) = discard_new_file {
+            pstore.remove_persistent(&file_name);
+        }
+        result
     }
 
     /// Everything the next image needs to carry on (see `upgrade.rs`). The PTY fds stay owned
@@ -471,10 +775,51 @@ impl Daemon {
 
     /// Recreate panes from the last snapshot (after a reboot or daemon restart).
     pub fn restore_session(self: &Arc<Self>) {
-        let Some(store) = &self.store else { return };
-        let Some(mut snap) = store.load() else { return };
-        self.loading.store(true, Ordering::Relaxed);
         let cfg = self.config.read().clone();
+        let persist_sb_active = cfg.session.persist
+            && cfg.session.persist_scrollback_encrypted
+            && cfg.session.persist_scrollback_ttl_secs > 0;
+        let persist_ttl = cfg.session.persist_scrollback_ttl_secs;
+        if !persist_sb_active {
+            self.wipe_persistent_scrollback_dir();
+        }
+        let persistent_store = if persist_sb_active {
+            self.persistent_seal.lock().clone()
+        } else {
+            None
+        };
+
+        let Some(store) = &self.store else { return };
+        let Some(mut snap) = store.load() else {
+            if persist_sb_active
+                && let Some(ref pstore) = persistent_store
+            {
+                match pstore.load_key() {
+                    Ok(_) => {
+                        if let Err(e) = pstore.sweep_persistent_at(
+                            &HashSet::new(),
+                            persist::now_secs(),
+                            persist_ttl,
+                        ) {
+                            log::warn!("failed to sweep orphaned persistent scrollback files: {e}");
+                        }
+                    }
+                    Err(crate::sealfile::PersistentUnsealError::KeyLocked(e)) => {
+                        log::warn!(
+                            "persistent scrollback keyring is locked; preserving sealed files: {e}"
+                        );
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "persistent scrollback key unavailable; wiping sealed scrollback fail-closed: {e}"
+                        );
+                        self.wipe_persistent_scrollback_dir();
+                    }
+                }
+            }
+            return;
+        };
+        self.loading.store(true, Ordering::Relaxed);
         let defs = cfg.agent_defs();
         let resume_rules = cfg.resume_rules();
         let policy = resume_policy(&cfg);
@@ -485,6 +830,39 @@ impl Daemon {
         let shell_argv: Vec<String> = std::iter::once(shell_prog.clone())
             .chain(shell_args.iter().cloned())
             .collect();
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum PersistKeyState {
+            Disabled,
+            Ready,
+            Locked,
+            Unavailable,
+        }
+        let mut persist_key_state = if !persist_sb_active {
+            for p in &mut snap.panes {
+                p.sealed_scrollback = None;
+            }
+            PersistKeyState::Disabled
+        } else if let Some(ref pstore) = persistent_store {
+            match pstore.load_key() {
+                Ok(_) => PersistKeyState::Ready,
+                Err(crate::sealfile::PersistentUnsealError::KeyLocked(e)) => {
+                    log::warn!(
+                        "persistent scrollback keyring is locked; restoring panes without scrollback and preserving sealed files: {e}"
+                    );
+                    PersistKeyState::Locked
+                }
+                Err(e) => {
+                    log::warn!(
+                        "persistent scrollback key unavailable; wiping sealed scrollback fail-closed: {e}"
+                    );
+                    self.wipe_persistent_scrollback_dir();
+                    PersistKeyState::Unavailable
+                }
+            }
+        } else {
+            PersistKeyState::Unavailable
+        };
 
         struct PlannedResume {
             spec: ResumeExecSpec,
@@ -515,6 +893,8 @@ impl Daemon {
             .then(program_resume::evidence_key)
             .flatten();
         let mut plans: Vec<Option<PlannedResume>> = Vec::with_capacity(snap.panes.len());
+        let mut restored_records: Vec<Option<thurm_proto::ResumeRecordInfoV2>> =
+            Vec::with_capacity(snap.panes.len());
         let mut marked_attempted = false;
         // Records an earlier start already tried: their pane gets a plain shell, since the
         // program (or its resume) may be what failed.
@@ -523,9 +903,47 @@ impl Daemon {
             .iter()
             .map(|p| p.program_resume.as_ref().is_some_and(|r| r.attempted))
             .collect();
+        let build_restored_info = |rec: &persist::SavedProgramResume,
+                                   display_cwd: Option<String>,
+                                   verdict: &TrustVerdict| {
+            let (trusted, rule, rule_idx, untrusted_reason) = match verdict {
+                TrustVerdict::Trusted { rule, rule_idx, .. } => (true, rule.clone(), *rule_idx, None),
+                TrustVerdict::Untrusted(reason) => (false, None, None, Some((*reason).to_owned())),
+            };
+            let trusting_rule = rule_idx.and_then(|i| resume_rules.get(i));
+            let argv = if trusted {
+                program_resume::sanitize_record_argv(&rec.argv, rec.detected, trusting_rule, true)
+            } else {
+                let fallback = (cfg.session.resume_programs
+                    != thurm_config::ResumeProgramsMode::All)
+                    .then(|| program_resume::matching_rule(&rec.argv, rec.detected, &resume_rules))
+                    .flatten();
+                program_resume::sanitize_record_argv(&rec.argv, rec.detected, fallback, false)
+            };
+            let env_keys = program_resume::filter_record_env(&rec.env, trusting_rule)
+                .into_iter()
+                .map(|(k, _)| k)
+                .collect();
+            thurm_proto::ResumeRecordInfoV2 {
+                pid: 0,
+                process_name: rec.process_name.clone(),
+                argv,
+                cwd: display_cwd,
+                cwd_from_report: rec.cwd_from_report,
+                first_process: rec.first_process,
+                reported_at: rec.reported_at,
+                chosen: false,
+                trusted,
+                rule,
+                untrusted_reason,
+                detected: rec.detected,
+                env_keys,
+            }
+        };
         for p in &mut snap.panes {
             let Some(rec) = p.program_resume.as_mut() else {
                 plans.push(None);
+                restored_records.push(None);
                 continue;
             };
             let prog = rec
@@ -539,11 +957,6 @@ impl Daemon {
                     p.id
                 );
             };
-            if rec.attempted {
-                skip("already_tried");
-                plans.push(None);
-                continue;
-            }
             if rec.uid != my_uid {
                 log::warn!(
                     "pane {}: discarding saved program {prog} (reason=uid_mismatch)",
@@ -552,58 +965,80 @@ impl Daemon {
                 p.program_resume = None;
                 marked_attempted = true;
                 plans.push(None);
+                restored_records.push(None);
                 continue;
             }
             // The directory the command will actually start in: the report's `cwd` (which must
             // still exist), else the owner's directory if it still exists, else the pane's.
-            let resolved_cwd = if rec.cwd_from_report {
+            let (resolved_cwd, dir_gone) = if rec.cwd_from_report {
                 match &rec.cwd {
-                    Some(dir) if Path::new(dir).is_dir() => Some(dir.clone()),
-                    _ => {
-                        skip("dir_gone");
-                        plans.push(None);
-                        continue;
-                    }
+                    Some(dir) if Path::new(dir).is_dir() => (Some(dir.clone()), false),
+                    _ => (rec.cwd.clone(), true),
                 }
             } else {
-                rec.cwd
-                    .as_ref()
-                    .filter(|d| Path::new(d).is_dir())
-                    .cloned()
-                    .or_else(|| p.cwd.clone())
+                (
+                    rec.cwd
+                        .as_ref()
+                        .filter(|d| Path::new(d).is_dir())
+                        .cloned()
+                        .or_else(|| p.cwd.clone()),
+                    false,
+                )
             };
             // Resolved once, here: the rules check the directory the ticket pins below, not one
             // a symlink swapped in between could lead elsewhere. Kept exactly: a canonical path
             // that isn't UTF-8 (the ticket's text can't hold it) isn't resumed into, rather
             // than spelled as another directory's name.
-            let resolved_cwd = match resolved_cwd.map(|dir| match std::fs::canonicalize(&dir) {
-                Ok(c) => c.into_os_string().into_string().ok(),
-                Err(_) => Some(dir),
-            }) {
-                Some(None) => {
-                    skip("dir_unrepresentable");
-                    plans.push(None);
-                    continue;
+            let (resolved_cwd, dir_unrepresentable) = match resolved_cwd.map(|dir| {
+                match std::fs::canonicalize(&dir) {
+                    Ok(c) => c.into_os_string().into_string().ok(),
+                    Err(_) => Some(dir),
                 }
-                other => other.flatten(),
+            }) {
+                Some(None) => (None, true),
+                other => (other.flatten(), false),
             };
-            let trust = program_resume::evaluate_trust(
-                &TrustSubject {
-                    argv: &rec.argv,
-                    cwd: resolved_cwd.as_deref(),
-                    process_exe: &rec.process_exe,
-                    launch: program_resume::Launch::Saved {
-                        evidence: rec.launch.as_ref(),
-                        key: evidence_key.as_ref(),
+            let trust = if dir_unrepresentable {
+                TrustVerdict::Untrusted("dir_unrepresentable")
+            } else {
+                program_resume::evaluate_trust(
+                    &TrustSubject {
+                        argv: &rec.argv,
+                        cwd: resolved_cwd.as_deref(),
+                        process_exe: &rec.process_exe,
+                        launch: program_resume::Launch::Saved {
+                            evidence: rec.launch.as_ref(),
+                            key: evidence_key.as_ref(),
+                        },
+                        wrapped: rec.wrapped,
+                        detected: rec.detected,
                     },
-                    wrapped: rec.wrapped,
-                    detected: rec.detected,
-                },
-                cfg.session.resume_programs,
-                &resume_rules,
-                true,
-                cfg.session.resume_detect_foreground,
-            );
+                    cfg.session.resume_programs,
+                    &resume_rules,
+                    true,
+                    cfg.session.resume_detect_foreground,
+                )
+            };
+            let restored_info = build_restored_info(rec, resolved_cwd.clone(), &trust);
+
+            if rec.attempted {
+                skip("already_tried");
+                plans.push(None);
+                restored_records.push(Some(restored_info));
+                continue;
+            }
+            if dir_unrepresentable {
+                skip("dir_unrepresentable");
+                plans.push(None);
+                restored_records.push(Some(restored_info));
+                continue;
+            }
+            if dir_gone {
+                skip("dir_gone");
+                plans.push(None);
+                restored_records.push(Some(restored_info));
+                continue;
+            }
             let (rule, rule_idx, dir_restricted, pin_exe) = match trust {
                 TrustVerdict::Trusted {
                     rule,
@@ -614,6 +1049,7 @@ impl Daemon {
                 TrustVerdict::Untrusted(reason) => {
                     skip(&format!("not_trusted trust_reason={reason}"));
                     plans.push(None);
+                    restored_records.push(Some(restored_info));
                     continue;
                 }
             };
@@ -627,6 +1063,7 @@ impl Daemon {
             {
                 skip("dir_gone");
                 plans.push(None);
+                restored_records.push(Some(restored_info));
                 continue;
             }
             // A job of the shell resumes only in the default shell, the one the hook and the
@@ -640,6 +1077,7 @@ impl Daemon {
             {
                 skip("own_command");
                 plans.push(None);
+                restored_records.push(Some(restored_info));
                 continue;
             }
             // A job of the shell runs from the shell's own first-prompt hook, or else is typed
@@ -650,6 +1088,7 @@ impl Daemon {
             {
                 skip("shell_unsupported");
                 plans.push(None);
+                restored_records.push(Some(restored_info));
                 continue;
             }
             if thurmd_exe.is_none() {
@@ -658,6 +1097,7 @@ impl Daemon {
                     p.id
                 );
                 plans.push(None);
+                restored_records.push(Some(restored_info));
                 continue;
             }
             let require_cwd = rec.cwd_from_report || dir_restricted;
@@ -676,6 +1116,7 @@ impl Daemon {
                         _ => {
                             skip("dir_gone");
                             plans.push(None);
+                            restored_records.push(Some(restored_info));
                             continue;
                         }
                     }
@@ -690,6 +1131,7 @@ impl Daemon {
                 if dirs.is_empty() {
                     skip("program_gone");
                     plans.push(None);
+                    restored_records.push(Some(restored_info));
                     continue;
                 }
                 dirs
@@ -701,6 +1143,7 @@ impl Daemon {
             if !program_resume::validate_argv(&final_argv) {
                 skip("invalid_argv");
                 plans.push(None);
+                restored_records.push(Some(restored_info));
                 continue;
             }
             let final_env = program_resume::filter_record_env(&rec.env, trusting_rule);
@@ -726,6 +1169,7 @@ impl Daemon {
                 program_label: title,
                 rule,
             }));
+            restored_records.push(Some(restored_info));
         }
         // Nothing runs unless the snapshot says it was tried: a crash afterwards must not run it
         // again on the next start.
@@ -737,7 +1181,16 @@ impl Daemon {
         }
 
         let mut restored = 0;
-        for ((p, plan), tried_before) in snap.panes.iter().zip(plans).zip(tried_before) {
+        let now_secs = persist::now_secs();
+        let mut referenced_seals = HashSet::new();
+        for (((p, plan), tried_before), restored_info) in snap
+            .panes
+            .iter()
+            .zip(plans)
+            .zip(tried_before)
+            .zip(restored_records)
+        {
+            let mut created_pane: Option<(PaneId, bool)> = None;
             if let Some(plan) = plan {
                 let exe = thurmd_exe.as_ref().expect("checked above");
                 // The pane's shell redeems the ticket for the command; the command itself
@@ -811,7 +1264,7 @@ impl Daemon {
                                     );
                                 }
                             }
-                            continue;
+                            created_pane = Some((id, true));
                         }
                         Err(e) => {
                             self.resume_tickets.lock().retain(|t| t.pane != p.id);
@@ -829,7 +1282,7 @@ impl Daemon {
             // not `p.command` or `agent_resume`: never run what may have failed twice. Any other
             // record not resumed here (untrusted, dir_gone, shell_unsupported, or a failed
             // launch) leaves the pane as if it had never been reported.
-            if tried_before {
+            if created_pane.is_none() && tried_before {
                 let req = CreatePane {
                     command: None,
                     cwd: p.cwd.clone(),
@@ -837,114 +1290,200 @@ impl Daemon {
                     ..Default::default()
                 };
                 match self.create_pane(req, Some(p.id)) {
-                    Ok(_) => restored += 1,
+                    Ok(id) => {
+                        restored += 1;
+                        created_pane = Some((id, false));
+                    }
                     Err(e) => log::warn!("failed to restore pane {}: {e}", p.id),
                 }
-                continue;
-            }
-
-            let reported_resume = p.agent_resume.as_ref().filter(|argv| {
-                cfg.session.resume_agents
-                    && p.agent_session.is_some()
-                    && crate::agents::reporting::validate_resume(argv).is_ok()
-            });
-            let req = CreatePane {
-                // A reported resume runs inside a shell. Keep the pane if it fails or exits.
-                command: if reported_resume.is_some() {
-                    None
-                } else {
-                    p.command.clone()
-                },
-                cwd: p.cwd.clone(),
-                size: p.size.into(),
-                ..Default::default()
-            };
-            match self.create_pane(req, Some(p.id)) {
-                Ok(id) => {
-                    restored += 1;
-                    if let Some(argv) = reported_resume {
-                        if let Some(pane) = self.pane(id) {
-                            let shell = cfg
-                                .terminal
-                                .shell
-                                .as_ref()
-                                .and_then(|s| s.first())
-                                .cloned()
-                                .unwrap_or_else(shell::user_shell);
-                            let mut st = pane.state.lock();
-                            match crate::agents::reporting::resume_input(&shell, argv) {
-                                Ok(input) => {
-                                    st.pending_input =
-                                        Some((Instant::now() + Duration::from_millis(2500), input))
-                                }
-                                Err(error) => {
-                                    log::warn!("pane {id}: {error}");
-                                    st.term
-                                        .print(&format!("\r\n[agent resume skipped: {error}]\r\n"));
-                                    st.invalidate_ring();
-                                }
-                            }
-                        }
-                    } else if cfg.session.resume_agents && p.command.is_none() {
-                        let def = p
-                            .agent
-                            .as_ref()
-                            .and_then(|k| defs.iter().find(|d| &d.kind == k));
-                        // "The last one here" is only this pane's while no other pane ran
-                        // the same agent in the same directory.
-                        let shared = snap
-                            .panes
-                            .iter()
-                            .filter(|o| o.agent == p.agent && o.cwd == p.cwd)
-                            .count()
-                            > 1;
-                        // The exact session when hooks reported one, else "the last one here".
-                        let resume =
-                            def.and_then(|d| match (&d.resume_session, &p.agent_session) {
-                                (Some(cmd), Some(id)) => {
-                                    Some(cmd.iter().map(|a| a.replace("{session}", id)).collect())
-                                }
-                                _ if shared => {
-                                    if d.resume.is_some()
-                                        && let Some(pane) = self.pane(id)
-                                    {
-                                        let mut st = pane.state.lock();
+            } else if created_pane.is_none() {
+                let reported_resume = p.agent_resume.as_ref().filter(|argv| {
+                    cfg.session.resume_agents
+                        && p.agent_session.is_some()
+                        && crate::agents::reporting::validate_resume(argv).is_ok()
+                });
+                let req = CreatePane {
+                    // A reported resume runs inside a shell. Keep the pane if it fails or exits.
+                    command: if reported_resume.is_some() {
+                        None
+                    } else {
+                        p.command.clone()
+                    },
+                    cwd: p.cwd.clone(),
+                    size: p.size.into(),
+                    ..Default::default()
+                };
+                match self.create_pane(req, Some(p.id)) {
+                    Ok(id) => {
+                        restored += 1;
+                        if let Some(argv) = reported_resume {
+                            if let Some(pane) = self.pane(id) {
+                                let shell = cfg
+                                    .terminal
+                                    .shell
+                                    .as_ref()
+                                    .and_then(|s| s.first())
+                                    .cloned()
+                                    .unwrap_or_else(shell::user_shell);
+                                let mut st = pane.state.lock();
+                                match crate::agents::reporting::resume_input(&shell, argv) {
+                                    Ok(input) => {
+                                        st.pending_input = Some((
+                                            Instant::now() + Duration::from_millis(2500),
+                                            input,
+                                        ))
+                                    }
+                                    Err(error) => {
+                                        log::warn!("pane {id}: {error}");
                                         st.term.print(&format!(
-                                            "\r\n[{} not resumed: its session is unknown and \
-                                             other panes ran it here]\r\n",
-                                            d.name
+                                            "\r\n[agent resume skipped: {error}]\r\n"
                                         ));
                                         st.invalidate_ring();
                                     }
-                                    None
                                 }
-                                _ => d.resume.clone(),
-                            });
-                        if let (Some(cmd), Some(pane)) = (resume, self.pane(id)) {
-                            if !program_resume::shell_supports_job_resume(&shell_prog) {
-                                log::warn!(
-                                    "pane {id}: skipping automatic agent resume (unsupported shell {shell_prog})"
-                                );
-                            } else if let Ok(quoted) = cmd
-                                .iter()
-                                .map(|a| shell::try_quote_for_shell_strict(&shell_prog, a))
-                                .collect::<Result<Vec<_>, _>>()
-                            {
-                                let line = quoted.join(" ");
-                                pane.state.lock().pending_input = Some((
-                                    Instant::now() + Duration::from_millis(2500),
-                                    format!("{line}\r").into_bytes(),
-                                ));
-                            } else {
-                                log::warn!(
-                                    "pane {id}: agent resume command contains unsafe control or format characters"
-                                );
                             }
+                        } else if cfg.session.resume_agents && p.command.is_none() {
+                            let def = p
+                                .agent
+                                .as_ref()
+                                .and_then(|k| defs.iter().find(|d| &d.kind == k));
+                            // "The last one here" is only this pane's while no other pane ran
+                            // the same agent in the same directory.
+                            let shared = snap
+                                .panes
+                                .iter()
+                                .filter(|o| o.agent == p.agent && o.cwd == p.cwd)
+                                .count()
+                                > 1;
+                            // The exact session when hooks reported one, else "the last one here".
+                            let resume =
+                                def.and_then(|d| match (&d.resume_session, &p.agent_session) {
+                                    (Some(cmd), Some(id)) => {
+                                        Some(cmd.iter().map(|a| a.replace("{session}", id)).collect())
+                                    }
+                                    _ if shared => {
+                                        if d.resume.is_some()
+                                            && let Some(pane) = self.pane(id)
+                                        {
+                                            let mut st = pane.state.lock();
+                                            st.term.print(&format!(
+                                                "\r\n[{} not resumed: its session is unknown and \
+                                                 other panes ran it here]\r\n",
+                                                d.name
+                                            ));
+                                            st.invalidate_ring();
+                                        }
+                                        None
+                                    }
+                                    _ => d.resume.clone(),
+                                });
+                            if let (Some(cmd), Some(pane)) = (resume, self.pane(id)) {
+                                if !program_resume::shell_supports_job_resume(&shell_prog) {
+                                    log::warn!(
+                                        "pane {id}: skipping automatic agent resume (unsupported shell {shell_prog})"
+                                    );
+                                } else if let Ok(quoted) = cmd
+                                    .iter()
+                                    .map(|a| shell::try_quote_for_shell_strict(&shell_prog, a))
+                                    .collect::<Result<Vec<_>, _>>()
+                                {
+                                    let line = quoted.join(" ");
+                                    pane.state.lock().pending_input = Some((
+                                        Instant::now() + Duration::from_millis(2500),
+                                        format!("{line}\r").into_bytes(),
+                                    ));
+                                } else {
+                                    log::warn!(
+                                        "pane {id}: agent resume command contains unsafe control or format characters"
+                                    );
+                                }
+                            }
+                        }
+                        created_pane = Some((id, false));
+                    }
+                    Err(e) => log::warn!("failed to restore pane {}: {e}", p.id),
+                }
+            }
+
+            if let Some((id, was_resumed)) = created_pane
+                && let Some(pane) = self.pane(id)
+            {
+                if let Some(mut info) = restored_info {
+                    info.chosen = was_resumed;
+                    pane.state.lock().resume.set_restored_record(info);
+                }
+                if persist_key_state == PersistKeyState::Ready
+                    && let (Some(pstore), Some(handle)) =
+                        (persistent_store.as_ref(), p.sealed_scrollback.as_ref())
+                {
+                    // Unseal off `pane.state.lock()` so decryption/gzip/Keychain never block pane state.
+                    match pstore.unseal_persistent_at(handle, p.id, now_secs, persist_ttl) {
+                        Ok(plaintext) => {
+                            let restore_err = {
+                                let mut st = pane.state.lock();
+                                match st.term.restore_scrollback(&plaintext) {
+                                    Ok(()) => {
+                                        st.invalidate_ring();
+                                        st.compress_done = false;
+                                        st.compress_activity = st.term.compression_activity();
+                                        st.persisted_scrollback = Some(PersistedScrollbackEntry {
+                                            handle: handle.clone(),
+                                            term_generation: st.term.generation(),
+                                        });
+                                        None
+                                    }
+                                    Err(err) => Some(err),
+                                }
+                            };
+                            if let Some(err) = restore_err {
+                                log::warn!(
+                                    "pane {id}: corrupt restored scrollback ({}): {err}; starting with empty scrollback",
+                                    handle.file_name
+                                );
+                                pstore.remove_persistent(&handle.file_name);
+                            } else {
+                                referenced_seals.insert(handle.file_name.clone());
+                            }
+                        }
+                        Err(crate::sealfile::PersistentUnsealError::KeyLocked(e)) => {
+                            log::warn!(
+                                "pane {id}: persistent keyring locked while unsealing {}: {e}",
+                                handle.file_name
+                            );
+                            persist_key_state = PersistKeyState::Locked;
+                        }
+                        Err(crate::sealfile::PersistentUnsealError::Expired) => {
+                            log::info!(
+                                "pane {id}: expired persistent scrollback {}; removing",
+                                handle.file_name
+                            );
+                            pstore.remove_persistent(&handle.file_name);
+                        }
+                        Err(
+                            e @ (crate::sealfile::PersistentUnsealError::CorruptedOrUntrusted(_)
+                            | crate::sealfile::PersistentUnsealError::KeyUnavailable(_)),
+                        ) => {
+                            log::warn!(
+                                "pane {id}: removing untrusted/unavailable persistent scrollback {}: {e}",
+                                handle.file_name
+                            );
+                            pstore.remove_persistent(&handle.file_name);
+                        }
+                        Err(crate::sealfile::PersistentUnsealError::NotFound) => {
+                            log::debug!(
+                                "pane {id}: persistent scrollback file {} not found",
+                                handle.file_name
+                            );
                         }
                     }
                 }
-                Err(e) => log::warn!("failed to restore pane {}: {e}", p.id),
             }
+        }
+        if persist_key_state == PersistKeyState::Ready
+            && let Some(ref pstore) = persistent_store
+            && let Err(e) = pstore.sweep_persistent_at(&referenced_seals, now_secs, persist_ttl)
+        {
+            log::warn!("failed to sweep persistent scrollback directory: {e}");
         }
         self.next_pane
             .fetch_max(snap.next_pane_id, Ordering::Relaxed);
@@ -1176,4 +1715,23 @@ pub(super) fn write_temp_file_with_caps(
         }
     }
     Err(std::io::Error::other("no free file name"))
+}
+
+fn is_valid_persisted_entry(
+    entry: &PersistedScrollbackEntry,
+    term_gen: u64,
+    now_secs: u64,
+    ttl_secs: u64,
+) -> bool {
+    if entry.term_generation != term_gen || now_secs == 0 || ttl_secs == 0 {
+        return false;
+    }
+    if entry.handle.created_at > now_secs.saturating_add(300) {
+        return false;
+    }
+    let effective_deadline = entry
+        .handle
+        .expires_at
+        .min(entry.handle.created_at.saturating_add(ttl_secs));
+    now_secs < effective_deadline
 }

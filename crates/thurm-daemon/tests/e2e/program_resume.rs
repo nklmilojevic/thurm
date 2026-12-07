@@ -1849,3 +1849,150 @@ fn v2_foreground_detection_resumes_with_resume_args_rewriting_and_env() {
     assert!(got_env.contains("FG_OK=yes\n"), "{got_env}");
     assert!(got_env.contains("FG_SECRET=\n"), "{got_env}");
 }
+
+#[test]
+fn post_reboot_resume_records_v2_inspect_lifecycle_sigterm_and_auth() {
+    if running_as_root() {
+        return;
+    }
+    let Some(python) = find_shell("python3") else {
+        return;
+    };
+    let env = Env::new("resume-v2-postreboot");
+    let prog = env.dir.join("bin/mypr");
+    let skip_dir = env.dir.join("gone-dir");
+    std::fs::create_dir_all(&skip_dir).unwrap();
+    write_config(
+        &env,
+        &format!(
+            "[terminal]\nshell = [\"/bin/sh\"]\n\
+             [session]\nsnapshot_interval_secs = 60\n\
+             resume_programs = \"rules\"\n\
+             [[session.resume_rules]]\n\
+             name = \"mypr\"\n\
+             command = [\"{}\", \"--resume\", \"<id>\"]\n",
+            prog.display(),
+        ),
+    );
+    let enc_resumed = b64_argv(&[&prog.display().to_string(), "--resume", "sess-pr1"]);
+    let enc_skip_cwd = b64(&skip_dir.display().to_string());
+    let script_resumed = format!(
+        "#!{py}\n\
+import hashlib, os, sys, time\n\
+if len(sys.argv) > 1 and sys.argv[1] == '--resume':\n    \
+    print('PR_POSTREBOOT_RESUMED', flush=True)\n    \
+    sys.exit(0)\n\
+tok = os.environ['OSC7577_TOKEN']\n\
+extra = ':cwd={enc_cwd}' if os.environ.get('WITH_SKIP_CWD') == '1' else ''\n\
+body = f'pid={{os.getpid()}}:time={{int(time.time())}}:argv={enc}{{extra}}'\n\
+mac = hashlib.sha256(f'{{body}}:{{tok}}'.encode()).hexdigest()\n\
+sys.stdout.write(f'\\033]7577;{{body}}:mac={{mac}}\\033\\\\')\n\
+sys.stdout.flush()\n\
+if os.environ.get('LIVE_SECOND') == '1':\n    \
+    print('LIVE2_READY', flush=True)\n\
+elif os.environ.get('WITH_SKIP_CWD') == '1':\n    \
+    print('PR_SKIPPED_READY', flush=True)\n\
+else:\n    \
+    print('PR_RESUMED_READY', flush=True)\n\
+time.sleep(60)\n",
+        py = python.display(),
+        enc = enc_resumed,
+        enc_cwd = enc_skip_cwd,
+    );
+    write_exec(&prog, &script_resumed);
+
+    let mut daemon = env.start();
+    let (c, _) = env.connect();
+    // Non-CLI & non-ext_ui client fails closed on both v1 and v2.
+    assert!(matches!(
+        c.request(Request::ResumeRecords { pane: None }),
+        Err(ref e) if format!("{e}").contains("not allowed")
+    ));
+    assert!(matches!(
+        c.request(Request::ResumeRecordsV2 { pane: None }),
+        Err(ref e) if format!("{e}").contains("not allowed")
+    ));
+
+    let p_resumed = create(&c, &env.dir);
+    let p_skipped = create(&c, &env.dir);
+    run_line(&c, p_resumed, &format!("'{}' '{}'", python.display(), prog.display()));
+    run_line(
+        &c,
+        p_skipped,
+        &format!(
+            "WITH_SKIP_CWD=1 '{}' '{}'",
+            python.display(),
+            prog.display()
+        ),
+    );
+    wait_match(&c, p_resumed, "PR_RESUMED_READY");
+    wait_match(&c, p_skipped, "PR_SKIPPED_READY");
+
+    wait_records_v2(&c, p_resumed, "trusted live record 1", |r| {
+        r.len() == 1 && r[0].trusted && r[0].pid > 0
+    });
+    wait_records_v2(&c, p_skipped, "trusted live record 2", |r| {
+        r.len() == 1 && r[0].trusted && r[0].pid > 0
+    });
+
+    // SIGTERM triggers teardown_exits + save_session_for_shutdown cleanly.
+    let rc = unsafe { libc::kill(daemon.child.id() as libc::pid_t, libc::SIGTERM) };
+    assert_eq!(rc, 0, "SIGTERM failed");
+    daemon.wait_exit();
+    drop(c);
+
+    // Delete skip_dir before restart so p_skipped is skipped with `dir_gone`.
+    std::fs::remove_dir_all(&skip_dir).unwrap();
+
+    let mut daemon2 = env.start();
+    let (c2, _) = env.connect();
+    wait_match(&c2, p_resumed, "PR_POSTREBOOT_RESUMED");
+
+    // Both panes show inspect-only post-reboot records (pid == 0): chosen=true for resumed,
+    // chosen=false for skipped (dir_gone).
+    let recs_resumed = wait_records_v2(&c2, p_resumed, "post-reboot resumed record", |r| {
+        r.len() == 1
+    });
+    assert_eq!(recs_resumed[0].pid, 0);
+    assert!(recs_resumed[0].chosen);
+    assert!(recs_resumed[0].trusted);
+
+    let recs_skipped = wait_records_v2(&c2, p_skipped, "post-reboot skipped record", |r| {
+        r.len() == 1
+    });
+    assert_eq!(recs_skipped[0].pid, 0);
+    assert!(!recs_skipped[0].chosen);
+
+    // Emitting a live OSC 7577 report on p_resumed clears the inspect-only record (`pid == 0`)
+    // and replaces it with the live one (`pid > 0`).
+    run_line(
+        &c2,
+        p_resumed,
+        &format!(
+            "LIVE_SECOND=1 '{}' '{}'",
+            python.display(),
+            prog.display()
+        ),
+    );
+    wait_match(&c2, p_resumed, "LIVE2_READY");
+    let recs_live = wait_records_v2(&c2, p_resumed, "live report clears restored_record", |r| {
+        r.len() == 1 && r[0].pid > 0
+    });
+    assert!(recs_live[0].trusted);
+
+    // Close p_resumed so only p_skipped (still holding inspect-only `restored_record`) saves.
+    c2.request(Request::ClosePane { pane: p_resumed }).unwrap();
+    c2.request(Request::Shutdown { kill_panes: true }).unwrap();
+    daemon2.wait_exit();
+    drop(c2);
+
+    // The inspect-only `restored_record` on p_untrusted must NEVER be re-saved into session.json.
+    let snap_raw = std::fs::read_to_string(env.dir.join("state/session.json")).unwrap();
+    let snap: serde_json::Value = serde_json::from_str(&snap_raw).unwrap();
+    let panes_arr = snap["panes"].as_array().unwrap();
+    assert_eq!(panes_arr.len(), 1);
+    assert!(
+        panes_arr[0]["program_resume"].is_null(),
+        "inspect-only restored_record must not persist back into session.json: {snap_raw}"
+    );
+}

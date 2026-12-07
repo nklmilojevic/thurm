@@ -25,9 +25,7 @@ impl Daemon {
             }
             tick += 1;
             if !self.stopping.load(Ordering::Relaxed) {
-                self.just_exited
-                    .lock()
-                    .retain(|(_, at)| at.elapsed() < TEARDOWN_GRACE);
+                self.prune_expired_just_exited();
             }
             let (
                 idle_after,

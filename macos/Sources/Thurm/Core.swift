@@ -1299,6 +1299,15 @@ final class Core {
         }
     }
 
+    /// Raw bytes straight to the PTY.
+    func sendInput(_ pane: PaneKey, data: Data) {
+        guard let c = clients[pane.host], !data.isEmpty else { return }
+        data.withUnsafeBytes { buf in
+            guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return }
+            thurm_input(c, pane.id, base, buf.count)
+        }
+    }
+
     /// Shows every pane in theme `name` without saving it (nil: the configured theme again).
     /// Returns the theme now shown, as JSON; nil for an unknown theme.
     func previewTheme(_ name: String?) -> String? {
@@ -2417,6 +2426,51 @@ final class Core {
                 completion(.failure(GitDiffError.invalidResponse))
             }
         }
+    }
+
+    // MARK: Program Resume v2
+
+    func supportsProgramResumeV2(host: HostId = localHost) -> Bool {
+        guard host == localHost, let c = clients[host] else { return false }
+        return thurm_supports_program_resume_v2(c)
+    }
+
+    func resumeRecordsV2Async(
+        pane: PaneKey? = nil,
+        host: HostId = localHost,
+        timeout: TimeInterval = Core.mainThreadTimeout,
+        completion: @escaping @MainActor @Sendable ([PaneProgramResumeRecords]?) -> Void
+    ) {
+        assert(Thread.isMainThread, "Core requests resolve connections on the main thread")
+        let effectiveHost = pane?.host ?? host
+        guard effectiveHost == localHost,
+              let c = clients[effectiveHost],
+              thurm_supports_program_resume_v2(c)
+        else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { completion(nil) }
+            }
+            return
+        }
+        let allPanes = pane == nil
+        let paneId = pane?.id ?? 0
+        let timeoutMs = UInt64(max(0, timeout) * 1000)
+        let box = Unmanaged.passRetained(ResponseBox { resp in
+            completion(PaneProgramResumeRecords.decodeList(from: resp, host: effectiveHost))
+        }).toOpaque()
+        thurm_resume_records_v2_async(c, allPanes, paneId, timeoutMs, { ctx, raw in
+            guard let ctx else { return }
+            let box = Unmanaged<ResponseBox>.fromOpaque(ctx).takeRetainedValue()
+            let text: String? = raw.map { ptr in
+                defer { thurm_string_free(ptr) }
+                return String(cString: ptr)
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    box.completion(text.flatMap(JSON.decode))
+                }
+            }
+        }, box)
     }
 
     // MARK: Remote operations

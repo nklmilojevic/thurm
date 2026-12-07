@@ -1460,38 +1460,53 @@ impl Daemon {
                 }))
             }
             Request::ClearScrollback { pane } => {
-                let stale_seal = self.with_pane(pane, |_, st| {
+                let (stale_seal, stale_persist) = self.with_pane(pane, |_, st| {
                     let stale = st.take_suspended_file();
+                    let stale_persist = st.take_persisted_scrollback();
                     st.note_activity();
                     st.term.clear_scrollback();
                     st.invalidate_ring();
-                    stale
+                    (stale, stale_persist)
                 })?;
                 self.remove_sealed_file(stale_seal);
+                if stale_persist.is_some() {
+                    self.remove_persistent_sealed_file(stale_persist);
+                    self.session_dirty.store(true, Ordering::Relaxed);
+                }
                 self.reattach(pane);
                 Ok(Response::Ok)
             }
             Request::ClearScreen { pane } => {
-                let stale_seal = self.with_pane(pane, |_, st| {
+                let (stale_seal, stale_persist) = self.with_pane(pane, |_, st| {
                     let stale = st.take_suspended_file();
+                    let stale_persist = st.take_persisted_scrollback();
                     st.note_activity();
                     st.term.clear_screen();
                     st.invalidate_ring();
-                    stale
+                    (stale, stale_persist)
                 })?;
                 self.remove_sealed_file(stale_seal);
+                if stale_persist.is_some() {
+                    self.remove_persistent_sealed_file(stale_persist);
+                    self.session_dirty.store(true, Ordering::Relaxed);
+                }
                 self.reattach(pane);
                 Ok(Response::Ok)
             }
             Request::Reset { pane } => {
-                let stale_seal = self.with_pane(pane, |_, st| {
+                let (stale_seal, stale_persist) = self.with_pane(pane, |_, st| {
                     let stale = st.take_suspended_file();
+                    let stale_persist = st.take_persisted_scrollback();
                     st.note_activity();
                     st.term.reset();
                     st.invalidate_ring();
-                    stale
+                    (stale, stale_persist)
                 })?;
                 self.remove_sealed_file(stale_seal);
+                if stale_persist.is_some() {
+                    self.remove_persistent_sealed_file(stale_persist);
+                    self.session_dirty.store(true, Ordering::Relaxed);
+                }
                 self.reattach(pane);
                 Ok(Response::Ok)
             }
@@ -1510,7 +1525,7 @@ impl Daemon {
                 .map_err(|e| format!("could not save the session: {e}")),
             Request::Shutdown { kill_panes } => {
                 log::info!("shutdown requested (kill panes: {kill_panes})");
-                let _ = self.save_session();
+                let _ = self.save_session_for_shutdown();
                 self.shutting_down.store(true, Ordering::Release);
                 self.drain_undo_quarantine();
                 self.flush_todos();
@@ -2512,7 +2527,8 @@ impl Daemon {
     }
 
     /// [`Request::ResumeRecords`] / [`Request::ResumeRecordsV2`]: returns per-pane resume
-    /// diagnostics strictly to the local `thurm` CLI of this user.
+    /// diagnostics strictly to authorized local callers (v1: local `thurm` CLI only;
+    /// v2: local `thurm` CLI or verified local desktop Thurm app).
     fn handle_resume_records(
         &self,
         client: &Client,
@@ -2520,9 +2536,14 @@ impl Daemon {
         v2: bool,
     ) -> Result<Response, String> {
         // The records hold programs' arguments, which can carry credentials (sealed on disk for
-        // that reason): only for the `thurm resume` CLI of this user on this machine, never a
-        // remote, mobile or SSH-forwarded client.
-        if !client.is_local_cli() {
+        // that reason): v1 stays CLI-only; v2 also permits the verified local desktop Thurm app,
+        // never a remote, mobile, passive UI, or SSH-forwarded client.
+        let allowed = if v2 {
+            client.is_local_cli() || client.is_local_desktop_app()
+        } else {
+            client.is_local_cli()
+        };
+        if !allowed {
             return Err("not allowed".into());
         }
         let (mode, rules, detect_foreground) = {
