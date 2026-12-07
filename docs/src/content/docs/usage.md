@@ -278,8 +278,15 @@ least 15 seconds and finish in a pane without focus.
 With shell integration enabled (`OSC 133` / `OSC 633`), Thurm tracks prompt
 and command boundaries as structured command blocks:
 
-- **Sticky command header**: Shows the active or scrolled command at the top of
-  the pane when its output scrolls past the viewport.
+- **Sticky command header & display controls**: By default, the sticky
+  command header docks at the top of the pane only when scrolled up in
+  scrollback (`terminal.command_blocks_sticky_header = "scrollback"`, also
+  `"always"` or `"off"`), not at the live bottom. The left gutter rail
+  defaults to `"quiet"` (`terminal.command_blocks_gutter = "quiet"`, also
+  `"always"` or `"off"`), appearing only for failed, folded, or hovered blocks,
+  while finished prompt rows show duration and exit-code badges
+  (`terminal.command_blocks_badges = true`). Keyboard shortcuts and right-click
+  block actions stay active in all display modes.
 - **Navigate, fold, copy, and pin**: Jump between blocks (**Cmd+Shift+Up** /
   **Cmd+Shift+Down**), fold or unfold a block's output (**Cmd+Shift+L**), copy a
   command's output (**Cmd+Shift+Y**), or pin output into a floating card

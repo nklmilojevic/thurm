@@ -103,7 +103,7 @@ selected host's checklist with a **Fix** button for each problem.
 | Claude Code sign-in | Opens a tab running `claude` on the host, to sign in (Linux hosts) |
 | Agent hooks | Checks and installs hooks for Claude Code, Codex, Pi, Antigravity (`agy`), and OpenCode |
 | Agent skill | Checks and installs the `thurm` skill (`thurm skill setup`) for detected agents |
-| Clipboard tools | Links `pbcopy`, `pbpaste`, `xclip`, `xsel`, `wl-copy` and `wl-paste` to `thurm` in `~/.local/share/thurm/shims`, after asking (Linux hosts whose daemon runs this build); other programs already there are left alone and reported |
+| Clipboard tools | Links `pbcopy`, `pbpaste`, `xclip`, `xsel`, `wl-copy` and `wl-paste` to `thurm` in `~/.local/share/thurm/shims`, after asking (Linux and remote macOS hosts whose daemon runs this build); other programs already there are left alone and reported |
 
 A fix that needs you at the host (a password, a sign-in) runs over `ssh -t`:
 in a tab of this Mac from the app, in your terminal from `thurm remote doctor
@@ -507,10 +507,14 @@ Launch presets in a remote workspace (⌘⇧P, ⌘⇧A) are the host's.
   meanwhile close with a notice; panes the host has that the layout doesn't know
   open as new tabs.
 - **Files.** See [Files](#files).
-- **Clipboard tools.** Programs on a Linux host that call `pbcopy`, `pbpaste`,
-  `xclip`, `xsel`, `wl-copy` or `wl-paste` reach this Mac's clipboard once the
-  doctor's **Clipboard tools** fix has linked them. New panes whose
-  environment has no `DISPLAY` or `WAYLAND_DISPLAY` (the daemon's, with the
+- **Clipboard tools.** Programs on a Linux or remote macOS host that call
+  `pbcopy`, `pbpaste`, `xclip`, `xsel`, `wl-copy` or `wl-paste` reach this Mac's
+  clipboard once the doctor's **Clipboard tools** fix has linked them. On
+  macOS hosts, the `pbcopy` and `pbpaste` shims fall back cleanly to
+  `/usr/bin/pbcopy` and `/usr/bin/pbpaste` when run detached/outside Thurm or
+  when no clipboard-capable Thurm UI is connected (explicit policy denials from
+  `terminal.osc52` or `clipboard_read` still fail closed without falling back).
+  New panes whose environment has no `DISPLAY` or `WAYLAND_DISPLAY` (the daemon's, with the
   host's `[terminal.env]` and what the client passes on top) have them first
   on `PATH`, ahead of a `PATH` set in `[terminal.env]`. After the shell's
   startup files they are put first again, or taken off `PATH` when those files

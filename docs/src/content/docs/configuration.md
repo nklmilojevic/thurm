@@ -71,7 +71,7 @@ settings override theme colors.
 | `window` | Padding, opacity, blur, initial size, tabs, sidebar, menu bar icon, and pane appearance |
 | `cursor` | Shape, blink, thickness, and animated cursor trail shaders (`shader`, `shader_custom_path`) |
 | `colors` | Theme, linear blending, icon tinting, and individual colors |
-| `terminal` | Shell, scrollback, protocols, selection, URL scheme trust policy, and shell integration |
+| `terminal` | Shell, scrollback, protocols, selection, command block display options, URL scheme trust policy, and shell integration |
 | `terminal.env` | Environment variables for shell processes |
 | `session` | Saved sessions, encrypted scrollback, idle suspend, quit behavior, program resume (OSC 7577), and agent resume |
 | `security` | Secure input and paste confirmation |
