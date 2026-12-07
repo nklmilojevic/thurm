@@ -80,6 +80,35 @@ final class DiffScrollSyncCoordinator: ObservableObject {
     }
 }
 
+// MARK: - Diff Terminal Font Specification
+
+struct DiffFontSpec: FontSettings, Equatable, Sendable {
+    var fontFamily: String
+    var fontStyle: String?
+    var fontFallback: [String]
+    var fontFeatures: [String]
+    var nerdFontSymbols: Bool
+
+    var fontFamilyBold: String? { nil }
+    var fontFamilyItalic: String? { nil }
+    var fontFamilyBoldItalic: String? { nil }
+    var lineHeight: CGFloat { 1 }
+    var letterSpacing: CGFloat { 0 }
+    var fontThicken: Bool { true }
+    var thickenStrength: CGFloat { 1 }
+
+    @MainActor
+    static func current(config: AppConfig = SessionManager.shared.config) -> DiffFontSpec {
+        DiffFontSpec(
+            fontFamily: config.fontFamily,
+            fontStyle: config.fontStyle,
+            fontFallback: config.fontFallback,
+            fontFeatures: config.fontFeatures,
+            nerdFontSymbols: config.nerdFontSymbols
+        )
+    }
+}
+
 // MARK: - SwiftUI Wrapper
 
 struct MacVirtualizedDiffView: NSViewRepresentable {
@@ -88,6 +117,7 @@ struct MacVirtualizedDiffView: NSViewRepresentable {
     let chrome: ChromePalette
     let chromeColors: ChromeColors
     var fontSize: CGFloat = 16
+    var fontSpec: DiffFontSpec? = nil
     var showLineNumbers: Bool = true
     var selectedLineIndices: ClosedRange<Int>? = nil
     var hasRangeAnchor: Bool = false
@@ -123,6 +153,7 @@ struct MacVirtualizedDiffView: NSViewRepresentable {
             chrome: chrome,
             chromeColors: chromeColors,
             fontSize: fontSize,
+            fontSpec: fontSpec,
             showLineNumbers: showLineNumbers,
             selectedLineIndices: selectedLineIndices,
             hasRangeAnchor: hasRangeAnchor,
@@ -169,6 +200,7 @@ struct MacVirtualizedDiffView: NSViewRepresentable {
             chrome: chrome,
             chromeColors: chromeColors,
             fontSize: fontSize,
+            fontSpec: fontSpec,
             showLineNumbers: showLineNumbers,
             selectedLineIndices: selectedLineIndices,
             hasRangeAnchor: hasRangeAnchor,
@@ -431,6 +463,7 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
     private(set) var filePath: String?
     private(set) var language: SyntaxHighlighter.Language = .plain
     private(set) var fontSize: CGFloat = 16
+    private(set) var fontSpec: DiffFontSpec? = nil
     private(set) var showLineNumbers: Bool = true
     private(set) var selectedLineIndices: ClosedRange<Int>? = nil
     private(set) var hasRangeAnchor: Bool = false
@@ -438,7 +471,7 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
     private var onTapLine: ((Int, Bool) -> Void)?
 
     private var theme: ThemeStyle?
-    private var codeFont: NSFont = NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+    private(set) var codeFont: NSFont = FontShaper.terminalFont(config: SessionManager.shared.config, size: 11)
     private var gutterFont: NSFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
     private var pillFont: NSFont = NSFont.systemFont(ofSize: 10, weight: .semibold)
     private(set) var rowHeight: CGFloat = 18
@@ -496,6 +529,7 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
         chrome: ChromePalette,
         chromeColors: ChromeColors,
         fontSize: CGFloat = 16,
+        fontSpec: DiffFontSpec? = nil,
         showLineNumbers: Bool = true,
         selectedLineIndices: ClosedRange<Int>? = nil,
         hasRangeAnchor: Bool = false,
@@ -503,13 +537,16 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
         onTapLine: ((Int, Bool) -> Void)? = nil
     ) {
         let newLanguage = filePath.map(SyntaxHighlighter.Language.detect(forPath:)) ?? .plain
+        let resolvedFontSpec = fontSpec ?? DiffFontSpec.current(config: SessionManager.shared.config)
         let docChanged =
             self.document.contentFingerprint != document.contentFingerprint
             || self.document.patchByteCount != document.patchByteCount
             || self.document.lines.count != document.lines.count
             || self.document.totalCodeBytes != document.totalCodeBytes
         let languageChanged = self.language != newLanguage
-        let fontChanged = abs(self.fontSize - fontSize) > 0.01 || self.theme == nil
+        let fontChanged = abs(self.fontSize - fontSize) > 0.01
+            || self.fontSpec != resolvedFontSpec
+            || self.theme == nil
         let themeChanged = self.theme?.chromeColors != chromeColors || self.theme?.isDark != chrome.isDark
         let gutterVisibilityChanged = self.showLineNumbers != showLineNumbers
         let reviewHunkPresenceChanged = (self.onReviewHunk == nil) != (onReviewHunk == nil)
@@ -519,6 +556,7 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
         self.filePath = filePath
         self.language = newLanguage
         self.fontSize = fontSize
+        self.fontSpec = resolvedFontSpec
         self.showLineNumbers = showLineNumbers
         self.selectedLineIndices = selectedLineIndices
         self.hasRangeAnchor = hasRangeAnchor
@@ -574,7 +612,8 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
         let scaledCodeSize = 11.0 * scale
         let scaledGutterSize = 10.0 * scale
 
-        codeFont = NSFont.monospacedSystemFont(ofSize: scaledCodeSize, weight: .regular)
+        let activeSettings: any FontSettings = fontSpec ?? SessionManager.shared.config
+        codeFont = FontShaper.terminalFont(config: activeSettings, size: scaledCodeSize)
         gutterFont = NSFont.monospacedDigitSystemFont(ofSize: scaledGutterSize, weight: .regular)
         pillFont = NSFont.systemFont(ofSize: scaledGutterSize, weight: .semibold)
 

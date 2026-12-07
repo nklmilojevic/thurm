@@ -282,13 +282,13 @@ final class AppConfig {
     /// `window.sidebar_all_workspaces`: every workspace's tabs in the sidebar.
     var sidebarAllWorkspaces = false
     /// `window.sidebar_by_host`: every host's tabs in the sidebar, under the host.
-    var sidebarByHost = false
+    var sidebarByHost = true
     /// `window.sidebar_host`: with `sidebarByHost`, the one host listed (nil: every host).
     var sidebarHost: HostId?
     /// `window.sidebar_active_only`: only the tabs where something is going on.
     var sidebarActiveOnly = false
     /// `window.sidebar_compact`: single-line rows in the sidebar (icon and title only).
-    var sidebarCompact = false
+    var sidebarCompact = true
     var mouseNavigationButtons = true
     /// `window.sidebar_usage_claude` / `_codex` / `_agy`: whose subscription limits show below the tabs.
     var sidebarUsage: Set<UsageProvider> = []

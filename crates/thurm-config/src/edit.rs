@@ -496,24 +496,27 @@ mod tests {
         let window = Config::parse(&out).unwrap().window;
         assert!(window.sidebar_group_by_repo, "grouped by default");
         assert!(
-            !window.sidebar_all_workspaces
-                && !window.sidebar_active_only
-                && !window.sidebar_compact,
+            !window.sidebar_all_workspaces && !window.sidebar_active_only,
             "opt-in"
+        );
+        assert!(window.sidebar_compact, "compact by default");
+        assert!(
+            window.sidebar_by_host && window.sidebar_host.is_empty(),
+            "all hosts by default"
         );
         let out = with_setting(&out, "window.sidebar_group_by_repo", "false").unwrap();
         let out = with_setting(&out, "window.sidebar_all_workspaces", "true").unwrap();
         let out = with_setting(&out, "window.sidebar_active_only", "true").unwrap();
-        let out = with_setting(&out, "window.sidebar_compact", "true").unwrap();
+        let out = with_setting(&out, "window.sidebar_compact", "false").unwrap();
         let window = Config::parse(&out).unwrap().window;
         assert!(!window.sidebar_group_by_repo);
         assert!(
-            window.sidebar_all_workspaces && window.sidebar_active_only && window.sidebar_compact
+            window.sidebar_all_workspaces && window.sidebar_active_only && !window.sidebar_compact
         );
-        assert!(
-            !window.sidebar_by_host && window.sidebar_host.is_empty(),
-            "opt-in"
-        );
+        let out = with_setting(&out, "window.sidebar_compact", "true").unwrap();
+        assert!(Config::parse(&out).unwrap().window.sidebar_compact);
+        let out = with_setting(&out, "window.sidebar_by_host", "false").unwrap();
+        assert!(!Config::parse(&out).unwrap().window.sidebar_by_host);
         let out = with_setting(&out, "window.sidebar_by_host", "true").unwrap();
         let out = with_setting(&out, "window.sidebar_host", "\"devbox\"").unwrap();
         let window = Config::parse(&out).unwrap().window;

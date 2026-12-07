@@ -382,6 +382,7 @@ private struct DiffRenderAppearance: Equatable {
     let chrome: ChromePalette
     let chromeColors: ChromeColors
     let fontSize: CGFloat
+    let fontSpec: DiffFontSpec
 
     @MainActor
     static func current(revision: UInt64 = 0) -> DiffRenderAppearance {
@@ -398,12 +399,16 @@ private struct DiffRenderAppearance: Equatable {
                 isDark: theme.isDark,
                 p3: themeColorsAreDisplayP3
             ),
-            fontSize: sm.effectiveFontSize
+            fontSize: sm.effectiveFontSize,
+            fontSpec: DiffFontSpec.current(config: sm.config)
         )
     }
 
     static func == (lhs: DiffRenderAppearance, rhs: DiffRenderAppearance) -> Bool {
-        lhs.themeRevision == rhs.themeRevision && lhs.fontSize == rhs.fontSize
+        lhs.themeRevision == rhs.themeRevision
+            && lhs.chromeColors == rhs.chromeColors
+            && lhs.fontSize == rhs.fontSize
+            && lhs.fontSpec == rhs.fontSpec
     }
 }
 
@@ -1486,6 +1491,7 @@ private struct DiffFilePatchHost: View {
                     chrome: appearance.chrome,
                     chromeColors: appearance.chromeColors,
                     fontSize: appearance.fontSize,
+                    fontSpec: appearance.fontSpec,
                     showLineNumbers: true,
                     selectedLineIndices: activeLineRange,
                     hasRangeAnchor: hasRangeAnchor,
