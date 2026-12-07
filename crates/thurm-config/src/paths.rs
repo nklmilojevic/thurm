@@ -1,4 +1,7 @@
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 /// `~/.config/thurm` (honoring `XDG_CONFIG_HOME` and `THURM_CONFIG_DIR`).
 pub fn config_dir() -> PathBuf {
@@ -250,26 +253,433 @@ pub fn expand_home(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// Locate an executable on `PATH` (plus common macOS install locations that GUI apps miss).
+const EXTRA_USER_BIN_DIRS: &[&str] = &[
+    "/opt/homebrew/bin",
+    "/usr/local/bin",
+    "~/.nix-profile/bin",
+    "/run/current-system/sw/bin",
+    "/nix/var/nix/profiles/default/bin",
+    "~/.local/bin",
+    "~/.npm-global/bin",
+    "~/.bun/bin",
+    "~/.cargo/bin",
+];
+
+fn is_valid_path_entry(entry: &str) -> bool {
+    !entry.is_empty()
+        && entry.starts_with('/')
+        && !entry.contains('\0')
+        && !entry
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+}
+
+fn is_valid_path_buf(path: &Path) -> bool {
+    path.is_absolute() && path.to_str().is_some_and(is_valid_path_entry)
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::metadata(path)
+            .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0))
+    }
+    #[cfg(not(unix))]
+    {
+        path.is_file()
+    }
+}
+
+/// Parses the stdout of a login-shell `PATH` probe delimited by `__THURM_PATH_START__` and
+/// `__THURM_PATH_END__`, extracting the last complete marker pair and rejecting malformed entries.
+#[cfg(any(
+    test,
+    all(
+        unix,
+        not(any(
+            target_os = "ios",
+            target_os = "watchos",
+            target_os = "tvos",
+            target_os = "visionos"
+        ))
+    )
+))]
+fn parse_login_shell_path_output(raw: &str) -> Vec<PathBuf> {
+    const START_MARKER: &str = "__THURM_PATH_START__";
+    const END_MARKER: &str = "__THURM_PATH_END__";
+
+    let Some(end_idx) = raw.rfind(END_MARKER) else {
+        return Vec::new();
+    };
+    let Some(start_idx) = raw[..end_idx].rfind(START_MARKER) else {
+        return Vec::new();
+    };
+    let payload = raw[start_idx + START_MARKER.len()..end_idx].trim_matches(['\r', '\n']);
+    if payload.is_empty() {
+        return Vec::new();
+    }
+    payload
+        .split(':')
+        .filter(|entry| is_valid_path_entry(entry))
+        .map(PathBuf::from)
+        .collect()
+}
+
+fn is_minimal_system_dir(dir: &Path) -> bool {
+    let Some(raw) = dir.to_str() else {
+        return false;
+    };
+    let s = raw.trim_end_matches('/');
+    matches!(s, "/usr/bin" | "/bin" | "/usr/sbin" | "/sbin")
+        || s.starts_with("/Library/")
+        || s.starts_with("/System/")
+        || s == "/var/run/com.apple.security.cryptexd"
+        || s.starts_with("/var/run/com.apple.security.cryptexd/")
+}
+
+fn is_minimal_gui_path(inherited: &[PathBuf]) -> bool {
+    inherited.is_empty() || inherited.iter().all(|d| is_minimal_system_dir(d))
+}
+
+fn extra_path_dirs() -> Vec<PathBuf> {
+    EXTRA_USER_BIN_DIRS
+        .iter()
+        .map(|p| expand_home(p))
+        .filter(|p| is_valid_path_buf(p))
+        .collect()
+}
+
+fn push_unique(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, dirs: Vec<PathBuf>) {
+    for dir in dirs {
+        if is_valid_path_buf(&dir) && seen.insert(dir.clone()) {
+            out.push(dir);
+        }
+    }
+}
+
+fn build_effective_path_dirs(
+    inherited: Vec<PathBuf>,
+    login_shell: Vec<PathBuf>,
+    extra: Vec<PathBuf>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    if is_minimal_gui_path(&inherited) {
+        let (login_user, login_sys): (Vec<PathBuf>, Vec<PathBuf>) =
+            login_shell.into_iter().partition(|d| !is_minimal_system_dir(d));
+        push_unique(&mut out, &mut seen, login_user);
+        push_unique(&mut out, &mut seen, extra);
+        push_unique(&mut out, &mut seen, login_sys);
+        push_unique(&mut out, &mut seen, inherited);
+    } else {
+        push_unique(&mut out, &mut seen, inherited);
+        push_unique(&mut out, &mut seen, login_shell);
+        push_unique(&mut out, &mut seen, extra);
+    }
+    out
+}
+
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "ios",
+        target_os = "watchos",
+        target_os = "tvos",
+        target_os = "visionos"
+    ))
+))]
+mod desktop_login_shell {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::process::CommandExt;
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    const LOGIN_SHELL_TIMEOUT: Duration = Duration::from_secs(2);
+    const MAX_LOGIN_SHELL_STDOUT_BYTES: usize = 64 * 1024;
+    const POSIX_PATH_PROBE: &str = "printf '__THURM_PATH_START__%s__THURM_PATH_END__\\n' \"$PATH\"";
+    const FISH_PATH_PROBE: &str =
+        "begin; printf '__THURM_PATH_START__'; string join ':' $PATH; printf '__THURM_PATH_END__\\n'; end";
+
+    static LOGIN_SHELL_PATH: OnceLock<Vec<PathBuf>> = OnceLock::new();
+
+    pub(super) fn cached_login_shell_path_dirs() -> Vec<PathBuf> {
+        LOGIN_SHELL_PATH
+            .get_or_init(|| {
+                let shell_env = std::env::var_os("SHELL");
+                let Some(shell) = resolve_login_shell_from(shell_env.as_deref()) else {
+                    return Vec::new();
+                };
+                probe_login_shell_path_with(&shell, LOGIN_SHELL_TIMEOUT)
+            })
+            .clone()
+    }
+
+    pub(super) fn default_login_shell() -> &'static Path {
+        if cfg!(target_os = "macos") {
+            Path::new("/bin/zsh")
+        } else {
+            Path::new("/bin/sh")
+        }
+    }
+
+    pub(super) fn validate_login_shell(raw: &OsStr) -> Option<PathBuf> {
+        let bytes = raw.as_bytes();
+        if bytes.is_empty()
+            || bytes.contains(&0)
+            || bytes.iter().any(|&b| b < 0x20 || b == 0x7f)
+        {
+            return None;
+        }
+        let path = Path::new(raw);
+        if !path.is_absolute() || !is_executable_file(path) {
+            return None;
+        }
+        Some(path.to_path_buf())
+    }
+
+    pub(super) fn resolve_login_shell_from(shell_env: Option<&OsStr>) -> Option<PathBuf> {
+        match shell_env {
+            Some(raw) if !raw.is_empty() => validate_login_shell(raw),
+            _ => validate_login_shell(default_login_shell().as_os_str()),
+        }
+    }
+
+    pub(super) fn is_fish_shell(shell: &Path) -> bool {
+        if shell.file_name().is_some_and(|name| name == "fish") {
+            return true;
+        }
+        std::fs::canonicalize(shell)
+            .ok()
+            .is_some_and(|canon| canon.file_name().is_some_and(|name| name == "fish"))
+    }
+
+    pub(super) fn login_shell_probe_script(shell: &Path) -> &'static str {
+        if is_fish_shell(shell) {
+            FISH_PATH_PROBE
+        } else {
+            POSIX_PATH_PROBE
+        }
+    }
+
+    fn kill_and_reap_process_group(child: &mut std::process::Child, pid: u32) {
+        if pid > 0 && pid <= i32::MAX as u32 {
+            let pgid = -(pid as libc::pid_t);
+            unsafe { libc::kill(pgid, libc::SIGKILL) };
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    pub(super) fn probe_login_shell_path_with(shell: &Path, timeout: Duration) -> Vec<PathBuf> {
+        let Some(shell_ok) = validate_login_shell(shell.as_os_str()) else {
+            return Vec::new();
+        };
+        let script = login_shell_probe_script(&shell_ok);
+        let mut cmd = Command::new(&shell_ok);
+        cmd.args(["-l", "-c", script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .process_group(0);
+
+        let Ok(mut child) = cmd.spawn() else {
+            return Vec::new();
+        };
+        let pid = child.id();
+        let Some(stdout) = child.stdout.take() else {
+            kill_and_reap_process_group(&mut child, pid);
+            return Vec::new();
+        };
+
+        let pair = Arc::new((Mutex::new(None::<Vec<u8>>), Condvar::new()));
+        let hit_cap = Arc::new(AtomicBool::new(false));
+        let pair_reader = Arc::clone(&pair);
+        let cap_reader = Arc::clone(&hit_cap);
+        let Ok(reader) = std::thread::Builder::new()
+            .name("thurm-login-path".into())
+            .spawn(move || {
+                use std::io::Read;
+                let mut buf = Vec::new();
+                let limit = (MAX_LOGIN_SHELL_STDOUT_BYTES as u64).saturating_add(1);
+                let _ = stdout.take(limit).read_to_end(&mut buf);
+                if buf.len() > MAX_LOGIN_SHELL_STDOUT_BYTES {
+                    buf.truncate(MAX_LOGIN_SHELL_STDOUT_BYTES);
+                    cap_reader.store(true, Ordering::Release);
+                }
+                let mut g = pair_reader.0.lock().unwrap_or_else(|e| e.into_inner());
+                *g = Some(buf);
+                pair_reader.1.notify_all();
+            })
+        else {
+            kill_and_reap_process_group(&mut child, pid);
+            return Vec::new();
+        };
+
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) => {
+                    if hit_cap.load(Ordering::Acquire) || Instant::now() >= deadline {
+                        kill_and_reap_process_group(&mut child, pid);
+                        break None;
+                    }
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(remaining.min(Duration::from_millis(10)));
+                }
+                Err(_) => {
+                    kill_and_reap_process_group(&mut child, pid);
+                    break None;
+                }
+            }
+        };
+
+        let Some(st) = status else {
+            // Drain briefly in case reader already saw EOF, without blocking on escaped children.
+            let drain_deadline = Instant::now() + Duration::from_millis(200);
+            let mut g = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+            while g.is_none() {
+                let now = Instant::now();
+                if now >= drain_deadline {
+                    break;
+                }
+                let (next_g, _) = pair
+                    .1
+                    .wait_timeout(g, drain_deadline.saturating_duration_since(now))
+                    .unwrap_or_else(|e| e.into_inner());
+                g = next_g;
+            }
+            if g.is_some() {
+                drop(g);
+                let _ = reader.join();
+            }
+            return Vec::new();
+        };
+
+        // Wait up to remaining deadline (at least a brief grace) for pipe reader to see EOF.
+        let pipe_deadline = deadline.max(Instant::now() + Duration::from_millis(200));
+        let buf = {
+            let mut g = pair.0.lock().unwrap_or_else(|e| e.into_inner());
+            while g.is_none() {
+                let now = Instant::now();
+                if now >= pipe_deadline {
+                    break;
+                }
+                let (next_g, _) = pair
+                    .1
+                    .wait_timeout(g, pipe_deadline.saturating_duration_since(now))
+                    .unwrap_or_else(|e| e.into_inner());
+                g = next_g;
+            }
+            g.take()
+        };
+        let Some(buf) = buf else {
+            // An escaped background descendant kept stdout open after shell exit.
+            return Vec::new();
+        };
+        let _ = reader.join();
+        if !st.success() || hit_cap.load(Ordering::Acquire) {
+            return Vec::new();
+        }
+        let text = String::from_utf8_lossy(&buf);
+        parse_login_shell_path_output(&text)
+    }
+}
+
+fn login_shell_path_dirs() -> Vec<PathBuf> {
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "ios",
+            target_os = "watchos",
+            target_os = "tvos",
+            target_os = "visionos"
+        ))
+    ))]
+    {
+        desktop_login_shell::cached_login_shell_path_dirs()
+    }
+    #[cfg(not(all(
+        unix,
+        not(any(
+            target_os = "ios",
+            target_os = "watchos",
+            target_os = "tvos",
+            target_os = "visionos"
+        ))
+    )))]
+    {
+        Vec::new()
+    }
+}
+
+fn inherited_path_dirs(path_var: Option<&OsStr>) -> Vec<PathBuf> {
+    path_var
+        .map(|p| {
+            std::env::split_paths(p)
+                .filter(|d| is_valid_path_buf(d))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn resolved_path_dirs() -> Vec<PathBuf> {
+    let inherited_raw = std::env::var_os("PATH");
+    let inherited = inherited_path_dirs(inherited_raw.as_deref());
+    build_effective_path_dirs(inherited, login_shell_path_dirs(), extra_path_dirs())
+}
+
+/// Effective `PATH` string combining the process `PATH`, cached login-shell `PATH`, and common
+/// Nix/Homebrew/local bin directories. Under minimal GUI `PATH` (e.g. macOS launchd), user and
+/// package-manager directories are placed ahead of minimal system directories.
+pub fn resolved_path_env() -> Option<OsString> {
+    let dirs = resolved_path_dirs();
+    if dirs.is_empty() {
+        return None;
+    }
+    std::env::join_paths(dirs).ok()
+}
+
+/// Locate an executable on the effective user `PATH` (including login-shell, Nix, Homebrew, and
+/// user-local install locations that GUI apps launched by `launchd` miss).
 pub fn which(exe: &str) -> Option<PathBuf> {
+    if exe.is_empty() || exe.contains('\0') {
+        return None;
+    }
     if exe.contains('/') {
         let p = expand_home(exe);
-        return p.is_file().then_some(p);
+        return is_executable_file(&p).then_some(p);
     }
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).collect())
-        .unwrap_or_default();
-    for extra in [
-        "/opt/homebrew/bin",
-        "/usr/local/bin",
-        "~/.local/bin",
-        "~/.npm-global/bin",
-        "~/.bun/bin",
-        "~/.cargo/bin",
-    ] {
-        dirs.push(expand_home(extra));
+    resolved_path_dirs()
+        .into_iter()
+        .map(|d| d.join(exe))
+        .find(|p| is_executable_file(p))
+}
+
+/// Resolves the `git` binary via [`which`], falling back to `"git"`.
+pub fn resolved_git() -> PathBuf {
+    which("git").unwrap_or_else(|| PathBuf::from("git"))
+}
+
+/// Sets `PATH` on `cmd` to [`resolved_path_env`] when available so spawned tools and their
+/// sub-processes/helpers find user, Nix, and Homebrew binaries under GUI apps.
+pub fn configure_command_path(cmd: &mut Command) {
+    if let Some(path) = resolved_path_env() {
+        cmd.env("PATH", path);
     }
-    dirs.into_iter().map(|d| d.join(exe)).find(|p| p.is_file())
+}
+
+/// Builds a [`Command`] for `program` resolved via [`which`] (falling back to `program`) and
+/// configured with [`configure_command_path`].
+pub fn command_with_user_path(program: &str) -> Command {
+    let resolved = which(program).unwrap_or_else(|| PathBuf::from(program));
+    let mut cmd = Command::new(resolved);
+    configure_command_path(&mut cmd);
+    cmd
 }
 
 #[cfg(test)]
@@ -376,6 +786,369 @@ mod tests {
             .collect();
         assert!(ids.iter().all(|i| *i == ids[0]), "{ids:?}");
         assert_ne!(ids[0], first);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_login_shell_path_extracts_last_complete_pair_and_filters_invalid_entries() {
+        // POSIX noisy stdout before & after markers, plus invalid entries.
+        let raw = concat!(
+            "motd line\n",
+            "__THURM_PATH_START__/stale/dir__THURM_PATH_END__\n",
+            "__THURM_PATH_START__incomplete",
+            "more noise\n",
+            "__THURM_PATH_START__/opt/homebrew/bin::relative/dir:/run/current-system/sw/bin:/bad\x00path:/bad\tctrl:/bad\u{2028}sep:/usr/bin__THURM_PATH_END__\n",
+            "trailing banner\n",
+        );
+        assert_eq!(
+            parse_login_shell_path_output(raw),
+            vec![
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/run/current-system/sw/bin"),
+                PathBuf::from("/usr/bin"),
+            ]
+        );
+
+        // Fish `string join ':' $PATH` appends a newline before `__THURM_PATH_END__`.
+        let fish_raw = "__THURM_PATH_START__/Users/me/.nix-profile/bin:/opt/homebrew/bin:/usr/bin\n__THURM_PATH_END__\n";
+        assert_eq!(
+            parse_login_shell_path_output(fish_raw),
+            vec![
+                PathBuf::from("/Users/me/.nix-profile/bin"),
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/usr/bin"),
+            ]
+        );
+
+        // Missing, incomplete, reversed, or empty markers return empty.
+        for bad in [
+            "",
+            "/usr/bin:/bin",
+            "__THURM_PATH_START__/usr/bin",
+            "/usr/bin__THURM_PATH_END__",
+            "__THURM_PATH_END__/usr/bin__THURM_PATH_START__",
+            "__THURM_PATH_START____THURM_PATH_END__",
+            "__THURM_PATH_START__\n__THURM_PATH_END__",
+        ] {
+            assert!(parse_login_shell_path_output(bad).is_empty(), "for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn minimal_gui_path_ordering_vs_terminal_path_ordering() {
+        let login = vec![
+            PathBuf::from("/Users/me/.nix-profile/bin"),
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/usr/bin"),
+        ];
+        let extra = vec![
+            PathBuf::from("/opt/homebrew/bin"),
+            PathBuf::from("/run/current-system/sw/bin"),
+            PathBuf::from("/nix/var/nix/profiles/default/bin"),
+        ];
+
+        // 1. Minimal GUI launchd PATH -> login + extra (including Nix) placed AHEAD of /usr/bin.
+        let launchd_inherited = vec![
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+            PathBuf::from("/usr/sbin"),
+            PathBuf::from("/sbin"),
+            PathBuf::from("/Library/Apple/usr/bin"),
+            PathBuf::from("/var/run/com.apple.security.cryptexd/codex.system/bootstrap/usr/bin"),
+            PathBuf::from("/System/Cryptexes/App/usr/bin"),
+        ];
+        assert!(is_minimal_gui_path(&launchd_inherited));
+        assert!(is_minimal_gui_path(&[]));
+
+        let gui_eff = build_effective_path_dirs(launchd_inherited, login.clone(), extra.clone());
+        assert_eq!(
+            gui_eff,
+            vec![
+                PathBuf::from("/Users/me/.nix-profile/bin"),
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/run/current-system/sw/bin"),
+                PathBuf::from("/nix/var/nix/profiles/default/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                PathBuf::from("/usr/sbin"),
+                PathBuf::from("/sbin"),
+                PathBuf::from("/Library/Apple/usr/bin"),
+                PathBuf::from("/var/run/com.apple.security.cryptexd/codex.system/bootstrap/usr/bin"),
+                PathBuf::from("/System/Cryptexes/App/usr/bin"),
+            ]
+        );
+
+        // Even when login shell fails under minimal launchd PATH, Nix/Homebrew extra dirs beat /usr/bin.
+        let fallback_eff = build_effective_path_dirs(
+            vec![PathBuf::from("/usr/bin"), PathBuf::from("/bin")],
+            Vec::new(),
+            extra.clone(),
+        );
+        assert_eq!(
+            fallback_eff,
+            vec![
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/run/current-system/sw/bin"),
+                PathBuf::from("/nix/var/nix/profiles/default/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+            ]
+        );
+
+        // 2. Non-minimal inherited PATH (e.g. nix develop or test temp dir) keeps inherited FIRST.
+        let dev_inherited = vec![
+            PathBuf::from("/nix/store/custom-git/bin"),
+            PathBuf::from("/usr/bin"),
+            PathBuf::from("/bin"),
+        ];
+        assert!(!is_minimal_gui_path(&dev_inherited));
+        let dev_eff = build_effective_path_dirs(dev_inherited, login, extra);
+        assert_eq!(
+            dev_eff,
+            vec![
+                PathBuf::from("/nix/store/custom-git/bin"),
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                PathBuf::from("/Users/me/.nix-profile/bin"),
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/run/current-system/sw/bin"),
+                PathBuf::from("/nix/var/nix/profiles/default/bin"),
+            ]
+        );
+    }
+
+    #[test]
+    fn extra_path_dirs_include_nix_and_local_bins() {
+        let extras = extra_path_dirs();
+        assert!(extras.contains(&PathBuf::from("/opt/homebrew/bin")));
+        assert!(extras.contains(&PathBuf::from("/usr/local/bin")));
+        assert!(extras.contains(&PathBuf::from("/run/current-system/sw/bin")));
+        assert!(extras.contains(&PathBuf::from("/nix/var/nix/profiles/default/bin")));
+        if let Some(home) = dirs::home_dir() {
+            assert!(extras.contains(&home.join(".nix-profile/bin")));
+            assert!(extras.contains(&home.join(".local/bin")));
+            assert!(extras.contains(&home.join(".npm-global/bin")));
+            assert!(extras.contains(&home.join(".bun/bin")));
+            assert!(extras.contains(&home.join(".cargo/bin")));
+        }
+    }
+
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "ios",
+            target_os = "watchos",
+            target_os = "tvos",
+            target_os = "visionos"
+        ))
+    ))]
+    #[test]
+    fn login_shell_validation_probe_timeout_and_which_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::time::{Duration, Instant};
+
+        let dir = std::env::temp_dir().join(format!("thurm-paths-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Reject relative, missing, NUL, control, and non-executable `$SHELL`.
+        assert!(desktop_login_shell::resolve_login_shell_from(Some(OsStr::new("zsh"))).is_none());
+        assert!(
+            desktop_login_shell::resolve_login_shell_from(Some(OsStr::new("bin/sh"))).is_none()
+        );
+        assert!(
+            desktop_login_shell::resolve_login_shell_from(Some(OsStr::new("/no/such/shell")))
+                .is_none()
+        );
+        assert!(
+            desktop_login_shell::resolve_login_shell_from(Some(OsStr::new("/bin/sh\n"))).is_none()
+        );
+
+        let nonexec = dir.join("nonexec-sh");
+        std::fs::write(&nonexec, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&nonexec, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(desktop_login_shell::resolve_login_shell_from(Some(nonexec.as_os_str())).is_none());
+        // `which` with slash must also require executable permission.
+        assert!(which(nonexec.to_str().unwrap()).is_none());
+
+        // Empty/unset `$SHELL` falls back to `/bin/zsh` (macOS) or `/bin/sh` (other Unix).
+        let fallback = desktop_login_shell::resolve_login_shell_from(None).unwrap();
+        assert_eq!(fallback, desktop_login_shell::default_login_shell());
+        assert_eq!(
+            desktop_login_shell::resolve_login_shell_from(Some(OsStr::new(""))).unwrap(),
+            desktop_login_shell::default_login_shell()
+        );
+
+        // Mock POSIX shell emitting noisy stdout around markers.
+        let mock_sh = dir.join("mock-sh");
+        std::fs::write(
+            &mock_sh,
+            "#!/bin/sh\necho 'noisy login banner'\nprintf '__THURM_PATH_START__/custom/nix/bin:/usr/bin__THURM_PATH_END__\\n'\necho 'trailing noise'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(which(mock_sh.to_str().unwrap()).is_some());
+        assert_eq!(
+            desktop_login_shell::probe_login_shell_path_with(&mock_sh, Duration::from_secs(2)),
+            vec![PathBuf::from("/custom/nix/bin"), PathBuf::from("/usr/bin")]
+        );
+
+        // Mock `fish` shell verifies `-l -c` uses fish `string join` script.
+        let mock_fish = dir.join("fish");
+        std::fs::write(
+            &mock_fish,
+            r#"#!/bin/sh
+if [ "$1" = "-l" ] && [ "$2" = "-c" ] && printf '%s' "$3" | grep -q "string join ':'"; then
+    printf '__THURM_PATH_START__/opt/homebrew/bin:/run/current-system/sw/bin\n__THURM_PATH_END__\n'
+    exit 0
+fi
+exit 1
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_fish, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            desktop_login_shell::probe_login_shell_path_with(&mock_fish, Duration::from_secs(2)),
+            vec![
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/run/current-system/sw/bin"),
+            ]
+        );
+
+        // Stalled shell is killed with SIGKILL and reaped within timeout without wedging.
+        let stalled_sh = dir.join("stalled-sh");
+        std::fs::write(&stalled_sh, "#!/bin/sh\ntrap '' TERM\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&stalled_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let start = Instant::now();
+        let stalled_res =
+            desktop_login_shell::probe_login_shell_path_with(&stalled_sh, Duration::from_millis(150));
+        let elapsed = start.elapsed();
+        assert!(stalled_res.is_empty());
+        assert!(elapsed < Duration::from_secs(1), "stalled probe took {elapsed:?}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "ios",
+            target_os = "watchos",
+            target_os = "tvos",
+            target_os = "visionos"
+        ))
+    ))]
+    #[test]
+    fn gui_minimal_path_and_terminal_path_resolution_in_subprocess() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const MODE_ENV: &str = "THURM_PATHS_SUBPROCESS_MODE";
+        const LOGIN_BIN_ENV: &str = "THURM_PATHS_LOGIN_BIN";
+        const CUSTOM_BIN_ENV: &str = "THURM_PATHS_CUSTOM_BIN";
+
+        if let Some(mode) = std::env::var_os(MODE_ENV) {
+            let login_bin = PathBuf::from(std::env::var_os(LOGIN_BIN_ENV).unwrap());
+            let custom_bin = PathBuf::from(std::env::var_os(CUSTOM_BIN_ENV).unwrap());
+            let home_nix_bin = dirs::home_dir().unwrap().join(".nix-profile/bin");
+
+            // Login-shell tool and ~/.nix-profile/bin tool are found via `which`.
+            assert_eq!(which("thurm-login-only"), Some(login_bin.join("thurm-login-only")));
+            assert_eq!(which("thurm-nix-only"), Some(home_nix_bin.join("thurm-nix-only")));
+
+            let path_env = resolved_path_env().expect("resolved_path_env");
+            let dirs: Vec<PathBuf> = std::env::split_paths(&path_env).collect();
+
+            if mode == "gui" {
+                // Under minimal launchd PATH (/usr/bin:/bin), login-shell & nix dirs precede /usr/bin.
+                assert_eq!(which("git"), Some(login_bin.join("git")));
+                assert_eq!(resolved_git(), login_bin.join("git"));
+                let login_pos = dirs.iter().position(|d| d == &login_bin).unwrap();
+                let nix_pos = dirs.iter().position(|d| d == &home_nix_bin).unwrap();
+                let usr_pos = dirs.iter().position(|d| d == Path::new("/usr/bin")).unwrap();
+                assert!(login_pos < usr_pos, "{dirs:?}");
+                assert!(nix_pos < usr_pos, "{dirs:?}");
+
+                let out = command_with_user_path("git")
+                    .arg("--version")
+                    .output()
+                    .unwrap();
+                assert!(out.status.success());
+                assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "mock-login-git");
+            } else {
+                // Non-minimal terminal/dev PATH keeps inherited custom dir FIRST.
+                assert_eq!(which("git"), Some(custom_bin.join("git")));
+                assert_eq!(resolved_git(), custom_bin.join("git"));
+                let custom_pos = dirs.iter().position(|d| d == &custom_bin).unwrap();
+                let login_pos = dirs.iter().position(|d| d == &login_bin).unwrap();
+                assert!(custom_pos < login_pos, "{dirs:?}");
+
+                let out = command_with_user_path("git")
+                    .arg("--version")
+                    .output()
+                    .unwrap();
+                assert!(out.status.success());
+                assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "mock-custom-git");
+            }
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!("thurm-paths-subproc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let nix_bin = home.join(".nix-profile/bin");
+        let login_bin = dir.join("login-bin");
+        let custom_bin = dir.join("custom-bin");
+        std::fs::create_dir_all(&nix_bin).unwrap();
+        std::fs::create_dir_all(&login_bin).unwrap();
+        std::fs::create_dir_all(&custom_bin).unwrap();
+
+        let write_exe = |path: &Path, body: &str| {
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        };
+
+        write_exe(&nix_bin.join("thurm-nix-only"), "#!/bin/sh\nexit 0\n");
+        write_exe(&login_bin.join("thurm-login-only"), "#!/bin/sh\nexit 0\n");
+        write_exe(&login_bin.join("git"), "#!/bin/sh\necho mock-login-git\n");
+        write_exe(&custom_bin.join("git"), "#!/bin/sh\necho mock-custom-git\n");
+
+        let fake_shell = dir.join("fake-zsh");
+        write_exe(
+            &fake_shell,
+            &format!(
+                "#!/bin/sh\nprintf '__THURM_PATH_START__%s:/usr/bin__THURM_PATH_END__\\n' '{}'\n",
+                login_bin.display()
+            ),
+        );
+
+        let exe = std::env::current_exe().unwrap();
+        let test_name = format!(
+            "{}::gui_minimal_path_and_terminal_path_resolution_in_subprocess",
+            module_path!().split_once("::").map_or("", |(_, rest)| rest)
+        );
+
+        for (mode, path_val) in [
+            ("gui", "/usr/bin:/bin".to_owned()),
+            ("terminal", format!("{}:/usr/bin:/bin", custom_bin.display())),
+        ] {
+            let out = Command::new(&exe)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(MODE_ENV, mode)
+                .env(LOGIN_BIN_ENV, &login_bin)
+                .env(CUSTOM_BIN_ENV, &custom_bin)
+                .env("HOME", &home)
+                .env("SHELL", &fake_shell)
+                .env("PATH", &path_val)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "mode={mode} failed:\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
