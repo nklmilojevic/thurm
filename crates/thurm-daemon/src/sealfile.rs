@@ -2563,10 +2563,8 @@ mod tests {
         );
 
         // Live external PID `.seal` is preserved during sweep; dead/legacy `.seal` is removed.
-        let mut live_child = std::process::Command::new("sleep")
-            .arg("60")
-            .spawn()
-            .unwrap();
+        let mut live_child =
+            crate::pty::spawn_locked(std::process::Command::new("sleep").arg("60")).unwrap();
         let live_other_name = format!("pid-{}-pane-9-1-deadbeef.seal", live_child.id());
         let live_other_path = dir.join(&live_other_name);
         std::fs::write(&live_other_path, b"owned-by-live-daemon").unwrap();

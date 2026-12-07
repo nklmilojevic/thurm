@@ -3,6 +3,8 @@
 //! input stay with their connection, and the layout the local daemon stores keeps the other
 //! daemon's panes.
 
+#![allow(clippy::disallowed_methods)] // a test process of its own: `thurmd`'s SPAWN_LOCK is not reachable
+
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::PathBuf;
 use std::process::{Child, Command};

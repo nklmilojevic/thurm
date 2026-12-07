@@ -7,6 +7,8 @@
 //! prose), then asks for the cursor position: the daemon answers only after parsing every
 //! byte before the query, so "done" is when the daemon has caught up. Needs /bin/zsh.
 
+#![allow(clippy::disallowed_methods)] // a test process of its own: `thurmd`'s SPAWN_LOCK is not reachable
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Arc;

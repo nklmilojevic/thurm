@@ -1,0 +1,5 @@
+disallowed-methods = [
+    { path = "std::process::Command::spawn", reason = "start processes with pty::spawn_locked so no child inherits a socket mid-bind (macOS sets FIOCLEX after socket())" },
+    { path = "std::process::Command::output", reason = "use pty::output_locked, which starts the process under SPAWN_LOCK" },
+    { path = "std::process::Command::status", reason = "use pty::status_locked, which starts the process under SPAWN_LOCK" },
+]

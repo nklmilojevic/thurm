@@ -1,5 +1,7 @@
 //! End-to-end security & policy tests against the real `thurmd` daemon.
 
+#![allow(clippy::disallowed_methods)] // a test process of its own: `thurmd`'s SPAWN_LOCK is not reachable
+
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

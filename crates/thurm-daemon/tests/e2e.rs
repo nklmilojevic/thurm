@@ -1,5 +1,7 @@
 //! End-to-end: run the real daemon with real PTYs and drive it through the client library.
 
+#![allow(clippy::disallowed_methods)] // a test process of its own: `thurmd`'s SPAWN_LOCK is not reachable
+
 #[path = "e2e/path_search.rs"]
 mod path_search;
 

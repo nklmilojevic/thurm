@@ -1825,13 +1825,14 @@ mod tests {
 
         let apple_git = Path::new("/usr/bin/git");
         if apple_git.is_file()
-            && Command::new(apple_git)
-                .arg("--version")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .is_ok_and(|s| s.success())
+            && crate::pty::status_locked(
+                Command::new(apple_git)
+                    .arg("--version")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null()),
+            )
+            .is_ok_and(|s| s.success())
         {
             if repo_has_unsafe_filters_with_git(apple_git.as_os_str(), repo.to_str().unwrap()) {
                 let diag = run_git_bounded_with_git_and_env(
