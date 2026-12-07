@@ -740,7 +740,7 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
         updateToolbarState()
     }
 
-    @objc private func toggleConsolePopover() {
+    @objc func toggleConsolePopover() {
         onFocusRequested?()
         if let pop = telemetryPopover, pop.isShown {
             pop.close()
@@ -800,6 +800,12 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
                 in: Self.inspectorWorld
             ) { _ in }
         }
+    }
+
+    func focusAddressBar() {
+        guard !isClosed else { return }
+        view.window?.makeFirstResponder(addressField)
+        addressField.selectText(nil)
     }
 
     @objc private func selectPairedPaneAction() {

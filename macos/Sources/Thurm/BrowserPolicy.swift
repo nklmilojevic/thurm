@@ -3,28 +3,7 @@ import Darwin
 import Foundation
 import WebKit
 
-/// Mirrors `LayoutNode::Browser` in `crates/thurm-proto/src/layout.rs`.
-struct BrowserSurfaceSpec: Codable, Equatable, Hashable, Sendable {
-    var id: String
-    var url: String
-    var title: String?
-    var host: HostId?
-    var pane: UInt64?
-
-    init(id: String, url: String, title: String? = nil, host: HostId? = nil, pane: UInt64? = nil) {
-        self.id = id
-        self.url = url
-        self.title = title
-        self.host = host
-        self.pane = pane
-    }
-
-    var effectiveHost: HostId { host ?? localHost }
-
-    var pairedPaneKey: PaneKey? {
-        pane.map { PaneKey(effectiveHost, $0) }
-    }
-}
+// `BrowserSurfaceSpec` lives in `Models.swift` (shared with `thurm-ios` / `LayoutNode.browser`).
 
 /// Placement options when opening a browser preview surface via `browser.open`.
 struct BrowserPlacement: Codable, Equatable, Sendable {

@@ -146,17 +146,21 @@ final class TabItem {
     }
 
     convenience init(root: SplitNode, focused: PaneKey, zoomed: PaneKey?,
-                     floating: [FloatingPane] = [], floatingHidden: Bool = false,
-                     title: String? = nil) {
+                     floating: [FloatingPane] = [], floatingBrowsers: [FloatingBrowser] = [],
+                     floatingHidden: Bool = false, focusedBrowser: String? = nil,
+                     zoomedBrowser: String? = nil, title: String? = nil) {
         let view = TabContentView(root: root, focused: focused, zoomed: zoomed,
-                                  floating: floating, floatingHidden: floatingHidden)
+                                  floating: floating, floatingBrowsers: floatingBrowsers,
+                                  floatingHidden: floatingHidden, focusedBrowser: focusedBrowser,
+                                  zoomedBrowser: zoomedBrowser)
         self.init(content: view, title: title)
     }
 
     convenience init(layout tab: TabLayout) {
         self.init(root: SplitNode(layout: tab.root), focused: tab.focusedKey, zoomed: tab.zoomedKey,
-                  floating: tab.floating ?? [], floatingHidden: tab.floatingHidden ?? false,
-                  title: tab.title)
+                  floating: tab.floating ?? [], floatingBrowsers: tab.floatingBrowsers ?? [],
+                  floatingHidden: tab.floatingHidden ?? false, focusedBrowser: tab.focusedBrowser,
+                  zoomedBrowser: tab.zoomedBrowser, title: tab.title)
         adopt(tab)
     }
 
@@ -178,8 +182,13 @@ final class TabItem {
     }
 
     func displayTitle(panes: [PaneKey: PaneInfo] = SessionManager.shared.panes) -> String {
-        let info = panes[focusedPane]
-        let base = titleOverride ?? info?.displayTitle ?? "Thurm"
+        let base: String = {
+            if let titleOverride { return titleOverride }
+            if content.focusedSurface.isBrowser {
+                return MinimizedCardChip.title(for: content.focusedSurface)
+            }
+            return panes[focusedPane]?.displayTitle ?? "Thurm"
+        }()
         return host == localHost ? base : "\(host) · \(base)"
     }
 
@@ -329,13 +338,27 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         content.frame = rect
         if quick { window.contentView = content }
         applyTabStyle()
-        window.initialFirstResponder = content.focusedView
+        window.initialFirstResponder = content.activeResponder(for: content.focusedSurface) ?? content.focusedView
         // The safe area changes when the tab bar appears or on full screen.
         let controller = self
         layoutObservation = window.observe(\.contentLayoutRect) { [weak controller] _, _ in
             let target = controller
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { target?.content.needsLayout = true }
+            }
+        }
+        responderObservation = window.observe(\.firstResponder, options: [.new]) { [weak controller] win, _ in
+            MainActor.assumeIsolated {
+                guard let controller,
+                      let responderView = win.firstResponder as? NSView else { return }
+                for (id, browserCtrl) in controller.content.browserControllers {
+                    if responderView.isDescendant(of: browserCtrl.view) {
+                        if controller.content.focusedSurface != .browser(id) {
+                            controller.content.setFocusedSurface(.browser(id))
+                        }
+                        break
+                    }
+                }
             }
         }
         cursorEffectRouter.onPipelineAvailabilityChanged = { [weak self] in
@@ -347,13 +370,17 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     convenience init(root: SplitNode, focused: PaneKey, zoomed: PaneKey?, floating: [FloatingPane] = [],
-                     floatingHidden: Bool = false, title: String?, contentSize: NSSize, quick: Bool = false) {
+                     floatingBrowsers: [FloatingBrowser] = [], floatingHidden: Bool = false,
+                     focusedBrowser: String? = nil, zoomedBrowser: String? = nil,
+                     title: String?, contentSize: NSSize, quick: Bool = false) {
         let tab = TabItem(root: root, focused: focused, zoomed: zoomed, floating: floating,
-                          floatingHidden: floatingHidden, title: title)
+                          floatingBrowsers: floatingBrowsers, floatingHidden: floatingHidden,
+                          focusedBrowser: focusedBrowser, zoomedBrowser: zoomedBrowser, title: title)
         self.init(tabs: [tab], selectedIndex: 0, contentSize: contentSize, quick: quick)
     }
 
     private var layoutObservation: NSKeyValueObservation?
+    private var responderObservation: NSKeyValueObservation?
     lazy var keySequenceController = KeySequenceController(windowController: self)
     let cursorEffectRouter = CursorEffectRouter()
     private var _cursorEffectOverlay: CursorEffectOverlayView?
@@ -590,6 +617,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         guard let index = tabs.firstIndex(where: { $0 === tab }) else { return false }
         if tabs.count == 1 { return true }
         let wasSelected = index == selectedTabIndex
+        let removedBrowsers = detach ? tab.content.browserIds : []
         tabs.remove(at: index)
         tab.windowController = nil
         tab.content.controller = nil
@@ -597,6 +625,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         if detach {
             tab.isClosed = true
             tab.content.detachAll()
+            SessionManager.shared.pruneClosedBrowsers(removedBrowsers)
         }
         if index < selectedTabIndex {
             selectedTabIndex -= 1
@@ -611,7 +640,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             tabSplit?.setContent(next.content)
             cursorEffectRouter.resetForTabSwitch()
             syncCursorEffectOverlay()
-            if let window, let responder = next.content.activeResponder(for: next.content.focusedPane),
+            if let window, let responder = next.content.activeResponder(for: next.content.focusedSurface),
                !((window.firstResponder as? NSView)?.isDescendant(of: next.content) ?? false) {
                 window.makeFirstResponder(responder)
             }
@@ -961,7 +990,13 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         let panes = SessionManager.shared.panes
         let config = SessionManager.shared.config
         let info = panes[content.focusedPane]
-        let base = titleOverride ?? info?.displayTitle ?? "Thurm"
+        let base: String = {
+            if let titleOverride { return titleOverride }
+            if content.focusedSurface.isBrowser {
+                return MinimizedCardChip.title(for: content.focusedSurface)
+            }
+            return info?.displayTitle ?? "Thurm"
+        }()
 
         let (status, agentName, detail) = Self.tabAgentSummary(panes: content.paneIds, info: panes, config: config)
         var prefix = ""
@@ -1094,7 +1129,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         // A tab AppKit brings forward (the neighbour of one that closed) keeps the responder
         // it was left with: its sidebar, clicked to switch away, or none if never shown.
         // The terminal takes it back; the find bar's field, inside `content`, keeps it.
-        if let window, let responder = content.activeResponder(for: content.focusedPane),
+        if let window, let responder = content.activeResponder(for: content.focusedSurface),
            !((window.firstResponder as? NSView)?.isDescendant(of: content) ?? false) {
             window.makeFirstResponder(responder)
         }
@@ -1145,21 +1180,30 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc func closePane(_ sender: Any?) {
-        SessionManager.shared.userClosePane(content.focusedPane)
+        switch content.focusedSurface {
+        case .pane(let pane):
+            SessionManager.shared.userClosePane(pane)
+        case .browser(let id):
+            SessionManager.shared.userCloseBrowser(id)
+        }
     }
 
     @objc func copyPaneID(_ sender: Any?) {
-        PasteboardCache.shared.writeString(focusedPane.copyText)
+        if case .browser(let id) = content.focusedSurface {
+            PasteboardCache.shared.writeString(id)
+        } else {
+            PasteboardCache.shared.writeString(focusedPane.copyText)
+        }
     }
 
     @objc func toggleZoom(_ sender: Any?) {
         content.toggleZoom()
     }
 
-    /// Floats the focused pane above the splits, or docks it back.
+    /// Floats the focused surface above the splits, or docks it back.
     @objc func toggleFloat(_ sender: Any?) {
-        let pane = content.focusedPane
-        if !content.setFloating(pane, nil) {
+        let surface = content.focusedSurface
+        if !content.setFloatingSurface(surface, nil) {
             content.focusedView?.showToast("The only pane of the splits can't float")
         }
     }
@@ -1181,13 +1225,13 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     @objc func movePaneToEdge(_ sender: Any?) {
         guard let tag = (sender as? NSMenuItem)?.tag, Self.edgeMoves.indices.contains(tag) else { return }
-        let pane = content.focusedPane
-        content.moveToEdge(pane, Self.edgeMoves[tag].edge)
-        content.focus(pane)
+        let surface = content.focusedSurface
+        content.moveSurfaceToEdge(surface, Self.edgeMoves[tag].edge)
+        content.focusSurface(surface)
     }
 
     @objc func minimizeFloatingPane(_ sender: Any?) {
-        content.setMinimized(content.focusedPane, true)
+        content.setMinimizedSurface(content.focusedSurface, true)
     }
 
     @objc func newFloatingPane(_ sender: Any?) {
@@ -1195,7 +1239,12 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     @objc func moveFloatingPaneToNewTab(_ sender: Any?) {
-        SessionManager.shared.moveCardToNewTab(content.focusedPane, from: selectedTab)
+        SessionManager.shared.moveSurfaceCardToNewTab(content.focusedSurface, from: selectedTab)
+    }
+
+    @objc func pickBrowserElement(_ sender: Any?) {
+        guard let ctrl = content.focusedBrowserController ?? content.browserControllers.values.first else { return }
+        ctrl.setPickElementMode(!ctrl.isPickingElement)
     }
 
     @objc func toggleAgentWall(_ sender: Any?) {
@@ -1380,11 +1429,15 @@ extension TerminalWindowController: NSMenuItemValidation {
             menuItem.title = tv.isInCopyMode ? "Exit Copy Mode" : "Enter Copy Mode"
             return !tv.isDetached && !tv.isOffline
         case #selector(togglePaneChat(_:)):
+            guard !content.focusedSurface.isBrowser else {
+                menuItem.title = "Show Agent Chat"
+                return false
+            }
             let pane = content.focusedPane
             menuItem.title = content.isChatActive(pane) ? "Show Terminal" : "Show Agent Chat"
             return !isQuick && content.canToggleChat(pane)
         case #selector(toggleFloat(_:)):
-            let floats = content.isFloating(content.focusedPane)
+            let floats = content.isFloatingSurface(content.focusedSurface)
             menuItem.title = floats ? "Dock Pane" : "Float Pane"
             return floats || !isQuick
         case #selector(toggleFloatingPanes(_:)):
@@ -1405,11 +1458,15 @@ extension TerminalWindowController: NSMenuItemValidation {
         case #selector(moveTabToNewWindow(_:)), #selector(moveTabToNewWorkspace(_:)):
             return !isQuick && SessionManager.shared.canTearOffTab(selectedTab)
         case #selector(movePaneToEdge(_:)):
-            return content.isFloating(content.focusedPane) || content.canMoveSplit(content.focusedPane)
+            return content.isFloatingSurface(content.focusedSurface) || content.canMoveSplitSurface(content.focusedSurface)
         case #selector(minimizeFloatingPane(_:)):
-            return content.isFloating(content.focusedPane)
+            return content.isFloatingSurface(content.focusedSurface)
         case #selector(moveFloatingPaneToNewTab(_:)):
-            return SessionManager.shared.canMoveCards(selectedTab) && content.isFloating(content.focusedPane)
+            return SessionManager.shared.canMoveCards(selectedTab) && content.isFloatingSurface(content.focusedSurface)
+        case #selector(pickBrowserElement(_:)):
+            let ctrl = content.focusedBrowserController ?? content.browserControllers.values.first
+            menuItem.title = (ctrl?.isPickingElement == true) ? "Stop Picking Element" : "Pick Browser Element"
+            return !isQuick && ctrl != nil
         default:
             return true
         }

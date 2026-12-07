@@ -450,6 +450,20 @@ final class BrowserManager {
         ctrl.load(logicalURL: spec.url, host: spec.effectiveHost)
     }
 
+    @discardableResult
+    func openPreview(url rawURL: String, host: HostId, pane: UInt64?, placement: BrowserPlacement) -> BrowserSurfaceSpec? {
+        guard let validURL = BrowserURLPolicy.validateWebURLString(rawURL) else { return nil }
+        let spec = BrowserSurfaceSpec(
+            id: allocateAutoID(),
+            url: validURL,
+            title: nil,
+            host: host == localHost ? nil : host,
+            pane: pane
+        )
+        openOrReuseSurface(spec: spec, placement: placement)
+        return spec
+    }
+
     private func handleNavigate(
         params: [String: Any],
         sourceHost: HostId,

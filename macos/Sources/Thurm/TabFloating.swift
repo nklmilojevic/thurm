@@ -14,7 +14,7 @@ extension SessionManager {
 
     func canFloat(_ src: TabItem, into dst: TabItem) -> Bool {
         guard let dstController = dst.windowController, let srcController = src.windowController else { return false }
-        return src !== dst && canMoveCards(src) && canMoveCards(dst) && src.content.root.panes.count == 1
+        return src !== dst && canMoveCards(src) && canMoveCards(dst) && src.content.root.surfaces.count == 1
             && src.content.host == dst.content.host
             && windowTabs(of: dstController).contains { $0 === src }
             && (srcController === dstController || group(of: dstController).contains { $0 === srcController })
@@ -35,13 +35,21 @@ extension SessionManager {
     }
 
     func floatTab(_ src: TabItem, into dst: TabItem, at point: CGPoint? = nil) {
-        guard canFloat(src, into: dst), let pane = src.content.root.panes.first,
+        guard canFloat(src, into: dst), let topSurface = src.content.root.surfaces.first,
               let srcController = src.windowController, let dstController = dst.windowController else { return }
         let frame = point.map { dst.content.centeredCardFrame(at: $0) }
             ?? FloatingGeometry.defaultFraction(index: dst.content.floating.count)
-        let cards = src.content.floating.map(\.saved) + [FloatingCard(pane: pane, frame: frame).saved]
-        for card in cards { src.content.remove(pane: card.pane) }
-        dst.content.addFloating(cards, hidden: false)
+        let topCard: FloatingCard
+        switch topSurface {
+        case .pane(let pane):
+            topCard = FloatingCard(pane: pane, frame: frame)
+        case .browser(let bid):
+            guard let spec = src.content.root.browsers.first(where: { $0.id == bid }) ?? BrowserManager.shared.specs[bid] else { return }
+            topCard = FloatingCard(browser: spec, frame: frame)
+        }
+        let cards = src.content.floating + [topCard]
+        for card in cards { src.content.removeSurface(card.surfaceKey, teardownBrowser: false) }
+        dst.content.addFloatingCards(cards, hidden: false)
         if srcController === dstController && srcController.usesSingleWindowTabs {
             _ = srcController.removeTab(src, detach: true)
             dstController.selectTab(dst, focus: false)
@@ -50,7 +58,7 @@ extension SessionManager {
             srcController.window?.close()
         }
         dstController.window?.makeKeyAndOrderFront(nil)
-        dst.content.focus(pane)
+        dst.content.focusSurface(topSurface)
         dstController.updateTitle()
         focusChanged()
         scheduleLayoutSave()
@@ -58,6 +66,41 @@ extension SessionManager {
 
     func floatTab(_ src: TerminalWindowController, into c: TerminalWindowController, at point: CGPoint? = nil) {
         floatTab(src.selectedTab, into: c.selectedTab, at: point)
+    }
+
+    func moveSurfaceCardToNewTab(_ surface: SurfaceKey, from tab: TabItem, next: TabGap? = nil) {
+        switch surface {
+        case .pane(let pane):
+            moveCardToNewTab(pane, from: tab, next: next)
+        case .browser(let bid):
+            guard canMoveCards(tab), tab.content.isFloatingSurface(surface),
+                  let c = tab.windowController,
+                  let spec = tab.content.floating.compactMap(\.browserSpec).first(where: { $0.id == bid })
+                    ?? BrowserManager.shared.specs[bid] else { return }
+            tab.content.removeSurface(surface, teardownBrowser: false)
+            if tab.isSelected { c.updateTitle() } else { refreshSidebars() }
+            let anchor = next?.tab ?? tab
+            let after = next?.after ?? true
+            if c.usesSingleWindowTabs && group(of: c).count == 1 {
+                let newItem = TabItem(root: .browser(spec), focused: .local(0), zoomed: nil, focusedBrowser: bid)
+                let anchorIdx = c.tabs.firstIndex { $0 === anchor } ?? c.selectedTabIndex
+                let insertAt = after ? anchorIdx + 1 : anchorIdx
+                c.insertTab(newItem, at: insertAt, select: true)
+                c.window?.makeKeyAndOrderFront(nil)
+                newItem.content.focusSurface(surface)
+                focusChanged()
+                scheduleLayoutSave()
+                return
+            }
+            let targetController = anchor.windowController ?? c
+            let nextController = makeController(root: .browser(spec), focused: .local(0), zoomed: nil,
+                                                title: nil, frame: nil, focusedBrowser: bid)
+            attachAsTab(nextController, to: targetController, ordered: after ? .above : .below)
+            nextController.window?.makeKeyAndOrderFront(nil)
+            nextController.content.focusSurface(surface)
+            focusChanged()
+            scheduleLayoutSave()
+        }
     }
 
     func moveCardToNewTab(_ pane: PaneKey, from tab: TabItem, next: TabGap? = nil) {

@@ -581,6 +581,10 @@ enum MainMenu {
         menu.addItem(item("Split Right", #selector(TerminalWindowController.splitRight(_:)), "d", name: "split_right"))
         menu.addItem(item("Split Down", #selector(TerminalWindowController.splitDown(_:)), "d", [.command, .shift],
                           name: "split_down"))
+        menu.addItem(item("New Browser Preview…", #selector(AppDelegate.newBrowserPreview(_:)), "b",
+                          [.command, .shift], name: "new_browser"))
+        menu.addItem(item("Pick Browser Element", #selector(TerminalWindowController.pickBrowserElement(_:)),
+                          name: "browser_pick_element"))
         menu.addItem(item("Copy Pane ID", #selector(TerminalWindowController.copyPaneID(_:)), name: "copy_pane_id"))
         menu.addItem(.separator())
         menu.addItem(item("Command Palette…", #selector(AppDelegate.showCommandPalette(_:)), "p", [.command, .shift],
