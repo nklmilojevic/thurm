@@ -71,18 +71,30 @@ final class Workspace {
         guard let old = cachedTabTeardown.take() else { return }
         if Thread.isMainThread {
             MainActor.assumeIsolated {
+                var removedBrowsers: [String] = []
                 for tab in old {
+                    removedBrowsers.append(contentsOf: tab.content.browserIds)
                     tab.content.detachAll()
                     tab.isClosed = true
+                }
+                if !removedBrowsers.isEmpty {
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            SessionManager.shared.pruneClosedBrowsers(removedBrowsers)
+                        }
+                    }
                 }
             }
         } else {
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
+                    var removedBrowsers: [String] = []
                     for tab in old {
+                        removedBrowsers.append(contentsOf: tab.content.browserIds)
                         tab.content.detachAll()
                         tab.isClosed = true
                     }
+                    SessionManager.shared.pruneClosedBrowsers(removedBrowsers)
                 }
             }
         }
@@ -230,6 +242,7 @@ final class Workspace {
         if let cached = cachedTabs, cached.count == hiddenTabs.count {
             let selectedTab = cached.indices.contains(hiddenSelectedTab) ? cached[hiddenSelectedTab] : nil
             var remaining: [TabItem] = []
+            var removedBrowsers: [String] = []
             var removedBeforeSelected = 0
             var changed = false
             for (index, tab) in cached.enumerated() {
@@ -242,6 +255,7 @@ final class Workspace {
                     for id in toRemove { empty = tab.content.remove(pane: id) }
                     if empty {
                         if index < hiddenSelectedTab { removedBeforeSelected += 1 }
+                        removedBrowsers.append(contentsOf: tab.content.browserIds)
                         tab.content.detachAll()
                         tab.isClosed = true
                     } else {
@@ -261,6 +275,7 @@ final class Workspace {
                     hiddenSelectedTab = min(max(0, hiddenSelectedTab - removedBeforeSelected), remaining.count - 1)
                 }
                 syncingHiddenTabs = false
+                SessionManager.shared.pruneClosedBrowsers(removedBrowsers)
             }
         } else {
             let removedBeforeSelected = hiddenTabs.prefix(hiddenSelectedTab).filter {
@@ -280,10 +295,13 @@ final class Workspace {
     func invalidateCachedTabs() {
         guard let old = cachedTabs else { return }
         cachedTabs = nil
+        var removedBrowsers: [String] = []
         for tab in old {
+            removedBrowsers.append(contentsOf: tab.content.browserIds)
             tab.content.detachAll()
             tab.isClosed = true
         }
+        SessionManager.shared.pruneClosedBrowsers(removedBrowsers)
     }
 }
 
@@ -670,15 +688,19 @@ extension SessionManager {
                 previousWorkspace.parkTabs(oldTabs, selected: oldSelected)
             } else {
                 let keptIDs = Set(targetTabs.map(ObjectIdentifier.init))
+                var removedBrowsers: [String] = []
                 for tab in oldTabs where !keptIDs.contains(ObjectIdentifier(tab)) {
+                    removedBrowsers.append(contentsOf: tab.content.browserIds)
                     tab.content.detachAll()
                     tab.isClosed = true
                 }
+                pruneClosedBrowsers(removedBrowsers)
             }
             prewarmWorkspaceTabs(targetTabs, excluding: c.selectedTab)
             c.window?.makeKeyAndOrderFront(nil)
             c.sidebar?.reload()
-            if let window = c.window, let view = c.content.focusedView,
+            if let window = c.window,
+               let view = c.content.activeResponder(for: c.content.focusedSurface) ?? c.content.focusedView,
                !((window.firstResponder as? NSView)?.isDescendant(of: c.content) ?? false) {
                 window.makeFirstResponder(view)
             }
@@ -715,7 +737,8 @@ extension SessionManager {
             for tab in target.hiddenTabs {
                 let t = makeController(root: SplitNode(layout: tab.root), focused: tab.focusedKey, zoomed: tab.zoomedKey,
                                        title: tab.title, frame: nil, floating: tab.floating,
-                                       floatingHidden: tab.floatingHidden)
+                                       floatingBrowsers: tab.floatingBrowsers, floatingHidden: tab.floatingHidden,
+                                       focusedBrowser: tab.focusedBrowser, zoomedBrowser: tab.zoomedBrowser)
                 t.adopt(tab)
                 add(t)
             }
@@ -1370,7 +1393,8 @@ extension SessionManager {
             for tab in ws.hiddenTabs {
                 let c = makeController(root: SplitNode(layout: tab.root), focused: tab.focusedKey, zoomed: tab.zoomedKey,
                                        title: tab.title, frame: frame, floating: tab.floating,
-                                       floatingHidden: tab.floatingHidden)
+                                       floatingBrowsers: tab.floatingBrowsers, floatingHidden: tab.floatingHidden,
+                                       focusedBrowser: tab.focusedBrowser, zoomedBrowser: tab.zoomedBrowser)
                 c.workspaceID = ws.id
                 c.adopt(tab)
                 if let prev = previous { attachAsTab(c, to: prev) } else { showAsNewWindow(c, frame: frame) }
@@ -1474,7 +1498,10 @@ extension SessionManager {
         let shownIn = controllerShowing(ws)
         let ids = shownIn.map { windowTabs(of: $0).flatMap { $0.content.paneIds } }
             ?? ws.hiddenTabs.flatMap { $0.panes }
+        let closingBrowsers = shownIn.map { windowTabs(of: $0).flatMap { $0.content.browserIds } }
+            ?? ws.hiddenTabs.flatMap { $0.allBrowsers.map(\.id) }
         for id in ids { sendClosePane(id) }
+        ws.hiddenTabs.removeAll()
         ws.invalidateCachedTabs()
         workspaces.removeAll { $0 === ws }
         if let c = shownIn {
@@ -1495,6 +1522,7 @@ extension SessionManager {
                 }
             }
         }
+        pruneClosedBrowsers(closingBrowsers)
         refreshSidebars()
         scheduleLayoutSave()
     }

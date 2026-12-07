@@ -609,11 +609,7 @@ extension SessionManager {
             }
             controller.setTodoInspector(open: open, list: list, host: list != nil ? daemon : nil)
         case "BrowserOpen", "BrowserNavigate", "BrowserClose":
-            var payload = d
-            if payload["host"] == nil, daemon != localHost {
-                payload["host"] = daemon
-            }
-            BrowserManager.shared.handleUiCommand(v.name, payload: payload)
+            BrowserManager.shared.handleUiCommand(v.name, payload: d, sourceHost: daemon)
         default:
             tlog("unknown UI command \(v.name)")
         }

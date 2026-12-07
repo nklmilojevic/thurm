@@ -448,7 +448,7 @@ final class TabContentView: NSView {
             set(pinnedOutputViews[card.id], 25_000 + i)
         }
         set(minimizedBar, 40_000)
-        for chip in placedChips.values { set(chip, 40_001) }
+        for chip in placedSurfaceChips.values { set(chip, 40_001) }
         if let overlay = controller?.cursorEffectOverlayIfLoaded, overlay.superview === self {
             set(overlay, 49_000)
         }
@@ -1769,8 +1769,8 @@ final class TabContentView: NSView {
             view.updateCopyModeOverlay()
         }
         minimizedBar.refresh()
-        placedChips.values.forEach { $0.refresh() }
-        if !minimizedBar.isHidden || !placedChips.isEmpty { layoutBottomRight(in: paneArea) }
+        placedSurfaceChips.values.forEach { $0.refresh() }
+        if !minimizedBar.isHidden || !placedSurfaceChips.isEmpty { layoutBottomRight(in: paneArea) }
         if showsHeaders { updateBackdrop() }
     }
 
@@ -1781,7 +1781,7 @@ final class TabContentView: NSView {
         }
         for badge in noticeBadges { badge.applyTheme() }
         minimizedBar.refresh()
-        placedChips.values.forEach { $0.refresh() }
+        placedSurfaceChips.values.forEach { $0.refresh() }
         findBar?.applyTheme()
         pinnedOutputViews.values.forEach { $0.applyTheme() }
         views.values.forEach {
