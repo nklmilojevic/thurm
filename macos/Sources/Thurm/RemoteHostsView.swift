@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// Settings › Remotes: Remote Hosts card with below-card "Add Host…" pill.
+/// Settings › Remotes: Remote Hosts card with integrated "Add Host…" action.
 @MainActor
 struct RemoteHostRows: View {
     let item: SettingItem
@@ -11,6 +11,7 @@ struct RemoteHostRows: View {
 
     private var hosts: [RemoteHostEntry] { RemoteHostEntry.entries(item.value) }
     private var readOnly: Bool { store.doc?.configReadOnly == true }
+    private var showReadOnlyNote: Bool { readOnly && !item.isOverridden }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -24,9 +25,10 @@ struct RemoteHostRows: View {
                 }
                 if hosts.isEmpty {
                     HStack(spacing: 12) {
-                        Text("No remote hosts configured yet. Add Host\u{2026} connects over SSH or Tailscale.")
+                        Text("No remote hosts configured yet. Connect over SSH or Tailscale.")
                             .font(.system(size: 13))
                             .foregroundStyle(theme.secondaryText)
+                            .fixedSize(horizontal: false, vertical: true)
                         Spacer(minLength: 8)
                         if !store.query.isEmpty {
                             Button {
@@ -38,15 +40,25 @@ struct RemoteHostRows: View {
                             .buttonStyle(.plain)
                             .help("Show in \(store.doc?.label(ofSection: item.section) ?? item.section)")
                         }
+                        if !showReadOnlyNote {
+                            Button("Add Host\u{2026}") { remotes.sheet = .add }
+                                .buttonStyle(ThemedPillButtonStyle(variant: .secondary))
+                        }
                     }
                     .padding(.horizontal, 14)
                     .padding(.vertical, 12)
-                    .frame(minHeight: 40, alignment: .leading)
+                    .frame(minHeight: 44, alignment: .leading)
                     .contentShape(Rectangle())
                     .onTapGesture {
                         if !store.query.isEmpty {
                             store.selectSearchResult(item)
                         }
+                    }
+
+                    if showReadOnlyNote {
+                        ThemedHairline()
+                            .padding(.leading, 14)
+                        cardFooterRow
                     }
                 } else {
                     ForEach(Array(hosts.enumerated()), id: \.element.id) { index, host in
@@ -64,20 +76,13 @@ struct RemoteHostRows: View {
                                 }
                             }
                     }
+
+                    ThemedHairline()
+                        .padding(.leading, 14)
+                    cardFooterRow
                 }
             }
             .settingSpotlight(isSpotlit: store.spotlightKey == item.key, theme: theme)
-
-            HStack(spacing: 12) {
-                if readOnly && !item.isOverridden {
-                    Text("config.toml is managed by another tool; added hosts are saved to settings.toml.")
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(theme.secondaryText)
-                }
-                Spacer()
-                Button("Add Host\u{2026}") { remotes.sheet = .add }
-                    .buttonStyle(ThemedPillButtonStyle(variant: .secondary))
-            }
 
             if !remotes.pendingHostBookAdoptions.isEmpty {
                 SyncedHostAdoptionSection(
@@ -92,6 +97,22 @@ struct RemoteHostRows: View {
                 remotes.refreshHostBook(syncFromConfig: false)
             }
         }
+    }
+
+    private var cardFooterRow: some View {
+        HStack(spacing: 12) {
+            if showReadOnlyNote {
+                Text("config.toml is managed by another tool; added hosts are saved to settings.toml.")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(theme.secondaryText)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: 8)
+            Button("Add Host\u{2026}") { remotes.sheet = .add }
+                .buttonStyle(ThemedPillButtonStyle(variant: .secondary))
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
     }
 }
 
@@ -285,7 +306,7 @@ struct ConnectOtherDevicesCard: View {
             SettingsCard {
                 HStack(alignment: .center, spacing: 0) {
                     VStack(spacing: 8) {
-                        Image(systemName: "iphone.and.ipad")
+                        Image(systemName: "ipad.and.iphone")
                             .font(.system(size: 24, weight: .regular))
                             .foregroundStyle(theme.secondaryText)
                             .frame(height: 28)
@@ -296,7 +317,7 @@ struct ConnectOtherDevicesCard: View {
                             .font(.system(size: 11.5))
                             .foregroundStyle(theme.secondaryText)
                             .multilineTextAlignment(.center)
-                            .lineLimit(2)
+                            .fixedSize(horizontal: false, vertical: true)
                         Button("Pair iPhone\u{2026}") {
                             remotes.sheet = .pairPhone
                         }
@@ -349,13 +370,13 @@ struct ConnectOtherDevicesCard: View {
                 .font(.system(size: 11.5))
                 .foregroundStyle(theme.secondaryText)
                 .multilineTextAlignment(.center)
-                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
         } else {
             Text("Serve or reach daemons over SSH & Tailscale.")
                 .font(.system(size: 11.5))
                 .foregroundStyle(theme.secondaryText)
                 .multilineTextAlignment(.center)
-                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 

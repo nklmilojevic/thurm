@@ -415,4 +415,128 @@ final class PaneHeaderBadgesTests: XCTestCase {
         header.clickTodoBadgeForTesting()
         XCTAssertFalse(wc.isInspectorOpen)
     }
+
+    func testPluginBadgesNeverOverlapTodoOrDiffButtonsAcrossSplitWidths() throws {
+        let prevPanes = SessionManager.shared.panes
+        let prevConfig = SessionManager.shared.config
+        defer {
+            TodoStore.shared.clearHost(testHost)
+            SessionManager.shared.panes = prevPanes
+            SessionManager.shared.config = prevConfig
+        }
+
+        let pane = PaneKey(testHost, 105)
+        SessionManager.shared.panes[pane] = makePaneInfo(
+            host: testHost,
+            id: 105,
+            git: GitInfo(root: "/tmp/repo", branch: "feat/polish", added: 12, removed: 3)
+        )
+        TodoStore.shared.applyUpdatedList(
+            makeTodoList(paneID: 105, done: 1, active: 1, pending: 1, activeText: "Verify layout"),
+            host: testHost
+        )
+
+        let store = PluginWidgetStore()
+        store.applySnapshot(
+            PluginWidgetsSnapshot(
+                badges: [
+                    PluginBadgeInfo(
+                        plugin: "plugin:workspace-pulse",
+                        id: "git-dirty",
+                        pane: 105,
+                        text: "main (+2)",
+                        icon: "git-branch",
+                        tone: .accent,
+                        tooltip: "2 uncommitted changes",
+                        target: .both,
+                        order: 10,
+                        updatedSeq: 1
+                    ),
+                    PluginBadgeInfo(
+                        plugin: "plugin:workspace-pulse",
+                        id: "extra-stat",
+                        pane: 105,
+                        text: "3 ahead",
+                        icon: "arrow.up.right",
+                        tone: .neutral,
+                        tooltip: nil,
+                        target: .header,
+                        order: 20,
+                        updatedSeq: 1
+                    ),
+                ],
+                panels: [],
+                seq: 1
+            ),
+            for: testHost
+        )
+
+        let header = PaneHeader(pane: pane)
+        header.widgetStore = store
+        header.update(focused: true)
+
+        // Wide header fits plugin badge, diff badge, and todo badge cleanly without overlap,
+        // and uses borderless header chip styling matching frameless HeaderBadgeButtons.
+        header.frame = NSRect(x: 0, y: 0, width: 620, height: PaneHeader.height)
+        header.layoutSubtreeIfNeeded()
+        XCTAssertFalse(header.isPluginBadgesHiddenForTesting)
+        XCTAssertEqual(header.visiblePluginBadgeTextsForTesting, ["main (+2)", "3 ahead"])
+        for pill in header.pluginBadgePillViewsForTesting {
+            XCTAssertEqual(pill.borderWidthForTesting, 0, accuracy: 0.01)
+            XCTAssertEqual(pill.cornerRadiusForTesting, 5, accuracy: 0.01)
+        }
+
+        // Sweep across realistic split-pane widths including narrow <320pt splits:
+        // pluginBadgeStack and its visible pills must never overlap todoButton or diffButton,
+        // and no visible pill may squeeze below a legible width ("ma...").
+        for width in [620, 520, 440, 380, 340, 319, 280, 220] as [CGFloat] {
+            header.frame = NSRect(x: 0, y: 0, width: width, height: PaneHeader.height)
+            header.layoutSubtreeIfNeeded()
+
+            let todoFrame = header.convert(header.todoBadgeViewForTesting.bounds, from: header.todoBadgeViewForTesting)
+            let badgeStackView = header.pluginBadgeStackViewForTesting
+            let pluginStackFrame = header.convert(badgeStackView.bounds, from: badgeStackView)
+
+            XCTAssertLessThanOrEqual(
+                pluginStackFrame.maxX,
+                todoFrame.minX + 0.01,
+                "pluginBadgeStack overlapped todoButton at width \(width)"
+            )
+            if header.isDiffBadgeVisibleForTesting {
+                let diffFrame = header.convert(header.diffBadgeViewForTesting.bounds, from: header.diffBadgeViewForTesting)
+                XCTAssertLessThanOrEqual(
+                    pluginStackFrame.maxX,
+                    diffFrame.minX + 0.01,
+                    "pluginBadgeStack overlapped diffButton at width \(width)"
+                )
+            }
+            if !header.isPluginBadgesHiddenForTesting {
+                for pill in header.pluginBadgePillViewsForTesting where !pill.isHidden {
+                    let pillInHeader = header.convert(pill.bounds, from: pill)
+                    XCTAssertLessThanOrEqual(
+                        pillInHeader.maxX,
+                        pluginStackFrame.maxX + 0.5,
+                        "pill overflowed pluginBadgeStack at width \(width)"
+                    )
+                    XCTAssertLessThanOrEqual(
+                        pillInHeader.maxX,
+                        todoFrame.minX + 0.01,
+                        "pill overlapped todoButton at width \(width)"
+                    )
+                    XCTAssertGreaterThanOrEqual(
+                        pillInHeader.width,
+                        PaneHeader.minPluginBadgeWidth - 0.5,
+                        "pill squeezed below legible minimum width at width \(width)"
+                    )
+                }
+            }
+        }
+
+        // Very narrow split hides plugin badges gracefully rather than squeezing or overlapping.
+        header.frame = NSRect(x: 0, y: 0, width: 280, height: PaneHeader.height)
+        header.layoutSubtreeIfNeeded()
+        XCTAssertTrue(header.isPluginBadgesHiddenForTesting)
+        XCTAssertTrue(header.visiblePluginBadgeTextsForTesting.isEmpty)
+        XCTAssertTrue(header.isTodoBadgeVisibleForTesting)
+    }
 }

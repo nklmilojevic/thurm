@@ -238,6 +238,11 @@ end
 
 --- The statuslines of `wins` at `widths`: per window, nil when it shows none, else its cells
 --- (see cells_of).
+--- Note: Neovim sets `w_status_height = 0` on `external = true` windows, so without
+--- `ext_messages` stock Neovim's `win_redr_ruler` still renders `'ruler'` on the cmdline
+--- `msg_grid` row unless `laststatus == 3` or `noruler` is set. We intentionally do not
+--- override `vim.o.ruler` or `vim.o.laststatus` here because Neovim's default `'statusline'`
+--- reads `&ruler` and `laststatus == 0`/`1` (single window) rely on the cmdline ruler.
 function M.statuslines(wins, widths)
   local ls = vim.o.laststatus
   local out = {}

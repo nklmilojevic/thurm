@@ -342,20 +342,14 @@ private struct InspectorModeBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 2) {
-                    ForEach(availableModes, id: \.self) { mode in
-                        modeSegment(mode)
-                    }
-                }
-            }
-            .padding(2)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color(nsColor: chrome.control))
-            )
+            modeBarContent
+                .padding(2)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color(nsColor: chrome.control))
+                )
 
-            Spacer(minLength: 4)
+            Spacer(minLength: 0)
 
             Button(action: onClose) {
                 Image(systemName: "xmark")
@@ -364,9 +358,11 @@ private struct InspectorModeBar: View {
                     .frame(width: 22, height: 22)
             }
             .buttonStyle(.plain)
+            .fixedSize()
+            .layoutPriority(2)
             .help("Hide Inspector")
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 8)
         .padding(.vertical, 8)
         .background(Color(nsColor: chrome.surface))
         .onAppear {
@@ -392,8 +388,34 @@ private struct InspectorModeBar: View {
         }
     }
 
-    private func modeSegment(_ mode: InspectorMode) -> some View {
+    @ViewBuilder
+    private var modeBarContent: some View {
+        if availableModes.count <= 3 {
+            HStack(spacing: 2) {
+                ForEach(availableModes, id: \.self) { mode in
+                    modeSegment(mode, allowTruncation: true)
+                }
+            }
+            .fixedSize(horizontal: false, vertical: true)
+        } else {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 2) {
+                    ForEach(availableModes, id: \.self) { mode in
+                        modeSegment(mode, allowTruncation: false)
+                    }
+                }
+            }
+        }
+    }
+
+    private func modeSegment(_ mode: InspectorMode, allowTruncation: Bool) -> some View {
         let selected = state.mode == mode
+        let isCoreMode: Bool = {
+            switch mode {
+            case .tasks, .diff: return true
+            case .plugin: return false
+            }
+        }()
         let panelMeta: PluginPanelInfo? = {
             if case .plugin(let plugin, let panelId) = mode {
                 return widgetStore.panel(plugin: plugin, id: panelId, for: state.focusedPane)
@@ -420,12 +442,14 @@ private struct InspectorModeBar: View {
         return Button {
             state.mode = mode
         } label: {
-            HStack(spacing: 5) {
+            HStack(spacing: 4) {
                 Image(systemName: iconName)
                     .font(.system(size: 10.5, weight: .semibold))
                 Text(labelText)
                     .font(.system(size: 11.5, weight: selected ? .semibold : .medium))
                     .lineLimit(1)
+                    .truncationMode(.tail)
+                    .frame(maxWidth: (!allowTruncation && !isCoreMode) ? 140 : nil, alignment: .leading)
                 if mode == .tasks, let summary = todoSummary, summary.total > 0 {
                     Text("\(summary.done)/\(summary.total)")
                         .font(.system(size: 10, weight: .semibold).monospacedDigit())
@@ -438,8 +462,9 @@ private struct InspectorModeBar: View {
                         .frame(width: 5, height: 5)
                 }
             }
+            .fixedSize(horizontal: isCoreMode || !allowTruncation, vertical: false)
             .foregroundStyle(Color(nsColor: selected ? chrome.contentPrimary : chrome.contentSecondary))
-            .padding(.horizontal, 9)
+            .padding(.horizontal, 7.5)
             .padding(.vertical, 4)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -452,5 +477,6 @@ private struct InspectorModeBar: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .layoutPriority(isCoreMode ? 1 : 0)
     }
 }

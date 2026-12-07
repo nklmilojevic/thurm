@@ -670,6 +670,11 @@ struct WidgetNodeView: View {
 
 @MainActor
 final class PluginBadgePillView: NSView {
+    enum Style {
+        case pill
+        case header
+    }
+
     private let iconView = NSImageView()
     private let label = NSTextField(labelWithString: "")
     private var iconWidthConstraint: NSLayoutConstraint!
@@ -680,14 +685,25 @@ final class PluginBadgePillView: NSView {
 
     private let pillHeight: CGFloat
     private let fontSize: CGFloat
+    private let maxWidth: CGFloat
+    private let style: Style
 
-    init(height: CGFloat = 19, fontSize: CGFloat = 10.5, maxWidth: CGFloat = 112) {
+    init(height: CGFloat = 19, fontSize: CGFloat = 10.5, maxWidth: CGFloat = 112, style: Style = .pill) {
         self.pillHeight = height
         self.fontSize = fontSize
+        self.maxWidth = maxWidth
+        self.style = style
         super.init(frame: .zero)
         wantsLayer = true
-        layer?.cornerRadius = height / 2
-        layer?.borderWidth = 0.5
+        clipsToBounds = true
+        switch style {
+        case .pill:
+            layer?.cornerRadius = height / 2
+            layer?.borderWidth = 0.5
+        case .header:
+            layer?.cornerRadius = 5
+            layer?.borderWidth = 0
+        }
         setContentHuggingPriority(.required, for: .horizontal)
         setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
@@ -696,7 +712,7 @@ final class PluginBadgePillView: NSView {
         iconView.setContentCompressionResistancePriority(.required, for: .horizontal)
         iconView.translatesAutoresizingMaskIntoConstraints = false
 
-        label.font = .systemFont(ofSize: fontSize, weight: .semibold)
+        label.font = .systemFont(ofSize: fontSize, weight: style == .header ? .medium : .semibold)
         label.lineBreakMode = .byTruncatingTail
         label.maximumNumberOfLines = 1
         label.cell?.wraps = false
@@ -708,9 +724,11 @@ final class PluginBadgePillView: NSView {
         addSubview(iconView)
         addSubview(label)
 
+        let horizontalPadding: CGFloat = style == .header ? 6 : 7
+        let iconSize = style == .header ? max(11, fontSize + 1) : max(10, fontSize)
         iconWidthConstraint = iconView.widthAnchor.constraint(equalToConstant: 0)
         labelLeadingToIcon = label.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 4)
-        labelLeadingToEdge = label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7)
+        labelLeadingToEdge = label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: horizontalPadding)
         heightConstraint = heightAnchor.constraint(equalToConstant: height)
         maxWidthConstraint = widthAnchor.constraint(lessThanOrEqualToConstant: maxWidth)
 
@@ -720,9 +738,9 @@ final class PluginBadgePillView: NSView {
             iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
             iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
             iconWidthConstraint,
-            iconView.heightAnchor.constraint(equalToConstant: max(10, fontSize)),
+            iconView.heightAnchor.constraint(equalToConstant: iconSize),
             label.centerYAnchor.constraint(equalTo: centerYAnchor),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -7),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -horizontalPadding),
             labelLeadingToEdge,
         ])
     }
@@ -732,25 +750,47 @@ final class PluginBadgePillView: NSView {
     }
 
     var badgeText: String { label.stringValue }
+    var borderWidthForTesting: CGFloat { layer?.borderWidth ?? 0 }
+    var cornerRadiusForTesting: CGFloat { layer?.cornerRadius ?? 0 }
+
+    func setActiveMaxWidth(_ width: CGFloat?) {
+        maxWidthConstraint.constant = min(maxWidth, max(0, width ?? maxWidth))
+    }
 
     func configure(_ badge: PluginBadgeInfo, chrome: ChromePalette) {
         let cleanText = PluginWidgetSanitizer.sanitizeText(badge.text, maxBytes: PluginWidgetBounds.maxTitleBytes)
         label.stringValue = cleanText
         let toneNS = badge.tone.nsColor(in: chrome)
-        label.textColor = badge.tone == .neutral ? chrome.contentPrimary : toneNS
-        layer?.backgroundColor = badge.tone.pillFillNSColor(in: chrome).cgColor
-        layer?.borderColor = badge.tone.pillStrokeNSColor(in: chrome).cgColor
+        switch style {
+        case .pill:
+            label.textColor = badge.tone == .neutral ? chrome.contentPrimary : toneNS
+            layer?.backgroundColor = badge.tone.pillFillNSColor(in: chrome).cgColor
+            layer?.borderColor = badge.tone.pillStrokeNSColor(in: chrome).cgColor
+        case .header:
+            label.textColor = badge.tone == .neutral
+                ? chrome.contentSecondary
+                : toneNS.withAlphaComponent(0.92)
+            layer?.borderColor = nil
+            layer?.backgroundColor = badge.tone == .neutral
+                ? nil
+                : toneNS.withAlphaComponent(chrome.isDark ? 0.12 : 0.09).cgColor
+        }
 
+        let iconPointSize = style == .header ? fontSize : max(9, fontSize - 1)
+        let iconWeight: NSFont.Weight = style == .header ? .medium : .semibold
+        let iconWidth = style == .header ? max(11, fontSize + 1) : max(10, fontSize)
         if let img = PluginWidgetIcons.nsImage(
             for: badge.icon,
-            pointSize: max(9, fontSize - 1),
-            weight: .semibold,
+            pointSize: iconPointSize,
+            weight: iconWeight,
             defaultFallback: nil
         ) {
             iconView.image = img
-            iconView.contentTintColor = toneNS
+            iconView.contentTintColor = style == .header
+                ? (badge.tone == .neutral ? chrome.contentSecondary : toneNS.withAlphaComponent(0.88))
+                : toneNS
             iconView.isHidden = false
-            iconWidthConstraint.constant = max(10, fontSize)
+            iconWidthConstraint.constant = iconWidth
             labelLeadingToEdge.isActive = false
             labelLeadingToIcon.isActive = true
         } else {
@@ -776,6 +816,7 @@ final class PluginBadgeStripView: NSStackView {
     private let pillHeight: CGFloat
     private let fontSize: CGFloat
     private let maxPillWidth: CGFloat
+    private let style: PluginBadgePillView.Style
     private var renderedBadges: [PluginBadgeInfo] = []
     private var renderedIsDark: Bool?
 
@@ -783,14 +824,34 @@ final class PluginBadgeStripView: NSStackView {
         arrangedSubviews.compactMap { ($0 as? PluginBadgePillView)?.badgeText }
     }
 
-    init(pillHeight: CGFloat = 19, fontSize: CGFloat = 10.5, maxPillWidth: CGFloat = 112, spacing: CGFloat = 4) {
+    var visibleBadgeTexts: [String] {
+        guard !isHidden else { return [] }
+        return arrangedSubviews.compactMap { view in
+            guard let pill = view as? PluginBadgePillView, !pill.isHidden else { return nil }
+            return pill.badgeText
+        }
+    }
+
+    var pillViewsForTesting: [PluginBadgePillView] {
+        arrangedSubviews.compactMap { $0 as? PluginBadgePillView }
+    }
+
+    init(
+        pillHeight: CGFloat = 19,
+        fontSize: CGFloat = 10.5,
+        maxPillWidth: CGFloat = 112,
+        spacing: CGFloat = 4,
+        style: PluginBadgePillView.Style = .pill
+    ) {
         self.pillHeight = pillHeight
         self.fontSize = fontSize
         self.maxPillWidth = maxPillWidth
+        self.style = style
         super.init(frame: .zero)
         orientation = .horizontal
         self.spacing = spacing
         alignment = .centerY
+        clipsToBounds = true
         setHuggingPriority(.required, for: .horizontal)
         setClippingResistancePriority(.defaultLow, for: .horizontal)
         setContentHuggingPriority(.required, for: .horizontal)
@@ -824,10 +885,16 @@ final class PluginBadgeStripView: NSStackView {
             v.removeFromSuperview()
         }
         while arrangedSubviews.count < badges.count {
-            addArrangedSubview(PluginBadgePillView(height: pillHeight, fontSize: fontSize, maxWidth: maxPillWidth))
+            addArrangedSubview(PluginBadgePillView(
+                height: pillHeight,
+                fontSize: fontSize,
+                maxWidth: maxPillWidth,
+                style: style
+            ))
         }
         for (idx, badge) in badges.enumerated() {
             let pill = arrangedSubviews[idx] as? PluginBadgePillView
+            pill?.setActiveMaxWidth(nil)
             pill?.isHidden = false
             pill?.configure(badge, chrome: chrome)
         }
@@ -836,22 +903,43 @@ final class PluginBadgeStripView: NSStackView {
     }
 
     /// Hides trailing pills that exceed `maxWidth` so `NSStackView` never triggers unsatisfiable
-    /// Auto Layout constraints when laid out inside a constrained frame.
+    /// Auto Layout constraints or overflows into sibling views. When `minTruncatedWidth` is set,
+    /// a single leading pill may truncate down to `minTruncatedWidth` before hiding.
     @discardableResult
-    func fitWithin(maxWidth: CGFloat) -> NSSize {
+    func fitWithin(maxWidth: CGFloat, minTruncatedWidth: CGFloat? = nil) -> NSSize {
         let pills = arrangedSubviews.compactMap { $0 as? PluginBadgePillView }
         guard !pills.isEmpty else { return .zero }
+        for pill in pills {
+            pill.setActiveMaxWidth(nil)
+        }
         var usedWidth: CGFloat = 0
         var maxHeight: CGFloat = 0
         var visibleCount = 0
         for (idx, pill) in pills.enumerated() {
             let pillSize = pill.fittingSize
-            let added = (visibleCount > 0 ? spacing : 0) + pillSize.width
-            if usedWidth + added <= maxWidth {
+            let gap = visibleCount > 0 ? spacing : 0
+            let remaining = maxWidth - usedWidth - gap
+            if pillSize.width <= remaining {
                 pill.isHidden = false
-                usedWidth += added
+                usedWidth += gap + pillSize.width
                 maxHeight = max(maxHeight, pillSize.height)
                 visibleCount += 1
+            } else if visibleCount == 0,
+                      let minTrunc = minTruncatedWidth,
+                      remaining >= minTrunc,
+                      minTrunc > 0
+            {
+                pill.setActiveMaxWidth(remaining)
+                pill.isHidden = false
+                let clampedSize = pill.fittingSize
+                let clampedWidth = min(remaining, clampedSize.width)
+                usedWidth += clampedWidth
+                maxHeight = max(maxHeight, clampedSize.height)
+                visibleCount += 1
+                for j in (idx + 1)..<pills.count {
+                    pills[j].isHidden = true
+                }
+                break
             } else {
                 for j in idx..<pills.count {
                     pills[j].isHidden = true

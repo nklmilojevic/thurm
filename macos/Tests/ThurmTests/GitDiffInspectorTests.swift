@@ -1787,7 +1787,9 @@ final class GitDiffInspectorTests: XCTestCase {
         let contentView = scrollView.diffContentView
 
         // 1. Initial configuration resolves codeFont via FontShaper.terminalFont with explicit DiffFontSpec.
+        cfg.fontSize = 14
         let initialSpec = DiffFontSpec.current(config: cfg)
+        XCTAssertEqual(initialSpec.fontSize, 14)
         contentView.configure(
             document: doc,
             filePath: "Sources/Example.swift",
@@ -1798,9 +1800,10 @@ final class GitDiffInspectorTests: XCTestCase {
             showLineNumbers: true,
             onReviewHunk: { _ in }
         )
-        let expectedInitial = FontShaper.terminalFont(config: cfg, size: 11.0)
+        let expectedInitial = FontShaper.terminalFont(config: cfg, size: 16.0)
         XCTAssertEqual(contentView.codeFont.fontName, expectedInitial.fontName)
         XCTAssertEqual(contentView.codeFont.pointSize, expectedInitial.pointSize, accuracy: 0.01)
+        let rowHeightAt16 = contentView.rowHeight
 
         // Populate ctLineCache (hunkPillRectForTesting caches the hunk header CTLine).
         _ = try XCTUnwrap(contentView.hunkPillRectForTesting(row: 0))
@@ -1824,12 +1827,12 @@ final class GitDiffInspectorTests: XCTestCase {
         )
         XCTAssertEqual(contentView.ctLineCacheCountForTesting, 0,
                        "Changing terminal font family/style without changing fontSize must invalidate ctLineCache")
-        let expectedUpdated = FontShaper.terminalFont(config: cfg, size: 11.0)
+        let expectedUpdated = FontShaper.terminalFont(config: cfg, size: 16.0)
         XCTAssertEqual(contentView.codeFont.fontName, expectedUpdated.fontName)
         XCTAssertEqual(contentView.codeFont.pointSize, expectedUpdated.pointSize, accuracy: 0.01)
         XCTAssertNotEqual(expectedInitial.fontName, expectedUpdated.fontName)
 
-        // 3. Passing fontSpec: nil falls back to SessionManager.shared.config and still detects config mutations.
+        // 3. Passing fontSpec: nil falls back to SessionManager.shared.config and updates metrics cleanly.
         _ = try XCTUnwrap(contentView.hunkPillRectForTesting(row: 0))
         XCTAssertGreaterThan(contentView.ctLineCacheCountForTesting, 0)
 
@@ -1845,8 +1848,110 @@ final class GitDiffInspectorTests: XCTestCase {
             onReviewHunk: { _ in }
         )
         XCTAssertEqual(contentView.ctLineCacheCountForTesting, 0)
-        let expectedScaled = FontShaper.terminalFont(config: cfg, size: 11.0 * (24.0 / 16.0))
+        let expectedScaled = FontShaper.terminalFont(config: cfg, size: 24.0)
         XCTAssertEqual(contentView.codeFont.fontName, expectedScaled.fontName)
         XCTAssertEqual(contentView.codeFont.pointSize, expectedScaled.pointSize, accuracy: 0.01)
+        XCTAssertGreaterThan(contentView.rowHeight, rowHeightAt16)
+    }
+
+    func testDiffContentViewPinsReviewHunkPillInsideNarrowVisibleRectAndHitTests() throws {
+        let longSig = "func veryLongFunctionNameThatExceedsInspectorWidth(firstParam: String, secondParam: String, thirdParam: Int)"
+        let patch = """
+        @@ -10,3 +10,3 @@ \(longSig)
+         let a = 1
+        -let b = 2
+        +let b = 3
+        """
+        let doc = ParsedDiffDocument.parse(patch)
+        let cfg = SessionManager.shared.config
+        let chrome = cfg.chrome
+        let chromeColors = ChromeColors(
+            background: cfg.theme.background,
+            foreground: cfg.theme.foreground,
+            cursor: cfg.theme.cursor,
+            palette: cfg.theme.palette,
+            isDark: cfg.theme.isDark,
+            p3: false
+        )
+
+        var reviewed: [DiffLine.HunkHeaderInfo] = []
+        let scrollView = DiffScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 220))
+        let contentView = scrollView.diffContentView
+        contentView.configure(
+            document: doc,
+            filePath: "Sources/LongHunk.swift",
+            chrome: chrome,
+            chromeColors: chromeColors,
+            fontSize: 14,
+            showLineNumbers: true,
+            onReviewHunk: { reviewed.append($0) }
+        )
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 300, height: 220),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = scrollView
+        scrollView.frame = NSRect(x: 0, y: 0, width: 300, height: 220)
+        defer {
+            window.orderOut(nil)
+            window.close()
+        }
+
+        scrollView.layoutSubtreeIfNeeded()
+        let vis0 = contentView.visibleRect
+        XCTAssertFalse(vis0.isEmpty)
+        let rep0 = try XCTUnwrap(contentView.bitmapImageRepForCachingDisplay(in: vis0))
+        contentView.cacheDisplay(in: vis0, to: rep0)
+
+        let pill0 = try XCTUnwrap(contentView.hunkPillRectForTesting(row: 0))
+        XCTAssertTrue(vis0.contains(pill0), "Pinned Review Hunk pill \(pill0) must fit inside narrow visibleRect \(vis0)")
+        XCTAssertLessThanOrEqual(pill0.maxX, vis0.maxX - DiffContentView.horizontalPadding + 0.5)
+
+        func click(at point: NSPoint) throws {
+            let winPoint = contentView.convert(point, to: nil)
+            let down = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: winPoint,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1
+            ))
+            let up = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: winPoint,
+                modifierFlags: [],
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 0
+            ))
+            contentView.mouseDown(with: down)
+            contentView.mouseUp(with: up)
+        }
+
+        try click(at: NSPoint(x: pill0.midX, y: pill0.midY))
+        XCTAssertEqual(reviewed.count, 1)
+        XCTAssertEqual(reviewed[0].headerIndex, 0)
+
+        // Scroll horizontally: pill remains pinned inside the scrolled visibleRect and hit-tests there.
+        scrollView.contentView.setBoundsOrigin(NSPoint(x: 80, y: 0))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        let vis1 = contentView.visibleRect
+        let pill1 = try XCTUnwrap(contentView.hunkPillRectForTesting(row: 0))
+        XCTAssertTrue(vis1.contains(pill1))
+        XCTAssertGreaterThan(pill1.minX, pill0.minX)
+
+        try click(at: NSPoint(x: pill1.midX, y: pill1.midY))
+        XCTAssertEqual(reviewed.count, 2)
     }
 }

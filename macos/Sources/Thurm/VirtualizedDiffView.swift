@@ -88,6 +88,7 @@ struct DiffFontSpec: FontSettings, Equatable, Sendable {
     var fontFallback: [String]
     var fontFeatures: [String]
     var nerdFontSymbols: Bool
+    var fontSize: CGFloat = 14
 
     var fontFamilyBold: String? { nil }
     var fontFamilyItalic: String? { nil }
@@ -98,13 +99,19 @@ struct DiffFontSpec: FontSettings, Equatable, Sendable {
     var thickenStrength: CGFloat { 1 }
 
     @MainActor
-    static func current(config: AppConfig = SessionManager.shared.config) -> DiffFontSpec {
-        DiffFontSpec(
+    static func current(
+        config: AppConfig = SessionManager.shared.config,
+        fontSize: CGFloat? = nil
+    ) -> DiffFontSpec {
+        let resolvedSize = fontSize
+            ?? (config === SessionManager.shared.config ? SessionManager.shared.effectiveFontSize : config.fontSize)
+        return DiffFontSpec(
             fontFamily: config.fontFamily,
             fontStyle: config.fontStyle,
             fontFallback: config.fontFallback,
             fontFeatures: config.fontFeatures,
-            nerdFontSymbols: config.nerdFontSymbols
+            nerdFontSymbols: config.nerdFontSymbols,
+            fontSize: resolvedSize
         )
     }
 }
@@ -122,6 +129,7 @@ struct MacVirtualizedDiffView: NSViewRepresentable {
     var selectedLineIndices: ClosedRange<Int>? = nil
     var hasRangeAnchor: Bool = false
     var maxEmbeddedHeight: CGFloat? = nil
+    var alwaysShowHorizontalScroller: Bool = false
     var scrollSyncCoordinator: DiffScrollSyncCoordinator? = nil
     var preservedScrollOffset: CGPoint? = nil
     var onScrollOffsetChange: ((CGPoint) -> Void)? = nil
@@ -145,6 +153,7 @@ struct MacVirtualizedDiffView: NSViewRepresentable {
         let scrollView = DiffScrollView()
         scrollView.backgroundColor = chrome.canvas
         scrollView.maxEmbeddedHeight = maxEmbeddedHeight
+        scrollView.alwaysShowHorizontalScroller = alwaysShowHorizontalScroller
         scrollView.onScrollOffsetChange = onScrollOffsetChange
 
         scrollView.diffContentView.configure(
@@ -181,6 +190,7 @@ struct MacVirtualizedDiffView: NSViewRepresentable {
     func updateNSView(_ nsView: DiffScrollView, context: Context) {
         nsView.backgroundColor = chrome.canvas
         nsView.maxEmbeddedHeight = maxEmbeddedHeight
+        nsView.alwaysShowHorizontalScroller = alwaysShowHorizontalScroller
         nsView.onScrollOffsetChange = onScrollOffsetChange
 
         if context.coordinator.registeredCoordinator !== scrollSyncCoordinator {
@@ -267,9 +277,11 @@ final class DiffScrollView: NSScrollView {
     let diffContentView: DiffContentView
     weak var syncCoordinator: DiffScrollSyncCoordinator?
     var maxEmbeddedHeight: CGFloat? = nil
+    var alwaysShowHorizontalScroller: Bool = false
     var onScrollOffsetChange: ((CGPoint) -> Void)?
 
     private var suppressScrollNotifications = false
+    private var didFlashHorizontalScroller = false
     private nonisolated(unsafe) var boundsObserver: NSObjectProtocol?
 
     override init(frame frameRect: NSRect) {
@@ -329,10 +341,25 @@ final class DiffScrollView: NSScrollView {
 
     func updateVerticalScrollerVisibility(viewportWidth: CGFloat, legacyHScrollerHeight: CGFloat? = nil) {
         let effectiveWidth = max(1, viewportWidth)
+        let needsHorizontalScroll = diffContentView.contentWidth > effectiveWidth + 0.5
+        if hasHorizontalScroller != needsHorizontalScroll {
+            hasHorizontalScroller = needsHorizontalScroll
+        }
+        let targetAutohides = !(alwaysShowHorizontalScroller && needsHorizontalScroll)
+        if autohidesScrollers != targetAutohides {
+            autohidesScrollers = targetAutohides
+        }
+        if alwaysShowHorizontalScroller && needsHorizontalScroll && !didFlashHorizontalScroller && window != nil {
+            didFlashHorizontalScroller = true
+            flashScrollers()
+        } else if !needsHorizontalScroll {
+            didFlashHorizontalScroller = false
+        }
+
         let legacyHeight: CGFloat
         if let legacyHScrollerHeight {
             legacyHeight = legacyHScrollerHeight
-        } else if diffContentView.contentWidth > effectiveWidth && scrollerStyle == .legacy {
+        } else if needsHorizontalScroll && scrollerStyle == .legacy {
             legacyHeight = NSScroller.scrollerWidth(
                 for: horizontalScroller?.controlSize ?? .regular,
                 scrollerStyle: .legacy
@@ -471,9 +498,9 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
     private var onTapLine: ((Int, Bool) -> Void)?
 
     private var theme: ThemeStyle?
-    private(set) var codeFont: NSFont = FontShaper.terminalFont(config: SessionManager.shared.config, size: 11)
-    private var gutterFont: NSFont = NSFont.monospacedDigitSystemFont(ofSize: 10, weight: .regular)
-    private var pillFont: NSFont = NSFont.systemFont(ofSize: 10, weight: .semibold)
+    private(set) var codeFont: NSFont = FontShaper.terminalFont(config: SessionManager.shared.config, size: 14)
+    private var gutterFont: NSFont = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
+    private var pillFont: NSFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
     private(set) var rowHeight: CGFloat = 18
     private var baselineOffset: CGFloat = 13
     private var charAdvance: CGFloat = 6.6
@@ -483,6 +510,8 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
     private(set) var contentWidth: CGFloat = 300
     private(set) var contentHeight: CGFloat = 24
     private var pillHeight: CGFloat = 16
+    private var pillWidth: CGFloat = DiffContentView.reviewHunkPillWidth
+    private var lastKnownVisibleRect: NSRect = .zero
 
     private var tokenCache: [Int: [SyntaxHighlighter.Token]] = [:]
     private var ctLineCache: [Int: CachedLineRender] = [:]
@@ -537,7 +566,8 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
         onTapLine: ((Int, Bool) -> Void)? = nil
     ) {
         let newLanguage = filePath.map(SyntaxHighlighter.Language.detect(forPath:)) ?? .plain
-        let resolvedFontSpec = fontSpec ?? DiffFontSpec.current(config: SessionManager.shared.config)
+        var resolvedFontSpec = fontSpec ?? DiffFontSpec.current(config: SessionManager.shared.config, fontSize: fontSize)
+        resolvedFontSpec.fontSize = fontSize
         let docChanged =
             self.document.contentFingerprint != document.contentFingerprint
             || self.document.patchByteCount != document.patchByteCount
@@ -602,20 +632,57 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
     }
 
     func handleVisibleRectChanged() {
+        let vis = visibleRect
+        let horizontalChanged = abs(vis.minX - lastKnownVisibleRect.minX) > 0.5
+            || abs(vis.width - lastKnownVisibleRect.width) > 0.5
+        if horizontalChanged && !vis.isEmpty {
+            if onReviewHunk != nil && !document.hunkHeaderIndices.isEmpty && !document.lines.isEmpty {
+                let firstVis = max(0, Int(floor((vis.minY - Self.verticalPadding) / rowHeight)))
+                let lastVis = min(
+                    document.lines.count - 1,
+                    Int(floor((max(vis.minY, vis.maxY - 0.001) - Self.verticalPadding) / rowHeight))
+                )
+                if firstVis <= lastVis {
+                    for hunkRow in document.hunkHeaderIndices where hunkRow >= firstVis && hunkRow <= lastVis {
+                        invalidateRowsInVisibleRect(hunkRow...hunkRow)
+                    }
+                }
+            }
+            if contentWidth > vis.width + 2 {
+                let fadeStripWidth: CGFloat = 18
+                if !lastKnownVisibleRect.isEmpty {
+                    let oldStrip = NSRect(
+                        x: max(0, lastKnownVisibleRect.maxX - fadeStripWidth),
+                        y: vis.minY,
+                        width: fadeStripWidth + 2,
+                        height: vis.height
+                    ).intersection(vis)
+                    if !oldStrip.isEmpty { setNeedsDisplay(oldStrip) }
+                }
+                let newStrip = NSRect(
+                    x: max(0, vis.maxX - fadeStripWidth),
+                    y: vis.minY,
+                    width: fadeStripWidth,
+                    height: vis.height
+                )
+                if !newStrip.isEmpty { setNeedsDisplay(newStrip) }
+            }
+        }
+        lastKnownVisibleRect = vis
         scheduleViewportHighlightIfNeeded()
     }
 
     // MARK: - Metrics (O(1) per configure)
 
     private func recomputeMetrics() {
-        let scale = min(max(fontSize, 10), 28) / 16.0
-        let scaledCodeSize = 11.0 * scale
-        let scaledGutterSize = 10.0 * scale
+        let codeSize = min(max(fontSize, 10), 28)
+        let gutterSize = max(9, codeSize - 1.5)
+        let pillSize = max(9.5, min(12.5, codeSize - 1.5))
 
         let activeSettings: any FontSettings = fontSpec ?? SessionManager.shared.config
-        codeFont = FontShaper.terminalFont(config: activeSettings, size: scaledCodeSize)
-        gutterFont = NSFont.monospacedDigitSystemFont(ofSize: scaledGutterSize, weight: .regular)
-        pillFont = NSFont.systemFont(ofSize: scaledGutterSize, weight: .semibold)
+        codeFont = FontShaper.terminalFont(config: activeSettings, size: codeSize)
+        gutterFont = NSFont.monospacedDigitSystemFont(ofSize: gutterSize, weight: .regular)
+        pillFont = NSFont.systemFont(ofSize: pillSize, weight: .semibold)
 
         let ascent = CTFontGetAscent(codeFont as CTFont)
         let descent = CTFontGetDescent(codeFont as CTFont)
@@ -623,6 +690,10 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
         rowHeight = max(16, ceil(ascent + descent + leading) + 4)
         baselineOffset = ceil((rowHeight - (ascent + descent)) * 0.5 + ascent)
         pillHeight = min(rowHeight - 2, max(15, round(rowHeight * 0.84)))
+
+        let pillAttr = NSAttributedString(string: "Review Hunk", attributes: [.font: pillFont])
+        let pillTextWidth = ceil(CTLineGetTypographicBounds(CTLineCreateWithAttributedString(pillAttr), nil, nil, nil))
+        pillWidth = max(Self.reviewHunkPillWidth, pillTextWidth + 16)
 
         let mLine = CTLineCreateWithAttributedString(NSAttributedString(string: "M", attributes: [.font: codeFont]))
         charAdvance = max(4, CGFloat(CTLineGetTypographicBounds(mLine, nil, nil, nil)))
@@ -658,7 +729,7 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
         )
         let codeWidth = max(measuredLongestWidth, estimatedMaxColsWidth)
         let pillReserve: CGFloat = (onReviewHunk != nil && !document.hunkHeaderIndices.isEmpty)
-            ? (Self.reviewHunkPillSpacing + Self.reviewHunkPillWidth)
+            ? (Self.reviewHunkPillSpacing + pillWidth)
             : 0
 
         contentWidth = Self.horizontalPadding + totalGutterWidth + codeWidth + pillReserve + Self.horizontalPadding
@@ -676,6 +747,7 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
         }
 
         let visibleBounds = visibleRect.isEmpty ? effectiveRect : visibleRect
+        lastKnownVisibleRect = visibleBounds
         if !document.lines.isEmpty {
             let visFirst = max(0, Int(floor((visibleBounds.minY - Self.verticalPadding) / rowHeight)))
             let visLast = min(
@@ -719,6 +791,24 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
         let selectionRange = normalizedTextSelection()
         let isLargeHighlight = document.totalCodeBytes > SyntaxHighlighter.asyncHighlightThresholdBytes
         var needsAsyncViewportHighlight = false
+
+        let rightOverflowFadeWidth: CGFloat = 14
+        let rightOverflowFadeX = max(visibleBounds.minX, visibleBounds.maxX - rightOverflowFadeWidth)
+        let rightOverflowFadeWidthEffective = min(rightOverflowFadeWidth, visibleBounds.width)
+        let shouldDrawRightOverflowFade = (cgContext != nil)
+            && visibleBounds.maxX < contentWidth - 2
+            && rightOverflowFadeWidthEffective > 0
+            && (rightOverflowFadeX < effectiveRect.maxX && (rightOverflowFadeX + rightOverflowFadeWidthEffective) > effectiveRect.minX)
+        let rightOverflowGradient: NSGradient?
+        if shouldDrawRightOverflowFade {
+            let canvasRGB = theme.canvas.usingColorSpace(.sRGB) ?? theme.canvas
+            rightOverflowGradient = NSGradient(
+                starting: canvasRGB.withAlphaComponent(0),
+                ending: canvasRGB.withAlphaComponent(0.75)
+            )
+        } else {
+            rightOverflowGradient = nil
+        }
 
         for row in firstRow...lastRow {
             let line = document.lines[row]
@@ -782,11 +872,41 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
             CTLineDraw(rendered.ctLine, cgContext)
             cgContext.restoreGState()
 
-            // 5. "Review Hunk" pill at fixed document X
+            // 5. "Review Hunk" pill pinned inside visible viewport, or right-edge overflow fade
             if line.kind == .hunk, onReviewHunk != nil {
+                let naturalX = codeStartX + rendered.width + Self.reviewHunkPillSpacing
                 let pillRect = makeHunkPillRect(rowY: rowY, textWidth: rendered.width)
-                if pillRect.intersects(effectiveRect) {
-                    drawReviewHunkPill(in: pillRect, isHovered: hoveredHunkRow == row, theme: theme, cgContext: cgContext)
+                let fadeWidth: CGFloat = pillRect.minX < naturalX ? 18 : 0
+                let rightEdgeX = max(pillRect.maxX + Self.horizontalPadding, visibleBounds.maxX)
+                let backdropRect = NSRect(
+                    x: pillRect.minX - fadeWidth - 4,
+                    y: rowY,
+                    width: max(0, rightEdgeX - (pillRect.minX - fadeWidth - 4)),
+                    height: rowHeight
+                )
+                if backdropRect.intersects(effectiveRect) {
+                    if pillRect.minX < naturalX {
+                        drawReviewHunkPillBackdrop(
+                            rowY: rowY,
+                            pillRect: pillRect,
+                            fadeWidth: fadeWidth,
+                            rightEdgeX: rightEdgeX,
+                            theme: theme
+                        )
+                    }
+                    if pillRect.intersects(effectiveRect) {
+                        drawReviewHunkPill(in: pillRect, isHovered: hoveredHunkRow == row, theme: theme, cgContext: cgContext)
+                    }
+                }
+            } else if let rightOverflowGradient {
+                let rowFadeRect = NSRect(
+                    x: rightOverflowFadeX,
+                    y: rowY,
+                    width: rightOverflowFadeWidthEffective,
+                    height: rowHeight
+                ).intersection(effectiveRect)
+                if !rowFadeRect.isEmpty {
+                    rightOverflowGradient.draw(in: rowFadeRect, angle: 0)
                 }
             }
         }
@@ -858,9 +978,48 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
     }
 
     private func makeHunkPillRect(rowY: CGFloat, textWidth: CGFloat) -> NSRect {
-        let pillX = codeStartX + textWidth + Self.reviewHunkPillSpacing
+        let naturalX = codeStartX + textWidth + Self.reviewHunkPillSpacing
         let pillY = rowY + (rowHeight - pillHeight) * 0.5
-        return NSRect(x: pillX, y: pillY, width: Self.reviewHunkPillWidth, height: pillHeight)
+        let viewport = visibleRect.isEmpty ? bounds : visibleRect
+        guard !viewport.isEmpty else {
+            return NSRect(x: naturalX, y: pillY, width: pillWidth, height: pillHeight)
+        }
+        let minAllowedX = viewport.minX + Self.horizontalPadding
+        let maxAllowedX = max(minAllowedX, viewport.maxX - pillWidth - Self.horizontalPadding)
+        let pillX = min(naturalX, maxAllowedX)
+        return NSRect(x: pillX, y: pillY, width: pillWidth, height: pillHeight)
+    }
+
+    private func drawReviewHunkPillBackdrop(
+        rowY: CGFloat,
+        pillRect: NSRect,
+        fadeWidth: CGFloat,
+        rightEdgeX: CGFloat,
+        theme: ThemeStyle
+    ) {
+        let solidStartX = pillRect.minX - 4
+        let solidRect = NSRect(
+            x: solidStartX,
+            y: rowY,
+            width: max(0, rightEdgeX - solidStartX),
+            height: rowHeight
+        )
+        if !solidRect.isEmpty {
+            theme.canvas.setFill()
+            solidRect.fill()
+            theme.info.withAlphaComponent(0.08).setFill()
+            solidRect.fill()
+        }
+
+        if fadeWidth > 0 {
+            let fadeRect = NSRect(x: solidStartX - fadeWidth, y: rowY, width: fadeWidth, height: rowHeight)
+            let base = theme.canvas.usingColorSpace(.sRGB) ?? theme.canvas
+            let tint = theme.info.usingColorSpace(.sRGB) ?? theme.info
+            let opaqueHunk = base.blended(withFraction: 0.08, of: tint) ?? base
+            if let gradient = NSGradient(starting: opaqueHunk.withAlphaComponent(0), ending: opaqueHunk) {
+                gradient.draw(in: fadeRect, angle: 0)
+            }
+        }
     }
 
     private func drawReviewHunkPill(

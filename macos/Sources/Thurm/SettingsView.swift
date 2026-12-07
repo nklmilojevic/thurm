@@ -1088,7 +1088,6 @@ private struct RowLabel: View {
                 Text(summary)
                     .font(.system(size: 11.5))
                     .foregroundStyle(theme.secondaryText)
-                    .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }

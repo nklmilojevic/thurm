@@ -45,6 +45,21 @@ private final class WeakScriptMessageHandler: NSObject, WKScriptMessageHandler {
     }
 }
 
+private final class BrowserAddressField: NSTextField {
+    var onFocusWillBegin: (() -> Void)?
+    var onFocusDidEnd: (() -> Void)?
+
+    override func becomeFirstResponder() -> Bool {
+        onFocusWillBegin?()
+        return super.becomeFirstResponder()
+    }
+
+    override func textDidEndEditing(_ notification: Notification) {
+        super.textDidEndEditing(notification)
+        onFocusDidEnd?()
+    }
+}
+
 /// Native macOS `WKWebView` preview controller with address bar, isolated non-persistent data store,
 /// remote loopback port-forward tunneling, passive console/network capture, and isolated element picker.
 @MainActor
@@ -101,7 +116,7 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
     private let reloadButton = NSButton()
     private let urlFieldContainer = NSView()
     private let securityIcon = NSImageView()
-    private let addressField = NSTextField()
+    private let addressField = BrowserAddressField()
     private let tunnelBadgeButton = NSButton()
     private let consoleButton = NSButton()
     private let consoleBadge = NSTextField(labelWithString: "")
@@ -234,9 +249,17 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
         addressField.focusRingType = .none
         addressField.font = .monospacedSystemFont(ofSize: 11.5, weight: .regular)
         addressField.usesSingleLineMode = true
-        addressField.lineBreakMode = .byTruncatingHead
+        addressField.lineBreakMode = .byTruncatingTail
         addressField.delegate = self
-        addressField.stringValue = logicalURLString
+        addressField.onFocusWillBegin = { [weak self] in
+            guard let self else { return }
+            self.addressField.lineBreakMode = .byTruncatingHead
+            self.addressField.stringValue = self.logicalURLString
+        }
+        addressField.onFocusDidEnd = { [weak self] in
+            self?.syncAddressFieldDisplay()
+        }
+        syncAddressFieldDisplay()
         addressField.translatesAutoresizingMaskIntoConstraints = false
         addressField.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
@@ -481,6 +504,45 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
         }
     }
 
+    var addressFieldDisplayStringForTesting: String { addressField.stringValue }
+    var addressFieldLineBreakModeForTesting: NSLineBreakMode { addressField.lineBreakMode }
+
+    nonisolated static func displayURLSummary(for rawURL: String) -> String {
+        let trimmed = rawURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+        let stripped: String
+        if lower.hasPrefix("https://") {
+            stripped = String(trimmed.dropFirst("https://".count))
+        } else if lower.hasPrefix("http://") {
+            stripped = String(trimmed.dropFirst("http://".count))
+        } else {
+            stripped = trimmed
+        }
+        if stripped.hasSuffix("/") {
+            let withoutSlash = String(stripped.dropLast())
+            if !withoutSlash.contains("/") && !withoutSlash.contains("?") && !withoutSlash.contains("#") {
+                return withoutSlash
+            }
+        }
+        return stripped
+    }
+
+    private var isEditingAddressBar: Bool {
+        guard isViewLoaded else { return false }
+        if let editor = addressField.currentEditor(), view.window?.firstResponder === editor {
+            return true
+        }
+        return view.window?.firstResponder === addressField
+    }
+
+    private func syncAddressFieldDisplay() {
+        guard isViewLoaded else { return }
+        addressField.toolTip = logicalURLString
+        guard !isEditingAddressBar else { return }
+        addressField.lineBreakMode = .byTruncatingTail
+        addressField.stringValue = Self.displayURLSummary(for: logicalURLString)
+    }
+
     private func updatePairButton() {
         guard isViewLoaded else { return }
         if let pairedPane {
@@ -510,7 +572,7 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
         self.logicalURLString = validURL.absoluteString
         self.tunnelErrorMessage = nil
         if isViewLoaded {
-            addressField.stringValue = validURL.absoluteString
+            syncAddressFieldDisplay()
             updateToolbarState()
         }
         onURLChanged?(validURL.absoluteString)
@@ -853,6 +915,9 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
 
     func focusAddressBar() {
         guard !isClosed else { return }
+        _ = self.view
+        addressField.lineBreakMode = .byTruncatingHead
+        addressField.stringValue = logicalURLString
         view.window?.makeFirstResponder(addressField)
         addressField.selectText(nil)
     }
@@ -894,8 +959,8 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
             return true
         }
         if commandSelector == #selector(NSResponder.cancelOperation(_:)) {
-            addressField.stringValue = logicalURLString
             view.window?.makeFirstResponder(webView)
+            syncAddressFieldDisplay()
             return true
         }
         return false
@@ -1037,9 +1102,7 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
             }
             logicalURLString = committed.absoluteString
         }
-        if isViewLoaded && view.window?.firstResponder !== addressField.currentEditor() {
-            addressField.stringValue = logicalURLString
-        }
+        syncAddressFieldDisplay()
         onURLChanged?(logicalURLString)
     }
 

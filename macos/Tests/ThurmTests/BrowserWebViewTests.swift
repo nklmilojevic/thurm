@@ -692,6 +692,30 @@ final class BrowserWebViewTests: XCTestCase {
             return XCTFail("expected .failure(.cancelled), got \(String(describing: outcome))")
         }
     }
+
+    func testAddressBarDisplaysSchemeStrippedSummaryWhenUnfocusedAndFullURLWhenFocused() throws {
+        XCTAssertEqual(BrowserPaneController.displayURLSummary(for: "http://127.0.0.1:62175/"), "127.0.0.1:62175")
+        XCTAssertEqual(BrowserPaneController.displayURLSummary(for: "http://127.0.0.1:62175/app?q=1"), "127.0.0.1:62175/app?q=1")
+        XCTAssertEqual(BrowserPaneController.displayURLSummary(for: "https://example.com/"), "example.com")
+        XCTAssertEqual(BrowserPaneController.displayURLSummary(for: "HTTPS://example.com/docs#top"), "example.com/docs#top")
+        XCTAssertEqual(BrowserPaneController.displayURLSummary(for: "http://[::1]:8080/"), "[::1]:8080")
+
+        let ctrl = BrowserPaneController(spec: BrowserSurfaceSpec(id: "addr-summary", url: "http://127.0.0.1:62175/"))
+        hostInWindow(ctrl, size: NSSize(width: 360, height: 480))
+
+        XCTAssertEqual(ctrl.addressFieldDisplayStringForTesting, "127.0.0.1:62175")
+        XCTAssertEqual(ctrl.addressFieldLineBreakModeForTesting, .byTruncatingTail)
+
+        ctrl.focusAddressBar()
+        XCTAssertEqual(ctrl.addressFieldDisplayStringForTesting, "http://127.0.0.1:62175/")
+        XCTAssertEqual(ctrl.addressFieldLineBreakModeForTesting, .byTruncatingHead)
+
+        // Blurring/resigning back to webView restores the scheme-stripped tail-truncated summary.
+        let win = try XCTUnwrap(ctrl.view.window)
+        win.makeFirstResponder(ctrl.webView)
+        XCTAssertEqual(ctrl.addressFieldDisplayStringForTesting, "127.0.0.1:62175")
+        XCTAssertEqual(ctrl.addressFieldLineBreakModeForTesting, .byTruncatingTail)
+    }
 }
 
 private final class LockedCounter: @unchecked Sendable {
