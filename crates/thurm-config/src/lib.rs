@@ -84,12 +84,13 @@ pub use resume::{
 };
 pub use schema::{
     AI_PROVIDERS, AgentDefaultView, AgentsConfig, AiConfig, AiProvider, AnimationSpeed,
-    AppIconVisibility, ColorConfig, CommandConfig, ConfigError, CursorConfig, CursorShader,
-    CursorStyle, CustomUrlSchemesMode, EventHook, FontConfig, HookEvent, OptionAsAlt, Osc52Mode,
-    PaddingExtend, PaneHeadersMode, PluginsConfig, ProgramsConfig, PushConfig,
-    QuickTerminalConfig, QuickTerminalPosition, QuickTerminalScreen, QuitBehavior, SecurityConfig,
-    SessionConfig, SshAgent, TabStyle, TailscaleConfig, TerminalAnchor, TerminalConfig,
-    ToolbarVisibility, UpdateChannel, UpdatesConfig, WindowConfig, WindowMaterial,
+    AppIconVisibility, ColorConfig, CommandBlockGutter, CommandBlockStickyHeader, CommandConfig,
+    ConfigError, CursorConfig, CursorShader, CursorStyle, CustomUrlSchemesMode, EventHook,
+    FontConfig, HookEvent, OptionAsAlt, Osc52Mode, PaddingExtend, PaneHeadersMode, PluginsConfig,
+    ProgramsConfig, PushConfig, QuickTerminalConfig, QuickTerminalPosition, QuickTerminalScreen,
+    QuitBehavior, SecurityConfig, SessionConfig, SshAgent, TabStyle, TailscaleConfig,
+    TerminalAnchor, TerminalConfig, ToolbarVisibility, UpdateChannel, UpdatesConfig, WindowConfig,
+    WindowMaterial,
 };
 pub use socket::TAILNET_DIAL_SOCKET;
 #[cfg(unix)]

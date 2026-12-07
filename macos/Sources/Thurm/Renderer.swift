@@ -1659,6 +1659,10 @@ struct RenderParams: MacOSMainActor {
     var commandBlocks: [CommandBlockInfo] = []
     /// Command block currently hovered in the gutter/summary row, if any.
     var hoveredBlockId: UInt64? = nil
+    /// When command block left gutter rails render (`quiet`, `always`, or `off`).
+    var commandBlocksGutter: CommandBlockGutterMode = .quiet
+    /// Whether right-aligned duration & exit-code badges render on finished prompt rows.
+    var commandBlocksBadges: Bool = true
 }
 
 /// Pure, platform-agnostic geometry & layout helpers for non-invasive command block rendering.
@@ -1669,8 +1673,6 @@ enum CommandBlockRenderLayout {
     struct GutterGeometry: Equatable, Sendable {
         let railX: Float
         let railWidth: Float
-        let badgeX: Float
-        let badgeWidth: Float
     }
 
     struct PillPlacement: Equatable, Sendable {
@@ -1703,30 +1705,30 @@ enum CommandBlockRenderLayout {
         let rx0 = max(0.0, min(vw, rawRailX))
         let rx1 = max(rx0, min(vw, rawRailX + railW))
 
-        let badgeW: Float
-        let badgeX: Float
-        if padX >= 6 {
-            let maxW = min(max(4.0, px - 2.0), max(8.0, cellWidth * 0.75))
-            let rawX = max(1.0, px - maxW - 1.5)
-            let bx0 = max(0.0, min(vw, rawX))
-            let bx1 = max(bx0, min(vw, min(px - 1.0, rawX + maxW)))
-            badgeX = bx0
-            badgeW = bx1 - bx0
-        } else {
-            badgeX = 0
-            badgeW = 0
-        }
-
-        return GutterGeometry(railX: rx0, railWidth: rx1 - rx0, badgeX: badgeX, badgeWidth: badgeW)
+        return GutterGeometry(railX: rx0, railWidth: rx1 - rx0)
     }
 
-    nonisolated static func shouldShowGutter(block: CommandBlockInfo, hoveredBlockId: UInt64?) -> Bool {
-        if hoveredBlockId == block.id { return true }
-        if block.folded && block.hiddenOutputLines > 0 { return true }
-        if block.phase == .running { return true }
-        if let code = block.exitCode, code != 0 { return true }
-        if (block.durationMs ?? 0) >= CommandBlockDurationFormatter.minimumDisplayMilliseconds { return true }
-        return block.totalOutputLines >= 2
+    nonisolated static func shouldShowGutter(
+        block: CommandBlockInfo,
+        hoveredBlockId: UInt64?,
+        mode: CommandBlockGutterMode = .quiet
+    ) -> Bool {
+        switch mode {
+        case .off:
+            return false
+        case .quiet:
+            if hoveredBlockId == block.id { return true }
+            if block.folded && block.hiddenOutputLines > 0 { return true }
+            if let code = block.exitCode, code != 0 { return true }
+            return false
+        case .always:
+            if hoveredBlockId == block.id { return true }
+            if block.folded && block.hiddenOutputLines > 0 { return true }
+            if block.phase == .running { return true }
+            if let code = block.exitCode, code != 0 { return true }
+            if (block.durationMs ?? 0) >= CommandBlockDurationFormatter.minimumDisplayMilliseconds { return true }
+            return block.totalOutputLines >= 2
+        }
     }
 
     nonisolated static func visibleRowRange(block: CommandBlockInfo, rows: Int, hasPeek: Bool) -> ClosedRange<Int>? {
@@ -4075,8 +4077,12 @@ final class TerminalRenderer: MacOSMainActor {
                 }
             }
 
-            // 2. Left gutter rail & prompt status/fold indicator.
-            if CommandBlockRenderLayout.shouldShowGutter(block: block, hoveredBlockId: p.hoveredBlockId),
+            // 2. Left gutter rail.
+            if CommandBlockRenderLayout.shouldShowGutter(
+                block: block,
+                hoveredBlockId: p.hoveredBlockId,
+                mode: p.commandBlocksGutter
+            ),
                let visRange = CommandBlockRenderLayout.visibleRowRange(block: block, rows: rows, hasPeek: hasPeek),
                gutter.railWidth > 0 {
                 let rawTop = padY + anchorY + p.scrollY + Float(visRange.lowerBound) * fch + 1.0
@@ -4102,45 +4108,11 @@ final class TerminalRenderer: MacOSMainActor {
                         kind: QuadKind.roundedRect
                     ))
                 }
-
-                if gutter.badgeWidth >= 4,
-                   let promptRow = block.viewportPromptRow,
-                   promptRow >= (hasPeek ? -1 : 0),
-                   promptRow < rows {
-                    let rowTop = padY + anchorY + p.scrollY + Float(promptRow) * fch
-                    let bh = min(max(6.0, fch * 0.42), max(4.0, fch - 2.0))
-                    let by = rowTop + (fch - bh) * 0.5
-                    let clippedTop = max(gridTopY, by)
-                    let clippedBot = min(gridBottomY, by + bh)
-                    if clippedBot > clippedTop {
-                        let bw = gutter.badgeWidth
-                        let ch = clippedBot - clippedTop
-                        let br = min(min(bw, ch) * 0.4, 3.0)
-                        let pillAlpha: Float = (isHovered ? 0.34 : (isFailed || isFolded ? 0.24 : 0.16)) * alphaScale
-                        blockBackgrounds.append(QuadInstance(
-                            rect: SIMD4<Float>(gutter.badgeX, clippedTop, bw, ch),
-                            uv: SIMD4<Float>(br, br, br, br),
-                            color: rgba(accentRGB, pillAlpha),
-                            kind: QuadKind.roundedRect
-                        ))
-                        // Crisp inner indicator bar (wider horizontal accent when folded, compact dot otherwise).
-                        let dotW = isFolded ? max(2.0, bw * 0.55) : min(bw * 0.45, ch * 0.45)
-                        let dotH = isFolded ? max(1.5, ch * 0.24) : dotW
-                        let dotX = gutter.badgeX + (bw - dotW) * 0.5
-                        let dotY = clippedTop + (ch - dotH) * 0.5
-                        let dr = min(dotW, dotH) * 0.5
-                        blockBackgrounds.append(QuadInstance(
-                            rect: SIMD4<Float>(dotX, dotY, dotW, dotH),
-                            uv: SIMD4<Float>(dr, dr, dr, dr),
-                            color: rgba(accentRGB, (isHovered ? 0.95 : 0.85) * alphaScale),
-                            kind: QuadKind.roundedRect
-                        ))
-                    }
-                }
             }
 
             // 3. Right-aligned duration & exit badge on finished prompt row (non-overlapping).
-            if let badgeText = CommandBlockDurationFormatter.badgeText(for: block),
+            if p.commandBlocksBadges,
+               let badgeText = CommandBlockDurationFormatter.badgeText(for: block),
                let promptRow = block.viewportPromptRow,
                promptRow >= 0, promptRow < rows {
                 var occupiedEnd = CommandBlockRenderLayout.occupiedEndColumn(snapshot: snapshot, row: promptRow)

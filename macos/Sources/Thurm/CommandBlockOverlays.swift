@@ -230,14 +230,23 @@ enum CommandBlockUIState {
     /// Shown only when `!altScreen && !copyModeActive`, the block's prompt row scrolled above row 0
     /// (`viewportPromptRow < 0`) while at least two rows remain visible (`viewportEndRow >= 1`),
     /// and its sanitized command is non-empty.
+    /// Under `.scrollback`, requires `displayOffset > 0`.
     nonisolated static func stickyBlock(
         in blocks: [CommandBlockInfo],
         altScreen: Bool,
         displayOffset: UInt32,
-        copyModeActive: Bool = false
+        copyModeActive: Bool = false,
+        mode: CommandBlockStickyHeaderMode = .scrollback
     ) -> CommandBlockInfo? {
         guard !altScreen, !copyModeActive else { return nil }
-        _ = displayOffset
+        switch mode {
+        case .off:
+            return nil
+        case .scrollback:
+            guard displayOffset > 0 else { return nil }
+        case .always:
+            break
+        }
         return blocks.last { block in
             guard let promptRow = block.viewportPromptRow,
                   let endRow = block.viewportEndRow,
@@ -321,6 +330,8 @@ enum CommandBlockUIState {
 
 @MainActor
 final class StickyCommandHeaderView: NSView {
+    private let accentBar = NSView()
+    private let bottomHairline = NSView()
     private let commandButton = NSButton(title: "", target: nil, action: nil)
     private let statusLabel = NSTextField(labelWithString: "")
     private let jumpButton = NSButton(title: "", target: nil, action: nil)
@@ -329,10 +340,18 @@ final class StickyCommandHeaderView: NSView {
     private let pinButton = NSButton(title: "", target: nil, action: nil)
     private let agentButton = NSButton(title: "", target: nil, action: nil)
     private let buttonsStack = NSStackView()
+    private var buttonsStackTrailingConstraint: NSLayoutConstraint?
 
     private(set) var currentBlock: CommandBlockInfo?
     private(set) var sanitizedCommandText: String = ""
     private var lastRenderedWidth: CGFloat = 0
+
+    var trailingInset: CGFloat = 8 {
+        didSet {
+            guard trailingInset != oldValue else { return }
+            buttonsStackTrailingConstraint?.constant = -trailingInset
+        }
+    }
 
     var onJumpToTop: ((CommandBlockInfo) -> Void)?
     var onToggleFold: ((CommandBlockInfo) -> Void)?
@@ -345,13 +364,19 @@ final class StickyCommandHeaderView: NSView {
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
-        layer?.cornerRadius = ChromeRadius.control
-        layer?.cornerCurve = .continuous
-        layer?.borderWidth = ChromeStroke.width
+        layer?.cornerRadius = 0
+        layer?.borderWidth = 0
+        layer?.masksToBounds = false
         layer?.shadowColor = NSColor.black.cgColor
-        layer?.shadowOffset = CGSize(width: 0, height: -2)
-        layer?.shadowRadius = 6
-        layer?.shadowOpacity = 0.22
+        layer?.shadowOffset = CGSize(width: 0, height: -1)
+        layer?.shadowRadius = 3
+        layer?.shadowOpacity = 0.24
+
+        accentBar.wantsLayer = true
+        accentBar.layer?.cornerRadius = 1.25
+        accentBar.layer?.cornerCurve = .continuous
+
+        bottomHairline.wantsLayer = true
 
         commandButton.isBordered = false
         commandButton.alignment = .left
@@ -360,13 +385,14 @@ final class StickyCommandHeaderView: NSView {
         commandButton.target = self
         commandButton.action = #selector(jumpClicked)
         commandButton.toolTip = "Jump to command start"
+        commandButton.setContentHuggingPriority(.defaultLow, for: .horizontal)
         commandButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
         statusLabel.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
-        statusLabel.lineBreakMode = .byClipping
+        statusLabel.lineBreakMode = .byTruncatingTail
         statusLabel.maximumNumberOfLines = 1
         statusLabel.setContentHuggingPriority(.required, for: .horizontal)
-        statusLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+        statusLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
 
         buttonsStack.orientation = .horizontal
         buttonsStack.spacing = 2
@@ -384,19 +410,32 @@ final class StickyCommandHeaderView: NSView {
             buttonsStack.addArrangedSubview(btn)
         }
 
-        for v in [commandButton, statusLabel, buttonsStack] as [NSView] {
+        for v in [accentBar, commandButton, statusLabel, buttonsStack, bottomHairline] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
         }
+        let heightConstraint = heightAnchor.constraint(equalToConstant: Self.height)
+        heightConstraint.priority = NSLayoutConstraint.Priority(999)
+        let trailingConstraint = buttonsStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -trailingInset)
+        trailingConstraint.priority = NSLayoutConstraint.Priority(999)
+        buttonsStackTrailingConstraint = trailingConstraint
         NSLayoutConstraint.activate([
-            heightAnchor.constraint(equalToConstant: Self.height),
-            commandButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 10),
+            heightConstraint,
+            accentBar.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
+            accentBar.centerYAnchor.constraint(equalTo: centerYAnchor),
+            accentBar.widthAnchor.constraint(equalToConstant: 2.5),
+            accentBar.heightAnchor.constraint(equalToConstant: 14),
+            commandButton.leadingAnchor.constraint(equalTo: accentBar.trailingAnchor, constant: 8),
             commandButton.centerYAnchor.constraint(equalTo: centerYAnchor),
             statusLabel.leadingAnchor.constraint(greaterThanOrEqualTo: commandButton.trailingAnchor, constant: 8),
             statusLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
             buttonsStack.leadingAnchor.constraint(equalTo: statusLabel.trailingAnchor, constant: 6),
-            buttonsStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
+            trailingConstraint,
             buttonsStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            bottomHairline.leadingAnchor.constraint(equalTo: leadingAnchor),
+            bottomHairline.trailingAnchor.constraint(equalTo: trailingAnchor),
+            bottomHairline.bottomAnchor.constraint(equalTo: bottomAnchor),
+            bottomHairline.heightAnchor.constraint(equalToConstant: ChromeStroke.width),
         ])
     }
 
@@ -459,8 +498,24 @@ final class StickyCommandHeaderView: NSView {
         }
         agentButton.contentTintColor = isFailed ? chrome.danger : chrome.accent
 
-        layer?.backgroundColor = chrome.surfaceRaised.withAlphaComponent(0.95).cgColor
-        layer?.borderColor = (isFailed ? chrome.danger.withAlphaComponent(0.45) : chrome.strokeStrong).cgColor
+        let accentColor: NSColor
+        if isFailed {
+            accentColor = chrome.danger
+        } else if block.phase == .running {
+            accentColor = chrome.info
+        } else {
+            accentColor = chrome.accent
+        }
+        accentBar.layer?.backgroundColor = accentColor.cgColor
+
+        layer?.cornerRadius = 0
+        layer?.borderWidth = 0
+        layer?.masksToBounds = false
+        layer?.backgroundColor = chrome.surfaceRaised.withAlphaComponent(0.98).cgColor
+        layer?.shadowOffset = CGSize(width: 0, height: -1)
+        layer?.shadowRadius = 3
+        layer?.shadowOpacity = chrome.isDark ? 0.24 : 0.10
+        bottomHairline.layer?.backgroundColor = (isFailed ? chrome.danger.withAlphaComponent(0.45) : chrome.strokeStrong).cgColor
     }
 
     nonisolated static func statusBadgeText(for block: CommandBlockInfo) -> String {
@@ -488,7 +543,7 @@ final class StickyCommandHeaderView: NSView {
         ]).width
         let statusW = statusLabel.isHidden ? 0 : statusLabel.fittingSize.width + 8
         let stackW = buttonsStack.fittingSize.width
-        let desired = 10 + ceil(cmdWidth) + statusW + 6 + stackW + 8
+        let desired = 8 + 2.5 + 8 + ceil(cmdWidth) + statusW + 6 + stackW + trailingInset
         let width = min(clampedMax, max(160, desired))
         lastRenderedWidth = width
         return NSSize(width: width, height: Self.height)
@@ -505,6 +560,11 @@ final class StickyCommandHeaderView: NSView {
     override func mouseDragged(with event: NSEvent) {}
     override func mouseUp(with event: NSEvent) {}
     override func rightMouseDown(with event: NSEvent) {}
+    override func rightMouseDragged(with event: NSEvent) {}
+    override func rightMouseUp(with event: NSEvent) {}
+    override func otherMouseDown(with event: NSEvent) {}
+    override func otherMouseDragged(with event: NSEvent) {}
+    override func otherMouseUp(with event: NSEvent) {}
     override func scrollWheel(with event: NSEvent) {}
 
     @objc private func jumpClicked() {

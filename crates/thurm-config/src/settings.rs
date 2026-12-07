@@ -105,6 +105,8 @@ const OPTION_AS_ALT: &[&str] = &["none", "left", "right", "both", "automatic"];
 const PANE_HEADERS: &[&str] = &["always", "hover", "hidden"];
 const TOOLBAR_VISIBILITY: &[&str] = &["always", "hover", "hidden"];
 const TERMINAL_ANCHOR: &[&str] = &["top", "bottom"];
+const COMMAND_BLOCKS_GUTTER: &[&str] = &["quiet", "always", "off"];
+const COMMAND_BLOCKS_STICKY_HEADER: &[&str] = &["scrollback", "always", "off"];
 const TAB_STYLE: &[&str] = &["native", "sidebar"];
 const ANIMATION_SPEED: &[&str] = &["normal", "slow", "slower"];
 const CURSOR_STYLE: &[&str] = &["block", "beam", "underline"];
@@ -410,6 +412,21 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         "terminal.terminal_anchor",
         "Terminal anchor",
         Kind::Enum(TERMINAL_ANCHOR),
+    ),
+    (
+        "terminal.command_blocks_gutter",
+        "Command block gutter",
+        Kind::Enum(COMMAND_BLOCKS_GUTTER),
+    ),
+    (
+        "terminal.command_blocks_sticky_header",
+        "Sticky command header",
+        Kind::Enum(COMMAND_BLOCKS_STICKY_HEADER),
+    ),
+    (
+        "terminal.command_blocks_badges",
+        "Command block badges",
+        Kind::Bool,
     ),
     ("session.persist", "Restore layout and agents", Kind::Bool),
     (

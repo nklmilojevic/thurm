@@ -473,28 +473,40 @@ extension TerminalView {
 
     func layoutOverlays() {
         progressBar?.frame = NSRect(x: 0, y: 0, width: bounds.width, height: ProgressBarView.height)
-        if let badge = lockBadge {
-            badge.frame = NSRect(x: bounds.width - 26, y: 6, width: 18, height: 18)
-        }
+        let hasProgress = progressBar != nil && progressBar?.isHidden == false
         if let sticky = stickyCommandHeader, !sticky.isHidden {
-            let hasProgress = progressBar != nil && progressBar?.isHidden == false
-            let topY: CGFloat = hasProgress ? ProgressBarView.height + 6 : 6
-            let leftMargin: CGFloat = 10
-            var rightMargin: CGFloat = (lockBadge != nil && lockBadge?.isHidden == false) ? 32 : 10
+            let topY: CGFloat = hasProgress ? ProgressBarView.height : 0
+            var nextTrailingInset: CGFloat = 8
+            var collapsedByFindBar = false
             if let container, let bar = container.findBar, !bar.isHidden {
                 let barInSelf = convert(bar.frame, from: container)
-                if barInSelf.minY < topY + StickyCommandHeaderView.height && barInSelf.maxY > topY
-                    && barInSelf.minX > leftMargin + 120 {
-                    rightMargin = max(rightMargin, bounds.width - barInSelf.minX + 8)
+                if barInSelf.minY < topY + StickyCommandHeaderView.height
+                    && barInSelf.maxY > topY
+                    && barInSelf.maxX > 0
+                    && barInSelf.minX < bounds.width {
+                    let candidateInset = max(8, bounds.width - barInSelf.minX + 8)
+                    if barInSelf.minX < 180 || bounds.width - candidateInset < 180 {
+                        collapsedByFindBar = true
+                    } else {
+                        nextTrailingInset = candidateInset
+                    }
                 }
             }
-            let availWidth = max(0, bounds.width - leftMargin - rightMargin)
-            if availWidth >= 140 && bounds.height >= StickyCommandHeaderView.height + 16 {
-                let size = sticky.refit(maxWidth: min(availWidth, 640))
-                sticky.frame = NSRect(x: leftMargin, y: topY, width: min(availWidth, size.width), height: size.height)
+            if bounds.width >= 180,
+               bounds.height >= StickyCommandHeaderView.height + 16,
+               !collapsedByFindBar {
+                sticky.trailingInset = nextTrailingInset
+                sticky.frame = NSRect(x: 0, y: topY, width: bounds.width, height: StickyCommandHeaderView.height)
             } else {
                 sticky.frame = .zero
             }
+        }
+        if let badge = lockBadge {
+            let stickyVisible = stickyCommandHeader.map { !$0.isHidden && !$0.frame.isEmpty } ?? false
+            let badgeY: CGFloat = stickyVisible
+                ? stickyCommandHeader!.frame.maxY + 6
+                : (hasProgress ? ProgressBarView.height + 6 : 6)
+            badge.frame = NSRect(x: bounds.width - 26, y: badgeY, width: 18, height: 18)
         }
         offlineOverlay?.frame = bounds
         var bottomY = bounds.height - 10
@@ -574,15 +586,21 @@ extension TerminalView {
 
     func updateStickyCommandHeader() {
         let altScreen = (renderer.snapshot.info.modes & TermMode.altScreen) != 0
+        let mode = SessionManager.shared.config.commandBlocksStickyHeader
         guard !isDetached, !isOffline, !isHiddenOrHasHiddenAncestor, !isInCopyMode,
               let stickyBlock = CommandBlockUIState.stickyBlock(
                   in: commandBlocks,
                   altScreen: altScreen,
                   displayOffset: renderer.snapshot.info.display_offset,
-                  copyModeActive: isInCopyMode
+                  copyModeActive: isInCopyMode,
+                  mode: mode
               )
         else {
+            let wasVisible = stickyCommandHeader?.isHidden == false
             stickyCommandHeader?.isHidden = true
+            if wasVisible {
+                layoutOverlays()
+            }
             return
         }
 
