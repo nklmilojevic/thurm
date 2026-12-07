@@ -312,6 +312,7 @@ impl Daemon {
         st.closed = true;
         st.quarantined = false;
         st.restoring = false;
+        st.nvim_owner = None;
         st.pty.hangup();
         drop(st);
         self.remove_sealed_file(stale_seal);
@@ -348,6 +349,7 @@ impl Daemon {
             st.closed = true;
             st.quarantined = false;
             st.restoring = false;
+            st.nvim_owner = None;
             st.pty.hangup();
             (stale, stale_persist)
         };
@@ -637,6 +639,7 @@ impl Daemon {
                 st.closed = true;
                 st.quarantined = false;
                 st.restoring = false;
+                st.nvim_owner = None;
                 if let Some(seal) = st.take_suspended_file() {
                     stale_seals.push(seal);
                 }

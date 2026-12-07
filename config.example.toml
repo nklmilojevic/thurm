@@ -279,6 +279,8 @@ presets = []
 detect = true
 # Show the program's name in place of its process name in titles ("Neovim" for "nvim").
 names = true
+# Delegate Cmd+D / Cmd+Shift+D splits to Neovim when focused inside a `thurm-nvim` pane.
+nvim_split_delegation = true
 # Add a program definition, or use an existing id to override it.
 # Remove the comment prefix from the full block to enable this example.
 # The default list of custom definitions is empty.

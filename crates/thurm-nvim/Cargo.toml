@@ -15,6 +15,7 @@ thurm-proto.workspace = true
 thurm-config.workspace = true
 thurm-client.workspace = true
 rmpv.workspace = true
+serde_json.workspace = true
 libc.workspace = true
 signal-hook.workspace = true
 crossbeam-channel.workspace = true

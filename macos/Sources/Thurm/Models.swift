@@ -642,11 +642,18 @@ struct PaneInfo: Sendable {
         "zsh", "bash", "fish", "sh", "dash", "tcsh", "csh", "ksh", "nu", "pwsh", "elvish", "xonsh", "login",
     ]
 
-    /// True when the foreground process is something other than an idle shell.
-    var hasRunningProcess: Bool {
-        guard alive, var name = foregroundName, !name.isEmpty else { return false }
+    /// Strips any leading `"-"` login marker and directory prefix from a foreground process name.
+    static func normalizedExecutableName(_ raw: String?) -> String? {
+        guard var name = raw, !name.isEmpty else { return nil }
         if name.hasPrefix("-") { name.removeFirst() }
         name = (name as NSString).lastPathComponent
+        if name.hasPrefix("-") { name.removeFirst() }
+        return name.isEmpty ? nil : name
+    }
+
+    /// True when the foreground process is something other than an idle shell.
+    var hasRunningProcess: Bool {
+        guard alive, let name = Self.normalizedExecutableName(foregroundName) else { return false }
         return !PaneInfo.shells.contains(name)
     }
 }

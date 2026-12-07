@@ -354,6 +354,8 @@ install_hooks = true
 detect = true
 # Show the program's name in place of its process name in titles ("Neovim" for "nvim").
 names = true
+# Delegate Cmd+D / Cmd+Shift+D splits to Neovim when focused inside a `thurm-nvim` pane.
+nvim_split_delegation = true
 
 # Teach Thurm about another program, or override a built-in one by its id:
 # [[programs.define]]

@@ -2861,6 +2861,7 @@ dependencies = [
  "libc",
  "log",
  "rmpv",
+ "serde_json",
  "signal-hook",
  "thurm-client",
  "thurm-config",

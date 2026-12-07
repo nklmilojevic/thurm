@@ -2282,3 +2282,71 @@ fn overlay_failure_fails_closed_for_persist_scrollback_encrypted() {
     // Removing the overlay restores the base setting.
     assert!(load().0.session.persist_scrollback_encrypted);
 }
+
+#[test]
+fn nvim_split_delegation_and_thurm_nvim_program_def() {
+    let def = Config::default();
+    assert!(def.programs.nvim_split_delegation);
+
+    let shipped = Config::parse_strict(DEFAULT_CONFIG_TOML).unwrap();
+    assert!(shipped.programs.nvim_split_delegation);
+    assert_eq!(
+        Config {
+            config_version: 0,
+            ..shipped
+        },
+        def
+    );
+
+    let example = Config::parse_strict(include_str!("../../../config.example.toml")).unwrap();
+    assert!(example.programs.nvim_split_delegation);
+    assert_eq!(
+        Config {
+            config_version: 0,
+            ..example
+        },
+        def
+    );
+
+    let disabled = Config::parse("[programs]\nnvim_split_delegation = false\n").unwrap();
+    assert!(!disabled.programs.nvim_split_delegation);
+
+    let dir = std::env::temp_dir().join(format!("thurm-nvim-cfg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(&cfg_path, DEFAULT_CONFIG_TOML).unwrap();
+
+    settings::set_at(
+        &cfg_path,
+        "programs.nvim_split_delegation",
+        &serde_json::json!(false),
+    )
+    .unwrap();
+    let (reloaded, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(!reloaded.programs.nvim_split_delegation);
+
+    let view = settings::view_at(&cfg_path);
+    let item = view["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["key"] == "programs.nvim_split_delegation")
+        .unwrap();
+    assert_eq!(item["source"], "overlay");
+    assert!(!item["doc"].as_str().unwrap().is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+
+    let programs = builtin_programs();
+    let thurm_nvim = identify(&programs, "thurm-nvim", &[]).expect("thurm-nvim program");
+    assert_eq!(thurm_nvim.id, "thurm-nvim");
+    assert_eq!(thurm_nvim.name, "Neovim");
+    assert_eq!(thurm_nvim.icon, "neovim");
+    assert_eq!(thurm_nvim.color.as_deref(), Some("#57a143"));
+    assert_eq!(thurm_nvim.ink.as_deref(), Some("#ffffff"));
+
+    let plain_nvim = identify(&programs, "nvim", &[]).expect("neovim program");
+    assert_eq!(plain_nvim.id, "neovim");
+    assert_eq!(plain_nvim.icon, "neovim");
+}

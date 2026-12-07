@@ -98,6 +98,12 @@ struct FilePreviewRequest: Sendable {
     let isRemote: Bool
 }
 
+struct NeovimFileOpenTarget: Equatable, Sendable {
+    let path: String
+    let line: Int?
+    let cwd: String?
+}
+
 extension TerminalView {
     // MARK: Edit actions
 
@@ -1177,6 +1183,13 @@ extension TerminalView {
                                     keyEquivalent: "")
             item.target = self
             item.representedObject = request
+            if let nvimTarget = neovimOpenTarget(for: request) {
+                let nvimItem = menu.addItem(withTitle: "Open in Neovim Split",
+                                            action: #selector(openInNeovimFromMenu(_:)),
+                                            keyEquivalent: "")
+                nvimItem.target = self
+                nvimItem.representedObject = nvimTarget
+            }
             menu.addItem(NSMenuItem.separator())
         }
         if let link {
@@ -1233,6 +1246,70 @@ extension TerminalView {
 
     func filePreviewRequest(_ file: TerminalFileReference) -> FilePreviewRequest {
         FilePreviewRequest(reference: file, cwd: SessionManager.shared.panes[pane]?.cwd, isRemote: pane.isRemote)
+    }
+
+    func neovimOpenTarget(
+        for request: FilePreviewRequest,
+        isConnected: (HostId) -> Bool = { SessionManager.shared.isHostConnectedForTesting?($0) ?? Core.shared.isConnected($0) }
+    ) -> NeovimFileOpenTarget? {
+        if request.isRemote && !isConnected(pane.host) {
+            return nil
+        }
+        if let cwd = request.cwd, !cwd.isEmpty, !NvimOpenPathValidator.isValidPath(cwd) {
+            return nil
+        }
+        let rawPath: String
+        switch request.reference {
+        case .fileURL(let url):
+            guard url.isFileURL,
+                  let parts = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                  parts.user == nil, parts.password == nil, parts.port == nil,
+                  parts.query == nil, parts.fragment == nil,
+                  parts.path.hasPrefix("/") else {
+                return nil
+            }
+            if !request.isRemote {
+                let host = (parts.host ?? "").lowercased()
+                let localHostName = ProcessInfo.processInfo.hostName.lowercased()
+                guard host.isEmpty || host == "localhost" || host == localHostName else {
+                    return nil
+                }
+            }
+            rawPath = parts.path
+        case .path(let value):
+            guard value.hasPrefix("/") || !value.contains("://"),
+                  !value.hasPrefix("~") || value.hasPrefix("~/") else {
+                return nil
+            }
+            let (baseWithoutLoc, _, _) = AgentSmartFileScanner.splitLocation(value)
+            if let colon = baseWithoutLoc.firstIndex(of: ":"), !baseWithoutLoc[..<colon].contains("/") {
+                return nil
+            }
+            rawPath = value
+        }
+
+        guard NvimOpenPathValidator.isValidPath(rawPath) else { return nil }
+        if !request.isRemote,
+           let literalPath = try? TerminalFileReference.path(rawPath).resolve(cwd: request.cwd, isRemote: false).path,
+           FileManager.default.fileExists(atPath: literalPath) {
+            return NeovimFileOpenTarget(path: rawPath, line: nil, cwd: request.cwd)
+        }
+        let (cleanPath, parsedLine, _) = AgentSmartFileScanner.splitLocation(rawPath)
+        guard NvimOpenPathValidator.isValidPath(cleanPath) else { return nil }
+        let validLine = parsedLine.flatMap { ($0 > 0 && $0 <= Int(UInt32.max)) ? $0 : nil }
+        return NeovimFileOpenTarget(path: cleanPath, line: validLine, cwd: request.cwd)
+    }
+
+    @objc func openInNeovimFromMenu(_ sender: NSMenuItem) {
+        guard let target = sender.representedObject as? NeovimFileOpenTarget else { return }
+        SessionManager.shared.openInNeovimSplit(
+            path: target.path,
+            line: target.line,
+            relativeTo: target.cwd,
+            pane: pane
+        ) { [weak self] message in
+            self?.showToast(message, duration: 5)
+        }
     }
 
     /// Opens a file preview in Leaf when the Leaf plugin is active on this pane's host, else

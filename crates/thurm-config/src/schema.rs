@@ -740,6 +740,8 @@ pub struct ProgramsConfig {
     /// Show the program's display name in place of its process name in titles ("Neovim
     /// package.json" for "nvim package.json").
     pub names: bool,
+    /// Delegate Cmd+D / Cmd+Shift+D splits to Neovim when focused inside a `thurm-nvim` pane.
+    pub nvim_split_delegation: bool,
     /// Additional / overriding program definitions.
     pub define: Vec<ProgramDef>,
 }
@@ -749,6 +751,7 @@ impl Default for ProgramsConfig {
         Self {
             detect: true,
             names: true,
+            nvim_split_delegation: true,
             define: Vec::new(),
         }
     }

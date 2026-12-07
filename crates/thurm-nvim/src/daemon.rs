@@ -2,7 +2,7 @@
 //! them. One thread owns all state; the others only read (Neovim, helpers, terminals) or run
 //! blocking requests to Thurm, and post what happened as a [`Msg`].
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
@@ -16,7 +16,8 @@ use crossbeam_channel::{Receiver, Sender, unbounded};
 use rmpv::Value;
 use thurm_client::{Client, ConnectOptions};
 use thurm_proto::{
-    CreatePane, FloatPlace, PaneId, PaneSize, Request, Response, SplitDir, UiCommand,
+    CreatePane, Event, FloatPlace, Layout, LayoutNode, PaneId, PaneSize, Request, Response,
+    SplitDir, UiCommand,
 };
 
 use crate::cell::{FrameCell, Text};
@@ -26,7 +27,7 @@ use crate::launch::{self, helper_socket, log_path, nvim_socket};
 use crate::nvim::{self, Message, Nvim};
 use crate::render::{PaneRenderer, enter_modes, leave_modes};
 use crate::view::{PaneView, compose, compose_card};
-use crate::{fdpass, helper, tty};
+use crate::{fdpass, helper, layout, tty};
 
 const WINDOWS_LUA: &str = include_str!("windows.lua");
 
@@ -43,6 +44,12 @@ const ESCAPE_DELAY: Duration = Duration::from_millis(25);
 const NVIM_EXIT_GRACE: Duration = Duration::from_secs(2);
 
 const OWN_FOCUS_GRACE: Duration = Duration::from_millis(600);
+
+/// How long a Neovim-initiated resize waits for Thurm's `Msg::Resized` before reconciling
+/// Neovim back to Thurm's actual PTY size (when clamped or single-pane).
+const RESIZE_RECONCILE_DELAY: Duration = Duration::from_millis(150);
+
+const MAX_PENDING_RESIZE_ASKS: usize = 32;
 
 /// How long a card may take to show: its pane is made unseen and shown once it has drawn the
 /// picker, which meanwhile shows nowhere. A card not shown by then is given up, and the picker
@@ -72,6 +79,12 @@ enum Msg {
     EscapeTimer(u32, u64),
     /// Card pane `id` was asked for [`CARD_OPEN_GRACE`] ago.
     CardTimer(u32),
+    /// Event pushed by `thurmd` (e.g. `Event::NvimSplit`, `Event::NvimOpen`).
+    ThurmEvent(Box<Event>),
+    /// Reconcile pane `id` back to its PTY size if Thurm did not resize it in time.
+    ResizeReconcileTimer(u32, u64),
+    /// Immediately reconcile pane `id` back to its PTY size (e.g. ResizeSplit rejected).
+    ResizeReconcileNow(u32),
     Signal,
 }
 
@@ -84,7 +97,46 @@ enum ThurmOp {
         dir: SplitDir,
         size: (u16, u16),
     },
+    NewTab {
+        id: u32,
+        command: Vec<String>,
+        target: Option<PaneId>,
+        size: (u16, u16),
+        background: bool,
+    },
+    Register(Vec<PaneId>),
     Focus(PaneId),
+    MoveToNewTab {
+        pane: PaneId,
+        target: Option<PaneId>,
+        background: bool,
+    },
+    ResizeSplit {
+        id: u32,
+        pane: PaneId,
+        dir: SplitDir,
+        delta_cells: i16,
+        target_cells: Option<u16>,
+    },
+    FocusNeighbor {
+        pane: PaneId,
+        dir: SplitDir,
+        count: u32,
+    },
+    MoveToEdge {
+        pane: PaneId,
+        dir: SplitDir,
+    },
+    Swap {
+        pane: PaneId,
+        count: u32,
+    },
+    Rotate {
+        pane: PaneId,
+        reverse: bool,
+        count: u32,
+    },
+    Equalize(PaneId),
     /// The pane of a floating card, not shown yet, its terminal `size`.
     Card {
         id: u32,
@@ -199,6 +251,10 @@ struct Pane {
     thurm: Option<PaneId>,
     /// The Neovim window it shows; none while waiting for a reopened window.
     win: Option<i64>,
+    /// The Neovim tabpage holding `win`.
+    tab: Option<i64>,
+    /// Original Neovim window ID when waiting for a reopened window (`thurm_reopen_to`).
+    reopen_from: Option<i64>,
     /// Its window has had a grid: when the grid goes away, so does the window.
     seen_grid: bool,
     tty: Option<Tty>,
@@ -211,6 +267,14 @@ struct Pane {
     status: Option<Vec<FrameCell>>,
     /// The window size last asked of Neovim.
     asked_size: Option<(u16, u16)>,
+    /// Thurm-driven sizes sent to `thurm_nvim.size` whose echoed `grid_resize` should be suppressed.
+    pending_resize_asks: VecDeque<(u16, u16)>,
+    /// Last grid size observed from Neovim redraws for `win`.
+    observed_grid_size: Option<(u16, u16)>,
+    /// When a Neovim-driven resize was sent to Thurm.
+    nvim_resize_inflight_at: Option<Instant>,
+    /// Monotonic generation for debouncing 150ms resize reconciliation timers.
+    resize_gen: u64,
     /// A bracketed paste is under way and Neovim has its first part (`nvim_paste` phase 1).
     pasting: bool,
     /// Reads from its terminal so far, to tell whether one came after a lone ESC.
@@ -230,6 +294,8 @@ impl Pane {
             id,
             thurm: None,
             win,
+            tab: None,
+            reopen_from: None,
             seen_grid: false,
             tty: None,
             helper: None,
@@ -240,6 +306,10 @@ impl Pane {
             focused: false,
             status: None,
             asked_size: None,
+            pending_resize_asks: VecDeque::new(),
+            observed_grid_size: None,
+            nvim_resize_inflight_at: None,
+            resize_gen: 0,
             pasting: false,
             reads: 0,
             card: None,
@@ -279,7 +349,13 @@ enum Pending {
     ApiInfo,
     Setup,
     Statuslines(Vec<u32>),
+    TabMove(u32),
     Ignore,
+}
+
+struct PendingTabMove {
+    pane_id: u32,
+    old_win: i64,
 }
 
 pub struct Daemon {
@@ -290,13 +366,17 @@ pub struct Daemon {
     next_id: u32,
     pending: HashMap<u32, Pending>,
     ready: bool,
-    anchor: i64,
+    anchors: HashSet<i64>,
     /// Neovim's current window, as last reported.
     current: i64,
+    /// Window -> Neovim tabpage handle.
+    win_tabs: HashMap<i64, i64>,
     /// Ordinary windows asked to become external.
     asked: HashSet<i64>,
     /// Windows closing to reopen (`:close` of the last one): their pane waits for the new one.
     reopening: HashSet<i64>,
+    /// Mapping from reopened window ID -> original window ID (`thurm_reopen_to`).
+    reopen_to: HashMap<i64, i64>,
     /// New windows and where Neovim put them: (side by side, before, split from).
     splits: HashMap<i64, (bool, bool, i64)>,
     statuslines_wanted: bool,
@@ -306,6 +386,10 @@ pub struct Daemon {
     focus_gen: u64,
     /// A Thurm focus change of ours, and when: until it lands, focus reports are stale.
     own_focus: Option<(PaneId, Instant)>,
+    /// A `make_current(win)` call awaiting Neovim's echoed `thurm_win(win)`.
+    suppressed_win_echo: Option<(i64, Instant)>,
+    /// In-flight `<C-w>T` tab move for a pane, keeping its `PaneId` across window rebinding.
+    pending_tab_move: Option<PendingTabMove>,
     /// The float Neovim's focus is in (a picker's input), if any: its group gets a card.
     current_float: Option<i64>,
     /// A picker's prompt, shown before the picker takes the focus (Snacks draws its windows
@@ -512,12 +596,15 @@ fn accept_helpers(listener: UnixListener, tx: Sender<Msg>) {
 
 /// Connects to Thurm and runs its requests on a thread of their own.
 fn start_thurm(tx: Sender<Msg>) -> Option<Sender<ThurmOp>> {
+    let tx_ev = tx.clone();
     let client = match Client::connect(
         ConnectOptions {
             client_name: "thurm-nvim",
             ..Default::default()
         },
-        |_| {},
+        move |ev| {
+            let _ = tx_ev.send(Msg::ThurmEvent(Box::new(ev)));
+        },
         || {},
     ) {
         Ok(c) => c,
@@ -540,9 +627,126 @@ fn start_thurm(tx: Sender<Msg>) -> Option<Sender<ThurmOp>> {
                     let pane = split(&client, command, from, dir, size);
                     let _ = tx.send(Msg::Created { id, pane });
                 }
+                ThurmOp::NewTab {
+                    id,
+                    command,
+                    target,
+                    size,
+                    background,
+                } => {
+                    let pane = new_tab(&client, command, target, size, background);
+                    let _ = tx.send(Msg::Created { id, pane });
+                }
+                ThurmOp::Register(panes) => {
+                    if let Err(e) = client.request(Request::NvimRegister { panes }) {
+                        log::warn!("nvim register: {e}");
+                    }
+                }
                 ThurmOp::Focus(pane) => {
                     if let Err(e) = client.request(Request::Ui(UiCommand::Focus { pane })) {
                         log::warn!("focus {pane}: {e}");
+                    }
+                }
+                ThurmOp::MoveToNewTab {
+                    pane,
+                    target,
+                    background,
+                } => {
+                    if client
+                        .request(Request::Ui(UiCommand::MoveToNewTab {
+                            pane,
+                            target,
+                            background,
+                        }))
+                        .is_err()
+                    {
+                        let _ = client.request(Request::Ui(UiCommand::NewTab {
+                            pane,
+                            new_window: false,
+                        }));
+                    }
+                }
+                ThurmOp::ResizeSplit {
+                    id,
+                    pane,
+                    dir,
+                    delta_cells,
+                    target_cells,
+                } => {
+                    if let Err(e) = client.request(Request::Ui(UiCommand::ResizeSplit {
+                        pane,
+                        dir,
+                        delta_cells,
+                        target_cells,
+                    })) {
+                        log::debug!("resize split {pane}: {e}");
+                        let _ = tx.send(Msg::ResizeReconcileNow(id));
+                    }
+                }
+                ThurmOp::FocusNeighbor { pane, dir, count } => {
+                    if let Some(root) = fetch_tab_root(&client, pane) {
+                        let mut cur = pane;
+                        for _ in 0..count.clamp(1, 16) {
+                            let Some(next) = layout::neighbor(&root, cur, dir) else {
+                                break;
+                            };
+                            cur = next;
+                        }
+                        if cur != pane
+                            && let Err(e) =
+                                client.request(Request::Ui(UiCommand::Focus { pane: cur }))
+                        {
+                            log::warn!("focus neighbor {cur}: {e}");
+                        }
+                    }
+                }
+                ThurmOp::MoveToEdge { pane, dir } => {
+                    if client
+                        .request(Request::Ui(UiCommand::MovePaneToEdge { pane, dir }))
+                        .is_err()
+                        && let Some(root) = fetch_tab_root(&client, pane)
+                        && let Some(target) = layout::edge_fallback_target(&root, pane, dir)
+                    {
+                        let _ = client.request(Request::Ui(UiCommand::MovePane {
+                            pane,
+                            target,
+                            dir,
+                            percent: None,
+                        }));
+                    }
+                }
+                ThurmOp::Swap { pane, count } => {
+                    if let Some(root) = fetch_tab_root(&client, pane)
+                        && let Some(target) = layout::swap_target(&root, pane, count)
+                    {
+                        let _ = client.request(Request::Ui(UiCommand::SwapPanes {
+                            a: pane,
+                            b: target,
+                        }));
+                    }
+                }
+                ThurmOp::Rotate {
+                    pane,
+                    reverse,
+                    count,
+                } => {
+                    if let Some(root) = fetch_tab_root(&client, pane) {
+                        let n = layout::ordered_panes(&root).len();
+                        if n >= 2 {
+                            let steps = (count.max(1) as usize) % n;
+                            let pairs = layout::rotate_swaps(&root, reverse);
+                            for _ in 0..steps {
+                                for &(a, b) in &pairs {
+                                    let _ = client
+                                        .request(Request::Ui(UiCommand::SwapPanes { a, b }));
+                                }
+                            }
+                        }
+                    }
+                }
+                ThurmOp::Equalize(pane) => {
+                    if let Err(e) = client.request(Request::Ui(UiCommand::Equalize { pane })) {
+                        log::warn!("equalize {pane}: {e}");
                     }
                 }
                 ThurmOp::Card {
@@ -647,6 +851,61 @@ fn split(
     Some(pane)
 }
 
+fn new_tab(
+    client: &Arc<Client>,
+    command: Vec<String>,
+    target: Option<PaneId>,
+    size: (u16, u16),
+    background: bool,
+) -> Option<PaneId> {
+    let created = client.request(Request::CreatePane(CreatePane {
+        command: Some(command),
+        size: PaneSize {
+            cols: size.0,
+            rows: size.1,
+            ..PaneSize::default()
+        },
+        inherit_cwd_from: target,
+        ..Default::default()
+    }));
+    let pane = match created {
+        Ok(Response::PaneCreated { pane }) => pane,
+        other => {
+            log::warn!("creating a tab pane: {other:?}");
+            return None;
+        }
+    };
+    let open = UiCommand::Open {
+        pane,
+        split: None,
+        target,
+        new_window: false,
+        percent: None,
+        background,
+    };
+    if client.request(Request::Ui(open)).is_err()
+        && let Err(e) = client.request(Request::Ui(UiCommand::NewTab {
+            pane,
+            new_window: false,
+        }))
+    {
+        log::warn!("showing tab pane {pane}: {e}");
+        let _ = client.request(Request::ClosePane { pane });
+        return None;
+    }
+    Some(pane)
+}
+
+fn fetch_tab_root(client: &Arc<Client>, pane: PaneId) -> Option<LayoutNode> {
+    let Ok(Response::Layout(Some(json))) = client.request(Request::GetLayout) else {
+        return None;
+    };
+    let Ok(layout) = serde_json::from_str::<Layout>(&json) else {
+        return None;
+    };
+    layout.tab_of(pane).map(|t| t.root.clone())
+}
+
 /// The pane of a floating card running `command`, shown nowhere yet: it shows once it has
 /// drawn its group ([`ThurmOp::ShowCard`]).
 fn card(
@@ -683,10 +942,12 @@ impl Daemon {
             next_id: 1,
             pending: HashMap::new(),
             ready: false,
-            anchor: 0,
+            anchors: HashSet::new(),
             current: 0,
+            win_tabs: HashMap::new(),
             asked: HashSet::new(),
             reopening: HashSet::new(),
+            reopen_to: HashMap::new(),
             splits: HashMap::new(),
             statuslines_wanted: false,
             statuslines_in_flight: false,
@@ -694,6 +955,8 @@ impl Daemon {
             ui_focused: true,
             focus_gen: 0,
             own_focus: None,
+            suppressed_win_echo: None,
+            pending_tab_move: None,
             current_float: None,
             picker: None,
             no_card: HashSet::new(),
@@ -706,6 +969,7 @@ impl Daemon {
     }
 
     fn start(&mut self) -> io::Result<()> {
+        self.register_nvim_panes();
         let (cols, rows) = self
             .panes
             .first()
@@ -794,6 +1058,7 @@ impl Daemon {
                 {
                     p.cols = c;
                     p.rows = r;
+                    p.nvim_resize_inflight_at = None;
                     p.renderer.invalidate();
                 }
                 self.size_windows()?;
@@ -818,9 +1083,10 @@ impl Daemon {
                         self.show_card(id);
                         return Ok(true);
                     }
+                    let focus_now = p.win == Some(current) && !p.focused;
+                    self.register_nvim_panes();
                     // Its window became current before Thurm made the pane (`:vsplit`).
-                    if p.win == Some(current)
-                        && !p.focused
+                    if focus_now
                         && let Some(ops) = &self.thurm_ops
                     {
                         self.own_focus = Some((t, Instant::now()));
@@ -878,6 +1144,26 @@ impl Daemon {
                 {
                     self.ui_focused = false;
                     self.request("nvim_ui_set_focus", vec![false.into()], Pending::Ignore)?;
+                }
+            }
+            Msg::ThurmEvent(ev) => self.handle_thurm_event(*ev)?,
+            Msg::ResizeReconcileTimer(id, generation) => {
+                if let Some(p) = self.pane_mut(id)
+                    && p.resize_gen == generation
+                    && p.nvim_resize_inflight_at.is_some()
+                {
+                    p.nvim_resize_inflight_at = None;
+                    p.asked_size = None;
+                    self.size_windows()?;
+                }
+            }
+            Msg::ResizeReconcileNow(id) => {
+                if let Some(p) = self.pane_mut(id)
+                    && p.nvim_resize_inflight_at.is_some()
+                {
+                    p.nvim_resize_inflight_at = None;
+                    p.asked_size = None;
+                    self.size_windows()?;
                 }
             }
         }
@@ -951,12 +1237,43 @@ impl Daemon {
                         self.after_flush()?;
                     }
                 }
+                "thurm_anchor" => {
+                    let win = params.first().and_then(nvim::handle).unwrap_or(0);
+                    let active = params.get(1).and_then(Value::as_bool).unwrap_or(true);
+                    if win != 0 {
+                        if active {
+                            self.anchors.insert(win);
+                        } else {
+                            self.anchors.remove(&win);
+                        }
+                    }
+                }
+                "thurm_win_tab" => {
+                    let win = params.first().and_then(nvim::handle).unwrap_or(0);
+                    let tab = params.get(1).and_then(nvim::handle).unwrap_or(0);
+                    if win != 0 && tab != 0 {
+                        self.win_tabs.insert(win, tab);
+                        if let Some(p) = self.panes.iter_mut().find(|p| p.win == Some(win)) {
+                            p.tab = Some(tab);
+                        }
+                    }
+                }
                 "thurm_split" => {
                     let win = params.first().and_then(nvim::handle).unwrap_or(0);
                     let side = params.get(1).and_then(Value::as_bool).unwrap_or(true);
                     let before = params.get(2).and_then(Value::as_bool).unwrap_or(false);
                     let from = params.get(3).and_then(nvim::handle).unwrap_or(0);
+                    if let Some(tab) = params.get(4).and_then(nvim::handle) {
+                        self.win_tabs.insert(win, tab);
+                    }
                     self.splits.insert(win, (side, before, from));
+                }
+                "thurm_wincmd" => {
+                    let action = params.first().and_then(Value::as_str).unwrap_or("");
+                    let dir = params.get(1).and_then(Value::as_str).unwrap_or("");
+                    let win = params.get(2).and_then(nvim::handle).unwrap_or(0);
+                    let count = params.get(3).and_then(Value::as_i64).unwrap_or(0);
+                    self.handle_wincmd(action, dir, win, count)?;
                 }
                 "thurm_win" => {
                     let win = params.first().and_then(nvim::handle).unwrap_or(0);
@@ -975,7 +1292,33 @@ impl Daemon {
                 }
                 "thurm_reopen" => {
                     if let Some(w) = params.first().and_then(nvim::handle) {
-                        self.reopening.insert(w);
+                        let root = self.reopen_to.get(&w).copied().unwrap_or(w);
+                        self.reopening.insert(root);
+                    }
+                }
+                "thurm_reopen_to" => {
+                    if let (Some(old_w), Some(new_w)) = (
+                        params.first().and_then(nvim::handle),
+                        params.get(1).and_then(nvim::handle),
+                    ) {
+                        let root = self.reopen_to.remove(&old_w).unwrap_or(old_w);
+                        self.reopen_to.insert(new_w, root);
+                        if let Some(tab) = params.get(2).and_then(nvim::handle) {
+                            self.win_tabs.insert(new_w, tab);
+                        }
+                    }
+                }
+                "thurm_reopen_cancel" => {
+                    if let Some(w) = params.first().and_then(nvim::handle) {
+                        self.reopening.remove(&w);
+                        if let Some(i) = self
+                            .panes
+                            .iter()
+                            .position(|p| p.win.is_none() && p.reopen_from == Some(w))
+                        {
+                            let mut p = self.panes.remove(i);
+                            p.release();
+                        }
                     }
                 }
                 _ => {}
@@ -1004,8 +1347,13 @@ impl Daemon {
                     }
                     Err(e) => {
                         log::warn!("Neovim: {}", nvim::error_text(&e));
-                        if matches!(what, Pending::Statuslines(_)) {
-                            self.statuslines_in_flight = false;
+                        match what {
+                            Pending::Statuslines(_) => self.statuslines_in_flight = false,
+                            Pending::TabMove(_) => {
+                                self.pending_tab_move = None;
+                                self.reconcile()?;
+                            }
+                            _ => {}
                         }
                         return Ok(());
                     }
@@ -1028,15 +1376,65 @@ impl Daemon {
                     Pending::Setup => {
                         let a = result.as_array().cloned().unwrap_or_default();
                         let first = a.first().and_then(nvim::handle).unwrap_or(0);
-                        self.anchor = a.get(1).and_then(nvim::handle).unwrap_or(0);
+                        if let Some(anchor) = a.get(1).and_then(nvim::handle) {
+                            self.anchors.insert(anchor);
+                        }
+                        let first_tab = a.get(2).and_then(nvim::handle);
+                        if let Some(tab) = first_tab {
+                            self.win_tabs.insert(first, tab);
+                        }
                         self.current = first;
                         if let Some(p) = self.pane_mut(0) {
                             p.win = Some(first);
+                            p.tab = first_tab;
                         }
                         self.asked.insert(first);
                         self.ready = true;
+                        self.register_nvim_panes();
                         self.reconcile()?;
                         self.draw_all();
+                    }
+                    Pending::TabMove(id) => {
+                        let pending = self.pending_tab_move.take();
+                        if let Some(a) = result.as_array()
+                            && let (Some(new_win), Some(new_tab)) =
+                                (a.first().and_then(nvim::handle), a.get(1).and_then(nvim::handle))
+                        {
+                            if let Some(old) = pending {
+                                self.win_tabs.remove(&old.old_win);
+                                self.splits.remove(&old.old_win);
+                                self.asked.remove(&old.old_win);
+                            }
+                            self.win_tabs.insert(new_win, new_tab);
+                            let seen_grid = self.model.grid_of_win(new_win).is_some();
+                            let thurm = if let Some(p) = self.pane_mut(id) {
+                                p.win = Some(new_win);
+                                p.tab = Some(new_tab);
+                                p.seen_grid = seen_grid;
+                                p.asked_size = None;
+                                p.observed_grid_size = None;
+                                p.pending_resize_asks.clear();
+                                p.nvim_resize_inflight_at = None;
+                                p.thurm
+                            } else {
+                                None
+                            };
+                            self.current = new_win;
+                            self.editor_pane = id;
+                            if let (Some(t), Some(ops)) = (thurm, &self.thurm_ops) {
+                                self.own_focus = Some((t, Instant::now()));
+                                let _ = ops.send(ThurmOp::MoveToNewTab {
+                                    pane: t,
+                                    target: Some(t),
+                                    background: false,
+                                });
+                            }
+                            self.reconcile()?;
+                            self.size_editor()?;
+                            self.draw_all();
+                        } else {
+                            self.reconcile()?;
+                        }
                     }
                     Pending::Statuslines(ids) => {
                         self.statuslines_in_flight = false;
@@ -1048,7 +1446,7 @@ impl Daemon {
                     Pending::UiAttach | Pending::Ignore => {}
                 }
             }
-            Message::Request { id, method } => {
+            Message::Request { id, method, .. } => {
                 self.nvim
                     .refuse(id, &format!("thurm-nvim serves no requests ({method})"))?;
             }
@@ -1059,6 +1457,7 @@ impl Daemon {
     fn after_flush(&mut self) -> io::Result<()> {
         if self.ready {
             self.reconcile()?;
+            self.detect_nvim_resizes();
             self.reconcile_cards()?;
             if self.statuslines_in_flight {
                 self.statuslines_wanted = true;
@@ -1237,6 +1636,13 @@ impl Daemon {
         // Windows that went away.
         let mut gone = Vec::new();
         for p in &mut self.panes {
+            if self
+                .pending_tab_move
+                .as_ref()
+                .is_some_and(|m| m.pane_id == p.id)
+            {
+                continue;
+            }
             let Some(w) = p.win else { continue };
             match self.model.grid_of_win(w) {
                 Some(_) => p.seen_grid = true,
@@ -1252,9 +1658,19 @@ impl Daemon {
             if let Some(w) = w
                 && self.reopening.remove(&w)
             {
+                self.win_tabs.remove(&w);
                 self.panes[i].win = None;
+                self.panes[i].reopen_from = Some(w);
+                self.panes[i].tab = None;
                 self.panes[i].seen_grid = false;
+                self.panes[i].asked_size = None;
+                self.panes[i].observed_grid_size = None;
+                self.panes[i].pending_resize_asks.clear();
+                self.panes[i].nvim_resize_inflight_at = None;
                 continue;
+            }
+            if let Some(w) = w {
+                self.win_tabs.remove(&w);
             }
             let mut p = self.panes.remove(i);
             p.release();
@@ -1271,7 +1687,7 @@ impl Daemon {
             .collect();
         for (win, kind) in wins {
             match kind {
-                WinKind::Ordinary if win != self.anchor && self.asked.insert(win) => {
+                WinKind::Ordinary if !self.anchors.contains(&win) && self.asked.insert(win) => {
                     let (c, r) = self.new_window_size(win);
                     self.lua(
                         "thurm_nvim.adopt(...)",
@@ -1280,13 +1696,30 @@ impl Daemon {
                     )?;
                 }
                 WinKind::External if !self.panes.iter().any(|p| p.win == Some(win)) => {
-                    if let Some(p) = self
-                        .panes
-                        .iter_mut()
-                        .find(|p| p.win.is_none() && p.tty.is_some() && p.card.is_none())
-                    {
+                    if self.pending_tab_move.is_some() {
+                        continue;
+                    }
+                    let target_old = self.reopen_to.remove(&win);
+                    let reopened = if let Some(old_w) = target_old {
+                        self.panes.iter_mut().find(|p| {
+                            p.win.is_none()
+                                && p.tty.is_some()
+                                && p.card.is_none()
+                                && p.reopen_from == Some(old_w)
+                        })
+                    } else {
+                        self.panes
+                            .iter_mut()
+                            .find(|p| p.win.is_none() && p.tty.is_some() && p.card.is_none())
+                    };
+                    if let Some(p) = reopened {
                         p.win = Some(win);
+                        p.reopen_from = None;
+                        p.tab = self.win_tabs.get(&win).copied();
                         p.asked_size = None;
+                        p.observed_grid_size = None;
+                        p.pending_resize_asks.clear();
+                        p.nvim_resize_inflight_at = None;
                     } else {
                         self.new_pane(win);
                     }
@@ -1297,61 +1730,115 @@ impl Daemon {
         self.size_windows()
     }
 
-    /// A guess at a new window's size until its pane says: half the pane it splits.
+    fn has_other_pane_in_tab(&self, win: i64, tab: Option<i64>) -> bool {
+        let Some(t) = tab else {
+            return false;
+        };
+        self.panes
+            .iter()
+            .any(|p| p.card.is_none() && p.tab == Some(t) && p.win.is_some() && p.win != Some(win))
+    }
+
+    /// A guess at a new window's size until its pane says: full size for a fresh tab, or half
+    /// the pane it splits within the same tab.
     fn new_window_size(&self, win: i64) -> (u16, u16) {
+        let tab = self.win_tabs.get(&win).copied();
+        let same_tab = self.has_other_pane_in_tab(win, tab);
         let (side, _, from) = self.splits.get(&win).copied().unwrap_or((true, false, 0));
         let p = self
             .panes
             .iter()
-            .find(|p| p.win == Some(from))
+            .find(|p| p.win == Some(from) && from != 0)
             .or_else(|| self.current_pane())
             .or(self.panes.first());
         let (c, r) = p
             .map(|p| (p.cols, p.view(false).text_rows()))
             .unwrap_or((80, 22));
+        if !same_tab {
+            return (c.max(1), r.max(1));
+        }
         if side {
-            ((c / 2).max(1), r)
+            ((c / 2).max(1), r.max(1))
         } else {
-            (c, (r / 2).max(1))
+            (c.max(1), (r / 2).max(1))
         }
     }
 
     fn new_pane(&mut self, win: i64) {
         let id = self.next_id;
         self.next_id += 1;
+        let tab = self.win_tabs.get(&win).copied();
+        let same_tab = self.has_other_pane_in_tab(win, tab);
         let (side, before, from_win) = self.splits.get(&win).copied().unwrap_or((true, false, 0));
-        let from = self
-            .panes
-            .iter()
-            .find(|p| p.win == Some(from_win) && from_win != 0)
-            .or_else(|| self.current_pane())
-            .and_then(|p| p.thurm);
-        let dir = match (side, before) {
-            (true, false) => SplitDir::Right,
-            (true, true) => SplitDir::Left,
-            (false, false) => SplitDir::Down,
-            (false, true) => SplitDir::Up,
-        };
         let size = self.new_window_size(win);
-        self.panes.push(Pane::new(id, Some(win)));
+        let mut pane = Pane::new(id, Some(win));
+        pane.tab = tab;
         let command = vec![
             self.exe.display().to_string(),
             launch::PANE.into(),
             self.socket.display().to_string(),
             id.to_string(),
         ];
-        match &self.thurm_ops {
-            Some(ops) => {
-                let _ = ops.send(ThurmOp::Split {
-                    id,
-                    command,
-                    from,
-                    dir,
-                    size: (size.0, size.1 + 2),
-                });
+        if same_tab {
+            let from = self
+                .panes
+                .iter()
+                .find(|p| {
+                    p.card.is_none() && p.win == Some(from_win) && from_win != 0 && p.tab == tab
+                })
+                .or_else(|| {
+                    self.panes
+                        .iter()
+                        .find(|p| p.card.is_none() && p.tab == tab && p.win.is_some())
+                })
+                .or_else(|| self.current_pane())
+                .and_then(|p| p.thurm);
+            let dir = match (side, before) {
+                (true, false) => SplitDir::Right,
+                (true, true) => SplitDir::Left,
+                (false, false) => SplitDir::Down,
+                (false, true) => SplitDir::Up,
+            };
+            self.panes.push(pane);
+            match &self.thurm_ops {
+                Some(ops) => {
+                    let _ = ops.send(ThurmOp::Split {
+                        id,
+                        command,
+                        from,
+                        dir,
+                        size: (size.0, size.1 + 2),
+                    });
+                }
+                None => {
+                    let _ = self.tx.send(Msg::Created { id, pane: None });
+                }
             }
-            None => {
-                let _ = self.tx.send(Msg::Created { id, pane: None });
+        } else {
+            let target = self
+                .current_pane()
+                .and_then(|p| p.thurm)
+                .or_else(|| {
+                    self.panes
+                        .iter()
+                        .find(|p| p.card.is_none())
+                        .and_then(|p| p.thurm)
+                });
+            let background = win != self.current;
+            self.panes.push(pane);
+            match &self.thurm_ops {
+                Some(ops) => {
+                    let _ = ops.send(ThurmOp::NewTab {
+                        id,
+                        command,
+                        target,
+                        size: (size.0, size.1 + 2),
+                        background,
+                    });
+                }
+                None => {
+                    let _ = self.tx.send(Msg::Created { id, pane: None });
+                }
             }
         }
     }
@@ -1368,9 +1855,22 @@ impl Daemon {
                 continue;
             };
             let size = (p.cols, p.view(false).text_rows());
-            if p.asked_size != Some(size) && self.model.grid_of_win(w).is_some() {
+            if p.asked_size != Some(size)
+                && let Some(g) = self.model.grid_of_win(w)
+            {
                 p.asked_size = Some(size);
-                asks.push((w, size));
+                let already_at_size = self
+                    .model
+                    .grids
+                    .get(&g)
+                    .is_some_and(|grid| (grid.cols, grid.rows) == size);
+                if !already_at_size {
+                    if p.pending_resize_asks.len() >= MAX_PENDING_RESIZE_ASKS {
+                        p.pending_resize_asks.pop_front();
+                    }
+                    p.pending_resize_asks.push_back(size);
+                    asks.push((w, size));
+                }
             }
         }
         for (w, (c, r)) in asks {
@@ -1379,6 +1879,289 @@ impl Daemon {
                 vec![w.into(), c.into(), r.into()],
                 Pending::Ignore,
             )?;
+        }
+        Ok(())
+    }
+
+    fn detect_nvim_resizes(&mut self) {
+        let mut ops_to_send = Vec::new();
+        let mut timers = Vec::new();
+        for p in &mut self.panes {
+            if p.card.is_some() {
+                continue;
+            }
+            let (Some(w), Some(_)) = (p.win, &p.tty) else {
+                continue;
+            };
+            let Some(grid_size) = self
+                .model
+                .grid_of_win(w)
+                .and_then(|g| self.model.grids.get(&g))
+                .map(|g| (g.cols, g.rows))
+            else {
+                continue;
+            };
+            if p.observed_grid_size == Some(grid_size) {
+                continue;
+            }
+            let prev_observed = p.observed_grid_size;
+            p.observed_grid_size = Some(grid_size);
+
+            let Some((old_c, old_r)) = p.asked_size else {
+                continue;
+            };
+            if prev_observed.is_none() {
+                continue;
+            }
+            if grid_size == (old_c, old_r) {
+                if let Some(pos) = p.pending_resize_asks.iter().position(|&s| s == grid_size) {
+                    p.pending_resize_asks.drain(..=pos);
+                }
+                continue;
+            }
+            if let Some(pos) = p.pending_resize_asks.iter().position(|&s| s == grid_size) {
+                p.pending_resize_asks.drain(..=pos);
+                p.asked_size = Some(grid_size);
+                continue;
+            }
+            let dc =
+                (grid_size.0 as i32 - old_c as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            let dr =
+                (grid_size.1 as i32 - old_r as i32).clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+            p.asked_size = Some(grid_size);
+            if let Some(thurm_pane) = p.thurm {
+                p.nvim_resize_inflight_at = Some(Instant::now());
+                p.resize_gen = p.resize_gen.wrapping_add(1);
+                let generation = p.resize_gen;
+                if dc != 0 {
+                    ops_to_send.push(ThurmOp::ResizeSplit {
+                        id: p.id,
+                        pane: thurm_pane,
+                        dir: SplitDir::Right,
+                        delta_cells: dc,
+                        target_cells: None,
+                    });
+                }
+                if dr != 0 {
+                    ops_to_send.push(ThurmOp::ResizeSplit {
+                        id: p.id,
+                        pane: thurm_pane,
+                        dir: SplitDir::Down,
+                        delta_cells: dr,
+                        target_cells: None,
+                    });
+                }
+                if dc != 0 || dr != 0 {
+                    timers.push((p.id, generation));
+                }
+            }
+        }
+        if let Some(ops) = &self.thurm_ops {
+            for op in ops_to_send {
+                let _ = ops.send(op);
+            }
+        }
+        for (id, generation) in timers {
+            self.schedule_resize_reconcile(id, generation);
+        }
+    }
+
+    fn schedule_resize_reconcile(&self, id: u32, generation: u64) {
+        let tx = self.tx.clone();
+        let _ = std::thread::Builder::new()
+            .name("nvim-resize-timer".into())
+            .spawn(move || {
+                std::thread::sleep(RESIZE_RECONCILE_DELAY);
+                let _ = tx.send(Msg::ResizeReconcileTimer(id, generation));
+            });
+    }
+
+    fn register_nvim_panes(&self) {
+        let panes: Vec<PaneId> = self
+            .panes
+            .iter()
+            .filter(|p| p.card.is_none())
+            .filter_map(|p| p.thurm)
+            .collect();
+        if !panes.is_empty()
+            && let Some(ops) = &self.thurm_ops
+        {
+            let _ = ops.send(ThurmOp::Register(panes));
+        }
+    }
+
+    fn handle_thurm_event(&mut self, ev: Event) -> io::Result<()> {
+        match ev {
+            Event::NvimSplit { pane, dir } => {
+                if let Some(win) = self
+                    .panes
+                    .iter()
+                    .find(|p| p.card.is_none() && p.thurm == Some(pane))
+                    .and_then(|p| p.win)
+                {
+                    let (vertical, before) = match dir {
+                        SplitDir::Right => (true, false),
+                        SplitDir::Left => (true, true),
+                        SplitDir::Down => (false, false),
+                        SplitDir::Up => (false, true),
+                    };
+                    self.lua(
+                        "thurm_nvim.split_win(...)",
+                        vec![win.into(), vertical.into(), before.into()],
+                        Pending::Ignore,
+                    )?;
+                }
+            }
+            Event::NvimOpen {
+                pane,
+                path,
+                line,
+                dir,
+                cwd,
+            } => {
+                if thurm_proto::validate_nvim_open_path(&path).is_err()
+                    || line == Some(0)
+                    || cwd
+                        .as_deref()
+                        .is_some_and(|c| thurm_proto::validate_nvim_open_cwd(c).is_err())
+                {
+                    log::warn!("ignoring invalid NvimOpen payload");
+                    return Ok(());
+                }
+                if let Some(win) = self
+                    .panes
+                    .iter()
+                    .find(|p| p.card.is_none() && p.thurm == Some(pane))
+                    .and_then(|p| p.win)
+                {
+                    let (vertical, before) = match dir {
+                        SplitDir::Right => (true, false),
+                        SplitDir::Left => (true, true),
+                        SplitDir::Down => (false, false),
+                        SplitDir::Up => (false, true),
+                    };
+                    let line_val = line.map(|l| Value::from(l as i64)).unwrap_or(Value::Nil);
+                    let cwd_val = cwd.map(Value::from).unwrap_or(Value::Nil);
+                    self.lua(
+                        "thurm_nvim.open_file(...)",
+                        vec![
+                            win.into(),
+                            path.into(),
+                            line_val,
+                            vertical.into(),
+                            before.into(),
+                            cwd_val,
+                        ],
+                        Pending::Ignore,
+                    )?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn handle_wincmd(&mut self, action: &str, dir: &str, win: i64, count: i64) -> io::Result<()> {
+        let Some(p) = self
+            .panes
+            .iter_mut()
+            .find(|p| p.card.is_none() && p.win == Some(win))
+        else {
+            return Ok(());
+        };
+        let pane_id = p.id;
+        let tab = p.tab;
+        let Some(thurm_pane) = p.thurm else {
+            return Ok(());
+        };
+        let parse_dir = |s: &str| match s {
+            "h" | "H" => Some(SplitDir::Left),
+            "j" | "J" => Some(SplitDir::Down),
+            "k" | "K" => Some(SplitDir::Up),
+            "l" | "L" => Some(SplitDir::Right),
+            _ => None,
+        };
+        match action {
+            "focus" => {
+                if let (Some(d), Some(ops)) = (parse_dir(dir), &self.thurm_ops) {
+                    let _ = ops.send(ThurmOp::FocusNeighbor {
+                        pane: thurm_pane,
+                        dir: d,
+                        count: count.max(0).min(u32::MAX as i64) as u32,
+                    });
+                }
+            }
+            "move" => {
+                if let (Some(d), Some(ops)) = (parse_dir(dir), &self.thurm_ops) {
+                    let _ = ops.send(ThurmOp::MoveToEdge {
+                        pane: thurm_pane,
+                        dir: d,
+                    });
+                }
+            }
+            "resize" => {
+                let d = if dir == "h" {
+                    SplitDir::Right
+                } else {
+                    SplitDir::Down
+                };
+                let target_cells = Some(if count > 0 {
+                    count.min(u16::MAX as i64) as u16
+                } else {
+                    u16::MAX
+                });
+                p.nvim_resize_inflight_at = Some(Instant::now());
+                p.resize_gen = p.resize_gen.wrapping_add(1);
+                let generation = p.resize_gen;
+                if let Some(ops) = &self.thurm_ops {
+                    let _ = ops.send(ThurmOp::ResizeSplit {
+                        id: pane_id,
+                        pane: thurm_pane,
+                        dir: d,
+                        delta_cells: 0,
+                        target_cells,
+                    });
+                    self.schedule_resize_reconcile(pane_id, generation);
+                }
+            }
+            "swap" => {
+                if let Some(ops) = &self.thurm_ops {
+                    let _ = ops.send(ThurmOp::Swap {
+                        pane: thurm_pane,
+                        count: count.max(0).min(u32::MAX as i64) as u32,
+                    });
+                }
+            }
+            "rotate" => {
+                if let Some(ops) = &self.thurm_ops {
+                    let _ = ops.send(ThurmOp::Rotate {
+                        pane: thurm_pane,
+                        reverse: dir == "rev" || dir == "R",
+                        count: count.clamp(1, 64) as u32,
+                    });
+                }
+            }
+            "equalize" => {
+                if let Some(ops) = &self.thurm_ops {
+                    let _ = ops.send(ThurmOp::Equalize(thurm_pane));
+                }
+            }
+            "tab"
+                if tab.is_some()
+                    && self.has_other_pane_in_tab(win, tab)
+                    && self.pending_tab_move.is_none() =>
+            {
+                self.pending_tab_move = Some(PendingTabMove {
+                    pane_id,
+                    old_win: win,
+                });
+                self.lua(
+                    "return thurm_nvim.move_to_tab(...)",
+                    vec![win.into()],
+                    Pending::TabMove(pane_id),
+                )?;
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -1404,17 +2187,26 @@ impl Daemon {
     }
 
     fn current_changed(&mut self, win: i64) -> io::Result<()> {
+        let suppressed = matches!(
+            self.suppressed_win_echo,
+            Some((w, at)) if w == win && at.elapsed() < OWN_FOCUS_GRACE
+        );
+        if suppressed {
+            self.suppressed_win_echo = None;
+        }
         self.current = win;
         if let Some(id) = self.current_pane().map(|p| p.id) {
             self.editor_pane = id;
         }
         self.size_editor()?;
-        let target = self
-            .current_pane()
-            .and_then(|p| if p.focused { None } else { p.thurm });
-        if let (Some(t), Some(ops)) = (target, &self.thurm_ops) {
-            self.own_focus = Some((t, Instant::now()));
-            let _ = ops.send(ThurmOp::Focus(t));
+        if !suppressed {
+            let target = self
+                .current_pane()
+                .and_then(|p| if p.focused { None } else { p.thurm });
+            if let (Some(t), Some(ops)) = (target, &self.thurm_ops) {
+                self.own_focus = Some((t, Instant::now()));
+                let _ = ops.send(ThurmOp::Focus(t));
+            }
         }
         self.draw_all();
         Ok(())
@@ -1640,8 +2432,12 @@ impl Daemon {
         if let Some(w) = win
             && w != self.current
         {
+            self.suppressed_win_echo = Some((w, Instant::now()));
             self.current = w;
-            self.request("nvim_set_current_win", vec![w.into()], Pending::Ignore)?;
+            if let Some(id) = self.current_pane().map(|p| p.id) {
+                self.editor_pane = id;
+            }
+            self.lua("thurm_nvim.focus_win(...)", vec![w.into()], Pending::Ignore)?;
         }
         Ok(())
     }
@@ -1725,6 +2521,7 @@ impl Daemon {
             return Ok(false);
         }
         if let Some(w) = p.win {
+            self.win_tabs.remove(&w);
             self.lua("thurm_nvim.close(...)", vec![w.into()], Pending::Ignore)?;
         }
         Ok(true)
@@ -1831,5 +2628,307 @@ mod tests {
             vec![Some(1), Some(0)]
         );
         assert_eq!(assign_groups(&[Some(&group(&[9]))], &apart), vec![None]);
+    }
+
+    fn test_daemon() -> (Daemon, Receiver<Msg>, Receiver<ThurmOp>, UnixStream) {
+        let (tx, rx) = unbounded();
+        let (ops_tx, ops_rx) = unbounded();
+        let (a, b) = UnixStream::pair().unwrap();
+        b.set_nonblocking(true).unwrap();
+        let mut d = Daemon::new(
+            tx,
+            Nvim::new(a),
+            PathBuf::from("thurm-nvim"),
+            PathBuf::from("/tmp/s"),
+        );
+        d.thurm_ops = Some(ops_tx);
+        d.ready = true;
+        (d, rx, ops_rx, b)
+    }
+
+    fn dummy_tty() -> Tty {
+        Tty {
+            file: File::open("/dev/null").unwrap(),
+            saved: None,
+        }
+    }
+
+    fn ev(name: &str, args: Vec<Value>) -> Value {
+        Value::Array(vec![name.into(), Value::Array(args)])
+    }
+
+    fn flush_ev() -> Value {
+        Value::Array(vec!["flush".into(), Value::Array(vec![])])
+    }
+
+    #[test]
+    fn new_window_size_full_for_new_tab_and_halved_for_same_tab_split() {
+        let (mut d, _rx, _ops, _sock) = test_daemon();
+        let mut p0 = Pane::new(0, Some(1000));
+        p0.tab = Some(1);
+        p0.thurm = Some(10);
+        p0.cols = 80;
+        p0.rows = 24;
+        d.panes.push(p0);
+        d.current = 1000;
+
+        // Fresh tab gets full (cols, text_rows).
+        d.win_tabs.insert(1001, 2);
+        assert_eq!(d.new_window_size(1001), (80, 23));
+
+        // Same tab split halves along the split axis.
+        d.win_tabs.insert(1002, 1);
+        d.splits.insert(1002, (true, false, 1000));
+        assert_eq!(d.new_window_size(1002), (40, 23));
+
+        d.win_tabs.insert(1003, 1);
+        d.splits.insert(1003, (false, false, 1000));
+        assert_eq!(d.new_window_size(1003), (80, 11));
+    }
+
+    #[test]
+    fn resize_echo_suppression_and_nvim_resize_delta_relay() {
+        let (mut d, _rx, ops_rx, _sock) = test_daemon();
+        let mut p0 = Pane::new(0, Some(1000));
+        p0.tab = Some(1);
+        p0.thurm = Some(10);
+        p0.cols = 40;
+        p0.rows = 21; // text_rows = 20
+        d.panes.push(p0);
+        d.current = 1000;
+
+        // No tty / asked_size yet -> grid_resize must not emit ResizeSplit.
+        d.model.apply_redraw(&[
+            ev("grid_resize", vec![2.into(), 30.into(), 15.into()]),
+            ev("win_external_pos", vec![2.into(), 1000.into()]),
+            flush_ev(),
+        ]);
+        d.detect_nvim_resizes();
+        assert!(ops_rx.try_recv().is_err());
+
+        // Attach tty and let size_windows ask (40, 20).
+        d.panes[0].tty = Some(dummy_tty());
+        d.size_windows().unwrap();
+        assert_eq!(d.panes[0].asked_size, Some((40, 20)));
+        assert!(d.panes[0].pending_resize_asks.contains(&(40, 20)));
+
+        // First observation sets baseline without emitting ResizeSplit.
+        d.detect_nvim_resizes();
+        assert!(ops_rx.try_recv().is_err());
+
+        // Thurm-driven echoed grid_resize to (40, 20) is suppressed.
+        d.model.apply_redraw(&[
+            ev("grid_resize", vec![2.into(), 40.into(), 20.into()]),
+            flush_ev(),
+        ]);
+        d.detect_nvim_resizes();
+        assert!(d.panes[0].pending_resize_asks.is_empty());
+        assert!(ops_rx.try_recv().is_err());
+
+        // Neovim-driven resize to (46, 20) emits ResizeSplit(+6) once.
+        d.model.apply_redraw(&[
+            ev("grid_resize", vec![2.into(), 46.into(), 20.into()]),
+            flush_ev(),
+        ]);
+        d.detect_nvim_resizes();
+        match ops_rx.try_recv().unwrap() {
+            ThurmOp::ResizeSplit {
+                pane,
+                dir,
+                delta_cells,
+                target_cells,
+                ..
+            } => {
+                assert_eq!((pane, dir, delta_cells, target_cells), (10, SplitDir::Right, 6, None));
+            }
+            _ => panic!("expected ResizeSplit"),
+        }
+        assert!(ops_rx.try_recv().is_err());
+
+        // <C-w>| and 30<C-w>_ emit target_cells directly.
+        d.handle_wincmd("resize", "h", 1000, 0).unwrap();
+        d.handle_wincmd("resize", "v", 1000, 30).unwrap();
+        match ops_rx.try_recv().unwrap() {
+            ThurmOp::ResizeSplit {
+                dir,
+                delta_cells,
+                target_cells,
+                ..
+            } => assert_eq!((dir, delta_cells, target_cells), (SplitDir::Right, 0, Some(u16::MAX))),
+            _ => panic!("expected ResizeSplit"),
+        }
+        match ops_rx.try_recv().unwrap() {
+            ThurmOp::ResizeSplit {
+                dir,
+                delta_cells,
+                target_cells,
+                ..
+            } => assert_eq!((dir, delta_cells, target_cells), (SplitDir::Down, 0, Some(30))),
+            _ => panic!("expected ResizeSplit"),
+        }
+    }
+
+    #[test]
+    fn focus_echo_suppression_updates_state_without_bouncing_focus() {
+        let (mut d, _rx, ops_rx, _sock) = test_daemon();
+        let mut p0 = Pane::new(0, Some(1000));
+        p0.thurm = Some(10);
+        p0.focused = false;
+        let mut p1 = Pane::new(1, Some(1001));
+        p1.thurm = Some(20);
+        p1.focused = false;
+        d.panes.push(p0);
+        d.panes.push(p1);
+        d.current = 1000;
+        d.editor_pane = 0;
+
+        // Thurm-driven FocusIn -> make_current(1001) sets suppressed_win_echo.
+        d.make_current(Some(1001)).unwrap();
+        assert_eq!(d.current, 1001);
+        assert_eq!(d.editor_pane, 1);
+
+        // Echoed thurm_win(1001) updates state cleanly while suppressing ThurmOp::Focus.
+        d.current_changed(1001).unwrap();
+        assert_eq!(d.current, 1001);
+        assert_eq!(d.editor_pane, 1);
+        assert!(ops_rx.try_recv().is_err());
+
+        // Neovim-initiated switch to 1000 (not focused in Thurm) emits ThurmOp::Focus(10).
+        d.current_changed(1000).unwrap();
+        assert_eq!(d.current, 1000);
+        assert_eq!(d.editor_pane, 0);
+        assert!(matches!(ops_rx.try_recv(), Ok(ThurmOp::Focus(10))));
+
+        // Already-focused pane never emits ThurmOp::Focus.
+        d.panes[1].focused = true;
+        d.current_changed(1001).unwrap();
+        assert!(ops_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn nvim_split_and_open_route_safely_and_reject_invalid_paths() {
+        let (mut d, _rx, _ops, mut sock) = test_daemon();
+        let mut p0 = Pane::new(0, Some(1000));
+        p0.thurm = Some(10);
+        d.panes.push(p0);
+
+        // Control chars rejected defensively.
+        d.handle_thurm_event(Event::NvimOpen {
+            pane: 10,
+            path: "bad\npath".into(),
+            line: Some(1),
+            dir: SplitDir::Right,
+            cwd: None,
+        })
+        .unwrap();
+        d.nvim.flush().unwrap();
+        let err = nvim::read_message(&mut sock).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
+
+        // Valid NvimSplit and NvimOpen with special filename pass structured args.
+        d.handle_thurm_event(Event::NvimSplit {
+            pane: 10,
+            dir: SplitDir::Left,
+        })
+        .unwrap();
+        d.handle_thurm_event(Event::NvimOpen {
+            pane: 10,
+            path: "+!touch pwned".into(),
+            line: Some(7),
+            dir: SplitDir::Right,
+            cwd: Some("~/work".into()),
+        })
+        .unwrap();
+        d.nvim.flush().unwrap();
+        let Message::Request {
+            method: m1_method,
+            params: m1_params,
+            ..
+        } = nvim::read_message(&mut sock).unwrap().unwrap()
+        else {
+            panic!("expected NvimSplit Message::Request")
+        };
+        assert_eq!(m1_method, "nvim_exec_lua");
+        assert_eq!(
+            m1_params,
+            vec![
+                Value::from("thurm_nvim.split_win(...)"),
+                Value::Array(vec![Value::from(1000), Value::from(true), Value::from(true)]),
+            ]
+        );
+
+        let Message::Request {
+            method: m2_method,
+            params: m2_params,
+            ..
+        } = nvim::read_message(&mut sock).unwrap().unwrap()
+        else {
+            panic!("expected NvimOpen Message::Request")
+        };
+        assert_eq!(m2_method, "nvim_exec_lua");
+        assert_eq!(m2_params[0].as_str(), Some("thurm_nvim.open_file(...)"));
+        let args = m2_params[1].as_array().expect("open_file args array");
+        assert_eq!(args[0].as_i64(), Some(1000));
+        assert_eq!(args[1].as_str(), Some("+!touch pwned"));
+        assert_eq!(args[2].as_i64(), Some(7));
+        assert_eq!(args[3].as_bool(), Some(true));
+        assert_eq!(args[4].as_bool(), Some(false));
+        assert_eq!(args[5].as_str(), Some("~/work"));
+    }
+
+    #[test]
+    fn multi_window_reopen_to_rebinds_each_pane_to_its_exact_origin() {
+        let (mut d, _rx, ops_rx, _sock) = test_daemon();
+        let mut p0 = Pane::new(0, Some(1000));
+        p0.tab = Some(1);
+        p0.thurm = Some(10);
+        p0.tty = Some(dummy_tty());
+        p0.seen_grid = true;
+        let mut p1 = Pane::new(1, Some(1003));
+        p1.tab = Some(1);
+        p1.thurm = Some(20);
+        p1.tty = Some(dummy_tty());
+        p1.seen_grid = true;
+        d.panes.push(p0);
+        d.panes.push(p1);
+        d.win_tabs.insert(1000, 1);
+        d.win_tabs.insert(1003, 1);
+
+        // Both windows close & reopen across :tabclose on Tab 2.
+        d.on_nvim(Message::Notification {
+            method: "thurm_reopen".into(),
+            params: vec![1000.into()],
+        })
+        .unwrap();
+        d.on_nvim(Message::Notification {
+            method: "thurm_reopen".into(),
+            params: vec![1003.into()],
+        })
+        .unwrap();
+        d.on_nvim(Message::Notification {
+            method: "thurm_reopen_to".into(),
+            params: vec![1000.into(), 1007.into(), 1.into()],
+        })
+        .unwrap();
+        d.on_nvim(Message::Notification {
+            method: "thurm_reopen_to".into(),
+            params: vec![1003.into(), 1006.into(), 1.into()],
+        })
+        .unwrap();
+
+        // Redraw removes old windows 1000/1003 and opens 1006/1007 in reverse order.
+        d.model.apply_redraw(&[
+            ev("grid_resize", vec![10.into(), 40.into(), 20.into()]),
+            ev("grid_resize", vec![11.into(), 40.into(), 20.into()]),
+            ev("win_external_pos", vec![10.into(), 1006.into()]),
+            ev("win_external_pos", vec![11.into(), 1007.into()]),
+            flush_ev(),
+        ]);
+        d.reconcile().unwrap();
+
+        assert_eq!(d.panes.len(), 2);
+        assert_eq!((d.panes[0].thurm, d.panes[0].win, d.panes[0].tab), (Some(10), Some(1007), Some(1)));
+        assert_eq!((d.panes[1].thurm, d.panes[1].win, d.panes[1].tab), (Some(20), Some(1006), Some(1)));
+        assert!(ops_rx.try_recv().is_err(), "no duplicate panes created");
     }
 }

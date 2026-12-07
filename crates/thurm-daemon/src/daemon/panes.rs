@@ -350,6 +350,7 @@ impl Daemon {
                 suspend_failures: 0,
                 suspend_retry_after: None,
                 persisted_scrollback: None,
+                nvim_owner: None,
             }),
         });
         self.panes.lock().insert(id, pane.clone());
@@ -1169,6 +1170,7 @@ impl Daemon {
             let mut st = pane.state.lock();
             st.info.alive = false;
             st.info.exit_code = code;
+            st.nvim_owner = None;
             let quiet = st.is_hidden();
             // Closed, quarantined, or mid-restore: a PaneInfo or notification now would bring the
             // pane back to clients that already dropped it or race with restore finalization.

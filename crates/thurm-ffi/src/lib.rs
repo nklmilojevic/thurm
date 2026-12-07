@@ -3658,6 +3658,7 @@ struct RequestCaps {
     git_diff: bool,
     git_diff_scopes: bool,
     agent_policy: bool,
+    nvim_open: bool,
     #[cfg(feature = "desktop")]
     program_resume_v2: bool,
     tailnet_discover: bool,
@@ -3675,6 +3676,7 @@ impl RequestCaps {
             git_diff: client.has_capability(thurm_proto::CAP_GIT_DIFF),
             git_diff_scopes: client.has_capability(thurm_proto::CAP_GIT_DIFF_SCOPES),
             agent_policy: client.has_capability(thurm_proto::CAP_AGENT_POLICY),
+            nvim_open: client.has_capability(thurm_proto::CAP_NVIM_OPEN),
             #[cfg(feature = "desktop")]
             program_resume_v2: client.has_capability(thurm_proto::CAP_PROGRAM_RESUME_V2),
             tailnet_discover: client.has_capability(thurm_proto::CAP_TAILNET_DISCOVER),
@@ -3849,6 +3851,39 @@ fn parse_request_str(json: &str, caps: RequestCaps) -> Result<Request, String> {
             } else {
                 Err("this daemon does not support agent policy inspection".into())
             }
+        }
+        Request::NvimSplit { pane, dir } => {
+            if caps.nvim_open {
+                Ok(Request::NvimSplit { pane, dir })
+            } else {
+                Err("this daemon does not support nvim-open".into())
+            }
+        }
+        Request::NvimOpen {
+            pane,
+            path,
+            line,
+            dir,
+            cwd,
+        } => {
+            if !caps.nvim_open {
+                return Err("this daemon does not support nvim-open".into());
+            }
+            thurm_proto::validate_nvim_open_path(&path).map_err(|e| format!("bad request: {e}"))?;
+            if line == Some(0) {
+                return Err("bad request: line must be >= 1".into());
+            }
+            if let Some(ref cwd) = cwd {
+                thurm_proto::validate_nvim_open_cwd(cwd)
+                    .map_err(|e| format!("bad request: {e}"))?;
+            }
+            Ok(Request::NvimOpen {
+                pane,
+                path,
+                line,
+                dir,
+                cwd,
+            })
         }
         #[cfg(not(feature = "desktop"))]
         Request::ResumeRecords { .. } | Request::ResumeRecordsV2 { .. } => {
@@ -6960,6 +6995,7 @@ mod tests {
             git_diff: true,
             git_diff_scopes: true,
             agent_policy: true,
+            nvim_open: true,
             #[cfg(feature = "desktop")]
             program_resume_v2: true,
             tailnet_discover: true,
@@ -12614,6 +12650,7 @@ mod tests {
             git_diff: true,
             git_diff_scopes: true,
             agent_policy: true,
+            nvim_open: true,
             #[cfg(feature = "desktop")]
             program_resume_v2: true,
             tailnet_discover: true,
@@ -13035,6 +13072,7 @@ mod tests {
             git_diff: true,
             git_diff_scopes: true,
             agent_policy: true,
+            nvim_open: true,
             #[cfg(feature = "desktop")]
             program_resume_v2: true,
             tailnet_discover: true,
@@ -13827,6 +13865,7 @@ command_glob = "sudo *"
             git_diff: true,
             git_diff_scopes: true,
             agent_policy: true,
+            nvim_open: true,
             #[cfg(feature = "desktop")]
             program_resume_v2: true,
             tailnet_discover: true,
@@ -14211,5 +14250,62 @@ command_glob = "sudo *"
 
         unsafe { thurm_disconnect(client) };
         server.join().unwrap();
+    }
+
+    #[test]
+    fn nvim_open_and_split_parse_request_gating_and_validation() {
+        let caps_all = RequestCaps {
+            nvim_open: true,
+            ..RequestCaps::default()
+        };
+        let caps_none = RequestCaps::default();
+
+        // Gated on RequestCaps::nvim_open.
+        assert!(parse_request_str(r#"{"NvimSplit":{"pane":3,"dir":"right"}}"#, caps_none).is_err());
+        assert!(
+            parse_request_str(
+                r#"{"NvimOpen":{"pane":3,"path":"src/lib.rs","line":10,"dir":"right","cwd":"/tmp"}}"#,
+                caps_none
+            )
+            .is_err()
+        );
+
+        // Accepted when capable and valid.
+        assert!(matches!(
+            parse_request_str(r#"{"NvimSplit":{"pane":3,"dir":"down"}}"#, caps_all),
+            Ok(Request::NvimSplit {
+                pane: 3,
+                dir: thurm_proto::SplitDir::Down
+            })
+        ));
+        assert!(matches!(
+            parse_request_str(
+                r#"{"NvimOpen":{"pane":3,"path":"src/lib.rs","line":10,"dir":"right","cwd":"~/repo"}}"#,
+                caps_all
+            ),
+            Ok(Request::NvimOpen {
+                pane: 3,
+                ref path,
+                line: Some(10),
+                dir: thurm_proto::SplitDir::Right,
+                cwd: Some(ref cwd),
+            }) if path == "src/lib.rs" && cwd == "~/repo"
+        ));
+
+        // Rejects invalid path, line == 0, and invalid cwd.
+        for bad in [
+            r#"{"NvimOpen":{"pane":3,"path":"","line":null,"dir":"right","cwd":null}}"#,
+            r#"{"NvimOpen":{"pane":3,"path":"a\u0000b","line":null,"dir":"right","cwd":null}}"#,
+            r#"{"NvimOpen":{"pane":3,"path":"a\u202eb","line":null,"dir":"right","cwd":null}}"#,
+            r#"{"NvimOpen":{"pane":3,"path":"a\nb","line":null,"dir":"right","cwd":null}}"#,
+            r#"{"NvimOpen":{"pane":3,"path":"src/lib.rs","line":0,"dir":"right","cwd":null}}"#,
+            r#"{"NvimOpen":{"pane":3,"path":"src/lib.rs","line":1,"dir":"right","cwd":"relative/dir"}}"#,
+            r#"{"NvimOpen":{"pane":3,"path":"src/lib.rs","line":1,"dir":"right","cwd":"/tmp/\u0600bad"}}"#,
+        ] {
+            assert!(
+                parse_request_str(bad, caps_all).is_err(),
+                "expected err for {bad}"
+            );
+        }
     }
 }
