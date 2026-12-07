@@ -1,0 +1,375 @@
+{
+  "snapshot": {
+    "seq": 42,
+    "badges": [
+      {
+        "plugin": "plugin:workspace-pulse",
+        "id": "git-dirty",
+        "pane": 4,
+        "text": "main (+2)",
+        "icon": "git-branch",
+        "tone": "accent",
+        "tooltip": "2 uncommitted changes",
+        "target": "both",
+        "order": 10,
+        "updated_seq": 40
+      },
+      {
+        "plugin": "plugin:workspace-pulse",
+        "id": "build-warn",
+        "pane": null,
+        "text": "1 warning",
+        "tone": "warning",
+        "target": "header",
+        "order": 5,
+        "updated_seq": 41
+      },
+      {
+        "plugin": "plugin:workspace-pulse",
+        "id": "tests-ok",
+        "pane": 4,
+        "text": "tests ok",
+        "icon": "checkmark.circle",
+        "tone": "success",
+        "target": "sidebar",
+        "order": 20,
+        "updated_seq": 42
+      }
+    ],
+    "panels": [
+      {
+        "plugin": "plugin:workspace-pulse",
+        "id": "pulse",
+        "pane": 4,
+        "title": "Workspace Pulse",
+        "icon": "waveform.path.ecg",
+        "order": 1,
+        "updated_seq": 42,
+        "nodes": [
+          {
+            "kind": "section",
+            "title": "Overview",
+            "children": [
+              {
+                "kind": "row",
+                "children": [
+                  {
+                    "kind": "progress",
+                    "value": 0.75,
+                    "label": "Todos",
+                    "sublabel": "3/4 done",
+                    "style": "ring",
+                    "tone": "success"
+                  },
+                  {
+                    "kind": "text",
+                    "text": "Active branch healthy",
+                    "tone": "neutral",
+                    "style": "caption"
+                  }
+                ]
+              }
+            ]
+          },
+          {
+            "kind": "text",
+            "text": "Line 1\n\tLine 2",
+            "tone": "accent",
+            "style": "mono",
+            "multiline": true
+          },
+          {
+            "kind": "markdown",
+            "text": "### Notes\n- Check **CI** and [docs](https://example.com/docs)\n- Run `cargo test`"
+          },
+          {
+            "kind": "key_value",
+            "key": "Branch",
+            "value": "main",
+            "tone": "accent",
+            "monospace": true
+          },
+          {
+            "kind": "progress",
+            "value": 3.0,
+            "max": 5.0,
+            "label": "Checks",
+            "sublabel": "3 of 5",
+            "style": "bar",
+            "tone": "warning"
+          },
+          {
+            "kind": "list",
+            "title": "Recent Items",
+            "empty_text": "No items",
+            "items": [
+              {
+                "id": "item-1",
+                "title": "Review widget contract",
+                "subtitle": "crates/thurm-proto",
+                "badge": "ready",
+                "icon": "doc.text",
+                "tone": "accent"
+              },
+              {
+                "title": "Minimal item"
+              }
+            ]
+          },
+          {
+            "kind": "row",
+            "children": [
+              {
+                "kind": "button",
+                "id": "add-todo",
+                "label": "Add Todo",
+                "icon": "plus.circle",
+                "style": "primary",
+                "disabled": false,
+                "action": "todo.add",
+                "args": { "text": "Follow up" }
+              },
+              {
+                "kind": "button",
+                "id": "refresh",
+                "label": "Refresh",
+                "style": "secondary"
+              },
+              {
+                "kind": "button",
+                "id": "reset",
+                "label": "Reset",
+                "style": "destructive",
+                "disabled": true
+              }
+            ]
+          }
+        ]
+      },
+      {
+        "plugin": "plugin:notes",
+        "id": "global-notes",
+        "title": "Notes",
+        "nodes": []
+      }
+    ]
+  },
+  "forward_compat": {
+    "seq": 99,
+    "future_top_level_field": "ignored",
+    "badges": [
+      {
+        "plugin": "plugin:future",
+        "id": "min-badge",
+        "text": "ok",
+        "future_badge_field": true
+      }
+    ],
+    "panels": [
+      {
+        "plugin": "plugin:future",
+        "id": "future-panel",
+        "title": "Future",
+        "future_panel_field": 123,
+        "nodes": [
+          {
+            "kind": "future_sparkline",
+            "points": [1, 2, 3],
+            "nested": { "unit": "ms" }
+          },
+          {
+            "kind": "text",
+            "text": "known sibling"
+          }
+        ]
+      }
+    ]
+  },
+  "forward_compat_unknown_enums": {
+    "seq": 100,
+    "badges": [
+      {
+        "plugin": "plugin:future",
+        "id": "enum-badge",
+        "text": "future",
+        "tone": "magenta",
+        "target": "footer"
+      }
+    ],
+    "panels": [
+      {
+        "plugin": "plugin:future",
+        "id": "enum-panel",
+        "title": "Future Enums",
+        "nodes": [
+          {
+            "kind": "text",
+            "text": "hi",
+            "tone": "magenta",
+            "style": "display"
+          },
+          {
+            "kind": "progress",
+            "value": 0.5,
+            "style": "gauge",
+            "tone": "magenta"
+          },
+          {
+            "kind": "button",
+            "id": "b1",
+            "label": "Click",
+            "style": "pill"
+          }
+        ]
+      }
+    ]
+  },
+  "action_invoke": {
+    "plugin": "plugin:workspace-pulse",
+    "panel_id": "pulse",
+    "button_id": "add-todo",
+    "pane": 4
+  },
+  "notice_widgets_changed": {
+    "kind": "all",
+    "seq": 42,
+    "pane": 4,
+    "plugin": "plugin:workspace-pulse"
+  },
+  "notice_panel_action": {
+    "plugin": "plugin:workspace-pulse",
+    "panel_id": "pulse",
+    "button_id": "refresh",
+    "pane": 4,
+    "source": "Thurm.app"
+  },
+  "bounds": {
+    "max_id_bytes": 64,
+    "max_title_bytes": 64,
+    "max_short_text_bytes": 256,
+    "max_markdown_bytes": 2048,
+    "max_icon_bytes": 64,
+    "max_panel_json_bytes": 65536,
+    "max_action_args_bytes": 4096,
+    "max_badges_per_plugin": 32,
+    "max_badges_per_pane": 4,
+    "max_global_badges": 8,
+    "max_badges_total": 128,
+    "max_panels_per_plugin": 8,
+    "max_panels_per_pane": 4,
+    "max_global_panels": 8,
+    "max_panels_total": 64,
+    "max_nodes_per_panel": 128,
+    "max_depth": 6,
+    "max_list_items": 64,
+    "rate_burst": 32,
+    "rate_per_sec": 10
+  },
+  "invalid_badges": [
+    {
+      "case": "empty_id",
+      "spec": { "id": "", "text": "ok" }
+    },
+    {
+      "case": "bad_id_chars",
+      "spec": { "id": "bad/id", "text": "ok" }
+    },
+    {
+      "case": "bad_icon",
+      "spec": { "id": "b1", "text": "ok", "icon": "bad icon!" }
+    },
+    {
+      "case": "bidi_override",
+      "spec": { "id": "b1", "text": "safe\u202Eevil" }
+    },
+    {
+      "case": "newline_in_single_line",
+      "spec": { "id": "b1", "text": "line1\nline2" }
+    }
+  ],
+  "invalid_panels": [
+    {
+      "case": "negative_progress",
+      "spec": {
+        "id": "p1",
+        "title": "Bad",
+        "nodes": [{ "kind": "progress", "value": -0.5, "max": 1.0 }]
+      }
+    },
+    {
+      "case": "zero_max_progress",
+      "spec": {
+        "id": "p1",
+        "title": "Bad",
+        "nodes": [{ "kind": "progress", "value": 0.5, "max": 0.0 }]
+      }
+    },
+    {
+      "case": "duplicate_button_ids",
+      "spec": {
+        "id": "p1",
+        "title": "Dup",
+        "nodes": [
+          { "kind": "button", "id": "btn", "label": "A" },
+          { "kind": "button", "id": "btn", "label": "B" }
+        ]
+      }
+    },
+    {
+      "case": "depth_exceeds_6",
+      "spec": {
+        "id": "p1",
+        "title": "Deep",
+        "nodes": [
+          {
+            "kind": "section",
+            "children": [
+              {
+                "kind": "section",
+                "children": [
+                  {
+                    "kind": "section",
+                    "children": [
+                      {
+                        "kind": "section",
+                        "children": [
+                          {
+                            "kind": "section",
+                            "children": [
+                              {
+                                "kind": "section",
+                                "children": [
+                                  { "kind": "text", "text": "depth 7" }
+                                ]
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    ]
+                  }
+                ]
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "case": "line_separator_in_markdown",
+      "spec": {
+        "id": "p1",
+        "title": "MD",
+        "nodes": [{ "kind": "markdown", "text": "hello\u2028world" }]
+      }
+    },
+    {
+      "case": "invalid_button_action",
+      "spec": {
+        "id": "p1",
+        "title": "Act",
+        "nodes": [{ "kind": "button", "id": "b1", "label": "Run", "action": "bad/action" }]
+      }
+    }
+  ]
+}
