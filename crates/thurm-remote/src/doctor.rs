@@ -144,14 +144,15 @@ const PROBE: &str = concat!(
     "command -v thurm >/dev/null 2>&1 && echo \"skill=$(HOME=\"$TH\" thurm skill status --json 2>/dev/null | head -n 1)\"; ",
     // No thurm found: C names none, so an empty link text (a file, not a link) matches no
     // pattern and counts as another program's.
-    "C=\"$(command -v thurm 2>/dev/null)\"; B=; [ -n \"$C\" ] && B=\"$(readlink -f \"$C\")\"; C=\"${C:-/ no thurm}\"; n=0; o=; ",
+    "C=\"$(command -v thurm 2>/dev/null)\"; B=; [ -n \"$C\" ] && B=\"$(readlink -f \"$C\")\"; C=\"${C:-/ no thurm}\"; S=\"$TH/.local/share/thurm/shims\"; n=0; o=; ",
+    "if [ -L \"$S\" ] || { [ -e \"$S\" ] && [ ! -d \"$S\" ]; }; then :; else ",
     "for t in ",
     clip_tools!(),
-    "; do L=\"$TH/.local/share/thurm/shims/$t\"; ",
+    "; do L=\"$S/$t\"; ",
     "if [ -L \"$L\" ] && [ -n \"$B\" ] && [ \"$(readlink -f \"$L\" 2>/dev/null)\" = \"$B\" ]; then n=$((n+1)); ",
     "elif [ -e \"$L\" ] || [ -L \"$L\" ]; then case \"$(readlink \"$L\" 2>/dev/null)\" in ",
     thurm_link_patterns!(),
-    ") ;; *) o=\"$o $t\";; esac; fi; done; ",
+    ") ;; *) o=\"$o $t\";; esac; fi; done; fi; ",
     "echo \"shims=$n\"; echo \"shims_other=${o# }\"; ",
     "true"
 );
@@ -667,9 +668,9 @@ fn checks(name: &str, plan: &Plan, probe: &Probe) -> Vec<Check> {
     if !thurm_there {
         c.state = State::Skip;
         c.detail = "needs Thurm".into();
-    } else if host.os != "Linux" {
+    } else if !matches!(host.os.as_str(), "Linux" | "Darwin") {
         c.state = State::Skip;
-        c.detail = "the host's own clipboard tools work there".into();
+        c.detail = "not supported on this host".into();
     } else if !plan.installed {
         // An older `thurm` does not act as the tools it would be linked as.
         c.state = State::Skip;
@@ -755,6 +756,7 @@ const SHIMS: &str = concat!(
     "PATH=\"$TH/.local/share/thurm/bin:$TH/.local/bin:${THURM_BASE_PATH:-$HOME/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:$PATH}\"; export PATH; ",
     "B=\"$(command -v thurm)\" || { echo \"Thurm is not installed\" >&2; exit 3; }; C=\"$B\"; ",
     "R=\"$(readlink -f \"$B\")\"; S=\"$TH/.local/share/thurm/shims\"; ",
+    "if [ -L \"$S\" ] || { [ -e \"$S\" ] && [ ! -d \"$S\" ]; }; then echo \"$S is not a directory; remove it to install the clipboard tools\" >&2; exit 3; fi; ",
     "for t in ",
     clip_tools!(),
     "; do ",
@@ -1016,7 +1018,7 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_tools_are_offered_on_linux_hosts() {
+    fn clipboard_tools_are_offered_on_linux_and_macos_hosts() {
         let c = checks("pi", &plan(true), &parse("user=me\nshims=0\n"));
         let clip = c.iter().find(|c| c.id == "clipboard").unwrap();
         assert_eq!(clip.state, State::Warn);
@@ -1052,10 +1054,74 @@ mod tests {
         );
         let mut mac = plan(true);
         mac.host.os = "Darwin".into();
+        let c = checks("mac", &mac, &parse("shims=0\n"));
+        let clip = c.iter().find(|c| c.id == "clipboard").unwrap();
+        assert_eq!(clip.state, State::Warn);
+        assert!(clip.fix.as_ref().is_some_and(|f| f.confirm.is_some()));
         assert_eq!(
-            state(&checks("pi", &mac, &parse("")), "clipboard"),
-            State::Skip
+            state(&checks("mac", &mac, &parse("shims=5\n")), "clipboard"),
+            State::Warn
         );
+        assert_eq!(
+            state(&checks("mac", &mac, &parse("shims=6\n")), "clipboard"),
+            State::Ok
+        );
+        let mut bsd = plan(true);
+        bsd.host.os = "FreeBSD".into();
+        let c = checks("bsd", &bsd, &parse(""));
+        let clip = c.iter().find(|c| c.id == "clipboard").unwrap();
+        assert_eq!(clip.state, State::Skip);
+        assert_eq!(clip.detail, "not supported on this host");
+    }
+
+    #[test]
+    fn symlinked_shims_directory_is_rejected() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let th = std::env::temp_dir().join(format!("thurm-shims-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&th);
+        let bin = th.join(crate::ssh::REMOTE_BIN_DIR);
+        std::fs::create_dir_all(&bin).unwrap();
+        let thurm = bin.join("thurm");
+        std::fs::write(&thurm, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&thurm, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let shims = th.join(thurm_proto::CLIP_SHIMS_DIR);
+        std::fs::create_dir_all(shims.parent().unwrap()).unwrap();
+        let real_target = th.join("target-dir");
+        std::fs::create_dir_all(&real_target).unwrap();
+        for t in thurm_proto::CLIP_TOOLS {
+            symlink(&thurm, real_target.join(t)).unwrap();
+        }
+        symlink(&real_target, &shims).unwrap();
+
+        let probed = parse(&String::from_utf8_lossy(&run_script(PROBE, &th).stdout));
+        assert_eq!(probed.shims, 0, "must not follow symlinked shims dir");
+        assert!(probed.shims_other.is_empty());
+
+        let out = run_script(SHIMS, &th);
+        assert!(!out.status.success(), "SHIMS must reject symlinked dir");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("not a directory"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(shims.is_symlink());
+
+        // A regular file at the shims path is also rejected by both PROBE and SHIMS.
+        std::fs::remove_file(&shims).unwrap();
+        std::fs::write(&shims, "not a dir").unwrap();
+        let probed = parse(&String::from_utf8_lossy(&run_script(PROBE, &th).stdout));
+        assert_eq!(probed.shims, 0);
+        assert!(probed.shims_other.is_empty());
+        let out = run_script(SHIMS, &th);
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("not a directory"),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let _ = std::fs::remove_dir_all(&th);
     }
 
     #[test]

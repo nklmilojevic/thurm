@@ -474,7 +474,7 @@ fn term_features(cfg: &Config) -> String {
 pub fn spawn_options(l: PaneLaunch<'_>) -> SpawnOptions {
     let shims = clip_shims(
         std::env::var_os("HOME").map(PathBuf::from).as_deref(),
-        cfg!(target_os = "linux"),
+        cfg!(any(target_os = "linux", target_os = "macos")),
     );
     spawn_options_with(l, shims, |k| std::env::var(k).ok())
 }
@@ -693,11 +693,17 @@ fn spawn_options_with(
     }
 }
 
-/// The clipboard tools `thurm remote doctor` installed under `home`, for panes on a Linux host:
-/// there `xclip` and the rest reach the app's clipboard instead (see [`add_clip_shims`]).
-fn clip_shims(home: Option<&Path>, linux: bool) -> Option<PathBuf> {
+/// The clipboard tools `thurm remote doctor` installed under `home`, for panes on a Linux or
+/// macOS host: there `pbcopy`, `xclip` and the rest reach the app's clipboard instead (see
+/// [`add_clip_shims`]). Rejects symlinked `shims` directories.
+fn clip_shims(home: Option<&Path>, supported_os: bool) -> Option<PathBuf> {
+    if !supported_os {
+        return None;
+    }
     let dir = home?.join(thurm_proto::CLIP_SHIMS_DIR);
-    (linux && dir.is_dir()).then_some(dir)
+    std::fs::symlink_metadata(&dir)
+        .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        .then_some(dir)
 }
 
 /// Puts `shims` first on the PATH of a pane whose `env` (later entries win over earlier ones
@@ -1245,14 +1251,66 @@ mod tests {
     }
 
     #[test]
-    fn clipboard_tools_only_on_a_linux_host() {
+    fn clipboard_tools_on_linux_and_macos_hosts() {
         let home = std::env::temp_dir().join(format!("thurm-shims-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
         assert_eq!(clip_shims(Some(&home), true), None, "not installed");
         let dir = home.join(thurm_proto::CLIP_SHIMS_DIR);
         std::fs::create_dir_all(&dir).unwrap();
-        assert_eq!(clip_shims(Some(&home), true), Some(dir));
-        assert_eq!(clip_shims(Some(&home), false), None, "macOS has pbcopy");
+        assert_eq!(clip_shims(Some(&home), true), Some(dir.clone()));
+        assert_eq!(clip_shims(Some(&home), false), None, "unsupported OS");
         assert_eq!(clip_shims(None, true), None);
+
+        // `spawn_options` enables shims on both Linux and macOS when installed and no display
+        // is set (in a clean `spawn_options_with` invocation matching `spawn_options`).
+        let sock = PathBuf::from("/tmp/x.sock");
+        let cfg = Config::default();
+        let enabled = clip_shims(
+            Some(&home),
+            cfg!(any(target_os = "linux", target_os = "macos")),
+        );
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            assert_eq!(enabled.as_ref(), Some(&dir));
+            let opts = spawn_options_with(
+                PaneLaunch {
+                    id: 1,
+                    command: None,
+                    cwd: None,
+                    extra_env: Vec::new(),
+                    size: PaneSize::default(),
+                    config: &cfg,
+                    socket: &sock,
+                    integration_dir: None,
+                    token: "",
+                    resume_token: None,
+                    resume_hook: None,
+                },
+                enabled,
+                |k| (k == "PATH").then(|| "/usr/bin".to_owned()),
+            );
+            assert_eq!(last(&opts.env, ENV_CLIP_SHIMS), Some(dir.to_str().unwrap()));
+            let expected_path = format!("{}:/usr/bin", dir.display());
+            assert_eq!(last(&opts.env, "PATH"), Some(expected_path.as_str()));
+        }
+
+        // A symlinked `shims` directory (or a regular file) must be rejected.
+        std::fs::remove_dir_all(&dir).unwrap();
+        let target = home.join("real-shims-target");
+        std::fs::create_dir_all(&target).unwrap();
+        std::os::unix::fs::symlink(&target, &dir).unwrap();
+        assert_eq!(
+            clip_shims(Some(&home), true),
+            None,
+            "symlinked shims directory must be rejected"
+        );
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::write(&dir, b"not a dir").unwrap();
+        assert_eq!(
+            clip_shims(Some(&home), true),
+            None,
+            "regular file at shims path must be rejected"
+        );
+
         let _ = std::fs::remove_dir_all(home);
     }
 
