@@ -3411,6 +3411,8 @@ pub struct Daemon {
     /// Opt-in cross-reboot AES-256-GCM store for persisted scrollback (`<state_dir>/scrollback-sealed`).
     /// Never locked across compression, crypto, Keychain/keyring I/O, disk I/O, or `pane.state`.
     pub(super) persistent_seal: Mutex<Option<Arc<crate::sealfile::PersistentSealStore>>>,
+    /// Monotonic epoch bumped whenever persistent-scrollback settings change in [`Daemon::apply_config`].
+    pub(super) persist_scrollback_epoch: AtomicU64,
     #[cfg(test)]
     pub(super) persistent_keyring: Arc<dyn crate::sealfile::KeyringBackend>,
     /// Agent notices to paired phones (declared AFTER worker pools so `push_pool` drains and
@@ -3825,6 +3827,7 @@ impl Daemon {
             push_pool: WorkerPool::new("push-dispatch", 1, 256),
             seal_store,
             persistent_seal: Mutex::new(persistent_seal),
+            persist_scrollback_epoch: AtomicU64::new(0),
             #[cfg(test)]
             persistent_keyring,
             push,
@@ -4592,95 +4595,116 @@ impl Daemon {
         let session_titles = cfg.agents.session_titles;
         let audit_max_entries = cfg.agents.policy.audit_max_entries;
         *self.config.write() = cfg;
+        self.persist_scrollback_epoch.fetch_add(1, Ordering::SeqCst);
+        let mut early_old_store = (!new_persist_sb_enabled)
+            .then(|| self.persistent_seal.lock().take())
+            .flatten();
         if self.policy_audit.lock().set_max_entries(audit_max_entries) {
             self.policy_audit_save_pending
                 .store(true, Ordering::Release);
         }
         self.ext_config_applied();
         let engine = self.engine.read().clone();
-        let now_secs = persist::now_secs();
         let mut stale_persistent_files = Vec::new();
         let mut cleared_any_persisted = false;
-        for pane in self.all_panes() {
-            let mut st = pane.state.lock();
-            st.term.set_config(engine.clone());
-            st.agent.titles = session_titles;
-            st.suspend_failures = 0;
-            st.suspend_retry_after = None;
-            st.cancel_suspending();
-            if resume_changed {
-                st.resume.clear_foreground_probe();
-            }
-            if resume_off {
-                st.resume.clear_restored_record();
-            }
-            if !new_persist_sb_enabled {
-                if st.take_persisted_scrollback().is_some() {
-                    cleared_any_persisted = true;
+        let mut needs_save_after = resume_changed;
+        {
+            // Serialize config-driven persistent-scrollback cleanup/enablement with in-flight
+            // `save_session_inner` calls (canonical lock order: `save_lock -> panes -> pane.state`).
+            let _saving = self.save_lock.lock();
+            let now_secs = persist::now_secs();
+            let (cur_persist_sb_enabled, cur_persist_ttl) = {
+                let c = self.config.read();
+                (
+                    c.session.persist
+                        && c.session.persist_scrollback_encrypted
+                        && c.session.persist_scrollback_ttl_secs > 0,
+                    c.session.persist_scrollback_ttl_secs,
+                )
+            };
+            for pane in self.all_panes() {
+                let mut st = pane.state.lock();
+                st.term.set_config(engine.clone());
+                st.agent.titles = session_titles;
+                st.suspend_failures = 0;
+                st.suspend_retry_after = None;
+                st.cancel_suspending();
+                if resume_changed {
+                    st.resume.clear_foreground_probe();
                 }
-            } else if let Some(ref entry) = st.persisted_scrollback {
-                let eff = entry
-                    .handle
-                    .expires_at
-                    .min(entry.handle.created_at.saturating_add(new_persist_ttl));
-                if (now_secs == 0
-                    || now_secs >= eff
-                    || entry.handle.created_at > now_secs.saturating_add(300))
-                    && let Some(file_name) = st.take_persisted_scrollback()
-                {
-                    stale_persistent_files.push(file_name);
+                if resume_off {
+                    st.resume.clear_restored_record();
                 }
-            }
-            drop(st);
-        }
-        if !new_persist_sb_enabled {
-            let exited_panes: Vec<Arc<Pane>> = self
-                .just_exited
-                .lock()
-                .iter()
-                .map(|(pane, _)| Arc::clone(pane))
-                .collect();
-            for pane in exited_panes {
-                if pane.state.lock().take_persisted_scrollback().is_some() {
-                    cleared_any_persisted = true;
+                if !cur_persist_sb_enabled {
+                    if st.take_persisted_scrollback().is_some() {
+                        cleared_any_persisted = true;
+                    }
+                } else if let Some(ref entry) = st.persisted_scrollback {
+                    let eff = entry
+                        .handle
+                        .expires_at
+                        .min(entry.handle.created_at.saturating_add(cur_persist_ttl));
+                    if (now_secs == 0
+                        || now_secs >= eff
+                        || entry.handle.created_at > now_secs.saturating_add(300))
+                        && let Some(file_name) = st.take_persisted_scrollback()
+                    {
+                        stale_persistent_files.push(file_name);
+                    }
                 }
+                drop(st);
             }
-            let old_store = self.persistent_seal.lock().take();
-            let wiped = Self::wipe_persistent_dir_at(&self.state_dir, old_store.as_deref());
-            if prev_persist_sb_enabled || cleared_any_persisted || wiped > 0 {
-                self.session_dirty.store(true, Ordering::Relaxed);
-                let _ = self.save_session();
-            }
-        } else {
-            let mut needs_save = !prev_persist_sb_enabled;
-            Self::ensure_private_state_dir(&self.state_dir);
-            let ensure_store = {
-                let mut guard = self.persistent_seal.lock();
-                if guard.is_none() {
-                    match self.create_persistent_seal_store() {
-                        Ok(store) => *guard = Some(store),
-                        Err(e) => {
-                            log::warn!("persistent encrypted scrollback unavailable: {e}");
+            if !cur_persist_sb_enabled {
+                let exited_panes: Vec<Arc<Pane>> = self
+                    .just_exited
+                    .lock()
+                    .iter()
+                    .map(|(pane, _)| Arc::clone(pane))
+                    .collect();
+                for pane in exited_panes {
+                    if pane.state.lock().take_persisted_scrollback().is_some() {
+                        cleared_any_persisted = true;
+                    }
+                }
+                let old_store = early_old_store
+                    .take()
+                    .or_else(|| self.persistent_seal.lock().take());
+                let wiped = Self::wipe_persistent_dir_at(&self.state_dir, old_store.as_deref());
+                if prev_persist_sb_enabled || cleared_any_persisted || wiped > 0 {
+                    needs_save_after = true;
+                }
+            } else {
+                if !prev_persist_sb_enabled {
+                    needs_save_after = true;
+                }
+                Self::ensure_private_state_dir(&self.state_dir);
+                let ensure_store = {
+                    let mut guard = self.persistent_seal.lock();
+                    if guard.is_none() {
+                        match self.create_persistent_seal_store() {
+                            Ok(store) => *guard = Some(store),
+                            Err(e) => {
+                                log::warn!("persistent encrypted scrollback unavailable: {e}");
+                            }
+                        }
+                    }
+                    guard.clone()
+                };
+                if !stale_persistent_files.is_empty() {
+                    needs_save_after = true;
+                    if let Some(store) = ensure_store {
+                        for file_name in stale_persistent_files {
+                            store.remove_persistent(&file_name);
                         }
                     }
                 }
-                guard.clone()
-            };
-            if !stale_persistent_files.is_empty() {
-                needs_save = true;
-                if let Some(store) = ensure_store {
-                    for file_name in stale_persistent_files {
-                        store.remove_persistent(&file_name);
-                    }
-                }
-            }
-            if needs_save {
-                self.session_dirty.store(true, Ordering::Relaxed);
-                let _ = self.save_session();
             }
         }
+        let _ = (new_persist_ttl, early_old_store);
         if resume_changed {
             self.drop_stale_tickets();
+        }
+        if needs_save_after {
             self.session_dirty.store(true, Ordering::Relaxed);
             let _ = self.save_session();
         }

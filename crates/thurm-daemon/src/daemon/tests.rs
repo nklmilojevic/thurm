@@ -13462,3 +13462,138 @@ fn resume_records_v2_auth_boundary_and_post_reboot_inspect_lifecycle() {
     d2.close_pane(p_skipped);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn persistent_scrollback_apply_config_disable_racing_save_leaves_no_seal_files() {
+    struct BlockingKeyring {
+        inner: crate::sealfile::InMemoryKeyring,
+        arm: AtomicBool,
+        entered_tx: crossbeam_channel::Sender<()>,
+        release_rx: crossbeam_channel::Receiver<()>,
+    }
+
+    impl crate::sealfile::KeyringBackend for BlockingKeyring {
+        fn load_or_create_key(&self, account: &str) -> std::io::Result<crate::sealfile::SealKey> {
+            if self.arm.swap(false, Ordering::SeqCst) {
+                let _ = self.entered_tx.send(());
+                let _ = self.release_rx.recv();
+            }
+            self.inner.load_or_create_key(account)
+        }
+
+        fn load_key(&self, account: &str) -> std::io::Result<Option<crate::sealfile::SealKey>> {
+            self.inner.load_key(account)
+        }
+
+        fn delete_key(&self, account: &str) -> std::io::Result<()> {
+            self.inner.delete_key(account)
+        }
+    }
+
+    for zero_ttl in [false, true] {
+        let dir = test_dir(if zero_ttl {
+            "persist-race-ttl0"
+        } else {
+            "persist-race-disable"
+        });
+        let state_dir = dir.join("state");
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        let kr = Arc::new(BlockingKeyring {
+            inner: crate::sealfile::InMemoryKeyring::new(),
+            arm: AtomicBool::new(true),
+            entered_tx,
+            release_rx,
+        });
+
+        let mut cfg = Config::default();
+        cfg.session.persist = true;
+        cfg.session.persist_scrollback_encrypted = true;
+        cfg.session.persist_scrollback_ttl_secs = 86_400;
+
+        let d = Daemon::new_with_keyring(
+            cfg.clone(),
+            dir.join("s.sock"),
+            state_dir.clone(),
+            Arc::new(AtomicBool::new(false)),
+            kr,
+        );
+        let p = d
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                    size: PaneSize {
+                        cols: 80,
+                        rows: 6,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let pane_arc = d.pane(p).unwrap();
+        let mut s = String::new();
+        for i in 0..30 {
+            s.push_str(&format!("RACE_LINE_{i:02}\r\n"));
+        }
+        d.parse_output(&pane_arc, s.as_bytes(), None);
+
+        let d_save = Arc::clone(&d);
+        let save_handle = std::thread::spawn(move || d_save.save_session_now());
+
+        // Wait until `save_session_now` is actively inside off-lock `seal_persistent_at`.
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("save never reached keyring");
+
+        let mut next_cfg = cfg;
+        if zero_ttl {
+            next_cfg.session.persist_scrollback_ttl_secs = 0;
+        } else {
+            next_cfg.session.persist_scrollback_encrypted = false;
+        }
+        let d_cfg = Arc::clone(&d);
+        let cfg_handle = std::thread::spawn(move || d_cfg.apply_config(next_cfg));
+
+        // Wait until `apply_config` has updated config, bumped `persist_scrollback_epoch`,
+        // cleared `persistent_seal`, and is waiting on `save_lock`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while d.persist_scrollback_epoch.load(Ordering::SeqCst) == 0
+            || d.persistent_seal.lock().is_some()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "apply_config did not advance persist_scrollback_epoch"
+            );
+            std::thread::yield_now();
+        }
+
+        // Release `save_session_now` to complete off-lock encryption and disk write.
+        release_tx.send(()).unwrap();
+        save_handle.join().unwrap().unwrap();
+        cfg_handle.join().unwrap();
+
+        assert!(
+            scrollback_seal_files(&state_dir).is_empty(),
+            "no .seal files may survive apply_config disable race"
+        );
+        assert!(
+            !state_dir.join("scrollback-sealed").exists(),
+            "scrollback-sealed/ must stay wiped after race"
+        );
+        assert!(
+            pane_arc.state.lock().persisted_scrollback.is_none(),
+            "st.persisted_scrollback must be None after race"
+        );
+        let snap = d.store.as_ref().unwrap().load().unwrap();
+        assert!(
+            snap.panes.iter().all(|ps| ps.sealed_scrollback.is_none()),
+            "session.json must not retain sealed_scrollback handle after race"
+        );
+
+        d.close_pane(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

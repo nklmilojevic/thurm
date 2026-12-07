@@ -146,6 +146,7 @@ impl Daemon {
             return Ok(());
         }
         let _saving = self.save_lock.lock();
+        let start_epoch = self.persist_scrollback_epoch.load(Ordering::SeqCst);
         if !wake_suspended && !self.stopping.load(Ordering::Relaxed) {
             self.prune_expired_just_exited();
         }
@@ -190,7 +191,9 @@ impl Daemon {
 
         for pane in saving {
             let in_teardown = teardown.iter().any(|p| p.id == pane.id);
-            let sealed_scrollback = if let Some(ref pstore) = persistent_store {
+            let sealed_scrollback = if let Some(ref pstore) = persistent_store
+                && self.persist_scrollback_epoch.load(Ordering::SeqCst) == start_epoch
+            {
                 self.capture_or_reuse_persistent_scrollback(
                     &pane,
                     pstore,
@@ -198,6 +201,7 @@ impl Daemon {
                     wake_suspended,
                     now_secs,
                     persist_scrollback_ttl_secs,
+                    start_epoch,
                     &mut superseded_files,
                 )
             } else {
@@ -232,6 +236,26 @@ impl Daemon {
                 size: st.info.size.into(),
             });
         }
+        if let Some(ref pstore) = persistent_store
+            && self.persist_scrollback_epoch.load(Ordering::SeqCst) != start_epoch
+        {
+            let still_enabled = {
+                let c = self.config.read();
+                c.session.persist
+                    && c.session.persist_scrollback_encrypted
+                    && c.session.persist_scrollback_ttl_secs > 0
+            };
+            if !still_enabled {
+                for pane_snap in &mut panes {
+                    if let Some(handle) = pane_snap.sealed_scrollback.take() {
+                        pstore.remove_persistent(&handle.file_name);
+                    }
+                    if let Some(pane) = self.pane(pane_snap.id) {
+                        pane.state.lock().take_persisted_scrollback();
+                    }
+                }
+            }
+        }
         let snap = SessionSnapshot {
             version: persist::SNAPSHOT_VERSION,
             saved_at: persist::now_secs(),
@@ -264,6 +288,7 @@ impl Daemon {
         wake_suspended: bool,
         now_secs: u64,
         ttl_secs: u64,
+        start_epoch: u64,
         superseded_files: &mut Vec<String>,
     ) -> Option<persist::SealedScrollbackHandle> {
         if wake_suspended {
@@ -438,6 +463,11 @@ impl Daemon {
 
         let empty_capture = plaintext_opt.is_none();
         let sealed_opt = plaintext_opt.and_then(|plain| {
+            if self.persist_scrollback_epoch.load(Ordering::SeqCst) != start_epoch
+                || self.persistent_seal.lock().is_none()
+            {
+                return None;
+            }
             match pstore.seal_persistent_at(pane.id, &plain, now_secs, ttl_secs) {
                 Ok(sealed) => Some(sealed),
                 Err(e) => {
@@ -450,9 +480,22 @@ impl Daemon {
         let mut discard_new_file = None;
         let result = {
             let mut st = pane.state.lock();
-            if st.is_hidden() || (!st.info.alive && !in_teardown) {
+            let epoch_valid =
+                self.persist_scrollback_epoch.load(Ordering::SeqCst) == start_epoch;
+            if !epoch_valid || st.is_hidden() || (!st.info.alive && !in_teardown) {
                 if let Some(sealed) = sealed_opt {
                     discard_new_file = Some(sealed.file_name);
+                }
+                if !epoch_valid {
+                    let still_enabled = {
+                        let c = self.config.read();
+                        c.session.persist
+                            && c.session.persist_scrollback_encrypted
+                            && c.session.persist_scrollback_ttl_secs > 0
+                    };
+                    if !still_enabled {
+                        st.take_persisted_scrollback();
+                    }
                 }
                 None
             } else {
