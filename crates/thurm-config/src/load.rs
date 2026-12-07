@@ -154,12 +154,15 @@ impl Config {
             .rules
             .iter()
             .filter(|r| r.action == PolicyAction::Deny)
-            .cloned()
             .collect();
-        if !file_deny_rules.is_empty()
-            && (cfg.agents.policy.rules.len() < file_deny_rules.len()
-                || cfg.agents.policy.rules[..file_deny_rules.len()] != file_deny_rules[..])
-        {
+        let effective_deny_rules: Vec<_> = cfg
+            .agents
+            .policy
+            .rules
+            .iter()
+            .filter(|r| r.action == PolicyAction::Deny)
+            .collect();
+        if !file_deny_rules.is_empty() && !effective_deny_rules.starts_with(&file_deny_rules) {
             cfg.agents.policy = file_policy;
             warnings.push(format!(
                 "{}: agents.policy overlay ignored to preserve config.toml guardrails",

@@ -427,7 +427,8 @@ fn extract_paths_from_command(cmd: &str) -> ExtractedCommandPaths {
                         && !after_first[1..].starts_with('-'))
                 {
                     out.paths.push(after_first.to_owned());
-                } else if let Some(slash_pos) = short_body.find('/') {
+                } else if let Some(rel) = after_first.find('/') {
+                    let slash_pos = first_char_len + rel;
                     let prefix_tail = &short_body[first_char_len..slash_pos];
                     let slash_tail = &short_body[slash_pos..];
                     out.short_slash_candidates.push((
@@ -2684,6 +2685,21 @@ mod tests {
                 PolicyDecisionKind::Allow,
                 "attached short flag bypassed {short_escape:?}: {res:?}"
             );
+        }
+
+        // #2b: Leading `-/...` tokens must never panic on slice indices and must fail safely.
+        for leading_slash_flag in ["Bash: ls -/x", "Bash: cat -/etc/passwd", "Bash: cat -/../../etc/passwd"]
+        {
+            let parsed = parse_permission_target(leading_slash_flag).expect("parsed");
+            assert_eq!(parsed.tool, "Bash");
+            let res = eval(&cfg, leading_slash_flag);
+            if leading_slash_flag.contains("etc/passwd") {
+                assert_ne!(
+                    res.decision,
+                    PolicyDecisionKind::Allow,
+                    "leading -/etc/passwd must not auto-allow: {res:?}"
+                );
+            }
         }
 
         // #3: Post-subcommand `git` RCE flags & mutating `git config` are blocked,

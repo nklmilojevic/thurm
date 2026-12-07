@@ -17,7 +17,8 @@ final class PolicyAuditFeedStore: ObservableObject {
     @Published var decisionFilter: PolicyDecisionKind?
     @Published var searchText = ""
 
-    private var generation: UInt64 = 0
+    private var refreshGeneration: UInt64 = 0
+    private var clearGeneration: UInt64 = 0
 
     var isConnected: @MainActor () -> Bool
     var supportsAgentPolicy: @MainActor () -> Bool
@@ -77,12 +78,12 @@ final class PolicyAuditFeedStore: ObservableObject {
             isLoading = false
             return
         }
-        generation &+= 1
-        let expectedGen = generation
+        refreshGeneration &+= 1
+        let expectedGen = refreshGeneration
         isLoading = true
         errorMessage = nil
         fetchAuditRPC(decisionFilter, limit) { [weak self] result in
-            guard let self, self.generation == expectedGen else { return }
+            guard let self, self.refreshGeneration == expectedGen else { return }
             self.isLoading = false
             switch result {
             case .success(let fetched):
@@ -98,18 +99,24 @@ final class PolicyAuditFeedStore: ObservableObject {
     func clearLog() {
         guard isConnected() else {
             errorMessage = "Daemon is disconnected."
+            isClearing = false
             return
         }
         guard supportsAgentPolicy() else {
             errorMessage = "Connected daemon does not advertise agent-policy auditing."
+            isClearing = false
             return
         }
-        generation &+= 1
-        let expectedGen = generation
+        // Invalidate any pre-clear in-flight refresh so stale entries cannot resurrect,
+        // while keeping clearGeneration independent so a subsequent refresh never strands isClearing.
+        refreshGeneration &+= 1
+        isLoading = false
+        clearGeneration &+= 1
+        let expectedGen = clearGeneration
         isClearing = true
         errorMessage = nil
         clearAuditRPC { [weak self] result in
-            guard let self, self.generation == expectedGen else { return }
+            guard let self, self.clearGeneration == expectedGen else { return }
             self.isClearing = false
             switch result {
             case .success:
@@ -135,7 +142,8 @@ final class PolicyAuditFeedStore: ObservableObject {
     }
 
     func resetForTesting() {
-        generation &+= 1
+        refreshGeneration &+= 1
+        clearGeneration &+= 1
         entries = []
         isLoading = false
         isClearing = false

@@ -582,7 +582,39 @@ impl Pusher {
                         if !still_active() {
                             break;
                         }
-                        send("/v1/push", "push", devices, &|d| body(d, notice, *seq));
+                        for d in devices.iter().take_while(|_| still_active()) {
+                            let _sending = queue.sending.lock();
+                            // Queued before it was revoked or registered again: not for it now.
+                            if !still_active() || !store.registered(d) {
+                                continue;
+                            }
+                            let use_minimal = strict_relay_until
+                                .is_some_and(|until| std::time::Instant::now() < until);
+                            let mut first_notice = notice.clone();
+                            if use_minimal {
+                                first_notice.escalated = false;
+                            }
+                            let mut r =
+                                post(&agent, d, "/v1/push", &body(d, &first_notice, *seq));
+                            if !use_minimal {
+                                if r.is_ok() {
+                                    if notice.escalated {
+                                        strict_relay_until = None;
+                                    }
+                                } else if matches!(r, Err(PostError::BadRequest(_)))
+                                    && notice.escalated
+                                {
+                                    let mut fallback = notice.clone();
+                                    fallback.escalated = false;
+                                    r = post(&agent, d, "/v1/push", &body(d, &fallback, *seq));
+                                    if r.is_ok() {
+                                        strict_relay_until =
+                                            Some(std::time::Instant::now() + STRICT_RELAY_TTL);
+                                    }
+                                }
+                            }
+                            store.check(d, "push", r);
+                        }
                     }
                     for r in &reads {
                         if !still_active() {
@@ -6688,5 +6720,112 @@ mod tests {
         assert!(!min.has_enrichment());
         act.escalated = false;
         assert!(act.same_as(&min));
+    }
+
+    #[test]
+    fn push_post_falls_back_without_escalated_on_400_and_remembers_strict_relay() {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let server = std::thread::spawn(move || {
+            for attempt in 0..3 {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut buf = [0u8; 4096];
+                let body = loop {
+                    let n = conn.read(&mut buf).unwrap();
+                    if n == 0 {
+                        break String::new();
+                    }
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers = String::from_utf8_lossy(&raw[..pos]);
+                        let content_len = headers
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        let body_start = pos + 4;
+                        if raw.len() >= body_start + content_len {
+                            break String::from_utf8_lossy(
+                                &raw[body_start..body_start + content_len],
+                            )
+                            .to_string();
+                        }
+                    }
+                };
+                tx.send(body).unwrap();
+                let resp = if attempt == 0 {
+                    "HTTP/1.1 400 Bad Request\r\nContent-Length: 11\r\nConnection: close\r\n\r\nbad request"
+                } else {
+                    "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = conn.write_all(resp.as_bytes());
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-push-escalated-400-{}-{}",
+            std::process::id(),
+            now_secs()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let p = Pusher::new(&dir, true);
+        let dev = Device {
+            device: "d1".into(),
+            relay: format!("http://{addr}"),
+            secret: "s".repeat(32),
+            host: "mac".into(),
+            name: "iPhone".into(),
+            ..Default::default()
+        };
+        p.register(dev).unwrap();
+
+        p.notify(
+            Notice {
+                pane: 1,
+                title: "Claude Code".into(),
+                permission: Some(11),
+                kind: Some(NoticeKind::Permission),
+                escalated: true,
+            },
+            &[],
+        );
+
+        let first: serde_json::Value =
+            serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+        let second: serde_json::Value =
+            serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+
+        // Subsequent escalated notice skips the 400 probe and omits `escalated` immediately.
+        p.notify(
+            Notice {
+                pane: 1,
+                title: "Claude Code".into(),
+                permission: Some(12),
+                kind: Some(NoticeKind::Permission),
+                escalated: true,
+            },
+            &[],
+        );
+        let third: serde_json::Value =
+            serde_json::from_str(&rx.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
+        server.join().unwrap();
+
+        assert_eq!(first["escalated"], true);
+        assert_eq!(first["permission"], 11);
+        assert!(second.get("escalated").is_none());
+        assert_eq!(second["permission"], 11);
+        assert!(third.get("escalated").is_none());
+        assert_eq!(third["permission"], 12);
+
+        p.settle();
+        drop(p);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -839,12 +839,8 @@ command_glob = "rm *"
         send_hook(&client, pane, "opencode", "tool-complete", None);
     }
 
-    // OpenCode `permission-prompt` -> auto-deny -> `tool-complete` x3, 4th breaks loop -> Escalate.
-    // Note: use `rm_deny` rule via a second config? No, `allow-bash` comes first above unless `deny-rm` is first;
-    // Wait: `allow-bash` doesn't allow `rm -rf`, check_allow_safety blocks it to Escalate (`allow` skips on destructive)!
-    // Instead test a non-destructive deny rule? Look: `rm target/x` is non-recursive/non-force, wait: `allow-bash`
-    // is before `deny-rm`, so `rm target/x` would match `allow-bash`! Let's check rule ordering: `rm -rf` hits
-    // `allow-bash` safety override -> skips `allow-bash` -> matches `deny-rm` (`Deny`)!
+    // `rm -rf` fails the allow-safety check, so `allow-bash` is skipped and `deny-rm` auto-denies.
+    // Three consecutive denials auto-answer; the fourth breaks the loop and escalates.
     for i in 0..3 {
         send_hook(
             &client,

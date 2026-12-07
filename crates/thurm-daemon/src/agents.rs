@@ -261,18 +261,13 @@ impl AgentTracker {
         &self,
         pane: thurm_proto::PaneId,
     ) -> Option<thurm_proto::PendingPromptV2> {
-        let prompt = self.permission_prompt()?;
-        let state = self.current.as_ref()?;
-        let body = state
-            .message
-            .clone()
-            .unwrap_or_else(|| "is waiting for your input".into());
+        let base = self.pending_prompt(pane)?;
         Some(thurm_proto::PendingPromptV2 {
-            pane,
-            prompt,
-            title: state.name.clone(),
-            body,
-            request: self.permission_request(),
+            pane: base.pane,
+            prompt: base.prompt,
+            title: base.title,
+            body: base.body,
+            request: base.request,
             escalated: self.is_permission_escalated(),
             policy_rule: self.permission_policy_rule(),
         })

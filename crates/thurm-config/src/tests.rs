@@ -1834,3 +1834,39 @@ command_glob = "sudo *"
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn overlay_without_rules_preserves_file_allow_before_deny_order() {
+    let dir = std::env::temp_dir().join(format!("thurm-policy-allow-before-deny-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    let overlay_path = overlay::path_beside(&cfg_path);
+
+    std::fs::write(
+        &cfg_path,
+        r#"
+[[agents.policy.rules]]
+name = "allow-read"
+action = "allow"
+tools = ["Read"]
+
+[[agents.policy.rules]]
+name = "deny-rm"
+action = "deny"
+tools = ["Bash"]
+command_glob = "rm *"
+"#,
+    )
+    .unwrap();
+    std::fs::write(&overlay_path, "[agents.policy]\naudit_enabled = false\n").unwrap();
+
+    let (loaded, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(!loaded.agents.policy.audit_enabled);
+    assert_eq!(loaded.agents.policy.rules.len(), 2);
+    assert_eq!(loaded.agents.policy.rules[0].name, "allow-read");
+    assert_eq!(loaded.agents.policy.rules[1].name, "deny-rm");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

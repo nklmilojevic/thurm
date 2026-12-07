@@ -1637,11 +1637,8 @@ enum AgentPolicyValidation {
             if containsNul(commandRegex) {
                 return "\(label): command regex must not contain NUL bytes."
             }
-            do {
-                _ = try NSRegularExpression(pattern: commandRegex)
-            } catch {
-                return "\(label): invalid command regex (\(error.localizedDescription))."
-            }
+            // Exact Rust `regex` syntax/DFA bounds are validated authoritatively on save by
+            // `thurm_agent_policy_save` (avoids ICU `NSRegularExpression` dialect mismatches).
         }
 
         if let pathGlob = rule.pathGlob {

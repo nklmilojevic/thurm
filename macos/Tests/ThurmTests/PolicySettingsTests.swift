@@ -301,9 +301,23 @@ final class PolicySettingsTests: XCTestCase {
             index: 0
         ))
 
-        // Invalid regex
+        // Rust `regex` named capture group `(?P<name>...)` passes Swift preflight (not rejected by ICU).
+        XCTAssertNil(AgentPolicyValidation.validateRule(
+            AgentPolicyRule(name: "rust-named-group", action: .allow, commandRegex: #"(?P<cmd>cargo test)"#),
+            index: 0
+        ))
+
+        // Empty, overlong (> 512 bytes), or NUL-containing regex fails Swift preflight.
         XCTAssertNotNil(AgentPolicyValidation.validateRule(
-            AgentPolicyRule(name: "bad-regex", action: .allow, commandRegex: "(unclosed"),
+            AgentPolicyRule(name: "empty-regex", action: .allow, commandRegex: ""),
+            index: 0
+        ))
+        XCTAssertNotNil(AgentPolicyValidation.validateRule(
+            AgentPolicyRule(name: "long-regex", action: .allow, commandRegex: String(repeating: "a", count: 513)),
+            index: 0
+        ))
+        XCTAssertNotNil(AgentPolicyValidation.validateRule(
+            AgentPolicyRule(name: "nul-regex", action: .allow, commandRegex: "abc\0def"),
             index: 0
         ))
 
@@ -420,10 +434,13 @@ final class PolicySettingsTests: XCTestCase {
         let raw = try XCTUnwrap(Core.readAgentPolicyJSONRaw())
         XCTAssertNotNil(AgentPolicySnapshot(jsonString: raw))
 
-        // Invalid JSON and global default = "allow" must be rejected by Rust FFI without mutating config.
+        // Invalid JSON, global default = "allow", and invalid Rust regex / lookaround are rejected by FFI.
         XCTAssertNotNil(Core.saveAgentPolicyJSONRaw("not json"))
         XCTAssertNotNil(Core.saveAgentPolicyJSONRaw(#"{"default":"allow","audit_enabled":true,"audit_max_entries":1000,"rules":[]}"#))
         XCTAssertNotNil(Core.saveAgentPolicyJSONRaw(#"{"default":"ask","audit_enabled":true,"audit_max_entries":0,"rules":[]}"#))
+        XCTAssertNotNil(Core.saveAgentPolicyJSONRaw(#"{"default":"ask","audit_enabled":true,"audit_max_entries":1000,"rules":[{"name":"bad","action":"allow","command_regex":"(unclosed"}]}"#))
+        let lookaroundErr = Core.saveAgentPolicyJSONRaw(#"{"default":"ask","audit_enabled":true,"audit_max_entries":1000,"rules":[{"name":"lookaround","action":"allow","command_regex":"foo(?=bar)"}]}"#)
+        XCTAssertNotNil(lookaroundErr)
     }
 
     // MARK: - Audit Decoding, Sanitization & Feed Store
@@ -530,5 +547,56 @@ final class PolicySettingsTests: XCTestCase {
         feed.clearLog()
         XCTAssertEqual(clearedCount, 1)
         XCTAssertTrue(feed.entries.isEmpty)
+    }
+
+    func testAuditFeedStoreConcurrentRefreshAndClearNeverStrandsFlags() {
+        var pendingRefresh: (@MainActor @Sendable (Result<[PolicyAuditEntry], PolicyAuditError>) -> Void)?
+        var pendingClear: (@MainActor @Sendable (Result<Void, PolicyAuditError>) -> Void)?
+
+        let feed = PolicyAuditFeedStore(
+            isConnected: { true },
+            supportsAgentPolicy: { true },
+            fetchAuditRPC: { _, _, completion in pendingRefresh = completion },
+            clearAuditRPC: { completion in pendingClear = completion }
+        )
+
+        // Scenario A: refresh starts, then clearLog starts before refresh finishes.
+        feed.refresh()
+        XCTAssertTrue(feed.isLoading)
+        XCTAssertFalse(feed.isClearing)
+
+        feed.clearLog()
+        XCTAssertFalse(feed.isLoading, "clearLog must clear isLoading when invalidating pre-clear refresh")
+        XCTAssertTrue(feed.isClearing)
+
+        let staleEntry = PolicyAuditEntry(id: 99, timestampMs: 1000, pane: 1, agent: "claude", decision: .allow)
+        pendingRefresh?(.success([staleEntry]))
+        XCTAssertTrue(feed.entries.isEmpty, "stale pre-clear refresh must not resurrect entries")
+        XCTAssertFalse(feed.isLoading)
+        XCTAssertTrue(feed.isClearing)
+
+        pendingClear?(.success(()))
+        XCTAssertFalse(feed.isLoading)
+        XCTAssertFalse(feed.isClearing)
+        XCTAssertTrue(feed.entries.isEmpty)
+
+        // Scenario B: clearLog starts, then refresh starts while clear is in flight; neither flag strands.
+        pendingRefresh = nil
+        pendingClear = nil
+
+        feed.clearLog()
+        XCTAssertTrue(feed.isClearing)
+        feed.refresh()
+        XCTAssertTrue(feed.isClearing)
+        XCTAssertTrue(feed.isLoading)
+
+        let freshEntry = PolicyAuditEntry(id: 100, timestampMs: 2000, pane: 2, agent: "codex", decision: .escalate, escalated: true)
+        pendingRefresh?(.success([freshEntry]))
+        XCTAssertFalse(feed.isLoading)
+        XCTAssertTrue(feed.isClearing)
+
+        pendingClear?(.success(()))
+        XCTAssertFalse(feed.isLoading)
+        XCTAssertFalse(feed.isClearing)
     }
 }

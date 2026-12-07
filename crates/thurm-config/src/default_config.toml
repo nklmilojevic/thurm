@@ -334,7 +334,7 @@ install_hooks = true
 # agents = ["claude"]               # optional: agent kinds (e.g. "claude", "codex")
 # tools = ["Bash"]                  # optional: tool name globs (e.g. "Bash", "Edit", "Read")
 # command_glob = "cargo test*"      # optional: shell command glob
-# command_regex = ""                # optional: bounded regex on command
+# command_regex = "^cargo test( |$)" # optional: bounded regex on command
 # path_glob = "src/**/*.rs"         # optional: path glob (repo-relative when within_repo = true)
 # workspace = "*"                   # optional: Thurm workspace name glob
 # repo = "*"                        # optional: git repo directory name glob
