@@ -39,9 +39,14 @@ final class SidebarHostsPopover: NSObject, NSPopoverDelegate {
     }
 
     /// A host's state on its row: the sidebar header's ("connecting", "not configured", …), or
-    /// "connected"; none for This Mac.
+    /// "connected"; none for This Mac. Direct hosts carry a `direct ·` badge prefix.
     static func state(_ host: HostId) -> String? {
-        host == localHost ? nil : TabSidebarViewController.hostState(host) ?? "connected"
+        guard host != localHost else { return nil }
+        let phase = TabSidebarViewController.hostState(host) ?? "connected"
+        if Core.shared.isDirectHost(host), phase != "not configured" {
+            return "direct \u{00B7} \(phase)"
+        }
+        return phase
     }
 
     private var popover: NSPopover?

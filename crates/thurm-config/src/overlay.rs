@@ -1340,14 +1340,7 @@ mod tests {
         crate::RemoteConfig {
             name: name.into(),
             host: host.into(),
-            socket: None,
-            enabled: true,
-            clipboard_read: crate::ClipboardRead::Ask,
-            tailnet: None,
-            forward_links: true,
-            daemon_id: None,
-            icon: None,
-            wireguard: None,
+            ..Default::default()
         }
     }
 

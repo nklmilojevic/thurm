@@ -6,8 +6,32 @@ use crate::edit::{check_edit, config_read_only, edit_config, overlay_holds};
 use crate::overlay;
 use crate::paths::config_path;
 
-/// A host whose `thurmd` the app attaches to over the system `ssh`, or over the tailnet.
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+/// Whether a `[[remote]]` host attaches to a remote `thurmd` daemon or connects directly via
+/// pure-Rust SSH / Mosh (`thurm-direct`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteMode {
+    #[default]
+    Thurmd,
+    Direct,
+}
+
+/// Transport used by a `mode = "direct"` `[[remote]]` host.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DirectTransport {
+    /// Mosh, falling back to SSH when `mosh-server` cannot start or UDP is blocked.
+    #[default]
+    Mosh,
+    /// Mosh only (no SSH shell fallback).
+    MoshOnly,
+    /// Plain SSH PTY shell only.
+    Ssh,
+}
+
+/// A host whose `thurmd` the app attaches to over the system `ssh`, or over the tailnet, or a
+/// host reached directly over pure-Rust SSH/Mosh (`mode = "direct"`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct RemoteConfig {
     /// Shown in the sidebar and used by `thurm --remote NAME`: letters, digits, `-`, `_`.
     pub name: String,
@@ -46,12 +70,183 @@ pub struct RemoteConfig {
     /// Named `[wireguard.<name>]` profile to route connections to this host through.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wireguard: Option<String>,
+    /// Connection mode: `"thurmd"` (default) or `"direct"` (pure-Rust SSH/Mosh).
+    #[serde(default)]
+    pub mode: RemoteMode,
+    /// Direct transport (`"mosh"`, `"mosh_only"`, `"ssh"`). Only valid when `mode = "direct"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<DirectTransport>,
+    /// Optional SSH username override for `mode = "direct"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    /// Optional private key path for `mode = "direct"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_file: Option<String>,
+    /// Pinned server host key fingerprints (`SHA256:<base64>`) for `mode = "direct"`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub host_keys: Vec<String>,
+    /// Optional remote `mosh-server` binary path for `mode = "direct"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mosh_server: Option<String>,
+    /// Optional UDP port or `START:END` range for Mosh in `mode = "direct"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mosh_ports: Option<String>,
+}
+
+impl Default for RemoteConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            host: String::new(),
+            socket: None,
+            enabled: true,
+            clipboard_read: ClipboardRead::default(),
+            tailnet: None,
+            daemon_id: None,
+            forward_links: true,
+            icon: None,
+            wireguard: None,
+            mode: RemoteMode::Thurmd,
+            transport: None,
+            user: None,
+            identity_file: None,
+            host_keys: Vec::new(),
+            mosh_server: None,
+            mosh_ports: None,
+        }
+    }
 }
 
 impl RemoteConfig {
     /// Its ssh target, `None` for a host reached over the tailnet only.
     pub fn ssh_target(&self) -> Option<&str> {
         Some(self.host.trim()).filter(|h| !h.is_empty())
+    }
+
+    /// Whether localhost link forwarding is active for this host (`mode = "thurmd"` only).
+    pub fn effective_forward_links(&self) -> bool {
+        self.mode == RemoteMode::Thurmd && self.forward_links
+    }
+
+    /// Effective direct transport (defaults to `Mosh`).
+    pub fn effective_transport(&self) -> DirectTransport {
+        self.transport.unwrap_or_default()
+    }
+
+    /// Validates this `[[remote]]` entry's fields and cross-field invariants.
+    pub fn validate(&self) -> Result<(), String> {
+        validate_remote_name(&self.name)?;
+        if self.host.trim().starts_with('-') {
+            return Err(format!("remote {:?}: host must not start with '-'", self.name));
+        }
+        if let Some(icon) = &self.icon {
+            validate_remote_icon(icon)?;
+        }
+        if self.tailnet.is_some() && self.wireguard.is_some() {
+            return Err(format!(
+                "remote {:?} cannot combine tailnet and wireguard transports",
+                self.name
+            ));
+        }
+        if let Some(wg_name) = &self.wireguard
+            && (wg_name.trim() != wg_name
+                || crate::wireguard::validate_wireguard_name(wg_name).is_err())
+        {
+            return Err(format!(
+                "remote {:?} has invalid wireguard profile name {:?}",
+                self.name, wg_name
+            ));
+        }
+        match self.mode {
+            RemoteMode::Thurmd => {
+                if self.host.trim().is_empty() && self.tailnet.is_none() {
+                    return Err(format!(
+                        "remote {:?} needs a host (its ssh target) or a tailnet address",
+                        self.name
+                    ));
+                }
+                if self.transport.is_some()
+                    || self.user.is_some()
+                    || self.identity_file.is_some()
+                    || !self.host_keys.is_empty()
+                    || self.mosh_server.is_some()
+                    || self.mosh_ports.is_some()
+                {
+                    return Err(format!(
+                        "remote {:?} sets direct-only options (transport/user/identity_file/host_keys/mosh_server/mosh_ports) without mode = \"direct\"",
+                        self.name
+                    ));
+                }
+            }
+            RemoteMode::Direct => {
+                let host = self.host.trim();
+                if host.is_empty() {
+                    return Err(format!(
+                        "remote {:?} with mode = \"direct\" requires a host",
+                        self.name
+                    ));
+                }
+                if host.chars().any(|c| is_unsafe_unicode_scalar(c) || c.is_whitespace()) {
+                    return Err(format!(
+                        "remote {:?}: host must not contain whitespace, control, or format characters",
+                        self.name
+                    ));
+                }
+                let lower = host.to_ascii_lowercase();
+                if lower.starts_with("ws://") || lower.starts_with("wss://") {
+                    return Err(format!(
+                        "remote {:?}: ws:// and wss:// tailnet daemon URLs require mode = \"thurmd\"",
+                        self.name
+                    ));
+                }
+                if self.socket.is_some() {
+                    return Err(format!(
+                        "remote {:?} with mode = \"direct\" cannot set a thurmd socket",
+                        self.name
+                    ));
+                }
+                if self.tailnet.is_some() {
+                    return Err(format!(
+                        "remote {:?} with mode = \"direct\" cannot set a tailnet daemon URL (put *.ts.net in host instead)",
+                        self.name
+                    ));
+                }
+                if self.transport == Some(DirectTransport::MoshOnly) && self.wireguard.is_some() {
+                    return Err(format!(
+                        "remote {:?} cannot combine transport = \"mosh_only\" with wireguard (WireGuard carries SSH TCP only)",
+                        self.name
+                    ));
+                }
+                if self.transport == Some(DirectTransport::Ssh)
+                    && (self.mosh_server.is_some() || self.mosh_ports.is_some())
+                {
+                    return Err(format!(
+                        "remote {:?} cannot set mosh_server or mosh_ports when transport = \"ssh\"",
+                        self.name
+                    ));
+                }
+                if let Some(u) = &self.user {
+                    validate_remote_user(u).map_err(|e| format!("remote {:?}: {e}", self.name))?;
+                }
+                if let Some(p) = &self.identity_file {
+                    validate_identity_file_str(p)
+                        .map_err(|e| format!("remote {:?}: {e}", self.name))?;
+                }
+                for key in &self.host_keys {
+                    validate_host_key_fingerprint(key)
+                        .map_err(|e| format!("remote {:?}: {e}", self.name))?;
+                }
+                if let Some(srv) = &self.mosh_server {
+                    validate_mosh_server(srv)
+                        .map_err(|e| format!("remote {:?}: {e}", self.name))?;
+                }
+                if let Some(ports) = &self.mosh_ports {
+                    validate_mosh_ports(ports)
+                        .map_err(|e| format!("remote {:?}: {e}", self.name))?;
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -199,10 +394,239 @@ pub fn validate_remote_icon(icon: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn is_unsafe_unicode_scalar(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
+        )
+}
+
+/// Validates an SSH username override (`user` on `[[remote]]`).
+pub fn validate_remote_user(user: &str) -> Result<(), String> {
+    if user.is_empty() {
+        return Err("user must not be empty".to_owned());
+    }
+    if user.starts_with('-') {
+        return Err(format!("user {user:?} must not start with '-'"));
+    }
+    if user.chars().any(|c| {
+        c.is_whitespace()
+            || is_unsafe_unicode_scalar(c)
+            || matches!(c, '@' | ':' | '/' | '\'' | '\\' | '"' | '%' | '$')
+    }) {
+        return Err(format!("user {user:?} contains disallowed characters"));
+    }
+    Ok(())
+}
+
+/// Validates a configured `identity_file` path string purely (`wasm32`-safe).
+pub fn validate_identity_file_str(path: &str) -> Result<(), String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Err("identity_file must not be empty".to_owned());
+    }
+    if path.chars().any(is_unsafe_unicode_scalar) {
+        return Err("identity_file must not contain control or format characters".to_owned());
+    }
+    Ok(())
+}
+
+/// Validates a `SHA256:<base64>` host key fingerprint (accepting standard unpadded or padded
+/// base64 without whitespace that decodes to exactly 32 bytes).
+pub fn validate_host_key_fingerprint(raw: &str) -> Result<(), String> {
+    if raw.chars().any(is_unsafe_unicode_scalar) {
+        return Err("host_keys entry must not contain control or format characters".to_owned());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("host_keys entry must not be empty".to_owned());
+    }
+    let Some(b64) = trimmed.strip_prefix("SHA256:") else {
+        return Err(format!(
+            "host key fingerprint {trimmed:?} must start with \"SHA256:\""
+        ));
+    };
+    if b64.is_empty() || b64.chars().any(char::is_whitespace) {
+        return Err(format!(
+            "host key fingerprint {trimmed:?} must be SHA256:<base64> without whitespace"
+        ));
+    }
+    let decoded = decode_base64_standard(b64).ok_or_else(|| {
+        format!("host key fingerprint {trimmed:?} is not valid standard base64")
+    })?;
+    if decoded.len() != 32 {
+        return Err(format!(
+            "host key fingerprint {trimmed:?} decoded to {} bytes (expected 32)",
+            decoded.len()
+        ));
+    }
+    Ok(())
+}
+
+fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return None;
+    }
+    let (data, pad_len) = if let Some(stripped) = bytes.strip_suffix(b"==") {
+        if !bytes.len().is_multiple_of(4) {
+            return None;
+        }
+        (stripped, 2usize)
+    } else if let Some(stripped) = bytes.strip_suffix(b"=") {
+        if !bytes.len().is_multiple_of(4) {
+            return None;
+        }
+        (stripped, 1usize)
+    } else {
+        (bytes, 0usize)
+    };
+    if data.len() % 4 == 1 {
+        return None;
+    }
+    if pad_len > 0 && !(data.len() + pad_len).is_multiple_of(4) {
+        return None;
+    }
+    let val = |b: u8| -> Option<u8> {
+        match b {
+            b'A'..=b'Z' => Some(b - b'A'),
+            b'a'..=b'z' => Some(b - b'a' + 26),
+            b'0'..=b'9' => Some(b - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let mut out = Vec::with_capacity((data.len() * 3) / 4);
+    let mut i = 0;
+    while i + 4 <= data.len() {
+        let a = val(data[i])?;
+        let b = val(data[i + 1])?;
+        let c = val(data[i + 2])?;
+        let d = val(data[i + 3])?;
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
+        out.push((c << 6) | d);
+        i += 4;
+    }
+    match data.len() - i {
+        0 => {}
+        2 => {
+            let a = val(data[i])?;
+            let b = val(data[i + 1])?;
+            if (b & 0x0f) != 0 {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+        }
+        3 => {
+            let a = val(data[i])?;
+            let b = val(data[i + 1])?;
+            let c = val(data[i + 2])?;
+            if (c & 0x03) != 0 {
+                return None;
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        }
+        _ => return None,
+    }
+    Some(out)
+}
+
+/// Validates a `mosh_server` path or executable name (`[A-Za-z0-9._/~-]`, no leading `-` or
+/// `..` components).
+pub fn validate_mosh_server(server: &str) -> Result<(), String> {
+    if server.chars().any(is_unsafe_unicode_scalar) {
+        return Err("mosh_server must not contain control or format characters".to_owned());
+    }
+    let trimmed = server.trim();
+    if trimmed.is_empty() {
+        return Err("mosh_server must not be empty".to_owned());
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!(
+            "mosh_server {trimmed:?} must not start with '-'"
+        ));
+    }
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '/' | '~' | '-'))
+    {
+        return Err(format!(
+            "mosh_server {trimmed:?} may only contain ASCII letters, digits, and . _ / ~ -"
+        ));
+    }
+    if trimmed.split('/').any(|seg| seg == "..") {
+        return Err(format!(
+            "mosh_server {trimmed:?} must not contain '..' path components"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a `mosh_ports` specification (`PORT` or `START:END`, `1..=65535`, `start <= end`).
+pub fn validate_mosh_ports(ports: &str) -> Result<(), String> {
+    let trimmed = ports.trim();
+    if trimmed.is_empty() {
+        return Err("mosh_ports must not be empty".to_owned());
+    }
+    let parse_port = |s: &str| -> Result<u16, String> {
+        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+            return Err(format!("invalid mosh_ports value {trimmed:?}"));
+        }
+        let p = s
+            .parse::<u16>()
+            .map_err(|_| format!("invalid mosh_ports value {trimmed:?}"))?;
+        if p == 0 {
+            return Err(format!("mosh_ports {trimmed:?}: port must be 1..=65535"));
+        }
+        Ok(p)
+    };
+    if let Some((start_s, end_s)) = trimmed.split_once(':') {
+        if end_s.contains(':') {
+            return Err(format!(
+                "invalid mosh_ports range {trimmed:?} (expected PORT or START:END)"
+            ));
+        }
+        let start = parse_port(start_s)?;
+        let end = parse_port(end_s)?;
+        if start > end {
+            return Err(format!(
+                "invalid mosh_ports range {trimmed:?} (start {start} > end {end})"
+            ));
+        }
+    } else {
+        let _ = parse_port(trimmed)?;
+    }
+    Ok(())
+}
+
 /// Returns `text` (a config file) with a `[[remote]]` entry for `remote` added, keeping
 /// comments and formatting. Fails when the name is taken or the result is invalid.
 pub fn with_remote_added(text: &str, remote: &RemoteConfig) -> Result<String, String> {
-    validate_remote_name(&remote.name)?;
+    remote.validate()?;
     let mut doc: toml_edit::DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
         crate::edit::format_toml_error(text, e.message(), e.span())
     })?;
@@ -239,7 +663,7 @@ pub fn with_remote_added(text: &str, remote: &RemoteConfig) -> Result<String, St
             ClipboardRead::Ask => "ask",
         });
     }
-    if !remote.forward_links {
+    if !remote.forward_links || remote.mode == RemoteMode::Direct {
         t["forward_links"] = toml_edit::value(false);
     }
     if let Some(id) = &remote.daemon_id {
@@ -262,6 +686,61 @@ pub fn with_remote_added(text: &str, remote: &RemoteConfig) -> Result<String, St
     {
         crate::wireguard::validate_wireguard_name(wg)?;
         t["wireguard"] = toml_edit::value(wg);
+    }
+    if remote.mode == RemoteMode::Direct {
+        t["mode"] = toml_edit::value("direct");
+    }
+    if let Some(transport) = remote.transport {
+        t["transport"] = toml_edit::value(match transport {
+            DirectTransport::Mosh => "mosh",
+            DirectTransport::MoshOnly => "mosh_only",
+            DirectTransport::Ssh => "ssh",
+        });
+    }
+    if let Some(user) = remote
+        .user
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_remote_user(user)?;
+        t["user"] = toml_edit::value(user);
+    }
+    if let Some(identity_file) = remote
+        .identity_file
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_identity_file_str(identity_file)?;
+        t["identity_file"] = toml_edit::value(identity_file);
+    }
+    if !remote.host_keys.is_empty() {
+        let mut arr = toml_edit::Array::new();
+        for key in &remote.host_keys {
+            let trimmed = key.trim();
+            validate_host_key_fingerprint(trimmed)?;
+            arr.push(trimmed);
+        }
+        t["host_keys"] = toml_edit::Item::Value(toml_edit::Value::Array(arr));
+    }
+    if let Some(mosh_server) = remote
+        .mosh_server
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_mosh_server(mosh_server)?;
+        t["mosh_server"] = toml_edit::value(mosh_server);
+    }
+    if let Some(mosh_ports) = remote
+        .mosh_ports
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_mosh_ports(mosh_ports)?;
+        t["mosh_ports"] = toml_edit::value(mosh_ports);
     }
     tables.push(t);
     let out = doc.to_string();
@@ -316,15 +795,19 @@ pub fn with_remote_setting(
         .get(key)
         .and_then(toml_edit::Item::as_str)
         .unwrap_or("");
-    if matches!(key, "host" | "tailnet" | "socket" | "wireguard")
+    if matches!(key, "host" | "tailnet" | "socket" | "wireguard" | "mode")
         && old.trim() != value.as_str().unwrap_or("").trim()
     {
         table.remove("daemon_id");
     }
-    if key == "icon" && value.as_str().is_some_and(|s| s.trim().is_empty()) {
-        table.remove("icon");
-    } else if key == "wireguard" && value.as_str().is_some_and(|s| s.trim().is_empty()) {
-        table.remove("wireguard");
+    if matches!(
+        key,
+        "icon" | "wireguard" | "transport" | "user" | "identity_file" | "mosh_server" | "mosh_ports"
+    ) && value.as_str().is_some_and(|s| s.trim().is_empty())
+    {
+        table.remove(key);
+    } else if key == "host_keys" && value.as_array().is_some_and(|a| a.is_empty()) {
+        table.remove("host_keys");
     } else {
         table[key] = toml_edit::Item::Value(value);
     }
@@ -405,14 +888,7 @@ clipboard_read = "always"
         let r = RemoteConfig {
             name: "devbox".into(),
             host: "devbox".into(),
-            socket: None,
-            enabled: true,
-            clipboard_read: ClipboardRead::Ask,
-            tailnet: None,
-            forward_links: true,
-            daemon_id: None,
-            icon: None,
-            wireguard: None,
+            ..Default::default()
         };
         let added = with_remote_added(text, &r).unwrap();
         assert!(added.starts_with("# my config") && added.contains("# big"));
@@ -443,14 +919,9 @@ clipboard_read = "always"
         let r = RemoteConfig {
             name: "bastion".into(),
             host: "bastion".into(),
-            socket: None,
-            enabled: true,
-            clipboard_read: ClipboardRead::Ask,
             tailnet: Some("wss://bastion.tail1234.ts.net/v1/connect".into()),
-            forward_links: true,
-            daemon_id: None,
             icon: Some("mac-mini".into()),
-            wireguard: None,
+            ..Default::default()
         };
         let added = with_remote_added("", &r).unwrap();
         assert!(added.contains("tailnet = \"wss://bastion.tail1234.ts.net/v1/connect\""));
@@ -469,14 +940,9 @@ clipboard_read = "always"
         let r = RemoteConfig {
             name: "bastion".into(),
             host: String::new(),
-            socket: None,
-            enabled: true,
-            clipboard_read: ClipboardRead::Ask,
             tailnet: Some("wss://bastion.tail2177a1.ts.net/v1/connect".into()),
-            forward_links: true,
             daemon_id: Some("0123abcd".into()),
-            icon: None,
-            wireguard: None,
+            ..Default::default()
         };
         let added = with_remote_added("", &r).unwrap();
         assert!(!added.contains("host"), "{added}");
@@ -603,5 +1069,131 @@ clipboard_read = "always"
         ] {
             assert!(parse_remote_tailnet(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn direct_mode_schema_validation_and_roundtrip() {
+        let valid_fp = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU";
+        let valid_fp_padded = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=";
+
+        // Minimal direct host omits forward_links (defaults to true in struct, inactive effectively).
+        let minimal = Config::parse(
+            r#"
+[[remote]]
+name = "bastion"
+host = "deploy@bastion.example.com"
+mode = "direct"
+"#,
+        )
+        .unwrap();
+        let d = minimal.remote("bastion").unwrap();
+        assert_eq!(d.mode, RemoteMode::Direct);
+        assert!(d.forward_links);
+        assert!(!d.effective_forward_links());
+        assert_eq!(d.effective_transport(), DirectTransport::Mosh);
+
+        // Thurmd host keeps effective_forward_links() == forward_links.
+        let thurmd = Config::parse("[[remote]]\nname = \"a\"\nhost = \"a\"\n").unwrap();
+        assert!(thurmd.remote("a").unwrap().effective_forward_links());
+
+        // Padded and unpadded 32-byte SHA256 fingerprints are accepted.
+        assert!(validate_host_key_fingerprint(valid_fp).is_ok());
+        assert!(validate_host_key_fingerprint(valid_fp_padded).is_ok());
+        for bad_fp in [
+            "",
+            "MD5:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
+            "SHA256:not-base64!",
+            "SHA256:47DE Qpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
+            "SHA256:AAAA",
+            "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU==",
+        ] {
+            assert!(validate_host_key_fingerprint(bad_fp).is_err(), "{bad_fp}");
+        }
+
+        // Thurmd rejects direct-only options.
+        for bad_thurmd in [
+            "[[remote]]\nname = \"a\"\nhost = \"a\"\ntransport = \"ssh\"\n",
+            "[[remote]]\nname = \"a\"\nhost = \"a\"\nuser = \"me\"\n",
+            "[[remote]]\nname = \"a\"\nhost = \"a\"\nidentity_file = \"~/.ssh/id_ed25519\"\n",
+            &format!("[[remote]]\nname = \"a\"\nhost = \"a\"\nhost_keys = [\"{valid_fp}\"]\n"),
+            "[[remote]]\nname = \"a\"\nhost = \"a\"\nmosh_server = \"/usr/bin/mosh-server\"\n",
+            "[[remote]]\nname = \"a\"\nhost = \"a\"\nmosh_ports = \"60000:60010\"\n",
+        ] {
+            assert!(Config::parse(bad_thurmd).is_err(), "{bad_thurmd}");
+        }
+
+        // Direct rejects socket, tailnet, mosh_only+wg, ssh+mosh_*, bad user/mosh_server/mosh_ports.
+        let wg_hdr = "[wireguard.home]\nendpoint = \"1.2.3.4:51820\"\n\
+                      server_public_key = \"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\"\n\
+                      private_key = \"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\"\n\
+                      address = \"10.0.0.2/24\"\n";
+        for bad_direct in [
+            "[[remote]]\nname = \"a\"\nhost = \"\"\nmode = \"direct\"\n",
+            "[[remote]]\nname = \"a\"\nhost = \"ws://100.64.0.1:7297\"\nmode = \"direct\"\n",
+            "[[remote]]\nname = \"a\"\nhost = \"wss://box.ts.net\"\nmode = \"direct\"\n",
+            "[[remote]]\nname = \"a\"\nhost = \"a\"\nmode = \"direct\"\nsocket = \"/tmp/t.sock\"\n",
+            "[[remote]]\nname = \"a\"\nhost = \"a\"\nmode = \"direct\"\ntailnet = \"wss://a.ts.net\"\n",
+            "[[remote]]\nname = \"a\"\nhost = \"a\"\nmode = \"direct\"\ntransport = \"ssh\"\nmosh_server = \"mosh-server\"\n",
+            "[[remote]]\nname = \"a\"\nhost = \"a\"\nmode = \"direct\"\ntransport = \"ssh\"\nmosh_ports = \"60000\"\n",
+            "[[remote]]\nname = \"a\"\nhost = \"a\"\nmode = \"direct\"\nuser = \"-bad\"\n",
+            "[[remote]]\nname = \"a\"\nhost = \"a\"\nmode = \"direct\"\nuser = \"a@b\"\n",
+            "[[remote]]\nname = \"a\"\nhost = \"a\"\nmode = \"direct\"\nmosh_server = \"/usr/../bin/mosh\"\n",
+            "[[remote]]\nname = \"a\"\nhost = \"a\"\nmode = \"direct\"\nmosh_server = \"mosh;rm -rf /\"\n",
+            "[[remote]]\nname = \"a\"\nhost = \"a\"\nmode = \"direct\"\nmosh_ports = \"0\"\n",
+            "[[remote]]\nname = \"a\"\nhost = \"a\"\nmode = \"direct\"\nmosh_ports = \"61000:60000\"\n",
+            "[[remote]]\nname = \"a\"\nhost = \"a\"\nmode = \"direct\"\nidentity_file = \"\"\n",
+        ] {
+            assert!(Config::parse(bad_direct).is_err(), "{bad_direct}");
+        }
+        let wg_mosh_only = format!(
+            "{wg_hdr}[[remote]]\nname = \"a\"\nhost = \"10.0.0.5\"\nmode = \"direct\"\ntransport = \"mosh_only\"\nwireguard = \"home\"\n"
+        );
+        assert!(Config::parse(&wg_mosh_only).is_err());
+
+        // with_remote_added & with_remote_setting round-trip.
+        let r = RemoteConfig {
+            name: "edge".into(),
+            host: "ssh://edge.example.com:2222".into(),
+            mode: RemoteMode::Direct,
+            transport: Some(DirectTransport::Mosh),
+            user: Some("ops".into()),
+            identity_file: Some("~/.ssh/id_ed25519".into()),
+            host_keys: vec![valid_fp.into()],
+            mosh_server: Some("/opt/homebrew/bin/mosh-server".into()),
+            mosh_ports: Some("60000:60050".into()),
+            forward_links: false,
+            ..Default::default()
+        };
+        let added = with_remote_added("", &r).unwrap();
+        assert!(added.contains("mode = \"direct\""), "{added}");
+        assert!(added.contains("forward_links = false"), "{added}");
+        assert_eq!(Config::parse_strict(&added).unwrap().remote, vec![r]);
+
+        let updated = with_remote_setting(&added, "edge", "transport", "\"ssh\"").unwrap_err();
+        assert!(updated.contains("mosh_server"), "{updated}");
+        let cleared_srv = with_remote_setting(&added, "edge", "mosh_server", "\"\"").unwrap();
+        let cleared_ports =
+            with_remote_setting(&cleared_srv, "edge", "mosh_ports", "\"\"").unwrap();
+        let switched_ssh =
+            with_remote_setting(&cleared_ports, "edge", "transport", "\"ssh\"").unwrap();
+        let parsed = Config::parse_strict(&switched_ssh).unwrap();
+        assert_eq!(parsed.remote[0].transport, Some(DirectTransport::Ssh));
+        assert_eq!(parsed.remote[0].mosh_server, None);
+        assert_eq!(parsed.remote[0].mosh_ports, None);
+
+        // No deny_unknown_fields on RemoteConfig: unknown key yields warning in parse_with_warnings.
+        let warn_cfg = "[[remote]]\nname = \"edge\"\nhost = \"edge\"\nmode = \"direct\"\nfuture_field = 1\n";
+        let (cfg, warnings) = Config::parse_with_warnings(warn_cfg).unwrap();
+        assert_eq!(cfg.remote[0].mode, RemoteMode::Direct);
+        assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn direct_validation_rejects_leading_dash_mosh_server_and_bidi_user() {
+        assert!(validate_mosh_server("-").is_err());
+        assert!(validate_mosh_server("-foo").is_err());
+        assert!(validate_remote_user("alice\u{202E}bob").is_err());
+        assert!(validate_remote_user("alice\u{0600}bob").is_err());
+        assert!(validate_remote_user("alice\u{200B}bob").is_err());
     }
 }

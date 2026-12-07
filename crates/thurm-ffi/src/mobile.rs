@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::{
-    Ctx, client_ref, into_c, new_connection, opt_str, thurm_client, thurm_event_cb, thurm_frame_cb,
+    Ctx, into_c, map_direct_connect_error, new_connection, opt_str, thurm_client, thurm_event_cb,
+    thurm_frame_cb,
 };
 
 /// What the app says in `Hello` besides the build's capabilities: a phone that pages between
@@ -394,6 +395,7 @@ fn build_direct_auth(
         private_key: None,
         private_key_pem,
         key_passphrase,
+        agent_socket: None,
     })
 }
 
@@ -1251,38 +1253,6 @@ unsafe fn tailnet_connect_fd(
     }
 }
 
-fn map_direct_connect_error(e: &thurm_direct::DirectError) -> String {
-    let (kind, fingerprint, url) = match e {
-        thurm_direct::DirectError::UnknownHostKey(k) => ("unknown_host_key", Some(k), None),
-        thurm_direct::DirectError::HostKeyChanged(k) => ("host_key_changed", Some(k), None),
-        thurm_direct::DirectError::UnsupportedHostCertificate => {
-            ("unsupported_host_key", None, None)
-        }
-        thurm_direct::DirectError::KeyRejected => ("key_rejected", None, None),
-        thurm_direct::DirectError::PasswordRejected => ("password_rejected", None, None),
-        thurm_direct::DirectError::ImportedKeyRejected => ("imported_key_rejected", None, None),
-        thurm_direct::DirectError::PassphraseRequired => ("passphrase_required", None, None),
-        thurm_direct::DirectError::BadPassphrase => ("bad_passphrase", None, None),
-        thurm_direct::DirectError::UnsupportedKey(_) => ("unsupported_key", None, None),
-        thurm_direct::DirectError::InvalidKey(_) => ("invalid_key", None, None),
-        thurm_direct::DirectError::AuthCancelled => ("auth_cancelled", None, None),
-        thurm_direct::DirectError::AuthFailed(_) => ("auth_failed", None, None),
-        thurm_direct::DirectError::Failed(_) => ("failed", None, None),
-        thurm_direct::DirectError::TailscaleCheckRequired(u) => {
-            ("tailscale_check_required", None, Some(u))
-        }
-    };
-    let mut obj = serde_json::json!({
-        "kind": kind,
-        "message": e.to_string(),
-        "fingerprint": fingerprint,
-    });
-    if let Some(u) = url {
-        obj["url"] = serde_json::Value::String(u.clone());
-    }
-    obj.to_string()
-}
-
 /// Connects to a host without Thurm, whose shells become this client's panes (`CreatePane`
 /// opens one). `target_json`: `{"host","port","user","host_keys":["SHA256:…"],"mode",
 /// "mosh_server"?,"mosh_ports"?}`, `mode` being `"mosh"` (falls back to ssh), `"mosh_only"` or
@@ -1583,24 +1553,7 @@ unsafe fn direct_connect_inner(
     }
 }
 
-/// The network changed or the app came back to the foreground: a client of
-/// `thurm_direct_connect` moves its mosh sessions to new sockets now, instead of after
-/// seconds of silence. Does nothing for other clients.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn thurm_direct_wake(client: *mut thurm_client) {
-    let Some(c) = (unsafe { client_ref(client) }) else {
-        return;
-    };
-    if let Some(direct) = c
-        ._transport
-        .as_ref()
-        .and_then(|t| t.downcast_ref::<thurm_direct::Direct>())
-    {
-        direct.wake();
-    }
-}
-
-/// The device key as an `authorized_keys` line with `comment`, for pairing. Free the result.
+/// The device's key as an `authorized_keys` line with `comment`, for pairing. Free the result.
 /// NULL when the key is unusable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_ssh_authorized_key(

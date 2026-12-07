@@ -5,7 +5,6 @@ use crate::notifications::notification_keys;
 use crate::overlay;
 use crate::paths::config_path;
 use crate::policy::PolicyAction;
-use crate::remote::{validate_remote_icon, validate_remote_name};
 use crate::resume::{ResumeProgramsMode, resume_rule_warnings};
 use crate::schema::{ConfigError, HookEvent};
 use crate::themes::ThemeSpec;
@@ -313,43 +312,17 @@ impl Config {
         }
         let mut seen = std::collections::HashSet::new();
         for r in &self.remote {
-            validate_remote_name(&r.name)?;
-            if r.host.trim().is_empty() && r.tailnet.is_none() {
-                return Err(format!(
-                    "remote {:?} needs a host (its ssh target) or a tailnet address",
-                    r.name
-                ));
-            }
-            if r.host.starts_with('-') {
-                return Err(format!("remote {:?}: host must not start with '-'", r.name));
-            }
+            r.validate()?;
             if !seen.insert(r.name.as_str()) {
                 return Err(format!("remote {:?} is defined twice", r.name));
             }
-            if let Some(icon) = &r.icon {
-                validate_remote_icon(icon)?;
-            }
-            if r.tailnet.is_some() && r.wireguard.is_some() {
+            if let Some(wg_name) = &r.wireguard
+                && !self.wireguard.contains_key(wg_name)
+            {
                 return Err(format!(
-                    "remote {:?} cannot combine tailnet and wireguard transports",
-                    r.name
+                    "remote {:?} references unknown wireguard profile {:?}",
+                    r.name, wg_name
                 ));
-            }
-            if let Some(wg_name) = &r.wireguard {
-                if wg_name.trim() != wg_name
-                    || crate::wireguard::validate_wireguard_name(wg_name).is_err()
-                {
-                    return Err(format!(
-                        "remote {:?} has invalid wireguard profile name {:?}",
-                        r.name, wg_name
-                    ));
-                }
-                if !self.wireguard.contains_key(wg_name) {
-                    return Err(format!(
-                        "remote {:?} references unknown wireguard profile {:?}",
-                        r.name, wg_name
-                    ));
-                }
             }
         }
         Ok(())

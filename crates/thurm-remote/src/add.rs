@@ -18,6 +18,182 @@ pub enum Address {
     Tailnet(String),
 }
 
+/// Parsed SSH destination for a `mode = "direct"` host.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedDirectAddress {
+    /// Original trimmed address string.
+    pub raw: String,
+    /// Optional SSH username extracted from `user@...` or `ssh://user@...`.
+    pub user: Option<String>,
+    /// Unbracketed hostname or IP literal (e.g. `devbox`, `::1`, `box.tail1234.ts.net`).
+    pub host: String,
+    /// Optional explicit port from `:port` or `ssh://...:port`.
+    pub port: Option<u16>,
+}
+
+/// Parses an address for `mode = "direct"`:
+/// - rejects `ws://` and `wss://` (requires `mode = "thurmd"`)
+/// - rejects whitespace, control characters, NUL, and leading `-`
+/// - parses `ssh://[user@]host[:port]`, `[user@][ipv6]:port`, `[user@]ipv6` (bare `::1`),
+///   `[user@]host:port`, `[user@]host`, and `*.ts.net`.
+pub fn parse_direct_address(raw: &str) -> Result<ParsedDirectAddress, AddError> {
+    if raw.chars().any(char::is_control) {
+        return Err(AddError::Other(format!(
+            "direct host address {raw:?} contains control characters"
+        )));
+    }
+    let a = raw.trim();
+    if a.is_empty() {
+        return Err(AddError::Other(
+            "give the host's address: user@host, an ssh Host alias, host:port, or ssh://user@host:port".into(),
+        ));
+    }
+    if a.starts_with('-') {
+        return Err(AddError::Other(format!(
+            "direct host address {a:?} must not start with '-'"
+        )));
+    }
+    if a.chars()
+        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '\'' | '\\' | '"' | '?' | '#'))
+    {
+        return Err(AddError::Other(format!(
+            "direct host address {a:?} contains unsupported characters"
+        )));
+    }
+
+    let lower = a.to_ascii_lowercase();
+    if lower.starts_with("wss://") || lower.starts_with("ws://") {
+        return Err(AddError::Other(format!(
+            "{a}: ws:// and wss:// tailnet daemon URLs require mode = \"thurmd\""
+        )));
+    }
+
+    let authority = if let Some((scheme, rest)) = a.split_once("://") {
+        if !scheme.eq_ignore_ascii_case("ssh") {
+            return Err(AddError::Other(format!(
+                "{a}: unsupported scheme {scheme:?}; use ssh:// or omit the scheme"
+            )));
+        }
+        match rest.find('/') {
+            Some(i) => {
+                let path = &rest[i..];
+                if path != "/" {
+                    return Err(AddError::Other(format!(
+                        "{a}: ssh:// address must not include a path"
+                    )));
+                }
+                &rest[..i]
+            }
+            None => rest,
+        }
+    } else {
+        if a.contains('/') {
+            return Err(AddError::Other(format!(
+                "direct host address {a:?} must not contain '/'"
+            )));
+        }
+        a
+    };
+
+    if authority.is_empty() {
+        return Err(AddError::Other(format!(
+            "direct host address {a:?} is missing a host"
+        )));
+    }
+
+    let (user, hostport) = match authority.split_once('@') {
+        Some((u, rest)) => {
+            if rest.contains('@') {
+                return Err(AddError::Other(format!(
+                    "direct host address {a:?} contains multiple '@' characters"
+                )));
+            }
+            thurm_config::validate_remote_user(u).map_err(AddError::Other)?;
+            (Some(u.to_owned()), rest)
+        }
+        None => (None, authority),
+    };
+
+    if hostport.is_empty() {
+        return Err(AddError::Other(format!(
+            "direct host address {a:?} is missing a host"
+        )));
+    }
+
+    let (host, port) = if let Some(after_open) = hostport.strip_prefix('[') {
+        let Some((inner, after_close)) = after_open.split_once(']') else {
+            return Err(AddError::Other(format!(
+                "direct host address {a:?} has unclosed '['"
+            )));
+        };
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(AddError::Other(format!(
+                "direct host address {a:?} has invalid IPv6 literal [{inner}]"
+            )));
+        }
+        let port = if after_close.is_empty() {
+            None
+        } else if let Some(p_str) = after_close.strip_prefix(':') {
+            Some(parse_nonzero_port(p_str, a)?)
+        } else {
+            return Err(AddError::Other(format!(
+                "direct host address {a:?} has unexpected trailing characters after ']'"
+            )));
+        };
+        (inner.to_owned(), port)
+    } else {
+        let colon_count = hostport.bytes().filter(|&b| b == b':').count();
+        match colon_count {
+            0 => (hostport.to_owned(), None),
+            1 => {
+                let (h, p_str) = hostport.split_once(':').expect("1 colon");
+                let port = parse_nonzero_port(p_str, a)?;
+                (h.to_owned(), Some(port))
+            }
+            _ => {
+                if hostport.parse::<std::net::Ipv6Addr>().is_ok() {
+                    (hostport.to_owned(), None)
+                } else {
+                    return Err(AddError::Other(format!(
+                        "direct host address {a:?} is not a valid host:port or IPv6 literal"
+                    )));
+                }
+            }
+        }
+    };
+
+    if host.is_empty() || host.starts_with('-') || host.contains(['[', ']', '@', '/']) {
+        return Err(AddError::Other(format!(
+            "direct host address {a:?} has invalid host {host:?}"
+        )));
+    }
+    Ok(ParsedDirectAddress {
+        raw: a.to_owned(),
+        user,
+        host,
+        port,
+    })
+}
+
+fn parse_nonzero_port(p_str: &str, full: &str) -> Result<u16, AddError> {
+    if p_str.is_empty() || !p_str.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AddError::Other(format!(
+            "direct host address {full:?} has invalid port {p_str:?}"
+        )));
+    }
+    let port = p_str.parse::<u16>().map_err(|_| {
+        AddError::Other(format!(
+            "direct host address {full:?} has out-of-range port {p_str:?}"
+        ))
+    })?;
+    if port == 0 {
+        return Err(AddError::Other(format!(
+            "direct host address {full:?}: port must be 1..=65535"
+        )));
+    }
+    Ok(port)
+}
+
 /// Reads an address: `wss://` and `ws://` addresses and `*.ts.net` names are the tailnet, the
 /// rest ssh. `user@` before a tailnet name makes it ssh. A `*.ts.net` name becomes its `wss://`
 /// address, which this Mac's Tailscale app reaches as well as Thurm's own node.
@@ -534,14 +710,9 @@ mod tests {
         RemoteConfig {
             name: name.into(),
             host: host.into(),
-            socket: None,
-            enabled: true,
-            clipboard_read: Default::default(),
             tailnet: tailnet.map(Into::into),
-            forward_links: true,
             daemon_id: id.map(Into::into),
-            icon: None,
-            wireguard: None,
+            ..Default::default()
         }
     }
 
@@ -765,5 +936,76 @@ mod tests {
             same.contains("older build") && same.contains("on the host"),
             "{same}"
         );
+    }
+
+    #[test]
+    fn direct_addresses_parsed_and_hardened() {
+        let p = |raw: &str, user: Option<&str>, host: &str, port: Option<u16>| ParsedDirectAddress {
+            raw: raw.to_owned(),
+            user: user.map(str::to_owned),
+            host: host.to_owned(),
+            port,
+        };
+        assert_eq!(
+            parse_direct_address("devbox").unwrap(),
+            p("devbox", None, "devbox", None)
+        );
+        assert_eq!(
+            parse_direct_address("alice@devbox").unwrap(),
+            p("alice@devbox", Some("alice"), "devbox", None)
+        );
+        assert_eq!(
+            parse_direct_address("alice@devbox:2222").unwrap(),
+            p("alice@devbox:2222", Some("alice"), "devbox", Some(2222))
+        );
+        assert_eq!(
+            parse_direct_address("ssh://alice@devbox:2222").unwrap(),
+            p(
+                "ssh://alice@devbox:2222",
+                Some("alice"),
+                "devbox",
+                Some(2222)
+            )
+        );
+        assert_eq!(
+            parse_direct_address("::1").unwrap(),
+            p("::1", None, "::1", None)
+        );
+        assert_eq!(
+            parse_direct_address("alice@::1").unwrap(),
+            p("alice@::1", Some("alice"), "::1", None)
+        );
+        assert_eq!(
+            parse_direct_address("[::1]:2222").unwrap(),
+            p("[::1]:2222", None, "::1", Some(2222))
+        );
+        assert_eq!(
+            parse_direct_address("ssh://alice@[::1]:2222").unwrap(),
+            p("ssh://alice@[::1]:2222", Some("alice"), "::1", Some(2222))
+        );
+        assert_eq!(
+            parse_direct_address("box.tail1234.ts.net").unwrap(),
+            p("box.tail1234.ts.net", None, "box.tail1234.ts.net", None)
+        );
+
+        for bad in [
+            "",
+            "   ",
+            "-oProxyCommand=evil",
+            "ws://100.64.0.1:7297/v1/connect",
+            "wss://box.tail1234.ts.net/v1/connect",
+            "https://box.example.com",
+            "alice@box:0",
+            "alice@box:99999",
+            "alice@box:",
+            "alice@box with space",
+            "alice@box\n",
+            "ssh://alice@box/etc/passwd",
+            "@box",
+            "a@b@box",
+            "[not-ipv6]:22",
+        ] {
+            assert!(parse_direct_address(bad).is_err(), "expected err for {bad:?}");
+        }
     }
 }

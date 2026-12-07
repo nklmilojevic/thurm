@@ -49,14 +49,8 @@ fn remote(name: &str, tailnet: &str) -> RemoteConfig {
         name: name.into(),
         // Never a real host: a daemon that is down gets started over ssh.
         host: "thurm-test.invalid".into(),
-        socket: None,
-        enabled: true,
-        clipboard_read: Default::default(),
         tailnet: Some(tailnet.into()),
-        forward_links: true,
-        daemon_id: None,
-        icon: None,
-        wireguard: None,
+        ..Default::default()
     }
 }
 

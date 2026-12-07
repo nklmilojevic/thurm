@@ -41,6 +41,7 @@ final class SessionManager: NSObject, CoreDelegate {
     let undoCloseManager = UndoCloseManager()
     var suppressedCloseUntilSeq: [PaneKey: UInt64] = [:]
     var undoCloseTransport = UndoCloseTransport.live
+    var terminationTransport = TerminationTransport.live
     var inFlightUndoableCloses: [HostId: Int] = [:]
     var isUndoingClose = false
     var queuedUndoCloses: [(@MainActor @Sendable (Bool) -> Void)?] = []
@@ -435,6 +436,7 @@ final class SessionManager: NSObject, CoreDelegate {
             command: command,
             hold: hold
         )
+        let startEpoch = Core.shared.connectionEpoch(for: targetHost)
         let start = CACurrentMediaTime()
         Core.shared.requestAsync(object: request, host: targetHost, timeout: timeout) { [weak self] resp in
             guard let self else { return }
@@ -467,21 +469,66 @@ final class SessionManager: NSObject, CoreDelegate {
                 summary: "pane \(id)"
             )
             let key = PaneKey(targetHost, id)
-            if key.isRemote {
+            let stillSameConnection = Core.shared.isConnected(targetHost)
+                && Core.shared.connectionEpoch(for: targetHost) == startEpoch
+            if key.isRemote, stillSameConnection {
                 self.pendingCreatedRemotePanes[targetHost, default: []].insert(key)
             }
-            Core.shared.requestAsync(
-                object: ["PaneInfo": ["pane": key.number]],
-                host: targetHost,
-                timeout: Core.mainThreadTimeout
-            ) { [weak self] infoResp in
-                guard let self,
-                      let iv = JSON.variant(infoResp),
-                      ["PaneInfo", "PaneActivity"].contains(iv.name),
-                      let info = PaneInfo(json: iv.payload, host: targetHost) else { return }
-                self.panes[key] = info
+            if stillSameConnection {
+                Core.shared.requestAsync(
+                    object: ["PaneInfo": ["pane": key.number]],
+                    host: targetHost,
+                    timeout: Core.mainThreadTimeout
+                ) { [weak self] infoResp in
+                    guard let self,
+                          Core.shared.isConnected(targetHost),
+                          Core.shared.connectionEpoch(for: targetHost) == startEpoch,
+                          let iv = JSON.variant(infoResp),
+                          ["PaneInfo", "PaneActivity"].contains(iv.name),
+                          let info = PaneInfo(json: iv.payload, host: targetHost) else { return }
+                    self.panes[key] = info
+                }
             }
             completion(.success(key))
+        }
+    }
+
+    /// Evaluates whether an asynchronously created pane on `host` may be inserted into `controller`
+    /// (and optionally split/attached onto `requiredTargetPane`), cleaning up any orphaned pane via
+    /// `ClosePane` when the connection epoch is still live.
+    @discardableResult
+    func validateOrCleanupAsyncPane(
+        _ pane: PaneKey,
+        expectedEpoch: Int,
+        controller: TerminalWindowController?,
+        requiresController: Bool,
+        expectedWorkspaceID: UInt64? = nil,
+        requiredTargetPane: PaneKey? = nil
+    ) -> Bool {
+        let decision = AsyncPaneCompletionPolicy.decide(
+            isTerminating: isTerminating,
+            isConnected: undoCloseTransport.isConnected(pane.host),
+            expectedEpoch: expectedEpoch,
+            currentEpoch: Core.shared.connectionEpoch(for: pane.host),
+            requiresController: requiresController,
+            controllerClosed: controller?.isClosed ?? true,
+            hasWindow: controller?.window != nil,
+            expectedWorkspaceID: expectedWorkspaceID,
+            currentWorkspaceID: controller?.workspaceID,
+            requiredTargetPane: requiredTargetPane,
+            controllerPaneIDs: controller.map { Set($0.content.paneIds) }
+        )
+        switch decision {
+        case .proceed:
+            return true
+        case .orphanClosePane:
+            pendingCreatedRemotePanes[pane.host]?.remove(pane)
+            sendClosePane(pane)
+            return false
+        case .dropWithoutClose:
+            pendingCreatedRemotePanes[pane.host]?.remove(pane)
+            panes.removeValue(forKey: pane)
+            return false
         }
     }
 
@@ -561,8 +608,8 @@ final class SessionManager: NSObject, CoreDelegate {
     /// The controller of the key window, else the last key one (the quick terminal only while
     /// it is on screen).
     var currentController: TerminalWindowController? {
-        if let c = NSApp.keyWindow?.windowController as? TerminalWindowController, !c.isClosed { return c }
-        if let c = NSApp.mainWindow?.windowController as? TerminalWindowController, !c.isClosed { return c }
+        if let c = NSApp?.keyWindow?.windowController as? TerminalWindowController, !c.isClosed { return c }
+        if let c = NSApp?.mainWindow?.windowController as? TerminalWindowController, !c.isClosed { return c }
         if let c = lastKeyController, !c.isClosed, !c.isQuick || QuickTerminal.shared.isShown { return c }
         return currentRegularController
     }
@@ -570,7 +617,7 @@ final class SessionManager: NSObject, CoreDelegate {
     /// `currentController`, or the last regular window's when that is the quick terminal: where
     /// new tabs and workspaces go.
     var currentRegularController: TerminalWindowController? {
-        if let c = NSApp.keyWindow?.windowController as? TerminalWindowController, !c.isClosed, !c.isQuick {
+        if let c = NSApp?.keyWindow?.windowController as? TerminalWindowController, !c.isClosed, !c.isQuick {
             return c
         }
         if let c = lastRegularKeyController, !c.isClosed { return c }
@@ -688,6 +735,59 @@ final class SessionManager: NSObject, CoreDelegate {
                    background: Bool = false) {
         let host = existing?.host ?? ws?.host ?? localHost
         let window = currentRegularController.flatMap { $0.window == nil ? nil : $0 }
+        if existing == nil && Core.shared.isDirectHost(host) {
+            guard Core.shared.isConnected(host) else {
+                currentController?.content.focusedView?.showToast(
+                    "\(host) is not connected (\(Remotes.shared.phaseLabel(host)))", duration: 4)
+                return
+            }
+            let size = gridSize(forPoints: window?.content.bounds.size ?? defaultContentSize())
+            let epoch = Core.shared.connectionEpoch(for: host)
+            let targetWSID = ws?.id
+            let hadWindow = window != nil
+            (window ?? currentController)?.content.focusedView?.showToast("Opening shell on \(host)…", duration: 4)
+            createPaneAsync(cols: size.cols, rows: size.rows, inheritFrom: nil, preset: preset,
+                            host: host, timeout: SessionManager.directCreatePaneTimeout) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .failure(let error):
+                    if let targetWSID,
+                       let orphanWS = self.workspace(targetWSID),
+                       !self.isShown(orphanWS),
+                       orphanWS.hiddenTabs.isEmpty,
+                       (orphanWS.cachedTabs?.isEmpty ?? true) {
+                        self.workspaces.removeAll { $0 === orphanWS }
+                        self.refreshSidebars()
+                    }
+                    (window ?? self.currentController)?.content.focusedView?.showToast(
+                        error.localizedDescription, duration: 5)
+                case .success(let pane):
+                    guard self.validateOrCleanupAsyncPane(
+                        pane,
+                        expectedEpoch: epoch,
+                        controller: window,
+                        requiresController: hadWindow
+                    ) else {
+                        if let targetWSID,
+                           let orphanWS = self.workspace(targetWSID),
+                           !self.isShown(orphanWS),
+                           orphanWS.hiddenTabs.isEmpty,
+                           (orphanWS.cachedTabs?.isEmpty ?? true) {
+                            self.workspaces.removeAll { $0 === orphanWS }
+                            self.refreshSidebars()
+                        }
+                        return
+                    }
+                    let resolvedWS = targetWSID.flatMap { self.workspace($0) }
+                    if targetWSID != nil && resolvedWS == nil {
+                        self.sendClosePane(pane)
+                        return
+                    }
+                    self.newWindow(pane: pane, preset: preset, workspace: resolvedWS, background: background)
+                }
+            }
+            return
+        }
         var id = existing
         if id == nil {
             let size = gridSize(forPoints: window?.content.bounds.size ?? defaultContentSize())
@@ -708,6 +808,37 @@ final class SessionManager: NSObject, CoreDelegate {
     /// Always opens a dedicated regular window with a new workspace and shell (even when another
     /// window is already open), used by the Dock / Menu Bar "New Window" action.
     func openNewRegularWindow(host: HostId = localHost) {
+        if Core.shared.isDirectHost(host) {
+            guard Core.shared.isConnected(host) else {
+                currentController?.content.focusedView?.showToast(
+                    "\(host) is not connected (\(Remotes.shared.phaseLabel(host)))", duration: 4)
+                return
+            }
+            let size = gridSize(forPoints: defaultContentSize())
+            let epoch = Core.shared.connectionEpoch(for: host)
+            currentController?.content.focusedView?.showToast("Opening shell on \(host)…", duration: 4)
+            createPaneAsync(cols: size.cols, rows: size.rows, inheritFrom: nil,
+                            host: host, timeout: SessionManager.directCreatePaneTimeout) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .failure(let error):
+                    self.currentController?.content.focusedView?.showToast(error.localizedDescription, duration: 5)
+                case .success(let pane):
+                    guard self.validateOrCleanupAsyncPane(
+                        pane,
+                        expectedEpoch: epoch,
+                        controller: nil,
+                        requiresController: false
+                    ) else { return }
+                    let ws = self.makeWorkspace(host: host)
+                    let c = self.makeController(root: .leaf(pane), focused: pane, zoomed: nil, title: nil, frame: nil)
+                    c.workspaceID = ws.id
+                    self.showAsNewWindow(c, frame: nil)
+                    self.scheduleLayoutSave()
+                }
+            }
+            return
+        }
         let size = gridSize(forPoints: defaultContentSize())
         guard let pane = createPane(cols: size.cols, rows: size.rows, inheritFrom: nil, host: host) else { return }
         let ws = makeWorkspace(host: host)
@@ -731,6 +862,39 @@ final class SessionManager: NSObject, CoreDelegate {
         if host?.isQuick ?? false { host = currentRegularController }
         let daemon = daemonIn ?? existing?.host ?? host.flatMap { workspace($0.workspaceID)?.host } ?? host?.host
             ?? localHost
+        if existing == nil && Core.shared.isDirectHost(daemon) {
+            guard Core.shared.isConnected(daemon) else {
+                (host ?? currentController)?.content.focusedView?.showToast(
+                    "\(daemon) is not connected (\(Remotes.shared.phaseLabel(daemon)))", duration: 4)
+                return nil
+            }
+            let capturedHost = host
+            let epoch = Core.shared.connectionEpoch(for: daemon)
+            let size = gridSize(forPoints: capturedHost?.content.bounds.size ?? defaultContentSize())
+            capturedHost?.content.focusedView?.showToast("Opening shell on \(daemon)…", duration: 4)
+            createPaneAsync(cols: size.cols, rows: size.rows, inheritFrom: capturedHost?.focusedPane,
+                            preset: preset, host: daemon, cwd: cwd,
+                            timeout: SessionManager.directCreatePaneTimeout) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .failure(let error):
+                    let toastView = (capturedHost?.isClosed == false ? capturedHost : self.currentController)?
+                        .content.focusedView
+                    toastView?.showToast(error.localizedDescription, duration: 5)
+                case .success(let pane):
+                    guard self.validateOrCleanupAsyncPane(
+                        pane,
+                        expectedEpoch: epoch,
+                        controller: capturedHost,
+                        requiresController: capturedHost != nil
+                    ) else { return }
+                    self.newTab(from: capturedHost, pane: pane, preset: preset, cwd: cwd, host: daemon,
+                                handoff: handoff, reveal: reveal, background: background, append: append,
+                                ordered: ordered)
+                }
+            }
+            return nil
+        }
         var id = existing
         if id == nil {
             let size = gridSize(forPoints: host?.content.bounds.size ?? defaultContentSize())
@@ -841,6 +1005,40 @@ final class SessionManager: NSObject, CoreDelegate {
         let target = c.focusedPane
         let base = gridSize(forPoints: c.content.focusedView?.frame.size ?? c.content.bounds.size)
         let size = SessionReconnectPolicy.splitChildGridSize(cols: base.cols, rows: base.rows, direction: direction)
+        if Core.shared.isDirectHost(target.host) {
+            let host = target.host
+            guard Core.shared.isConnected(host) else {
+                c.content.focusedView?.showToast(
+                    "\(host) is not connected (\(Remotes.shared.phaseLabel(host)))", duration: 4)
+                return
+            }
+            let epoch = Core.shared.connectionEpoch(for: host)
+            let workspaceID = c.workspaceID
+            c.content.focusedView?.showToast("Opening split on \(host)…", duration: 4)
+            createPaneAsync(cols: size.cols, rows: size.rows, inheritFrom: target, preset: preset,
+                            forkFrom: fork ? target : nil, cwd: cwd,
+                            timeout: SessionManager.directCreatePaneTimeout) { [weak self, weak c] result in
+                guard let self else { return }
+                switch result {
+                case .failure(let error):
+                    let toastView = (c?.isClosed == false ? c : self.currentController)?.content.focusedView
+                    toastView?.showToast(error.localizedDescription, duration: 5)
+                case .success(let id):
+                    guard self.validateOrCleanupAsyncPane(
+                              id,
+                              expectedEpoch: epoch,
+                              controller: c,
+                              requiresController: true,
+                              expectedWorkspaceID: workspaceID,
+                              requiredTargetPane: target
+                          ),
+                          let c else { return }
+                    c.content.split(target: target, newPane: id, direction: direction)
+                    self.scheduleLayoutSave()
+                }
+            }
+            return
+        }
         guard let id = createPane(cols: size.cols, rows: size.rows, inheritFrom: target, preset: preset,
                                   forkFrom: fork ? target : nil, cwd: cwd) else { return }
         c.content.split(target: target, newPane: id, direction: direction)
@@ -850,8 +1048,42 @@ final class SessionManager: NSObject, CoreDelegate {
     /// A new shell floating above the splits of `c`'s tab, where its focused pane is.
     func newFloatingPane(in c: TerminalWindowController) {
         guard !c.isQuick else { return }
+        let target = c.focusedPane
         let size = gridSize(forPoints: c.content.newCardRect.size)
-        guard let id = createPane(cols: size.cols, rows: size.rows, inheritFrom: c.focusedPane) else { return }
+        if Core.shared.isDirectHost(target.host) {
+            let host = target.host
+            guard Core.shared.isConnected(host) else {
+                c.content.focusedView?.showToast(
+                    "\(host) is not connected (\(Remotes.shared.phaseLabel(host)))", duration: 4)
+                return
+            }
+            let epoch = Core.shared.connectionEpoch(for: host)
+            let workspaceID = c.workspaceID
+            c.content.focusedView?.showToast("Opening floating pane on \(host)…", duration: 4)
+            createPaneAsync(cols: size.cols, rows: size.rows, inheritFrom: target,
+                            timeout: SessionManager.directCreatePaneTimeout) { [weak self, weak c] result in
+                guard let self else { return }
+                switch result {
+                case .failure(let error):
+                    let toastView = (c?.isClosed == false ? c : self.currentController)?.content.focusedView
+                    toastView?.showToast(error.localizedDescription, duration: 5)
+                case .success(let id):
+                    guard self.validateOrCleanupAsyncPane(
+                              id,
+                              expectedEpoch: epoch,
+                              controller: c,
+                              requiresController: true,
+                              expectedWorkspaceID: workspaceID,
+                              requiredTargetPane: target
+                          ),
+                          let c else { return }
+                    c.content.addNewFloating(id)
+                    self.scheduleLayoutSave()
+                }
+            }
+            return
+        }
+        guard let id = createPane(cols: size.cols, rows: size.rows, inheritFrom: target) else { return }
         c.content.addNewFloating(id)
     }
 
@@ -900,8 +1132,8 @@ final class SessionManager: NSObject, CoreDelegate {
         evictWarmPane(id)
         if undoCloseTransport.isConnected(id.host) {
             undoCloseTransport.sendClosePane(id)
-        } else {
-            // Its host is offline: close it there once it is back.
+        } else if !Core.shared.isDirectHost(id.host) {
+            // Its host is offline: close it there once it is back (only thurmd hosts persist panes).
             Remotes.shared.pendingCloses[id.host, default: [:]][id.id] = panes[id]?.pid ?? 0
             DiagnosticsCollector.shared.recordEvent(direction: .event, host: id.host, kind: "ClosePaneQueued",
                                                   summary: "pane \(id.number) offline")
@@ -1091,11 +1323,12 @@ final class SessionManager: NSObject, CoreDelegate {
             }
         }
         c.sidebar?.reload()
-        if activate { NSApp.activate() }
+        if activate { NSApp?.activate() }
     }
 
     func isPaneFocused(_ id: PaneKey) -> Bool {
-        guard NSApp.isActive, let c = NSApp.keyWindow?.windowController as? TerminalWindowController else {
+        guard NSApp?.isActive == true,
+              let c = NSApp?.keyWindow?.windowController as? TerminalWindowController else {
             return false
         }
         return c.content.focusedPane == id
@@ -1382,7 +1615,8 @@ final class SessionManager: NSObject, CoreDelegate {
     /// the keyboard focus stays until the user next moves the focus. Also runs when a zoom
     /// changes which panes are on screen.
     func withdrawNotificationsOnScreen() {
-        guard NSApp.isActive, let c = NSApp.keyWindow?.windowController as? TerminalWindowController else {
+        guard NSApp?.isActive == true,
+              let c = NSApp?.keyWindow?.windowController as? TerminalWindowController else {
             return
         }
         Notifications.shared.withdraw(panes: Set(c.content.visiblePaneIds))
@@ -1419,7 +1653,7 @@ final class SessionManager: NSObject, CoreDelegate {
 
     func refreshLockBadges() {
         let show = SecureInput.shared.isActive && config.secureInputIndicator
-        let key = NSApp.keyWindow?.windowController as? TerminalWindowController
+        let key = NSApp?.keyWindow?.windowController as? TerminalWindowController
         for t in liveTabs {
             for (id, view) in t.content.views {
                 view.setLockBadgeVisible(show && t.windowController === key && t.isSelected
@@ -1442,7 +1676,7 @@ final class SessionManager: NSObject, CoreDelegate {
 
     func updateDockBadge() {
         // On screen in the active window's tab counts as read.
-        if NSApp.isActive, let c = NSApp.keyWindow?.windowController as? TerminalWindowController {
+        if NSApp?.isActive == true, let c = NSApp?.keyWindow?.windowController as? TerminalWindowController {
             for id in c.content.visiblePaneIds where hasBadgeableAlert(id) {
                 seenAlerts.insert(id)
             }
@@ -1457,7 +1691,7 @@ final class SessionManager: NSObject, CoreDelegate {
         }.map(\.key)
         let extraUnreadTabs = unreadTabsNotCoveredBy(Set(unseenAlertPanes))
         let count = unseenAlertPanes.count + extraUnreadTabs
-        NSApp.dockTile.badgeLabel = count > 0 ? "\(count)" : nil
+        NSApp?.dockTile.badgeLabel = count > 0 ? "\(count)" : nil
     }
 
     func invalidateVisiblePresentedFrames() {

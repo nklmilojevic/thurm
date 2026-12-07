@@ -143,6 +143,13 @@ pub fn host_entry(remote: &RemoteConfig, ssh: &Ssh) -> HostEntry {
         port: 22,
         ..Default::default()
     };
+    if remote.mode == thurm_config::RemoteMode::Direct {
+        entry.error = Some(format!(
+            "{} uses mode = \"direct\" (no thurmd daemon for iOS pairing)",
+            remote.name
+        ));
+        return entry;
+    }
     let effective = match ssh.effective_config() {
         Ok(out) => parse_effective(&out, &home()),
         Err(e) => {
@@ -974,13 +981,7 @@ mod tests {
             name: "box".into(),
             host: "box".into(),
             socket: Some("/run/x.sock".into()),
-            enabled: true,
-            clipboard_read: Default::default(),
-            tailnet: None,
-            forward_links: true,
-            daemon_id: None,
-            icon: None,
-            wireguard: None,
+            ..Default::default()
         };
         for file in [&known, &hashed] {
             let e = host_entry(&remote, &ssh_for(22, file));
@@ -1770,5 +1771,26 @@ mod tests {
 
         drop(bridge_1);
         drop(bridge_2);
+    }
+
+    #[test]
+    fn host_entry_rejects_direct_mode_hosts() {
+        let remote = RemoteConfig {
+            name: "directbox".into(),
+            host: "me@directbox".into(),
+            mode: thurm_config::RemoteMode::Direct,
+            forward_links: false,
+            ..Default::default()
+        };
+        let ssh = Ssh::new("me@directbox").unwrap();
+        let entry = host_entry(&remote, &ssh);
+        assert!(entry.host_keys.is_empty());
+        assert!(
+            entry
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("direct")),
+            "{entry:?}"
+        );
     }
 }

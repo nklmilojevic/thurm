@@ -423,3 +423,50 @@ private extension ProgramRecord {
         return copy
     }
 }
+
+/// Disposition for an asynchronous `CreatePane` completion once it returns on `@MainActor`.
+enum AsyncPaneCompletionDecision: Equatable, Sendable {
+    /// Host epoch, controller, workspace, and split target are all valid: insert the pane.
+    case proceed
+    /// Still connected at the expected epoch, but the controller/window/workspace/target pane
+    /// disappeared while `CreatePane` was in flight: send `ClosePane` so the remote shell/mosh
+    /// process never leaks.
+    case orphanClosePane
+    /// Terminating, disconnected, or connection epoch changed: drop without mutating UI and without
+    /// sending `ClosePane` to a newer connection epoch.
+    case dropWithoutClose
+}
+
+enum AsyncPaneCompletionPolicy {
+    static func decide(
+        isTerminating: Bool,
+        isConnected: Bool,
+        expectedEpoch: Int,
+        currentEpoch: Int,
+        requiresController: Bool,
+        controllerClosed: Bool,
+        hasWindow: Bool,
+        expectedWorkspaceID: UInt64?,
+        currentWorkspaceID: UInt64?,
+        requiredTargetPane: PaneKey?,
+        controllerPaneIDs: Set<PaneKey>?
+    ) -> AsyncPaneCompletionDecision {
+        guard !isTerminating, isConnected, expectedEpoch == currentEpoch else {
+            return .dropWithoutClose
+        }
+        if requiresController {
+            guard !controllerClosed, hasWindow else {
+                return .orphanClosePane
+            }
+            if let expectedWorkspaceID, currentWorkspaceID != expectedWorkspaceID {
+                return .orphanClosePane
+            }
+            if let requiredTargetPane {
+                guard controllerPaneIDs?.contains(requiredTargetPane) == true else {
+                    return .orphanClosePane
+                }
+            }
+        }
+        return .proceed
+    }
+}

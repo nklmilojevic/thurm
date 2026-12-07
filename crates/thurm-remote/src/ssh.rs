@@ -308,7 +308,7 @@ impl Ssh {
         }
         let args = self.try_base_args().map_err(SshError::Attention)?;
         let mut cmd = Command::new(&self.program);
-        cmd.args(args).arg("-G").arg(&self.target);
+        cmd.args(args).arg("-G").arg("--").arg(&self.target);
         run_command(&mut cmd, None, Duration::from_secs(10))
     }
 

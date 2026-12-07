@@ -1125,7 +1125,11 @@ fn wake_resockets_immediately_even_when_dns_stalls_or_fails() {
             DIRECT_IDEMPOTENCY_MAX_ENTRIES,
             DIRECT_IDEMPOTENCY_TTL,
         ),
-        mosh_rt: Some(mosh_rt),
+        has_server_thread: AtomicBool::new(false),
+        shutdown_deadline: Mutex::new(None),
+        shutdown_done: Mutex::new(false),
+        shutdown_cv: Condvar::new(),
+        mosh_rt: Mutex::new(Some(mosh_rt)),
     });
     let _keep = ours;
     let host_direct = Direct { inner };
@@ -1167,13 +1171,8 @@ fn wake_resockets_immediately_even_when_dns_stalls_or_fails() {
 
     // Unblock the stalled resolver so it fails; await completion cleanly.
     let _ = release_dns_tx.send(());
-    host_direct
-        .inner
-        .mosh_rt
-        .as_ref()
-        .unwrap()
-        .block_on(worker)
-        .unwrap();
+    let rt = host_direct.inner.mosh_rt.lock().as_ref().unwrap().handle().clone();
+    rt.block_on(worker).unwrap();
 
     // Unchanged DNS IP: wake() moves the socket once immediately, then the worker sees the peer
     // IP is unchanged and does not resocket a second time.
@@ -1201,14 +1200,16 @@ fn wake_resockets_immediately_even_when_dns_stalls_or_fails() {
             break src;
         }
     };
-    let _ = allow_unchanged_tx.send(());
-    host_direct
+    let rt = host_direct
         .inner
         .mosh_rt
+        .lock()
         .as_ref()
         .unwrap()
-        .block_on(worker)
-        .unwrap();
+        .handle()
+        .clone();
+    let _ = allow_unchanged_tx.send(());
+    rt.block_on(worker).unwrap();
     // Next datagram arrives from the same socket (unchanged DNS did not trigger a second wake).
     let (_, after_unchanged_src) = server_udp.recv_from(&mut buf).unwrap();
     assert_eq!(after_unchanged_src, second_src);
@@ -1286,7 +1287,11 @@ fn wake_supersedes_stalled_dns_without_waiting_and_bounds_concurrency() {
             DIRECT_IDEMPOTENCY_MAX_ENTRIES,
             DIRECT_IDEMPOTENCY_TTL,
         ),
-        mosh_rt: Some(mosh_rt),
+        has_server_thread: AtomicBool::new(false),
+        shutdown_deadline: Mutex::new(None),
+        shutdown_done: Mutex::new(false),
+        shutdown_cv: Condvar::new(),
+        mosh_rt: Mutex::new(Some(mosh_rt)),
     });
     let _keep = ours;
     let host_direct = Direct { inner };
@@ -1322,13 +1327,15 @@ fn wake_supersedes_stalled_dns_without_waiting_and_bounds_concurrency() {
             WAKE_DNS_TIMEOUT,
         )
         .expect("wake #2 must supersede without blocking behind wake #1");
-    host_direct
+    let rt = host_direct
         .inner
         .mosh_rt
+        .lock()
         .as_ref()
         .unwrap()
-        .block_on(new_waiter)
-        .unwrap();
+        .handle()
+        .clone();
+    rt.block_on(new_waiter).unwrap();
     // Wait for MoshSession driver to install the new peer IP while wake #1 is STILL blocked.
     let deadline = Instant::now() + Duration::from_secs(2);
     while peer_ip() != alt_ip {
@@ -1340,12 +1347,7 @@ fn wake_supersedes_stalled_dns_without_waiting_and_bounds_concurrency() {
         std::thread::sleep(Duration::from_millis(10));
     }
     // Wake #1's async waiter was aborted when wake #2 superseded it.
-    let old_res = host_direct
-        .inner
-        .mosh_rt
-        .as_ref()
-        .unwrap()
-        .block_on(old_waiter);
+    let old_res = rt.block_on(old_waiter);
     assert!(old_res.is_err(), "superseded waiter should be cancelled");
     // Now release the stalled old lookup returning `server_addr`; peer must stay on `alt_ip`.
     let _ = release_old_tx.send(());
@@ -1375,13 +1377,7 @@ fn wake_supersedes_stalled_dns_without_waiting_and_bounds_concurrency() {
     timeout_started_rx
         .recv_timeout(Duration::from_secs(2))
         .expect("timed lookup should start");
-    host_direct
-        .inner
-        .mosh_rt
-        .as_ref()
-        .unwrap()
-        .block_on(timeout_waiter)
-        .unwrap();
+    rt.block_on(timeout_waiter).unwrap();
     assert!(started.elapsed() < Duration::from_secs(1));
     let _ = release_timeout_tx.send(());
     let deadline = Instant::now() + Duration::from_secs(2);
@@ -1535,7 +1531,11 @@ fn stale_wake_result_cannot_retarget_after_a_newer_wake_registers() {
             DIRECT_IDEMPOTENCY_MAX_ENTRIES,
             DIRECT_IDEMPOTENCY_TTL,
         ),
-        mosh_rt: Some(mosh_rt),
+        has_server_thread: AtomicBool::new(false),
+        shutdown_deadline: Mutex::new(None),
+        shutdown_done: Mutex::new(false),
+        shutdown_cv: Condvar::new(),
+        mosh_rt: Mutex::new(Some(mosh_rt)),
     });
     let _keep = ours;
     let host_direct = Arc::new(Direct { inner });
@@ -1594,7 +1594,14 @@ fn stale_wake_result_cannot_retarget_after_a_newer_wake_registers() {
     drop(held);
     let new_waiter = second.join().unwrap();
 
-    let rt = host_direct.inner.mosh_rt.as_ref().unwrap();
+    let rt = host_direct
+        .inner
+        .mosh_rt
+        .lock()
+        .as_ref()
+        .unwrap()
+        .handle()
+        .clone();
     rt.block_on(old_waiter).unwrap();
     if let Some(w) = new_waiter {
         rt.block_on(w).unwrap();
@@ -1641,7 +1648,7 @@ fn close_and_shutdown_skip_old_mosh_pids_after_ssh_reconnect() {
     let (_stream, direct) = super::serve(t, key).unwrap();
     let server_udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
     let server_addr = server_udp.local_addr().unwrap();
-    let rt = direct.inner.mosh_rt.as_ref().unwrap().handle().clone();
+    let rt = direct.inner.mosh_rt.lock().as_ref().unwrap().handle().clone();
 
     let mut old_close_child = ChildGuard::spawn();
     let mut old_shutdown_child = ChildGuard::spawn();
@@ -2591,4 +2598,200 @@ fn direct_serve_wg_supports_shells_blocks_udp_mosh_and_reconnects_over_tunnel() 
     drop(peer_a);
     drop(peer_b);
     let _ = bridge_thread.join();
+}
+
+#[test]
+fn probe_host_key_returns_fingerprint_without_auth() {
+    let key = TestKey::new(71);
+    let server = ssh_server(&key);
+    let mut t = direct_target(&server, Mode::Ssh);
+    let expected = t.host_keys[0].clone();
+    t.host_keys.clear();
+
+    let probe = probe_host_key(&t, None).expect("probe_host_key should succeed without credentials");
+    assert_eq!(probe.algorithm, "ssh-ed25519");
+    assert_eq!(probe.fingerprint, expected);
+}
+
+#[test]
+fn shutdown_and_wait_bounds_creating_teardown() {
+    let key = TestKey::new(72);
+    let server = ssh_server(&key);
+    let app = open(&server, key, Mode::Ssh);
+
+    // Hold a simulated slow `creating` worker and verify `shutdown_and_wait` returns within
+    // the requested bounded timeout while marking the server closed.
+    *app._direct.inner.creating.lock() = 1;
+    let t0 = Instant::now();
+    app._direct.shutdown_and_wait(Duration::from_millis(120));
+    let elapsed = t0.elapsed();
+    assert!(
+        elapsed >= Duration::from_millis(80) && elapsed < Duration::from_secs(1),
+        "shutdown_and_wait took unexpected time: {elapsed:?}"
+    );
+    assert!(app._direct.inner.closed.load(Ordering::SeqCst));
+    *app._direct.inner.creating.lock() = 0;
+    app._direct.inner.created.notify_all();
+}
+
+#[test]
+fn default_shutdown_keeps_full_kill_timeout_when_creating_times_out() {
+    let key = TestKey::new(73);
+    let server = ssh_server(&key);
+    let app = open(&server, key, Mode::Ssh);
+
+    // Put a live SSH session and a Mosh pane with a remote PID onto `inner`, and leave
+    // `shutdown_deadline` as `None` (the Drop / default shutdown() path).
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let mosh_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mosh_session =
+        MoshSession::start(mosh_rt.handle(), udp.local_addr().unwrap(), [9u8; 16], (80, 24), |_| {})
+            .unwrap();
+    let inner = Arc::new(Inner {
+        target: direct_target(&server, Mode::Ssh),
+        auth: DirectAuth::from(AuthOptions {
+            device_key: Some(TestKey::new(73)),
+            ..Default::default()
+        }),
+        fd_backed: false,
+        wg_tunnel: Mutex::new(None),
+        wg_explicit: false,
+        session: Mutex::new(SessionSlot {
+            current: app._direct.inner.session.lock().current.clone(),
+            session_id: 1,
+            ip: None,
+            connecting: false,
+        }),
+        next_session_id: AtomicU64::new(2),
+        session_ready: Condvar::new(),
+        panes: Mutex::new(HashMap::from([(
+            1,
+            Arc::new(Mutex::new(Pane {
+                id: 1,
+                term: new_terminal(size(80, 24)),
+                backend: Backend::Mosh {
+                    session: mosh_session,
+                    pid: Some(4242),
+                    origin_session_id: 1,
+                    current: 0,
+                    snapshots: BTreeMap::new(),
+                    status: Status::Connected,
+                },
+                subscribed: false,
+                alive: true,
+                exit_code: None,
+                held_replies: Vec::new(),
+            })),
+        )])),
+        next_pane: AtomicU64::new(2),
+        closed: AtomicBool::new(false),
+        creating: Mutex::new(1),
+        created: Condvar::new(),
+        out: Mutex::new(theirs),
+        wake_dns: Mutex::new(WakeDnsState::new()),
+        idempotency: DirectIdempotencyCache::new(
+            DIRECT_IDEMPOTENCY_MAX_ENTRIES,
+            DIRECT_IDEMPOTENCY_TTL,
+        ),
+        has_server_thread: AtomicBool::new(false),
+        shutdown_deadline: Mutex::new(None),
+        shutdown_done: Mutex::new(false),
+        shutdown_cv: Condvar::new(),
+        mosh_rt: Mutex::new(Some(mosh_rt)),
+    });
+    let _keep = ours;
+
+    // Force the `creating` wait to time out against a short default creating timeout.
+    // Even after `creating` times out, remote kill must still receive full EXEC_TIMEOUT.
+    let mut observed: Option<(Vec<u32>, Duration)> = None;
+    inner.shutdown_with(Duration::from_millis(25), |_session, pids, timeout| {
+        observed = Some((pids.to_vec(), timeout));
+    });
+    let (pids, timeout) = observed.expect("kill_fn must be invoked even when creating timed out");
+    assert_eq!(pids, vec![4242]);
+    assert_eq!(
+        timeout, EXEC_TIMEOUT,
+        "default shutdown(None) must give remote kill full EXEC_TIMEOUT after creating wait"
+    );
+
+    // Conversely, when `shutdown_deadline` is Some(dl) and already expired waiting for `creating`,
+    // the shared deadline is honored and kill timeout is clamped to zero.
+    let (ours2, theirs2) = UnixStream::pair().unwrap();
+    let mosh_rt2 = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mosh_session2 =
+        MoshSession::start(mosh_rt2.handle(), udp.local_addr().unwrap(), [8u8; 16], (80, 24), |_| {})
+            .unwrap();
+    let inner2 = Arc::new(Inner {
+        target: direct_target(&server, Mode::Ssh),
+        auth: DirectAuth::from(AuthOptions {
+            device_key: Some(TestKey::new(73)),
+            ..Default::default()
+        }),
+        fd_backed: false,
+        wg_tunnel: Mutex::new(None),
+        wg_explicit: false,
+        session: Mutex::new(SessionSlot {
+            current: app._direct.inner.session.lock().current.clone(),
+            session_id: 1,
+            ip: None,
+            connecting: false,
+        }),
+        next_session_id: AtomicU64::new(2),
+        session_ready: Condvar::new(),
+        panes: Mutex::new(HashMap::from([(
+            1,
+            Arc::new(Mutex::new(Pane {
+                id: 1,
+                term: new_terminal(size(80, 24)),
+                backend: Backend::Mosh {
+                    session: mosh_session2,
+                    pid: Some(4343),
+                    origin_session_id: 1,
+                    current: 0,
+                    snapshots: BTreeMap::new(),
+                    status: Status::Connected,
+                },
+                subscribed: false,
+                alive: true,
+                exit_code: None,
+                held_replies: Vec::new(),
+            })),
+        )])),
+        next_pane: AtomicU64::new(2),
+        closed: AtomicBool::new(false),
+        creating: Mutex::new(1),
+        created: Condvar::new(),
+        out: Mutex::new(theirs2),
+        wake_dns: Mutex::new(WakeDnsState::new()),
+        idempotency: DirectIdempotencyCache::new(
+            DIRECT_IDEMPOTENCY_MAX_ENTRIES,
+            DIRECT_IDEMPOTENCY_TTL,
+        ),
+        has_server_thread: AtomicBool::new(false),
+        shutdown_deadline: Mutex::new(Some(Instant::now() + Duration::from_millis(20))),
+        shutdown_done: Mutex::new(false),
+        shutdown_cv: Condvar::new(),
+        mosh_rt: Mutex::new(Some(mosh_rt2)),
+    });
+    let _keep2 = ours2;
+    let mut observed2: Option<(Vec<u32>, Duration)> = None;
+    inner2.shutdown_with(CREATING_TIMEOUT, |_session, pids, timeout| {
+        observed2 = Some((pids.to_vec(), timeout));
+    });
+    let (pids2, timeout2) = observed2.expect("kill_fn must be invoked");
+    assert_eq!(pids2, vec![4343]);
+    assert_eq!(
+        timeout2,
+        Duration::ZERO,
+        "shutdown_and_wait with expired shared deadline must clamp kill_timeout to zero"
+    );
 }

@@ -355,7 +355,7 @@ extension SessionManager {
     /// Triggered by `Event::LayoutChanged` from a remote daemon (`host != localHost`): fetches
     /// and reconciles that host's layout into this Mac's remote workspaces without echoing back.
     func handleExternalRemoteLayoutChanged(host: HostId) {
-        guard host != localHost, sessionReady, Core.shared.isConnected(host) else { return }
+        guard host != localHost, !Core.shared.isDirectHost(host), sessionReady, Core.shared.isConnected(host) else { return }
         if remoteLayoutStates[host]?.saveInFlight == true || remoteLayoutStates[host]?.fetchInFlight == true {
             remoteLayoutStates[host, default: RemoteLayoutSyncState()].pendingExternalSync = true
             return
@@ -364,7 +364,7 @@ extension SessionManager {
     }
 
     func syncExternalRemoteLayout(host: HostId) {
-        guard host != localHost, sessionReady, Core.shared.isConnected(host) else { return }
+        guard host != localHost, !Core.shared.isDirectHost(host), sessionReady, Core.shared.isConnected(host) else { return }
         guard remoteLayoutStates[host]?.fetchInFlight != true else { return }
         remoteLayoutStates[host, default: RemoteLayoutSyncState()].fetchInFlight = true
         let epoch = Core.shared.connectionEpoch(for: host)
@@ -425,7 +425,7 @@ extension SessionManager {
         host: HostId,
         livePanes: Set<PaneKey>? = nil
     ) {
-        guard host != localHost else { return }
+        guard host != localHost, !Core.shared.isDirectHost(host) else { return }
         var state = remoteLayoutStates[host] ?? RemoteLayoutSyncState()
         if let revision {
             if state.synced && revision <= state.revision { return }
@@ -801,9 +801,9 @@ extension SessionManager {
         guard sessionReady, !isReconcilingExternalLayout else { return }
         let hosts: [HostId]
         if onRemoteLayoutSaveForTesting != nil {
-            hosts = remoteLayoutStates.keys.sorted()
+            hosts = remoteLayoutStates.keys.filter { !Core.shared.isDirectHost($0) }.sorted()
         } else {
-            hosts = Core.shared.connectedRemotes.sorted()
+            hosts = Core.shared.connectedRemotes.filter { !Core.shared.isDirectHost($0) }.sorted()
         }
         for host in hosts {
             saveRemoteLayout(for: host, force: blocking ? false : force, blocking: blocking)
@@ -811,7 +811,7 @@ extension SessionManager {
     }
 
     func saveRemoteLayout(for host: HostId, force: Bool = false, blocking: Bool = false) {
-        guard host != localHost, sessionReady, !isReconcilingExternalLayout else { return }
+        guard host != localHost, !Core.shared.isDirectHost(host), sessionReady, !isReconcilingExternalLayout else { return }
         guard var state = remoteLayoutStates[host], state.synced else { return }
         guard let layout = buildRemoteLayout(for: host), let json = layout.jsonString() else { return }
         if !force && json == state.lastLayoutJSON { return }

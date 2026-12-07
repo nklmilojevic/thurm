@@ -623,8 +623,215 @@ enum HexColor {
     }
 }
 
+/// Connection mode of a `[[remote]]` host.
+enum RemoteHostMode: String, Codable, CaseIterable, Hashable, Sendable {
+    case thurmd = "thurmd"
+    case direct = "direct"
+
+    var title: String {
+        switch self {
+        case .thurmd: return "Thurm Daemon"
+        case .direct: return "Direct SSH / Mosh"
+        }
+    }
+}
+
+/// Transport used by a `mode = "direct"` `[[remote]]` host.
+enum DirectHostTransport: String, Codable, CaseIterable, Hashable, Sendable {
+    case mosh = "mosh"
+    case moshOnly = "mosh_only"
+    case ssh = "ssh"
+
+    var pickerLabel: String {
+        switch self {
+        case .mosh: return "Mosh (SSH fallback)"
+        case .moshOnly: return "Mosh only"
+        case .ssh: return "SSH only"
+        }
+    }
+
+    var badgeLabel: String {
+        switch self {
+        case .mosh: return "Direct \u{00B7} Mosh"
+        case .moshOnly: return "Direct \u{00B7} Mosh Only"
+        case .ssh: return "Direct \u{00B7} SSH"
+        }
+    }
+}
+
+/// Pure validation rules for direct SSH/Mosh `[[remote]]` host configuration in Settings.
+enum DirectHostValidation {
+    private static func isUnsafeUnicodeScalar(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        if v <= 0x1F || v == 0x7F || (v >= 0x80 && v <= 0x9F) {
+            return true
+        }
+        switch scalar.properties.generalCategory {
+        case .control, .format, .lineSeparator, .paragraphSeparator:
+            return true
+        default:
+            break
+        }
+        switch v {
+        case 0x00AD,
+             0x0600...0x0605,
+             0x061C,
+             0x06DD,
+             0x070F,
+             0x0890...0x0891,
+             0x08E2,
+             0x180E,
+             0x200B...0x200F,
+             0x2028...0x202E,
+             0x2060...0x2064,
+             0x2066...0x206F,
+             0xFEFF,
+             0xFFF9...0xFFFB,
+             0x110BD,
+             0x110CD,
+             0x13430...0x1343F,
+             0x1BCA0...0x1BCA3,
+             0x1D173...0x1D17A,
+             0xE0001,
+             0xE0020...0xE007F:
+            return true
+        default:
+            return false
+        }
+    }
+
+    static func validateUser(_ raw: String) -> String? {
+        let u = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if u.isEmpty { return nil }
+        if u.hasPrefix("-") {
+            return "SSH user must not start with '-'."
+        }
+        for scalar in u.unicodeScalars {
+            if scalar.properties.isWhitespace || isUnsafeUnicodeScalar(scalar)
+                || scalar == "@" || scalar == ":" || scalar == "/"
+                || scalar == "'" || scalar == "\\" || scalar == "\""
+                || scalar == "%" || scalar == "$" {
+                return "SSH user contains invalid characters."
+            }
+        }
+        return nil
+    }
+
+    static func validateIdentityFile(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return nil }
+        if raw.unicodeScalars.contains(where: isUnsafeUnicodeScalar) {
+            return "Identity file path contains invalid control or format characters."
+        }
+        return nil
+    }
+
+    static func validateMoshServer(_ raw: String) -> String? {
+        if raw.unicodeScalars.contains(where: isUnsafeUnicodeScalar) {
+            return "Mosh server path must not contain control or format characters."
+        }
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty { return nil }
+        if s.hasPrefix("-") {
+            return "Mosh server path must not start with '-'."
+        }
+        for scalar in s.unicodeScalars {
+            let v = scalar.value
+            let ok = (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || (v >= 0x30 && v <= 0x39)
+                || scalar == "." || scalar == "_" || scalar == "/" || scalar == "~" || scalar == "-"
+            if !ok {
+                return "Mosh server path may only contain ASCII letters, digits, and . _ / ~ -"
+            }
+        }
+        if s.split(separator: "/").contains("..") {
+            return "Mosh server path must not contain '..' segments."
+        }
+        return nil
+    }
+
+    static func validateMoshPorts(_ raw: String) -> String? {
+        let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if s.isEmpty { return nil }
+        func parsePort(_ part: Substring) -> Int? {
+            guard !part.isEmpty, part.unicodeScalars.allSatisfy({ $0.value >= 0x30 && $0.value <= 0x39 }),
+                  let p = Int(part), (1...65535).contains(p) else { return nil }
+            return p
+        }
+        let parts = s.split(separator: ":", omittingEmptySubsequences: false)
+        switch parts.count {
+        case 1:
+            guard parsePort(parts[0]) != nil else {
+                return "Mosh ports must be a port (1–65535) or START:END range."
+            }
+        case 2:
+            guard let start = parsePort(parts[0]), let end = parsePort(parts[1]), start <= end else {
+                return "Mosh port range must be START:END with 1 ≤ START ≤ END ≤ 65535."
+            }
+        default:
+            return "Mosh ports must be a port (1–65535) or START:END range."
+        }
+        return nil
+    }
+
+    static func validateHostKeyFingerprint(_ raw: String) -> String? {
+        if raw.unicodeScalars.contains(where: isUnsafeUnicodeScalar) {
+            return "Host key fingerprint must not contain control or format characters."
+        }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("SHA256:") else {
+            return "Host key fingerprint must start with \"SHA256:\"."
+        }
+        let b64 = String(trimmed.dropFirst("SHA256:".count))
+        guard !b64.isEmpty,
+              !b64.unicodeScalars.contains(where: { $0.properties.isWhitespace || isUnsafeUnicodeScalar($0) })
+        else {
+            return "Host key fingerprint must be SHA256:<base64> without whitespace."
+        }
+        let rem = b64.count % 4
+        guard rem != 1 else {
+            return "Host key fingerprint is not valid base64."
+        }
+        let padded = rem == 0 ? b64 : b64 + String(repeating: "=", count: 4 - rem)
+        guard let decoded = Data(base64Encoded: padded), decoded.count == 32 else {
+            return "Host key fingerprint must decode to a 32-byte SHA-256 digest."
+        }
+        return nil
+    }
+
+    static func validateCombination(
+        transport: DirectHostTransport,
+        wireguard: String?,
+        user: String? = nil,
+        identityFile: String? = nil,
+        moshServer: String? = nil,
+        moshPorts: String? = nil
+    ) -> String? {
+        let wg = wireguard?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if transport == .moshOnly && !wg.isEmpty {
+            return "Mosh only cannot be combined with WireGuard (WireGuard tunnels TCP only; use Mosh with SSH fallback or SSH only)."
+        }
+        let ms = moshServer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let mp = moshPorts?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if transport == .ssh {
+            if !ms.isEmpty {
+                return "Mosh server path cannot be set when transport is SSH only."
+            }
+            if !mp.isEmpty {
+                return "Mosh port range cannot be set when transport is SSH only."
+            }
+        }
+        if let user, let err = validateUser(user) { return err }
+        if let identityFile, let err = validateIdentityFile(identityFile) { return err }
+        if let err = validateMoshServer(ms) { return err }
+        if let err = validateMoshPorts(mp) { return err }
+        return nil
+    }
+}
+
 /// A `[[remote]]` host, as the `remote` setting's value lists it.
-struct RemoteHostEntry: Equatable, Identifiable {
+struct RemoteHostEntry: Equatable, Hashable, Identifiable, Sendable {
     let name: String
     /// The ssh target.
     let target: String
@@ -639,13 +846,47 @@ struct RemoteHostEntry: Equatable, Identifiable {
     let icon: String?
     /// Named `[wireguard.<name>]` tunnel profile, when connections route over WireGuard.
     let wireguard: String?
+    /// `thurmd` (remote daemon) vs `direct` (pure-Rust SSH/Mosh).
+    let mode: RemoteHostMode
+    /// Direct transport (`mosh`, `mosh_only`, `ssh`); `nil` defaults to `.mosh` in direct mode.
+    let transport: DirectHostTransport?
+    /// Optional SSH user override for direct hosts.
+    let user: String?
+    /// Optional private key path for direct hosts.
+    let identityFile: String?
+    /// Pinned SHA-256 host key fingerprints for direct hosts.
+    let hostKeys: [String]
+    /// Optional remote `mosh-server` path for direct hosts.
+    let moshServer: String?
+    /// Optional UDP port or `START:END` range for direct hosts.
+    let moshPorts: String?
 
     var id: String { name }
 
+    var isDirect: Bool { mode == .direct }
+    var effectiveTransport: DirectHostTransport { transport ?? .mosh }
+    var effectiveForwardLinks: Bool { mode == .thurmd && forwardLinks }
+    var directBadgeLabel: String { effectiveTransport.badgeLabel }
+
     static let clipboardChoices = ["ask", "always", "never"]
 
-    init(name: String, target: String, enabled: Bool = true, clipboardRead: String = "ask", tailnet: String? = nil,
-         forwardLinks: Bool = true, icon: String? = nil, wireguard: String? = nil) {
+    init(
+        name: String,
+        target: String,
+        enabled: Bool = true,
+        clipboardRead: String = "ask",
+        tailnet: String? = nil,
+        forwardLinks: Bool = true,
+        icon: String? = nil,
+        wireguard: String? = nil,
+        mode: RemoteHostMode = .thurmd,
+        transport: DirectHostTransport? = nil,
+        user: String? = nil,
+        identityFile: String? = nil,
+        hostKeys: [String] = [],
+        moshServer: String? = nil,
+        moshPorts: String? = nil
+    ) {
         self.name = name
         self.target = target
         self.enabled = enabled
@@ -654,17 +895,51 @@ struct RemoteHostEntry: Equatable, Identifiable {
         self.forwardLinks = forwardLinks
         self.icon = icon
         self.wireguard = wireguard
+        self.mode = mode
+        self.transport = transport
+        self.user = user
+        self.identityFile = identityFile
+        self.hostKeys = hostKeys
+        self.moshServer = moshServer
+        self.moshPorts = moshPorts
     }
 
     init?(json: [String: Any]) {
         guard let name = jsonString(json["name"]) else { return nil }
-        let icon = jsonString(json["icon"])?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let wg = jsonString(json["wireguard"])?.trimmingCharacters(in: .whitespacesAndNewlines)
-        self.init(name: name, target: jsonString(json["host"]) ?? "", enabled: jsonBool(json["enabled"]) ?? true,
-                  clipboardRead: jsonString(json["clipboard_read"]) ?? "ask", tailnet: jsonString(json["tailnet"]),
-                  forwardLinks: jsonBool(json["forward_links"]) ?? true,
-                  icon: (icon?.isEmpty == false) ? icon : nil,
-                  wireguard: (wg?.isEmpty == false) ? wg : nil)
+        let icon = Self.nonEmptyTrimmed(json["icon"])
+        let wg = Self.nonEmptyTrimmed(json["wireguard"])
+        let mode = jsonString(json["mode"]).flatMap(RemoteHostMode.init(rawValue:)) ?? .thurmd
+        let transport = jsonString(json["transport"]).flatMap(DirectHostTransport.init(rawValue:))
+        let user = Self.nonEmptyTrimmed(json["user"])
+        let identityFile = Self.nonEmptyTrimmed(json["identity_file"])
+        let hostKeys = (json["host_keys"] as? [Any])?.compactMap { Self.nonEmptyTrimmed($0) } ?? []
+        let moshServer = Self.nonEmptyTrimmed(json["mosh_server"])
+        let moshPorts = Self.nonEmptyTrimmed(json["mosh_ports"])
+        let forwardLinks = mode == .direct ? false : (jsonBool(json["forward_links"]) ?? true)
+        self.init(
+            name: name,
+            target: jsonString(json["host"]) ?? "",
+            enabled: jsonBool(json["enabled"]) ?? true,
+            clipboardRead: jsonString(json["clipboard_read"]) ?? "ask",
+            tailnet: jsonString(json["tailnet"]),
+            forwardLinks: forwardLinks,
+            icon: icon,
+            wireguard: wg,
+            mode: mode,
+            transport: transport,
+            user: user,
+            identityFile: identityFile,
+            hostKeys: hostKeys,
+            moshServer: moshServer,
+            moshPorts: moshPorts
+        )
+    }
+
+    private static func nonEmptyTrimmed(_ raw: Any?) -> String? {
+        guard let s = jsonString(raw)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty else {
+            return nil
+        }
+        return s
     }
 
     /// The hosts of the `remote` setting's value (none when it is unset).

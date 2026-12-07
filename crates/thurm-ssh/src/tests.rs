@@ -2180,3 +2180,505 @@ fn ssh_connects_over_real_wireguard_tunnel_and_enforces_host_keys_and_allowed_ip
     drop(peer_b);
     let _ = bridge_thread.join();
 }
+
+#[cfg(all(unix, not(target_os = "ios")))]
+fn spawn_mock_agent(
+    sock_path: &std::path::Path,
+    blobs: Vec<(Vec<u8>, Option<p256::ecdsa::SigningKey>)>,
+) -> Arc<AtomicBool> {
+    use std::io::Read as _;
+    use p256::ecdsa::signature::Signer as _;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let listener = UnixListener::bind(sock_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop_flag = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::Acquire) {
+            let mut stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            loop {
+                let mut len_buf = [0u8; 4];
+                if stream.read_exact(&mut len_buf).is_err() {
+                    break;
+                }
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut req = vec![0u8; len];
+                if stream.read_exact(&mut req).is_err() || req.is_empty() {
+                    break;
+                }
+                let mut reply = Vec::new();
+                match req[0] {
+                    11 => {
+                        // SSH_AGENTC_REQUEST_IDENTITIES -> SSH_AGENT_IDENTITIES_ANSWER (12)
+                        reply.push(12);
+                        reply.extend_from_slice(&(blobs.len() as u32).to_be_bytes());
+                        for (blob, _) in &blobs {
+                            put_string(&mut reply, blob);
+                            put_string(&mut reply, b"test-agent-key");
+                        }
+                    }
+                    13 => {
+                        // SSH_AGENTC_SIGN_REQUEST -> key_blob + data + flags
+                        let mut pos = 1usize;
+                        let read_bytes = |buf: &[u8], pos: &mut usize| -> Option<Vec<u8>> {
+                            if *pos + 4 > buf.len() {
+                                return None;
+                            }
+                            let n = u32::from_be_bytes(buf[*pos..*pos + 4].try_into().ok()?)
+                                as usize;
+                            *pos += 4;
+                            if *pos + n > buf.len() {
+                                return None;
+                            }
+                            let out = buf[*pos..*pos + n].to_vec();
+                            *pos += n;
+                            Some(out)
+                        };
+                        let key_blob = read_bytes(&req, &mut pos).unwrap();
+                        let data = read_bytes(&req, &mut pos).unwrap();
+                        if let Some((_, Some(sk))) = blobs.iter().find(|(b, _)| *b == key_blob) {
+                            let sig: p256::ecdsa::Signature = sk.sign(&data);
+                            reply.push(14); // SSH_AGENT_SIGN_RESPONSE
+                            append_signature(&mut reply, &sig.to_bytes()).unwrap();
+                        } else {
+                            reply.push(5); // SSH_AGENT_FAILURE
+                        }
+                    }
+                    _ => reply.push(5),
+                }
+                let mut frame = (reply.len() as u32).to_be_bytes().to_vec();
+                frame.extend_from_slice(&reply);
+                if stream.write_all(&frame).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    stop
+}
+
+#[cfg(all(unix, not(target_os = "ios")))]
+#[test]
+fn agent_auth_filters_rsa_validates_socket_permissions_and_supports_launchd_style() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use russh::keys::ssh_key::private::{EcdsaKeypair, Ed25519Keypair, KeypairData};
+
+    let dir = temp_dir("agent-auth");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Build RSA-2048 public blob (to verify RSA identities are skipped cleanly without signing),
+    // an unaccepted Ed25519 identity, and an authorized ECDSA P-256 identity.
+    let mut rsa_blob = Vec::new();
+    put_string(&mut rsa_blob, b"ssh-rsa");
+    put_mpint(&mut rsa_blob, &[0x01, 0x00, 0x01]);
+    let mut rsa_mod = vec![0x81u8; 256];
+    rsa_mod[255] = 0x01;
+    put_mpint(&mut rsa_blob, &rsa_mod);
+
+    let ed_pk = PrivateKey::new(
+        KeypairData::Ed25519(Ed25519Keypair::from_seed(&[11u8; 32])),
+        "ed25519",
+    )
+    .unwrap();
+    let ed_blob = ed_pk.public_key().to_bytes().unwrap();
+
+    let p256_sk = p256::SecretKey::from_slice(&[9u8; 32]).unwrap();
+    let p256_signing = p256::ecdsa::SigningKey::from(p256_sk.clone());
+    let p256_pk = PrivateKey::new(
+        KeypairData::Ecdsa(EcdsaKeypair::NistP256 {
+            public: p256_sk.public_key().into(),
+            private: p256_sk.into(),
+        }),
+        "ecdsa",
+    )
+    .unwrap();
+    let p256_blob = p256_pk.public_key().to_bytes().unwrap();
+
+    let server = serve_with(
+        &TestKey::new(99),
+        Options {
+            allowed_public_keys: vec![p256_pk.public_key().clone()],
+            ..Default::default()
+        },
+    );
+    let target = target(&server);
+
+    // 1. Safe 0o600 socket works and skips RSA + unaccepted Ed25519 to authenticate with ECDSA.
+    let sock_ok = dir.join("agent-ok.sock");
+    let stop_ok = spawn_mock_agent(
+        &sock_ok,
+        vec![
+            (rsa_blob, None),
+            (ed_blob, None),
+            (p256_blob, Some(p256_signing)),
+        ],
+    );
+    std::fs::set_permissions(&sock_ok, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let session = Session::connect_direct_with(
+        &target,
+        DirectAuth {
+            agent_socket: Some(sock_ok.clone()),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        true,
+    )
+    .expect("ECDSA agent key should authenticate while skipping RSA");
+    assert_eq!(
+        session
+            .run("printf agent-ok", &[], None, Duration::from_secs(5))
+            .unwrap(),
+        "agent-ok"
+    );
+    drop(session);
+
+    // 2. launchd-style 0o666 socket inside private 0o700 user-owned directory succeeds.
+    std::fs::set_permissions(&sock_ok, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let session = Session::connect_direct_with(
+        &target,
+        DirectAuth {
+            agent_socket: Some(sock_ok.clone()),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        true,
+    )
+    .expect("launchd 0o666 inside 0o700 dir should be permitted");
+    drop(session);
+    stop_ok.store(true, Ordering::Release);
+
+    // 3. Managed `.ssh` transport boundary (`direct_enabled = false`) must reject agent_socket.
+    assert!(matches!(
+        Session::connect_transport(
+            ConnectTransport::Tcp((target.host.clone(), target.port)),
+            &target,
+            DirectAuth {
+                agent_socket: Some(sock_ok),
+                ..Default::default()
+            },
+            false,
+            Duration::from_secs(5),
+            false,
+        ),
+        Err(SessionError::AuthFailed(_))
+    ));
+
+    // 4. Unsafe 0o666 socket inside 0o755 dir fails closed with UnsafeAgentSocket without connecting.
+    let public_dir = dir.join("public");
+    std::fs::create_dir_all(&public_dir).unwrap();
+    std::fs::set_permissions(&public_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bad_sock = public_dir.join("unsafe.sock");
+    let _bad_listener = UnixListener::bind(&bad_sock).unwrap();
+    std::fs::set_permissions(&bad_sock, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let err = Session::connect_direct_with(
+        &target,
+        DirectAuth {
+            agent_socket: Some(bad_sock),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        true,
+    )
+    .err()
+    .expect("0o666 socket in 0o755 dir must fail closed");
+    assert!(matches!(err, SessionError::UnsafeAgentSocket(_)), "{err:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(all(unix, not(target_os = "ios")))]
+#[test]
+fn agent_filters_rsa_ed25519_only_and_rejects_0o777_parent_dir() {
+    use std::io::Read as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
+
+    let dir = temp_dir("agent-rsa-ed");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut rsa_blob = Vec::new();
+    put_string(&mut rsa_blob, b"ssh-rsa");
+    put_mpint(&mut rsa_blob, &[0x01, 0x00, 0x01]);
+    let mut rsa_mod = vec![0x81u8; 256];
+    rsa_mod[255] = 0x01;
+    put_mpint(&mut rsa_blob, &rsa_mod);
+
+    let ed_pk = PrivateKey::new(
+        KeypairData::Ed25519(Ed25519Keypair::from_seed(&[29u8; 32])),
+        "ed25519-agent",
+    )
+    .unwrap();
+    let ed_blob = ed_pk.public_key().to_bytes().unwrap();
+
+    let server = serve_with(
+        &TestKey::new(98),
+        Options {
+            allowed_public_keys: vec![ed_pk.public_key().clone()],
+            ..Default::default()
+        },
+    );
+    let target = target(&server);
+
+    let priv_dir = dir.join("launchd_priv");
+    std::fs::create_dir_all(&priv_dir).unwrap();
+    std::fs::set_permissions(&priv_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let launchd_sock = priv_dir.join("agent.sock");
+
+    let sign_calls = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let sign_calls_srv = Arc::clone(&sign_calls);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let listener = UnixListener::bind(&launchd_sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::fs::set_permissions(&launchd_sock, std::fs::Permissions::from_mode(0o666)).unwrap();
+
+    let rsa_blob_srv = rsa_blob.clone();
+    let ed_blob_srv = ed_blob.clone();
+    let ed_pk_srv = ed_pk.clone();
+    let handle = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Acquire) {
+            let mut stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            loop {
+                let mut len_buf = [0u8; 4];
+                if stream.read_exact(&mut len_buf).is_err() {
+                    break;
+                }
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut req = vec![0u8; len];
+                if stream.read_exact(&mut req).is_err() || req.is_empty() {
+                    break;
+                }
+                let mut reply = Vec::new();
+                match req[0] {
+                    11 => {
+                        reply.push(12);
+                        reply.extend_from_slice(&2u32.to_be_bytes());
+                        put_string(&mut reply, &rsa_blob_srv);
+                        put_string(&mut reply, b"rsa-ignored");
+                        put_string(&mut reply, &ed_blob_srv);
+                        put_string(&mut reply, b"ed-accepted");
+                    }
+                    13 => {
+                        let mut pos = 1usize;
+                        let n = u32::from_be_bytes(req[pos..pos + 4].try_into().unwrap()) as usize;
+                        pos += 4;
+                        let key_blob = req[pos..pos + n].to_vec();
+                        pos += n;
+                        let dn = u32::from_be_bytes(req[pos..pos + 4].try_into().unwrap()) as usize;
+                        pos += 4;
+                        let data = req[pos..pos + dn].to_vec();
+                        sign_calls_srv.lock().unwrap().push(key_blob.clone());
+                        if key_blob == ed_blob_srv {
+                            let sig: russh::keys::ssh_key::Signature =
+                                <_ as russh::keys::signature::Signer<_>>::sign(&ed_pk_srv, &data);
+                            let mut sig_blob = Vec::new();
+                            put_string(&mut sig_blob, b"ssh-ed25519");
+                            put_string(&mut sig_blob, sig.as_bytes());
+                            reply.push(14);
+                            put_string(&mut reply, &sig_blob);
+                        } else {
+                            reply.push(5);
+                        }
+                    }
+                    _ => reply.push(5),
+                }
+                let mut frame = (reply.len() as u32).to_be_bytes().to_vec();
+                frame.extend_from_slice(&reply);
+                if stream.write_all(&frame).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    // 1. launchd-style 0o666 inside 0o700 user-owned directory succeeds and sends ONLY Ed25519.
+    let session = Session::connect_direct_with(
+        &target,
+        DirectAuth {
+            agent_socket: Some(launchd_sock),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        true,
+    )
+    .expect("Ed25519 agent identity inside 0o700 launchd dir must succeed");
+    assert_eq!(
+        session
+            .run("printf ed-agent-ok", &[], None, Duration::from_secs(5))
+            .unwrap(),
+        "ed-agent-ok"
+    );
+    drop(session);
+
+    let recorded = sign_calls.lock().unwrap().clone();
+    assert_eq!(recorded, vec![ed_blob], "RSA identity must never be signed");
+
+    // 2. 0o666 socket inside world-writable 0o777 directory fails closed with UnsafeAgentSocket.
+    let world_dir = dir.join("world_open");
+    std::fs::create_dir_all(&world_dir).unwrap();
+    std::fs::set_permissions(&world_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let world_sock = world_dir.join("agent.sock");
+    let _world_listener = UnixListener::bind(&world_sock).unwrap();
+    std::fs::set_permissions(&world_sock, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let err = Session::connect_direct_with(
+        &target,
+        DirectAuth {
+            agent_socket: Some(world_sock),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        true,
+    )
+    .err()
+    .expect("0o666 socket in 0o777 dir must fail closed");
+    assert!(matches!(err, SessionError::UnsafeAgentSocket(_)), "{err:?}");
+
+    stop.store(true, Ordering::Release);
+    let _ = handle.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn probe_host_key_captures_key_without_authenticating() {
+    let key = TestKey::new(44);
+    let server = serve(&key);
+    let mut t = target(&server);
+    let expected_fp = t.host_keys[0].clone();
+    // Probe works even with no pinned host keys and no credentials/DeviceKey.
+    t.host_keys.clear();
+    let probe = Session::probe_host_key(&t, Duration::from_secs(5), None)
+        .expect("host key probe must succeed without auth");
+    assert_eq!(probe.algorithm, "ssh-ed25519");
+    assert_eq!(probe.fingerprint, expected_fp);
+}
+
+#[test]
+fn probe_host_key_over_pooled_wg_spec_leaves_pool_entry_intact() {
+    use thurm_remote::wireguard::{WgPool, WireGuardSpec};
+    use thurm_wg::{SecretKey, WgConfig, WgEndpoint, WgPeerConfig, WgTunnel};
+
+    let key = testing::TestKey::new(78);
+    let server = testing::serve(&key);
+    let server_port = server.port;
+
+    let key_a_b64 = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+    let key_a = SecretKey::from_base64(key_a_b64).unwrap();
+    let pub_a = key_a.public_key();
+    let key_b = SecretKey::from_base64("AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=").unwrap();
+    let pub_b = key_b.public_key();
+
+    let cfg_b = WgConfig {
+        private_key: key_b,
+        addresses: vec!["10.66.66.1/24".parse().unwrap()],
+        mtu: 1280,
+        dns: vec![],
+        peer: WgPeerConfig {
+            public_key: pub_a,
+            preshared_key: None,
+            endpoint: WgEndpoint::Ip("127.0.0.1:1".parse().unwrap()),
+            allowed_ips: vec!["10.66.66.2/32".parse().unwrap()],
+            persistent_keepalive: None,
+        },
+    };
+    let peer_b = Arc::new(WgTunnel::connect(cfg_b).unwrap());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let peer_b_srv = Arc::clone(&peer_b);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let bridge_thread = std::thread::spawn(move || {
+        let mut ready_tx = Some(ready_tx);
+        let mut proxies = Vec::new();
+        while !stop_srv.load(Ordering::Acquire) {
+            let Ok(listener) = peer_b_srv.bind_listener(2223) else {
+                break;
+            };
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(());
+            }
+            let wg_stream = match listener.accept(Duration::from_secs(5)) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let tcp = std::net::TcpStream::connect(("127.0.0.1", server_port)).unwrap();
+            proxies.push(std::thread::spawn(move || {
+                let (mut wg_r, mut wg_w) = wg_stream.into_split();
+                let mut tcp_r = tcp.try_clone().unwrap();
+                let mut tcp_w = tcp;
+                let up = std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut wg_r, &mut tcp_w);
+                    let _ = tcp_w.shutdown(std::net::Shutdown::Both);
+                });
+                let _ = std::io::copy(&mut tcp_r, &mut wg_w);
+                let _ = wg_w.shutdown();
+                let _ = up.join();
+            }));
+        }
+        for p in proxies {
+            let _ = p.join();
+        }
+    });
+    ready_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("bridge listener ready");
+
+    let spec = WireGuardSpec {
+        profile: Some(format!("probe-wg-pool-test-{}", std::process::id())),
+        endpoint: Some(peer_b.local_udp_addr().to_string()),
+        server_public_key: Some(pub_b.to_base64()),
+        private_key: Some(key_a_b64.into()),
+        address: Some("10.66.66.2/24".into()),
+        allowed_ips: Some(vec!["10.66.66.1/32".into()]),
+        ..Default::default()
+    };
+    let cfg_a = spec.resolve().unwrap();
+    let pool_key = spec.pool_key(&cfg_a);
+    let pooled_before = WgPool::shared().get_or_connect(&pool_key, cfg_a.clone()).unwrap();
+
+    let mut wg_target = testing::target(&server);
+    let expected_fp = wg_target.host_keys[0].clone();
+    wg_target.host = "10.66.66.1".into();
+    wg_target.port = 2223;
+    wg_target.host_keys.clear();
+    wg_target.wireguard = Some(spec);
+
+    let probe = Session::probe_host_key(&wg_target, Duration::from_secs(5), None)
+        .expect("host-key probe over pooled WireGuard must succeed");
+    assert_eq!(probe.algorithm, "ssh-ed25519");
+    assert_eq!(probe.fingerprint, expected_fp);
+
+    let pooled_after = WgPool::shared().get_or_connect(&pool_key, cfg_a).unwrap();
+    assert!(
+        Arc::ptr_eq(&pooled_before, &pooled_after),
+        "ProbeHandler returning Ok(false) must not evict the pooled WireGuard tunnel"
+    );
+
+    drop(pooled_before);
+    drop(pooled_after);
+    WgPool::shared().invalidate(&pool_key);
+    stop.store(true, Ordering::Release);
+    peer_b.shutdown();
+    drop(peer_b);
+    let _ = bridge_thread.join();
+}

@@ -78,16 +78,51 @@ enum WorkspaceCmd {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CliRemoteMode {
+    Thurmd,
+    Direct,
+}
+
+impl From<CliRemoteMode> for thurm_config::RemoteMode {
+    fn from(m: CliRemoteMode) -> Self {
+        match m {
+            CliRemoteMode::Thurmd => Self::Thurmd,
+            CliRemoteMode::Direct => Self::Direct,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum CliDirectTransport {
+    Mosh,
+    #[value(name = "mosh_only", alias = "mosh-only")]
+    MoshOnly,
+    Ssh,
+}
+
+impl From<CliDirectTransport> for thurm_config::DirectTransport {
+    fn from(t: CliDirectTransport) -> Self {
+        match t {
+            CliDirectTransport::Mosh => Self::Mosh,
+            CliDirectTransport::MoshOnly => Self::MoshOnly,
+            CliDirectTransport::Ssh => Self::Ssh,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum RemoteCmd {
     /// Add a host: checks the connection, offers to install Thurm there, writes `[[remote]]`.
     /// The address says how: user@host, a Host alias or ssh://user@host:port is ssh; a
     /// *.ts.net name or a wss:// or ws://ADDR:PORT address is the tailnet, with no ssh target
     /// (no install offer: give it one later with `thurm remote edit NAME --ssh`).
+    /// Pass `--mode direct` for plain SSH/Mosh hosts without `thurmd`.
     Add {
         name: String,
         /// The host's address. With --tailnet, its ssh target, still used to install, check
-        /// and hand off; its host is the peer's name when --tailnet has none.
+        /// and hand off; its host is the peer's name when --tailnet has none. With --mode direct,
+        /// user@host, host:port, [::1]:port, ssh://user@host:port, or an ssh Host alias.
         #[arg(value_name = "ADDRESS")]
         address: String,
         /// The daemon's socket there (default: what `thurm socket-path` prints there).
@@ -105,7 +140,28 @@ enum RemoteCmd {
         /// Route SSH connections to this host through a `[wireguard.<profile>]` tunnel.
         #[arg(long, value_name = "PROFILE", conflicts_with = "tailnet")]
         wireguard: Option<String>,
-        /// Answer yes to every question.
+        /// Connection mode: `thurmd` (remote daemon, default) or `direct` (pure-Rust SSH/Mosh).
+        #[arg(long, value_enum, default_value_t = CliRemoteMode::Thurmd)]
+        mode: CliRemoteMode,
+        /// Transport for `--mode direct` (`mosh`, `mosh_only`, or `ssh`; default: `mosh`).
+        #[arg(long, value_enum)]
+        transport: Option<CliDirectTransport>,
+        /// SSH username override for `--mode direct`.
+        #[arg(long, value_name = "USER")]
+        user: Option<String>,
+        /// Private key path for `--mode direct`.
+        #[arg(long, value_name = "PATH")]
+        identity_file: Option<String>,
+        /// Pinned server host key fingerprint (`SHA256:<base64>`) for `--mode direct` (repeatable).
+        #[arg(long = "host-key", value_name = "SHA256:...")]
+        host_keys: Vec<String>,
+        /// Remote `mosh-server` binary path for `--mode direct`.
+        #[arg(long, value_name = "PATH")]
+        mosh_server: Option<String>,
+        /// UDP port or `START:END` range for Mosh in `--mode direct`.
+        #[arg(long, value_name = "PORT|START:END")]
+        mosh_ports: Option<String>,
+        /// Answer yes to every question (never auto-trusts unknown host keys in `--mode direct`).
         #[arg(long, short = 'y', conflicts_with = "no")]
         yes: bool,
         /// Answer no to every question.
@@ -118,41 +174,62 @@ enum RemoteCmd {
     /// Forget a host (its daemon and panes keep running there).
     #[command(alias = "rm")]
     Remove { name: String },
-    /// Change a host's ssh target, sidebar icon, or WireGuard tunnel profile.
+    /// Change a host's ssh target, sidebar icon, WireGuard profile, or direct SSH/Mosh options.
+    #[command(group(clap::ArgGroup::new("edit_fields").required(true).multiple(true)))]
     Edit {
         name: String,
-        /// The ssh target: a Host alias, user@host, or ssh://user@host:port.
-        #[arg(
-            long,
-            value_name = "TARGET",
-            required_unless_present_any = ["icon", "wireguard", "clear_wireguard"]
-        )]
+        /// The ssh target: a Host alias, user@host, host:port, or ssh://user@host:port.
+        #[arg(long, value_name = "TARGET", group = "edit_fields")]
         ssh: Option<String>,
         /// Sidebar icon (e.g. mac-studio, mac-mini, macbook, server, an SF Symbol, or "" for default).
-        #[arg(
-            long,
-            value_name = "ICON",
-            required_unless_present_any = ["ssh", "wireguard", "clear_wireguard"]
-        )]
+        #[arg(long, value_name = "ICON", group = "edit_fields")]
         icon: Option<String>,
         /// Route SSH connections through a `[wireguard.<profile>]` tunnel.
         #[arg(
             long,
             value_name = "PROFILE",
             conflicts_with = "clear_wireguard",
-            required_unless_present_any = ["ssh", "icon", "clear_wireguard"]
+            group = "edit_fields"
         )]
         wireguard: Option<String>,
         /// Detach the host's WireGuard tunnel profile.
-        #[arg(
-            long,
-            conflicts_with = "wireguard",
-            required_unless_present_any = ["ssh", "icon", "wireguard"]
-        )]
+        #[arg(long, conflicts_with = "wireguard", group = "edit_fields")]
         clear_wireguard: bool,
+        /// Direct transport for `mode = "direct"` hosts (`mosh`, `mosh_only`, or `ssh`).
+        #[arg(long, value_enum, group = "edit_fields")]
+        transport: Option<CliDirectTransport>,
+        /// SSH username override for `mode = "direct"` hosts ("" to clear).
+        #[arg(long, value_name = "USER", group = "edit_fields")]
+        user: Option<String>,
+        /// Private key path for `mode = "direct"` hosts ("" to clear).
+        #[arg(long, value_name = "PATH", group = "edit_fields")]
+        identity_file: Option<String>,
+        /// Pinned server host key fingerprints (`SHA256:<base64>`) for `mode = "direct"` hosts (replaces existing pins).
+        #[arg(
+            long = "host-key",
+            value_name = "SHA256:...",
+            conflicts_with = "clear_host_keys",
+            group = "edit_fields"
+        )]
+        host_keys: Vec<String>,
+        /// Clear pinned `host_keys` on a `mode = "direct"` host (falls back to `known_hosts`).
+        #[arg(long, conflicts_with = "host_keys", group = "edit_fields")]
+        clear_host_keys: bool,
+        /// Remote `mosh-server` binary path for `mode = "direct"` hosts ("" to clear).
+        #[arg(long, value_name = "PATH", group = "edit_fields")]
+        mosh_server: Option<String>,
+        /// UDP port or `START:END` range for `mode = "direct"` hosts ("" to clear).
+        #[arg(long, value_name = "PORT|START:END", group = "edit_fields")]
+        mosh_ports: Option<String>,
     },
     /// Connection state of one host (or all).
-    Status { name: Option<String> },
+    Status {
+        name: Option<String>,
+        /// For `mode = "direct"` hosts: probe live SSH reachability and host key trust without
+        /// needing `thurmd`.
+        #[arg(long)]
+        probe: bool,
+    },
     /// Install this build of Thurm on a host, and upgrade its daemon in place.
     Install {
         name: String,
@@ -1212,6 +1289,13 @@ fn run(cli: Cli) -> R {
                 tailnet,
                 icon,
                 wireguard,
+                mode,
+                transport,
+                user,
+                identity_file,
+                host_keys,
+                mosh_server,
+                mosh_ports,
                 yes,
                 no,
             } => remote::add(remote::AddOptions {
@@ -1221,6 +1305,13 @@ fn run(cli: Cli) -> R {
                 tailnet,
                 icon,
                 wireguard,
+                mode: mode.into(),
+                transport: transport.map(Into::into),
+                user,
+                identity_file,
+                host_keys,
+                mosh_server,
+                mosh_ports,
                 assume: if yes {
                     Some(true)
                 } else if no {
@@ -1237,14 +1328,28 @@ fn run(cli: Cli) -> R {
                 icon,
                 wireguard,
                 clear_wireguard,
+                transport,
+                user,
+                identity_file,
+                host_keys,
+                clear_host_keys,
+                mosh_server,
+                mosh_ports,
             } => remote::edit(remote::EditOptions {
                 name,
                 ssh,
                 icon,
                 wireguard,
                 clear_wireguard,
+                transport: transport.map(Into::into),
+                user,
+                identity_file,
+                host_keys,
+                clear_host_keys,
+                mosh_server,
+                mosh_ports,
             }),
-            RemoteCmd::Status { name } => remote::status(name.as_deref(), json),
+            RemoteCmd::Status { name, probe } => remote::status(name.as_deref(), probe, json),
             RemoteCmd::Install { name, yes, no } => {
                 remote::install_cmd(&name, if yes { Some(true) } else { no.then_some(false) })
             }
@@ -3647,5 +3752,92 @@ mod tests {
         assert!(build_close_requests(&too_many, Some(60), true).is_err());
 
         assert!(crate::migrate::normalize::is_valid_action("undo_close"));
+    }
+
+    #[test]
+    fn remote_direct_cli_flags_parse_and_validate() {
+        let parsed = Cli::try_parse_from([
+            "thurm",
+            "remote",
+            "add",
+            "box",
+            "alice@[::1]:2222",
+            "--mode",
+            "direct",
+            "--transport",
+            "mosh_only",
+            "--user",
+            "deploy",
+            "--identity-file",
+            "~/.ssh/id_ed25519",
+            "--host-key",
+            "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
+            "--mosh-server",
+            "/usr/local/bin/mosh-server",
+            "--mosh-ports",
+            "60000:60100",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.cmd,
+            Cmd::Remote {
+                action: RemoteCmd::Add {
+                    mode: CliRemoteMode::Direct,
+                    transport: Some(CliDirectTransport::MoshOnly),
+                    host_keys,
+                    ..
+                }
+            } if host_keys.len() == 1
+        ));
+
+        let status_probe =
+            Cli::try_parse_from(["thurm", "remote", "status", "box", "--probe"]).unwrap();
+        assert!(matches!(
+            status_probe.cmd,
+            Cmd::Remote {
+                action: RemoteCmd::Status {
+                    name: Some(_),
+                    probe: true
+                }
+            }
+        ));
+
+        let edit_direct = Cli::try_parse_from([
+            "thurm",
+            "remote",
+            "edit",
+            "box",
+            "--transport",
+            "ssh",
+            "--mosh-server",
+            "",
+            "--clear-host-keys",
+        ])
+        .unwrap();
+        assert!(matches!(
+            edit_direct.cmd,
+            Cmd::Remote {
+                action: RemoteCmd::Edit {
+                    transport: Some(CliDirectTransport::Ssh),
+                    clear_host_keys: true,
+                    ..
+                }
+            }
+        ));
+
+        // `edit` without any field must fail; conflicting flags must fail.
+        assert!(Cli::try_parse_from(["thurm", "remote", "edit", "box"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "thurm",
+                "remote",
+                "edit",
+                "box",
+                "--host-key",
+                "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
+                "--clear-host-keys",
+            ])
+            .is_err()
+        );
     }
 }

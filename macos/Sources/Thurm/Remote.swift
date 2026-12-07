@@ -30,6 +30,36 @@ struct RemoteStatus: Sendable {
     /// For a tailnet host once connected: "node" (Thurm's own Tailscale) or "system".
     var via: String?
 
+    init(
+        name: String,
+        host: String,
+        phase: String,
+        message: String? = nil,
+        socket: String = "",
+        retryAt: Date? = nil,
+        remoteBuild: String? = nil,
+        upgradeAvailable: Bool = false,
+        os: String? = nil,
+        arch: String? = nil,
+        linger: String? = nil,
+        transport: String = "ssh",
+        via: String? = nil
+    ) {
+        self.name = name
+        self.host = host
+        self.phase = phase
+        self.message = message
+        self.socket = socket
+        self.retryAt = retryAt
+        self.remoteBuild = remoteBuild
+        self.upgradeAvailable = upgradeAvailable
+        self.os = os
+        self.arch = arch
+        self.linger = linger
+        self.transport = transport
+        self.via = via
+    }
+
     init?(json: Any?) {
         guard let d = json as? [String: Any], let name = jsonString(d["name"]) else { return nil }
         self.name = name
@@ -49,6 +79,7 @@ struct RemoteStatus: Sendable {
 
     /// How the host is reached, for its details.
     var transportLabel: String {
+        if transport == "direct" { return "Direct SSH / Mosh" }
         if transport == "wireguard" { return "WireGuard" }
         guard transport == "tailnet" else { return "SSH" }
         switch via {
@@ -239,11 +270,13 @@ final class Remotes {
     var handoffErrors: [String: String] = [:]
 
     private var countdown: Timer?
+    /// Latest structured attention error per direct host (e.g. `passphrase_required`,
+    /// `host_key_changed`, `unsafe_agent_socket`) so retry storms halt and UI offers recovery.
+    private(set) var directAttentionErrors: [HostId: DirectHostConnectError] = [:]
+    /// Pending backoff retry tokens exposed for unit verification.
+    private(set) var connectRetries: [HostId: Int] = [:]
     /// Failed connects in a row through a tunnel that is up, and the hosts waiting to retry.
     private var connectFailures: [HostId: Int] = [:]
-    /// The pending retry of each host, by token: a retry superseded by a newer one, or by the
-    /// tunnel going down meanwhile, does nothing.
-    private var connectRetries: [HostId: Int] = [:]
     private var nextRetryToken = 0
     private var pathMonitor: NWPathMonitor?
     private var sawInitialPath = false
@@ -255,11 +288,16 @@ final class Remotes {
 
     private init() {}
 
+    func attentionError(for host: HostId) -> DirectHostConnectError? {
+        directAttentionErrors[host]
+    }
+
     func start() {
         guard !started else { return }
         started = true
         sleepGapDetector = SleepGapDetector()
         reloadHandoffs()
+        Core.shared.refreshDirectHostsFromConfig()
         thurm_remotes_start(remoteStatusCallback, nil)
         // After sleep or on another network, a tunnel may look alive and be dead: check now
         // rather than after ssh's keepalive gives up.
@@ -294,6 +332,7 @@ final class Remotes {
             return
         }
         thurm_remote_kick(nil, true)
+        Core.shared.wakeDirectHosts()
         checkSleepGap(reason: "path")
     }
 
@@ -304,6 +343,7 @@ final class Remotes {
             tlog("sleep gap detected (\(reason)): \(gap)")
         }
         thurm_remote_kick(nil, true)
+        Core.shared.wakeDirectHosts()
         for host in Core.shared.connectedRemotes {
             let epoch = Core.shared.connectionEpoch(for: host)
             let start = CACurrentMediaTime()
@@ -364,6 +404,7 @@ final class Remotes {
 
     func configChanged() {
         guard started else { return }
+        Core.shared.refreshDirectHostsFromConfig()
         thurm_remotes_sync()
         let names = Set(SessionManager.shared.config.remoteNames)
         for host in statuses.keys where !names.contains(host) {
@@ -371,6 +412,8 @@ final class Remotes {
             // A host added again under this name starts afresh (its pending retry does nothing).
             connectRetries[host] = nil
             connectFailures[host] = nil
+            directAttentionErrors.removeValue(forKey: host)
+            Core.shared.setDirectHost(host, isDirect: false)
             SessionManager.shared.resetRemoteLayoutState(for: host)
             Core.shared.disconnect(host)
             HandoffCoordinator.shared.refreshFromSession()
@@ -398,6 +441,7 @@ final class Remotes {
         let before = statuses[s.name]
         statuses[s.name] = s
         let host = s.name
+        Core.shared.setDirectHost(host, isDirect: s.transport == "direct")
         let transport: TransportKind
         switch s.transport {
         case "tailnet": transport = .tailnet
@@ -416,7 +460,46 @@ final class Remotes {
             )
             DiagnosticsCollector.shared.recordNetworkSample(host: host, transport: transport, state: healthState)
         }
-        if s.phase == "connected" {
+        if s.transport == "direct" {
+            switch s.phase {
+            case "connected":
+                directAttentionErrors.removeValue(forKey: host)
+                if !Core.shared.isConnected(host), !Core.shared.isConnecting(host), connectRetries[host] == nil {
+                    connectDirectHost(host)
+                }
+            case "connecting":
+                if Core.shared.isConnected(host) {
+                    connectionLost(host)
+                }
+            case "needs_attention":
+                connectRetries[host] = nil
+                connectFailures[host] = nil
+                if directAttentionErrors[host] == nil, !Core.shared.isConnecting(host), let msg = s.message {
+                    directAttentionErrors[host] = DirectHostConnectError(
+                        kind: .authFailed,
+                        message: msg,
+                        fingerprint: nil,
+                        url: nil
+                    )
+                }
+                if Core.shared.isConnected(host) {
+                    connectionLost(host)
+                }
+            case "disabled", "stopped":
+                connectRetries[host] = nil
+                directAttentionErrors.removeValue(forKey: host)
+                if Core.shared.isConnected(host) {
+                    connectionLost(host)
+                } else if Core.shared.isConnecting(host) {
+                    Core.shared.disconnect(host)
+                    HandoffCoordinator.shared.refreshFromSession()
+                }
+            default:
+                if Core.shared.isConnected(host) {
+                    connectionLost(host)
+                }
+            }
+        } else if s.phase == "connected" {
             if !Core.shared.isConnected(host), connectRetries[host] == nil {
                 let targetSocket = s.socket
                 let connectStart = CACurrentMediaTime()
@@ -469,8 +552,60 @@ final class Remotes {
         Notices.shared.refresh()
     }
 
+    func connectDirectHost(_ host: HostId, passphrase: String? = nil) {
+        if passphrase != nil {
+            connectRetries[host] = nil
+            connectFailures[host] = nil
+            directAttentionErrors.removeValue(forKey: host)
+        }
+        let connectStart = CACurrentMediaTime()
+        Core.shared.connectDirectAsync(host, passphrase: passphrase) { err in
+            let elapsedMs = max(0, (CACurrentMediaTime() - connectStart) * 1000)
+            DiagnosticsCollector.shared.recordRPC(
+                host: host, method: "ConnectDirect", durationMs: elapsedMs,
+                isError: err != nil, summary: err == nil ? "connected" : (err?.kind.rawValue ?? "failed")
+            )
+            let remotes = Remotes.shared
+            let phase = remotes.statuses[host]?.phase
+            guard phase != "disabled", phase != "stopped", remotes.connectRetries[host] == nil else {
+                if err == nil {
+                    Core.shared.disconnect(host)
+                }
+                return
+            }
+            if let err {
+                remotes.connectDirectFailed(host, err)
+            } else {
+                remotes.directAttentionErrors.removeValue(forKey: host)
+                remotes.connectFailures[host] = nil
+                remotes.connectRetries[host] = nil
+                if var st = remotes.statuses[host] {
+                    st.phase = "connected"
+                    st.message = nil
+                    remotes.statuses[host] = st
+                }
+                DiagnosticsCollector.shared.recordNetworkSample(
+                    host: host, transport: .direct, state: .connected, rttMs: elapsedMs
+                )
+                SessionManager.shared.remoteConnected(host)
+                remotes.updateOverlays(host)
+                remotes.syncCountdown()
+                RemoteHosts.shared.reload()
+                SessionManager.shared.refreshSidebars()
+                Notices.shared.refresh()
+            }
+        }
+    }
+
     func markConnected(_ host: HostId) {
         connectFailures[host] = nil
+        directAttentionErrors.removeValue(forKey: host)
+    }
+
+    func clearRetryState(_ host: HostId) {
+        connectRetries[host] = nil
+        connectFailures[host] = nil
+        directAttentionErrors.removeValue(forKey: host)
     }
 
     /// `host`'s connection dropped (the daemon went away or the tunnel did).
@@ -482,6 +617,7 @@ final class Remotes {
         DiagnosticsCollector.shared.recordNetworkSample(
             host: host, state: .reconnecting, incrementReconnect: true
         )
+        let isDirect = Core.shared.isDirectHost(host)
         SessionManager.shared.clipboardSpool.cancel(host: host)
         PendingPermissionStore.shared.evictHost(host)
         SessionManager.shared.resetRemoteLayoutState(for: host)
@@ -491,8 +627,87 @@ final class Remotes {
         updateOverlays(host)
         syncCountdown()
         SessionManager.shared.refreshSidebars()
-        // The tunnel may still look alive; have it checked and replaced now.
-        thurm_remote_kick(host, true)
+        if isDirect {
+            // Never clear NeedsAttention automatically after a drop; transient drops kick with restart = false.
+            if statuses[host]?.phase != "needs_attention" {
+                thurm_remote_kick(host, false)
+            }
+        } else {
+            // The tunnel may still look alive; have it checked and replaced now.
+            thurm_remote_kick(host, true)
+        }
+    }
+
+    /// Handles a failed `connectDirectAsync` attempt. Attention-class failures (`unknown_host_key`,
+    /// `host_key_changed`, `passphrase_required`, `auth_failed`, etc.) halt retry storms immediately;
+    /// transient network failures schedule bounded backoff and kick with `restart = false`.
+    func connectDirectFailed(
+        _ host: HostId,
+        _ err: DirectHostConnectError,
+        scheduleRetry: ((HostId, TimeInterval, Int) -> Void)? = nil
+    ) {
+        DiagnosticsCollector.shared.recordEvent(
+            direction: .event, host: host, kind: "ConnectDirectFailed",
+            isError: true, summary: err.kind.requiresAttention ? "needs_attention:\(err.kind.rawValue)" : "retry scheduled"
+        )
+        DiagnosticsCollector.shared.recordNetworkSample(
+            host: host,
+            transport: .direct,
+            state: err.kind.requiresAttention ? .disconnected : .reconnecting,
+            incrementReconnect: !err.kind.requiresAttention
+        )
+        SessionManager.shared.resetRemoteLayoutState(for: host)
+        Core.shared.disconnect(host)
+        HandoffCoordinator.shared.refreshFromSession()
+        SessionManager.shared.remotePortsUnknown(host)
+
+        if err.kind.requiresAttention {
+            directAttentionErrors[host] = err
+            connectRetries.removeValue(forKey: host)
+            connectFailures.removeValue(forKey: host)
+            if var s = statuses[host] {
+                s.phase = "needs_attention"
+                s.message = err.message
+                statuses[host] = s
+            } else {
+                statuses[host] = RemoteStatus(
+                    name: host,
+                    host: host,
+                    phase: "needs_attention",
+                    message: err.message,
+                    transport: "direct"
+                )
+            }
+            tlog("direct host \(host) needs attention (\(err.kind.rawValue)): \(err.message)")
+            updateOverlays(host)
+            syncCountdown()
+            RemoteHosts.shared.reload()
+            SessionManager.shared.refreshSidebars()
+            return
+        }
+
+        directAttentionErrors.removeValue(forKey: host)
+        let failures = (connectFailures[host] ?? 0) + 1
+        connectFailures[host] = failures
+        let delay = min(60, pow(2, Double(failures - 1)))
+        nextRetryToken += 1
+        let token = nextRetryToken
+        connectRetries[host] = token
+        tlog("connecting to direct host \(host): \(err.message); again in \(Int(delay)) s")
+        updateOverlays(host)
+        RemoteHosts.shared.reload()
+        SessionManager.shared.refreshSidebars()
+        if let scheduleRetry {
+            scheduleRetry(host, delay, token)
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+                MainActor.assumeIsolated {
+                    guard Remotes.shared.connectRetries[host] == token else { return }
+                    Remotes.shared.connectRetries[host] = nil
+                    thurm_remote_kick(host, false)
+                }
+            }
+        }
     }
 
     /// Connecting to `host`'s daemon through a tunnel that is up failed (or its panes could not
@@ -708,9 +923,9 @@ final class Remotes {
     /// Ends the modal session of `window`, once it is the one in front.
     private static func abortWhenFront(_ window: NSWindow) {
         // Answered or closed meanwhile: nothing to end.
-        guard window.isVisible, NSApp.modalWindow != nil else { return }
-        if NSApp.modalWindow === window {
-            NSApp.abortModal()
+        guard window.isVisible, NSApp?.modalWindow != nil else { return }
+        if NSApp?.modalWindow === window {
+            NSApp?.abortModal()
             return
         }
         let retry = Timer(timeInterval: 0.5, repeats: false) { _ in
@@ -917,6 +1132,30 @@ extension SessionManager {
         var layoutDone = false
     }
 
+    static let directCreatePaneTimeout: TimeInterval = 35
+
+    static func shouldShowGonePanesToast(gone: Int, isDirectHost: Bool, fetchedCount: Int) -> Bool {
+        gone > 0 && !(isDirectHost && fetchedCount == 0)
+    }
+
+    static func paletteEligibleDaemonHosts(
+        connectedRemotes: [HostId],
+        isDirect: (HostId) -> Bool
+    ) -> [HostId] {
+        connectedRemotes.filter { !isDirect($0) }
+    }
+
+    static func shouldShowForwardPortInPalette(
+        focusedHost: HostId,
+        connectedRemotes: [HostId],
+        isDirect: (HostId) -> Bool
+    ) -> Bool {
+        if focusedHost != localHost {
+            return !isDirect(focusedHost)
+        }
+        return connectedRemotes.contains { !isDirect($0) }
+    }
+
     /// `host` connected (again): its panes attach, its layout reconciles (splits, floating cards,
     /// tabs, workspaces), vanished panes close with a notice, truly orphaned panes open as new
     /// tabs in its workspace, and the current agent state shows (no missed notifications are replayed).
@@ -926,8 +1165,11 @@ extension SessionManager {
         Extensions.shared.connected(host: host)
         sendAppearance(to: host)
         resetRemoteLayoutState(for: host)
-        remoteLayoutStates[host] = RemoteLayoutSyncState(fetchInFlight: true)
-        let versioned = Core.shared.hasCapability(host, "layout-sync")
+        let isDirect = Core.shared.isDirectHost(host)
+        if !isDirect {
+            remoteLayoutStates[host] = RemoteLayoutSyncState(fetchInFlight: true)
+        }
+        let versioned = !isDirect && Core.shared.hasCapability(host, "layout-sync")
         let barrier = RemoteConnectBarrier()
 
         let maybeFinish: @MainActor () -> Void = { [weak self] in
@@ -948,7 +1190,7 @@ extension SessionManager {
             Remotes.shared.markConnected(host)
             TodoStore.shared.syncAll(host: host)
             let fetched = list.compactMap { PaneInfo(json: $0, host: host) }
-            let remoteLayout = self.parseRemoteLayoutResponse(barrier.layoutResp, versioned: versioned)
+            let remoteLayout = isDirect ? nil : self.parseRemoteLayoutResponse(barrier.layoutResp, versioned: versioned)
             self.finishRemoteConnected(host, epoch: epoch, fetched: fetched, remoteLayout: remoteLayout)
         }
 
@@ -967,6 +1209,10 @@ extension SessionManager {
             barrier.panesResp = resp
             barrier.panesDone = true
             maybeFinish()
+        }
+        if isDirect {
+            barrier.layoutDone = true
+            return
         }
         let layoutMethod = versioned ? "GetLayoutVersioned" : "GetLayout"
         let layoutStart = CACurrentMediaTime()
@@ -1024,10 +1270,12 @@ extension SessionManager {
         let infos = fetched.filter { !isClosed($0) }
         // Its forwards learn which panes it has: a host back with no pane sends no port list,
         // and a forward listed before would otherwise never close on its own.
-        let paneNumbers = infos.map { NSNumber(value: $0.id) }
-        let hostPanesJSON = JSON.encode(["op": "host_panes", "host": host, "panes": paneNumbers])
-        DispatchQueue.global(qos: .utility).async {
-            _ = Core.shared.remoteCallRaw(hostPanesJSON)
+        if !Core.shared.isDirectHost(host) {
+            let paneNumbers = infos.map { NSNumber(value: $0.id) }
+            let hostPanesJSON = JSON.encode(["op": "host_panes", "host": host, "panes": paneNumbers])
+            DispatchQueue.global(qos: .utility).async {
+                _ = Core.shared.remoteCallRaw(hostPanesJSON)
+            }
         }
         let listed = Set(infos.map(\.key))
         for key in panes.keys where key.host == host && !listed.contains(key) {
@@ -1091,7 +1339,11 @@ extension SessionManager {
                 jsonString(p["name"]).map { AgentPreset(name: $0, command: (p["command"] as? [String]) ?? []) }
             }
         }
-        if gone > 0 {
+        if Self.shouldShowGonePanesToast(
+            gone: gone,
+            isDirectHost: Core.shared.isDirectHost(host),
+            fetchedCount: fetched.count
+        ) {
             currentController?.content.focusedView?.showToast(
                 "\(gone) \(gone == 1 ? "pane" : "panes") on \(host) ended while it was away", duration: 5)
         }
@@ -1137,7 +1389,8 @@ extension SessionManager {
         let size = currentController.map { gridSize(forPoints: $0.content.bounds.size) }
             ?? (cols: config.columns, rows: config.rows)
         let payload = createPanePayload(cols: size.cols, rows: size.rows, inheritFrom: nil, host: host)
-        Core.shared.requestAsync(object: payload, host: host, timeout: Core.mainThreadTimeout) { [weak self] resp in
+        let timeout = Core.shared.isDirectHost(host) ? SessionManager.directCreatePaneTimeout : Core.mainThreadTimeout
+        Core.shared.requestAsync(object: payload, host: host, timeout: timeout) { [weak self] resp in
             guard let self, self.isCurrentConnection(host, epoch: epoch),
                   let v = JSON.variant(resp), v.name == "PaneCreated",
                   let body = v.payload as? [String: Any], let id = jsonUInt64(body["pane"])
@@ -1301,7 +1554,10 @@ extension SessionManager {
         var items: [CommandPalette.Item] = []
         let c = currentController
         if let c, !c.isQuick, c.host == localHost, let root = panes[c.focusedPane]?.git?.root {
-            for host in Core.shared.connectedRemotes {
+            for host in Self.paletteEligibleDaemonHosts(
+                connectedRemotes: Core.shared.connectedRemotes,
+                isDirect: { Core.shared.isDirectHost($0) }
+            ) {
                 items.append(CommandPalette.Item(title: "Hand Off to \(host)…",
                                                  detail: (root as NSString).lastPathComponent) {
                     SessionManager.shared.showHandoffPicker(host: host, repo: root)
@@ -1316,10 +1572,17 @@ extension SessionManager {
         }
         for host in config.remoteNames where !Core.shared.isConnected(host) {
             items.append(CommandPalette.Item(title: "Reconnect to \(host)", detail: Remotes.shared.phaseLabel(host)) {
+                Remotes.shared.clearRetryState(host)
                 thurm_remote_kick(host, true)
             })
         }
-        if forwardHost != .none {
+        let focusedHost = c?.focusedPane.host ?? currentHost
+        if forwardHost != .none,
+           Self.shouldShowForwardPortInPalette(
+               focusedHost: focusedHost,
+               connectedRemotes: Core.shared.connectedRemotes,
+               isDirect: { Core.shared.isDirectHost($0) }
+           ) {
             items.append(CommandPalette.Item(title: "Forward Port…", detail: "open a remote host's port on this Mac") {
                 SessionManager.shared.showForwardPortPicker()
             })
@@ -1518,6 +1781,7 @@ extension SessionManager {
 
     /// Installs this build on `host` and upgrades its daemon in place, asking first.
     func installOnRemote(_ host: HostId) {
+        guard !Core.shared.isDirectHost(host) else { return }
         let bins: Any = Core.helpersPath ?? NSNull()
         let requestJSON = JSON.encode(["op": "plan", "name": host, "bins": bins])
         DispatchQueue.global(qos: .userInitiated).async {
@@ -1667,6 +1931,11 @@ final class RemoteHosts: ObservableObject {
 
     /// Runs `doctor` for `host` again (after a fix, an install, Check Again).
     func recheck(_ host: HostId) {
+        guard !Core.shared.isDirectHost(host) else {
+            checking.remove(host)
+            recheckAfter.remove(host)
+            return
+        }
         guard !checking.contains(host) else {
             // The config changed under a check: its answer may be for the old target.
             recheckAfter.insert(host)
@@ -1692,6 +1961,7 @@ final class RemoteHosts: ObservableObject {
     }
 
     func runFix(_ host: HostId, id: String, title: String, confirm: String?, terminal: String?) {
+        guard !Core.shared.isDirectHost(host) else { return }
         // Installing and the daemon go through the install flow (it asks how, and about panes).
         if id == "thurm" || id == "daemon" {
             SessionManager.shared.installOnRemote(host)
@@ -1735,6 +2005,7 @@ final class RemoteHosts: ObservableObject {
     /// Runs `script` on `host` in a tab of this Mac (`ssh -t`): for what needs you there, a
     /// sudo password or a sign-in.
     func runInTab(_ host: HostId, script: String, title: String) {
+        guard !Core.shared.isDirectHost(host) else { return }
         let requestJSON = JSON.encode(["op": "terminal_argv", "name": host, "script": script])
         DispatchQueue.global(qos: .userInitiated).async {
             let responseJSON = Core.shared.remoteCallRaw(requestJSON)
@@ -1759,7 +2030,46 @@ final class RemoteHosts: ObservableObject {
     }
 
     func retry(_ host: HostId) {
+        Remotes.shared.clearRetryState(host)
         thurm_remote_kick(host, true)
+    }
+
+    /// Adds a `mode = "direct"` SSH/Mosh host without running `thurmd` probe or ControlMaster.
+    func addDirect(
+        name: String,
+        address: String,
+        transport: DirectHostTransport,
+        user: String?,
+        identityFile: String?,
+        moshServer: String?,
+        moshPorts: String?,
+        wireguard: String?,
+        hostKeys: [String],
+        done: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        var call: [String: Any] = [
+            "op": "add_direct",
+            "name": name,
+            "address": address,
+            "transport": transport.rawValue,
+            "host_keys": hostKeys,
+        ]
+        if let user, !user.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            call["user"] = user.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let identityFile, !identityFile.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            call["identity_file"] = identityFile.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let moshServer, !moshServer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            call["mosh_server"] = moshServer.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let moshPorts, !moshPorts.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            call["mosh_ports"] = moshPorts.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let wireguard, !wireguard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            call["wireguard"] = wireguard.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        edit(call, done: done)
     }
 
     // MARK: Hosts in the config
@@ -1803,14 +2113,20 @@ final class RemoteHosts: ObservableObject {
         }
     }
 
-    /// Sets `key` (`host`, `enabled`, `clipboard_read`, `forward_links`, `tailnet`, `icon` or
-    /// `wireguard`) of `host`.
+    /// Sets `key` (`host`, `enabled`, `clipboard_read`, `forward_links`, `tailnet`, `icon`,
+    /// `wireguard`, or direct fields `transport`, `user`, `identity_file`, `mosh_server`,
+    /// `mosh_ports`, `host_keys`) of `host`.
     func set(_ host: HostId, _ key: String, _ value: Any,
              done: @escaping @MainActor @Sendable (String?) -> Void = { _ in }) {
         edit(["op": "set", "name": host, "key": key, "value": value]) { error in
-            if error == nil, key == "host" || key == "wireguard" {
-                self.reports[host] = nil
-                self.recheck(host)
+            if error == nil {
+                if ["host", "wireguard", "transport", "user", "identity_file", "mosh_server", "mosh_ports", "host_keys"].contains(key) {
+                    Remotes.shared.clearRetryState(host)
+                }
+                if key == "host" || key == "wireguard" {
+                    self.reports[host] = nil
+                    self.recheck(host)
+                }
             }
             done(error)
         }

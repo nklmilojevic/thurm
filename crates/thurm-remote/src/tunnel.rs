@@ -78,6 +78,7 @@ pub enum Transport {
     Tailnet,
     #[serde(rename = "wireguard")]
     WireGuard,
+    Direct,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -125,6 +126,13 @@ pub struct Status {
 
 impl Status {
     fn new(remote: &RemoteConfig) -> Status {
+        let socket = if remote.mode == thurm_config::RemoteMode::Direct {
+            String::new()
+        } else {
+            thurm_config::remote_socket_path(&remote.name)
+                .display()
+                .to_string()
+        };
         Status {
             name: remote.name.clone(),
             host: remote.host.clone(),
@@ -134,9 +142,7 @@ impl Status {
                 Phase::Disabled
             },
             message: None,
-            socket: thurm_config::remote_socket_path(&remote.name)
-                .display()
-                .to_string(),
+            socket,
             retry_at: None,
             since: now_secs(),
             remote_build: None,
@@ -154,6 +160,32 @@ impl Status {
         }
     }
 
+    /// Constructs a `Status` snapshot for a `mode = "direct"` host (`Transport::Direct`, no
+    /// local daemon socket).
+    pub fn new_direct(remote: &RemoteConfig, phase: Phase, message: Option<String>) -> Status {
+        Status {
+            name: remote.name.clone(),
+            host: remote.host.clone(),
+            phase,
+            message,
+            socket: String::new(),
+            retry_at: None,
+            since: now_secs(),
+            remote_build: None,
+            remote_protocol: None,
+            upgrade_available: false,
+            os: None,
+            arch: None,
+            linger: None,
+            owner_pid: std::process::id(),
+            tunnel_pid: None,
+            settings: 0,
+            transport: Transport::Direct,
+            via: None,
+            daemon_id: None,
+        }
+    }
+
     /// Reads `name`'s state file, when a live process owns it.
     pub fn read(name: &str) -> Option<Status> {
         let text = std::fs::read_to_string(thurm_config::remote_state_path(name)).ok()?;
@@ -164,7 +196,9 @@ impl Status {
 }
 
 fn transport_of(remote: &RemoteConfig) -> Transport {
-    if remote.wireguard.is_some() {
+    if remote.mode == thurm_config::RemoteMode::Direct {
+        Transport::Direct
+    } else if remote.wireguard.is_some() {
         Transport::WireGuard
     } else if remote.tailnet.is_some() {
         Transport::Tailnet
@@ -1778,6 +1812,9 @@ fn reap_stale_tunnel(name: &str) {
         return;
     };
     let alive = |pid: u32| unsafe { libc::kill(pid as libc::pid_t, 0) } == 0;
+    if old.transport == Transport::Direct || old.socket.is_empty() {
+        return;
+    }
     let Some(pid) = old.tunnel_pid else { return };
     if old.owner_pid == std::process::id() || alive(old.owner_pid) || !alive(pid) {
         return;
@@ -1801,14 +1838,23 @@ fn is_stale_tunnel(args: &str, socket: &str) -> bool {
         && args.contains(&format!("-L {socket}:"))
 }
 
-fn write_state_file(s: &Status) {
+/// Atomically persists `<state_dir>/<name>.state` for `s`.
+pub fn write_state_file(s: &Status) {
     let path = thurm_config::remote_state_path(&s.name);
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
     if let Ok(json) = serde_json::to_string(s) {
         let tmp = path.with_extension(format!("state.tmp{}", std::process::id()));
         if std::fs::write(&tmp, json).is_ok() {
             let _ = std::fs::rename(&tmp, &path);
         }
     }
+}
+
+/// Removes `<state_dir>/<name>.state` if present.
+pub fn remove_state_file(name: &str) {
+    let _ = std::fs::remove_file(thurm_config::remote_state_path(name));
 }
 
 #[cfg(test)]
@@ -1826,14 +1872,8 @@ mod tests {
         let remote = |host: &str| RemoteConfig {
             name: "flip".into(),
             host: host.into(),
-            socket: None,
             enabled: false,
-            clipboard_read: Default::default(),
-            tailnet: None,
-            forward_links: true,
-            daemon_id: None,
-            icon: None,
-            wireguard: None,
+            ..Default::default()
         };
         let sup = Supervisor::start(
             remote("me@one"),
@@ -1877,14 +1917,9 @@ mod tests {
         let remote = |host: &str, clipboard_read: ClipboardRead| RemoteConfig {
             name: "moved".into(),
             host: host.into(),
-            socket: None,
             enabled: false,
             clipboard_read,
-            tailnet: None,
-            forward_links: true,
-            daemon_id: None,
-            icon: None,
-            wireguard: None,
+            ..Default::default()
         };
         let sup = Supervisor::start(
             remote("me@one", ClipboardRead::Ask),
@@ -1987,14 +2022,7 @@ mod tests {
         let r = RemoteConfig {
             name: "devbox".into(),
             host: "devbox".into(),
-            socket: None,
-            enabled: true,
-            clipboard_read: Default::default(),
-            tailnet: None,
-            forward_links: true,
-            daemon_id: None,
-            icon: None,
-            wireguard: None,
+            ..Default::default()
         };
         let s = Status::new(&r);
         let json = serde_json::to_string(&s).unwrap();
@@ -2008,14 +2036,8 @@ mod tests {
         let disabled_remote = |name: &str| RemoteConfig {
             name: name.into(),
             host: "me@nowhere".into(),
-            socket: None,
             enabled: false,
-            clipboard_read: Default::default(),
-            tailnet: None,
-            forward_links: true,
-            daemon_id: None,
-            icon: None,
-            wireguard: None,
+            ..Default::default()
         };
 
         let (done_tx, done_rx) = std::sync::mpsc::channel();
@@ -2318,14 +2340,7 @@ mod tests {
         let remote = RemoteConfig {
             name: "await-test".into(),
             host: "me@nowhere".into(),
-            socket: None,
-            enabled: true,
-            clipboard_read: Default::default(),
-            tailnet: None,
-            forward_links: true,
-            daemon_id: None,
-            icon: None,
-            wireguard: None,
+            ..Default::default()
         };
         let inner = Inner {
             remote: Mutex::new(remote),
@@ -2334,14 +2349,7 @@ mod tests {
             status: Mutex::new(Status::new(&RemoteConfig {
                 name: "await-test".into(),
                 host: "me@nowhere".into(),
-                socket: None,
-                enabled: true,
-                clipboard_read: Default::default(),
-                tailnet: None,
-                forward_links: true,
-                daemon_id: None,
-                icon: None,
-                wireguard: None,
+                ..Default::default()
             })),
             wake: Mutex::new(None),
             reconfigured: AtomicBool::new(false),
@@ -2443,5 +2451,24 @@ mod tests {
             "{err:?}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_status_uses_direct_transport_and_empty_socket() {
+        let r = RemoteConfig {
+            name: "directbox".into(),
+            host: "me@directbox".into(),
+            mode: thurm_config::RemoteMode::Direct,
+            forward_links: false,
+            ..Default::default()
+        };
+        let s = Status::new_direct(&r, Phase::Connected, Some("direct · mosh".into()));
+        assert_eq!(s.transport, Transport::Direct);
+        assert!(s.socket.is_empty());
+        assert_eq!(s.phase, Phase::Connected);
+        assert_eq!(s.message.as_deref(), Some("direct · mosh"));
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains(r#""transport":"direct""#), "{json}");
+        assert_eq!(serde_json::from_str::<Status>(&json).unwrap(), s);
     }
 }

@@ -264,9 +264,22 @@ private struct HostRow: View {
                             .fill(theme.controlFill)
                     )
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(host.name)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(theme.primaryText)
+                    HStack(spacing: 6) {
+                        Text(host.name)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(theme.primaryText)
+                        if host.isDirect {
+                            Text(host.directBadgeLabel)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(theme.infoOnSoft)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(theme.infoSoft)
+                                )
+                        }
+                    }
                     let subtitle = host.target.isEmpty ? (host.tailnet ?? "") : host.target
                     if !subtitle.isEmpty {
                         Text(subtitle)
@@ -344,15 +357,29 @@ private struct HostDetails: View {
     @Environment(\.settingsTheme) private var theme
     @State private var target = ""
     @State private var tailnet = ""
+    @State private var directUser = ""
+    @State private var identityFile = ""
+    @State private var moshServer = ""
+    @State private var moshPorts = ""
     @State private var failure: String?
     @State private var confirmingRemove = false
+    @State private var showPassphrasePrompt = false
+    @State private var passphraseInput = ""
+    @State private var probingHostKey = false
+    @State private var reverifyProbe: DirectHostProbeInfo?
     @FocusState private var targetFocused: Bool
     @FocusState private var tailnetFocused: Bool
+    @FocusState private var userFocused: Bool
+    @FocusState private var identityFocused: Bool
+    @FocusState private var moshServerFocused: Bool
+    @FocusState private var moshPortsFocused: Bool
 
     private var host: RemoteHostEntry? {
         RemoteHostEntry.entries(store.setting("remote")?.value).first { $0.name == name }
     }
     private var status: RemoteStatus? { Remotes.shared.statuses[name] }
+    private var attentionError: DirectHostConnectError? { Remotes.shared.attentionError(for: name) }
+    private var isDirect: Bool { host?.isDirect == true || status?.transport == "direct" }
     private var wireguardProfileNames: [String] {
         var names = (store.doc?.wireguardProfiles ?? []).map(\.name)
         if let active = host?.wireguard, !active.isEmpty, !names.contains(active) {
@@ -370,9 +397,22 @@ private struct HostDetails: View {
                     .foregroundStyle(theme.secondaryText)
                     .frame(width: 26)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(name)
-                        .font(.title2.weight(.semibold))
-                        .foregroundStyle(theme.primaryText)
+                    HStack(spacing: 8) {
+                        Text(name)
+                            .font(.title2.weight(.semibold))
+                            .foregroundStyle(theme.primaryText)
+                        if let host, host.isDirect {
+                            Text(host.directBadgeLabel)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(theme.infoOnSoft)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 2)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(theme.infoSoft)
+                                )
+                        }
+                    }
                     Text(RemoteHostState.label(name, busy: remotes.busy[name]))
                         .foregroundStyle(theme.secondaryText)
                 }
@@ -384,12 +424,10 @@ private struct HostDetails: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     if let message = status?.message, !message.isEmpty {
-                        SettingsCard(padding: 12) {
-                            Text(message)
-                                .font(.callout)
-                                .foregroundStyle(theme.primaryText)
-                                .textSelection(.enabled)
-                        }
+                        attentionBanner(message: message)
+                    }
+                    if let reverifyProbe {
+                        reverifyCard(reverifyProbe)
                     }
                     if let host {
                         detailSection("Icon") {
@@ -410,58 +448,107 @@ private struct HostDetails: View {
                                 }
                                 ThemedHairline()
                                 detailRow("SSH target") {
-                                    TextField(
-                                        "",
+                                    detailInput(
                                         text: $target,
-                                        prompt: Text(host.tailnet == nil ? "me@devbox" : "None (to install and check)")
-                                            .foregroundColor(theme.tertiaryText)
+                                        prompt: host.tailnet == nil ? "me@devbox" : "None (to install and check)",
+                                        focused: $targetFocused,
+                                        onCommit: saveTarget
                                     )
-                                    .textFieldStyle(.plain)
-                                    .foregroundStyle(theme.primaryText)
-                                    .padding(.horizontal, 9)
-                                    .padding(.vertical, 5)
-                                    .frame(width: 260)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                            .fill(theme.inputBackground)
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                            .strokeBorder(targetFocused ? theme.accent : theme.inputBorder, lineWidth: targetFocused ? 1.5 : 1)
-                                    )
-                                    .focused($targetFocused)
-                                    .onSubmit(saveTarget)
-                                    .onChange(of: targetFocused) { _, focused in
-                                        if !focused { saveTarget() }
-                                    }
                                 }
-                                if host.tailnet != nil {
+                                if host.isDirect {
+                                    ThemedHairline()
+                                    detailRow("Transport") {
+                                        ThemedPopupPicker(title: host.effectiveTransport.pickerLabel) {
+                                            Picker("", selection: Binding(
+                                                get: { host.effectiveTransport },
+                                                set: { next in updateDirectTransport(next, host: host) }
+                                            )) {
+                                                ForEach(DirectHostTransport.allCases, id: \.self) { t in
+                                                    Text(t.pickerLabel).tag(t)
+                                                }
+                                            }
+                                            .pickerStyle(.inline)
+                                            .labelsHidden()
+                                        }
+                                        .help("Mosh uses SSH to bootstrap and switches to UDP; SSH only skips Mosh.")
+                                    }
+                                    ThemedHairline()
+                                    detailRow("User") {
+                                        detailInput(
+                                            text: $directUser,
+                                            prompt: "From SSH config",
+                                            focused: $userFocused,
+                                            onCommit: saveDirectUser
+                                        )
+                                    }
+                                    ThemedHairline()
+                                    detailRow("Identity file") {
+                                        detailInput(
+                                            text: $identityFile,
+                                            prompt: "~/.ssh/id_ed25519 (optional)",
+                                            focused: $identityFocused,
+                                            onCommit: saveIdentityFile
+                                        )
+                                    }
+                                    if host.effectiveTransport != .ssh {
+                                        ThemedHairline()
+                                        detailRow("Mosh server") {
+                                            detailInput(
+                                                text: $moshServer,
+                                                prompt: "mosh-server (optional)",
+                                                focused: $moshServerFocused,
+                                                onCommit: saveMoshServer
+                                            )
+                                        }
+                                        ThemedHairline()
+                                        detailRow("Mosh ports") {
+                                            detailInput(
+                                                text: $moshPorts,
+                                                prompt: "60000:61000 (optional)",
+                                                focused: $moshPortsFocused,
+                                                onCommit: saveMoshPorts
+                                            )
+                                        }
+                                    }
+                                    ThemedHairline()
+                                    detailRow("WireGuard tunnel") {
+                                        wireGuardPicker(for: host)
+                                    }
+                                    ThemedHairline()
+                                    detailRow("Host keys") {
+                                        HStack(spacing: 8) {
+                                            if host.hostKeys.isEmpty {
+                                                Text("From known_hosts")
+                                                    .font(.callout)
+                                                    .foregroundStyle(theme.secondaryText)
+                                            } else {
+                                                Text("\(host.hostKeys.count) pinned")
+                                                    .font(.callout)
+                                                    .foregroundStyle(theme.primaryText)
+                                                    .help(host.hostKeys.joined(separator: "\n"))
+                                            }
+                                            Button(probingHostKey ? "Probing\u{2026}" : "Re-verify\u{2026}") {
+                                                reverifyHostKey(host: host)
+                                            }
+                                            .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                                            .disabled(probingHostKey)
+                                            if !host.hostKeys.isEmpty {
+                                                Button("Clear") {
+                                                    save("host_keys", [String]())
+                                                }
+                                                .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                                            }
+                                        }
+                                    }
+                                } else if host.tailnet != nil {
                                     ThemedHairline()
                                     detailRow("Tailscale address") {
-                                        TextField(
-                                            "",
+                                        detailInput(
                                             text: $tailnet,
-                                            prompt: Text("wss://bastion.tail1234.ts.net")
-                                                .foregroundColor(theme.tertiaryText)
+                                            prompt: "wss://bastion.tail1234.ts.net",
+                                            focused: $tailnetFocused,
+                                            onCommit: saveTailnet
                                         )
-                                        .textFieldStyle(.plain)
-                                        .foregroundStyle(theme.primaryText)
-                                        .padding(.horizontal, 9)
-                                        .padding(.vertical, 5)
-                                        .frame(width: 260)
-                                        .background(
-                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                                .fill(theme.inputBackground)
-                                        )
-                                        .overlay(
-                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                                                .strokeBorder(tailnetFocused ? theme.accent : theme.inputBorder, lineWidth: tailnetFocused ? 1.5 : 1)
-                                        )
-                                        .focused($tailnetFocused)
-                                        .onSubmit(saveTailnet)
-                                        .onChange(of: tailnetFocused) { _, focused in
-                                            if !focused { saveTailnet() }
-                                        }
                                     }
                                     ThemedHairline()
                                     detailRow("Over") {
@@ -471,34 +558,7 @@ private struct HostDetails: View {
                                 } else {
                                     ThemedHairline()
                                     detailRow("WireGuard tunnel") {
-                                        let profiles = wireguardProfileNames
-                                        ThemedPopupPicker(
-                                            title: host.wireguard ?? "None",
-                                            isMuted: host.wireguard == nil
-                                        ) {
-                                            Picker("", selection: Binding(
-                                                get: { host.wireguard ?? "" },
-                                                set: { selected in
-                                                    if selected != (host.wireguard ?? "") {
-                                                        save("wireguard", selected)
-                                                    }
-                                                }
-                                            )) {
-                                                Text("None").tag("")
-                                                if !profiles.isEmpty {
-                                                    Divider()
-                                                    ForEach(profiles, id: \.self) { wgName in
-                                                        Text(wgName).tag(wgName)
-                                                    }
-                                                }
-                                            }
-                                            .pickerStyle(.inline)
-                                            .labelsHidden()
-                                        }
-                                        .disabled(profiles.isEmpty && host.wireguard == nil)
-                                        .help(profiles.isEmpty && host.wireguard == nil
-                                            ? "Add a tunnel in Settings › Remotes › WireGuard to route SSH over WireGuard."
-                                            : "Route SSH connections to this host through a configured WireGuard tunnel.")
+                                        wireGuardPicker(for: host)
                                     }
                                     if host.wireguard != nil || status?.transport == "wireguard" {
                                         ThemedHairline()
@@ -524,94 +584,98 @@ private struct HostDetails: View {
                                     }
                                     .help("Whether programs on this host may read this Mac's clipboard (OSC 52).")
                                 }
-                                ThemedHairline()
-                                detailRow("Open localhost links through a forward") {
-                                    Toggle("", isOn: Binding(
-                                        get: { host.forwardLinks },
-                                        set: { save("forward_links", $0) }
-                                    ))
-                                    .labelsHidden()
-                                    .toggleStyle(.switch)
-                                    .help("Cmd-click on a localhost link in this host's panes opens that port of the host "
-                                        + "on this Mac. Off: it opens this Mac's own port.")
+                                if !host.isDirect {
+                                    ThemedHairline()
+                                    detailRow("Open localhost links through a forward") {
+                                        Toggle("", isOn: Binding(
+                                            get: { host.forwardLinks },
+                                            set: { save("forward_links", $0) }
+                                        ))
+                                        .labelsHidden()
+                                        .toggleStyle(.switch)
+                                        .help("Cmd-click on a localhost link in this host's panes opens that port of the host "
+                                            + "on this Mac. Off: it opens this Mac's own port.")
+                                    }
                                 }
                             }
                         }
                     }
-                    detailSection("Forwards") {
-                        let open = Remotes.shared.forwards.filter { $0.host == name }
-                        SettingsCard {
-                            if open.isEmpty {
-                                Text("None. Cmd-click a localhost link in a pane of \(name), or use Forward Port\u{2026}.")
-                                    .foregroundStyle(theme.secondaryText)
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 11)
-                            } else {
-                                ForEach(Array(open.enumerated()), id: \.element.id) { idx, f in
-                                    if idx > 0 { ThemedHairline() }
-                                    HStack(spacing: 10) {
-                                        VStack(alignment: .leading, spacing: 2) {
-                                            Text(ForwardText.toast(host: name, remotePort: f.remotePort, localPort: f.localPort))
+                    if !isDirect {
+                        detailSection("Forwards") {
+                            let open = Remotes.shared.forwards.filter { $0.host == name }
+                            SettingsCard {
+                                if open.isEmpty {
+                                    Text("None. Cmd-click a localhost link in a pane of \(name), or use Forward Port\u{2026}.")
+                                        .foregroundStyle(theme.secondaryText)
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 11)
+                                } else {
+                                    ForEach(Array(open.enumerated()), id: \.element.id) { idx, f in
+                                        if idx > 0 { ThemedHairline() }
+                                        HStack(spacing: 10) {
+                                            VStack(alignment: .leading, spacing: 2) {
+                                                Text(ForwardText.toast(host: name, remotePort: f.remotePort, localPort: f.localPort))
+                                                    .font(.system(.body, design: .monospaced))
+                                                    .foregroundStyle(theme.primaryText)
+                                                if let carried = ForwardText.connections(f.connections) {
+                                                    Text(carried)
+                                                        .font(.caption)
+                                                        .foregroundStyle(theme.secondaryText)
+                                                }
+                                            }
+                                            Spacer(minLength: 8)
+                                            Button("Open") { SessionManager.openForwardLink(f) }
+                                                .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                                                .help(f.url)
+                                            Button("Copy Link") { SessionManager.copyForwardLink(f) }
+                                                .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                                            Button("Close") {
+                                                SessionManager.closeForward(f.id)
+                                            }
+                                            .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                                        }
+                                        .padding(.horizontal, 14)
+                                        .padding(.vertical, 10)
+                                    }
+                                }
+                            }
+                        }
+                        if let status, status.remoteBuild != nil || status.os != nil {
+                            detailSection("Host") {
+                                SettingsCard {
+                                    if let build = status.remoteBuild {
+                                        detailRow("Build") {
+                                            Text(build)
                                                 .font(.system(.body, design: .monospaced))
                                                 .foregroundStyle(theme.primaryText)
-                                            if let carried = ForwardText.connections(f.connections) {
-                                                Text(carried)
-                                                    .font(.caption)
-                                                    .foregroundStyle(theme.secondaryText)
-                                            }
+                                                .textSelection(.enabled)
                                         }
-                                        Spacer(minLength: 8)
-                                        Button("Open") { SessionManager.openForwardLink(f) }
-                                            .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
-                                            .help(f.url)
-                                        Button("Copy Link") { SessionManager.copyForwardLink(f) }
-                                            .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
-                                        Button("Close") {
-                                            SessionManager.closeForward(f.id)
+                                    }
+                                    if let os = status.os {
+                                        if status.remoteBuild != nil { ThemedHairline() }
+                                        detailRow("Platform") {
+                                            Text([os, status.arch].compactMap { $0 }.joined(separator: " "))
+                                                .foregroundStyle(theme.secondaryText)
                                         }
-                                        .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
-                                    }
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 10)
-                                }
-                            }
-                        }
-                    }
-                    if let status, status.remoteBuild != nil || status.os != nil {
-                        detailSection("Host") {
-                            SettingsCard {
-                                if let build = status.remoteBuild {
-                                    detailRow("Build") {
-                                        Text(build)
-                                            .font(.system(.body, design: .monospaced))
-                                            .foregroundStyle(theme.primaryText)
-                                            .textSelection(.enabled)
-                                    }
-                                }
-                                if let os = status.os {
-                                    if status.remoteBuild != nil { ThemedHairline() }
-                                    detailRow("Platform") {
-                                        Text([os, status.arch].compactMap { $0 }.joined(separator: " "))
-                                            .foregroundStyle(theme.secondaryText)
                                     }
                                 }
                             }
                         }
-                    }
-                    VStack(alignment: .leading, spacing: 6) {
-                        HStack {
-                            Text("Checks")
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(theme.primaryText)
-                            Spacer()
-                            if remotes.checking.contains(name) {
-                                ProgressView()
-                                    .controlSize(.small)
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack {
+                                Text("Checks")
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundStyle(theme.primaryText)
+                                Spacer()
+                                if remotes.checking.contains(name) {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                }
                             }
-                        }
-                        .padding(.leading, 4)
-                        SettingsCard(padding: 12) {
-                            checks
+                            .padding(.leading, 4)
+                            SettingsCard(padding: 12) {
+                                checks
+                            }
                         }
                     }
                 }
@@ -627,9 +691,11 @@ private struct HostDetails: View {
                 Button("Reconnect") { remotes.retry(name) }
                     .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
                     .disabled(remotes.busy[name] != nil)
-                Button("Check Again") { remotes.recheck(name) }
-                    .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
-                    .disabled(remotes.checking.contains(name) || remotes.fixing[name] != nil)
+                if !isDirect {
+                    Button("Check Again") { remotes.recheck(name) }
+                        .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                        .disabled(remotes.checking.contains(name) || remotes.fixing[name] != nil)
+                }
                 Button("Done") { remotes.sheet = nil }
                     .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
                     .keyboardShortcut(.defaultAction)
@@ -637,20 +703,18 @@ private struct HostDetails: View {
             .padding(16)
         }
         .background(theme.windowBackground)
-        .frame(width: 620, height: 640)
-        .onAppear {
-            target = host?.target ?? ""
-            tailnet = host?.tailnet ?? ""
-        }
-        .onChange(of: host?.target) { _, new in target = new ?? "" }
-        .onChange(of: host?.tailnet) { _, new in tailnet = new ?? "" }
+        .frame(width: 620, height: isDirect ? 560 : 640)
+        .onAppear { syncFields() }
+        .onChange(of: host) { _, _ in syncFields() }
         .alert("Remove \(name)?", isPresented: $confirmingRemove) {
             Button("Remove", role: .destructive) {
                 remotes.remove(name) { failure = $0 }
             }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("Thurm stops connecting to it. Its daemon and panes keep running there.")
+            Text(isDirect
+                ? "Thurm stops connecting to it. Any active direct shells on \(name) will close."
+                : "Thurm stops connecting to it. Its daemon and panes keep running there.")
         }
         .alert("The host was not changed", isPresented: Binding(
             get: { failure != nil },
@@ -660,6 +724,284 @@ private struct HostDetails: View {
         } message: {
             Text(failure ?? "")
         }
+    }
+
+    @ViewBuilder
+    private func attentionBanner(message: String) -> some View {
+        SettingsCard(padding: 12) {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(alignment: .top, spacing: 8) {
+                    if status?.phase == "needs_attention" {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(theme.warningOnSoft)
+                    }
+                    Text(message)
+                        .font(.callout)
+                        .foregroundStyle(theme.primaryText)
+                        .textSelection(.enabled)
+                }
+                if isDirect, status?.phase == "needs_attention" {
+                    if attentionError?.kind.isPassphraseError == true {
+                        if showPassphrasePrompt {
+                            VStack(alignment: .leading, spacing: 8) {
+                                HStack(spacing: 8) {
+                                    SecureField("Private key passphrase", text: $passphraseInput)
+                                        .textFieldStyle(.plain)
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 5)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                .fill(theme.inputBackground)
+                                        )
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                                .strokeBorder(theme.inputBorder, lineWidth: 1)
+                                        )
+                                        .onSubmit(submitPassphrase)
+                                    Button("Connect", action: submitPassphrase)
+                                        .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
+                                        .disabled(passphraseInput.isEmpty)
+                                    Button("Cancel") {
+                                        passphraseInput = ""
+                                        showPassphrasePrompt = false
+                                    }
+                                    .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                                }
+                                Text("Held in memory only for this attempt. Run ssh-add to allow automatic reconnects.")
+                                    .font(.caption)
+                                    .foregroundStyle(theme.secondaryText)
+                            }
+                        } else {
+                            Button("Enter Passphrase & Reconnect") {
+                                showPassphrasePrompt = true
+                            }
+                            .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
+                        }
+                    } else if attentionError?.kind.isHostKeyError == true, let host {
+                        Button(probingHostKey ? "Probing Host Key\u{2026}" : "Re-verify Host Key") {
+                            reverifyHostKey(host: host)
+                        }
+                        .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
+                        .disabled(probingHostKey)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func reverifyCard(_ info: DirectHostProbeInfo) -> some View {
+        SettingsCard(padding: 12) {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(info.status == .mismatch ? "Host Key Changed" : "Verify Host Key")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(info.status == .mismatch ? theme.warningOnSoft : theme.primaryText)
+                Text("\(info.host):\(info.port) presented \(info.algorithm):")
+                    .font(.caption)
+                    .foregroundStyle(theme.secondaryText)
+                Text(info.fingerprint)
+                    .font(.system(.caption, design: .monospaced))
+                    .foregroundStyle(theme.primaryText)
+                    .textSelection(.enabled)
+                HStack(spacing: 8) {
+                    Button("Trust Fingerprint & Reconnect") {
+                        let fp = info.fingerprint
+                        reverifyProbe = nil
+                        remotes.set(name, "host_keys", [fp]) { err in
+                            if let err {
+                                failure = err
+                            } else {
+                                remotes.retry(name)
+                            }
+                        }
+                    }
+                    .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
+                    Button("Dismiss") {
+                        reverifyProbe = nil
+                    }
+                    .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                }
+            }
+        }
+    }
+
+    private func detailInput(
+        text: Binding<String>,
+        prompt: String,
+        focused: FocusState<Bool>.Binding,
+        onCommit: @escaping () -> Void
+    ) -> some View {
+        TextField(
+            "",
+            text: text,
+            prompt: Text(prompt).foregroundColor(theme.tertiaryText)
+        )
+        .textFieldStyle(.plain)
+        .foregroundStyle(theme.primaryText)
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5)
+        .frame(width: 260)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(theme.inputBackground)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(focused.wrappedValue ? theme.accent : theme.inputBorder,
+                              lineWidth: focused.wrappedValue ? 1.5 : 1)
+        )
+        .focused(focused)
+        .onSubmit(onCommit)
+        .onChange(of: focused.wrappedValue) { _, isFocused in
+            if !isFocused { onCommit() }
+        }
+    }
+
+    @ViewBuilder
+    private func wireGuardPicker(for host: RemoteHostEntry) -> some View {
+        let profiles = wireguardProfileNames
+        ThemedPopupPicker(
+            title: host.wireguard ?? "None",
+            isMuted: host.wireguard == nil
+        ) {
+            Picker("", selection: Binding(
+                get: { host.wireguard ?? "" },
+                set: { selected in
+                    guard selected != (host.wireguard ?? "") else { return }
+                    if host.isDirect,
+                       let err = DirectHostValidation.validateCombination(
+                           transport: host.effectiveTransport,
+                           wireguard: selected,
+                           moshServer: host.moshServer,
+                           moshPorts: host.moshPorts
+                       ) {
+                        failure = err
+                        return
+                    }
+                    save("wireguard", selected)
+                }
+            )) {
+                Text("None").tag("")
+                if !profiles.isEmpty {
+                    Divider()
+                    ForEach(profiles, id: \.self) { wgName in
+                        Text(wgName).tag(wgName)
+                    }
+                }
+            }
+            .pickerStyle(.inline)
+            .labelsHidden()
+        }
+        .disabled(profiles.isEmpty && host.wireguard == nil)
+        .help(profiles.isEmpty && host.wireguard == nil
+            ? "Add a tunnel in Settings › Remotes › WireGuard to route SSH over WireGuard."
+            : "Route SSH connections to this host through a configured WireGuard tunnel.")
+    }
+
+    private func syncFields() {
+        target = host?.target ?? ""
+        tailnet = host?.tailnet ?? ""
+        directUser = host?.user ?? ""
+        identityFile = host?.identityFile ?? ""
+        moshServer = host?.moshServer ?? ""
+        moshPorts = host?.moshPorts ?? ""
+    }
+
+    private func submitPassphrase() {
+        let pw = passphraseInput
+        guard !pw.isEmpty else { return }
+        passphraseInput = ""
+        showPassphrasePrompt = false
+        Remotes.shared.connectDirectHost(name, passphrase: pw)
+    }
+
+    private func reverifyHostKey(host: RemoteHostEntry) {
+        probingHostKey = true
+        reverifyProbe = nil
+        Task {
+            let result = await Core.shared.probeDirectHost(
+                address: host.target,
+                user: host.user,
+                wireguardProfile: host.wireguard
+            )
+            probingHostKey = false
+            switch result {
+            case .probed(let info):
+                reverifyProbe = info
+            case .revoked(let msg), .unsupportedAlgorithm(let msg):
+                failure = msg
+            case .failed(let err):
+                failure = err.message
+            }
+        }
+    }
+
+    private func updateDirectTransport(_ next: DirectHostTransport, host: RemoteHostEntry) {
+        guard next != host.effectiveTransport else { return }
+        if let err = DirectHostValidation.validateCombination(
+            transport: next,
+            wireguard: host.wireguard,
+            moshServer: host.moshServer,
+            moshPorts: host.moshPorts
+        ) {
+            failure = err
+            return
+        }
+        save("transport", next.rawValue)
+    }
+
+    private func saveDirectUser() {
+        let trimmed = directUser.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let host, trimmed != (host.user ?? "") else { return }
+        if let err = DirectHostValidation.validateUser(trimmed) {
+            failure = err
+            directUser = host.user ?? ""
+            return
+        }
+        save("user", trimmed)
+    }
+
+    private func saveIdentityFile() {
+        let trimmed = identityFile.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let host, trimmed != (host.identityFile ?? "") else { return }
+        if let err = DirectHostValidation.validateIdentityFile(trimmed) {
+            failure = err
+            identityFile = host.identityFile ?? ""
+            return
+        }
+        save("identity_file", trimmed)
+    }
+
+    private func saveMoshServer() {
+        let trimmed = moshServer.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let host, trimmed != (host.moshServer ?? "") else { return }
+        if let err = DirectHostValidation.validateCombination(
+            transport: host.effectiveTransport,
+            wireguard: host.wireguard,
+            moshServer: trimmed,
+            moshPorts: host.moshPorts
+        ) {
+            failure = err
+            moshServer = host.moshServer ?? ""
+            return
+        }
+        save("mosh_server", trimmed)
+    }
+
+    private func saveMoshPorts() {
+        let trimmed = moshPorts.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let host, trimmed != (host.moshPorts ?? "") else { return }
+        if let err = DirectHostValidation.validateCombination(
+            transport: host.effectiveTransport,
+            wireguard: host.wireguard,
+            moshServer: host.moshServer,
+            moshPorts: trimmed
+        ) {
+            failure = err
+            moshPorts = host.moshPorts ?? ""
+            return
+        }
+        save("mosh_ports", trimmed)
     }
 
     private func detailSection<Content: View>(_ title: String, @ViewBuilder content: () -> Content) -> some View {
@@ -907,9 +1249,16 @@ private struct AddHostSheet: View {
     @ObservedObject var store: SettingsStore
     @ObservedObject var remotes: RemoteHosts
     @Environment(\.settingsTheme) private var theme
+    @State private var mode: RemoteHostMode = .thurmd
     @State private var name = ""
     @State private var address = ""
     @State private var selectedWireGuard = ""
+    @State private var directTransport: DirectHostTransport = .mosh
+    @State private var directUser = ""
+    @State private var identityFile = ""
+    @State private var moshServer = ""
+    @State private var moshPorts = ""
+    @State private var pendingTofu: DirectHostProbeInfo?
     @State private var failure: String?
     @State private var failureDetail: String?
     @State private var connecting = false
@@ -924,7 +1273,18 @@ private struct AddHostSheet: View {
         store.doc?.wireguardProfiles ?? []
     }
     private var showWireGuardPicker: Bool {
-        !wireguardProfiles.isEmpty && !WireGuardProfileRules.isTailnetAddress(trimmedAddress)
+        !wireguardProfiles.isEmpty && (mode == .direct || !WireGuardProfileRules.isTailnetAddress(trimmedAddress))
+    }
+    private var directValidationError: String? {
+        guard mode == .direct else { return nil }
+        return DirectHostValidation.validateCombination(
+            transport: directTransport,
+            wireguard: showWireGuardPicker ? selectedWireGuard : nil,
+            user: directUser,
+            identityFile: identityFile,
+            moshServer: directTransport == .ssh ? nil : moshServer,
+            moshPorts: directTransport == .ssh ? nil : moshPorts
+        )
     }
 
     var body: some View {
@@ -932,31 +1292,38 @@ private struct AddHostSheet: View {
             Text("Add a Host")
                 .font(.headline)
                 .foregroundStyle(theme.primaryText)
-            Text("The address says how Thurm connects. user@host, an SSH Host alias or ssh://user@host:port "
-                + "connect with the system ssh: the host needs a key that works without a prompt (an agent is "
-                + "fine). A name ending in .ts.net, or a wss:// or ws://address:port address, reaches Thurm on the "
-                + "host over your tailnet (thurm tailscale on there), with no ssh.")
+            ThemedSegmentedControl(
+                choices: RemoteHostMode.allCases.map {
+                    SettingSegmentedChoice(value: $0.rawValue, label: $0.title, symbol: nil)
+                },
+                selectedValue: mode.rawValue
+            ) { raw in
+                if let next = RemoteHostMode(rawValue: raw) {
+                    mode = next
+                }
+            }
+            .disabled(connecting)
+            Text(mode == .direct
+                ? "Connect directly over pure-Rust SSH or Mosh to any server, container, or router without installing thurmd."
+                : "The address says how Thurm connects. user@host, an SSH Host alias or ssh://user@host:port "
+                    + "connect with the system ssh: the host needs a key that works without a prompt (an agent is "
+                    + "fine). A name ending in .ts.net, or a wss:// or ws://address:port address, reaches Thurm on the "
+                    + "host over your tailnet (thurm tailscale on there), with no ssh.")
                 .font(.callout)
                 .foregroundStyle(theme.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
             SettingsCard(padding: 12) {
                 VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 12) {
-                        Text("Address")
-                            .font(.callout.weight(.medium))
-                            .foregroundStyle(theme.primaryText)
-                            .frame(width: 68, alignment: .leading)
+                    formRow("Address") {
                         ThemedInputField(
-                            placeholder: "me@devbox, or bastion.tail1234.ts.net",
+                            placeholder: mode == .direct
+                                ? "me@server.example.com:2222 or SSH alias"
+                                : "me@devbox, or bastion.tail1234.ts.net",
                             text: $address
                         )
                     }
                     ThemedHairline()
-                    HStack(spacing: 12) {
-                        Text("Name")
-                            .font(.callout.weight(.medium))
-                            .foregroundStyle(theme.primaryText)
-                            .frame(width: 68, alignment: .leading)
+                    formRow("Name") {
                         ThemedInputField(
                             placeholder: HostNameSuggestion.from(trimmedAddress).isEmpty
                                 ? "devbox"
@@ -964,13 +1331,42 @@ private struct AddHostSheet: View {
                             text: $name
                         )
                     }
+                    if mode == .direct {
+                        ThemedHairline()
+                        formRow("Transport") {
+                            Spacer(minLength: 0)
+                            ThemedPopupPicker(title: directTransport.pickerLabel) {
+                                Picker("", selection: $directTransport) {
+                                    ForEach(DirectHostTransport.allCases, id: \.self) { t in
+                                        Text(t.pickerLabel).tag(t)
+                                    }
+                                }
+                                .pickerStyle(.inline)
+                                .labelsHidden()
+                            }
+                        }
+                        ThemedHairline()
+                        formRow("User") {
+                            ThemedInputField(placeholder: "Optional (from address / SSH config)", text: $directUser)
+                        }
+                        ThemedHairline()
+                        formRow("Identity") {
+                            ThemedInputField(placeholder: "~/.ssh/id_ed25519 (optional)", text: $identityFile)
+                        }
+                        if directTransport != .ssh {
+                            ThemedHairline()
+                            formRow("Mosh Server") {
+                                ThemedInputField(placeholder: "mosh-server (optional)", text: $moshServer)
+                            }
+                            ThemedHairline()
+                            formRow("Mosh Ports") {
+                                ThemedInputField(placeholder: "60000:61000 (optional)", text: $moshPorts)
+                            }
+                        }
+                    }
                     if showWireGuardPicker {
                         ThemedHairline()
-                        HStack(spacing: 12) {
-                            Text("WireGuard")
-                                .font(.callout.weight(.medium))
-                                .foregroundStyle(theme.primaryText)
-                                .frame(width: 68, alignment: .leading)
+                        formRow("WireGuard") {
                             Spacer(minLength: 0)
                             ThemedPopupPicker(
                                 title: selectedWireGuard.isEmpty ? "None" : selectedWireGuard,
@@ -992,6 +1388,41 @@ private struct AddHostSheet: View {
                 }
             }
             .disabled(connecting)
+            if let directValidationError {
+                Label {
+                    Text(directValidationError)
+                        .foregroundStyle(theme.primaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(theme.warningOnSoft)
+                }
+                .font(.callout)
+            }
+            if let tofu = pendingTofu {
+                SettingsCard(padding: 12) {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("Trust New SSH Host Key?")
+                            .font(.callout.weight(.semibold))
+                            .foregroundStyle(theme.primaryText)
+                        Text("\(tofu.host):\(tofu.port) (\(tofu.algorithm)) is not in known_hosts yet:")
+                            .font(.caption)
+                            .foregroundStyle(theme.secondaryText)
+                        Text(tofu.fingerprint)
+                            .font(.system(.caption, design: .monospaced))
+                            .foregroundStyle(theme.primaryText)
+                            .textSelection(.enabled)
+                        HStack(spacing: 8) {
+                            Spacer()
+                            Button("Trust Fingerprint & Add") {
+                                saveDirect(pinnedKeys: [tofu.fingerprint])
+                            }
+                            .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
+                            .disabled(connecting || directValidationError != nil || effectiveName.isEmpty || trimmedAddress.isEmpty)
+                        }
+                    }
+                }
+            }
             if let failure {
                 Label {
                     VStack(alignment: .leading, spacing: 4) {
@@ -1017,7 +1448,7 @@ private struct AddHostSheet: View {
                 if connecting {
                     ProgressView()
                         .controlSize(.small)
-                    Text("Connecting to \(trimmedAddress)\u{2026}")
+                    Text(mode == .direct ? "Probing \(trimmedAddress)\u{2026}" : "Connecting to \(trimmedAddress)\u{2026}")
                         .foregroundStyle(theme.secondaryText)
                 }
                 Spacer()
@@ -1027,20 +1458,46 @@ private struct AddHostSheet: View {
                 Button("Add", action: add)
                     .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
                     .keyboardShortcut(.defaultAction)
-                    .disabled(connecting || effectiveName.isEmpty || trimmedAddress.isEmpty)
+                    .disabled(connecting || effectiveName.isEmpty || trimmedAddress.isEmpty || directValidationError != nil)
             }
         }
         .padding(20)
-        .frame(width: 480)
+        .frame(width: 500)
         .background(theme.windowBackground)
+        .onChange(of: mode) { _, _ in
+            pendingTofu = nil
+            failure = nil
+            failureDetail = nil
+        }
         .onChange(of: trimmedAddress) { _, next in
-            if WireGuardProfileRules.isTailnetAddress(next), !selectedWireGuard.isEmpty {
+            pendingTofu = nil
+            if mode == .thurmd, WireGuardProfileRules.isTailnetAddress(next), !selectedWireGuard.isEmpty {
                 selectedWireGuard = ""
             }
+        }
+        .onChange(of: directUser) { _, _ in pendingTofu = nil }
+        .onChange(of: directTransport) { _, _ in pendingTofu = nil }
+        .onChange(of: selectedWireGuard) { _, _ in pendingTofu = nil }
+        .onChange(of: identityFile) { _, _ in pendingTofu = nil }
+        .onChange(of: moshServer) { _, _ in pendingTofu = nil }
+        .onChange(of: moshPorts) { _, _ in pendingTofu = nil }
+    }
+
+    private func formRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {
+        HStack(spacing: 12) {
+            Text(label)
+                .font(.callout.weight(.medium))
+                .foregroundStyle(theme.primaryText)
+                .frame(width: 82, alignment: .leading)
+            content()
         }
     }
 
     private func add() {
+        if mode == .direct {
+            addDirect()
+            return
+        }
         let name = effectiveName
         let wg: String? = (showWireGuardPicker && !selectedWireGuard.isEmpty) ? selectedWireGuard : nil
         connecting = true
@@ -1051,6 +1508,75 @@ private struct AddHostSheet: View {
             if let error {
                 failure = error
                 failureDetail = detail
+            } else {
+                remotes.showDetails(name)
+            }
+        }
+    }
+
+    private func addDirect() {
+        if let err = directValidationError {
+            failure = err
+            return
+        }
+        let wg: String? = (showWireGuardPicker && !selectedWireGuard.isEmpty) ? selectedWireGuard : nil
+        let userParam = directUser.trimmingCharacters(in: .whitespacesAndNewlines)
+        connecting = true
+        failure = nil
+        failureDetail = nil
+        pendingTofu = nil
+        Task {
+            let result = await Core.shared.probeDirectHost(
+                address: trimmedAddress,
+                user: userParam.isEmpty ? nil : userParam,
+                wireguardProfile: wg
+            )
+            switch result {
+            case .probed(let info):
+                switch info.status {
+                case .known, .pinned:
+                    saveDirect(pinnedKeys: [])
+                case .unknown:
+                    connecting = false
+                    pendingTofu = info
+                case .mismatch:
+                    connecting = false
+                    failure = "Host key mismatch for \(info.host):\(info.port)."
+                    failureDetail = "Server presented \(info.algorithm) \(info.fingerprint), which does not match known_hosts."
+                }
+            case .revoked(let msg):
+                connecting = false
+                failure = msg
+            case .unsupportedAlgorithm(let msg):
+                connecting = false
+                failure = msg
+            case .failed(let err):
+                connecting = false
+                failure = err.message
+            }
+        }
+    }
+
+    private func saveDirect(pinnedKeys: [String]) {
+        let name = effectiveName
+        let wg: String? = (showWireGuardPicker && !selectedWireGuard.isEmpty) ? selectedWireGuard : nil
+        connecting = true
+        failure = nil
+        failureDetail = nil
+        remotes.addDirect(
+            name: name,
+            address: trimmedAddress,
+            transport: directTransport,
+            user: directUser,
+            identityFile: identityFile,
+            moshServer: directTransport == .ssh ? nil : moshServer,
+            moshPorts: directTransport == .ssh ? nil : moshPorts,
+            wireguard: wg,
+            hostKeys: pinnedKeys
+        ) { error in
+            connecting = false
+            if let error {
+                failure = error
             } else {
                 remotes.showDetails(name)
             }

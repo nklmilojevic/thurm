@@ -17,9 +17,9 @@ thurm-client.workspace = true
 thurm-term.workspace = true
 thurm-remote.workspace = true
 thurm-wg.workspace = true
-thurm-ssh = { workspace = true, optional = true }
+thurm-ssh.workspace = true
 thurm-tailnet-client = { workspace = true, optional = true }
-thurm-direct = { workspace = true, optional = true }
+thurm-direct.workspace = true
 serde.workspace = true
 # Grid locks are held across FFI calls as guards, possibly released on another thread.
 parking_lot = { workspace = true, features = ["arc_lock", "send_guard"] }
@@ -33,7 +33,7 @@ default = ["desktop"]
 desktop = []
 # The iOS app: no process spawning, remote hosts over an in-process ssh transport, or over
 # Tailscale to a daemon serving there, and hosts without Thurm over ssh or mosh.
-mobile = ["dep:thurm-ssh", "dep:thurm-tailnet-client", "dep:thurm-direct"]
+mobile = ["dep:thurm-tailnet-client"]
 
 [dev-dependencies]
 thurm-ssh = { workspace = true, features = ["testing"] }

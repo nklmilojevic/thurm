@@ -584,6 +584,31 @@ final class ActivePrewarmWaiters: Sendable {
 /// per daemon (this Mac's, and each connected remote host's through its tunnel).
 @MainActor
 final class Core {
+    struct DisconnectTransport: Sendable {
+        var isDirectHost: @Sendable (OpaquePointer) -> Bool
+        var disconnect: @Sendable (OpaquePointer) -> Void
+        var disconnectAndWait: @Sendable (OpaquePointer, UInt64) -> Void
+        var cleanupHost: @MainActor @Sendable (HostId, Bool) -> Void
+
+        static let live = DisconnectTransport(
+            isDirectHost: { thurm_is_direct_host($0) },
+            disconnect: { thurm_disconnect($0) },
+            disconnectAndWait: { thurm_disconnect_and_wait($0, $1) },
+            cleanupHost: { host, notifyDisconnected in
+                AgentMediaLoader.shared.cancelHost(host)
+                AgentPromptQueue.shared.handleDisconnect(host: host)
+                SessionManager.shared.cancelPrewarmScheduling(for: host)
+                if notifyDisconnected {
+                    if host == localHost {
+                        NotificationCenter.default.post(name: Core.localDaemonConnectionDidChangeNotification, object: nil)
+                    } else {
+                        Extensions.shared.remoteHostDisconnected(host)
+                    }
+                }
+            }
+        )
+    }
+
     nonisolated static let shared = Core()
     nonisolated static let localDaemonConnectionDidChangeNotification = Notification.Name("ThurmLocalDaemonConnectionDidChange")
 
@@ -591,6 +616,7 @@ final class Core {
 
     private var clients: [HostId: OpaquePointer] = [:]
     private var connecting: [HostId: (epoch: Int, socket: String)] = [:]
+    private var configuredDirectHosts: Set<HostId> = []
     /// The last connection error of this Mac's daemon.
     var lastError: String?
 
@@ -602,8 +628,15 @@ final class Core {
     private nonisolated let eventSeqLock = NSLock()
     private nonisolated(unsafe) var eventSeqByHost: [HostId: UInt64] = [:]
     private(set) var dispatchingEventSequence: UInt64 = 0
+    private let disconnectTransport: DisconnectTransport
 
-    nonisolated private init() {}
+    nonisolated init(disconnectTransport: DisconnectTransport = .live) {
+        self.disconnectTransport = disconnectTransport
+    }
+
+    func installConnectedClientForTesting(_ client: OpaquePointer, host: HostId) {
+        clients[host] = client
+    }
 
     /// The live connection to this Mac's daemon, nil while disconnected.
     var client: OpaquePointer? { clients[localHost] }
@@ -615,6 +648,33 @@ final class Core {
     func isConnected(_ host: HostId) -> Bool { clients[host] != nil }
 
     func isConnecting(_ host: HostId) -> Bool { connecting[host] != nil }
+
+    func setDirectHost(_ host: HostId, isDirect: Bool) {
+        guard host != localHost else { return }
+        if isDirect {
+            configuredDirectHosts.insert(host)
+        } else {
+            configuredDirectHosts.remove(host)
+        }
+    }
+
+    func refreshDirectHostsFromConfig() {
+        guard let raw = thurm_config_json(systemIsDark) else { return }
+        let text = String(cString: raw)
+        thurm_string_free(raw)
+        guard let root = JSON.decode(text) as? [String: Any],
+              let cfg = root["config"] as? [String: Any] else { return }
+        let entries = RemoteHostEntry.entries(cfg["remote"])
+        configuredDirectHosts = Set(entries.filter(\.isDirect).map(\.name))
+    }
+
+    func isDirectHost(_ host: HostId) -> Bool {
+        guard host != localHost else { return false }
+        if let c = clients[host] {
+            return thurm_is_direct_host(c)
+        }
+        return configuredDirectHosts.contains(host)
+    }
 
     func connectionEpoch(for host: HostId) -> Int { epochs[host] ?? 0 }
 
@@ -789,8 +849,147 @@ final class Core {
         }
     }
 
+    /// Connects in-process over SSH/Mosh to a `mode = "direct"` `[[remote]]` host without blocking
+    /// `@MainActor`. `passphrase` is held in memory only for this attempt and never logged.
+    func connectDirectAsync(
+        _ host: HostId,
+        passphrase: String? = nil,
+        completion: @escaping @MainActor @Sendable (DirectHostConnectError?) -> Void
+    ) {
+        if clients[host] != nil {
+            completion(nil)
+            return
+        }
+        if let existing = connecting[host] {
+            if existing.socket == "direct" && passphrase == nil { return }
+            disconnect(host)
+        }
+        configuredDirectHosts.insert(host)
+        let (ctxBits, epoch) = makeRetainedTokenBits(host)
+        connecting[host] = (epoch, "direct")
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ctx = UnsafeMutableRawPointer(bitPattern: ctxBits)!
+            var err: UnsafeMutablePointer<CChar>? = nil
+            let ptr: OpaquePointer? = host.withCString { cHost in
+                Self.withOptionalCString(passphrase) { cPass in
+                    thurm_direct_connect_host(
+                        cHost,
+                        "Thurm.app",
+                        cPass,
+                        coreEventCallback,
+                        coreFrameCallback,
+                        ctx,
+                        &err
+                    )
+                }
+            }
+            var errText: String?
+            if let e = err {
+                errText = String(cString: e)
+                thurm_string_free(e)
+            }
+            if let ptr {
+                thurm_client_set_ctx_drop(ptr, coreTokenDropCallback)
+            } else {
+                Unmanaged<ConnectionToken>.fromOpaque(ctx).release()
+            }
+            let ptrBits = ptr.map { UInt(bitPattern: UnsafeRawPointer($0)) }
+            let parsedErr = DirectHostConnectError.parse(errText)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    let core = Core.shared
+                    guard core.connecting[host]?.epoch == epoch,
+                          core.epochs[host] == epoch,
+                          core.clients[host] == nil,
+                          !SessionManager.shared.isTerminating
+                    else {
+                        if let ptrBits {
+                            DispatchQueue.global(qos: .utility).async {
+                                thurm_disconnect(OpaquePointer(bitPattern: ptrBits))
+                            }
+                        }
+                        return
+                    }
+                    core.connecting.removeValue(forKey: host)
+                    guard let ptrBits, let c = OpaquePointer(bitPattern: ptrBits) else {
+                        completion(parsedErr)
+                        return
+                    }
+                    thurm_set_warm_limit(c, Core.warmPaneLimit)
+                    ("remote:" + host).withCString { thurm_set_retention_key(c, $0) }
+                    core.clients[host] = c
+                    completion(nil)
+                }
+            }
+        }
+    }
+
+    /// Probes the SSH host key of `address` off `@MainActor` without authenticating.
+    func probeDirectHost(
+        address: String,
+        user: String?,
+        wireguardProfile: String?,
+        hostKeys: [String] = []
+    ) async -> DirectHostProbeResult {
+        let hostKeysJSON: String?
+        if hostKeys.isEmpty {
+            hostKeysJSON = nil
+        } else if let data = try? JSONSerialization.data(withJSONObject: hostKeys),
+                  let text = String(data: data, encoding: .utf8) {
+            hostKeysJSON = text
+        } else {
+            hostKeysJSON = nil
+        }
+        let hadPinned = !hostKeys.isEmpty
+        return await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                var err: UnsafeMutablePointer<CChar>? = nil
+                let raw = address.withCString { cAddr in
+                    Self.withOptionalCString(user) { cUser in
+                        Self.withOptionalCString(wireguardProfile) { cWg in
+                            Self.withOptionalCString(hostKeysJSON) { cKeys in
+                                thurm_direct_probe_host_json(cAddr, cUser, cWg, cKeys, &err)
+                            }
+                        }
+                    }
+                }
+                let outText = raw.map { ptr -> String in
+                    defer { thurm_string_free(ptr) }
+                    return String(cString: ptr)
+                }
+                let errText = err.map { ptr -> String in
+                    defer { thurm_string_free(ptr) }
+                    return String(cString: ptr)
+                }
+                let result = DirectHostProbeResult.parse(
+                    json: outText,
+                    errorJSON: errText,
+                    hadPinnedKeys: hadPinned
+                )
+                continuation.resume(returning: result)
+            }
+        }
+    }
+
+    /// Wakes every connected in-process `Direct` host so Mosh UDP sessions resocket immediately.
+    func wakeDirectHosts() {
+        for (host, c) in clients where host != localHost && thurm_is_direct_host(c) {
+            thurm_direct_wake(c)
+        }
+    }
+
+    nonisolated private static func withOptionalCString<R>(
+        _ value: String?,
+        _ body: (UnsafePointer<CChar>?) -> R
+    ) -> R {
+        if let value {
+            return value.withCString { body($0) }
+        }
+        return body(nil)
+    }
+
     /// Closes the connection on purpose (or cancels an in-flight connect). Panes keep running
-    /// inside the daemon.
+    /// inside the daemon, and direct hosts cancel asynchronously without blocking `@MainActor`.
     func disconnect(_ host: HostId = localHost) {
         dirtyTracker.removeAll(host: host)
         AgentMediaLoader.shared.cancelHost(host)
@@ -813,6 +1012,47 @@ final class Core {
 
     func disconnectAll() {
         for host in Set(clients.keys).union(connecting.keys) { disconnect(host) }
+    }
+
+    /// Disconnects every client during app termination. Non-direct clients close immediately via
+    /// `thurm_disconnect`; in-process `Direct` hosts run `thurm_disconnect_and_wait` concurrently
+    /// off `@MainActor` bounded to `timeoutMs` (clamped to 5000 ms) so remote `mosh-server`
+    /// processes receive clean `thurm-mosh-close` teardown before exit.
+    func disconnectAllAndWait(timeoutMs: UInt64 = 3500) {
+        let clampedMs = min(timeoutMs, 5000)
+        var directClientBits: [UInt] = []
+        let transport = disconnectTransport
+        for host in Set(clients.keys).union(connecting.keys) {
+            dirtyTracker.removeAll(host: host)
+            let wasConnecting = connecting.removeValue(forKey: host) != nil
+            let c = clients.removeValue(forKey: host)
+            if wasConnecting || c != nil {
+                epochs[host] = (epochs[host] ?? 0) + 1
+            }
+            guard let c else {
+                transport.cleanupHost(host, false)
+                continue
+            }
+            if transport.isDirectHost(c) {
+                directClientBits.append(UInt(bitPattern: UnsafeRawPointer(c)))
+            } else {
+                transport.disconnect(c)
+            }
+            transport.cleanupHost(host, true)
+        }
+        guard !directClientBits.isEmpty else { return }
+        let group = DispatchGroup()
+        let queue = DispatchQueue.global(qos: .userInitiated)
+        for bits in directClientBits {
+            group.enter()
+            queue.async {
+                defer { group.leave() }
+                if let ptr = OpaquePointer(bitPattern: bits) {
+                    transport.disconnectAndWait(ptr, clampedMs)
+                }
+            }
+        }
+        _ = group.wait(timeout: .now() + .milliseconds(Int(clampedMs) + 250))
     }
 
     func clearRetained(host: HostId? = nil) {
@@ -2238,5 +2478,146 @@ private final class AgentMediaChunkBox: Sendable {
     let completion: @MainActor @Sendable (AgentMediaChunkOutcome) -> Void
     init(_ completion: @escaping @MainActor @Sendable (AgentMediaChunkOutcome) -> Void) {
         self.completion = completion
+    }
+}
+
+enum DirectHostErrorKind: String, Sendable {
+    case unknownHostKey = "unknown_host_key"
+    case hostKeyChanged = "host_key_changed"
+    case hostKeyRevoked = "host_key_revoked"
+    case unsupportedHostKey = "unsupported_host_key"
+    case keyRejected = "key_rejected"
+    case passwordRejected = "password_rejected"
+    case importedKeyRejected = "imported_key_rejected"
+    case passphraseRequired = "passphrase_required"
+    case badPassphrase = "bad_passphrase"
+    case unsupportedKey = "unsupported_key"
+    case invalidKey = "invalid_key"
+    case unsafeAgentSocket = "unsafe_agent_socket"
+    case agentUnavailable = "agent_unavailable"
+    case unsafeIdentityFile = "unsafe_identity_file"
+    case identityFileReadFailed = "identity_file_read_failed"
+    case unsupportedProxyConfig = "unsupported_proxy_config"
+    case invalidConfig = "invalid_config"
+    case tailscaleCheckRequired = "tailscale_check_required"
+    case authCancelled = "auth_cancelled"
+    case authFailed = "auth_failed"
+    case failed = "failed"
+
+    var requiresAttention: Bool {
+        switch self {
+        case .failed, .authCancelled:
+            return false
+        default:
+            return true
+        }
+    }
+
+    var isPassphraseError: Bool {
+        self == .passphraseRequired || self == .badPassphrase
+    }
+
+    var isHostKeyError: Bool {
+        switch self {
+        case .unknownHostKey, .hostKeyChanged, .hostKeyRevoked, .unsupportedHostKey:
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+struct DirectHostConnectError: LocalizedError, Equatable, Sendable {
+    let kind: DirectHostErrorKind
+    let message: String
+    let fingerprint: String?
+    let url: String?
+
+    var errorDescription: String? { message }
+
+    static func parse(_ raw: String?) -> DirectHostConnectError {
+        guard let raw, let d = JSON.decode(raw) as? [String: Any] else {
+            return DirectHostConnectError(
+                kind: .failed,
+                message: raw ?? "Cannot connect to direct host.",
+                fingerprint: nil,
+                url: nil
+            )
+        }
+        let kindStr = jsonString(d["kind"]) ?? "failed"
+        let kind = DirectHostErrorKind(rawValue: kindStr) ?? .failed
+        let msg = jsonString(d["message"]) ?? raw
+        let fp = jsonString(d["fingerprint"])
+        let url = jsonString(d["url"])
+        return DirectHostConnectError(kind: kind, message: msg, fingerprint: fp, url: url)
+    }
+}
+
+struct DirectHostProbeInfo: Equatable, Sendable {
+    enum Status: Equatable, Sendable {
+        case pinned
+        case known
+        case unknown
+        case mismatch
+    }
+
+    let status: Status
+    let host: String
+    let port: Int
+    let user: String
+    let algorithm: String
+    let fingerprint: String
+    let existingFingerprints: [String]
+}
+
+enum DirectHostProbeResult: Equatable, Sendable {
+    case probed(DirectHostProbeInfo)
+    case revoked(String)
+    case unsupportedAlgorithm(String)
+    case failed(DirectHostConnectError)
+
+    static func parse(json: String?, errorJSON: String?, hadPinnedKeys: Bool) -> DirectHostProbeResult {
+        if let json, let d = JSON.decode(json) as? [String: Any] {
+            let algorithm = jsonString(d["algorithm"]) ?? ""
+            let fingerprint = jsonString(d["fingerprint"]) ?? ""
+            let host = jsonString(d["host"]) ?? ""
+            let port = jsonInt(d["port"]) ?? 22
+            let user = jsonString(d["user"]) ?? ""
+            let trusted = jsonBool(d["trusted"]) ?? false
+            let knownFingerprints = (d["known_hosts_fingerprints"] as? [Any])?.compactMap { jsonString($0) } ?? []
+            let status: DirectHostProbeInfo.Status
+            if let explicit = jsonString(d["status"]) {
+                switch explicit {
+                case "pinned": status = .pinned
+                case "known": status = .known
+                case "mismatch": status = .mismatch
+                default: status = .unknown
+                }
+            } else if trusted {
+                status = hadPinnedKeys ? .pinned : .known
+            } else if !knownFingerprints.isEmpty {
+                status = .mismatch
+            } else {
+                status = .unknown
+            }
+            return .probed(DirectHostProbeInfo(
+                status: status,
+                host: host,
+                port: port,
+                user: user,
+                algorithm: algorithm,
+                fingerprint: fingerprint,
+                existingFingerprints: knownFingerprints
+            ))
+        }
+        let err = DirectHostConnectError.parse(errorJSON)
+        switch err.kind {
+        case .hostKeyRevoked:
+            return .revoked(err.message)
+        case .unsupportedHostKey:
+            return .unsupportedAlgorithm(err.message)
+        default:
+            return .failed(err)
+        }
     }
 }

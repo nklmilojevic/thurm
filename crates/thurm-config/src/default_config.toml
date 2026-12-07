@@ -497,13 +497,21 @@ animation_duration = 0.2
 # config_file = "~/.config/thurm/home.conf"          # optional wg-quick .conf
 
 # Remote workspaces: thurmd on another machine (a Linux devbox, another Mac), reached with
-# the system ssh and shown next to local panes. `thurm remote add devbox devbox` writes one.
+# the system ssh and shown next to local panes (`mode = "thurmd"`), or plain SSH/Mosh hosts
+# without thurmd (`mode = "direct"`). `thurm remote add devbox devbox` writes one.
 # [[remote]]
 # name = "devbox"          # shown in the sidebar; `thurm --remote devbox agents`
 # host = "devbox"          # ssh target: a Host alias, user@host, or ssh://user@host:port
-# socket = "/run/user/1000/thurm-1000/thurmd.sock"   # optional; discovered otherwise
+# mode = "thurmd"          # "thurmd" (default) or "direct" (pure-Rust SSH/Mosh without thurmd)
+# socket = "/run/user/1000/thurm-1000/thurmd.sock"   # thurmd only; discovered otherwise
 # enabled = true
 # clipboard_read = "ask"   # OSC 52 reads by remote programs: "ask", "always" or "never"
-# forward_links = true     # open its localhost links through a forward to this Mac
+# forward_links = true     # thurmd only: open localhost links through a forward to this Mac
 # icon = "mac-studio"      # sidebar icon: mac-studio, mac-mini, macbook, imac, mac-pro, pc, server, cloud, cpu, drive, terminal, or an SF Symbol
 # wireguard = "home"       # optional [wireguard.<name>] tunnel profile
+# transport = "mosh"       # direct only: "mosh" (SSH fallback), "mosh_only", or "ssh"
+# user = "deploy"          # direct only: optional SSH username override
+# identity_file = "~/.ssh/id_ed25519"   # direct only: optional private key path
+# host_keys = ["SHA256:..."]            # direct only: pinned host key fingerprints (else known_hosts)
+# mosh_server = "/opt/homebrew/bin/mosh-server"   # direct only: optional remote mosh-server path
+# mosh_ports = "60000:61000"            # direct only: optional UDP port or START:END range
