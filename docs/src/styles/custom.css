@@ -170,6 +170,19 @@ h1,
   background: #343544;
   border-color: #343544;
   color: #e8ebf7;
+  padding-inline: 1.125rem;
+}
+.sl-link-button.minimal:hover,
+.sl-link-button.secondary:hover {
+  background: #3f4052;
+  border-color: #3f4052;
+  color: #ffffff;
+}
+@media (min-width: 50rem) {
+  .sl-link-button.minimal,
+  .sl-link-button.secondary {
+    padding-inline: 1.25rem;
+  }
 }
 
 .hero h1 {
