@@ -33,10 +33,13 @@ export type InputCallbacks = {
   target: () => Target;
   onActivity: () => void;
   preedit: (text: string) => void;
+  readOnly?: () => boolean;
   isCopyMode?: (pane: number) => boolean;
   onToggleCopyMode?: (pane: number) => void;
   onCopyModeResult?: (pane: number, result: CopyModeKeyResult) => void;
   onOpenFind?: (pane: number) => void;
+  onPointerMoveCell?: (pane: number, col: number, row: number) => void;
+  onPointerLeavePane?: (pane: number) => void;
 };
 
 // thurm_proto::MouseButton as the session takes it: left, middle, right, back, forward; 255 none.
@@ -74,6 +77,7 @@ export class Input {
     const a = this.area;
     a.addEventListener("keydown", (e) => this.keydown(e));
     a.addEventListener("keyup", (e) => {
+      if (this.cb.readOnly?.()) return;
       const t = this.cb.target();
       if (t && this.cb.isCopyMode?.(t.pane)) return;
       this.key(e, 2);
@@ -95,6 +99,7 @@ export class Input {
     });
     a.addEventListener("paste", (e) => {
       e.preventDefault();
+      if (this.cb.readOnly?.()) return;
       const text = e.clipboardData?.getData("text/plain") ?? "";
       const t = this.cb.target();
       if (t && text && !this.cb.isCopyMode?.(t.pane)) this.conn.with((c) => c.paste(t.pane, text));
@@ -239,6 +244,7 @@ export class Input {
       return;
     }
 
+    if (this.cb.readOnly?.()) return;
     this.key(e, e.repeat ? 1 : 0);
   }
 
@@ -250,6 +256,7 @@ export class Input {
   }
 
   private key(e: KeyboardEvent, action: number) {
+    if (this.cb.readOnly?.()) return;
     const t = this.cb.target();
     if (!t || this.composing) return;
     const m = this.keyMods(e);
@@ -269,6 +276,10 @@ export class Input {
       if (raw) {
         this.cb.onCopyModeResult?.(t.pane, JSON.parse(raw) as CopyModeKeyResult);
       }
+      return;
+    }
+    if (this.cb.readOnly?.()) {
+      this.area.value = "";
       return;
     }
     this.conn.with((c) => c.text(t.pane, text));
@@ -313,6 +324,9 @@ export class Input {
     c.addEventListener("pointermove", (e) => {
       this.hovered = { pane, view, clientX: e.clientX, clientY: e.clientY };
       this.updateViewHover(view, e.clientX, e.clientY, isLinkModifier(e, isMac));
+      const r = c.getBoundingClientRect();
+      const cell = view.cellAt(e.clientX - r.left, e.clientY - r.top);
+      this.cb.onPointerMoveCell?.(pane, cell.col, cell.row);
       if (this.pendingLinkClick?.pane === pane) return;
       send(e, 2);
     });
@@ -338,6 +352,7 @@ export class Input {
         this.hovered = null;
       }
       view.setHover(null);
+      this.cb.onPointerLeavePane?.(pane);
     });
     c.addEventListener("contextmenu", (e) => e.preventDefault());
     c.addEventListener(

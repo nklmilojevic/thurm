@@ -260,3 +260,164 @@ test("Input document copy listener does not hijack copies from find bar or other
     else (globalThis as { window?: unknown }).window = prevWin;
   }
 });
+
+test("Input gates key/text/paste when readOnly is true while preserving Find, Copy Mode, and local mouse/wheel", () => {
+  const area = { ...makeTarget(), tagName: "TEXTAREA", isContentEditable: false };
+  const doc = makeTarget();
+  const win = makeTarget();
+  const canvas = makeTarget();
+
+  const prevDoc = (globalThis as { document?: unknown }).document;
+  const prevWin = (globalThis as { window?: unknown }).window;
+  (globalThis as { document?: unknown }).document = {
+    activeElement: area,
+    getElementById: () => area,
+    addEventListener: doc.addEventListener,
+  };
+  (globalThis as { window?: unknown }).window = {
+    addEventListener: win.addEventListener,
+  };
+
+  try {
+    const calls: string[] = [];
+    const client = {
+      key: () => {
+        calls.push("key");
+        return true;
+      },
+      text: () => calls.push("text"),
+      paste: () => calls.push("paste"),
+      mouse: () => calls.push("mouse"),
+      wheel: () => calls.push("wheel"),
+      copy_mode_key: () => {
+        calls.push("copy_mode_key");
+        return JSON.stringify({ outcome: "handled" });
+      },
+    };
+    const conn = {
+      client,
+      with: <T>(f: (c: typeof client) => T) => f(client),
+    } as unknown as Conn;
+    const view = {
+      canvas,
+      metrics: { cw: 8, ch: 16, dpr: 1 },
+      rows: 24,
+      cellAt: () => ({ col: 1, row: 2, rightHalf: false }),
+      linkAt: () => null,
+      setHover: () => false,
+    } as unknown as PaneView;
+
+    let readOnly = true;
+    let copyMode = false;
+    let findOpened = 0;
+    const input = new Input(conn, {
+      target: () => ({ pane: 1, view }),
+      onActivity: () => {},
+      preedit: () => {},
+      readOnly: () => readOnly,
+      isCopyMode: () => copyMode,
+      onOpenFind: () => {
+        findOpened++;
+      },
+    });
+    input.attach(1, view, () => {});
+
+    // Read-only blocks key, text, and paste.
+    area.emit("keydown", {
+      code: "KeyA",
+      key: "a",
+      keyCode: 65,
+      repeat: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      shiftKey: false,
+      isComposing: false,
+      preventDefault: () => {},
+    });
+    area.emit("input", { inputType: "insertText", data: "a", isComposing: false });
+    area.emit("paste", {
+      clipboardData: { getData: () => "hello" },
+      preventDefault: () => {},
+    });
+    expect(calls).toEqual([]);
+
+    // Find shortcut and local mouse/wheel still work in read-only mode.
+    area.emit("keydown", {
+      code: "KeyF",
+      key: "f",
+      keyCode: 70,
+      repeat: false,
+      ctrlKey: !isMac,
+      altKey: false,
+      metaKey: isMac,
+      shiftKey: !isMac,
+      isComposing: false,
+      preventDefault: () => {},
+    });
+    expect(findOpened).toBe(1);
+
+    canvas.emit("pointerdown", {
+      button: 0,
+      buttons: 1,
+      clientX: 8,
+      clientY: 32,
+      detail: 1,
+      pointerId: 1,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      preventDefault: () => {},
+    });
+    canvas.emit("wheel", {
+      deltaMode: 0,
+      deltaY: -32,
+      clientX: 8,
+      clientY: 32,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      shiftKey: false,
+      preventDefault: () => {},
+    });
+    expect(calls).toEqual(["mouse", "wheel"]);
+
+    // Copy Mode still receives keys when read-only.
+    copyMode = true;
+    area.emit("keydown", {
+      code: "KeyJ",
+      key: "j",
+      keyCode: 74,
+      repeat: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      shiftKey: false,
+      isComposing: false,
+      preventDefault: () => {},
+    });
+    expect(calls).toEqual(["mouse", "wheel", "copy_mode_key"]);
+
+    // Unlocking readOnly allows typing again.
+    copyMode = false;
+    readOnly = false;
+    area.emit("keydown", {
+      code: "KeyA",
+      key: "a",
+      keyCode: 65,
+      repeat: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: false,
+      shiftKey: false,
+      isComposing: false,
+      preventDefault: () => {},
+    });
+    expect(calls).toEqual(["mouse", "wheel", "copy_mode_key", "key"]);
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = prevDoc;
+    if (prevWin === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWin;
+  }
+});

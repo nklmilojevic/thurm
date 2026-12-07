@@ -30,7 +30,7 @@ export type ConnDeps = {
   now: () => number;
 };
 
-const browserDeps: ConnDeps = {
+export const browserDeps: ConnDeps = {
   url: () => `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/v1/connect`,
   socket: (url) => new WebSocket(url),
   // The terminal's default theme on the page's side of light and dark.
@@ -59,9 +59,13 @@ export class Conn {
     await init({ module_or_path: __WASM_URL__ });
   }
 
-  /** Opens the connection, unless one is open or opening: one socket, one session. */
-  connect() {
-    this.stopped = false;
+  /** Opens the connection, unless stopped or one is open/opening: one socket, one session. */
+  connect(options?: { resetStopped?: boolean }) {
+    if (options?.resetStopped) {
+      this.stopped = false;
+    } else if (this.stopped) {
+      return;
+    }
     clearTimeout(this.retry);
     this.retryAt = 0;
     const state = this.ws?.readyState;
@@ -101,6 +105,9 @@ export class Conn {
       this.client = null;
       for (const done of this.pending.values()) done(undefined, "disconnected");
       this.pending.clear();
+      if (ev.reason === "share revoked" || ev.reason === "access changed" || ev.code === 1008 || ev.code === 4403) {
+        this.stopReconnect();
+      }
       this.onState("closed", ev.reason || (ev.code === 1006 ? "the connection was refused or lost" : ""));
       if (!this.stopped) {
         // A hidden tab's timers may be held back for a minute or more; `tick`, which the
@@ -112,10 +119,18 @@ export class Conn {
     };
   }
 
-  disconnect() {
+  isStopped(): boolean {
+    return this.stopped;
+  }
+
+  stopReconnect() {
     this.stopped = true;
     clearTimeout(this.retry);
     this.retryAt = 0;
+  }
+
+  disconnect() {
+    this.stopReconnect();
     this.ws?.close(1000, "disconnected");
   }
 
