@@ -1,9 +1,76 @@
 import AppKit
+import CThurm
+import Metal
 import XCTest
 @testable import Thurm
 
 @MainActor
 final class CommandBlockFrontendTests: XCTestCase {
+    private var savedConfig: AppConfig?
+    private var savedFontSettings: (@MainActor () -> (any FontSettings, CGFloat))?
+
+    override func setUp() async throws {
+        try await super.setUp()
+        _ = NSApplication.shared
+        savedConfig = SessionManager.shared.config
+        let cfg = AppConfig()
+        SessionManager.shared.config = cfg
+        savedFontSettings = FontShaper.settings
+        FontShaper.settings = { (cfg, 14) }
+        FontShaper.invalidateAll()
+    }
+
+    override func tearDown() async throws {
+        FontShaper.settings = savedFontSettings
+        FontShaper.invalidateAll()
+        if let savedConfig {
+            SessionManager.shared.config = savedConfig
+            self.savedConfig = nil
+        }
+        try await super.tearDown()
+    }
+
+    private func makeShaper() throws -> FontShaper {
+        let device = try XCTUnwrap(MTLCreateSystemDefaultDevice(), "no Metal device")
+        let fontURL = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Resources/fonts/JetBrainsMono-Regular.ttf")
+        CTFontManagerRegisterFontsForURL(fontURL as CFURL, .process, nil)
+        let cfg = SessionManager.shared.config
+        return try XCTUnwrap(FontShaper(config: cfg, fontSize: 14, scale: 2, device: device))
+    }
+
+    private func applySnapshot(
+        to tv: TerminalView,
+        displayOffset: UInt32,
+        lines: [String] = Array(repeating: "output line", count: 24),
+        cols: Int = 80
+    ) {
+        var info = thurm_grid_info()
+        info.cols = UInt16(cols)
+        info.rows = UInt16(lines.count)
+        info.foreground = 0xCDD6F4
+        info.background = 0x1E1E2E
+        info.display_offset = displayOffset
+        var cells: [thurm_cell] = []
+        cells.reserveCapacity(lines.count * cols)
+        for line in lines {
+            let scalars = Array(line.unicodeScalars.prefix(cols))
+            for c in 0..<cols {
+                var cell = thurm_cell()
+                cell.ch = c < scalars.count ? scalars[c].value : 32
+                cell.fg = info.foreground
+                cell.bg = info.background
+                cell.ul = kNoColor
+                cell.flags = CellFlag.defaultBackground
+                cells.append(cell)
+            }
+        }
+        tv.renderer.snapshot.applyTestFrame(info: info, cells: cells)
+    }
+
     private func key(_ id: UInt64, host: HostId = localHost) -> PaneKey {
         PaneKey(host, id)
     }
@@ -170,6 +237,7 @@ final class CommandBlockFrontendTests: XCTestCase {
 
         let tv = TerminalView(pane: .local(1))
         tv.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
+        applySnapshot(to: tv, displayOffset: 4)
         tv.commandBlocks = [block]
         tv.updateStickyCommandHeader()
         XCTAssertEqual(tv.stickyCommandHeader?.isHidden, false)
@@ -585,6 +653,7 @@ final class CommandBlockFrontendTests: XCTestCase {
 
         let tv = TerminalView(pane: paneA)
         tv.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
+        applySnapshot(to: tv, displayOffset: 2)
         var fetches = 0
         var folded = false
         tv.commandBlocksFetcherForTesting = { _ in
@@ -625,7 +694,7 @@ final class CommandBlockFrontendTests: XCTestCase {
         XCTAssertEqual(tv.commandBlocks.first?.folded, true)
 
         // Snapshot update invalidates cache key and fetches once for the new state.
-        tv.renderer.snapshot.show(lines: ["prompt$ cargo test", "out"], cols: 40)
+        applySnapshot(to: tv, displayOffset: 2, lines: ["prompt$ cargo test", "out"], cols: 40)
         tv.refreshCommandBlocks()
         tv.refreshCommandBlocks()
         XCTAssertEqual(fetches, 3)
@@ -646,5 +715,390 @@ final class CommandBlockFrontendTests: XCTestCase {
         tv.refreshCommandBlocks()
         XCTAssertEqual(fetches, 5)
         XCTAssertEqual(tv.commandBlocks.count, 1)
+    }
+
+    func testStickyHeaderModesScrollbackAlwaysAndOff() {
+        let block = makeBlock(id: 9, command: "npm run build", viewportPromptRow: -4, viewportEndRow: 6)
+
+        // Default `.scrollback`: hidden at live bottom (displayOffset == 0), shown when scrolled up.
+        XCTAssertNil(CommandBlockUIState.stickyBlock(in: [block], altScreen: false, displayOffset: 0, mode: .scrollback))
+        XCTAssertEqual(CommandBlockUIState.stickyBlock(in: [block], altScreen: false, displayOffset: 1, mode: .scrollback)?.id, 9)
+
+        // `.always`: shown at live bottom and in scrollback.
+        XCTAssertEqual(CommandBlockUIState.stickyBlock(in: [block], altScreen: false, displayOffset: 0, mode: .always)?.id, 9)
+        XCTAssertEqual(CommandBlockUIState.stickyBlock(in: [block], altScreen: false, displayOffset: 3, mode: .always)?.id, 9)
+
+        // `.off`: never shown.
+        XCTAssertNil(CommandBlockUIState.stickyBlock(in: [block], altScreen: false, displayOffset: 0, mode: .off))
+        XCTAssertNil(CommandBlockUIState.stickyBlock(in: [block], altScreen: false, displayOffset: 5, mode: .off))
+
+        let tv = TerminalView(pane: key(20))
+        tv.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
+        tv.commandBlocks = [block]
+
+        SessionManager.shared.config.commandBlocksStickyHeader = .scrollback
+        applySnapshot(to: tv, displayOffset: 0)
+        tv.updateStickyCommandHeader()
+        XCTAssertTrue(tv.stickyCommandHeader?.isHidden ?? true)
+
+        applySnapshot(to: tv, displayOffset: 3)
+        tv.updateStickyCommandHeader()
+        XCTAssertEqual(tv.stickyCommandHeader?.isHidden, false)
+
+        SessionManager.shared.config.commandBlocksStickyHeader = .always
+        applySnapshot(to: tv, displayOffset: 0)
+        tv.updateStickyCommandHeader()
+        XCTAssertEqual(tv.stickyCommandHeader?.isHidden, false)
+
+        SessionManager.shared.config.commandBlocksStickyHeader = .off
+        applySnapshot(to: tv, displayOffset: 3)
+        tv.updateStickyCommandHeader()
+        XCTAssertTrue(tv.stickyCommandHeader?.isHidden ?? true)
+    }
+
+    func testStickyHeaderFlushDockLayoutLockBadgeProgressFindBarAndSync() throws {
+        let p1 = key(31)
+        let content = TabContentView(root: .leaf(p1), focused: p1, zoomed: nil)
+        content.frame = NSRect(x: 0, y: 0, width: 640, height: 400)
+        content.layoutSubtreeIfNeeded()
+
+        let tv = try XCTUnwrap(content.views[p1])
+        let block = makeBlock(id: 1, command: "cargo test --workspace", viewportPromptRow: -3, viewportEndRow: 8)
+        applySnapshot(to: tv, displayOffset: 4)
+        tv.commandBlocks = [block]
+        tv.setLockBadgeVisible(true)
+        tv.updateStickyCommandHeader()
+        tv.layoutSubtreeIfNeeded()
+
+        let sticky = try XCTUnwrap(tv.stickyCommandHeader)
+        let lockBadge = try XCTUnwrap(tv.lockBadge)
+        XCTAssertFalse(sticky.isHidden)
+        XCTAssertEqual(sticky.frame.origin.x, 0)
+        XCTAssertEqual(sticky.frame.origin.y, 0)
+        XCTAssertEqual(sticky.frame.width, tv.bounds.width)
+        XCTAssertEqual(sticky.frame.height, StickyCommandHeaderView.height)
+        XCTAssertEqual(sticky.layer?.cornerRadius ?? -1, 0)
+        XCTAssertEqual(sticky.layer?.borderWidth ?? -1, 0)
+        XCTAssertEqual(lockBadge.frame.minY, sticky.frame.maxY + 6)
+
+        // Progress bar pushes dock down to ProgressBarView.height, and lockBadge shifts below dock.
+        tv.setProgress(ProgressReport(state: .normal, percent: 50))
+        XCTAssertEqual(sticky.frame.origin.y, ProgressBarView.height)
+        XCTAssertEqual(lockBadge.frame.minY, sticky.frame.maxY + 6)
+
+        // FindBar open immediately updates layoutOverlays() and increases trailingInset.
+        content.showFindBar()
+        let findBar = try XCTUnwrap(content.findBar)
+        XCTAssertFalse(findBar.isHidden)
+        XCTAssertGreaterThan(sticky.trailingInset, 8)
+        XCTAssertEqual(sticky.frame.width, tv.bounds.width)
+
+        // Closing FindBar immediately restores trailingInset to 8.
+        content.hideFindBar()
+        XCTAssertTrue(findBar.isHidden)
+        XCTAssertEqual(sticky.trailingInset, 8)
+
+        // Narrow pane with FindBar overlapping collapses sticky.frame to .zero without constraint conflicts.
+        content.showFindBar()
+        content.frame = NSRect(x: 0, y: 0, width: 340, height: 400)
+        content.layoutSubtreeIfNeeded()
+        XCTAssertEqual(sticky.frame, .zero)
+        XCTAssertEqual(lockBadge.frame.minY, ProgressBarView.height + 6)
+        content.hideFindBar()
+
+        // Restoring pane width and hiding sticky header via scrollback returns lockBadge to ProgressBarView.height + 6.
+        content.frame = NSRect(x: 0, y: 0, width: 640, height: 400)
+        content.layoutSubtreeIfNeeded()
+        XCTAssertEqual(sticky.frame.width, tv.bounds.width)
+        applySnapshot(to: tv, displayOffset: 0)
+        tv.updateStickyCommandHeader()
+        XCTAssertTrue(sticky.isHidden)
+        XCTAssertEqual(lockBadge.frame.minY, ProgressBarView.height + 6)
+    }
+
+    func testShortcutsAndContextMenuStayActiveWhenVisualsAreOff() {
+        SessionManager.shared.config.commandBlocksGutter = .off
+        SessionManager.shared.config.commandBlocksStickyHeader = .off
+        SessionManager.shared.config.commandBlocksBadges = false
+
+        let tv = TerminalView(pane: key(40))
+        tv.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
+        let failed = makeBlock(
+            id: 77,
+            phase: .finished,
+            command: "cargo build",
+            exitCode: 101,
+            durationMs: 1400,
+            totalOutputLines: 8,
+            viewportPromptRow: 0,
+            viewportEndRow: 8
+        )
+        tv.commandBlocks = [failed]
+        applySnapshot(to: tv, displayOffset: 2)
+        tv.updateStickyCommandHeader()
+        XCTAssertTrue(tv.stickyCommandHeader?.isHidden ?? true)
+
+        XCTAssertEqual(tv.targetedCommandBlock(preferFailure: false)?.id, 77)
+        XCTAssertEqual(tv.targetedCommandBlock(preferFailure: true)?.id, 77)
+
+        let menu = tv.contextMenu(link: nil, file: nil, commandBlock: failed)
+        let titles = menu.items.map(\.title)
+        XCTAssertTrue(titles.contains("Copy Command Output"))
+        XCTAssertTrue(titles.contains("Fold Command Output"))
+        XCTAssertTrue(titles.contains("Pin Output to Floating Card"))
+        XCTAssertTrue(titles.contains("Send Failure to Agent…"))
+    }
+
+    func testGutterOffSkipsUnfoldedHoverAndClickKeepsFoldSummaryAndGuardsStickyDockHover() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
+        let shaper = try makeShaper()
+
+        let p1 = key(51)
+        let content = TabContentView(root: .leaf(p1), focused: p1, zoomed: nil)
+        content.frame = NSRect(x: 0, y: 0, width: 640, height: 400)
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 400),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = content
+        content.layoutSubtreeIfNeeded()
+        defer { window.orderOut(nil) }
+
+        let tv = try XCTUnwrap(content.views[p1])
+        tv.shaper = shaper
+        let scale = tv.backingScale
+        let cellH = CGFloat(shaper.cellHeight) / scale
+        let padY = CGFloat(tv.padYPixels) / scale
+
+        let unfolded = makeBlock(
+            id: 10,
+            phase: .finished,
+            command: "ls -la",
+            exitCode: 0,
+            durationMs: 250,
+            folded: false,
+            totalOutputLines: 4,
+            hiddenOutputLines: 0,
+            promptAbsRow: 0,
+            commandAbsRow: 0,
+            outputAbsRow: 1,
+            endAbsRow: 4,
+            viewportPromptRow: 0,
+            viewportEndRow: 4
+        )
+        let folded = makeBlock(
+            id: 11,
+            phase: .finished,
+            command: "seq 30",
+            exitCode: 0,
+            durationMs: 300,
+            folded: true,
+            totalOutputLines: 30,
+            hiddenOutputLines: 30,
+            promptAbsRow: 5,
+            commandAbsRow: 5,
+            outputAbsRow: 6,
+            endAbsRow: 6,
+            viewportPromptRow: 5,
+            viewportEndRow: 6
+        )
+        tv.commandBlocks = [unfolded, folded]
+        applySnapshot(to: tv, displayOffset: 0)
+
+        var toggledBlockIds: [UInt64] = []
+        let router = CommandBlockActionRouter()
+        router.toggleFold = { _, id in
+            toggledBlockIds.append(id)
+            return true
+        }
+        tv.commandBlockActionRouter = router
+
+        let unfoldedGutterPoint = NSPoint(x: 2, y: padY + cellH * 1.5)
+        let foldSummaryPoint = NSPoint(x: 60, y: padY + cellH * 6.5)
+
+        // 1. In `.quiet`, hovering unfolded gutter sets hoveredBlockId; switching to `.off` via applyConfig clears it.
+        SessionManager.shared.config.commandBlocksGutter = .quiet
+        tv.lastMouseLocation = unfoldedGutterPoint
+        tv.updateHover(modifiers: [])
+        XCTAssertEqual(tv.hoveredBlockId, 10)
+
+        SessionManager.shared.config.commandBlocksGutter = .off
+        content.applyConfig()
+        XCTAssertNil(tv.hoveredBlockId)
+
+        // 2. In `.off`, unfolded gutter hover does NOT set hoveredBlockId, and mouseDown passes through to terminal.
+        tv.updateHover(modifiers: [])
+        XCTAssertNil(tv.hoveredBlockId)
+
+        let windowPointUnfolded = tv.convert(unfoldedGutterPoint, to: nil)
+        let downUnfolded = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: windowPointUnfolded,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 0,
+            clickCount: 1,
+            pressure: 1
+        ))
+        tv.mouseDown(with: downUnfolded)
+        XCTAssertTrue(toggledBlockIds.isEmpty)
+        XCTAssertEqual(tv.pressedButton, MouseButtonCode.left)
+
+        // 3. In `.off`, fold-summary row hover and left-click fold toggle STILL work.
+        tv.lastMouseLocation = foldSummaryPoint
+        tv.updateHover(modifiers: [])
+        XCTAssertEqual(tv.hoveredBlockId, 11)
+
+        let windowPointFold = tv.convert(foldSummaryPoint, to: nil)
+        let downFold = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: windowPointFold,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ))
+        tv.mouseDown(with: downFold)
+        XCTAssertEqual(toggledBlockIds, [11])
+        XCTAssertNil(tv.pressedButton)
+
+        // 4. Visible stickyCommandHeader suppresses updateHover on row 0 underneath the dock.
+        SessionManager.shared.config.commandBlocksGutter = .quiet
+        SessionManager.shared.config.commandBlocksStickyHeader = .scrollback
+        let scrolledBlock = makeBlock(
+            id: 12,
+            phase: .running,
+            command: "tail -f app.log",
+            viewportPromptRow: -3,
+            viewportEndRow: 5
+        )
+        tv.commandBlocks = [scrolledBlock]
+        applySnapshot(to: tv, displayOffset: 4)
+        tv.updateStickyCommandHeader()
+        let sticky = try XCTUnwrap(tv.stickyCommandHeader)
+        XCTAssertFalse(sticky.isHidden)
+        XCTAssertFalse(sticky.frame.isEmpty)
+
+        let underDockRow0 = NSPoint(x: 2, y: min(sticky.frame.midY, padY + cellH * 0.5))
+        tv.lastMouseLocation = underDockRow0
+        tv.updateHover(modifiers: [.command])
+        XCTAssertNil(tv.hoveredBlockId)
+        XCTAssertEqual(tv.hoverLink, 0)
+        XCTAssertNil(tv.hoverSpan)
+    }
+
+    func testFindBarOpenAcrossResize640To340To640AndOutsideHorizontalSpan() throws {
+        let p1 = key(61)
+        let content = TabContentView(root: .leaf(p1), focused: p1, zoomed: nil)
+        content.frame = NSRect(x: 0, y: 0, width: 640, height: 400)
+        content.layoutSubtreeIfNeeded()
+
+        let tv = try XCTUnwrap(content.views[p1])
+        let block = makeBlock(id: 1, command: "cargo test --workspace", viewportPromptRow: -3, viewportEndRow: 8)
+        applySnapshot(to: tv, displayOffset: 4)
+        tv.commandBlocks = [block]
+        tv.setLockBadgeVisible(true)
+        tv.updateStickyCommandHeader()
+        content.showFindBar()
+        content.layoutSubtreeIfNeeded()
+
+        let sticky = try XCTUnwrap(tv.stickyCommandHeader)
+        let findBar = try XCTUnwrap(content.findBar)
+        let lockBadge = try XCTUnwrap(tv.lockBadge)
+        XCTAssertFalse(findBar.isHidden)
+        XCTAssertEqual(sticky.frame.width, 640)
+        XCTAssertGreaterThan(sticky.trailingInset, 8)
+        let findBarInTv640 = tv.convert(findBar.frame, from: content)
+        XCTAssertLessThanOrEqual(sticky.frame.width - sticky.trailingInset, findBarInTv640.minX)
+        XCTAssertEqual(lockBadge.frame.minY, sticky.frame.maxY + 6)
+
+        // Resize 640 -> 340 with findBar open: layoutPanes updates findBar.frame BEFORE layoutOverlays,
+        // so stickyCommandHeader collapses to .zero cleanly.
+        content.frame = NSRect(x: 0, y: 0, width: 340, height: 400)
+        content.layoutSubtreeIfNeeded()
+        XCTAssertEqual(sticky.frame, .zero)
+        XCTAssertEqual(lockBadge.frame.minY, 6)
+
+        // Resize 340 -> 640 with findBar still open: stickyCommandHeader restores full-width without overlapping findBar.
+        content.frame = NSRect(x: 0, y: 0, width: 640, height: 400)
+        content.layoutSubtreeIfNeeded()
+        XCTAssertEqual(sticky.frame.width, 640)
+        XCTAssertEqual(sticky.frame.height, StickyCommandHeaderView.height)
+        XCTAssertGreaterThan(sticky.trailingInset, 8)
+        let restoredBarInTv = tv.convert(findBar.frame, from: content)
+        XCTAssertLessThanOrEqual(sticky.frame.width - sticky.trailingInset, restoredBarInTv.minX)
+        XCTAssertEqual(lockBadge.frame.minY, sticky.frame.maxY + 6)
+        content.hideFindBar()
+
+        // Split pane outside findBar's horizontal span (left pane) keeps default trailingInset = 8.
+        let pLeft = key(62)
+        let pRight = key(63)
+        let splitContent = TabContentView(
+            root: .split(axis: .horizontal, ratio: 0.35, first: .leaf(pLeft), second: .leaf(pRight)),
+            focused: pLeft,
+            zoomed: nil
+        )
+        splitContent.frame = NSRect(x: 0, y: 0, width: 900, height: 400)
+        splitContent.layoutSubtreeIfNeeded()
+        let leftTv = try XCTUnwrap(splitContent.views[pLeft])
+        applySnapshot(to: leftTv, displayOffset: 4)
+        leftTv.commandBlocks = [block]
+        leftTv.updateStickyCommandHeader()
+        splitContent.showFindBar()
+        splitContent.layoutSubtreeIfNeeded()
+        let leftSticky = try XCTUnwrap(leftTv.stickyCommandHeader)
+        XCTAssertEqual(leftSticky.frame.width, leftTv.bounds.width)
+        XCTAssertEqual(leftSticky.trailingInset, 8)
+    }
+
+    func testApplyConfigTurningStickyHeaderOnClearsRow0HoveredBlockId() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
+        let shaper = try makeShaper()
+
+        let p1 = key(71)
+        let content = TabContentView(root: .leaf(p1), focused: p1, zoomed: nil)
+        content.frame = NSRect(x: 0, y: 0, width: 640, height: 400)
+        content.layoutSubtreeIfNeeded()
+
+        let tv = try XCTUnwrap(content.views[p1])
+        tv.shaper = shaper
+        let scale = tv.backingScale
+        let cellH = CGFloat(shaper.cellHeight) / scale
+        let padY = CGFloat(tv.padYPixels) / scale
+
+        let block = makeBlock(
+            id: 99,
+            phase: .finished,
+            command: "cargo test",
+            exitCode: 1,
+            viewportPromptRow: -3,
+            viewportEndRow: 6
+        )
+        tv.commandBlocks = [block]
+        applySnapshot(to: tv, displayOffset: 0)
+
+        SessionManager.shared.config.commandBlocksGutter = .quiet
+        SessionManager.shared.config.commandBlocksStickyHeader = .off
+        content.applyConfig()
+        XCTAssertTrue(tv.stickyCommandHeader?.isHidden ?? true)
+
+        let row0GutterPoint = NSPoint(x: 2, y: padY + cellH * 0.5)
+        tv.lastMouseLocation = row0GutterPoint
+        tv.updateHover(modifiers: [])
+        XCTAssertEqual(tv.hoveredBlockId, 99)
+
+        // Enabling sticky header (`always` at displayOffset == 0) via applyConfig must show the dock
+        // and immediately clear row-0 hoveredBlockId beneath it.
+        SessionManager.shared.config.commandBlocksStickyHeader = .always
+        content.applyConfig()
+        XCTAssertEqual(tv.stickyCommandHeader?.isHidden, false)
+        XCTAssertNil(tv.hoveredBlockId)
     }
 }

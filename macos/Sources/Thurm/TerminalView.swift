@@ -88,6 +88,8 @@ private struct RenderStateStamp: Equatable {
     let terminalAnchorBottom: Bool
     let commandBlocks: [CommandBlockInfo]
     let hoveredBlockId: UInt64?
+    let commandBlocksGutter: CommandBlockGutterMode
+    let commandBlocksBadges: Bool
 }
 
 /// One terminal pane: a CAMetalLayer backed view that renders the daemon's grid and forwards
@@ -1334,7 +1336,9 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             smoothResizeProgress: smoothResizeProgress,
             terminalAnchorBottom: config.terminalAnchor == .bottom,
             commandBlocks: commandBlocks,
-            hoveredBlockId: hoveredBlockId
+            hoveredBlockId: hoveredBlockId,
+            commandBlocksGutter: config.commandBlocksGutter,
+            commandBlocksBadges: config.commandBlocksBadges
         )
         if hasDrawn, !renderer.wantsAnotherFrame, !resizeSettled, !resizeEndedNeedsRedraw, stamp == lastDrawnStamp {
             if perfEnabled {
@@ -1387,7 +1391,9 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
                                   terminalAnchorBottom: config.terminalAnchor == .bottom,
                                   onSubmit: submitHandler,
                                   commandBlocks: commandBlocks,
-                                  hoveredBlockId: hoveredBlockId)
+                                  hoveredBlockId: hoveredBlockId,
+                                  commandBlocksGutter: config.commandBlocksGutter,
+                                  commandBlocksBadges: config.commandBlocksBadges)
         let surfaceVec = renderer.surfaceColor(params: params)
         let components = [CGFloat(surfaceVec.x), CGFloat(surfaceVec.y), CGFloat(surfaceVec.z), CGFloat(surfaceVec.w)]
         let colorSpace: NSColorSpace = config.displayP3 ? .displayP3 : .sRGB

@@ -715,6 +715,8 @@ final class SettingsPerfAndThemeTests: XCTestCase {
             ("session.quit", ["detach", "terminate"]),
             ("updates.channel", ["auto", "release", "tip"]),
             ("terminal.custom_url_schemes", ["ask", "always", "never"]),
+            ("terminal.command_blocks_gutter", ["quiet", "always", "off"]),
+            ("terminal.command_blocks_sticky_header", ["scrollback", "always", "off"]),
         ] {
             let item = try XCTUnwrap(SettingItem(json: [
                 "key": key,

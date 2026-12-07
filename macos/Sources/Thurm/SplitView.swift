@@ -616,6 +616,12 @@ final class TabContentView: NSView {
             parts.rim.isHidden = !visible.contains(id)
         }
         updateDimming()
+        if let bar = findBar, !bar.isHidden {
+            let size = bar.fittingSize
+            let width = min(max(size.width, 320), max(200, full.width - 24))
+            bar.frame = NSRect(x: full.maxX - width - 12, y: full.minY + 8, width: width,
+                               height: max(size.height, 34))
+        }
         let now = layoutTime
         for (id, rect) in frames {
             guard let view = surfaceView(for: id) ?? leaving[id]?.view else { continue }
@@ -714,10 +720,7 @@ final class TabContentView: NSView {
             }
         }
         if let bar = findBar, !bar.isHidden {
-            let size = bar.fittingSize
-            let width = min(max(size.width, 320), max(200, full.width - 24))
-            bar.frame = NSRect(x: full.maxX - width - 12, y: full.minY + 8, width: width,
-                               height: max(size.height, 34))
+            views.values.forEach { $0.layoutOverlays() }
         }
         layoutBottomRight(in: full)
         layoutPinnedOutputCards(in: full)
@@ -1772,12 +1775,14 @@ final class TabContentView: NSView {
         guard let bar = findBar else { return }
         bar.isHidden = false
         layoutPanes()
+        views.values.forEach { $0.layoutOverlays() }
         bar.activate()
     }
 
     func hideFindBar() {
         guard let bar = findBar, !bar.isHidden else { return }
         bar.isHidden = true
+        views.values.forEach { $0.layoutOverlays() }
         if let responder = activeResponder(for: focusedSurface), !responder.isHiddenOrHasHiddenAncestor {
             window?.makeFirstResponder(responder)
         }
@@ -1827,6 +1832,12 @@ final class TabContentView: NSView {
         views.values.forEach {
             $0.needsRender = true
             if $0.isInCopyMode { $0.updateCopyModeOverlay() }
+            $0.updateStickyCommandHeader()
+            if $0.lastMouseLocation != nil {
+                $0.updateHover(modifiers: NSEvent.modifierFlags)
+            } else if SessionManager.shared.config.commandBlocksGutter == .off {
+                $0.hoveredBlockId = nil
+            }
         }
         browserControllers.values.forEach { $0.applyTheme() }
         layoutPanes()

@@ -259,6 +259,26 @@ pub enum TerminalAnchor {
     Bottom,
 }
 
+/// How command block left gutter rails are shown (`[terminal] command_blocks_gutter`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CommandBlockGutter {
+    #[default]
+    Quiet,
+    Always,
+    Off,
+}
+
+/// How the sticky command header docks at the top edge (`[terminal] command_blocks_sticky_header`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CommandBlockStickyHeader {
+    #[default]
+    Scrollback,
+    Always,
+    Off,
+}
+
 /// Whether edge cells' background colors extend into window padding.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
@@ -565,6 +585,12 @@ pub struct TerminalConfig {
     pub trusted_url_schemes: Vec<String>,
     /// Where primary-screen output anchors when fewer lines are used (`top` or `bottom`).
     pub terminal_anchor: TerminalAnchor,
+    /// When command block left gutter rails are shown (`quiet`, `always`, or `off`).
+    pub command_blocks_gutter: CommandBlockGutter,
+    /// When the sticky command header docks at the top edge (`scrollback`, `always`, or `off`).
+    pub command_blocks_sticky_header: CommandBlockStickyHeader,
+    /// Show right-aligned duration and exit-code badges on finished command prompt rows.
+    pub command_blocks_badges: bool,
 }
 
 impl Default for TerminalConfig {
@@ -590,6 +616,9 @@ impl Default for TerminalConfig {
             custom_url_schemes: CustomUrlSchemesMode::Ask,
             trusted_url_schemes: Vec::new(),
             terminal_anchor: TerminalAnchor::Top,
+            command_blocks_gutter: CommandBlockGutter::Quiet,
+            command_blocks_sticky_header: CommandBlockStickyHeader::Scrollback,
+            command_blocks_badges: true,
         }
     }
 }
