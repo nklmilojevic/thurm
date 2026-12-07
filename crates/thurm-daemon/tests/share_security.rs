@@ -1,6 +1,8 @@
 //! End-to-end security & functional regression suite for ephemeral sharing (`CAP_SHARE`) and
 //! live peer presence (`CAP_PRESENCE`) against the real `thurmd` daemon.
 
+#![allow(clippy::disallowed_methods)] // a test process of its own: `thurmd`'s SPAWN_LOCK is not reachable
+
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;

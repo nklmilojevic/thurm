@@ -63,6 +63,7 @@ pub static SPAWN_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
 /// Starts `cmd` under [`SPAWN_LOCK`] (held only for the start, not while it runs).
 pub fn spawn_locked(cmd: &mut Command) -> io::Result<std::process::Child> {
     let _guard = SPAWN_LOCK.lock();
+    #[allow(clippy::disallowed_methods)]
     cmd.spawn()
 }
 

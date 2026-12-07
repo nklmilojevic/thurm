@@ -103,7 +103,15 @@ impl WireGuardServer {
         // change or peer reload on the same listen socket never races with AddrInUse.
         stop_locked(&mut guard);
 
-        let server = match WgServer::listen(resolved) {
+        // Bind under `SPAWN_LOCK`. On macOS, `UdpSocket::bind` sets `FIOCLEX` after `socket()`,
+        // so a spawn in that gap would hand the socket to a child for good; and a spawn still in
+        // flight from before `stop_locked` holds a copy of the old socket until its `exec`,
+        // keeping the port bound. Taking the lock waits that spawn out.
+        let listened = {
+            let _spawning = crate::pty::SPAWN_LOCK.lock();
+            WgServer::listen(resolved)
+        };
+        let server = match listened {
             Ok(s) => Arc::new(s),
             Err(e) => return Err(format!("start wireguard listener: {e}")),
         };
@@ -605,5 +613,72 @@ mod tests {
         daemon.notify_shutdown();
         assert!(!daemon.wireguard.is_running());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn restart_on_the_same_port_survives_concurrent_spawns() {
+        struct Spawners {
+            stop: Arc<AtomicBool>,
+            threads: Vec<std::thread::JoinHandle<()>>,
+        }
+        impl Drop for Spawners {
+            fn drop(&mut self) {
+                self.stop.store(true, Ordering::Relaxed);
+                for t in self.threads.drain(..) {
+                    let _ = t.join();
+                }
+            }
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let threads: Vec<_> = (0..4)
+            .map(|_| {
+                let stop = stop.clone();
+                std::thread::spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let mut cmd = std::process::Command::new("/bin/sh");
+                        cmd.args(["-c", ""])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null());
+                        if let Ok(mut child) = crate::pty::spawn_locked(&mut cmd) {
+                            let _ = child.wait();
+                        }
+                    }
+                })
+            })
+            .collect();
+        let _spawners = Spawners { stop, threads };
+
+        let server_sk = SecretKey::generate();
+        let peer_sk = SecretKey::generate();
+        let mut cfg = WireGuardListenConfig {
+            enabled: true,
+            listen: format!("127.0.0.1:{}", free_udp_port()),
+            port: 7297,
+            private_key: Some(secret_b64(&server_sk).into()),
+            private_key_file: None,
+            address: Some("10.90.0.1/24".into()),
+            mtu: None,
+            peers: vec![WireGuardListenPeerConfig {
+                name: None,
+                public_key: peer_sk.public_key().to_base64(),
+                preshared_key: None,
+                preshared_key_file: None,
+                allowed_ips: vec!["10.90.0.2/32".into()],
+            }],
+        };
+        let wg = WireGuardServer::new(Arc::new(AtomicUsize::new(0)));
+        wg.configure(&cfg).expect("start listener");
+        for round in 0..40 {
+            wg.stop();
+            wg.configure(&cfg)
+                .unwrap_or_else(|e| panic!("restart {round} on the same port: {e}"));
+            cfg.port = if cfg.port == 7297 { 7298 } else { 7297 };
+            wg.configure(&cfg)
+                .unwrap_or_else(|e| panic!("reload {round} on the same port: {e}"));
+            assert!(wg.is_running());
+        }
+        wg.stop();
     }
 }
