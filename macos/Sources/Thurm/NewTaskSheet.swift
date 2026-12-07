@@ -38,7 +38,12 @@ final class NewTaskSheetModel: ObservableObject {
     typealias PresetsProvider = @MainActor (HostId) -> [AgentPreset]
 
     @Published var mode: NewTaskSheetMode
-    @Published var repoPath: String
+    @Published var repoPath: String {
+        didSet {
+            guard repoPath != oldValue else { return }
+            refreshProjectTrust()
+        }
+    }
     @Published var selectedHost: HostId
     @Published var selectedBackend: TaskBackendPreference = .auto
     @Published var selectedSinglePreset: String?
@@ -72,6 +77,9 @@ final class NewTaskSheetModel: ObservableObject {
     private let presetsProvider: PresetsProvider
     private let trustLoader: TrustLoader
     private var checkGeneration: UInt64 = 0
+    private var trustRefreshTask: Task<Void, Never>?
+
+    var activeTrustRefreshTaskForTesting: Task<Void, Never>? { trustRefreshTask }
 
     init(
         initialMode: NewTaskSheetMode = .single,
@@ -118,37 +126,47 @@ final class NewTaskSheetModel: ObservableObject {
         }
     }
 
-    func refreshProjectTrust() {
+    @discardableResult
+    func refreshProjectTrust() -> Task<Void, Never>? {
+        trustRefreshTask?.cancel()
+        trustRefreshTask = nil
         let trimmed = repoPath.trimmingCharacters(in: .whitespacesAndNewlines)
         checkGeneration &+= 1
         let gen = checkGeneration
         projectCheckError = nil
         trustCommands = false
         skipSetup = false
+        bootstrapInfo = .empty
         guard !trimmed.isEmpty else {
-            bootstrapInfo = .empty
             isCheckingProject = false
-            return
+            return nil
         }
         isCheckingProject = true
-        Task { @MainActor [weak self] in
+        let loader = trustLoader
+        let task = Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let info = try await self.trustLoader(trimmed)
-                guard self.checkGeneration == gen else { return }
+                let info = try await loader(trimmed)
+                guard !Task.isCancelled, self.checkGeneration == gen else { return }
                 self.bootstrapInfo = info
                 self.projectCheckError = nil
                 self.isCheckingProject = false
+            } catch is CancellationError {
+                return
             } catch {
-                guard self.checkGeneration == gen else { return }
+                guard !Task.isCancelled, self.checkGeneration == gen else { return }
                 self.bootstrapInfo = .empty
                 self.projectCheckError = error.localizedDescription
                 self.isCheckingProject = false
             }
         }
+        trustRefreshTask = task
+        return task
     }
 
     func applyProjectTrustForTesting(_ info: ProjectBootstrapInfo, error: String? = nil) {
+        trustRefreshTask?.cancel()
+        trustRefreshTask = nil
         checkGeneration &+= 1
         bootstrapInfo = info
         projectCheckError = error
@@ -731,8 +749,11 @@ struct NewTaskSheetView: View {
             panel.directoryURL = URL(fileURLWithPath: current)
         }
         if panel.runModal() == .OK, let url = panel.url {
-            model.repoPath = url.path
-            model.refreshProjectTrust()
+            if model.repoPath == url.path {
+                model.refreshProjectTrust()
+            } else {
+                model.repoPath = url.path
+            }
         }
     }
 }
@@ -840,23 +861,72 @@ final class NewTaskSheetPresenter {
         }
     }
 
-    /// Default M3 launch flow using `TasksStore`, `SessionManager`, and `TaskPromptDispatcher`.
-    private func defaultLaunch(_ request: TaskLaunchRequest) async throws {
+    func prepareTasksForLaunch(
+        _ request: TaskLaunchRequest,
+        store: TasksStore = .shared,
+        compareGroup: String? = nil
+    ) async throws -> [TaskRecord] {
+        try await store.pinTrustIfNeeded(
+            path: request.repoPath,
+            trustProject: request.trustProject,
+            noSetup: request.noSetup,
+            bootstrap: request.projectBootstrap
+        )
         switch request.mode {
         case .single:
-            let preset = request.presets.first
-            let record = try await TasksStore.shared.prepare(
+            let record = try await store.prepare(
                 host: request.host,
                 path: request.repoPath,
                 branch: request.branch,
                 base: request.base,
                 backend: request.isRemoteHost ? nil : request.backend,
-                preset: preset,
+                preset: request.presets.first,
                 prompt: request.prompt,
                 compareGroup: nil,
-                trust: request.trustProject,
+                trust: false,
                 noSetup: request.noSetup
             )
+            return [record]
+
+        case .compare:
+            guard (2...3).contains(request.presets.count) else {
+                throw TaskStoreError.remoteError("Compare Arena requires 2 or 3 presets.")
+            }
+            let group = compareGroup ?? ("arena-" + String(UUID().uuidString.prefix(8)).lowercased())
+            var createdRecords: [TaskRecord] = []
+            do {
+                for preset in request.presets {
+                    let rec = try await store.prepare(
+                        host: request.host,
+                        path: request.repoPath,
+                        branch: nil,
+                        base: request.base,
+                        backend: request.isRemoteHost ? nil : request.backend,
+                        preset: preset,
+                        prompt: request.prompt,
+                        compareGroup: group,
+                        trust: false,
+                        noSetup: request.noSetup
+                    )
+                    createdRecords.append(rec)
+                }
+            } catch {
+                for rec in createdRecords {
+                    _ = try? await store.cleanup(id: rec.id, force: true, runTeardown: false)
+                }
+                throw error
+            }
+            return createdRecords
+        }
+    }
+
+    /// Default M3 launch flow using `TasksStore`, `SessionManager`, and `TaskPromptDispatcher`.
+    private func defaultLaunch(_ request: TaskLaunchRequest) async throws {
+        let createdRecords = try await prepareTasksForLaunch(request)
+        switch request.mode {
+        case .single:
+            guard let record = createdRecords.first else { return }
+            let preset = request.presets.first
             let sm = SessionManager.shared
             let hostWindowCtrl = sm.currentRegularController ?? sm.currentController
             let size = sm.gridSize(forPoints: hostWindowCtrl?.content.bounds.size ?? sm.defaultContentSize())
@@ -881,34 +951,6 @@ final class NewTaskSheetPresenter {
             }
 
         case .compare:
-            guard (2...3).contains(request.presets.count) else {
-                throw TaskStoreError.remoteError("Compare Arena requires 2 or 3 presets.")
-            }
-            let group = "arena-" + String(UUID().uuidString.prefix(8)).lowercased()
-            var createdRecords: [TaskRecord] = []
-            do {
-                for preset in request.presets {
-                    let rec = try await TasksStore.shared.prepare(
-                        host: request.host,
-                        path: request.repoPath,
-                        branch: nil,
-                        base: request.base,
-                        backend: request.isRemoteHost ? nil : request.backend,
-                        preset: preset,
-                        prompt: request.prompt,
-                        compareGroup: group,
-                        trust: request.trustProject,
-                        noSetup: request.noSetup
-                    )
-                    createdRecords.append(rec)
-                }
-            } catch {
-                for rec in createdRecords {
-                    _ = try? await TasksStore.shared.cleanup(id: rec.id, force: true, runTeardown: false)
-                }
-                throw error
-            }
-
             let sm = SessionManager.shared
             let hostWindowCtrl = sm.currentRegularController ?? sm.currentController
             let size = sm.gridSize(forPoints: hostWindowCtrl?.content.bounds.size ?? sm.defaultContentSize())

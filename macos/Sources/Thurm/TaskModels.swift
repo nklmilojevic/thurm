@@ -982,6 +982,57 @@ final class TasksStore: ObservableObject {
         }
     }
 
+    /// Pins the inspected `.thurm.toml` SHA-256 via `task_set_trusted` when `trustProject` is true
+    /// and `noSetup` is false. No-ops when `bootstrap.sha256` is nil/empty (no `.thurm.toml`), so
+    /// subsequent `prepare(..., trust: false)` calls fail closed if a config appeared on disk.
+    func pinTrustIfNeeded(
+        path: String,
+        trustProject: Bool,
+        noSetup: Bool,
+        bootstrap: ProjectBootstrapInfo
+    ) async throws {
+        guard trustProject,
+              !noSetup,
+              let sha = bootstrap.sha256?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !sha.isEmpty else {
+            return
+        }
+        try await setTrusted(path: path, sha256: sha)
+    }
+
+    func prepareWithPinnedTrust(
+        host: String = localHost,
+        path: String,
+        branch: String? = nil,
+        base: String? = nil,
+        backend: TaskBackendPreference? = nil,
+        preset: String? = nil,
+        prompt: String? = nil,
+        compareGroup: String? = nil,
+        trustProject: Bool,
+        noSetup: Bool,
+        bootstrap: ProjectBootstrapInfo
+    ) async throws -> TaskRecord {
+        try await pinTrustIfNeeded(
+            path: path,
+            trustProject: trustProject,
+            noSetup: noSetup,
+            bootstrap: bootstrap
+        )
+        return try await prepare(
+            host: host,
+            path: path,
+            branch: branch,
+            base: base,
+            backend: backend,
+            preset: preset,
+            prompt: prompt,
+            compareGroup: compareGroup,
+            trust: false,
+            noSetup: noSetup
+        )
+    }
+
     func prepare(
         host: String = localHost,
         path: String,

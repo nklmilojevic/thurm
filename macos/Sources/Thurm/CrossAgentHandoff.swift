@@ -11,6 +11,7 @@ struct CrossAgentHandoffRequest: Equatable, Sendable {
     var trustProject: Bool
     var noSetup: Bool
     var splitDirection: SplitDirName?
+    var projectBootstrap: ProjectBootstrapInfo
 
     init(
         sourcePane: PaneKey,
@@ -21,7 +22,8 @@ struct CrossAgentHandoffRequest: Equatable, Sendable {
         backend: TaskBackendPreference = .auto,
         trustProject: Bool = false,
         noSetup: Bool = false,
-        splitDirection: SplitDirName? = .right
+        splitDirection: SplitDirName? = .right,
+        projectBootstrap: ProjectBootstrapInfo = .empty
     ) {
         self.sourcePane = sourcePane
         self.mode = mode
@@ -32,6 +34,7 @@ struct CrossAgentHandoffRequest: Equatable, Sendable {
         self.trustProject = trustProject
         self.noSetup = noSetup
         self.splitDirection = splitDirection
+        self.projectBootstrap = projectBootstrap
     }
 }
 
@@ -73,6 +76,7 @@ final class CrossAgentHandoffCoordinator {
         var fetchGitDiff: @MainActor @Sendable (PaneKey) async -> GitDiff?
         var fetchGitCommits: @MainActor @Sendable (PaneKey, Int) async -> [GitCommitInfo]
         var buildBundle: @MainActor @Sendable (HandoffBundleInput) async throws -> HandoffBundleOutput
+        var setProjectTrusted: @MainActor @Sendable (_ path: String, _ sha256: String) async throws -> Void
         var prepareTask: @MainActor @Sendable (CrossAgentHandoffRequest, String) async throws -> TaskRecord
         var setTaskPane: @MainActor @Sendable (String, UInt64?) async throws -> Void
         var openTargetPane: @MainActor @Sendable (
@@ -83,6 +87,44 @@ final class CrossAgentHandoffCoordinator {
             _ splitDirection: SplitDirName?
         ) async throws -> PaneKey
         var dispatchPrompt: @MainActor @Sendable (_ pane: PaneKey, _ prompt: String) async throws -> Void
+
+        init(
+            paneInfo: @escaping @MainActor @Sendable (PaneKey) -> PaneInfo?,
+            hasCapability: @escaping @MainActor @Sendable (HostId, String) -> Bool,
+            fetchAgentStreamPage: @escaping @MainActor @Sendable (PaneKey, Int) async -> AgentStreamSnapshot?,
+            fetchTodo: @escaping @MainActor @Sendable (PaneKey) async -> TodoList?,
+            fetchGitDiffScoped: @escaping @MainActor @Sendable (PaneKey, GitDiffScope) async -> GitDiff?,
+            fetchGitDiff: @escaping @MainActor @Sendable (PaneKey) async -> GitDiff?,
+            fetchGitCommits: @escaping @MainActor @Sendable (PaneKey, Int) async -> [GitCommitInfo],
+            buildBundle: @escaping @MainActor @Sendable (HandoffBundleInput) async throws -> HandoffBundleOutput,
+            setProjectTrusted: @escaping @MainActor @Sendable (_ path: String, _ sha256: String) async throws -> Void = { path, sha256 in
+                try await TasksStore.shared.setTrusted(path: path, sha256: sha256)
+            },
+            prepareTask: @escaping @MainActor @Sendable (CrossAgentHandoffRequest, String) async throws -> TaskRecord,
+            setTaskPane: @escaping @MainActor @Sendable (String, UInt64?) async throws -> Void,
+            openTargetPane: @escaping @MainActor @Sendable (
+                _ sourcePane: PaneKey,
+                _ targetPreset: String,
+                _ cwd: String?,
+                _ inheritCwd: Bool,
+                _ splitDirection: SplitDirName?
+            ) async throws -> PaneKey,
+            dispatchPrompt: @escaping @MainActor @Sendable (_ pane: PaneKey, _ prompt: String) async throws -> Void
+        ) {
+            self.paneInfo = paneInfo
+            self.hasCapability = hasCapability
+            self.fetchAgentStreamPage = fetchAgentStreamPage
+            self.fetchTodo = fetchTodo
+            self.fetchGitDiffScoped = fetchGitDiffScoped
+            self.fetchGitDiff = fetchGitDiff
+            self.fetchGitCommits = fetchGitCommits
+            self.buildBundle = buildBundle
+            self.setProjectTrusted = setProjectTrusted
+            self.prepareTask = prepareTask
+            self.setTaskPane = setTaskPane
+            self.openTargetPane = openTargetPane
+            self.dispatchPrompt = dispatchPrompt
+        }
 
         static let live = Transport(
             paneInfo: { pane in
@@ -156,8 +198,17 @@ final class CrossAgentHandoffCoordinator {
             buildBundle: { input in
                 try await TasksStore.shared.buildHandoffBundle(input)
             },
+            setProjectTrusted: { path, sha256 in
+                try await TasksStore.shared.setTrusted(path: path, sha256: sha256)
+            },
             prepareTask: { req, repoPath in
-                try await TasksStore.shared.prepare(
+                if req.trustProject,
+                   !req.noSetup,
+                   let sha = req.projectBootstrap.sha256?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !sha.isEmpty {
+                    try await TasksStore.shared.setTrusted(path: repoPath, sha256: sha)
+                }
+                return try await TasksStore.shared.prepare(
                     host: req.sourcePane.host,
                     path: repoPath,
                     branch: nil,
@@ -166,7 +217,7 @@ final class CrossAgentHandoffCoordinator {
                     preset: req.targetPreset,
                     prompt: nil,
                     compareGroup: nil,
-                    trust: req.trustProject,
+                    trust: false,
                     noSetup: req.noSetup
                 )
             },
@@ -269,7 +320,15 @@ final class CrossAgentHandoffCoordinator {
                   !repoPath.isEmpty else {
                 throw CrossAgentHandoffError.missingRepositoryPath
             }
-            let record = try await transport.prepareTask(request, repoPath)
+            if request.trustProject,
+               !request.noSetup,
+               let sha = request.projectBootstrap.sha256?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !sha.isEmpty {
+                try await transport.setProjectTrusted(repoPath, sha)
+            }
+            var prepareRequest = request
+            prepareRequest.trustProject = false
+            let record = try await transport.prepareTask(prepareRequest, repoPath)
             createdTask = record
             targetCwd = record.worktree
             branch = record.branch
@@ -459,6 +518,8 @@ final class CrossAgentHandoffCoordinator {
 
 @MainActor
 final class HandOffSheetModel: ObservableObject {
+    typealias TrustLoader = @MainActor (String) async throws -> ProjectBootstrapInfo
+
     enum Placement: String, CaseIterable, Identifiable {
         case splitRight = "Split Right"
         case splitDown = "Split Down"
@@ -486,37 +547,99 @@ final class HandOffSheetModel: ObservableObject {
     @Published var createNewWorktree: Bool = false
     @Published var backend: TaskBackendPreference = .auto
     @Published var bootstrapInfo: ProjectBootstrapInfo = .empty
-    @Published var trustCommands: Bool = false
-    @Published var skipSetup: Bool = false
+    @Published var trustCommands: Bool = false {
+        didSet {
+            if trustCommands && skipSetup {
+                skipSetup = false
+            }
+        }
+    }
+    @Published var skipSetup: Bool = false {
+        didSet {
+            if skipSetup && trustCommands {
+                trustCommands = false
+            }
+        }
+    }
+    @Published private(set) var isCheckingProject: Bool = false
+    @Published private(set) var projectCheckError: String?
     @Published var isSubmitting: Bool = false
     @Published var errorMessage: String?
 
-    init(sourcePane: PaneKey, repoPath: String, availablePresets: [AgentPreset]) {
+    private let trustLoader: TrustLoader
+    private var trustCheckGeneration: UInt64 = 0
+    private var trustLoadTask: Task<Void, Never>?
+
+    init(
+        sourcePane: PaneKey,
+        repoPath: String,
+        availablePresets: [AgentPreset],
+        trustLoader: @escaping TrustLoader = { try await TasksStore.shared.trustProject(path: $0) }
+    ) {
         self.sourcePane = sourcePane
         self.repoPath = repoPath
         self.availablePresets = availablePresets
         self.targetPreset = availablePresets.first?.name ?? "codex"
+        self.trustLoader = trustLoader
     }
 
-    func loadProjectTrustIfNeeded() {
+    @discardableResult
+    func loadProjectTrustIfNeeded() -> Task<Void, Never>? {
+        trustLoadTask?.cancel()
+        trustLoadTask = nil
+        trustCheckGeneration &+= 1
+        let gen = trustCheckGeneration
+
+        bootstrapInfo = .empty
+        trustCommands = false
+        skipSetup = false
+        if projectCheckError != nil {
+            errorMessage = nil
+        }
+        projectCheckError = nil
+
         let trimmed = repoPath.trimmingCharacters(in: .whitespacesAndNewlines)
         guard createNewWorktree, !trimmed.isEmpty else {
-            bootstrapInfo = .empty
-            return
+            isCheckingProject = false
+            return nil
         }
-        Task { @MainActor [weak self] in
+
+        isCheckingProject = true
+        let loader = trustLoader
+        let task = Task { @MainActor [weak self] in
             guard let self else { return }
-            if let info = try? await TasksStore.shared.trustProject(path: trimmed) {
+            do {
+                let info = try await loader(trimmed)
+                guard !Task.isCancelled, self.trustCheckGeneration == gen else { return }
                 self.bootstrapInfo = info
+                self.projectCheckError = nil
+                self.isCheckingProject = false
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled, self.trustCheckGeneration == gen else { return }
+                self.bootstrapInfo = .empty
+                self.trustCommands = false
+                self.skipSetup = false
+                self.isCheckingProject = false
+                let msg = error.localizedDescription
+                self.projectCheckError = msg
+                self.errorMessage = msg
             }
         }
+        trustLoadTask = task
+        return task
     }
 
     var canSubmit: Bool {
         guard !isSubmitting else { return false }
         guard !targetPreset.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
-        if createNewWorktree && bootstrapInfo.requiresTrustDecision && !trustCommands && !skipSetup {
-            return false
+        if createNewWorktree {
+            if isCheckingProject { return false }
+            if let projectCheckError, !projectCheckError.isEmpty { return false }
+            if bootstrapInfo.requiresTrustDecision && !trustCommands && !skipSetup {
+                return false
+            }
         }
         return true
     }
@@ -533,7 +656,8 @@ final class HandOffSheetModel: ObservableObject {
             backend: backend,
             trustProject: trustCommands,
             noSetup: skipSetup,
-            splitDirection: placement.splitDirection
+            splitDirection: placement.splitDirection,
+            projectBootstrap: bootstrapInfo
         )
     }
 }
@@ -665,6 +789,15 @@ private struct HandOffSheetView: View {
                                         }
                                     }
                                     Spacer()
+                                }
+                            }
+                            if model.createNewWorktree && model.isCheckingProject {
+                                HStack(spacing: 6) {
+                                    ProgressView()
+                                        .controlSize(.small)
+                                    Text("Inspecting .thurm.toml…")
+                                        .font(.system(size: 11.5))
+                                        .foregroundStyle(theme.secondaryText)
                                 }
                             }
                             if model.createNewWorktree && model.bootstrapInfo.requiresTrustDecision {

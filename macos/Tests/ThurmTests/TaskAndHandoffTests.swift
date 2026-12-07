@@ -196,8 +196,9 @@ final class TaskAndHandoffTests: XCTestCase {
             status: .active,
             pendingCleanup: false
         )
-        var paneTask = sampleTask
-        paneTask.pane = 19
+        var mutablePaneTask = sampleTask
+        mutablePaneTask.pane = 19
+        let paneTask = mutablePaneTask
 
         let store = TasksStore { raw in
             guard let data = raw.data(using: .utf8),
@@ -444,6 +445,311 @@ final class TaskAndHandoffTests: XCTestCase {
         XCTAssertFalse(model.canLaunch)
     }
 
+    @MainActor
+    func testNewTaskSheetRepoPathEditClearsTrustAndRefreshesWithoutSubmit() async throws {
+        final class LoaderLog: @unchecked Sendable {
+            var requestedPaths: [String] = []
+        }
+        let log = LoaderLog()
+
+        let repoAInfo = ProjectBootstrapInfo(
+            hasConfig: true,
+            trusted: false,
+            sha256: String(repeating: "a", count: 64),
+            backend: .cow,
+            base: "main",
+            setup: ["npm ci"],
+            teardown: [],
+            cacheSymlinks: [],
+            warnings: []
+        )
+        let repoBInfo = ProjectBootstrapInfo(
+            hasConfig: true,
+            trusted: false,
+            sha256: String(repeating: "b", count: 64),
+            backend: .gitWorktree,
+            base: "develop",
+            setup: ["cargo check"],
+            teardown: [],
+            cacheSymlinks: [],
+            warnings: []
+        )
+
+        let model = NewTaskSheetModel(
+            initialMode: .single,
+            initialRepoPath: "/tmp/repo-a",
+            initialHost: localHost,
+            availableHosts: [localHost],
+            presetsProvider: { _ in [AgentPreset(name: "claude", command: ["claude"])] },
+            trustLoader: { path in
+                log.requestedPaths.append(path)
+                if path == "/tmp/repo-slow" {
+                    // Simulate slow in-flight inspection superseded by rapid typing.
+                    try await Task.sleep(nanoseconds: 250_000_000)
+                    return repoAInfo
+                }
+                if path == "/tmp/repo-b" {
+                    return repoBInfo
+                }
+                return repoAInfo
+            }
+        )
+
+        model.applyProjectTrustForTesting(repoAInfo)
+        model.trustCommands = true
+        XCTAssertTrue(model.canLaunch)
+        XCTAssertEqual(model.bootstrapInfo.sha256, repoAInfo.sha256)
+
+        // Rapid edits without .onSubmit must immediately invalidate trustCommands & bootstrapInfo,
+        // cancel prior in-flight inspections, and settle on the final repoPath.
+        model.repoPath = "/tmp/repo-slow"
+        XCTAssertFalse(model.trustCommands)
+        XCTAssertEqual(model.bootstrapInfo, .empty)
+        XCTAssertTrue(model.isCheckingProject)
+        XCTAssertFalse(model.canLaunch)
+
+        model.repoPath = "/tmp/repo-b"
+        XCTAssertFalse(model.trustCommands)
+        XCTAssertEqual(model.bootstrapInfo, .empty)
+        XCTAssertNil(model.projectCheckError)
+
+        await model.activeTrustRefreshTaskForTesting?.value
+        // Allow superseded slow task window to elapse if it ignored cancellation.
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        XCTAssertEqual(log.requestedPaths, ["/tmp/repo-slow", "/tmp/repo-b"])
+        XCTAssertFalse(model.isCheckingProject)
+        XCTAssertEqual(model.bootstrapInfo, repoBInfo)
+        XCTAssertFalse(model.trustCommands)
+        XCTAssertFalse(model.canLaunch)
+
+        // Clearing repoPath resets to empty without leaving stale trust state.
+        model.trustCommands = true
+        model.repoPath = "   "
+        XCTAssertFalse(model.trustCommands)
+        XCTAssertEqual(model.bootstrapInfo, .empty)
+        XCTAssertFalse(model.isCheckingProject)
+    }
+
+    @MainActor
+    func testLaunchPathsPinInspectedSha256AndNeverPassBlindTrustTrue() async throws {
+        let sha = String(repeating: "c", count: 64)
+        let bootstrap = ProjectBootstrapInfo(
+            hasConfig: true,
+            trusted: false,
+            sha256: sha,
+            backend: .cow,
+            base: nil,
+            setup: ["make setup"],
+            teardown: [],
+            cacheSymlinks: [],
+            warnings: []
+        )
+
+        // 1. NewTaskSheetPresenter.prepareTasksForLaunch (single & compare) + empty sha256 case.
+        final class WireCapture: @unchecked Sendable {
+            var ops: [(op: String, sha256: String?, trust: Bool?)] = []
+        }
+        let wireCapture = WireCapture()
+        let sampleTask = TaskRecord(
+            id: "local/r1/pinned",
+            host: "local",
+            repo: "/tmp/repo",
+            repoId: "r1",
+            slug: "pinned",
+            branch: "agent/pinned",
+            worktree: "/tmp/wt/pinned",
+            base: "HEAD",
+            wip: false,
+            backend: .apfsCow,
+            preset: "claude",
+            created: 1
+        )
+        let store = TasksStore { raw in
+            let obj = try! JSONSerialization.jsonObject(with: Data(raw.utf8)) as! [String: Any]
+            let op = obj["op"] as! String
+            wireCapture.ops.append((op, obj["sha256"] as? String, obj["trust"] as? Bool))
+            switch op {
+            case "task_set_trusted":
+                return "\"Ok\""
+            case "task_prepare":
+                return String(data: try! JSONEncoder().encode(sampleTask), encoding: .utf8)!
+            default:
+                return "{\"error\":\"unexpected op\"}"
+            }
+        }
+
+        let singleReq = TaskLaunchRequest(
+            mode: .single,
+            repoPath: "/tmp/repo",
+            host: localHost,
+            backend: .cow,
+            presets: ["claude"],
+            branch: nil,
+            base: nil,
+            prompt: nil,
+            trustProject: true,
+            noSetup: false,
+            projectBootstrap: bootstrap
+        )
+        _ = try await NewTaskSheetPresenter.shared.prepareTasksForLaunch(singleReq, store: store)
+        XCTAssertEqual(wireCapture.ops.count, 2)
+        XCTAssertEqual(wireCapture.ops[0].op, "task_set_trusted")
+        XCTAssertEqual(wireCapture.ops[0].sha256, sha)
+        XCTAssertEqual(wireCapture.ops[1].op, "task_prepare")
+        XCTAssertEqual(wireCapture.ops[1].trust, false)
+
+        wireCapture.ops.removeAll()
+        let compareReq = TaskLaunchRequest(
+            mode: .compare,
+            repoPath: "/tmp/repo",
+            host: localHost,
+            backend: .cow,
+            presets: ["claude", "codex"],
+            branch: nil,
+            base: nil,
+            prompt: nil,
+            trustProject: true,
+            noSetup: false,
+            projectBootstrap: bootstrap
+        )
+        _ = try await NewTaskSheetPresenter.shared.prepareTasksForLaunch(compareReq, store: store, compareGroup: "arena-pin")
+        XCTAssertEqual(wireCapture.ops.map(\.op), ["task_set_trusted", "task_prepare", "task_prepare"])
+        XCTAssertEqual(wireCapture.ops[0].sha256, sha)
+        XCTAssertEqual(wireCapture.ops[1].trust, false)
+        XCTAssertEqual(wireCapture.ops[2].trust, false)
+
+        // When bootstrap.sha256 is nil/empty (no .thurm.toml), setTrusted is skipped and trust: false is passed.
+        wireCapture.ops.removeAll()
+        let noConfigReq = TaskLaunchRequest(
+            mode: .single,
+            repoPath: "/tmp/repo",
+            host: localHost,
+            backend: .cow,
+            presets: ["claude"],
+            branch: nil,
+            base: nil,
+            prompt: nil,
+            trustProject: true,
+            noSetup: false,
+            projectBootstrap: .empty
+        )
+        _ = try await NewTaskSheetPresenter.shared.prepareTasksForLaunch(noConfigReq, store: store)
+        XCTAssertEqual(wireCapture.ops.map(\.op), ["task_prepare"])
+        XCTAssertEqual(wireCapture.ops[0].trust, false)
+
+        // 2. SessionManager.startAgentTask & startCompareArena pin sha256 before prepareTask(..., trust: false).
+        final class TransportCapture: @unchecked Sendable {
+            var pinned: [(String, String)] = []
+            var prepareTrustFlags: [Bool] = []
+            var nextPane: UInt64 = 900
+        }
+        let tc = TransportCapture()
+        let sm = SessionManager.shared
+        let savedWorkspaces = sm.workspaces
+        let savedPanes = sm.panes
+        let savedExited = sm.exitedCompareGroups
+        defer {
+            for c in sm.liveControllers {
+                c.closingWithoutConfirmation = true
+                c.window?.close()
+            }
+            sm.workspaces = savedWorkspaces
+            sm.panes = savedPanes
+            sm.exitedCompareGroups = savedExited
+        }
+        sm.workspaces = []
+        sm.panes = [:]
+        let ws = sm.makeWorkspace(name: "pin-test")
+        let seed = sm.makeController(root: .leaf(.local(899)), focused: .local(899), zoomed: nil, title: "Seed", frame: nil)
+        seed.workspaceID = ws.id
+
+        let arenaTransport = SessionManager.ArenaLaunchTransport(
+            setProjectTrusted: { path, hash in
+                tc.pinned.append((path, hash))
+            },
+            prepareTask: { host, repo, _, _, _, preset, _, group, trust, _ in
+                tc.prepareTrustFlags.append(trust)
+                return TaskRecord(
+                    id: "\(host)/r1/\(preset ?? "a")",
+                    host: host,
+                    repo: repo,
+                    repoId: "r1",
+                    slug: preset ?? "a",
+                    branch: "agent/\(preset ?? "a")",
+                    worktree: "/tmp/wt/\(preset ?? "a")",
+                    base: "HEAD",
+                    wip: false,
+                    backend: .apfsCow,
+                    preset: preset,
+                    compareGroup: group,
+                    created: 1
+                )
+            },
+            cleanupTask: { _, _, _ in },
+            setTaskPane: { _, _ in },
+            createPane: { _, _, _, host, _ in
+                tc.nextPane += 1
+                return PaneKey(host, tc.nextPane)
+            },
+            dispatchPrompt: { _, _ in }
+        )
+
+        _ = try await sm.startAgentTask(singleReq, transport: arenaTransport)
+        XCTAssertEqual(tc.pinned.count, 1)
+        XCTAssertEqual(tc.pinned[0].0, "/tmp/repo")
+        XCTAssertEqual(tc.pinned[0].1, sha)
+        XCTAssertEqual(tc.prepareTrustFlags, [false])
+
+        tc.pinned.removeAll()
+        tc.prepareTrustFlags.removeAll()
+        _ = try await sm.startCompareArena(compareReq, transport: arenaTransport)
+        XCTAssertEqual(tc.pinned.count, 1)
+        XCTAssertEqual(tc.pinned[0].1, sha)
+        XCTAssertEqual(tc.prepareTrustFlags, [false, false])
+
+        // 3. CrossAgentHandoffCoordinator.performHandoff pins sha256 and passes trustProject: false to prepareTask.
+        tc.pinned.removeAll()
+        tc.prepareTrustFlags.removeAll()
+        let paneInfo = PaneInfo(json: ["id": 10, "title": "Agent", "cwd": "/tmp/repo", "alive": true], host: localHost)
+        let handoffTransport = CrossAgentHandoffCoordinator.Transport(
+            paneInfo: { _ in paneInfo },
+            hasCapability: { _, _ in false },
+            fetchAgentStreamPage: { _, _ in nil },
+            fetchTodo: { _ in nil },
+            fetchGitDiffScoped: { _, _ in nil },
+            fetchGitDiff: { _ in nil },
+            fetchGitCommits: { _, _ in [] },
+            buildBundle: { _ in HandoffBundleOutput(prompt: "HANDOFF", byteLen: 7, omittedSecretFiles: 0, truncated: false) },
+            setProjectTrusted: { path, hash in
+                tc.pinned.append((path, hash))
+            },
+            prepareTask: { req, _ in
+                tc.prepareTrustFlags.append(req.trustProject)
+                return sampleTask
+            },
+            setTaskPane: { _, _ in },
+            openTargetPane: { _, _, _, _, _ in .local(12) },
+            dispatchPrompt: { _, _ in }
+        )
+        let handoffCoordinator = CrossAgentHandoffCoordinator(transport: handoffTransport)
+        _ = try await handoffCoordinator.performHandoff(
+            CrossAgentHandoffRequest(
+                sourcePane: .local(10),
+                mode: .review,
+                targetPreset: "codex",
+                createNewWorktree: true,
+                trustProject: true,
+                noSetup: false,
+                projectBootstrap: bootstrap
+            )
+        )
+        XCTAssertEqual(tc.pinned.count, 1)
+        XCTAssertEqual(tc.pinned[0].0, "/tmp/repo")
+        XCTAssertEqual(tc.pinned[0].1, sha)
+        XCTAssertEqual(tc.prepareTrustFlags, [false])
+    }
+
     // MARK: - 5. Cross-Agent Handoff & Graceful Capability Fallback
 
     @MainActor
@@ -656,6 +962,71 @@ final class TaskAndHandoffTests: XCTestCase {
         sheet.trustCommands = true
         XCTAssertTrue(sheet.canSubmit)
         XCTAssertEqual(sheet.buildRequest()?.trustProject, true)
+        XCTAssertEqual(sheet.buildRequest()?.projectBootstrap.sha256, "abcd")
+    }
+
+    @MainActor
+    func testHandOffSheetModelLoadProjectTrustSurfacesErrorResetsFlagsAndBlocksSubmit() async {
+        final class LoaderBehavior: @unchecked Sendable {
+            var shouldThrow = true
+        }
+        let behavior = LoaderBehavior()
+        let presets = [AgentPreset(name: "codex", command: ["codex"])]
+        let untrusted = ProjectBootstrapInfo(
+            hasConfig: true,
+            trusted: false,
+            sha256: String(repeating: "d", count: 64),
+            backend: .auto,
+            base: nil,
+            setup: ["make bootstrap"],
+            teardown: [],
+            cacheSymlinks: [],
+            warnings: []
+        )
+
+        let sheet = HandOffSheetModel(
+            sourcePane: .local(1),
+            repoPath: "/tmp/repo",
+            availablePresets: presets,
+            trustLoader: { _ in
+                if behavior.shouldThrow {
+                    throw TaskStoreError.remoteError(".thurm.toml must not be a symlink")
+                }
+                return untrusted
+            }
+        )
+
+        sheet.createNewWorktree = true
+        sheet.bootstrapInfo = untrusted
+        sheet.trustCommands = true
+        sheet.skipSetup = false
+
+        await sheet.loadProjectTrustIfNeeded()?.value
+
+        XCTAssertEqual(sheet.bootstrapInfo, .empty)
+        XCTAssertFalse(sheet.trustCommands)
+        XCTAssertFalse(sheet.skipSetup)
+        XCTAssertFalse(sheet.isCheckingProject)
+        XCTAssertEqual(sheet.errorMessage, ".thurm.toml must not be a symlink")
+        XCTAssertFalse(sheet.canSubmit, "Must fail closed when .thurm.toml inspection fails")
+        XCTAssertNil(sheet.buildRequest())
+
+        // Toggling createNewWorktree off clears the trust error and restores submit.
+        sheet.createNewWorktree = false
+        await sheet.loadProjectTrustIfNeeded()?.value
+        XCTAssertNil(sheet.errorMessage)
+        XCTAssertTrue(sheet.canSubmit)
+
+        // When inspection succeeds on retry, bootstrapInfo populates and errorMessage clears.
+        behavior.shouldThrow = false
+        sheet.createNewWorktree = true
+        await sheet.loadProjectTrustIfNeeded()?.value
+        XCTAssertNil(sheet.errorMessage)
+        XCTAssertEqual(sheet.bootstrapInfo, untrusted)
+        XCTAssertFalse(sheet.canSubmit)
+        sheet.trustCommands = true
+        XCTAssertTrue(sheet.canSubmit)
+        XCTAssertEqual(sheet.buildRequest()?.projectBootstrap, untrusted)
     }
 
     // MARK: - 6. Menu & PaneHeader Wiring

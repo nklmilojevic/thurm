@@ -1890,6 +1890,7 @@ final class RemotePrewarmGate {
 
 extension SessionManager {
     struct ArenaLaunchTransport: Sendable {
+        var setProjectTrusted: @MainActor @Sendable (_ path: String, _ sha256: String) async throws -> Void
         var prepareTask: @MainActor @Sendable (
             _ host: HostId,
             _ path: String,
@@ -1913,7 +1914,45 @@ extension SessionManager {
         ) async throws -> PaneKey
         var dispatchPrompt: @MainActor @Sendable (_ pane: PaneKey, _ prompt: String) async throws -> Void
 
+        init(
+            setProjectTrusted: @escaping @MainActor @Sendable (_ path: String, _ sha256: String) async throws -> Void = { path, sha256 in
+                try await TasksStore.shared.setTrusted(path: path, sha256: sha256)
+            },
+            prepareTask: @escaping @MainActor @Sendable (
+                _ host: HostId,
+                _ path: String,
+                _ branch: String?,
+                _ base: String?,
+                _ backend: TaskBackendPreference?,
+                _ preset: String?,
+                _ prompt: String?,
+                _ compareGroup: String?,
+                _ trust: Bool,
+                _ noSetup: Bool
+            ) async throws -> TaskRecord,
+            cleanupTask: @escaping @MainActor @Sendable (_ id: String, _ force: Bool, _ runTeardown: Bool) async throws -> Void,
+            setTaskPane: @escaping @MainActor @Sendable (_ id: String, _ pane: UInt64?) async throws -> Void,
+            createPane: @escaping @MainActor @Sendable (
+                _ cols: Int,
+                _ rows: Int,
+                _ preset: String?,
+                _ host: HostId,
+                _ cwd: String
+            ) async throws -> PaneKey,
+            dispatchPrompt: @escaping @MainActor @Sendable (_ pane: PaneKey, _ prompt: String) async throws -> Void
+        ) {
+            self.setProjectTrusted = setProjectTrusted
+            self.prepareTask = prepareTask
+            self.cleanupTask = cleanupTask
+            self.setTaskPane = setTaskPane
+            self.createPane = createPane
+            self.dispatchPrompt = dispatchPrompt
+        }
+
         static let live = ArenaLaunchTransport(
+            setProjectTrusted: { path, sha256 in
+                try await TasksStore.shared.setTrusted(path: path, sha256: sha256)
+            },
             prepareTask: { host, path, branch, base, backend, preset, prompt, compareGroup, trust, noSetup in
                 try await TasksStore.shared.prepare(
                     host: host,
@@ -1971,6 +2010,12 @@ extension SessionManager {
         transport: ArenaLaunchTransport = .live
     ) async throws -> TaskRecord {
         let preset = request.presets.first
+        if request.trustProject,
+           !request.noSetup,
+           let sha = request.projectBootstrap.sha256?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sha.isEmpty {
+            try await transport.setProjectTrusted(request.repoPath, sha)
+        }
         let record = try await transport.prepareTask(
             request.host,
             request.repoPath,
@@ -1980,7 +2025,7 @@ extension SessionManager {
             preset,
             request.prompt,
             nil,
-            request.trustProject,
+            false,
             request.noSetup
         )
 
@@ -2023,6 +2068,13 @@ extension SessionManager {
             throw TaskStoreError.remoteError("Compare Arena requires 2 or 3 presets.")
         }
 
+        if request.trustProject,
+           !request.noSetup,
+           let sha = request.projectBootstrap.sha256?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sha.isEmpty {
+            try await transport.setProjectTrusted(request.repoPath, sha)
+        }
+
         let group = "arena-" + String(UUID().uuidString.prefix(8)).lowercased()
         var createdRecords: [TaskRecord] = []
         do {
@@ -2036,7 +2088,7 @@ extension SessionManager {
                     preset,
                     request.prompt,
                     group,
-                    request.trustProject,
+                    false,
                     request.noSetup
                 )
                 createdRecords.append(rec)
