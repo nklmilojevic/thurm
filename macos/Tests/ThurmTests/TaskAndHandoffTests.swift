@@ -497,6 +497,74 @@ final class TaskAndHandoffTests: XCTestCase {
     }
 
     @MainActor
+    func testNewTaskSheetBootstrapShieldStates() {
+        XCTAssertEqual(
+            NewTaskSheet.bootstrapShieldState(requiresTrustDecision: false, projectCheckError: nil),
+            NewTaskSheet.BootstrapShieldState(systemImage: "checkmark.shield.fill", tone: .success)
+        )
+        XCTAssertEqual(
+            NewTaskSheet.bootstrapShieldState(requiresTrustDecision: true, projectCheckError: nil),
+            NewTaskSheet.BootstrapShieldState(systemImage: "exclamationmark.shield.fill", tone: .warning)
+        )
+        XCTAssertEqual(
+            NewTaskSheet.bootstrapShieldState(requiresTrustDecision: false, projectCheckError: "refusing git operation"),
+            NewTaskSheet.BootstrapShieldState(systemImage: "xmark.shield.fill", tone: .danger)
+        )
+        XCTAssertEqual(
+            NewTaskSheet.bootstrapShieldState(requiresTrustDecision: true, projectCheckError: "inspection failed"),
+            NewTaskSheet.BootstrapShieldState(systemImage: "xmark.shield.fill", tone: .danger)
+        )
+
+        let model = NewTaskSheetModel(
+            initialMode: .single,
+            initialRepoPath: "/tmp/my-repo",
+            initialHost: localHost,
+            availableHosts: [localHost],
+            presetsProvider: { _ in [AgentPreset(name: "claude", command: ["claude"])] }
+        )
+
+        model.applyProjectTrustForTesting(.empty, error: "git probe failed")
+        XCTAssertEqual(
+            model.bootstrapShieldState,
+            NewTaskSheet.BootstrapShieldState(systemImage: "xmark.shield.fill", tone: .danger)
+        )
+
+        let untrusted = ProjectBootstrapInfo(
+            hasConfig: true,
+            trusted: false,
+            sha256: String(repeating: "a", count: 64),
+            backend: .cow,
+            base: "main",
+            setup: ["npm ci"],
+            teardown: [],
+            cacheSymlinks: [],
+            warnings: []
+        )
+        model.applyProjectTrustForTesting(untrusted)
+        XCTAssertEqual(
+            model.bootstrapShieldState,
+            NewTaskSheet.BootstrapShieldState(systemImage: "exclamationmark.shield.fill", tone: .warning)
+        )
+
+        let trusted = ProjectBootstrapInfo(
+            hasConfig: true,
+            trusted: true,
+            sha256: String(repeating: "a", count: 64),
+            backend: .cow,
+            base: "main",
+            setup: ["npm ci"],
+            teardown: [],
+            cacheSymlinks: [],
+            warnings: []
+        )
+        model.applyProjectTrustForTesting(trusted)
+        XCTAssertEqual(
+            model.bootstrapShieldState,
+            NewTaskSheet.BootstrapShieldState(systemImage: "checkmark.shield.fill", tone: .success)
+        )
+    }
+
+    @MainActor
     func testNewTaskSheetRepoPathEditClearsTrustAndRefreshesWithoutSubmit() async throws {
         final class LoaderLog: @unchecked Sendable {
             var requestedPaths: [String] = []
