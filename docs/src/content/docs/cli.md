@@ -14,7 +14,7 @@ thurm --json list
 
 Commands that target the current pane use `THURM_PANE_ID`, which Thurm sets in
 pane processes. Outside Thurm, use an explicit pane ID from `thurm list`.
-`procs` can list all panes; use `--pane` to restrict it.
+`procs` can list all panes. Use `--pane` to limit it to one pane.
 
 ## Open a pane and read its output
 
@@ -50,13 +50,13 @@ Use `thurm COMMAND --help` for the full argument list.
 | `focused` | Print the pane with keyboard focus in the app, or the last one that had it; `--history` lists them, most recent first |
 | `zoom` | Zoom a pane to fill its tab; `--pane ID`, `--on`, `--off` (default: toggle) |
 | `wall` | Gather the agents of the window's tabs into one grid tab, or put them back in their tabs; `--pane ID`, `--on`, `--off` (default: toggle) |
-| `float` | Float a pane above its tab's splits as a card you can move and resize, or dock it back; `--pane ID`, `--on`, `--off` (default: toggle). `--frame X,Y,W,H` (fractions of the tab) or `--cells COL,ROW,COLSxROWS` (its terminal that many cells, at least 2 columns, kept when the window is resized; its first cell that many cells from `--anchor PANE`'s, a pane of the same tab, default: the current pane) floats it there, or moves and resizes the card. A card can't count from itself: placing the current pane in cells needs `--anchor`. `--minimize` minimizes it to a chip (floating it first), `--restore` brings a minimized card back without focusing it |
+| `float` | Float a pane above its tab's splits as a card you can move and resize, or dock it back; `--pane ID`, `--on`, `--off` (default: toggle). `--frame X,Y,W,H` places the card in fractions of the tab. `--cells COL,ROW,COLSxROWS` makes its terminal that many cells, at least 2 columns, and keeps that size when the window is resized. Its first cell sits that many cells from the first cell of `--anchor PANE`, a pane in the same tab; the default anchor is the current pane. Either flag floats the pane there, or moves and resizes the card. A card can't be its own anchor, so placing the current pane in cells needs `--anchor`. `--minimize` floats the pane if needed and minimizes it to a chip. `--restore` brings a minimized card back without focusing it |
 | `dock` | Dock a floating pane back into its tab's splits; `--pane ID` |
-| `new-float [COMMAND...]` | Run a command (default: shell) in a new pane floating above a tab's splits; `--pane ID` (a pane of the tab), `--cwd PATH`, `--hold`, `--background`, `--wait`, `--minimized` (start it minimized to a chip: no focus and no space taken, for a command to run out of the way), and `--frame` / `--cells` / `--anchor` as for `float` |
+| `new-float [COMMAND...]` | Run a command (default: shell) in a new pane floating above a tab's splits; `--pane ID` (a pane of the tab), `--cwd PATH`, `--hold`, `--background`, `--wait`, `--minimized` (start it as a chip that takes no focus and no space, for a command that runs out of the way), and `--frame` / `--cells` / `--anchor` as for `float` |
 | `move --to PANE` | Move a pane next to another, in any tab of the window; `--pane ID`, `--dir right\|down\|left\|up`, `--size PERCENT` |
 | `swap --with PANE` | Exchange the places of two panes, in one tab or across tabs; `--pane ID` |
 | `close [PANE...]` | Stop and close one or more panes; positional IDs or `-p/--pane ID`, `--undoable[=SECS]` (`1..=600`, default `120`) to quarantine for `undo-close` |
-| `undo-close` | Restore the most recently undoably closed pane or pane group |
+| `undo-close` | Restore the pane or pane group most recently closed as undoable |
 | `equalize` | Equalize the split sizes of a pane's tab; `--pane ID` |
 | `title [TEXT...]` | Set the tab title; `--pane ID`; empty text resets it |
 | `workspace rename NAME...` | Rename the workspace a pane is in; `--pane ID` (`new-tab --window` prints the new pane's ID) |
@@ -67,7 +67,7 @@ Use `thurm COMMAND --help` for the full argument list.
 | `scroll up\|down\|top\|bottom\|prev-prompt\|next-prompt` | Move the viewport; `--pane ID` |
 | `clear` | Clear scrollback; `--pane ID` |
 | `complete` | Show completion choices for prompt input; `--pane ID` |
-| `completion SHELL` | Print the shell completion script for `thurm` itself: `bash`, `elvish`, `fish`, `powershell` or `zsh`, e.g. `thurm completion fish \| source`. The Nix package installs the bash, fish and zsh scripts; on macOS, the Home Manager module sets up fish for the app's CLI |
+| `completion SHELL` | Print the shell completion script for `thurm` itself: `bash`, `elvish`, `fish`, `powershell` or `zsh`, for example `thurm completion fish \| source`. The Nix package installs the bash, fish and zsh scripts; on macOS, the Home Manager module sets up fish for the app's CLI |
 | `procs` | List processes and ports; `--pane ID`, `--ports` |
 | `notify TITLE [BODY...]` | Send a desktop notification through the current terminal |
 | `presets` | List agent launch presets |
@@ -85,8 +85,8 @@ Use `thurm COMMAND --help` for the full argument list.
 | `events` | Stream state changes as JSON Lines; `--pane ID`, `--filter TYPE,...`; see [Layouts and events](/workflows/) |
 | `fork` | Fork an agent session (`claude`, `codex`, `pi`, `opencode`; needs hooks); `--pane ID`, `--split DIRECTION` |
 | `hooks install\|uninstall\|status` | Manage hooks; `--agent claude\|codex\|pi\|agy\|opencode` |
-| `skill show\|setup\|remove\|status` | Print the agent guide, or install the skill that points agents at it; `--agent claude\|agents\|agy` (`codex` accepted as alias for `agents`) |
-| `diff` | Show scoped git diff for a pane's repository; `--pane ID`, `--working\|--staged\|--unstaged\|--commit [REV]`, `--stat` |
+| `skill show\|setup\|remove\|status` | Print the agent guide, or install the skill that points agents at it; `--agent claude\|agents\|agy` (`codex` is an alias for `agents`) |
+| `diff` | Show a scoped git diff for a pane's repository; `--pane ID`, `--working\|--staged\|--unstaged\|--commit [REV]`, `--stat` |
 | `commits` | Show recent git commits for a pane's repository; `--pane ID`, `-n/--limit N` (`1..=50`) |
 | `todo` | Manage live interactive checklists; `--pane ID` or `--list NAME`; `set\|get\|lists\|clear\|show\|hide\|toggle\|group\|add\|start\|done\|next\|undo\|edit\|rm\|progress` |
 | `browser` | Control native `WKWebView` browser previews; `--id ID`, `--pane ID`; `open\|navigate (go)\|reload\|close\|list (ls)\|screenshot\|console\|network\|eval\|click\|wait` |
@@ -95,7 +95,7 @@ Use `thurm COMMAND --help` for the full argument list.
 | `action run NAME [ARGS]` | Run an action for a pane (`--pane ID`); ARGS is a JSON value, and a word that isn't JSON is taken as a string; prints what it returns. See [Plugins and scripting](/plugins/) |
 | `do FILE [ARGS...]` | Run a Lua script in the daemon (`-` reads stdin); prints what it logs and returns; `--with-modules` sends the `.lua` files beside it to a `--remote` host |
 | `plugin list\|new\|install\|update\|remove\|enable\|disable\|reload\|logs\|types` | Manage plugins; `new --program` for a program plugin, `install URL [--name NAME]`, `logs NAME -n LINES`. See [Plugins and scripting](/plugins/#plugins) |
-| `explain` | Explain the last finished command; `--pane ID`; needs enabled AI (`[ai] enabled = true`) |
+| `explain` | Explain the last finished command; `--pane ID`; needs AI enabled (`[ai] enabled = true`) |
 | `config-path` | Print the configuration path |
 | `reload` | Reload configuration |
 | `set KEY VALUE` | Write a setting and reload |
@@ -108,21 +108,21 @@ Use `thurm COMMAND --help` for the full argument list.
 | `daemon ACTION` | Control the daemon; see [Sessions](/sessions/) |
 | `socket-path` | Print the daemon socket path |
 | `tailscale status\|on\|off\|login\|logout\|rename` | Serve the daemon over Tailscale; see [Serve over Tailscale](/remote/#serve-over-tailscale) |
-| `tailscale peers\|nc HOST PORT` | Tailnet devices, and a connection to one through Thurm's own device (an ssh `ProxyCommand`); see [Reach a host over Tailscale](/remote/#reach-a-host-over-tailscale) |
-| `pair [--name NAME] [--link]` | A QR code and link that pair the phone with this host directly over Tailscale, or over the plain addresses of a tailnet without HTTPS (see [Headscale](/remote/#headscale)); see [Serve over Tailscale](/remote/#serve-over-tailscale) |
+| `tailscale peers\|nc HOST PORT` | List tailnet devices, or connect to one through Thurm's own device for use as an ssh `ProxyCommand`; see [Reach a host over Tailscale](/remote/#reach-a-host-over-tailscale) |
+| `pair [--name NAME] [--link]` | Show a QR code and link that pair the phone with this host directly over Tailscale, or over the plain addresses of a tailnet without HTTPS (see [Headscale](/remote/#headscale)); see [Serve over Tailscale](/remote/#serve-over-tailscale) |
 | `whoami` | Show who the daemon sees on this connection |
 | `remote add\|list\|remove\|edit\|status\|install` | Manage remote hosts (`--mode thurmd\|direct`, direct SSH/Mosh flags, `--wireguard`, `--icon`, `--probe` on `status`); see [Remote workspaces](/remote/) |
 | `remote discover` | Discover tailnet peers and probe their Thurm daemons; `--all`, `--include-plain`, `--timeout-ms MS`, `--add [HOST]`, `--yes\|--no` |
 | `remote doctor [NAME]` | Check what a host needs and offer fixes; `--fix`, `--yes` |
-| `remote ports NAME` | The ports programs in the host's panes listen on |
+| `remote ports NAME` | List the ports that programs in the host's panes listen on |
 | `remote forward NAME PORT\|URL` | Open the host's port on this machine until interrupted, or pass `--ssh-agent` to forward the configured SSH agent socket; `--local PORT`, `--no-open`; see [Ports](/remote/#ports) |
-| `remote forwards [NAME]` | The forwards the Thurm app has open, of one host or all, with the connections each carries; see [Ports](/remote/#ports) |
+| `remote forwards [NAME]` | List the forwards the Thurm app has open, of one host or all, with the connections each carries; see [Ports](/remote/#ports) |
 | `wireguard` (alias `wg`) | Manage `[wireguard.<name>]` tunnel profiles (`list (ls)\|show\|import [--link]\|remove (rm) [--force]`) |
 | `cp SOURCE... DEST` | Copy files between this machine and a remote host, named `NAME:PATH`; `--force` replaces a file at the destination; see [Copying files](/remote/#copying-files) |
 | `clip copy\|paste\|clear` | Copy standard input to, paste from, or empty the clipboard of the Thurm app showing this pane, also on a remote host; `paste --type image/png`; see [Using remote panes](/remote/#using-remote-panes) |
 | `open TARGETS...` | Open URLs or file paths in the Thurm app showing this pane (`--pane ID`, `--leaf`); run as `thurm-open` for `$BROWSER=thurm-open` |
 | `handoff` | Hand the repository to a remote agent; `--remote NAME`, `--preset`, `--branch agent/NAME`, `--list`, `--fetch ID`, `--cleanup ID` |
-| `share` | Create or manage ephemeral guest share links (`--pane ID\|--workspace ID_OR_NAME`, `--read-only\|--interactive`, `--ttl SECS`, `--label LABEL`; `list\|revoke\|approve\|deny`); see [Remote workspaces](/remote/#in-a-browser) |
+| `share` | Create or manage temporary guest share links (`--pane ID\|--workspace ID_OR_NAME`, `--read-only\|--interactive`, `--ttl SECS`, `--label LABEL`; `list\|revoke\|approve\|deny`); see [Remote workspaces](/remote/#in-a-browser) |
 | `mcp` | Run a scoped Model Context Protocol (MCP) server over stdio or loopback HTTP (`--workspace ID\|NAME`, `--pane ID`, `--allow-all-workspaces`, `--todo-list NAME`, `--http [ADDR]`, `--token-file PATH`); see [Model Context Protocol (MCP)](#model-context-protocol-mcp) |
 
 `--hold` keeps a pane open after its command exits. Use `--` before a command
@@ -134,7 +134,7 @@ thurm new-tab --hold -- /bin/sh -c 'printf "Task complete\n"'
 
 ## Wait conditions and exit codes
 
-Choose one condition and use `--timeout SECONDS` to bound a script's wait.
+Choose one condition and use `--timeout SECONDS` to limit how long a script waits.
 
 | Condition | Meaning |
 | --- | --- |
@@ -164,7 +164,7 @@ the tunnel the app keeps open, and fails when the app is not connected to it.
 Pass `--pane` with it. See [Remote workspaces](/remote/#the-cli).
 
 `--json` is global. Use it for structured results where the command returns
-data. A command that only performs an action can return no output.
+data. A command that only performs an action may print nothing.
 
 ## Model Context Protocol (MCP)
 
@@ -176,16 +176,16 @@ thurm mcp --pane 12 --todo-list sprint-1
 thurm mcp --workspace my-app --http 127.0.0.1:0 --token-file ~/.config/thurm/mcp.token
 ```
 
-- **Authorization scope**: Inside a Thurm pane without flags, access is pinned
-  to that pane and panes it spawns (`pane_split`). Pass `--workspace` to scope
-  to one local workspace, `--pane` to pin a specific pane, `--todo-list NAME`
-  to expose specific shared checklists, or `--allow-all-workspaces` to opt in
-  to cross-workspace access. Outside a pane (or with `--remote`), an explicit
-  scope flag is required.
-- **Transport**: Uses stdio by default, or Streamable-HTTP on a loopback IP
-  (`127.0.0.0/8` or `::1`) with `--http [ADDR]`. `--token-file PATH` writes the
-  generated bearer token atomically with `0600` permissions (`O_NOFOLLOW`).
-- **Typed tools (16)**: `panes_list`, `pane_info`, `pane_split`, `pane_close`,
+- Inside a Thurm pane and without flags, the server can reach only that pane
+  and the panes it opens with `pane_split`. Pass `--workspace` to limit it to
+  one local workspace, `--pane` to pin one pane, `--todo-list NAME` to expose
+  named shared checklists, or `--allow-all-workspaces` to allow access across
+  workspaces. Outside a pane, or with `--remote`, you must pass a scope flag.
+- The server uses stdio by default. With `--http [ADDR]` it uses
+  Streamable-HTTP on a loopback IP (`127.0.0.0/8` or `::1`). `--token-file PATH`
+  writes the generated bearer token atomically, with `0600` permissions and
+  `O_NOFOLLOW`.
+- It has 16 typed tools: `panes_list`, `pane_info`, `pane_split`, `pane_close`,
   `pane_send`, `pane_wait`, `pane_capture` (concealed SGR 8 text is blanked),
   `todo_lists`, `todo_get`, `todo_set`, `todo_mutate`, `todo_clear`,
   `diff_get`, `diff_commits`, `ports_list`, and `browser_open`.

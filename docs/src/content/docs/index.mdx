@@ -16,9 +16,9 @@ hero:
 
 import { CardGrid, LinkCard } from '@astrojs/starlight/components';
 
-On macOS, AppKit provides a multi-window interface with tear-off tabs, semantic command blocks, embedded browser previews, and Vim copy mode, while Metal and CoreText draw text and images. The libghostty-vt library maintains terminal state, and the `thurmd` daemon runs your shells so they keep running when you quit the app or detach.
+On macOS, the interface uses AppKit. It has multiple windows, tear-off tabs, semantic command blocks, embedded browser previews, and Vim copy mode. Metal and CoreText draw text and images. The libghostty-vt library keeps the terminal state. The `thurmd` daemon runs your shells, so they keep running when you quit the app or detach.
 
-For coding agents, Thurm pairs automatic hooks (`Claude Code`, `Codex`, `Pi`, `Antigravity`, `OpenCode`) with an attention inbox, declarative permission policies, native agent chat, a scoped Git diff inspector, live todo checklists, a worktree task arena, and a scoped `thurm mcp` server. Remote workspaces connect to `thurmd` over SSH or Tailscale, or directly over pure-Rust SSH/Mosh and userspace WireGuard, and can be controlled from the interactive Web Cockpit, ephemeral guest share links, or the iOS and iPadOS app.
+For coding agents, Thurm has automatic hooks for `Claude Code`, `Codex`, `Pi`, `Antigravity`, and `OpenCode`. It also has an attention inbox, declarative permission policies, native agent chat, a scoped Git diff inspector, live todo checklists, a worktree task arena, and a scoped `thurm mcp` server. Remote workspaces connect to `thurmd` over SSH or Tailscale. They can also connect directly over pure-Rust SSH and Mosh and userspace WireGuard. You can control them from the interactive Web Cockpit, from ephemeral guest share links, or from the iOS and iPadOS app.
 
 <CardGrid>
   <LinkCard title="Install Thurm" href="/install/" description="Build or install the app and open your first terminal." />
@@ -31,6 +31,6 @@ For coding agents, Thurm pairs automatic hooks (`Claude Code`, `Codex`, `Pi`, `A
   <LinkCard title="Plugins & Lua" href="/plugins/" description="Extend actions, modal keymaps, browser automation, and UI widgets." />
 </CardGrid>
 
-On macOS, Thurm requires macOS 14 or later and Apple silicon. On-device Apple Intelligence features require macOS 26 or later and Apple Intelligence; `[ai]` also supports Ollama, MLX, and OpenAI-compatible endpoints. All AI features are off by default.
+On macOS, Thurm requires macOS 14 or later and Apple silicon. On-device Apple Intelligence features require macOS 26 or later and Apple Intelligence. `[ai]` also supports Ollama, MLX, and OpenAI-compatible endpoints. All AI features are off by default.
 
 These pages describe the `main` branch. An older installed build can have fewer commands or settings. Use `thurm --version` to check your CLI version.
