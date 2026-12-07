@@ -1,0 +1,836 @@
+use std::collections::HashMap;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use thurm_proto::{
+    AgentItem, AgentItemKind, AgentPromptOutcome, AgentState, AgentStatus, AgentStreamSnapshot,
+    CAPABILITIES, CAP_ACTIVE_SIZE, CAP_GIT_DIFF, Envelope, GitCommitInfo, GitDiff, GitDiffFile,
+    GitDiffScope, GitFileStatus, LAYOUT_NO_WINDOW, PaneInfo, Request, Response, ServerMessage,
+    SplitDir, TodoGroup, TodoItem, TodoList, TodoListKey, TodoStatus, UiCommand, codec,
+};
+
+struct TempFixture {
+    dir: PathBuf,
+    repo: PathBuf,
+    state_dir: PathBuf,
+    config_dir: PathBuf,
+    socket: PathBuf,
+}
+
+impl TempFixture {
+    fn new(name: &str) -> Self {
+        static SEQ: AtomicU64 = AtomicU64::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-task-cli-{name}-{}-{id}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        let state_dir = dir.join("state");
+        let config_dir = dir.join("config");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+        let socket = dir.join("daemon.sock");
+
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Tester"]);
+        git(&repo, &["config", "user.email", "tester@example.org"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        git(&repo, &["add", "README.md"]);
+        git(&repo, &["commit", "-q", "-m", "initial commit"]);
+
+        Self {
+            dir,
+            repo,
+            state_dir,
+            config_dir,
+            socket,
+        }
+    }
+
+    fn thurm(&self) -> Command {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_thurm"));
+        cmd.env("THURM_SOCKET", &self.socket)
+            .env("THURM_STATE_DIR", &self.state_dir)
+            .env("THURM_CONFIG_DIR", &self.config_dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env_remove("THURM_PANE_ID");
+        cmd
+    }
+}
+
+impl Drop for TempFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn git(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_AUTHOR_NAME", "Tester")
+        .env("GIT_AUTHOR_EMAIL", "tester@example.org")
+        .env("GIT_COMMITTER_NAME", "Tester")
+        .env("GIT_COMMITTER_EMAIL", "tester@example.org")
+        .output()
+        .expect("git");
+    assert!(
+        out.status.success(),
+        "git {args:?}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).trim().to_owned()
+}
+
+fn spawn_single_conn_daemon(
+    socket: &Path,
+    caps: Vec<String>,
+    handler: impl Fn(&Request, &mut Vec<Request>) -> Result<Response, String> + Send + 'static,
+) -> std::thread::JoinHandle<Vec<Request>> {
+    let listener = UnixListener::bind(socket).unwrap();
+    std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(10)))
+            .unwrap();
+        let mut log = Vec::new();
+        while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut stream) {
+            let result = match &env.request {
+                Request::Hello { .. } => Ok(Response::Hello {
+                    version: thurm_proto::PROTOCOL_VERSION,
+                    daemon_pid: std::process::id(),
+                    restored: false,
+                    build: thurm_proto::BUILD.into(),
+                    capabilities: caps.clone(),
+                }),
+                req => {
+                    let res = handler(req, &mut log);
+                    log.push(req.clone());
+                    res
+                }
+            };
+            if codec::write_message(&mut stream, &ServerMessage::Response { id: env.id, result })
+                .is_err()
+            {
+                break;
+            }
+        }
+        log
+    })
+}
+
+fn all_caps() -> Vec<String> {
+    CAPABILITIES.iter().map(|c| (*c).to_owned()).collect()
+}
+
+#[test]
+fn task_new_list_diff_merge_cleanup_e2e_with_prompt_retry_and_secret_filter() {
+    let f = TempFixture::new("e2e");
+    let srv = spawn_single_conn_daemon(&f.socket, all_caps(), |req, log| match req {
+        Request::CreatePane(_) => Ok(Response::PaneCreated { pane: 101 }),
+        Request::Ui(UiCommand::Open { .. }) => Err(LAYOUT_NO_WINDOW.into()),
+        Request::AgentPrompt { .. } => {
+            let attempts = log
+                .iter()
+                .filter(|r| matches!(r, Request::AgentPrompt { .. }))
+                .count();
+            match attempts {
+                0 => Err("the foreground process is a shell, not an agent".into()),
+                1 => Err("no agent is running in this pane".into()),
+                _ => Ok(Response::AgentPrompt(AgentPromptOutcome::Submitted)),
+            }
+        }
+        other => panic!("unexpected daemon request: {other:?}"),
+    });
+
+    let out = f
+        .thurm()
+        .args([
+            "--json",
+            "task",
+            "new",
+            "--preset",
+            "codex",
+            "--branch",
+            "agent/e2e",
+            "--backend",
+            "git-worktree",
+            "--path",
+            f.repo.to_str().unwrap(),
+            "--prompt",
+            "Implement feature",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let created_json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(created_json["pane"], 101);
+    assert_eq!(created_json["prompt_outcome"], "Submitted");
+    let task_id = created_json["task"]["id"].as_str().unwrap().to_owned();
+    let wt_path = PathBuf::from(created_json["task"]["worktree"].as_str().unwrap());
+    assert!(wt_path.is_dir());
+
+    let reqs = srv.join().unwrap();
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        Request::CreatePane(cp)
+            if cp.cwd.as_deref() == Some(wt_path.to_str().unwrap())
+                && cp.agent_preset.as_deref() == Some("codex")
+    )));
+    assert_eq!(
+        reqs.iter()
+            .filter(|r| matches!(r, Request::AgentPrompt { .. }))
+            .count(),
+        3,
+        "must retry transient startup errors"
+    );
+
+    // `thurm task ls` (alias) and `--json` list without daemon running.
+    let list_out = f.thurm().args(["--json", "task", "ls"]).output().unwrap();
+    assert!(list_out.status.success());
+    let tasks: serde_json::Value = serde_json::from_slice(&list_out.stdout).unwrap();
+    assert_eq!(tasks.as_array().unwrap().len(), 1);
+    assert_eq!(tasks[0]["pane"], 101);
+
+    // Modify file + drop secret `.env.local` in worktree -> diff excludes secret!
+    std::fs::write(wt_path.join("README.md"), "hello\nfeature\n").unwrap();
+    std::fs::write(wt_path.join(".env.local"), "SECRET=supersecret\n").unwrap();
+
+    let diff_out = f
+        .thurm()
+        .args(["--json", "task", "diff", &task_id])
+        .output()
+        .unwrap();
+    assert!(diff_out.status.success());
+    let diff_json: serde_json::Value = serde_json::from_slice(&diff_out.stdout).unwrap();
+    assert_eq!(diff_json["dirty"], true);
+    let files = diff_json["diff"]["files"].as_array().unwrap();
+    assert!(files.iter().any(|x| x["path"] == "README.md"));
+    assert!(
+        !files.iter().any(|x| x["path"] == ".env.local"),
+        "secret leaked in task diff: {diff_json}"
+    );
+
+    let stat_out = f
+        .thurm()
+        .args(["task", "diff", &task_id, "--stat"])
+        .output()
+        .unwrap();
+    assert!(stat_out.status.success());
+    let stat_text = String::from_utf8_lossy(&stat_out.stdout);
+    assert!(stat_text.contains("README.md"), "{stat_text}");
+    assert!(!stat_text.contains("@@ "), "{stat_text}");
+
+    // Clean secret, commit, then merge with `--strategy squash --cleanup`.
+    std::fs::remove_file(wt_path.join(".env.local")).unwrap();
+    git(&wt_path, &["commit", "-qam", "feature commit"]);
+
+    let merge_out = f
+        .thurm()
+        .args([
+            "--json",
+            "task",
+            "merge",
+            &task_id,
+            "--strategy",
+            "squash",
+            "--cleanup",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        merge_out.status.success(),
+        "merge failed: {}",
+        String::from_utf8_lossy(&merge_out.stderr)
+    );
+    let merge_json: serde_json::Value = serde_json::from_slice(&merge_out.stdout).unwrap();
+    assert_eq!(merge_json["merge"]["merged"], true);
+    assert!(merge_json["cleanup"].is_object());
+    assert!(!wt_path.exists());
+    assert_eq!(
+        std::fs::read_to_string(f.repo.join("README.md")).unwrap(),
+        "hello\nfeature\n"
+    );
+
+    let list_after = f.thurm().args(["--json", "task", "list"]).output().unwrap();
+    let tasks_after: serde_json::Value = serde_json::from_slice(&list_after.stdout).unwrap();
+    assert!(tasks_after.as_array().unwrap().is_empty());
+}
+
+#[test]
+fn task_new_enforces_trust_gate_and_fails_fast_on_fatal_prompt_errors() {
+    let f = TempFixture::new("trust-and-fatal");
+    std::fs::write(
+        f.repo.join(".thurm.toml"),
+        "[task]\nsetup = [\"touch .setup-marker\"]\nteardown = [\"touch .teardown-marker\"]\n",
+    )
+    .unwrap();
+
+    // 1. Untrusted `.thurm.toml` fails BEFORE connecting or creating any worktree (no daemon listening).
+    let out = f
+        .thurm()
+        .args([
+            "task",
+            "new",
+            "--backend",
+            "git-worktree",
+            "--path",
+            f.repo.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("not trusted"), "{stderr}");
+    assert!(!f.state_dir.join("worktrees").exists());
+
+    // 2. `--no-setup` succeeds without recording trust; cleanup `--no-teardown` works.
+    let srv_nosetup = spawn_single_conn_daemon(&f.socket, all_caps(), |req, _| match req {
+        Request::CreatePane(_) => Ok(Response::PaneCreated { pane: 11 }),
+        Request::Ui(_) => Err(LAYOUT_NO_WINDOW.into()),
+        _ => Ok(Response::Ok),
+    });
+    let out = f
+        .thurm()
+        .args([
+            "--json",
+            "task",
+            "new",
+            "--backend",
+            "git-worktree",
+            "--no-setup",
+            "--path",
+            f.repo.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let rec: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let tid = rec["task"]["id"].as_str().unwrap().to_owned();
+    let wt = PathBuf::from(rec["task"]["worktree"].as_str().unwrap());
+    assert!(!wt.join(".setup-marker").exists());
+    let _ = srv_nosetup.join().unwrap();
+
+    // Cleanup without --no-teardown or --force fails closed (untrusted teardown).
+    let td_fail = f.thurm().args(["task", "cleanup", &tid]).output().unwrap();
+    assert!(!td_fail.status.success());
+    assert!(String::from_utf8_lossy(&td_fail.stderr).contains("untrusted"));
+    // Cleanup with --no-teardown succeeds.
+    let td_ok = f
+        .thurm()
+        .args(["task", "cleanup", &tid, "--no-teardown"])
+        .output()
+        .unwrap();
+    assert!(td_ok.status.success());
+
+    // 3. `--trust` runs setup, and fatal prompt errors fail fast (only 1 AgentPrompt attempt!).
+    for (idx, fatal_msg) in [
+        "the agent needs input; answer its request first",
+        "an agent prompt is already pending",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let _ = std::fs::remove_file(&f.socket);
+        let msg = fatal_msg.to_owned();
+        let srv_fatal = spawn_single_conn_daemon(&f.socket, all_caps(), move |req, _| match req {
+            Request::CreatePane(_) => Ok(Response::PaneCreated {
+                pane: 20 + idx as u64,
+            }),
+            Request::Ui(_) => Err(LAYOUT_NO_WINDOW.into()),
+            Request::AgentPrompt { .. } => Err(msg.clone()),
+            _ => Ok(Response::Ok),
+        });
+
+        let out = f
+            .thurm()
+            .args([
+                "task",
+                "new",
+                "--preset",
+                "claude",
+                "--backend",
+                "git-worktree",
+                "--trust",
+                "--path",
+                f.repo.to_str().unwrap(),
+                "--prompt",
+                "Do work",
+            ])
+            .output()
+            .unwrap();
+        assert!(!out.status.success(), "fatal error must exit non-zero");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(fatal_msg), "{stderr}");
+
+        let reqs = srv_fatal.join().unwrap();
+        assert_eq!(
+            reqs.iter()
+                .filter(|r| matches!(r, Request::AgentPrompt { .. }))
+                .count(),
+            1,
+            "fatal prompt error must fail fast without retrying: {fatal_msg}"
+        );
+    }
+}
+
+#[test]
+fn task_compare_creates_parallel_worktrees_with_open_split_equalize_and_no_agent_wall() {
+    let f = TempFixture::new("compare");
+
+    // 1. Reject fewer than 2 presets before creating any worktree.
+    let bad = f
+        .thurm()
+        .args([
+            "task",
+            "compare",
+            "--presets",
+            "claude",
+            "--path",
+            f.repo.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    assert!(String::from_utf8_lossy(&bad.stderr).contains("2 or 3 presets"));
+
+    // 2. Compare 3 presets in parallel worktrees.
+    let next_pane = Arc::new(AtomicU64::new(300));
+    let prompt_attempts: Arc<Mutex<HashMap<u64, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+    let next_pane_srv = Arc::clone(&next_pane);
+    let attempts_srv = Arc::clone(&prompt_attempts);
+
+    let srv = spawn_single_conn_daemon(&f.socket, all_caps(), move |req, _| match req {
+        Request::CreatePane(_) => {
+            let p = next_pane_srv.fetch_add(1, Ordering::Relaxed);
+            Ok(Response::PaneCreated { pane: p })
+        }
+        Request::Ui(UiCommand::AgentWall { .. }) => {
+            panic!("compare must NOT call AgentWall")
+        }
+        Request::Ui(_) => Err(LAYOUT_NO_WINDOW.into()),
+        Request::AgentPrompt { pane, .. } => {
+            let mut map = attempts_srv.lock().unwrap();
+            let count = map.entry(*pane).or_insert(0);
+            *count += 1;
+            if *count == 1 {
+                Err("pane is not ready for an agent prompt".into())
+            } else {
+                Ok(Response::AgentPrompt(AgentPromptOutcome::Submitted))
+            }
+        }
+        other => panic!("unexpected request: {other:?}"),
+    });
+
+    let out = f
+        .thurm()
+        .args([
+            "--json",
+            "task",
+            "compare",
+            "--presets",
+            "claude,codex,pi",
+            "--backend",
+            "cow",
+            "--path",
+            f.repo.to_str().unwrap(),
+            "--prompt",
+            "Solve task",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let group = json["compare_group"].as_str().unwrap();
+    assert!(group.starts_with("arena-"), "{group}");
+    let candidates = json["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 3);
+    assert_eq!(candidates[0]["pane"], 300);
+    assert_eq!(candidates[1]["pane"], 301);
+    assert_eq!(candidates[2]["pane"], 302);
+    for c in candidates {
+        assert_eq!(c["task"]["compare_group"], group);
+        assert_eq!(c["task"]["backend"], "apfs-cow");
+        assert_eq!(c["prompt_outcome"], "Submitted");
+        assert!(Path::new(c["task"]["worktree"].as_str().unwrap()).is_dir());
+    }
+
+    let reqs = srv.join().unwrap();
+    let ui_cmds: Vec<_> = reqs
+        .iter()
+        .filter_map(|r| match r {
+            Request::Ui(cmd) => Some(cmd.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        ui_cmds,
+        vec![
+            UiCommand::Open {
+                pane: 300,
+                split: None,
+                target: None,
+                new_window: false,
+                percent: None,
+                background: false,
+            },
+            UiCommand::Split {
+                target: Some(300),
+                pane: 301,
+                dir: SplitDir::Right,
+            },
+            UiCommand::Split {
+                target: Some(301),
+                pane: 302,
+                dir: SplitDir::Right,
+            },
+            UiCommand::Equalize { pane: 300 },
+        ]
+    );
+    assert!(!ui_cmds
+        .iter()
+        .any(|c| matches!(c, UiCommand::AgentWall { .. })));
+
+    // Clean up all 3 tasks cleanly.
+    for c in candidates {
+        let id = c["task"]["id"].as_str().unwrap();
+        let cl = f
+            .thurm()
+            .args(["task", "cleanup", id, "--force"])
+            .output()
+            .unwrap();
+        assert!(cl.status.success(), "{}", String::from_utf8_lossy(&cl.stderr));
+    }
+}
+
+#[test]
+fn task_handoff_respects_capabilities_falls_back_gracefully_and_omits_secrets() {
+    // 1. Full capabilities: AgentStreamPage + TodoGet + GitDiffScoped + GitCommits + new worktree.
+    let f = TempFixture::new("handoff-full");
+    let repo_str = f.repo.display().to_string();
+    let repo_str_diff = repo_str.clone();
+    let srv_full = spawn_single_conn_daemon(&f.socket, all_caps(), move |req, _| match req {
+        Request::PaneInfo { pane: 5 } => Ok(Response::PaneInfo(PaneInfo {
+            id: 5,
+            title: "auth-fix".into(),
+            cwd: Some(repo_str.clone()),
+            alive: true,
+            agent: Some(AgentState {
+                updated_at_ms: None,
+                status_since_ms: None,
+                name: "Claude Code".into(),
+                kind: "claude".into(),
+                status: AgentStatus::Idle,
+                session_id: None,
+                message: None,
+                turn_ms: None,
+                turns: 0,
+                hooked: true,
+                topic: None,
+                permission: None,
+            }),
+            ..Default::default()
+        })),
+        Request::AgentStreamPage { pane: 5, .. } => Ok(Response::AgentStream(AgentStreamSnapshot {
+            pane: 5,
+            supported: true,
+            agent_kind: Some("claude".into()),
+            session_id: None,
+            items: vec![
+                AgentItem {
+                    seq: 1,
+                    timestamp_ms: None,
+                    kind: AgentItemKind::User {
+                        text: "Implement auth".into(),
+                    },
+                },
+                AgentItem {
+                    seq: 2,
+                    timestamp_ms: None,
+                    kind: AgentItemKind::Thinking {
+                        text: "PRIVATE_THINKING_SHOULD_NOT_APPEAR".into(),
+                    },
+                },
+            ],
+            has_more: false,
+            total_items: 2,
+        })),
+        Request::TodoGet {
+            list: TodoListKey::Pane(5),
+        } => Ok(Response::TodoList(Some(TodoList {
+            list: TodoListKey::Pane(5),
+            groups: vec![TodoGroup {
+                title: "Auth".into(),
+                progress: None,
+                items: vec![TodoItem {
+                    id: 1,
+                    text: "Write unit tests".into(),
+                    status: TodoStatus::Active,
+                }],
+            }],
+            next_id: 2,
+            rev: 1,
+            updated_at_ms: 0,
+        }))),
+        Request::GitDiffScoped {
+            pane: 5,
+            scope: GitDiffScope::Staged,
+        } => Ok(Response::GitDiff(GitDiff {
+            root: repo_str_diff.clone(),
+            branch: "feat/auth".into(),
+            files: vec![
+                GitDiffFile {
+                    path: ".env.local".into(),
+                    old_path: None,
+                    status: GitFileStatus::Untracked,
+                    added: 1,
+                    removed: 0,
+                    patch: "+API_SECRET=leaked".into(),
+                    binary: false,
+                    truncated: false,
+                },
+                GitDiffFile {
+                    path: "src/lib.rs".into(),
+                    old_path: None,
+                    status: GitFileStatus::Modified,
+                    added: 2,
+                    removed: 1,
+                    patch: "@@ -1 +1,2 @@\n-old\n+new\n+more".into(),
+                    binary: false,
+                    truncated: false,
+                },
+            ],
+            truncated: false,
+        })),
+        Request::GitCommits { pane: 5, .. } => Ok(Response::GitCommits(vec![GitCommitInfo {
+            oid: "1234567890abcdef".into(),
+            short_oid: "1234567".into(),
+            summary: "wip auth".into(),
+            author: "Dev".into(),
+            timestamp: 1,
+        }])),
+        Request::CreatePane(_) => Ok(Response::PaneCreated { pane: 55 }),
+        Request::Ui(_) => Err(LAYOUT_NO_WINDOW.into()),
+        Request::AgentPrompt { .. } => Ok(Response::AgentPrompt(AgentPromptOutcome::Submitted)),
+        other => panic!("unexpected request: {other:?}"),
+    });
+
+    let out = f
+        .thurm()
+        .args([
+            "--json",
+            "task",
+            "handoff",
+            "--to",
+            "codex",
+            "--from-pane",
+            "5",
+            "--mode",
+            "review",
+            "--instruction",
+            "Focus on edge cases",
+            "--new-worktree",
+            "--backend",
+            "git-worktree",
+            "--scope",
+            "staged",
+            "--split",
+            "right",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let res: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(res["from_pane"], 5);
+    assert_eq!(res["pane"], 55);
+    assert_eq!(res["bundle"]["omitted_secret_files"], 1);
+    assert_eq!(res["task"]["pane"], 55);
+
+    let reqs = srv_full.join().unwrap();
+    let prompt_text = reqs
+        .iter()
+        .find_map(|r| match r {
+            Request::AgentPrompt { pane: 55, text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("AgentPrompt missing");
+    assert!(prompt_text.contains("Please review the following changes"));
+    assert!(prompt_text.contains("Focus on edge cases"));
+    assert!(prompt_text.contains("Implement auth"));
+    assert!(prompt_text.contains("Write unit tests"));
+    assert!(prompt_text.contains("wip auth"));
+    assert!(prompt_text.contains("src/lib.rs"));
+    assert!(!prompt_text.contains("API_SECRET=leaked"));
+    assert!(!prompt_text.contains(".env.local"));
+    assert!(!prompt_text.contains("PRIVATE_THINKING_SHOULD_NOT_APPEAR"));
+    assert!(reqs.iter().any(|r| matches!(
+        r,
+        Request::Ui(UiCommand::Split {
+            target: Some(5),
+            pane: 55,
+            dir: SplitDir::Right,
+        })
+    )));
+
+    // 2. Legacy capabilities: only `CAP_GIT_DIFF` (falls back to `Request::GitDiff`, skips AgentStream/Todo/GitCommits).
+    let f_legacy = TempFixture::new("handoff-legacy");
+    let legacy_repo = f_legacy.repo.display().to_string();
+    let legacy_repo_diff = legacy_repo.clone();
+    let srv_legacy = spawn_single_conn_daemon(
+        &f_legacy.socket,
+        vec![CAP_ACTIVE_SIZE.to_owned(), CAP_GIT_DIFF.to_owned()],
+        move |req, _| match req {
+            Request::PaneInfo { pane: 9 } => Ok(Response::PaneInfo(PaneInfo {
+                id: 9,
+                title: "work".into(),
+                cwd: Some(legacy_repo.clone()),
+                alive: true,
+                ..Default::default()
+            })),
+            Request::GitDiff { pane: 9 } => Ok(Response::GitDiff(GitDiff {
+                root: legacy_repo_diff.clone(),
+                branch: "main".into(),
+                files: vec![GitDiffFile {
+                    path: "README.md".into(),
+                    old_path: None,
+                    status: GitFileStatus::Modified,
+                    added: 1,
+                    removed: 0,
+                    patch: "@@ -1 +1,2 @@\n hello\n+legacy".into(),
+                    binary: false,
+                    truncated: false,
+                }],
+                truncated: false,
+            })),
+            Request::CreatePane(_) => Ok(Response::PaneCreated { pane: 99 }),
+            Request::Ui(_) => Err(LAYOUT_NO_WINDOW.into()),
+            Request::AgentPrompt { .. } => Ok(Response::AgentPrompt(AgentPromptOutcome::Submitted)),
+            other => panic!("legacy daemon must not receive unsupported request: {other:?}"),
+        },
+    );
+
+    let out_legacy = f_legacy
+        .thurm()
+        .args([
+            "--json",
+            "task",
+            "handoff",
+            "--to",
+            "claude",
+            "--from-pane",
+            "9",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_legacy.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_legacy.stderr)
+    );
+    let reqs_legacy = srv_legacy.join().unwrap();
+    assert!(reqs_legacy
+        .iter()
+        .any(|r| matches!(r, Request::GitDiff { pane: 9 })));
+    assert!(reqs_legacy.iter().any(|r| matches!(
+        r,
+        Request::AgentPrompt { pane: 99, text, .. }
+            if text.contains("Please continue this task") && text.contains("README.md")
+    )));
+}
+
+#[test]
+fn task_new_supports_stdin_prompt_wait_exit_code_and_rejects_bad_base_before_connect() {
+    use std::io::Write;
+    use std::process::Stdio;
+
+    let f = TempFixture::new("stdin-wait");
+
+    // Bad --base fails fast before connecting to any daemon.
+    let bad_base = f
+        .thurm()
+        .args(["task", "new", "--base=--evil", "--path", f.repo.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!bad_base.status.success());
+    let stderr = String::from_utf8_lossy(&bad_base.stderr);
+    assert!(stderr.contains("'-'"), "{stderr}");
+
+    // `--prompt - --wait` reads prompt from stdin and maps NeedsInput to exit code 3.
+    let srv = spawn_single_conn_daemon(&f.socket, all_caps(), |req, _| match req {
+        Request::CreatePane(_) => Ok(Response::PaneCreated { pane: 77 }),
+        Request::Ui(_) => Err(LAYOUT_NO_WINDOW.into()),
+        Request::AgentPrompt {
+            pane: 77,
+            text,
+            wait: true,
+            ..
+        } => {
+            assert_eq!(text, "Line 1\nLine 2");
+            Ok(Response::AgentPrompt(AgentPromptOutcome::NeedsInput))
+        }
+        other => panic!("unexpected request: {other:?}"),
+    });
+
+    let mut child = f
+        .thurm()
+        .args([
+            "--json",
+            "task",
+            "new",
+            "--preset",
+            "claude",
+            "--backend",
+            "git-worktree",
+            "--path",
+            f.repo.to_str().unwrap(),
+            "--prompt",
+            "-",
+            "--wait",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"Line 1\nLine 2")
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(parsed["prompt_outcome"], "NeedsInput");
+    let _ = srv.join().unwrap();
+}

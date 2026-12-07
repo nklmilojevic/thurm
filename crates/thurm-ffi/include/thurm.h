@@ -874,6 +874,21 @@ void thurm_remote_kick(const char *name, bool restart);
  *   {"op":"handoff_cleanup","id":"...","force":false}     {"branch_deleted":bool,"message":...}
  *   {"op":"handoff_defer","id":"..."}                     handoff (pending_cleanup)
  *   {"op":"handoff_list"}                                 [handoff, ...]
+ *   {"op":"task_trust_project","path":"<dir>"}            {"has_config":bool,"trusted":bool,
+ *        "sha256":...|null,"backend":"auto"|...,"base":...|null,"setup":[...],"teardown":[...],
+ *        "cache_symlinks":[...],"warnings":[...]}
+ *   {"op":"task_set_trusted","path":"<dir>","sha256":"<hex>"}   "Ok"
+ *   {"op":"task_prepare","host":"local"|"<remote>","path":"<dir>","branch":...|null,
+ *        "base":...|null,"backend":...|null,"preset":...|null,"prompt":...|null,
+ *        "compare_group":...|null,"trust":bool,"no_setup":bool}   TaskRecord
+ *   {"op":"task_set_pane","id":"<task_id>","pane":7|null}   TaskRecord
+ *   {"op":"task_list"}                                    [TaskRecord, ...]
+ *   {"op":"task_diff","id":"<task_id>"}                   TaskDiffResult
+ *   {"op":"task_merge","id":"<task_id>","strategy":"merge"|"squash"|"ff-only",
+ *        "target_branch":...|null,"force":bool}           TaskMergeOutcome
+ *   {"op":"task_cleanup","id":"<task_id>","force":bool,"run_teardown":bool,
+ *        "defer_on_offline":bool}                         CleanupOutcome
+ *   {"op":"handoff_bundle_build","input":{...}}           HandoffBundleOutput
  *   {"op":"pairing_hosts"}                                [{"name","host","port","user",
  *        "host_keys":["SHA256:..."],"socket"|null,"proxy"?,"error"?}, ...] (enabled hosts; an
  *        entry with "error" can't go in the iOS pairing code)
