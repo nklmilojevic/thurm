@@ -474,4 +474,29 @@ final class WireGuardSettingsTests: XCTestCase {
         XCTAssertNil(WireGuardProfileRules.editDisabledReason(profile: overrideEntry))
         XCTAssertNil(WireGuardProfileRules.deleteDisabledReason(profile: overrideEntry, referencingHosts: refs))
     }
+
+    func testDirectMoshOnlyWithWireGuardIsRejectedInUIValidation() {
+        let entry = RemoteHostEntry(
+            name: "lab",
+            target: "me@10.10.0.5",
+            wireguard: "home",
+            mode: .direct,
+            transport: .moshOnly
+        )
+        let err = DirectHostValidation.validateCombination(
+            transport: entry.effectiveTransport,
+            wireguard: entry.wireguard
+        )
+        XCTAssertNotNil(err)
+        XCTAssertTrue(err?.contains("WireGuard") == true)
+
+        XCTAssertNil(DirectHostValidation.validateCombination(
+            transport: .mosh,
+            wireguard: "home"
+        ))
+        XCTAssertNil(DirectHostValidation.validateCombination(
+            transport: .ssh,
+            wireguard: "home"
+        ))
+    }
 }

@@ -348,10 +348,10 @@ extension SessionManager {
         for ws in workspaces {
             ws.invalidateCachedTabs()
         }
-        // Remote daemons keep their panes; only the tunnels close.
+        // Remote daemons keep their panes; direct hosts close cleanly within a bounded timeout.
         Remotes.shared.stop()
         Core.shared.clearRetained()
-        Core.shared.disconnectAll()
+        Core.shared.disconnectAllAndWait(timeoutMs: 3500)
         SecureInput.shared.releaseAll()
     }
 

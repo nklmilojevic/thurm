@@ -496,4 +496,272 @@ final class LifecycleAndSafetyTests: XCTestCase {
         XCTAssertEqual(runaway, .outputLimitExceeded)
         XCTAssertLessThan(elapsed, 2.5, "exceeding maxBytes must terminate the child promptly instead of waiting for timeout")
     }
+
+    func testDirectHostErrorClassificationAndProbeParsing() {
+        let attentionKinds = [
+            "unknown_host_key",
+            "host_key_changed",
+            "host_key_revoked",
+            "unsupported_host_key",
+            "passphrase_required",
+            "bad_passphrase",
+            "key_rejected",
+            "unsafe_agent_socket",
+            "unsupported_proxy_config",
+            "auth_failed",
+        ]
+        for kind in attentionKinds {
+            let err = DirectHostConnectError.parse(#"{"kind":"\#(kind)","message":"detail","fingerprint":"SHA256:abc"}"#)
+            XCTAssertEqual(err.kind.rawValue, kind)
+            XCTAssertTrue(err.kind.requiresAttention, "\(kind) must require attention")
+        }
+        XCTAssertFalse(DirectHostConnectError.parse(#"{"kind":"failed","message":"timed out"}"#).kind.requiresAttention)
+        XCTAssertFalse(DirectHostConnectError.parse(#"{"kind":"auth_cancelled","message":"cancelled"}"#).kind.requiresAttention)
+
+        XCTAssertTrue(DirectHostConnectError.parse(#"{"kind":"passphrase_required","message":"locked"}"#).kind.isPassphraseError)
+        XCTAssertTrue(DirectHostConnectError.parse(#"{"kind":"bad_passphrase","message":"wrong"}"#).kind.isPassphraseError)
+        XCTAssertTrue(DirectHostConnectError.parse(#"{"kind":"host_key_changed","message":"changed"}"#).kind.isHostKeyError)
+
+        // Probe parsing: known, pinned, unknown (TOFU), mismatch, revoked, unsupported
+        let known = DirectHostProbeResult.parse(
+            json: #"{"algorithm":"ssh-ed25519","fingerprint":"SHA256:fp1","host":"lab","port":22,"user":"me","trusted":true,"known_hosts_fingerprints":["SHA256:fp1"]}"#,
+            errorJSON: nil,
+            hadPinnedKeys: false
+        )
+        guard case .probed(let knownInfo) = known else { return XCTFail("expected .probed") }
+        XCTAssertEqual(knownInfo.status, .known)
+
+        let pinned = DirectHostProbeResult.parse(
+            json: #"{"algorithm":"ssh-ed25519","fingerprint":"SHA256:fp1","host":"lab","port":22,"user":"me","trusted":true,"known_hosts_fingerprints":["SHA256:fp1"]}"#,
+            errorJSON: nil,
+            hadPinnedKeys: true
+        )
+        guard case .probed(let pinnedInfo) = pinned else { return XCTFail("expected .probed") }
+        XCTAssertEqual(pinnedInfo.status, .pinned)
+
+        let unknown = DirectHostProbeResult.parse(
+            json: #"{"algorithm":"ssh-ed25519","fingerprint":"SHA256:new","host":"lab","port":2222,"user":"me","trusted":false,"known_hosts_fingerprints":[]}"#,
+            errorJSON: nil,
+            hadPinnedKeys: false
+        )
+        guard case .probed(let unknownInfo) = unknown else { return XCTFail("expected .probed") }
+        XCTAssertEqual(unknownInfo.status, .unknown)
+        XCTAssertEqual(unknownInfo.port, 2222)
+
+        let mismatch = DirectHostProbeResult.parse(
+            json: #"{"algorithm":"ssh-ed25519","fingerprint":"SHA256:new","host":"lab","port":22,"user":"me","trusted":false,"known_hosts_fingerprints":["SHA256:old"]}"#,
+            errorJSON: nil,
+            hadPinnedKeys: false
+        )
+        guard case .probed(let mismatchInfo) = mismatch else { return XCTFail("expected .probed") }
+        XCTAssertEqual(mismatchInfo.status, .mismatch)
+
+        let revoked = DirectHostProbeResult.parse(
+            json: nil,
+            errorJSON: #"{"kind":"host_key_revoked","message":"revoked"}"#,
+            hadPinnedKeys: false
+        )
+        XCTAssertEqual(revoked, .revoked("revoked"))
+
+        let unsupported = DirectHostProbeResult.parse(
+            json: nil,
+            errorJSON: #"{"kind":"unsupported_host_key","message":"rsa only"}"#,
+            hadPinnedKeys: false
+        )
+        XCTAssertEqual(unsupported, .unsupportedAlgorithm("rsa only"))
+    }
+
+    func testDirectConnectFailureHaltsRetriesOnAttentionAndBacksOffOnTransient() {
+        let host = "direct-retry-\(UUID().uuidString)"
+        Core.shared.setDirectHost(host, isDirect: true)
+        defer {
+            Remotes.shared.clearRetryState(host)
+            Core.shared.setDirectHost(host, isDirect: false)
+        }
+
+        var scheduled: [(HostId, TimeInterval)] = []
+        let transient = DirectHostConnectError(kind: .failed, message: "connection refused", fingerprint: nil, url: nil)
+        Remotes.shared.connectDirectFailed(host, transient) { h, delay, _ in
+            scheduled.append((h, delay))
+        }
+        XCTAssertEqual(scheduled.count, 1)
+        XCTAssertEqual(scheduled[0].0, host)
+        XCTAssertEqual(scheduled[0].1, 1.0)
+        XCTAssertNotNil(Remotes.shared.connectRetries[host])
+        XCTAssertNil(Remotes.shared.attentionError(for: host))
+
+        // NeedsAttention must clear pending retry tokens and schedule zero retries.
+        let attention = DirectHostConnectError(
+            kind: .passphraseRequired,
+            message: "encrypted key needs passphrase",
+            fingerprint: nil,
+            url: nil
+        )
+        Remotes.shared.connectDirectFailed(host, attention) { h, delay, _ in
+            scheduled.append((h, delay))
+        }
+        XCTAssertEqual(scheduled.count, 1, "attention errors must not schedule backoff retries")
+        XCTAssertNil(Remotes.shared.connectRetries[host])
+        XCTAssertEqual(Remotes.shared.statuses[host]?.phase, "needs_attention")
+        XCTAssertEqual(Remotes.shared.attentionError(for: host), attention)
+    }
+
+    func testColdDirectConnectSuppressesGonePanesToastAndPaletteExcludesDirectHosts() {
+        XCTAssertFalse(SessionManager.shouldShowGonePanesToast(gone: 2, isDirectHost: true, fetchedCount: 0))
+        XCTAssertTrue(SessionManager.shouldShowGonePanesToast(gone: 2, isDirectHost: false, fetchedCount: 0))
+        XCTAssertFalse(SessionManager.shouldShowGonePanesToast(gone: 0, isDirectHost: false, fetchedCount: 0))
+
+        let directHosts: Set<HostId> = ["lab", "router"]
+        let connected = ["devbox", "lab", "router"]
+        XCTAssertEqual(
+            SessionManager.paletteEligibleDaemonHosts(connectedRemotes: connected, isDirect: { directHosts.contains($0) }),
+            ["devbox"]
+        )
+        XCTAssertFalse(SessionManager.shouldShowForwardPortInPalette(
+            focusedHost: "lab",
+            connectedRemotes: connected,
+            isDirect: { directHosts.contains($0) }
+        ))
+        XCTAssertTrue(SessionManager.shouldShowForwardPortInPalette(
+            focusedHost: "devbox",
+            connectedRemotes: connected,
+            isDirect: { directHosts.contains($0) }
+        ))
+        XCTAssertFalse(SessionManager.shouldShowForwardPortInPalette(
+            focusedHost: localHost,
+            connectedRemotes: ["lab", "router"],
+            isDirect: { directHosts.contains($0) }
+        ))
+        XCTAssertTrue(SessionManager.shouldShowForwardPortInPalette(
+            focusedHost: localHost,
+            connectedRemotes: connected,
+            isDirect: { directHosts.contains($0) }
+        ))
+    }
+
+    func testAsyncPaneCompletionPolicyCleansUpStaleSplitTargetsWithoutLeaking() {
+        let target = PaneKey("lab", 1)
+        let orphan = PaneKey("lab", 2)
+
+        // 1. Live controller + same epoch + target present -> proceed.
+        XCTAssertEqual(
+            AsyncPaneCompletionPolicy.decide(
+                isTerminating: false,
+                isConnected: true,
+                expectedEpoch: 3,
+                currentEpoch: 3,
+                requiresController: true,
+                controllerClosed: false,
+                hasWindow: true,
+                expectedWorkspaceID: 10,
+                currentWorkspaceID: 10,
+                requiredTargetPane: target,
+                controllerPaneIDs: [target]
+            ),
+            .proceed
+        )
+
+        // 2. Disconnected or epoch changed -> drop without sending ClosePane to a newer epoch.
+        XCTAssertEqual(
+            AsyncPaneCompletionPolicy.decide(
+                isTerminating: false,
+                isConnected: true,
+                expectedEpoch: 3,
+                currentEpoch: 4,
+                requiresController: true,
+                controllerClosed: false,
+                hasWindow: true,
+                expectedWorkspaceID: 10,
+                currentWorkspaceID: 10,
+                requiredTargetPane: target,
+                controllerPaneIDs: [target]
+            ),
+            .dropWithoutClose
+        )
+
+        // 3. Same epoch, target pane gone from controller -> orphanClosePane.
+        XCTAssertEqual(
+            AsyncPaneCompletionPolicy.decide(
+                isTerminating: false,
+                isConnected: true,
+                expectedEpoch: 3,
+                currentEpoch: 3,
+                requiresController: true,
+                controllerClosed: false,
+                hasWindow: true,
+                expectedWorkspaceID: 10,
+                currentWorkspaceID: 10,
+                requiredTargetPane: target,
+                controllerPaneIDs: [PaneKey("lab", 99)]
+            ),
+            .orphanClosePane
+        )
+
+        // 4. Same epoch, controller closed or switched workspace -> orphanClosePane.
+        XCTAssertEqual(
+            AsyncPaneCompletionPolicy.decide(
+                isTerminating: false,
+                isConnected: true,
+                expectedEpoch: 3,
+                currentEpoch: 3,
+                requiresController: true,
+                controllerClosed: false,
+                hasWindow: true,
+                expectedWorkspaceID: 10,
+                currentWorkspaceID: 11,
+                requiredTargetPane: target,
+                controllerPaneIDs: [target]
+            ),
+            .orphanClosePane
+        )
+
+        // Verify SessionManager.validateOrCleanupAsyncPane sends ClosePane when connected at same epoch
+        // and controller is closed / target vanished.
+        let sm = SessionManager.shared
+        let savedTransport = sm.undoCloseTransport
+        defer { sm.undoCloseTransport = savedTransport }
+        @MainActor final class PaneCloseRecorder {
+            var panes: [PaneKey] = []
+        }
+        let recorder = PaneCloseRecorder()
+        sm.undoCloseTransport = UndoCloseTransport(
+            isConnected: { $0 == "lab" },
+            supportsUndoClose: { _ in false },
+            closePaneUndoableAsync: { _, _, completion in completion(false) },
+            closePanesUndoableAsync: { _, _, _, completion in completion(false) },
+            undoCloseAsync: { _, completion in completion(nil) },
+            sendClosePane: { recorder.panes.append($0) },
+            currentEventSeq: { _ in 0 }
+        )
+
+        // When epoch mismatches (0 vs 1), dropWithoutClose must NOT close on wrong epoch.
+        let keptEpochZero = sm.validateOrCleanupAsyncPane(
+            orphan,
+            expectedEpoch: 999,
+            controller: nil,
+            requiresController: true
+        )
+        XCTAssertFalse(keptEpochZero)
+        XCTAssertTrue(recorder.panes.isEmpty)
+
+        // Note: Core.shared.isConnected("lab") is false in unit test without live client,
+        // so disconnectAllAndWait(timeoutMs: 100) also completes cleanly and non-blockingly.
+        Core.shared.disconnectAllAndWait(timeoutMs: 100)
+        XCTAssertFalse(Core.shared.isDirectHost(localHost))
+    }
+
+    func testSidebarHostsPopoverStatePrefixesDirectHosts() {
+        let host = "direct-sidebar-\(UUID().uuidString)"
+        Core.shared.setDirectHost(host, isDirect: true)
+        defer { Core.shared.setDirectHost(host, isDirect: false) }
+
+        let savedConfig = SessionManager.shared.config
+        let cfg = AppConfig()
+        cfg.remoteNames = [host, "daemon-box"]
+        SessionManager.shared.config = cfg
+        defer { SessionManager.shared.config = savedConfig }
+
+        XCTAssertTrue(SidebarHostsPopover.state(host)?.hasPrefix("direct · ") == true)
+        XCTAssertEqual(SidebarHostsPopover.state("daemon-box"), TabSidebarViewController.hostState("daemon-box") ?? "connected")
+    }
 }

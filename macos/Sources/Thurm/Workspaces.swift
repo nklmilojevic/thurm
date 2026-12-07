@@ -641,6 +641,13 @@ extension SessionManager {
         }
         guard let hostWindow = c.window else { return }
 
+        if Core.shared.isDirectHost(target.host),
+           target.cachedTabs == nil,
+           target.hiddenTabs.isEmpty {
+            switchEmptyDirectWorkspaceAsync(in: c, to: target)
+            return
+        }
+
         // Single-window sidebar mode: swap the active TabContentView in place on the same
         // TerminalWindow / TabSplitViewController / TabSidebarViewController — zero NSWindow churn!
         if c.usesSingleWindowTabs && group(of: c).count == 1 {
@@ -752,6 +759,59 @@ extension SessionManager {
         refreshSidebars()
         focusChanged()
         scheduleLayoutSave()
+    }
+
+    private func switchEmptyDirectWorkspaceAsync(in c: TerminalWindowController, to target: Workspace) {
+        let host = target.host
+        guard Core.shared.isConnected(host) else {
+            if !isShown(target) && target.hiddenTabs.isEmpty && (target.cachedTabs?.isEmpty ?? true) {
+                workspaces.removeAll { $0 === target }
+                refreshSidebars()
+            }
+            c.content.focusedView?.showToast(
+                "\(host) is not connected (\(Remotes.shared.phaseLabel(host)))", duration: 4)
+            return
+        }
+        let size = gridSize(forPoints: c.content.bounds.size)
+        let epoch = Core.shared.connectionEpoch(for: host)
+        let targetID = target.id
+        c.content.focusedView?.showToast("Opening shell on \(host)…", duration: 4)
+        createPaneAsync(cols: size.cols, rows: size.rows, inheritFrom: nil, host: host,
+                        timeout: SessionManager.directCreatePaneTimeout) { [weak self, weak c] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                if let ws = self.workspace(targetID),
+                   !self.isShown(ws),
+                   ws.hiddenTabs.isEmpty,
+                   (ws.cachedTabs?.isEmpty ?? true) {
+                    self.workspaces.removeAll { $0 === ws }
+                    self.refreshSidebars()
+                }
+                let toastView = (c?.isClosed == false ? c : self.currentController)?.content.focusedView
+                toastView?.showToast(error.localizedDescription, duration: 5)
+            case .success(let pane):
+                guard let c,
+                      self.validateOrCleanupAsyncPane(
+                          pane,
+                          expectedEpoch: epoch,
+                          controller: c,
+                          requiresController: true
+                      ) else { return }
+                guard let ws = self.workspace(targetID) else {
+                    self.sendClosePane(pane)
+                    return
+                }
+                if self.isShown(ws) || !ws.hiddenTabs.isEmpty || ws.cachedTabs != nil {
+                    self.addHiddenTab(pane, handoff: nil, to: ws, in: c, reveal: true)
+                    return
+                }
+                ws.hiddenTabs = [TabLayout(title: nil, root: .pane(pane), focused: pane.id, zoomed: nil)]
+                ws.hiddenSelectedTab = 0
+                self.switchWorkspace(in: c, to: ws)
+                c.content.focusedView?.showToast("Workspace \(ws.name)")
+            }
+        }
     }
 
     /// A hidden workspace's tab clicked in the sidebar: `c`'s window switches to the workspace,
@@ -1406,23 +1466,56 @@ extension SessionManager {
         }
     }
 
-    /// A `thurm://new-workspace` URL: a new local workspace whose shell starts in `cwd`, shown
+    /// A `thurm://new-workspace` URL: a new workspace whose shell starts in `cwd`, shown
     /// in the front window.
-    func newWorkspace(cwd: String?) {
+    func newWorkspace(cwd: String?, host: HostId = localHost) {
         let size = gridSize(forPoints: currentRegularController?.content.bounds.size ?? defaultContentSize())
-        guard let pane = createPane(cols: size.cols, rows: size.rows, inheritFrom: nil, cwd: cwd) else { return }
+        if Core.shared.isDirectHost(host) {
+            guard Core.shared.isConnected(host) else {
+                currentController?.content.focusedView?.showToast(
+                    "\(host) is not connected (\(Remotes.shared.phaseLabel(host)))", duration: 4)
+                return
+            }
+            let epoch = Core.shared.connectionEpoch(for: host)
+            currentController?.content.focusedView?.showToast("Opening shell on \(host)…", duration: 4)
+            createPaneAsync(cols: size.cols, rows: size.rows, inheritFrom: nil, host: host, cwd: cwd,
+                            timeout: SessionManager.directCreatePaneTimeout) { [weak self] result in
+                guard let self else { return }
+                switch result {
+                case .failure(let error):
+                    self.currentController?.content.focusedView?.showToast(error.localizedDescription, duration: 5)
+                case .success(let pane):
+                    guard self.validateOrCleanupAsyncPane(
+                        pane,
+                        expectedEpoch: epoch,
+                        controller: nil,
+                        requiresController: false
+                    ) else { return }
+                    self.newWindow(pane: pane, workspace: self.makeWorkspace(host: pane.host))
+                }
+            }
+            return
+        }
+        guard let pane = createPane(cols: size.cols, rows: size.rows, inheritFrom: nil, host: host, cwd: cwd) else { return }
         newWindow(pane: pane, workspace: makeWorkspace(host: pane.host))
     }
 
     /// ⌘⇧N: a new workspace with a fresh shell (on `host`), in the front window.
     func newWorkspace(host: HostId = localHost) {
+        if Core.shared.isDirectHost(host), !Core.shared.isConnected(host) {
+            currentController?.content.focusedView?.showToast(
+                "\(host) is not connected (\(Remotes.shared.phaseLabel(host)))", duration: 4)
+            return
+        }
         let ws = makeWorkspace(host: host)
         if let c = currentController {
             switchWorkspace(in: c, to: ws)
         } else {
             newWindow(workspace: ws)
         }
-        currentController?.content.focusedView?.showToast("Workspace \(ws.name)")
+        if !Core.shared.isDirectHost(host) {
+            currentController?.content.focusedView?.showToast("Workspace \(ws.name)")
+        }
     }
 
     func renameWorkspace(_ ws: Workspace) {
@@ -1535,7 +1628,11 @@ extension SessionManager {
         var items: [CommandPalette.Item] = workspacesByRecency.map { ws in
             let tabs = isShown(ws) ? (controllerShowing(ws).map { windowTabs(of: $0).count } ?? 0) : ws.hiddenTabs.count
             var detail = "\(tabs) \(tabs == 1 ? "tab" : "tabs")"
-            if ws.isRemote { detail = "\(ws.host) · \(Remotes.shared.phaseLabel(ws.host)) · " + detail }
+            if ws.isRemote {
+                let phase = Remotes.shared.phaseLabel(ws.host)
+                let hostLabel = Core.shared.isDirectHost(ws.host) ? "\(ws.host) (direct)" : ws.host
+                detail = "\(hostLabel) · \(phase) · " + detail
+            }
             if ws.id == current {
                 detail += " · this window"
             } else if isShown(ws) {
@@ -1563,8 +1660,10 @@ extension SessionManager {
             SessionManager.shared.newWorkspace()
         })
         for host in config.remoteNames {
+            let phase = Remotes.shared.phaseLabel(host)
+            let detail = Core.shared.isDirectHost(host) ? "direct · \(phase)" : phase
             items.append(CommandPalette.Item(title: "New Workspace on \(host)",
-                                             detail: Remotes.shared.phaseLabel(host)) {
+                                             detail: detail) {
                 SessionManager.shared.newWorkspace(host: host)
             })
         }

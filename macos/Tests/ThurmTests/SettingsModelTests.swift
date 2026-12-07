@@ -656,3 +656,97 @@ final class SshAgentProbeTests: XCTestCase {
         XCTAssertEqual(groups[1].items.map(\.key), ["ssh_agent", "ssh_agent_socket"])
     }
 }
+
+final class DirectHostModelAndValidationTests: XCTestCase {
+    func testDirectRemoteHostEntryDecodesAllFieldsAndSuppressesForwardLinks() throws {
+        let json = JSON.decode("""
+        [
+          {
+            "name": "lab",
+            "host": "me@lab.example.com:2222",
+            "mode": "direct",
+            "transport": "mosh_only",
+            "user": "deploy",
+            "identity_file": "~/.ssh/id_ed25519",
+            "host_keys": ["SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"],
+            "mosh_server": "/opt/homebrew/bin/mosh-server",
+            "mosh_ports": "60000:60100",
+            "forward_links": true
+          },
+          {
+            "name": "bastion",
+            "host": "bastion",
+            "mode": "direct"
+          }
+        ]
+        """)
+        let entries = RemoteHostEntry.entries(json)
+        XCTAssertEqual(entries.count, 2)
+
+        let lab = entries[0]
+        XCTAssertEqual(lab.mode, .direct)
+        XCTAssertTrue(lab.isDirect)
+        XCTAssertEqual(lab.transport, .moshOnly)
+        XCTAssertEqual(lab.effectiveTransport, .moshOnly)
+        XCTAssertEqual(lab.directBadgeLabel, "Direct · Mosh Only")
+        XCTAssertEqual(lab.user, "deploy")
+        XCTAssertEqual(lab.identityFile, "~/.ssh/id_ed25519")
+        XCTAssertEqual(lab.hostKeys, ["SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"])
+        XCTAssertEqual(lab.moshServer, "/opt/homebrew/bin/mosh-server")
+        XCTAssertEqual(lab.moshPorts, "60000:60100")
+        XCTAssertFalse(lab.forwardLinks)
+        XCTAssertFalse(lab.effectiveForwardLinks)
+
+        let bastion = entries[1]
+        XCTAssertEqual(bastion.mode, .direct)
+        XCTAssertNil(bastion.transport)
+        XCTAssertEqual(bastion.effectiveTransport, .mosh)
+        XCTAssertEqual(bastion.directBadgeLabel, "Direct · Mosh")
+        XCTAssertFalse(bastion.forwardLinks)
+        XCTAssertFalse(bastion.effectiveForwardLinks)
+    }
+
+    func testDirectHostValidationRules() {
+        XCTAssertNil(DirectHostValidation.validateCombination(
+            transport: .mosh, wireguard: "wg0", moshServer: "/usr/bin/mosh-server", moshPorts: "60000:60010"
+        ))
+        XCTAssertNil(DirectHostValidation.validateCombination(
+            transport: .ssh, wireguard: "wg0", moshServer: nil, moshPorts: nil
+        ))
+
+        // SSH only must reject mosh_server and mosh_ports.
+        XCTAssertNotNil(DirectHostValidation.validateCombination(
+            transport: .ssh, wireguard: nil, moshServer: "/usr/bin/mosh-server"
+        ))
+        XCTAssertNotNil(DirectHostValidation.validateCombination(
+            transport: .ssh, wireguard: nil, moshPorts: "60001"
+        ))
+
+        // Mosh ports validation
+        XCTAssertNil(DirectHostValidation.validateMoshPorts("60001"))
+        XCTAssertNil(DirectHostValidation.validateMoshPorts("60000:60100"))
+        XCTAssertNotNil(DirectHostValidation.validateMoshPorts("0"))
+        XCTAssertNotNil(DirectHostValidation.validateMoshPorts("60100:60000"))
+        XCTAssertNotNil(DirectHostValidation.validateMoshPorts("60000:60100:60200"))
+        XCTAssertNotNil(DirectHostValidation.validateMoshPorts("abc"))
+
+        // Mosh server validation
+        XCTAssertNil(DirectHostValidation.validateMoshServer("~/bin/mosh-server"))
+        XCTAssertNotNil(DirectHostValidation.validateMoshServer("../mosh-server"))
+        XCTAssertNotNil(DirectHostValidation.validateMoshServer("/usr/bin/../mosh-server"))
+        XCTAssertNotNil(DirectHostValidation.validateMoshServer("mosh-server;id"))
+
+        // Host key fingerprint validation (padded and unpadded 32-byte SHA-256)
+        XCTAssertNil(DirectHostValidation.validateHostKeyFingerprint("SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"))
+        XCTAssertNil(DirectHostValidation.validateHostKeyFingerprint("SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU="))
+        XCTAssertNotNil(DirectHostValidation.validateHostKeyFingerprint("MD5:aa:bb"))
+        XCTAssertNotNil(DirectHostValidation.validateHostKeyFingerprint("SHA256:YWJj"))
+        XCTAssertNotNil(DirectHostValidation.validateHostKeyFingerprint("SHA256:bad key"))
+
+        // User validation
+        XCTAssertNil(DirectHostValidation.validateUser("deploy"))
+        XCTAssertNotNil(DirectHostValidation.validateUser("-oProxyCommand=id"))
+        XCTAssertNotNil(DirectHostValidation.validateUser("me@host"))
+        XCTAssertNotNil(DirectHostValidation.validateUser("me host"))
+    }
+}
