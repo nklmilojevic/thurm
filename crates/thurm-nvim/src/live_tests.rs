@@ -45,7 +45,8 @@ impl Live {
         ));
         let _ = std::fs::create_dir_all(&dir);
         let sock = dir.join("n.sock");
-        let child = Command::new("nvim")
+        let nvim_bin = std::env::var_os("THURM_NVIM").unwrap_or_else(|| "nvim".into());
+        let child = Command::new(nvim_bin)
             .args(["--clean", "--headless", "--listen"])
             .arg(&sock)
             .stdin(Stdio::null())
@@ -157,6 +158,7 @@ fn setup(live: &mut Live) -> (i64, i64) {
     let a = r.as_array().unwrap();
     let first = nvim::handle(&a[0]).unwrap();
     let anchor = nvim::handle(&a[1]).unwrap();
+    assert!(nvim::handle(&a[2]).is_some(), "setup returns first_tab");
     live.settle();
     (first, anchor)
 }
@@ -546,4 +548,371 @@ fn a_pickers_prompt_is_reported_before_it_is_drawn() {
     .unwrap();
     live.settle();
     assert!(live.note("thurm_picker").is_none());
+}
+
+#[test]
+fn tabnew_and_secondary_tab_close_and_quit_clean_up_anchors() {
+    let Some(mut live) = Live::start() else {
+        eprintln!("no nvim on PATH: skipped");
+        return;
+    };
+    let (first, _) = setup(&mut live);
+    let first_tab = live
+        .lua("return thurm_nvim.tab_of(...)", vec![first.into()])
+        .ok()
+        .and_then(|v| nvim::handle(&v))
+        .unwrap();
+    assert_eq!(
+        live.note("thurm_win_tab")
+            .and_then(|p| nvim::handle(&p[0]).zip(nvim::handle(&p[1]))),
+        Some((first, first_tab))
+    );
+
+    // :tabnew emits thurm_win_tab for the new window before adoption, and adopting it creates
+    // a new tabpage anchor.
+    live.notes.clear();
+    live.call("nvim_command", vec!["tabnew".into()]).unwrap();
+    live.settle();
+    let wt = live.note("thurm_win_tab").expect("thurm_win_tab").clone();
+    let w2 = nvim::handle(&wt[0]).unwrap();
+    let t2 = nvim::handle(&wt[1]).unwrap();
+    assert_ne!(w2, first);
+    assert_ne!(t2, first_tab);
+    assert!(live.note("thurm_split").is_none());
+    live.lua(
+        "thurm_nvim.adopt(...)",
+        vec![w2.into(), 40.into(), 10.into()],
+    )
+    .unwrap();
+    live.settle();
+    assert_eq!(live.kind(w2), Some(WinKind::External));
+    assert_eq!(
+        live.lua("return #vim.api.nvim_list_tabpages()", vec![])
+            .unwrap()
+            .as_i64(),
+        Some(2)
+    );
+
+    // :close on the sole external window of the secondary tab closes BOTH w2 and its anchor
+    // without emitting thurm_reopen or stranding a scratch anchor tab.
+    live.notes.clear();
+    live.call("nvim_command", vec!["close".into()]).unwrap();
+    live.settle();
+    assert!(live.note("thurm_reopen").is_none());
+    assert_eq!(live.kind(w2), None);
+    assert_eq!(
+        live.lua("return #vim.api.nvim_list_tabpages()", vec![])
+            .unwrap()
+            .as_i64(),
+        Some(1)
+    );
+
+    // :q on a clean secondary tab closes that tabpage and its anchor cleanly.
+    live.call("nvim_command", vec!["tabnew".into()]).unwrap();
+    live.settle();
+    let w3 = nvim::handle(&live.note("thurm_win_tab").unwrap()[0]).unwrap();
+    live.lua(
+        "thurm_nvim.adopt(...)",
+        vec![w3.into(), 40.into(), 10.into()],
+    )
+    .unwrap();
+    live.settle();
+    live.call("nvim_command", vec!["q".into()]).unwrap();
+    live.settle();
+    assert_eq!(live.kind(w3), None);
+    assert_eq!(
+        live.lua("return #vim.api.nvim_list_tabpages()", vec![])
+            .unwrap()
+            .as_i64(),
+        Some(1)
+    );
+
+    // With nohidden + unsaved changes on a secondary tab, :q refuses (E37) and leaves it
+    // external, while :q! closes the tabpage and its anchor cleanly.
+    live.call("nvim_command", vec!["set nohidden".into()])
+        .unwrap();
+    live.call("nvim_command", vec!["tabnew".into()]).unwrap();
+    live.settle();
+    let w4 = nvim::handle(&live.note("thurm_win_tab").unwrap()[0]).unwrap();
+    live.lua(
+        "thurm_nvim.adopt(...)",
+        vec![w4.into(), 40.into(), 10.into()],
+    )
+    .unwrap();
+    live.settle();
+    live.call(
+        "nvim_buf_set_lines",
+        vec![
+            0.into(),
+            0.into(),
+            (-1).into(),
+            false.into(),
+            Value::Array(vec!["dirty".into()]),
+        ],
+    )
+    .unwrap();
+    assert!(live.call("nvim_command", vec!["q".into()]).is_err());
+    live.settle();
+    assert_eq!(live.kind(w4), Some(WinKind::External));
+    assert_eq!(
+        live.lua("return #vim.api.nvim_list_tabpages()", vec![])
+            .unwrap()
+            .as_i64(),
+        Some(2)
+    );
+    live.call("nvim_command", vec!["q!".into()]).unwrap();
+    live.settle();
+    assert_eq!(
+        live.lua("return #vim.api.nvim_list_tabpages()", vec![])
+            .unwrap()
+            .as_i64(),
+        Some(1)
+    );
+    assert_eq!(live.kind(first), Some(WinKind::External));
+}
+
+#[test]
+fn move_to_tab_moves_window_cleanly_without_split_or_reopen_notes() {
+    let Some(mut live) = Live::start() else {
+        eprintln!("no nvim on PATH: skipped");
+        return;
+    };
+    let (first, _) = setup(&mut live);
+    live.call("nvim_command", vec!["vsplit".into()]).unwrap();
+    live.settle();
+    let w2 = nvim::handle(&live.note("thurm_split").unwrap()[0]).unwrap();
+    live.lua(
+        "thurm_nvim.adopt(...)",
+        vec![w2.into(), 20.into(), 10.into()],
+    )
+    .unwrap();
+    live.settle();
+
+    live.notes.clear();
+    let moved = live
+        .lua("return thurm_nvim.move_to_tab(...)", vec![w2.into()])
+        .unwrap();
+    live.settle();
+    let arr = moved.as_array().expect("move_to_tab returns {win, tab}");
+    let new_win = nvim::handle(&arr[0]).unwrap();
+    let new_tab = nvim::handle(&arr[1]).unwrap();
+    let first_tab = nvim::handle(
+        &live
+            .lua("return thurm_nvim.tab_of(...)", vec![first.into()])
+            .unwrap(),
+    )
+    .unwrap();
+    assert_ne!(new_win, w2);
+    assert_ne!(new_tab, first_tab);
+    assert_eq!(live.kind(w2), None);
+    assert_eq!(live.kind(new_win), Some(WinKind::External));
+    assert_eq!(live.kind(first), Some(WinKind::External));
+    assert!(live.note("thurm_split").is_none());
+    assert!(live.note("thurm_reopen").is_none());
+    assert_eq!(
+        live.note("thurm_win_tab")
+            .and_then(|p| nvim::handle(&p[0]).zip(nvim::handle(&p[1]))),
+        Some((new_win, new_tab))
+    );
+}
+
+#[test]
+fn open_file_is_rce_safe_and_split_win_works_in_insert_mode() {
+    let Some(mut live) = Live::start() else {
+        eprintln!("no nvim on PATH: skipped");
+        return;
+    };
+    let (first, _) = setup(&mut live);
+
+    let test_dir = live._dir.0.join("files");
+    std::fs::create_dir_all(&test_dir).unwrap();
+    let pwned = live._dir.0.join("pwned");
+    let evil_names = [
+        "%evil.txt",
+        "#other.txt",
+        "pipe|name.txt",
+        "-leading-dash.txt",
+        "space name.txt",
+        "+!touch pwned",
+    ];
+    for name in evil_names {
+        std::fs::write(test_dir.join(name), "alpha\nbeta\ngamma\n").unwrap();
+    }
+
+    // Run open_file with relative paths against `cwd`, and special chars without Ex expansion.
+    for name in evil_names {
+        live.lua(
+            "thurm_nvim.open_file(...)",
+            vec![
+                first.into(),
+                name.into(),
+                2.into(),
+                true.into(),
+                false.into(),
+                test_dir.display().to_string().into(),
+            ],
+        )
+        .unwrap();
+        live.settle();
+        let split = live.note("thurm_split").expect("split note").clone();
+        let nw = nvim::handle(&split[0]).unwrap();
+        assert_eq!(nvim::handle(&split[3]), Some(first));
+        live.lua(
+            "thurm_nvim.adopt(...)",
+            vec![nw.into(), 20.into(), 10.into()],
+        )
+        .unwrap();
+        live.settle();
+        let buf_name = live
+            .lua(
+                "return vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(...))",
+                vec![nw.into()],
+            )
+            .unwrap();
+        assert_eq!(
+            std::fs::canonicalize(buf_name.as_str().unwrap()).unwrap(),
+            std::fs::canonicalize(test_dir.join(name)).unwrap()
+        );
+        let cursor = live
+            .lua("return vim.api.nvim_win_get_cursor(...)", vec![nw.into()])
+            .unwrap();
+        assert_eq!(cursor.as_array().unwrap()[0].as_i64(), Some(2));
+        live.lua("thurm_nvim.close(...)", vec![nw.into()]).unwrap();
+        live.settle();
+    }
+    assert!(!pwned.exists(), "command injection must not occur");
+    assert!(!std::path::Path::new("pwned").exists());
+
+    // `~/` expansion occurs BEFORE cwd prepending.
+    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
+    if let Some(home_dir) = home {
+        let rel_under_home = format!(
+            ".thurm-nvim-test-{}.txt",
+            std::process::id()
+        );
+        let full_home_file = home_dir.join(&rel_under_home);
+        let _ = std::fs::write(&full_home_file, "tilde-one\ntilde-two\n");
+        let _remove_home_file = TempDir(full_home_file.clone());
+        let tilde_arg = format!("~/{rel_under_home}");
+        live.lua(
+            "thurm_nvim.open_file(...)",
+            vec![
+                first.into(),
+                tilde_arg.into(),
+                2.into(),
+                true.into(),
+                false.into(),
+                test_dir.display().to_string().into(),
+            ],
+        )
+        .unwrap();
+        live.settle();
+        let nw = nvim::handle(&live.note("thurm_split").unwrap()[0]).unwrap();
+        let buf_name = live
+            .lua(
+                "return vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(...))",
+                vec![nw.into()],
+            )
+            .unwrap();
+        assert_eq!(
+            std::fs::canonicalize(buf_name.as_str().unwrap()).unwrap(),
+            std::fs::canonicalize(&full_home_file).unwrap()
+        );
+        live.lua("thurm_nvim.close(...)", vec![nw.into()]).unwrap();
+        live.settle();
+    }
+
+    // `split_win` succeeds in Insert mode, overrides `splitright=false`, and preserves `from`.
+    live.call("nvim_set_option_value", vec!["splitright".into(), false.into(), Value::Map(vec![])])
+        .unwrap();
+    live.call("nvim_command", vec!["vsplit".into()]).unwrap();
+    live.settle();
+    let other = nvim::handle(&live.note("thurm_split").unwrap()[0]).unwrap();
+    live.lua(
+        "thurm_nvim.adopt(...)",
+        vec![other.into(), 20.into(), 10.into()],
+    )
+    .unwrap();
+    live.settle();
+    live.call("nvim_set_current_win", vec![other.into()]).unwrap();
+    live.call("nvim_command", vec!["startinsert".into()]).unwrap();
+    live.settle();
+    live.notes.clear();
+    live.lua(
+        "thurm_nvim.split_win(...)",
+        vec![first.into(), true.into(), false.into()],
+    )
+    .unwrap();
+    live.settle();
+    let sp = live.note("thurm_split").expect("split_win note").clone();
+    assert_eq!(sp[1].as_bool(), Some(true));
+    assert_eq!(sp[2].as_bool(), Some(false)); // belowright -> first == false
+    assert_eq!(nvim::handle(&sp[3]), Some(first));
+}
+
+#[test]
+fn wincmd_expr_keymaps_relay_in_tiled_windows_and_fallback_in_floats() {
+    let Some(mut live) = Live::start() else {
+        eprintln!("no nvim on PATH: skipped");
+        return;
+    };
+    let (first, _) = setup(&mut live);
+    live.lua(
+        "vim.api.nvim_buf_set_lines(0, 0, -1, false, {'l1', 'l2', 'l3', 'l4', 'l5'})",
+        vec![],
+    )
+    .unwrap();
+    live.notes.clear();
+
+    // Tiled window: <C-w>l, 42<C-w>| + j (must not leak count 42 to j), <C-w>_, 2<C-w>x, <C-w>R, <C-w>=, <C-w>T.
+    live.call("nvim_input", vec!["<C-w>l42<C-w>|j<C-w>_2<C-w>x<C-w>R<C-w>=<C-w>T".into()])
+        .unwrap();
+    live.settle();
+
+    let wincmds: Vec<(String, String, i64, i64)> = live
+        .notes
+        .iter()
+        .filter(|(m, _)| m == "thurm_wincmd")
+        .map(|(_, p)| {
+            (
+                p[0].as_str().unwrap_or("").to_owned(),
+                p[1].as_str().unwrap_or("").to_owned(),
+                nvim::handle(&p[2]).unwrap_or(0),
+                p[3].as_i64().unwrap_or(0),
+            )
+        })
+        .collect();
+    assert_eq!(
+        wincmds,
+        vec![
+            ("focus".into(), "l".into(), first, 0),
+            ("resize".into(), "h".into(), first, 42),
+            ("resize".into(), "v".into(), first, 0),
+            ("swap".into(), "".into(), first, 2),
+            ("rotate".into(), "rev".into(), first, 0),
+            ("equalize".into(), "".into(), first, 0),
+            ("tab".into(), "".into(), first, 0),
+        ]
+    );
+    // `j` moved only 1 line (from line 1 to line 2), proving `42` did NOT leak.
+    let cur_row = live
+        .lua("return vim.api.nvim_win_get_cursor(0)[1]", vec![])
+        .unwrap()
+        .as_i64();
+    assert_eq!(cur_row, Some(2));
+
+    // Inside a floating window, <C-w> keymaps fall back to native Neovim behavior without emitting thurm_wincmd.
+    live.notes.clear();
+    live.lua(
+        "local b1 = vim.api.nvim_create_buf(false, true)
+         local f1 = vim.api.nvim_open_win(b1, true, {relative='editor', row=1, col=1, width=10, height=5})
+         vim.api.nvim_set_current_win(f1)",
+        vec![],
+    )
+    .unwrap();
+    live.settle();
+    live.notes.clear();
+    live.call("nvim_input", vec!["<C-w>l".into()]).unwrap();
+    live.settle();
+    assert!(live.note("thurm_wincmd").is_none());
 }

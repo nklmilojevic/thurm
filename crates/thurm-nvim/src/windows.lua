@@ -1,6 +1,6 @@
 -- thurm-nvim inside Neovim. Every window a pane shows is external; each tab page keeps one
 -- hidden ordinary "anchor" window, so Neovim's own layout never empties. Run once with
--- nvim_exec_lua(chan, cols, rows); returns { first window, its anchor }.
+-- nvim_exec_lua(chan, cols, rows); returns { first window, its anchor, its tabpage }.
 local chan, cols, rows = ...
 local api = vim.api
 local M = {}
@@ -8,11 +8,17 @@ _G.thurm_nvim = M
 
 -- tab page -> its anchor window
 local anchors = {}
+-- anchors currently scheduled to close on secondary tab teardown
+local closing_anchors = {}
+-- window -> its logical tabpage (Neovim attaches all external windows to curtab, so
+-- api.nvim_win_get_tabpage(external_win) follows curtab rather than the window's own tab)
+local win_tabs = {}
 -- the window last reported as current
 local last
 local group = api.nvim_create_augroup('thurm_nvim', {})
 
 local function is_anchor(win)
+  if closing_anchors[win] then return true end
   for _, a in pairs(anchors) do
     if a == win then return true end
   end
@@ -32,14 +38,61 @@ local function shown(win)
   return c.external or c.relative == ''
 end
 
-local function others_shown(win)
+local function tab_of(win)
+  local t = win_tabs[win]
+  if t and api.nvim_tabpage_is_valid(t) then return t end
+  if api.nvim_win_is_valid(win) then
+    t = api.nvim_win_get_tabpage(win)
+    win_tabs[win] = t
+    return t
+  end
+end
+
+function M.tab_of(win)
+  return tab_of(win)
+end
+
+local function others_shown_in_tab(win, tab)
+  if not tab or not api.nvim_tabpage_is_valid(tab) then return false end
+  for _, w in ipairs(api.nvim_list_wins()) do
+    if w ~= win and shown(w) and tab_of(w) == tab then return true end
+  end
+  return false
+end
+
+local function others_shown_anywhere(win)
   for _, w in ipairs(api.nvim_list_wins()) do
     if w ~= win and shown(w) then return true end
   end
   return false
 end
 
+local function other_shown_win(win, exclude_tab)
+  for _, w in ipairs(api.nvim_list_wins()) do
+    if w ~= win and shown(w) then
+      local t = tab_of(w)
+      if not exclude_tab or t ~= exclude_tab then
+        return w, t
+      end
+    end
+  end
+end
+
 local making_anchor = false
+local moving_to_tab = false
+local split_from_override = nil
+
+--- Focuses `win` in Neovim, switching Neovim's active tabpage to `win`'s logical tab first.
+function M.focus_win(win)
+  if not api.nvim_win_is_valid(win) then return end
+  local t = tab_of(win)
+  if t and api.nvim_tabpage_is_valid(t) and t ~= api.nvim_get_current_tabpage() then
+    pcall(api.nvim_set_current_tabpage, t)
+  end
+  if api.nvim_win_is_valid(win) then
+    pcall(api.nvim_set_current_win, win)
+  end
+end
 
 --- Sizes external `win` to `w` x `h` cells of text.
 function M.size(win, w, h)
@@ -53,20 +106,95 @@ end
 --- Makes ordinary `win` external at `w` x `h`, giving its tab page an anchor first.
 function M.adopt(win, w, h)
   if not shown(win) or api.nvim_win_get_config(win).external then return end
-  local tab = api.nvim_win_get_tabpage(win)
+  local tab = tab_of(win)
   if not anchor_of(tab) then
     local buf = api.nvim_create_buf(false, true)
     vim.bo[buf].bufhidden = 'wipe'
     making_anchor = true
-    anchors[tab] = api.nvim_open_win(buf, false, { split = 'left', win = win })
+    local anchor = api.nvim_open_win(buf, false, { split = 'left', win = win })
     making_anchor = false
+    anchors[tab] = anchor
+    vim.rpcnotify(chan, 'thurm_anchor', anchor, true)
   end
+  vim.rpcnotify(chan, 'thurm_win_tab', win, tab)
   api.nvim_win_set_config(win, { external = true, width = math.max(w, 1), height = math.max(h, 1) })
 end
 
 --- Closes `win`, whose pane went away. Unsaved changes stay in its buffer.
 function M.close(win)
   if api.nvim_win_is_valid(win) then pcall(api.nvim_win_close, win, true) end
+end
+
+--- Splits `win` vertically or horizontally, respecting `before` regardless of splitright/splitbelow.
+function M.split_win(win, vertical, before)
+  if not api.nvim_win_is_valid(win) then return end
+  local target_tab = tab_of(win)
+  if target_tab and api.nvim_tabpage_is_valid(target_tab) and target_tab ~= api.nvim_get_current_tabpage() then
+    pcall(api.nvim_set_current_tabpage, target_tab)
+  end
+  local cmd = vertical and 'vsplit' or 'split'
+  local split_mod = before and 'aboveleft' or 'belowright'
+  local new_win
+  split_from_override = win
+  local ok, err = pcall(api.nvim_win_call, win, function()
+    vim.cmd({ cmd = cmd, mods = { split = split_mod } })
+    new_win = api.nvim_get_current_win()
+  end)
+  split_from_override = nil
+  if not ok then error(err) end
+  if new_win and api.nvim_win_is_valid(new_win) then
+    if target_tab then win_tabs[new_win] = target_tab end
+    pcall(api.nvim_set_current_win, new_win)
+  end
+end
+
+local function expand_tilde(p)
+  local home = vim.env.HOME or vim.fn.expand('~')
+  if p == '~' then return home end
+  if p:sub(1, 2) == '~/' then return home .. p:sub(2) end
+  return p
+end
+
+--- Opens `path` at optional 1-based `line` in a new split off `win` without Ex/flag parsing.
+function M.open_file(win, path, line, vertical, before, cwd)
+  if not api.nvim_win_is_valid(win) then return end
+  if type(path) ~= 'string' or path == '' then return end
+  local target_tab = tab_of(win)
+  if target_tab and api.nvim_tabpage_is_valid(target_tab) and target_tab ~= api.nvim_get_current_tabpage() then
+    pcall(api.nvim_set_current_tabpage, target_tab)
+  end
+  local resolved = expand_tilde(path)
+  if resolved:sub(1, 1) ~= '/' and type(cwd) == 'string' and cwd ~= '' then
+    local base = expand_tilde(cwd)
+    if base:sub(-1) == '/' then
+      resolved = base .. resolved
+    else
+      resolved = base .. '/' .. resolved
+    end
+  end
+  local cmd = vertical and 'vsplit' or 'split'
+  local split_mod = before and 'aboveleft' or 'belowright'
+  local new_win
+  split_from_override = win
+  local ok, err = pcall(api.nvim_win_call, win, function()
+    vim.cmd({ cmd = cmd, mods = { split = split_mod } })
+    new_win = api.nvim_get_current_win()
+    local buf = vim.fn.bufadd(resolved)
+    vim.bo[buf].buflisted = true
+    api.nvim_win_set_buf(new_win, buf)
+    vim.fn.bufload(buf)
+    if type(line) == 'number' and line >= 1 then
+      local count = api.nvim_buf_line_count(buf)
+      local target_line = math.min(math.max(math.floor(line), 1), math.max(count, 1))
+      pcall(api.nvim_win_set_cursor, new_win, { target_line, 0 })
+    end
+  end)
+  split_from_override = nil
+  if not ok then error(err) end
+  if new_win and api.nvim_win_is_valid(new_win) then
+    if target_tab then win_tabs[new_win] = target_tab end
+    pcall(api.nvim_set_current_win, new_win)
+  end
 end
 
 -- What Neovim shows when 'statusline' is empty (its default, with 'ruler').
@@ -110,7 +238,11 @@ end
 function M.statuslines(wins, widths)
   local ls = vim.o.laststatus
   local out = {}
-  local count = #vim.tbl_filter(shown, api.nvim_tabpage_list_wins(0))
+  local cur_tab = tab_of(api.nvim_get_current_win())
+  local count = 0
+  for _, w in ipairs(api.nvim_list_wins()) do
+    if shown(w) and tab_of(w) == cur_tab then count = count + 1 end
+  end
   for i, win in ipairs(wins) do
     local show = api.nvim_win_is_valid(win) and (ls >= 2 or (ls == 1 and count > 1))
     if show then
@@ -154,17 +286,32 @@ api.nvim_create_autocmd('WinLeave', {
 api.nvim_create_autocmd('WinNew', {
   group = group,
   callback = function()
-    if making_anchor then return end
+    if making_anchor or moving_to_tab then return end
     local win = api.nvim_get_current_win()
+    local tab = api.nvim_win_get_tabpage(win)
+    if not is_anchor(win) then
+      win_tabs[win] = tab
+    end
     local dir, first = placement(win)
-    if not dir then return end
-    local from = (left and left ~= win and api.nvim_win_is_valid(left)) and left or vim.fn.win_getid(vim.fn.winnr('#'))
+    if not dir then
+      if shown(win) then
+        vim.rpcnotify(chan, 'thurm_win_tab', win, tab)
+      end
+      return
+    end
+    local from = (split_from_override and api.nvim_win_is_valid(split_from_override)) and split_from_override
+      or (left and left ~= win and api.nvim_win_is_valid(left)) and left
+      or vim.fn.win_getid(vim.fn.winnr('#'))
+    if shown(from) and tab_of(from) then
+      tab = tab_of(from)
+      win_tabs[win] = tab
+    end
     -- Splitting an external window loses its scroll: carry it over.
     if shown(from) and api.nvim_win_get_buf(from) == api.nvim_win_get_buf(win) then
       local view = api.nvim_win_call(from, vim.fn.winsaveview)
       vim.fn.winrestview(view)
     end
-    vim.rpcnotify(chan, 'thurm_split', win, dir == 'row', first, shown(from) and from or 0)
+    vim.rpcnotify(chan, 'thurm_split', win, dir == 'row', first, shown(from) and from or 0, tab)
   end,
 })
 
@@ -174,7 +321,14 @@ local function report()
   local cur = api.nvim_get_current_win()
   if is_anchor(cur) then
     -- Never shown: move on the way <C-w>w or <C-w>W was going.
-    local wins = vim.tbl_filter(shown, api.nvim_tabpage_list_wins(0))
+    local cur_tab = api.nvim_get_current_tabpage()
+    local wins = {}
+    for _, w in ipairs(api.nvim_list_wins()) do
+      if shown(w) and tab_of(w) == cur_tab then table.insert(wins, w) end
+    end
+    if #wins == 0 then
+      wins = vim.tbl_filter(shown, api.nvim_list_wins())
+    end
     if #wins == 0 then return end
     local prev = vim.fn.win_getid(vim.fn.winnr('#'))
     local to = (last and shown(last)) and last or wins[1]
@@ -201,7 +355,41 @@ local function schedule_report()
   pending = true
   vim.schedule(report)
 end
-api.nvim_create_autocmd('WinEnter', { group = group, callback = schedule_report })
+api.nvim_create_autocmd('WinEnter', {
+  group = group,
+  callback = function()
+    if moving_to_tab then return end
+    schedule_report()
+  end,
+})
+
+--- Moves `old_win` to a new Neovim tabpage without triggering split/reopen side effects.
+function M.move_to_tab(old_win)
+  if not api.nvim_win_is_valid(old_win) then return nil end
+  local old_tab = tab_of(old_win)
+  if not others_shown_in_tab(old_win, old_tab) then return nil end
+  local view = api.nvim_win_call(old_win, vim.fn.winsaveview)
+  local w = api.nvim_win_get_width(old_win)
+  local h = api.nvim_win_get_height(old_win)
+  local new_win, new_tab
+  moving_to_tab = true
+  local ok, err = pcall(function()
+    api.nvim_set_current_win(old_win)
+    vim.cmd('tab split')
+    new_win = api.nvim_get_current_win()
+    new_tab = api.nvim_win_get_tabpage(new_win)
+    win_tabs[new_win] = new_tab
+    M.adopt(new_win, w, h)
+    api.nvim_win_call(new_win, function() vim.fn.winrestview(view) end)
+    pcall(api.nvim_win_close, old_win, true)
+    win_tabs[old_win] = nil
+    api.nvim_set_current_win(new_win)
+  end)
+  moving_to_tab = false
+  schedule_report()
+  if not ok then error(err) end
+  return { new_win, new_tab }
+end
 
 -- A picker's prompt in a float, before the picker takes the focus (Snacks draws all its
 -- windows first): the daemon gives it a card from the start, so it never shows in its pane.
@@ -217,18 +405,20 @@ api.nvim_create_autocmd('BufWinEnter', {
   end,
 })
 
--- :q in the last window quits Neovim: make it the tab's only ordinary window first. If Neovim
--- then refuses (unsaved changes), the daemon adopts it again.
+-- :q in the very last shown window quits Neovim: make it the tab's only ordinary window first.
+-- If Neovim then refuses (unsaved changes), the daemon adopts it again. Secondary tabs keep
+-- E37 checking natively and clean up their anchor in WinClosed when :q succeeds.
 api.nvim_create_autocmd('QuitPre', {
   group = group,
   callback = function()
     local cur = api.nvim_get_current_win()
-    local tab = api.nvim_get_current_tabpage()
+    local tab = tab_of(cur)
     local anchor = anchor_of(tab)
-    if not anchor or not shown(cur) or others_shown(cur) then return end
+    if not anchor or not shown(cur) or others_shown_anywhere(cur) then return end
     local w, h = api.nvim_win_get_width(cur), api.nvim_win_get_height(cur)
     api.nvim_win_set_config(cur, { split = 'left', win = anchor })
     anchors[tab] = nil
+    vim.rpcnotify(chan, 'thurm_anchor', anchor, false)
     api.nvim_win_close(anchor, true)
     -- Still here afterwards: Neovim refused to quit (unsaved changes). Back to external.
     vim.schedule(function()
@@ -237,27 +427,117 @@ api.nvim_create_autocmd('QuitPre', {
   end,
 })
 
--- Neovim never closes its last window, but the anchor lets :close do it. So reopen it, and
--- the daemon gives the new window the same pane.
+-- Closing the last shown window of a secondary tab switches away so Neovim moves external
+-- windows off that tabpage, then closes its anchor cleanly without leaving a scratch tab;
+-- closing the very last shown window in Neovim reopens it in the same pane.
 api.nvim_create_autocmd('WinClosed', {
   group = group,
   callback = function(ev)
     local win = tonumber(ev.match)
-    if vim.v.exiting ~= vim.NIL or not shown(win) or others_shown(win) then return end
+    if win then closing_anchors[win] = nil end
+    if vim.v.exiting ~= vim.NIL or moving_to_tab or not shown(win) then
+      if win then win_tabs[win] = nil end
+      return
+    end
+    local tab = tab_of(win)
+    local other_win, other_tab = other_shown_win(win, tab)
+    local has_same_tab = others_shown_in_tab(win, tab)
+    local has_any = others_shown_anywhere(win)
     local c = api.nvim_win_get_config(win)
-    if not c.external then return end
+    win_tabs[win] = nil
+    if has_same_tab or not c.external then return end
+    if has_any then
+      local a = anchor_of(tab)
+      anchors[tab] = nil
+      if a then
+        closing_anchors[a] = true
+        vim.rpcnotify(chan, 'thurm_anchor', a, false)
+      end
+      vim.schedule(function()
+        if other_tab and api.nvim_tabpage_is_valid(other_tab) and api.nvim_get_current_tabpage() == tab then
+          pcall(api.nvim_set_current_tabpage, other_tab)
+        end
+        if other_win and api.nvim_win_is_valid(other_win) then
+          pcall(api.nvim_set_current_win, other_win)
+        end
+        if a then
+          closing_anchors[a] = nil
+          if api.nvim_win_is_valid(a) then pcall(api.nvim_win_close, a, true) end
+        end
+      end)
+      return
+    end
     local buf = api.nvim_win_get_buf(win)
     local view = api.nvim_win_call(win, vim.fn.winsaveview)
     vim.rpcnotify(chan, 'thurm_reopen', win)
     vim.schedule(function()
       if not api.nvim_buf_is_valid(buf) then buf = api.nvim_create_buf(true, false) end
       local new = api.nvim_open_win(buf, true, { external = true, width = c.width, height = c.height })
+      if tab and api.nvim_tabpage_is_valid(tab) then
+        win_tabs[new] = tab
+      end
       api.nvim_win_call(new, function() vim.fn.winrestview(view) end)
     end)
   end,
 })
 
+-- Normal-mode <expr> keymaps forwarding <C-w> layout actions to Thurm in tiled windows while
+-- preserving native Neovim <C-w> behavior inside floating windows and anchors.
+local function wincmd_map(lhs, action, dir, fallback)
+  vim.keymap.set('n', lhs, function()
+    local win = api.nvim_get_current_win()
+    local cfg = api.nvim_win_get_config(win)
+    if cfg.relative == '' and shown(win) and not is_anchor(win) then
+      local count = vim.v.count
+      vim.rpcnotify(chan, 'thurm_wincmd', action, dir, win, count)
+      return count > 0 and '<Cmd><CR>' or '<Ignore>'
+    end
+    return '<C-w>' .. fallback
+  end, { expr = true, silent = true })
+end
+
+wincmd_map('<C-w>h', 'focus', 'h', 'h')
+wincmd_map('<C-w>j', 'focus', 'j', 'j')
+wincmd_map('<C-w>k', 'focus', 'k', 'k')
+wincmd_map('<C-w>l', 'focus', 'l', 'l')
+wincmd_map('<C-w><C-h>', 'focus', 'h', '<C-h>')
+wincmd_map('<C-w><C-j>', 'focus', 'j', '<C-j>')
+wincmd_map('<C-w><C-k>', 'focus', 'k', '<C-k>')
+wincmd_map('<C-w><C-l>', 'focus', 'l', '<C-l>')
+wincmd_map('<C-w><Left>', 'focus', 'h', '<Left>')
+wincmd_map('<C-w><Down>', 'focus', 'j', '<Down>')
+wincmd_map('<C-w><Up>', 'focus', 'k', '<Up>')
+wincmd_map('<C-w><Right>', 'focus', 'l', '<Right>')
+
+wincmd_map('<C-w>H', 'move', 'h', 'H')
+wincmd_map('<C-w>J', 'move', 'j', 'J')
+wincmd_map('<C-w>K', 'move', 'k', 'K')
+wincmd_map('<C-w>L', 'move', 'l', 'L')
+
+wincmd_map('<C-w>|', 'resize', 'h', '|')
+wincmd_map('<C-w>_', 'resize', 'v', '_')
+wincmd_map('<C-w><C-_>', 'resize', 'v', '<C-_>')
+
+wincmd_map('<C-w>x', 'swap', '', 'x')
+wincmd_map('<C-w><C-x>', 'swap', '', '<C-x>')
+
+wincmd_map('<C-w>r', 'rotate', '', 'r')
+wincmd_map('<C-w><C-r>', 'rotate', '', '<C-r>')
+wincmd_map('<C-w>R', 'rotate', 'rev', 'R')
+
+wincmd_map('<C-w>=', 'equalize', '', '=')
+wincmd_map('<C-w>T', 'tab', '', 'T')
+
 local first = api.nvim_get_current_win()
+local first_tab = api.nvim_win_get_tabpage(first)
+win_tabs[first] = first_tab
+for _, w in ipairs(api.nvim_list_wins()) do
+  if w ~= first and shown(w) then
+    local t = api.nvim_win_get_tabpage(w)
+    win_tabs[w] = t
+    vim.rpcnotify(chan, 'thurm_win_tab', w, t)
+  end
+end
 M.adopt(first, cols, rows)
 schedule_report()
-return { first, anchor_of(api.nvim_get_current_tabpage()) }
+return { first, anchor_of(first_tab), first_tab }
