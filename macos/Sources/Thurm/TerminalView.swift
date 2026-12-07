@@ -86,6 +86,8 @@ private struct RenderStateStamp: Equatable {
     let transientPulseSpans: [CopyPulseSpan]
     let smoothResizeProgress: Float
     let terminalAnchorBottom: Bool
+    let commandBlocks: [CommandBlockInfo]
+    let hoveredBlockId: UInt64?
 }
 
 /// One terminal pane: a CAMetalLayer backed view that renders the daemon's grid and forwards
@@ -268,6 +270,11 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     var offlineOverlay: OfflineOverlay?
     var permissionDockOverlay: PermissionDockOverlayView?
     private var permissionStoreObserver: AnyCancellable?
+    var commandBlocks: [CommandBlockInfo] = []
+    var hoveredBlockId: UInt64?
+    var stickyCommandHeader: StickyCommandHeaderView?
+    var commandBlockActionRouter = CommandBlockActionRouter()
+    var commandBlocksFetcherForTesting: ((PaneKey) -> [CommandBlockInfo])?
 
     private func syncTeardownTransfers() {
         teardown.setTransfers(transfers, ownedURLs: uploadQueue.flatMap(\.owned))
@@ -467,6 +474,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             permissionStoreObserver?.cancel()
             permissionStoreObserver = nil
             updatePermissionDockOverlay()
+            updateStickyCommandHeader()
             smoothResizeStart = 0
             renderer.clearResizeTransition()
             removeWindowObservers()
@@ -505,6 +513,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         updateSubscription()
         updateLinkState()
         updatePermissionDockOverlay()
+        updateStickyCommandHeader()
     }
 
     override func viewDidUnhide() {
@@ -515,6 +524,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         updateSubscription()
         updateLinkState()
         updatePermissionDockOverlay()
+        updateStickyCommandHeader()
     }
 
     /// Called by Core Animation during the window's display commit pass (after AppKit has
@@ -608,6 +618,10 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         permissionStoreObserver = nil
         permissionDockOverlay?.removeFromSuperview()
         permissionDockOverlay = nil
+        stickyCommandHeader?.removeFromSuperview()
+        stickyCommandHeader = nil
+        commandBlocks = []
+        hoveredBlockId = nil
         copyPulseStart = 0
         transientCopyPulseSpans = []
         transientCopyPulseGridSize = nil
@@ -678,6 +692,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         updateScale()
         updateMarkedTextOverlay()
         updatePermissionDockOverlay()
+        updateStickyCommandHeader()
     }
 
     private func updateScale() {
@@ -1155,6 +1170,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         let perfGrid = perfEnabled ? CACurrentMediaTime() : 0
         _ = Core.shared.consumeDirty(pane)
         if renderer.snapshot.update(pane: pane) { accessibilityGridChanged() }
+        refreshCommandBlocks()
         if copyModeState != nil {
             syncCopyModeStateFromCore()
         }
@@ -1310,7 +1326,9 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
             copyPulseIntensity: copyPulseIntensity,
             transientPulseSpans: activeTransientPulseSpans,
             smoothResizeProgress: smoothResizeProgress,
-            terminalAnchorBottom: config.terminalAnchor == .bottom
+            terminalAnchorBottom: config.terminalAnchor == .bottom,
+            commandBlocks: commandBlocks,
+            hoveredBlockId: hoveredBlockId
         )
         if hasDrawn, !renderer.wantsAnotherFrame, !resizeSettled, !resizeEndedNeedsRedraw, stamp == lastDrawnStamp {
             if perfEnabled {
@@ -1361,7 +1379,9 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
                                   smoothResizeProgress: smoothResizeProgress,
                                   backgroundInLayer: backgroundInLayer,
                                   terminalAnchorBottom: config.terminalAnchor == .bottom,
-                                  onSubmit: submitHandler)
+                                  onSubmit: submitHandler,
+                                  commandBlocks: commandBlocks,
+                                  hoveredBlockId: hoveredBlockId)
         let surfaceVec = renderer.surfaceColor(params: params)
         let components = [CGFloat(surfaceVec.x), CGFloat(surfaceVec.y), CGFloat(surfaceVec.z), CGFloat(surfaceVec.w)]
         let colorSpace: NSColorSpace = config.displayP3 ? .displayP3 : .sRGB

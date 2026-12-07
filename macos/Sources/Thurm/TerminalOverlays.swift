@@ -370,6 +370,26 @@ extension TerminalView {
         if let badge = lockBadge {
             badge.frame = NSRect(x: bounds.width - 26, y: 6, width: 18, height: 18)
         }
+        if let sticky = stickyCommandHeader, !sticky.isHidden {
+            let hasProgress = progressBar != nil && progressBar?.isHidden == false
+            let topY: CGFloat = hasProgress ? ProgressBarView.height + 6 : 6
+            let leftMargin: CGFloat = 10
+            var rightMargin: CGFloat = (lockBadge != nil && lockBadge?.isHidden == false) ? 32 : 10
+            if let container, let bar = container.findBar, !bar.isHidden {
+                let barInSelf = convert(bar.frame, from: container)
+                if barInSelf.minY < topY + StickyCommandHeaderView.height && barInSelf.maxY > topY
+                    && barInSelf.minX > leftMargin + 120 {
+                    rightMargin = max(rightMargin, bounds.width - barInSelf.minX + 8)
+                }
+            }
+            let availWidth = max(0, bounds.width - leftMargin - rightMargin)
+            if availWidth >= 140 && bounds.height >= StickyCommandHeaderView.height + 16 {
+                let size = sticky.refit(maxWidth: min(availWidth, 640))
+                sticky.frame = NSRect(x: leftMargin, y: topY, width: min(availWidth, size.width), height: size.height)
+            } else {
+                sticky.frame = .zero
+            }
+        }
         offlineOverlay?.frame = bounds
         var bottomY = bounds.height - 10
         if let dock = permissionDockOverlay, !dock.isHidden {
@@ -399,6 +419,72 @@ extension TerminalView {
             let size = toast.frame.size
             toast.setFrameOrigin(NSPoint(x: (bounds.width - size.width) / 2, y: bottomY - size.height - 2))
         }
+    }
+
+    func refreshCommandBlocks() {
+        let altScreen = (renderer.snapshot.info.modes & TermMode.altScreen) != 0
+        if isDetached || isOffline || altScreen {
+            commandBlocks = []
+            hoveredBlockId = nil
+        } else {
+            commandBlocks = commandBlocksFetcherForTesting?(pane) ?? Core.shared.commandBlocks(pane)
+            if let hovered = hoveredBlockId, !commandBlocks.contains(where: { $0.id == hovered }) {
+                hoveredBlockId = nil
+            }
+        }
+        updateStickyCommandHeader()
+    }
+
+    func updateStickyCommandHeader() {
+        let altScreen = (renderer.snapshot.info.modes & TermMode.altScreen) != 0
+        guard !isDetached, !isOffline, !isHiddenOrHasHiddenAncestor,
+              let stickyBlock = CommandBlockUIState.stickyBlock(
+                  in: commandBlocks,
+                  altScreen: altScreen,
+                  displayOffset: renderer.snapshot.info.display_offset
+              )
+        else {
+            stickyCommandHeader?.isHidden = true
+            return
+        }
+
+        let header = stickyCommandHeader ?? {
+            let v = StickyCommandHeaderView(frame: .zero)
+            v.onJumpToTop = { [weak self] block in
+                guard let self else { return }
+                self.commandBlockActionRouter.jumpToTop(
+                    pane: self.pane,
+                    block: block,
+                    displayOffset: self.renderer.snapshot.info.display_offset
+                )
+            }
+            v.onToggleFold = { [weak self] block in
+                guard let self else { return }
+                _ = self.commandBlockActionRouter.toggleFold(pane: self.pane, blockId: block.id, in: self)
+            }
+            v.onCopyOutput = { [weak self] block in
+                guard let self else { return }
+                _ = self.commandBlockActionRouter.copyOutput(pane: self.pane, block: block, in: self)
+            }
+            v.onPinOutput = { [weak self] block in
+                guard let self else { return }
+                _ = self.commandBlockActionRouter.pinOutput(pane: self.pane, block: block, in: self)
+            }
+            v.onSendToAgent = { [weak self] block in
+                guard let self else { return }
+                self.sendFailureToAgent(for: block, anchorView: self.stickyCommandHeader)
+            }
+            if let relative = offlineOverlay ?? permissionDockOverlay ?? toastView {
+                addSubview(v, positioned: .below, relativeTo: relative)
+            } else {
+                addSubview(v)
+            }
+            stickyCommandHeader = v
+            return v
+        }()
+        header.update(block: stickyBlock, chrome: SessionManager.shared.config.chrome)
+        header.isHidden = false
+        layoutOverlays()
     }
 
     func updateCopyModeOverlay() {
@@ -446,6 +532,7 @@ extension TerminalView {
         guard let report else {
             progressBar?.removeFromSuperview()
             progressBar = nil
+            layoutOverlays()
             return
         }
         if progressBar == nil {
@@ -464,6 +551,7 @@ extension TerminalView {
             offlineOverlay?.removeFromSuperview()
             offlineOverlay = nil
             updatePermissionDockOverlay()
+            updateStickyCommandHeader()
             return
         }
         if isInCopyMode {
@@ -478,6 +566,7 @@ extension TerminalView {
             offlineOverlay = overlay
         }
         updatePermissionDockOverlay()
+        updateStickyCommandHeader()
     }
 
     /// Input goes nowhere while the pane's host is disconnected.

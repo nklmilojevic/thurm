@@ -1221,6 +1221,49 @@ final class Core {
         return CopyModeKeyResult(jsonString: String(cString: raw))
     }
 
+    // MARK: Semantic Command Blocks
+
+    func commandBlocks(_ pane: PaneKey) -> [CommandBlockInfo] {
+        guard let c = clients[pane.host],
+              let raw = thurm_pane_blocks_json(c, pane.id)
+        else { return [] }
+        defer { thurm_string_free(raw) }
+        guard let data = String(cString: raw).data(using: .utf8) else { return [] }
+        return (try? JSONDecoder().decode([CommandBlockInfo].self, from: data)) ?? []
+    }
+
+    @discardableResult
+    func toggleCommandBlockFold(_ pane: PaneKey, blockId: UInt64) -> Bool? {
+        guard let c = clients[pane.host] else { return nil }
+        let res = thurm_pane_block_toggle_fold(c, pane.id, blockId)
+        if res == 1 { return true }
+        if res == 0 { return false }
+        return nil
+    }
+
+    @discardableResult
+    func setCommandBlockFolded(_ pane: PaneKey, blockId: UInt64, folded: Bool) -> Bool {
+        guard let c = clients[pane.host] else { return false }
+        return thurm_pane_block_set_folded(c, pane.id, blockId, folded)
+    }
+
+    func commandBlockOutputText(_ pane: PaneKey, blockId: UInt64, maxBytes: Int = 512 * 1024) -> String? {
+        guard let c = clients[pane.host],
+              let raw = thurm_pane_block_output_text(c, pane.id, blockId, max(0, maxBytes))
+        else { return nil }
+        defer { thurm_string_free(raw) }
+        return String(cString: raw)
+    }
+
+    func commandBlockFailureContext(_ pane: PaneKey, blockId: UInt64) -> CommandBlockFailureContext? {
+        guard let c = clients[pane.host],
+              let raw = thurm_pane_block_failure_context_json(c, pane.id, blockId)
+        else { return nil }
+        defer { thurm_string_free(raw) }
+        guard let data = String(cString: raw).data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(CommandBlockFailureContext.self, from: data)
+    }
+
     /// Asynchronously writes `data` to a new private file on `host` (in its daemon's runtime
     /// directory), invoking `completion` on the main actor with the remote path or an error.
     func writeTempFileAsync(

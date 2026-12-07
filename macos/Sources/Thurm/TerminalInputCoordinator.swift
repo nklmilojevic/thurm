@@ -817,6 +817,19 @@ extension TerminalView {
                 return
             }
         }
+        if !isInCopyMode, let hit = commandBlockHit(at: point) {
+            let canToggleFold = hit.block.phase == .finished && (hit.block.totalOutputLines > 0 || hit.block.folded)
+            if hit.isGutter && event.modifierFlags.contains(.option) {
+                pressedButton = nil
+                NSMenu.popUpContextMenu(commandBlockActionMenu(for: hit.block), with: event, for: self)
+                return
+            }
+            if hit.isFoldSummaryRow || (hit.isGutter && canToggleFold) {
+                pressedButton = nil
+                _ = commandBlockActionRouter.toggleFold(pane: pane, blockId: hit.block.id, in: self)
+                return
+            }
+        }
         if isInCopyMode {
             pressedButton = nil
             return
@@ -852,7 +865,18 @@ extension TerminalView {
         let point = convert(event.locationInWindow, from: nil)
         let p = cellPosition(point)
         let link = p.inGrid ? linkURL(col: p.col, row: p.row) : nil
-        NSMenu.popUpContextMenu(contextMenu(link: link, file: fileReference(at: point)), with: event, for: self)
+        let clickedBlock: CommandBlockInfo?
+        if !isInCopyMode && (snapshotModes & TermMode.altScreen) == 0 {
+            clickedBlock = (p.inGrid ? CommandBlockUIState.blockAt(viewportRow: p.row, in: commandBlocks) : nil)
+                ?? commandBlockHit(at: point)?.block
+        } else {
+            clickedBlock = nil
+        }
+        NSMenu.popUpContextMenu(
+            contextMenu(link: link, file: fileReference(at: point), commandBlock: clickedBlock),
+            with: event,
+            for: self
+        )
     }
 
     /// The file path (or `file:` link) shown at `point`, as the context menu's Quick Look finds it.
@@ -929,12 +953,14 @@ extension TerminalView {
             }
             c.handlePointerMoved(inWindow: event.locationInWindow)
         }
+        updateHover(modifiers: event.modifierFlags)
         if let c = container, c.dividerAt(convert(point, to: c)) != nil {
             // The divider shows its own cursor.
+        } else if hoveredBlockId != nil || hoverLink != 0 || hoverSpan != nil {
+            NSCursor.pointingHand.set()
         } else if !event.modifierFlags.contains(.command) {
             NSCursor.iBeam.set()
         }
-        updateHover(modifiers: event.modifierFlags)
         if !isInCopyMode, (snapshotModes & TermMode.mouseMotion) != 0 {
             sendMouse(event, kind: MouseKindCode.move, button: MouseButtonCode.none)
         }
@@ -1005,7 +1031,31 @@ extension TerminalView {
 
     // MARK: Hyperlinks
 
-    /// Cmd-hover highlighting of OSC 8 links and plain URLs.
+    /// Hit-tests `point` against command block gutters and fold summary rows.
+    func commandBlockHit(at point: NSPoint) -> CommandBlockHit? {
+        guard !isDetached, !isOffline, !isInCopyMode,
+              (snapshotModes & TermMode.altScreen) == 0,
+              !commandBlocks.isEmpty,
+              let s = shaper
+        else { return nil }
+        let gridCols = renderer.snapshot.valid ? renderer.snapshot.cols : cols
+        let gridRows = renderer.snapshot.valid ? renderer.snapshot.rows : rows
+        let hasPeek = smoothScrollY > 0 && renderer.snapshot.peekCells.count == gridCols
+        return CommandBlockUIState.blockHit(
+            pointInView: point,
+            cellHeight: s.cellHeight,
+            padXPixels: padXPixels,
+            padYPixels: padYPixels,
+            anchorYOffset: terminalAnchorOffsetPixels,
+            scale: backingScale,
+            blocks: commandBlocks,
+            smoothScrollY: smoothScrollY,
+            rows: max(1, gridRows),
+            hasPeek: hasPeek
+        )
+    }
+
+    /// Cmd-hover highlighting of OSC 8 links and plain URLs, plus command block gutter hover.
     func updateHover(modifiers: NSEvent.ModifierFlags) {
         var newLink: UInt16 = 0
         var newSpan: (row: Int, start: Int, end: Int)?
@@ -1017,17 +1067,24 @@ extension TerminalView {
                 newSpan = (row: p.row, start: found.start, end: found.end)
             }
         }
+        var newHoveredBlockId: UInt64?
+        if let point = lastMouseLocation, bounds.contains(point),
+           let hit = commandBlockHit(at: point),
+           hit.isGutter || hit.isFoldSummaryRow {
+            newHoveredBlockId = hit.block.id
+        }
         let spanChanged: Bool
         switch (hoverSpan, newSpan) {
         case (nil, nil): spanChanged = false
         case let (a?, b?): spanChanged = a.row != b.row || a.start != b.start || a.end != b.end
         default: spanChanged = true
         }
-        if newLink != hoverLink || spanChanged {
+        if newLink != hoverLink || spanChanged || newHoveredBlockId != hoveredBlockId {
             hoverLink = newLink
             hoverSpan = newSpan
+            hoveredBlockId = newHoveredBlockId
             needsRender = true
-            if newLink != 0 || newSpan != nil {
+            if newLink != 0 || newSpan != nil || newHoveredBlockId != nil {
                 NSCursor.pointingHand.set()
             } else if lastMouseLocation != nil {
                 NSCursor.iBeam.set()
