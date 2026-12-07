@@ -644,8 +644,13 @@ final class MacDictationController: ObservableObject {
     private func handleEvent(_ event: MacSpeechRecognitionEvent) {
         switch event {
         case .partial(let text):
-            latestTranscript = text
-            state = .listening(partial: text)
+            switch state {
+            case .listening, .requestingPermission:
+                latestTranscript = text
+                state = .listening(partial: text)
+            case .finalizing, .idle, .permissionDenied, .unavailable, .failed:
+                return
+            }
         case .final(let text):
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty {

@@ -282,4 +282,35 @@ final class MacDictationTests: XCTestCase {
         XCTAssertEqual(draft, "existing")
         XCTAssertFalse(focused)
     }
+
+    func testControllerIgnoresLatePartialAndPreservesTranscriptOnErrorWhileFinalizing() async {
+        let backend = MockMacSpeechBackend()
+        let controller = MacDictationController(backend: backend)
+        let pane = PaneKey.local(202)
+
+        await controller.start(pane: pane, locale: Locale(identifier: "en_US"))
+        backend.emit(.partial("captured mac prompt"))
+        XCTAssertEqual(controller.state, .listening(partial: "captured mac prompt"))
+
+        backend.suspendStopOnce = true
+        let stopTask = Task { @MainActor in
+            await controller.stop(expectedPane: pane)
+        }
+        await backend.waitUntilStopSuspended()
+        XCTAssertEqual(controller.state, .finalizing)
+
+        // Late partial while finalizing must not regress state back to .listening.
+        backend.emit(.partial("late noise"))
+        XCTAssertEqual(controller.state, .finalizing)
+
+        // Late error while finalizing must not drop captured transcript.
+        backend.emitError(.failed("engine teardown"))
+        await Task.yield()
+        XCTAssertEqual(controller.state, .finalizing)
+
+        backend.resumeSuspendedStop()
+        let finalized = await stopTask.value
+        XCTAssertEqual(finalized, "captured mac prompt")
+        XCTAssertEqual(controller.state, .idle)
+    }
 }
