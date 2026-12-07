@@ -56,6 +56,8 @@ extension SessionManager {
                 let permission = jsonUInt64(dict?["permission"])
                 let request = jsonString(dict?["request"])
                 let sound = jsonString(dict?["sound"]) ?? "default"
+                let escalated = jsonBool(dict?["escalated"]) ?? false
+                let policyRule = jsonString(dict?["policy_rule"])
                 if let permission {
                     PendingPermissionStore.shared.recordNotifyPrompt(
                         pane: id,
@@ -80,8 +82,14 @@ extension SessionManager {
                 ) {
                     Notifications.shared.post(pane: id, title: title, body: body,
                                               sound: sound,
-                                              permission: permission)
+                                              permission: permission,
+                                              escalated: escalated,
+                                              policyRule: policyRule)
                 }
+            }
+        case "PolicyAuditAdded":
+            if host == localHost {
+                PolicyAuditFeedStore.shared.recordLiveEvent(payload)
             }
         case "ClipboardStore":
             // The user's own selection always; a program's OSC 52 write per the Mac's policy.

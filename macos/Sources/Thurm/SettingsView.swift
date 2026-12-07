@@ -578,6 +578,8 @@ private struct DetailPane: View {
                     WireGuardSettingsView(item: wireguardItem, store: store)
                         .id(wireguardItem.key)
                 }
+            } else if items.contains(where: { $0.key.hasPrefix("agents.policy.") }) {
+                PolicySettingsSection(items: items, store: store)
             } else {
                 VStack(alignment: .leading, spacing: 6) {
                     if formGroup.title != nil || !store.query.isEmpty {

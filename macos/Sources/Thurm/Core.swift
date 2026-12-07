@@ -1374,6 +1374,10 @@ final class Core {
         return thurm_supports_agent_interrupt(c)
     }
 
+    func supportsAgentPolicy(host: HostId = localHost) -> Bool {
+        hasCapability(host, "agent-policy")
+    }
+
     func fetchPendingPromptAsync(
         _ pane: PaneKey,
         completion: @escaping @MainActor @Sendable (Result<PermissionPrompt?, PermissionRequestError>) -> Void
@@ -1540,6 +1544,137 @@ final class Core {
             return .unsupported
         }
         return .failed(err)
+    }
+
+    // MARK: Agent Permission Policy & Audit
+
+    /// Reads `[agents.policy]` and floor metadata via `thurm_agent_policy_json()`.
+    nonisolated static func readAgentPolicyJSONRaw() -> String? {
+        guard let raw = thurm_agent_policy_json() else { return nil }
+        defer { thurm_string_free(raw) }
+        return String(cString: raw)
+    }
+
+    /// Validates and saves `[agents.policy]` JSON via `thurm_agent_policy_save()`.
+    /// Returns `nil` on success or an error description on failure.
+    nonisolated static func saveAgentPolicyJSONRaw(_ json: String) -> String? {
+        let raw = json.withCString { thurm_agent_policy_save($0) }
+        guard let raw else { return nil }
+        defer { thurm_string_free(raw) }
+        return String(cString: raw)
+    }
+
+    /// Loads `[agents.policy]` off `@MainActor` so config/overlay file reads never block UI.
+    func loadAgentPolicyAsync(completion: @escaping @MainActor @Sendable (AgentPolicySnapshot?) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let snapshot = Self.readAgentPolicyJSONRaw().flatMap(AgentPolicySnapshot.init(jsonString:))
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    completion(snapshot)
+                }
+            }
+        }
+    }
+
+    /// Validates and saves `[agents.policy]` off `@MainActor`, then triggers `ReloadConfig` on success.
+    func saveAgentPolicyAsync(
+        _ payload: AgentPolicySavePayload,
+        completion: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        guard let json = payload.encodeJSON() else {
+            completion("Could not encode permission policy JSON.")
+            return
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let err = Self.saveAgentPolicyJSONRaw(json)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if let err {
+                        completion(err)
+                    } else {
+                        SessionManager.shared.reloadConfig(notifyDaemon: true, showToast: false)
+                        completion(nil)
+                    }
+                }
+            }
+        }
+    }
+
+    func getPolicyAuditAsync(
+        pane: UInt64? = nil,
+        decision: PolicyDecisionKind? = nil,
+        limit: Int = 100,
+        host: HostId = localHost,
+        completion: @escaping @MainActor @Sendable (Result<[PolicyAuditEntry], PolicyAuditError>) -> Void
+    ) {
+        guard isConnected(host) else {
+            completion(.failure(PolicyAuditError("Daemon is not connected.")))
+            return
+        }
+        guard supportsAgentPolicy(host: host) else {
+            completion(.failure(PolicyAuditError("This daemon does not support agent policy auditing.")))
+            return
+        }
+        var query: [String: Any] = [
+            "limit": max(1, min(1000, limit)),
+        ]
+        if let pane { query["pane"] = pane }
+        if let decision { query["decision"] = decision.rawValue }
+        requestAsync(
+            object: ["GetPolicyAudit": query],
+            host: host,
+            timeout: Core.mainThreadTimeout
+        ) { resp in
+            completion(Self.classifyPolicyAuditReply(resp))
+        }
+    }
+
+    func clearPolicyAuditAsync(
+        host: HostId = localHost,
+        completion: @escaping @MainActor @Sendable (Result<Void, PolicyAuditError>) -> Void
+    ) {
+        guard isConnected(host) else {
+            completion(.failure(PolicyAuditError("Daemon is not connected.")))
+            return
+        }
+        guard supportsAgentPolicy(host: host) else {
+            completion(.failure(PolicyAuditError("This daemon does not support agent policy auditing.")))
+            return
+        }
+        requestAsync(
+            object: "ClearPolicyAudit",
+            host: host,
+            timeout: Core.mainThreadTimeout
+        ) { resp in
+            completion(Self.classifyClearPolicyAuditReply(resp))
+        }
+    }
+
+    nonisolated static func classifyPolicyAuditReply(_ resp: Any?) -> Result<[PolicyAuditEntry], PolicyAuditError> {
+        guard let resp else {
+            return .failure(PolicyAuditError("Daemon is not reachable."))
+        }
+        if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
+            return .failure(PolicyAuditError(err))
+        }
+        guard let v = JSON.variant(resp), v.name == "PolicyAudit",
+              let list = v.payload as? [Any] else {
+            return .failure(PolicyAuditError("Unexpected policy audit response."))
+        }
+        return .success(list.compactMap(PolicyAuditEntry.init(json:)))
+    }
+
+    nonisolated static func classifyClearPolicyAuditReply(_ resp: Any?) -> Result<Void, PolicyAuditError> {
+        guard let resp else {
+            return .failure(PolicyAuditError("Daemon is not reachable."))
+        }
+        if JSON.variant(resp)?.name == "Ok" {
+            return .success(())
+        }
+        if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
+            return .failure(PolicyAuditError(err))
+        }
+        return .failure(PolicyAuditError("Unexpected response clearing policy audit log."))
     }
 
     /// Sends `files` (local paths, each with the name to send it as, or nil for its own) to
