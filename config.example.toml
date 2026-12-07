@@ -175,8 +175,14 @@ terminal_anchor = "top"
 # EDITOR = "nvim"
 
 [session]
-# Save the layout, working directories, and agents to disk. Scrollback stays in memory.
+# Save the layout, working directories, and agents to disk. Scrollback stays in memory unless
+# `persist_scrollback_encrypted` is enabled.
 persist = true
+# Opt-in: encrypt pane scrollback with a Keychain/keyring key so it survives reboots.
+# Plaintext scrollback is never written to disk.
+persist_scrollback_encrypted = false
+# Lifetime in seconds for encrypted persistent scrollback on disk (0 = disabled, max 2592000).
+persist_scrollback_ttl_secs = 86400
 snapshot_interval_secs = 15
 # "detach" keeps shells running when the app quits.
 # "terminate" stops shells when the app quits.

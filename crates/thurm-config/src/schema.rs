@@ -604,12 +604,21 @@ pub enum QuitBehavior {
     Terminate,
 }
 
+pub const DEFAULT_PERSIST_SCROLLBACK_TTL_SECS: u64 = 86_400;
+pub const MAX_PERSIST_SCROLLBACK_TTL_SECS: u64 = 2_592_000;
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct SessionConfig {
-    /// Save layout, cwd and agents to disk and restore them after a reboot. Scrollback is not
-    /// saved.
+    /// Save layout, cwd and agents to disk and restore them after a reboot. Scrollback stays in
+    /// memory unless `persist_scrollback_encrypted` is enabled.
     pub persist: bool,
+    /// Opt-in: encrypt pane scrollback with a Keychain/keyring key so it survives reboots.
+    /// Plaintext scrollback is never written to disk.
+    pub persist_scrollback_encrypted: bool,
+    /// Lifetime in seconds for encrypted persistent scrollback on disk (0 = disabled, max
+    /// 2592000).
+    pub persist_scrollback_ttl_secs: u64,
     /// Retired: scrollback is no longer written to disk. Kept so the many configs that still
     /// set it load without a warning.
     #[serde(skip_serializing)]
@@ -638,6 +647,8 @@ impl Default for SessionConfig {
     fn default() -> Self {
         Self {
             persist: true,
+            persist_scrollback_encrypted: false,
+            persist_scrollback_ttl_secs: DEFAULT_PERSIST_SCROLLBACK_TTL_SECS,
             scrollback_lines: 4000,
             snapshot_interval_secs: 15,
             quit: QuitBehavior::Detach,
