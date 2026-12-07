@@ -13,11 +13,10 @@ The default is `~/.config/thurm/config.toml`. `THURM_CONFIG_DIR` overrides the
 configuration directory. Otherwise, `XDG_CONFIG_HOME` changes the base directory
 to `$XDG_CONFIG_HOME/thurm`. Set these variables before you start the app and CLI.
 
-Create the parent directory if needed. Press **Cmd+,** to open **Thurm > Settings…**
-(changes in the Settings window are saved to `settings.toml` beside `config.toml`
-and apply immediately), or use **Help > Open Configuration File** to open
-`config.toml` directly. After editing `config.toml`, run `thurm reload` or
-press **Cmd+Shift+,**.
+Create the parent directory if needed. Press **Cmd+,** to open **Thurm > Settings…**.
+Changes in the Settings window are saved to `settings.toml` beside `config.toml`
+and apply at once. To open `config.toml` itself, use **Help > Open Configuration File**.
+After you edit `config.toml`, run `thurm reload` or press **Cmd+Shift+,**.
 
 ## Example
 
@@ -79,7 +78,7 @@ settings override theme colors.
 | `agents` | Detection, default view (`terminal` or `chat`), launch presets, custom definitions, and `[agents.policy]` guardrails |
 | `programs` | Known program detection, display names, Neovim split delegation, and custom program definitions |
 | `ai` | Optional AI backends (`apple`, `ollama`, `mlx`, `openai_compatible`) |
-| `plugins` | Enable/disable Lua and program plugins and pass `[plugins.settings]` |
+| `plugins` | Turn Lua and program plugins on or off, and pass `[plugins.settings]` |
 | `updates` | Update channel, background checks, automatic downloads, and quiet idle relaunch |
 | `quick_terminal` | Global slide-down quick terminal hotkey, placement, and size |
 | `push` | Push relay settings for iOS/iPadOS agent notifications |
@@ -95,7 +94,7 @@ environment of shells that are already running.
 
 ## Search workspaces, tabs, panes, and agents
 
-Press **Cmd+P** or select **Shell > Go to Anything…** to open one search picker.
+Press **Cmd+P** or select **Shell > Go to Anything…** to open the search picker.
 Search by title, agent name, repository, directory, branch, or host. The picker
 includes tabs and panes in hidden workspaces. Each result shows its type and
 location. Local targets use the host name `local`.
@@ -111,9 +110,10 @@ a terminal program, bind `"cmd+p"` to `"none"`.
 
 ## Key bindings
 
-`[keybindings]` maps a key combination to an action, the name of a menu item
-below. The action keeps its own shortcut, but the menu shows yours, and no other
-action has the combination any more. Map a combination to `none` to remove it.
+`[keybindings]` maps a key combination to an action. The actions are the menu
+item names in the table below. The action keeps its own shortcut, but the menu
+shows yours. Any other action loses the combination. Map a combination to
+`none` to remove it.
 
 ```toml
 [keybindings]
@@ -127,9 +127,9 @@ A combination is modifiers and a key joined by `+`. The modifiers are `cmd`,
 to `f35`, or one of `enter`, `tab`, `space`, `esc`, `backspace`, `delete`,
 `left`, `right`, `up`, `down`, `home`, `end`, `page_up`, `page_down`, `plus`,
 `minus`, `equal`, `comma`, `period`, `slash`, `backslash`, `semicolon`, `quote`,
-`grave`, `left_bracket` and `right_bracket`. A combination that cannot be read,
-or an unknown action, shows a warning when the configuration loads and leaves
-the defaults alone.
+`grave`, `left_bracket` and `right_bracket`. If Thurm cannot parse a
+combination or does not know an action, it shows a warning when the
+configuration loads and keeps the defaults.
 
 | Action | Menu item |
 | --- | --- |
@@ -262,22 +262,22 @@ to 4 steps) and modal keymaps:
 "ctrl+a>r" = "mode:resize"
 ```
 
-- **Pending-Key HUD**: After the first chord in a sequence (or while inside a
-  mode), Thurm shows an overlay with available next keys and their actions. A
-  pending sequence times out after 1.5 seconds; **Esc** cancels it or exits an
-  active mode.
-- **Modal keymaps**: Bind a key to `mode:<name>` to enter a mode registered by a
-  plugin (`thurm.mode`), or `mode:exit` to leave it. See
+- After the first chord in a sequence, or while a mode is active, Thurm shows
+  the pending-key HUD. It is an overlay that lists the next keys and their
+  actions. A pending sequence times out after 1.5 seconds. **Esc** cancels it
+  or exits an active mode.
+- Bind a key to `mode:<name>` to enter a mode that a plugin registered with
+  `thurm.mode`, or to `mode:exit` to leave it. See
   [Plugins and scripting](/plugins/).
-- **Conflict detection & Shortcut Recorder**: Exact collisions and
-  prefix-shadowing conflicts across Default, Config, and Lua layers are reported
-  when configuration loads and highlighted in **Thurm > Settings… > Keys**,
-  where you can record shortcuts visually.
+- When the configuration loads, Thurm reports exact collisions and
+  prefix-shadowing conflicts between the Default, Config, and Lua layers.
+  **Thurm > Settings… > Keys** highlights them, and you can record shortcuts
+  there with the Shortcut Recorder.
 
 ## Commands
 
 A `[[commands]]` entry adds a command of your own to the command palette, and
-optionally to a key. On macOS it is also in **Shell > Commands**.
+can bind it to a key. On macOS it is also in **Shell > Commands**.
 
 ```toml
 [[commands]]
@@ -286,9 +286,9 @@ exec = ["~/bin/dev-layout", "--branch", "main"]
 key = "cmd+shift+l"
 ```
 
-The daemon runs `exec` through your login shell, so your `PATH` applies, in the
-focused pane's directory. `THURM_PANE_ID` names that pane and `THURM_SOCKET` the
-daemon, so the command can drive Thurm with the CLI:
+The daemon runs `exec` in the focused pane's directory, through your login
+shell, so your `PATH` applies. `THURM_PANE_ID` names that pane and
+`THURM_SOCKET` names the daemon, so the command can drive Thurm with the CLI:
 
 ```sh
 #!/bin/sh
@@ -299,7 +299,7 @@ thurm split --dir down -- claude
 
 `key` uses the same chord syntax as `[keybindings]`, and takes the combination
 from any built-in action. A command that fails shows as a notification with the
-end of its error output. Commands run on this machine's daemon; for a pane on a
+end of its error output. Commands run on this machine's daemon. For a pane on a
 remote host, they run without `THURM_PANE_ID`.
 
 ## Event hooks
@@ -324,10 +324,11 @@ min_secs = 60
 | `command_finished` | A command at the shell prompt finishes (needs shell integration). `min_secs` skips shorter ones |
 | `pane_exited` | A pane's process exits |
 
-The command gets the event as one line of JSON on standard input: `event`, the
-`pane` as `thurm info --json` shows it, and for `command_finished` the
-`exit_code`, `duration_secs` and `command`, for `pane_exited` the `exit_code`.
-`THURM_EVENT`, `THURM_PANE_ID` and `THURM_SOCKET` are set too.
+The command reads the event as one line of JSON on standard input. It has
+`event`, and `pane` in the form `thurm info --json` shows. For
+`command_finished` it also has `exit_code`, `duration_secs` and `command`. For
+`pane_exited` it also has `exit_code`. Thurm also sets `THURM_EVENT`,
+`THURM_PANE_ID` and `THURM_SOCKET`.
 
 ```sh
 #!/bin/sh
@@ -337,12 +338,12 @@ jq -c '{text: "\(.pane.agent.name) finished in \(.pane.cwd)"}' |
 ```
 
 An entry with an unknown event or no `exec` is skipped with a warning, and the
-rest of the file still loads. Failures are written to the daemon's log.
+rest of the file still loads. The daemon writes failures to its log.
 
-For more than running a command (actions that take arguments, ask you to pick
-something, open panes, or keep state between events), use `init.lua` or a
-plugin: see [Plugins and scripting](/plugins/). A `[[commands]]` entry is an
-action there too.
+To do more than run a command, use `init.lua` or a plugin. Examples are actions
+that take arguments, ask you to pick something, open panes, or keep state
+between events. See [Plugins and scripting](/plugins/). A `[[commands]]` entry
+is an action there too.
 
 ## Plugins
 
@@ -362,29 +363,29 @@ git-tools = { remote = "origin" }
 
 Set `ai.enabled = true` to enable optional AI features for agent tab titles,
 waiting detection, notification summaries, and command explanations (**Edit >
-Explain Last Command** or `thurm explain`). Thurm skips model use while a
-password prompt is active and redacts configured API keys from prompts.
+Explain Last Command** or `thurm explain`). Thurm does not call the model while
+a password prompt is active, and it removes configured API keys from prompts.
 
 Choose a backend with `ai.provider`:
 
 - `"apple"` (default): uses the on-device Apple Intelligence model (requires
   macOS 26 or later, Apple silicon, and Apple Intelligence enabled in System
   Settings). Processing stays on the Mac.
-- `"ollama"`: local or remote Ollama `/api/chat` API (default `endpoint`:
-  `http://127.0.0.1:11434`).
-- `"mlx"`: local or remote MLX-LM `/v1/chat/completions` API (default `endpoint`:
-  `http://127.0.0.1:8080`).
+- `"ollama"`: a local or remote Ollama `/api/chat` API. The default `endpoint`
+  is `http://127.0.0.1:11434`.
+- `"mlx"`: a local or remote MLX-LM `/v1/chat/completions` API. The default
+  `endpoint` is `http://127.0.0.1:8080`.
 - `"openai_compatible"`: any OpenAI-compatible `/v1/chat/completions` endpoint
   (`endpoint` is required).
 
 For HTTP providers, set `model`, `timeout_secs` (`1..=120`, default `30`), and an
-API key via `api_key_env` (preferred over inline `api_key`). By default,
-`allow_remote_send = false` restricts HTTP providers to loopback addresses;
-sending terminal or agent text to a non-loopback endpoint requires both an
-`https://` URL and `allow_remote_send = true`.
+API key with `api_key_env`, which is preferred over an inline `api_key`. By
+default, `allow_remote_send = false` restricts HTTP providers to loopback
+addresses. To send terminal or agent text to a non-loopback endpoint, you need
+both an `https://` URL and `allow_remote_send = true`.
 
-The `titles`, `status`, `notifications`, and `explain` settings let you enable
-or disable individual features. Agent status inference (`status`) applies to
+The `titles`, `status`, `notifications`, and `explain` settings turn individual
+features on or off. Agent status inference (`status`) applies to
 agents without hooks.
 
 ## Updates
@@ -418,8 +419,9 @@ open a window. When it finds an update, an **Update available** badge appears
 in the bottom-right corner of each window. Click the badge to read the release
 notes and install. **Thurm > Check for Updates…** shows the result right away.
 
-Automatic downloads install updates when Thurm quits, or relaunch quietly when
-Thurm is idle in the background if `quiet_update_relaunch = true`. Use
+With automatic downloads, Thurm installs an update when it quits. If
+`quiet_update_relaunch = true`, it also relaunches quietly when it is idle in
+the background. Use
 `thurm set updates.channel auto` to follow the installed build again.
 These settings require a build with an update feed and public signing key.
 They do not enable updates for a local build that has neither.

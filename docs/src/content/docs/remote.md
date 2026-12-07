@@ -18,9 +18,9 @@ system `ssh` (one tunnel per host), over Tailscale, or through a [userspace
 WireGuard profile](#wireguard). For hosts without `thurmd`,
 [`mode = "direct"`](#direct-ssh-and-mosh) uses Thurm's pure-Rust SSH and Mosh
 engine. Your phone and other devices can reach a `thurmd` daemon over
-Tailscale without ssh ([Serve over Tailscale](#serve-over-tailscale)), and
-this Mac can reach one that serves there
-([Reach a host over Tailscale](#reach-a-host-over-tailscale)).
+Tailscale without ssh. See [Serve over Tailscale](#serve-over-tailscale). This
+Mac can also reach a daemon that serves over Tailscale. See
+[Reach a host over Tailscale](#reach-a-host-over-tailscale).
 
 ## Add a host
 
@@ -29,27 +29,29 @@ thurm remote add devbox me@devbox.example.org
 thurm remote add bastion bastion.YOUR-TAILNET.ts.net
 ```
 
-`thurm remote add NAME ADDRESS` takes one address and works out how to connect:
-`user@host`, an ssh `Host` alias or `ssh://user@host:port` is ssh; a name ending
-in `.ts.net`, or a `wss://` or `ws://ADDRESS:PORT` address, is the tailnet (see
-[Reach a host over Tailscale](#reach-a-host-over-tailscale)). An address with a
-port but no scheme is refused with both readings spelled out.
+`thurm remote add NAME ADDRESS` takes one address and picks the connection from
+its form. `user@host`, an ssh `Host` alias, or `ssh://user@host:port` means ssh.
+A name ending in `.ts.net`, or a `wss://` or `ws://ADDRESS:PORT` address, means
+the tailnet. See [Reach a host over Tailscale](#reach-a-host-over-tailscale).
+The command refuses an address with a port but no scheme, and the error spells
+out both readings.
 
-Over ssh, it connects once, shows the host's platform, offers to install this
-build of Thurm there, and writes the entry to your config. Then it checks the
-rest the host needs (see [Check a host](#check-a-host)) and offers each fix. In
-the app, **Thurm › Remotes… › Add Host…** takes the same address. Run without a
-terminal (from a script), it needs `--yes` or `--no`, and it says so instead of
+Over ssh, the command connects once, shows the host's platform, offers to
+install this build of Thurm there, and writes the entry to your config. Then it
+checks everything else the host needs and offers each fix. See
+[Check a host](#check-a-host). In the app, **Thurm › Remotes… › Add Host…** takes
+the same address. When you run the command without a terminal, for example from
+a script, it needs `--yes` or `--no`. Without either flag, it says so instead of
 assuming "no".
 
-Nothing is written when the host can't be reached, and each reason has its own
-message: ssh can't log in, the name isn't found, nothing answers in time,
-something answers that isn't Thurm, the protocol differs (and which side to
-update), Tailscale isn't connected on this Mac. Nor when the daemon there is one
-you have added already under another name: every daemon keeps an identifier,
-and `remote add` says `two is the same host as one; use one.` Once the app
-connects to a new host with no panes, it opens a first workspace on it in the
-sidebar.
+The command writes nothing when it can't reach the host. Each reason has its
+own message: ssh can't log in, the name isn't found, nothing answers in time,
+something answers that isn't Thurm, the protocol differs, or Tailscale isn't
+connected on this Mac. The protocol message also says which side to update. The
+command also writes nothing when the daemon there is one you have already added
+under another name. Every daemon keeps an identifier, and `remote add` says
+`two is the same host as one; use one.` Once the app connects to a new host with
+no panes, it opens a first workspace for that host in the sidebar.
 
 The entry it writes:
 
@@ -97,17 +99,17 @@ selected host's checklist with a **Fix** button for each problem.
 | Daemon | Replaces a daemon of another build in place |
 | Tunnel | Verifies Unix-socket forwarding through ssh to the daemon |
 | SSH agent | Verifies the configured `ssh_agent` selector and socket |
-| Lingering | `loginctl enable-linger`, or in a tab on the host with `sudo` when that needs your password (and warns on `KillUserProcesses=yes`) |
+| Lingering | `loginctl enable-linger`, or the same command with `sudo` in a tab on the host when that needs your password. Also warns on `KillUserProcesses=yes` |
 | Command-line tool | Links `thurm` into `~/.local/bin`, so `ssh devbox thurm …` finds it |
 | Claude Code | Runs the official installer (`https://claude.ai/install.sh`), after asking |
 | Claude Code sign-in | Opens a tab running `claude` on the host, to sign in (Linux hosts) |
 | Agent hooks | Checks and installs hooks for Claude Code, Codex, Pi, Antigravity (`agy`), and OpenCode |
 | Agent skill | Checks and installs the `thurm` skill (`thurm skill setup`) for detected agents |
-| Clipboard tools | Links `pbcopy`, `pbpaste`, `xclip`, `xsel`, `wl-copy` and `wl-paste` to `thurm` in `~/.local/share/thurm/shims`, after asking (Linux and remote macOS hosts whose daemon runs this build); other programs already there are left alone and reported |
+| Clipboard tools | Links `pbcopy`, `pbpaste`, `xclip`, `xsel`, `wl-copy` and `wl-paste` to `thurm` in `~/.local/share/thurm/shims`, after asking, on Linux and remote macOS hosts whose daemon runs this build. Leaves other programs already there in place and reports them |
 
-A fix that needs you at the host (a password, a sign-in) runs over `ssh -t`:
-in a tab of this Mac from the app, in your terminal from `thurm remote doctor
---fix`.
+A fix that needs you at the host, such as a password or a sign-in, runs over
+`ssh -t`. From the app, it runs in a tab on this Mac. From
+`thurm remote doctor --fix`, it runs in your terminal.
 
 ## Supported hosts
 
@@ -118,9 +120,9 @@ in a tab of this Mac from the app, in your terminal from `thurm remote doctor
 | Linux aarch64 | The static `aarch64-unknown-linux-musl` build of the app's exact version |
 | Hosts with Nix | `nix profile install` of the flake's `thurm` at the app's commit |
 
-Linux archives are downloaded from the release the app came from and checked
-against the SHA-256 built into the app. Files go to
-`~/.local/share/thurm/bin`, and `thurm` is linked into `~/.local/bin` when that
+Thurm downloads Linux archives from the release the app came from and checks
+them against the SHA-256 built into the app. It puts the files in
+`~/.local/share/thurm/bin` and links `thurm` into `~/.local/bin` when that
 directory exists. NixOS users can instead add the flake's `packages.thurm` to
 their configuration.
 
@@ -131,9 +133,9 @@ confirm the install.
 ## Host requirements
 
 - **An ssh key that works without prompting.** Thurm runs ssh with
-  `BatchMode=yes`: a key in an agent (the 1Password SSH agent works, with its
-  own approval prompt), no passphrase prompts, no password or 2FA prompts.
-  Connect once with `ssh devbox` in a terminal to accept the host key.
+  `BatchMode=yes`, so ssh cannot prompt for a passphrase, a password, or 2FA.
+  Use a key in an agent. The 1Password SSH agent works, with its own approval
+  prompt. Connect once with `ssh devbox` in a terminal to accept the host key.
 - **Unix socket forwarding** in the host's `sshd` (`AllowStreamLocalForwarding
   yes`, the OpenSSH default).
 - **Lingering on systemd hosts.** The daemon's socket lives in
@@ -153,14 +155,15 @@ Tailscale is only the network. Either works:
 
 - **Tailscale SSH**, version 1.98 or later. Earlier versions cannot forward a
   Unix socket, and the host shows **needs attention** with "unsupported channel
-  type". Tailscale SSH opens the forward as root; an older Thurm daemon accepts
-  only your own user and closes it, so the host stays **reconnecting** until you
-  upgrade the daemon. Tailscale SSH's `check` action signs you in through a browser, which a
-  background connection cannot do: use an `accept` rule for your own devices.
+  type". Tailscale SSH opens the forward as root. An older Thurm daemon accepts
+  only your own user and closes the forward, so the host stays **reconnecting**
+  until you upgrade the daemon. Tailscale SSH's `check` action signs you in
+  through a browser, and a background connection cannot do that. Use an
+  `accept` rule for your own devices.
 - **A regular `sshd`** reached over the tailnet.
 
 To let the Mac reach the devbox but not the reverse, use a grant like this in
-your tailnet policy (tags are examples):
+your tailnet policy. The tags are examples:
 
 ```json
 {
@@ -182,29 +185,30 @@ devices reach it without Remote Login, `sshd` or `authorized_keys`:
 thurm tailscale on
 ```
 
-The first time, it prints a sign-in link (also under **Settings › Remotes ›
-Tailscale**, and as a notification). Sign in with your Tailscale account and the
-daemon joins your tailnet as `thurm` (`--hostname` changes the name), serving
-`wss://thurm.YOUR-TAILNET.ts.net/v1/connect` with the tailnet's HTTPS
-certificate. **Pair iPhone** then puts that address in the pairing code; the app
-connects there first, with ssh as the fallback. The phone needs the Tailscale
-app, signed in to the same tailnet.
+The first time, it prints a sign-in link. The link also appears under
+**Settings › Remotes › Tailscale** and as a notification. Sign in with your
+Tailscale account, and the daemon joins your tailnet as `thurm`. `--hostname`
+changes the name. The daemon serves `wss://thurm.YOUR-TAILNET.ts.net/v1/connect`
+with the tailnet's HTTPS certificate. **Pair iPhone** then puts that address in
+the pairing code. The app connects there first and falls back to ssh. The phone
+needs the Tailscale app, signed in to the same tailnet.
 
-A remote host that serves over Tailscale goes into the code with its own
-address too: the phone connects to its daemon directly, and over ssh only when
-this Mac knows its host key. Such a host needs no host key, and no device key
-on it, when the phone reaches it over Tailscale alone. The Mac must be connected
-to the host when you open **Pair iPhone**, to ask it for the address.
+A remote host that serves over Tailscale also goes into the pairing code, with
+its own address. The phone connects to that host's daemon directly. It connects
+over ssh only when this Mac knows the host's key. When the phone reaches the
+host over Tailscale alone, the host needs no host key and no device key. The Mac
+must be connected to the host when you open **Pair iPhone**, so that it can ask
+the host for the address.
 
-Without a Mac, pair the phone on the host itself: `thurm pair` prints a QR
-code to scan in the app (and the same link, to paste instead). The code
-carries only this host's Tailscale address, and the push relay when the host's
-config has one; the phone connects over Tailscale alone, with no ssh fallback.
-When HTTPS is not ready, `thurm pair` carries the plain addresses of
-[Headscale](#headscale) instead, and fails only when there are neither.
+Without a Mac, pair the phone on the host itself. `thurm pair` prints a QR code
+to scan in the app, and the same link as text to paste instead. The code carries
+only this host's Tailscale address, plus the push relay when the host's config
+has one. The phone connects over Tailscale alone, with no ssh fallback. When
+HTTPS is not ready, `thurm pair` carries the plain addresses described in
+[Headscale](#headscale) instead. It fails only when there are neither.
 
 `thurm tailscale on` lasts until the daemon restarts. To keep it on, turn on
-**Serve over Tailscale** in Settings, or:
+**Serve over Tailscale** in Settings, or run:
 
 ```sh
 thurm set tailscale.enabled true
@@ -212,15 +216,17 @@ thurm set tailscale.enabled true
 
 Who may connect:
 
-- **Only your account** (the default): the account that signed the device in.
-  Tailscale tells the daemon who each connection is from; anyone else is
-  refused, and so are tagged devices, which have no owner.
-- **Every tailnet member**: `allow_tailnet_members = true` (or
-  `--allow-tailnet-members`). Needed to enroll with ACL tags
-  (`advertise_tags`), since a tagged device has no owner.
+- **Only your account**, meaning the account that signed the device in. This
+  is the default. Tailscale tells the daemon who each connection is from. The
+  daemon refuses anyone else, and it refuses tagged devices, which have no
+  owner.
+- **Every tailnet member.** Set `allow_tailnet_members = true`, or pass
+  `--allow-tailnet-members`. You need this to enroll with ACL tags
+  (`advertise_tags`), because a tagged device has no owner.
 
-HTTPS needs MagicDNS and HTTPS certificates turned on for your tailnet (the
-admin console's DNS page); `thurm tailscale status` says when one is off.
+HTTPS needs MagicDNS and HTTPS certificates turned on for your tailnet, on the
+DNS page of the admin console. `thurm tailscale status` says when one of them is
+off.
 
 ### Headscale
 
@@ -234,47 +240,50 @@ control_url = "https://headscale.example.com"
 plain_listen = ":7297"
 ```
 
-`control_url` (or `thurm set tailscale.control_url`) is the coordination server
-the node signs in to; empty is Tailscale's. Changing it restarts the node, which
-asks for a sign-in again on the new server. The admin pages in the Mac app and
-in the status then say "your coordination server" and link to nothing.
+`control_url` is the coordination server the node signs in to. You can also set
+it with `thurm set tailscale.control_url`. When it is empty, the node uses
+Tailscale's server. Changing it restarts the node, and the node asks for a new
+sign-in on the new server. The admin pages in the Mac app and in the status
+output then say "your coordination server" and have no link.
 
 A headscale tailnet without MagicDNS and HTTPS certificates has no `wss://`
-address. There, `plain_listen` (`thurm set tailscale.plain_listen :7297`) has the
-node serve the same gateway without TLS, at `ws://100.x.y.z:7297/v1/connect` for
-each of its tailnet addresses and at `ws://<name>:7297/v1/connect` once the name
-resolves. The tailnet's WireGuard encrypts that hop, and callers are admitted by
-their tailnet identity as they are over HTTPS. A browser always sends an
-`Origin` header, so browsers are refused there.
+address. On such a tailnet, `plain_listen`
+(`thurm set tailscale.plain_listen :7297`) makes the node serve the same gateway
+without TLS. It serves at `ws://100.x.y.z:7297/v1/connect` for each of its
+tailnet addresses, and at `ws://<name>:7297/v1/connect` once the name resolves.
+The tailnet's WireGuard encrypts that hop. The node admits callers by their
+tailnet identity, as it does over HTTPS. A browser always sends an `Origin`
+header, so the node refuses browsers on these addresses.
 
-The phone needs the same tailnet: a headscale client, or the Tailscale app
-signed in to the same server. **Pair iPhone** and `thurm pair` then put the
-plain addresses in the code, as `tailnet_plain`, and the app connects to them
-over the tailnet.
+The phone must be on the same tailnet, through a headscale client or through the
+Tailscale app signed in to the same server. **Pair iPhone** and `thurm pair` then
+put the plain addresses in the pairing code as `tailnet_plain`. The app connects
+to them over the tailnet.
 
-To serve through a machine's own Tailscale instead, which is already on the
-headscale tailnet, use `host_listen` (`:7297`, see above). It needs no
+To serve through the machine's own Tailscale client instead, when that client is
+already on the headscale tailnet, use `host_listen` (`:7297`, see above). It needs no
 `control_url` of its own.
 
 ### In a browser
 
-The same address serves an **Interactive Web Cockpit**: open
-`https://thurm.YOUR-TAILNET.ts.net/` in a browser on any device of your tailnet
-and you get your workspaces and tabs, live terminal rendering, layout controls,
-inspectors, agent chat, and permission controls. It is off by default:
+The same address also serves the interactive Web Cockpit. Open
+`https://thurm.YOUR-TAILNET.ts.net/` in a browser on any device on your tailnet
+to get your workspaces and tabs, live terminal rendering, layout controls,
+inspectors, agent chat, and permission controls. The Web Cockpit is off by
+default. To turn it on, run:
 
 ```sh
 thurm set tailscale.web true
 ```
 
 `thurm tailscale status` then prints the page's address. Release builds
-include the web client; a Thurm built from source needs `scripts/build-web.sh`
-before building, or the page says the client was not built in. There is no
-password or token for your own tailnet devices: the page is admitted exactly
-like the phone, by who Tailscale says the device belongs to, so a browser that
-can open it has a shell on the host. Only that page itself may talk to the
-daemon; a page from any other site, including another `ts.net` address, is
-refused.
+include the web client. For a Thurm built from source, run
+`scripts/build-web.sh` before building. Otherwise the page says the client was
+not built in. Your own tailnet devices need no password or token. The daemon
+admits the page as it admits the phone, by the owner that Tailscale reports for
+the device. A browser that can open the page has a shell on the host. Only that
+page may talk to the daemon. The daemon refuses a page from any other site,
+including another `ts.net` address.
 
 The Web Cockpit supports:
 
@@ -291,9 +300,9 @@ The Web Cockpit supports:
   sync, clickable links, and an OSC 52 clipboard fallback toast (**Copy from
   terminal**).
 
-Browsers keep some shortcuts for themselves (Ctrl+W, Ctrl+T, Ctrl+N): the page
-asks before closing while it is connected, and in fullscreen Chromium hands
-them to the terminal. Copy is Cmd+C on a Mac and Ctrl+Shift+C elsewhere.
+Browsers keep some shortcuts for themselves: Ctrl+W, Ctrl+T, and Ctrl+N. While
+the page is connected, it asks before closing. In fullscreen, Chromium passes
+these shortcuts to the terminal. Copy is Cmd+C on a Mac and Ctrl+Shift+C elsewhere.
 
 #### Ephemeral share links
 
@@ -311,84 +320,88 @@ thurm share revoke SHARE_ID   # or --all
 ```
 
 Shares default to `--read-only` and a 30-minute TTL (`--ttl 10..=86400`, default
-`1800`). Read-only guests see a **Request Keyboard Control** prompt (with an
-optional reason) in the share banner; approve or deny requests from the macOS
-notification/UI or with `thurm share approve` / `thurm share deny`. Pass
-`--interactive` to allow typing and resizing immediately. (Remote workspaces
-cannot be shared directly from the local daemon.)
+`1800`). Read-only guests see a **Request Keyboard Control** prompt in the share
+banner, where they can add a reason. Approve or deny requests from the macOS
+notification or app, or with `thurm share approve` and `thurm share deny`. Pass
+`--interactive` to allow typing and resizing from the start. The local daemon
+cannot share remote workspaces directly.
 
-Share URLs use `/s/<share_id>#<secret>`: the secret stays strictly in the URL
-fragment, is scrubbed from the browser address bar with `history.replaceState`
-before the WebSocket connects, and is never sent in `?share_id=`. Active shares
-display live peer presence cursors and an expiration countdown banner, and
-require `thurm tailscale on` (HTTPS ready) with `tailscale.web = true`.
+Share URLs have the form `/s/<share_id>#<secret>`. The secret stays in the URL
+fragment. The page removes it from the browser address bar with
+`history.replaceState` before the WebSocket connects, and never sends it in
+`?share_id=`. Active shares show the live cursors of the other viewers and a
+banner that counts down to expiry. Shares require `thurm tailscale on` with
+HTTPS ready, and `tailscale.web = true`.
 
 | Command | What it does |
 | --- | --- |
 | `thurm tailscale status` | State, address, account, and the sign-in link while one is needed |
-| `thurm tailscale off` | Stop serving; tailnet connections close, panes keep running, the device stays signed in |
+| `thurm tailscale off` | Stop serving. Tailnet connections close, panes keep running, and the device stays signed in |
 | `thurm tailscale login` | Ask for a new sign-in link |
 | `thurm tailscale logout` | Sign the device out and forget it |
 | `thurm tailscale rename NAME` | Rename the device without signing in again |
 | `thurm whoami` | Who the daemon sees on this connection |
 
 To enroll without a browser, put an auth key in a file and set
-`auth_key_file` (or pass `--auth-key-file`). The device's keys are kept in the
-daemon's state directory (`tailscale/`), never in the config.
+`auth_key_file`, or pass `--auth-key-file`. The daemon keeps the device's keys in
+its state directory (`tailscale/`), never in the config.
 
 If your Mac already runs Tailscale, the daemon can listen through it instead of
-being a device of its own: `host_listen = ":7297"` serves on this Mac's tailnet
-addresses, and `serve_socket = true` gives `tailscale serve` a socket to proxy
-to (`thurm tailscale status` prints the command). Both admit only this Mac's
+being a device of its own. `host_listen = ":7297"` serves on this Mac's tailnet
+addresses. `serve_socket = true` gives `tailscale serve` a socket to proxy to,
+and `thurm tailscale status` prints the command. Both admit only this Mac's
 owner unless `host_allow_identified = true`.
 
-The Tailscale part is a separate program, `thurm-tailnet`, next to `thurmd` in
-the app, the Linux archives, and the Nix package; the daemon starts
-it only while serving over Tailscale. Installing Thurm on a remote host copies it
-too, from builds that have it.
+The Tailscale code is a separate program, `thurm-tailnet`. It ships next to
+`thurmd` in the app, the Linux archives, and the Nix package. The daemon starts
+it only while serving over Tailscale. Installing Thurm on a remote host copies
+it too, from builds that include it.
 
 ## Reach a host over Tailscale
 
-A host that serves over Tailscale (`thurm tailscale on` there) can be reached
-from this Mac the same way, without ssh:
+This Mac can reach a host that serves over Tailscale (`thurm tailscale on`
+there) the same way, without ssh:
 
 ```sh
 thurm remote add bastion bastion.YOUR-TAILNET.ts.net
 ```
 
-The address is the host's name on the tailnet, or its address:
-`wss://bastion.YOUR-TAILNET.ts.net/v1/connect` for a device of its own,
-`ws://100.x.y.z:7297` for one that listens through its machine's Tailscale
-(`host_listen`). Thurm checks that the daemon answers, then writes `tailnet`
-with the full address, and no `host`: the host has no ssh target.
+The address is the host's name on the tailnet, or its full address.
+`wss://bastion.YOUR-TAILNET.ts.net/v1/connect` is for a daemon that is a device
+of its own. `ws://100.x.y.z:7297` is for a daemon that listens through its
+machine's Tailscale (`host_listen`). Thurm checks that the daemon answers, then
+writes `tailnet` with the full address and no `host`, because the host has no
+ssh target.
 
-To have both, give the ssh target as the address and the tailnet with
-`--tailnet` (its name on the tailnet, default the ssh target's host, or its
-address): `thurm remote add bastion me@bastion --tailnet`. A host added over the
-tailnet alone gets one later with `thurm remote edit bastion --ssh me@bastion`,
-or under **SSH target** in its details in the app.
+To use both, give the ssh target as the address and the tailnet with
+`--tailnet`. The tailnet value is the host's name on the tailnet or its address,
+and defaults to the ssh target's host. For example:
+`thurm remote add bastion me@bastion --tailnet`. To give a host added over the
+tailnet alone an ssh target later, run
+`thurm remote edit bastion --ssh me@bastion`, or set **SSH target** in the
+host's details in the app.
 
-The connection goes through this Mac's own Thurm device when it runs
-(`thurm tailscale on` here), so it works with the Tailscale app stopped. When
+When this Mac's own Thurm device runs (`thurm tailscale on` here), the
+connection goes through it, so it works with the Tailscale app stopped. When
 that device is off, a full `wss://…/v1/connect` address goes through the
-Tailscale app instead; `thurm remote add --tailnet` saves that form. A bare peer
-name written into `tailnet` by hand, and a `ws://` address, work through Thurm's
-device only. `thurm remote list` shows which way a host is reached:
-`tailnet (node)` or `tailnet (app)`.
+Tailscale app instead. `thurm remote add --tailnet` saves that form. A bare peer
+name that you write into `tailnet` by hand, and a `ws://` address, work only
+through Thurm's device. `thurm remote list` shows which way Thurm reaches a
+host: `tailnet (node)` or `tailnet (app)`.
 
-The host decides who gets in, as for your phone: by default only its own
-account. If you sign this Mac's Thurm device in with the same account, it is let
-in. A host that is tagged, or signed in with another account, needs
-`allow_tailnet_members = true` (or `host_allow_identified = true` for
-`host_listen`), and then admits everyone your tailnet policy lets reach it:
+The host decides who gets in, as it does for your phone. By default it admits
+only its own account. If you sign this Mac's Thurm device in with the same
+account, the host admits it. A host that is tagged, or signed in with another
+account, needs `allow_tailnet_members = true`, or `host_allow_identified = true`
+for `host_listen`. It then admits everyone your tailnet policy lets reach it, so
 keep that policy tight. Your policy must also let this Mac reach the host's
-port 443 (or the `host_listen` port).
+port 443, or the `host_listen` port.
 
-ssh is still what installs, checks and hands off: `thurm remote install`,
-`thurm remote doctor` and `thurm handoff` use `host`, as do starting a daemon
+Installing, checking, and handing off still use ssh. `thurm remote install`,
+`thurm remote doctor`, and `thurm handoff` use `host`. So do starting a daemon
 that isn't running and the ssh config's `LocalForward`s. On a host with no ssh
-target they say so, and how to give it one. With the Tailscale app
-stopped, ssh can go through Thurm's device too:
+target, these commands say so and explain how to add one. With the Tailscale
+app stopped, ssh can also go through Thurm's device:
 
 ```
 # ~/.ssh/config
@@ -409,18 +422,19 @@ thurm remote discover --all --include-plain --timeout-ms 3000
 thurm remote discover --add           # add all new ready peers (or --add HOST)
 ```
 
-**Thurm › Remotes…** provides the same discovery view and one-click add.
+**Thurm › Remotes…** has the same discovery list and adds a host in one click.
 
-When you pair an iPhone or iPad, Thurm also maintains a P-256 signed host book
-so paired devices can sync secret-free `[[remote]]` entries (`HostBookGet`,
-`HostBookSyncFromConfig`, `HostBookAdopt`). Host records synced from another
-device appear as pending adoptions in **Thurm › Remotes…** and keep
-`clipboard_read = "ask"` and `wireguard` unset until you configure them locally.
+When you pair an iPhone or iPad, Thurm also keeps a host book signed with P-256.
+Paired devices use it to sync `[[remote]]` entries that contain no secrets
+(`HostBookGet`, `HostBookSyncFromConfig`, `HostBookAdopt`). Host records synced
+from another device show as pending adoptions in **Thurm › Remotes…**. They keep
+`clipboard_read = "ask"` and leave `wireguard` unset until you configure them on
+this device.
 
 ## Direct SSH and Mosh
 
-To connect to a machine that does not run `thurmd` (a router, container, or
-bastion), add it with `--mode direct`:
+To connect to a machine that does not run `thurmd`, such as a router, a
+container, or a bastion, add it with `--mode direct`:
 
 ```sh
 thurm remote add --mode direct box me@box.example.org
@@ -430,22 +444,23 @@ thurm remote status box --probe
 
 Direct hosts use Thurm's pure-Rust SSH and Mosh engine (`thurm-direct`):
 
-- `transport`: `"mosh"` (default — starts `mosh-server` and falls back to SSH if
-  `mosh-server` is missing or UDP is blocked), `"mosh_only"`, or `"ssh"`.
+- `transport`: `"mosh"` (the default), `"mosh_only"`, or `"ssh"`. The default
+  transport starts `mosh-server` and falls back to SSH if `mosh-server` is
+  missing or UDP is blocked.
 - `user`, `identity_file`, `host_keys = ["SHA256:..."]`, `mosh_server`, and
   `mosh_ports` (a port or `START:END` range).
 - **Hardware-backed SSH agents:** Configure top-level `ssh_agent` in
   `config.toml` as `"system"` (default), `"1password"`, `"secretive"`,
   `"bitwarden"`, `"yubikey_agent"`, `"gpg_agent"`, or `"custom"` (with
   `ssh_agent_socket`). For `mode = "thurmd"` hosts, `thurm remote forward NAME
-  --ssh-agent` forwards the configured agent socket on demand until interrupted.
+  --ssh-agent` forwards the configured agent socket until you interrupt it.
 
 ## WireGuard
 
-Thurm includes a userspace WireGuard client (`boringtun` + `smoltcp`) so remote
-connections — both `mode = "thurmd"` SSH tunnels and `mode = "direct"` SSH or
-Mosh — can traverse a WireGuard tunnel without root privileges or a system VPN
-extension:
+Thurm includes a userspace WireGuard client (`boringtun` + `smoltcp`). Remote
+connections can go through a WireGuard tunnel with it, without root privileges
+or a system VPN extension. This covers `mode = "thurmd"` SSH tunnels and
+`mode = "direct"` SSH or Mosh. For example:
 
 ```toml
 [wireguard.office]
@@ -463,9 +478,9 @@ host = "me@10.0.10.10"
 wireguard = "office"
 ```
 
-You can also import an existing `wg-quick` `.conf` file (copied into
-`settings.toml` or referenced via `--link` as `config_file`) and inspect or
-manage profiles from **Settings › Remotes › WireGuard** or the CLI:
+You can also import an existing `wg-quick` `.conf` file. Thurm copies it into
+`settings.toml`, or with `--link` refers to it as `config_file`. Inspect and
+manage profiles in **Settings › Remotes › WireGuard** or from the CLI:
 
 ```sh
 thurm wireguard import office ~/Downloads/office.conf
@@ -483,7 +498,7 @@ see [WireGuard listener](/linux-server/#wireguard-listener).
 | --- | --- |
 | Font, theme, appearance, key bindings, notifications, rendering | This Mac's config |
 | Shell, `env`, `term`, `shell_integration`, agent presets, `[[agents.define]]` | The host's own `~/.config/thurm/config.toml` |
-| OSC 52 reads, link opening, ssh forwarding | This Mac, enforced in the app; the host's config can only be stricter |
+| OSC 52 reads, link opening, ssh forwarding | This Mac, enforced in the app. The host's config can only be stricter |
 
 Launch presets in a remote workspace (⌘⇧P, ⌘⇧A) are the host's.
 
@@ -492,42 +507,45 @@ Launch presets in a remote workspace (⌘⇧P, ⌘⇧A) are the host's.
 - **Workspaces.** A host's panes open in a workspace named after it. ⌘⇧O
   lists **New Workspace on devbox**. New tabs and splits in a remote workspace
   run on that host. A pane started on the host from elsewhere (`thurm --remote
-  devbox launch`) goes to its workspace in the background; the agent sidebar
+  devbox launch`) goes to its workspace in the background. The agent sidebar
   and ⌘⇧A switch to it.
 - **Agents.** Sidebar and switcher rows show the host: `devbox · repo · Needs
   input`. Notifications follow the same focus rules as local panes. A status
-  that changed while the host was unreachable shows when it is back; missed
-  notifications are not replayed.
+  that changed while the host was unreachable shows when the host is back.
+  Thurm does not replay missed notifications.
 - **Offline.** An unreachable host keeps its tabs. They show the last frame
-  under **Disconnected — reconnecting…** with the retry countdown, and input is
-  blocked. Thurm retries with backoff up to two minutes, and right away after
-  sleep or a network change.
+  under **Disconnected — reconnecting…** with the retry countdown, and they
+  block input. Thurm retries with a backoff of up to two minutes, and retries at
+  once after sleep or a network change.
 - **Restore.** After the app restarts, remote tabs come back from the saved
-  layout and attach to the host's still-running panes. Tabs of panes that ended
-  meanwhile close with a notice; panes the host has that the layout doesn't know
-  open as new tabs.
+  layout and attach to the host's still-running panes. Tabs whose panes ended in
+  the meantime close with a notice. Panes on the host that the layout doesn't
+  know open as new tabs.
 - **Files.** See [Files](#files).
 - **Clipboard tools.** Programs on a Linux or remote macOS host that call
   `pbcopy`, `pbpaste`, `xclip`, `xsel`, `wl-copy` or `wl-paste` reach this Mac's
   clipboard once the doctor's **Clipboard tools** fix has linked them. On
-  macOS hosts, the `pbcopy` and `pbpaste` shims fall back cleanly to
-  `/usr/bin/pbcopy` and `/usr/bin/pbpaste` when run detached/outside Thurm or
-  when no clipboard-capable Thurm UI is connected (explicit policy denials from
-  `terminal.osc52` or `clipboard_read` still fail closed without falling back).
-  New panes whose environment has no `DISPLAY` or `WAYLAND_DISPLAY` (the daemon's, with the
-  host's `[terminal.env]` and what the client passes on top) have them first
-  on `PATH`, ahead of a `PATH` set in `[terminal.env]`. After the shell's
-  startup files they are put first again, or taken off `PATH` when those files
-  set a display, whose own tools then work: by the shell integration in bash,
-  zsh and fish, and for a pane that runs a command in any shell. In an
-  interactive shell without the integration (`terminal.shell_integration =
-  false`, or another shell), they stay first only if its startup files keep
-  the `PATH` they are given. Only the clipboard selection is this Mac's
-  clipboard: PRIMARY and SECONDARY are refused, and with them xclip's and
-  xsel's default (use `xclip -selection clipboard`, `xsel -b`). Text is UTF-8:
-  another charset, or X11's `STRING` (`xclip -noutf8`), is refused. With no text on
-  the clipboard, `pbpaste` and `xsel` print nothing and succeed, and `xclip` and
-  `wl-paste` fail, as each does with a display. What is checked, and where:
+  macOS hosts, the `pbcopy` and `pbpaste` shims fall back to `/usr/bin/pbcopy`
+  and `/usr/bin/pbpaste` when they run detached or outside Thurm, or when no
+  Thurm app with clipboard support is connected. A denial by `terminal.osc52`
+  or `clipboard_read` still fails without falling back. New panes whose
+  environment has no `DISPLAY` or `WAYLAND_DISPLAY` get the shims first on
+  `PATH`, ahead of a `PATH` set in `[terminal.env]`. That environment is the
+  daemon's, plus the host's `[terminal.env]` and what the client passes on top.
+  After the shell's startup files run, the shims are put first again. If
+  those files set a display, the shims come off `PATH` instead, and that
+  display's own tools work. This happens through the shell integration in
+  bash, zsh, and fish, and for a pane that runs a command in any shell. In an
+  interactive shell without the integration, because of
+  `terminal.shell_integration = false` or because it is another shell, the
+  shims stay first only if its startup files keep the `PATH` they are given.
+  Only the clipboard selection is this Mac's clipboard. The tools refuse
+  PRIMARY and SECONDARY, which are xclip's and xsel's defaults, so use
+  `xclip -selection clipboard` or `xsel -b`. Text must be UTF-8. The tools
+  refuse another charset, and X11's `STRING` (`xclip -noutf8`). When the
+  clipboard has no text, `pbpaste` and `xsel` print nothing and succeed, and
+  `xclip` and `wl-paste` fail. Each behaves as it does with a display. What is
+  checked, and where:
 
   | | On the host (its daemon) | On this Mac (the app) |
   | --- | --- | --- |
@@ -535,53 +553,57 @@ Launch presets in a remote workspace (⌘⇧P, ⌘⇧A) are the host's.
   | Paste | the host's `terminal.osc52` is `paste` or `copy-paste` | this Mac's `terminal.osc52` is `paste` or `copy-paste`, then the host's `clipboard_read`: asks, always, or never |
   | List the types | as a paste | as a paste, but never asks |
 
-  These are the checks an OSC 52 copy or read gets, and both sides must allow
-  it. A copy, clear or paste goes to the Thurm app that last showed the pane
-  (the only one connected, if none has; with several and none of them, the
-  tool asks you to show the pane in one; a phone or an app without clipboard
-  tools showing it since changes nothing), which answers it, so the tool hears
-  whether it was done: anything refused,
-  on the host or on this Mac, fails the tool. Listing the types
-  (`xclip -selection clipboard -t TARGETS -o`, `wl-paste --list-types`) fails where reads from that
-  host are refused (`clipboard_read = "never"`, or pastes off in either
-  `terminal.osc52`). Pastes carry text or a PNG image (an agent's image paste
-  works; a screenshot, copied as TIFF, is converted when it is at most 256 MiB
-  and 64 megapixels), at most 32 MiB each, and at most 128 MiB at once on its way through
-  the host's daemon or queued there for a program or app that has not read it
-  yet (a paste or copy over that is refused, to try again).
-  A clear (`xsel -b --clear`, `wl-copy --clear`) empties
-  the clipboard, leaving no type. Options the tools cannot honour here are
-  refused rather than ignored: a copy meant to go away (`xclip -loops`,
+  An OSC 52 copy or read gets the same checks, and both sides must allow it. A
+  copy, clear, or paste goes to the Thurm app that last showed the pane. If no
+  app has shown it, the request goes to the only app connected. If several are
+  connected and none has shown the pane, the tool asks you to show the pane in
+  one. A phone, or an app without clipboard tools, that shows the pane later
+  does not change which app gets the request. That app answers the request, so
+  the tool learns whether it was done. A refusal on the host or on this Mac
+  makes the tool fail. Listing the types
+  (`xclip -selection clipboard -t TARGETS -o`, `wl-paste --list-types`) fails
+  wherever reads from that host are refused, which happens with
+  `clipboard_read = "never"` or when either `terminal.osc52` turns pastes off.
+  Pastes carry text or a PNG image, so an agent's image paste works. A
+  screenshot copied as TIFF is converted when it is at most 256 MiB and 64
+  megapixels. Each paste is at most 32 MiB. At most 128 MiB can be on its way
+  through the host's daemon, or queued there for a program or app that has not
+  read it yet. A paste or copy over that limit is refused, and you can try
+  again. A clear (`xsel -b --clear`, `wl-copy --clear`) empties the clipboard
+  and leaves no type. The tools refuse options they cannot honour here instead
+  of ignoring them. These options are a copy that expires (`xclip -loops`,
   `-wait`, `-sensitive`, `xsel --selectionTimeout`, `wl-copy --paste-once`),
   `xsel --append`, `--follow` and `--exchange`, another X server
-  (`xclip -display`, `xsel --display`), and a pasteboard or format
-  other than the general one and text (`pbcopy -pboard find`,
-  `pbpaste -Prefer rtf`). `thurm clip copy`, `thurm clip paste [--type image/png]` and
-  `thurm clip clear` do the same on any host; on this Mac's own panes only
+  (`xclip -display`, `xsel --display`), and a pasteboard or format other than
+  the general one and text (`pbcopy -pboard find`, `pbpaste -Prefer rtf`).
+  `thurm clip copy`, `thurm clip paste [--type image/png]` and
+  `thurm clip clear` do the same on any host. On this Mac's own panes, only
   this Mac's `terminal.osc52` applies.
 
 ## Files
 
-Drop files on a remote pane, or copy them in Finder and pick **Send Copied Files to
-devbox…** in the pane's context menu, and they go to the host. A pasted screenshot or an image dragged out of a browser goes as
-`image-….png`. A toast shows the progress, with **Cancel**. Files dropped while
-others are on their way wait for them, so paths are typed in the order you
-dropped them. Once every file has
-arrived, the host's daemon types their paths into the pane, quoted and separated
-by spaces, as a paste, so an agent at its prompt gets them as one paste. If a
-file fails or you cancel before every file has arrived, nothing is typed and
-nothing is kept. Dropped and copied files are sent once you confirm them in the
-dialog that names them; a pasted screenshot or a dragged image, which is no file
-of this Mac's, is sent without asking. Pasting pastes text whenever there is some, even when the app that
-copied it put a file beside it: Finder's copies carry their names as text, so
-pasting them pastes the names. Folders are
-refused; drop the files in them instead.
+To send files to the host, drop them on a remote pane, or copy them in Finder
+and pick **Send Copied Files to devbox…** in the pane's context menu. A pasted
+screenshot or an image dragged out of a browser is sent as `image-….png`. A
+toast shows the progress, with **Cancel**. Files you drop while others are still
+on their way wait for them, so the daemon types the paths in the order you
+dropped the files. Once every file has arrived, the host's daemon types their
+paths into the pane, quoted and separated by spaces, as a paste. An agent at its
+prompt gets them as one paste. If a file fails, or you cancel before every file
+has arrived, the daemon types nothing and keeps nothing. Thurm sends dropped and
+copied files after you confirm them in a dialog that names them. A pasted
+screenshot or a dragged image is not a file on this Mac, so Thurm sends it
+without asking. When the clipboard has text, pasting pastes the text, even when
+the app that copied it also put a file on the clipboard. Finder's copies carry
+the file names as text, so pasting them pastes the names. Thurm refuses folders.
+Drop the files in them instead.
 
-Uploads are kept on the host, readable by you only, in Thurm's state directory
-(`$XDG_STATE_HOME/thurm`, usually `~/.local/state/thurm`; `~/Library/Application
-Support/Thurm` on a Mac): `drops/<pane>/<batch>/<name>`. Names keep their last path component without control
-characters, at most 255 bytes, numbered (`name-2.txt`) when two in a batch are
-the same. Limits:
+The host keeps uploads, readable only by you, in Thurm's state directory, under
+`drops/<pane>/<batch>/<name>`. The state directory is `$XDG_STATE_HOME/thurm`,
+usually `~/.local/state/thurm`, and `~/Library/Application Support/Thurm` on a
+Mac. A file's name is its last path component with control characters removed,
+at most 255 bytes. When two names in a batch are the same, Thurm numbers them
+(`name-2.txt`). Limits:
 
 | | |
 |---|---|
@@ -589,22 +611,23 @@ the same. Limits:
 | Files in one drop | 256 |
 | Files on their way to one pane | 64 |
 | Drops not complete yet | 8 per app, 32 in all, and 512 files in them, sent or not |
-| Space left free on the host's disk | 1 GiB, and room for 10 000 more files: the oldest finished drops give way for the space, and an upload that still does not fit is refused |
-| Kept | 24 hours from when a drop was complete (one never complete: from its last write), 8 GiB and 1024 drops in all, drops on their way included (every file and folder counts as 4 KiB at least, an empty one too): the oldest finished drops go first, and a file that still does not fit is refused |
+| Space left free on the host's disk | 1 GiB, and room for 10 000 more files. The oldest finished drops are deleted to make room, and an upload that still does not fit is refused |
+| Kept | 24 hours after a drop completes, or after its last write if it never completes. 8 GiB and 1024 drops in all, including drops still on their way. Every file and folder counts as at least 4 KiB, an empty one too. The oldest finished drops are deleted first, and a file that still does not fit is refused |
 
-The other way, ⌘⌥-click a path in a remote pane, or right-click it and pick
-**Quick Look**, to preview the host's file here (the toast shows it coming, with
-**Cancel**): relative paths use the pane's directory when you clicked, `~` is your
-home on the host. A `file://` link offers **Quick Look**
-and **Download** (to `~/Downloads`, with progress and **Cancel**) beside **Copy
-Path**. Previewed files are kept in the app's caches folder and fetched again
-only when they changed on the host. Kept previews and those downloading share
-256 MiB: a preview that does not fit beside the others stops with a message. Only regular files are sent, at most
-four at a time from one pane. A file that changes between the request and the
-end of sending fails instead of arriving mixed; try again.
+To preview a host's file on this Mac, ⌘⌥-click a path in a remote pane, or
+right-click it and pick **Quick Look**. A toast shows the file coming, with
+**Cancel**. Relative paths start from the pane's directory at the time you
+clicked, and `~` is your home on the host. A `file://` link offers **Quick Look**
+and **Download** beside **Copy Path**. **Download** saves to `~/Downloads`, with
+progress and **Cancel**. The app keeps previewed files in its caches folder and
+fetches them again only when they change on the host. Kept previews and previews
+still downloading share 256 MiB. A preview that does not fit beside the others
+stops with a message. Thurm sends only regular files, at most four at a time
+from one pane. If a file changes between the request and the end of sending, the
+transfer fails instead of delivering a mix of old and new content. Try again.
 
-A host running an older Thurm keeps the earlier behavior: a pasted or dropped
-image is written to a private file on the host and its path pasted; other files
+A host running an older Thurm keeps the earlier behavior. The host writes a
+pasted or dropped image to a private file and Thurm pastes its path. Other files
 insert their paths on this Mac.
 
 ### Copying files
@@ -622,83 +645,88 @@ thurm cp --force build.tar devbox:/srv/build.tar
 ```
 
 On the host, `~` and relative paths are under your home directory there, and
-`devbox:` alone is that directory. The folder a file goes into must exist. A
-file that is already at the destination is kept and the copy fails; `--force`
-replaces it, and only a regular file is replaced, never a folder or a link. A
-file is written beside its place and moved there once it is whole, so a copy
-that fails or that you stop with Ctrl-C leaves nothing behind. A file copied to
-a host keeps its permission bits. One copied from a host is readable by everyone
-(`0644`), or keeps the bits of the file it replaced.
+`devbox:` alone is that directory. The folder a file goes into must exist. If a
+file already exists at the destination, Thurm keeps it and the copy fails.
+`--force` replaces it. Thurm replaces only a regular file, never a folder or a
+link. Thurm writes each file next to its destination and moves it into place
+once it is complete. A copy that fails, or that you stop with Ctrl-C, leaves
+nothing behind. A file copied to a host keeps its permission bits. A file
+copied from a host is readable by everyone (`0644`), or keeps the bits of the
+file it replaced.
 
-Only regular files are copied, each at most 4 GiB, and one side of every copy is
-this Mac: to copy between two hosts, copy to this Mac first. A name before a
+Thurm copies only regular files, each at most 4 GiB. One side of every copy is
+this Mac. To copy between two hosts, copy to this Mac first. A name before a
 colon that is not one of your hosts is an error unless a file of that name
-exists here; write `./name:with-colon` for such a file. With `--json`, the files
-copied are printed as `[{from, to, bytes}]`, `to` being where each file landed. Thurm must be connected to the
-host, and the host needs a Thurm daemon of this version or later.
+exists here. For such a file, write `./name:with-colon`. With `--json`, the
+command prints the copied files as `[{from, to, bytes}]`, where `to` is where
+each file landed. Thurm must be connected to the host, and the host needs a
+Thurm daemon of this version or later.
 
 ## Ports
 
 A dev server on the host prints `http://localhost:5173`. That is the host's
-port 5173, not the Mac's. ⌘-click the link and Thurm opens the host's port on
-this Mac first: it listens on port 5173 of this Mac's loopback, `127.0.0.1` and
-`[::1]` both, so `localhost` reaches it whichever address the browser tries
-(another free port when 5173 is taken on either, kept for next time), carries
-each connection to the host's daemon, which connects to
-port 5173 on the host's own loopback, and opens the link pointed at it. The
-first time, a toast on that pane says where it went (`devbox:5173 →
-localhost:5173`), with **Copy Link**; an alert does when the pane is gone by then,
-or when there was none (Forward Port… with no window open). Links to `localhost`, `127.0.0.1`, `[::1]` and `0.0.0.0` are
-forwarded. The host's daemon connects to `127.0.0.1`, then `[::1]`; a link to
-`127.0.0.1` or `[::1]` reaches that address only, through a forward of its own,
-so two programs on the same port, one per address, each open as linked (a
-daemon older than this build tries both for those too). Set `forward_links = false` in the host's `[[remote]]` (or turn off
-**Open localhost links through a forward** in its details) to open them on the
-Mac instead.
+port 5173, not the Mac's. When you ⌘-click the link, Thurm first opens the
+host's port on this Mac. It listens on port 5173 of this Mac's loopback, on
+`127.0.0.1` and `[::1]` both, so `localhost` reaches it whichever address the
+browser tries. When 5173 is taken on either address, Thurm uses another free
+port and keeps it for next time. Thurm carries each connection to the host's
+daemon, which connects to port 5173 on the host's own loopback. Then Thurm opens
+the link, pointed at the forwarded port. The first time, a toast on that pane
+says where the port went (`devbox:5173 → localhost:5173`), with **Copy Link**.
+An alert says it instead when the pane is gone by then, or when there was no
+pane, as with Forward Port… and no window open. Thurm forwards links to
+`localhost`, `127.0.0.1`, `[::1]` and `0.0.0.0`. The host's daemon connects to
+`127.0.0.1`, then `[::1]`. A link to `127.0.0.1` or `[::1]` reaches only that
+address, through a forward of its own. Two programs on the same port, one per
+address, each open as linked. A daemon older than this build tries both
+addresses for those links too. To open these links on the Mac instead, set
+`forward_links = false` in the host's `[[remote]]`, or turn off
+**Open localhost links through a forward** in the host's details.
 
 Other ways to open one:
 
 - **Shell › Forward Port…** (⌘⇧P, **Forward Port…**) lists the ports the
-  focused host's panes listen on, and takes a port number or a link. With a
-  pane of this Mac focused and more than one host connected, it asks which host
-  first.
+  focused host's panes listen on, and takes a port number or a link. When a
+  pane of this Mac has focus and more than one host is connected, it first asks
+  which host.
 - **Shell › Processes & Ports…**: double-click a remote row with a port.
-- `thurm remote forward devbox 5173` from a terminal, until Ctrl-C.
-  `--local PORT` picks the port on the Mac (an error if the port is forwarded to
-  another one already), `--no-open` only prints the URL, and `--json` prints
+- `thurm remote forward devbox 5173` from a terminal, until you press Ctrl-C.
+  `--local PORT` picks the port on the Mac. It is an error if that port already
+  forwards to another port. `--no-open` only prints the URL, and `--json` prints
   `{host, remote_port, local_port, url}` without opening it.
-  `thurm remote ports devbox` lists what listens there.
-- A [plugin](/plugins/#plugins) you installed, with `thurm.forward.open` when it
-  hears a port start listening: the
+  `thurm remote ports devbox` lists what listens on the host.
+- A [plugin](/plugins/#plugins) you installed, which calls `thurm.forward.open`
+  when it sees a port start listening. The
   [`dev-server`](https://github.com/nklmilojevic/thurm/tree/main/examples/plugins/dev-server)
-  example opens a dev server's port as it starts.
+  example opens a dev server's port as the server starts.
 
-Nothing is forwarded until you or a plugin you installed does one of these: a
-port that merely opens on the host stays there, and a host that is turned off
-gets no forwards. The host's
-details in **Thurm › Remotes…** list its forwards, with **Open** (the link it
-was opened for), **Copy Link** and **Close**, and the number of connections a
-forward carries while it carries any; ⌘⇧P has **Copy Forward Link** and
-**Close Forward** for each too. Each checks first that the forward is still open
-on the same port: one that has closed meanwhile is neither opened nor copied (its
-port may be another program's by then). Closing a forward also ends the connections it
-carries. A forward also closes when the host is removed or turned off, and when
-the port has been gone from every pane of the host for 30 seconds with no
-connection open (while part of a host's processes can't be read, or the host is
-disconnected, that clock doesn't run). A forward to a port no pane listed (a
-container, a system service) stays until you close it. One forward carries at
-most 64 connections at a time.
+Thurm forwards nothing until you, or a plugin you installed, do one of these. A
+port that only opens on the host stays on the host, and a host that is turned
+off gets no forwards. The host's details in **Thurm › Remotes…** list its
+forwards, with **Open**, **Copy Link**, and **Close**. **Open** opens the link
+the forward was opened for. Each forward shows the number of connections it
+carries while it carries any. ⌘⇧P also has **Copy Forward Link** and
+**Close Forward** for each forward. Each of these actions first checks that the
+forward is still open on the same port. Thurm neither opens nor copies a forward
+that has closed in the meantime, because another program may own its port by
+then. Closing a forward also ends the connections it carries. A forward also
+closes when the host is removed or turned off. It also closes when the port has
+been gone from every pane of the host for 30 seconds with no connection open.
+That timer does not run while Thurm can't read some of the host's processes, or
+while the host is disconnected. A forward to a port that no pane listed, such as
+a container or a system service, stays until you close it. One forward carries
+at most 64 connections at a time.
 
-`thurm remote forwards` lists the app's forwards from a terminal, `thurm remote
-forwards devbox` those of one host: the host, its port, the port on this Mac,
-the connections it carries now and its link. The numbers are the app's, a moment
-old at most; a `-` stands for an app that does not count them. Forwards of
-`thurm remote forward` belong to that command, not to the app, and are not
-listed. `--json` prints `[{id, host, remote_port, local_port, url,
-connections}]`.
+`thurm remote forwards` lists the app's forwards from a terminal, and
+`thurm remote forwards devbox` lists those of one host. Each row shows the host,
+its port, the port on this Mac, the connections the forward carries now, and its
+link. The numbers come from the app and are at most a moment old. A `-` means
+the app does not count connections. Forwards that `thurm remote forward` opens
+belong to that command, not to the app, and the list leaves them out. `--json`
+prints `[{id, host, remote_port, local_port, url, connections}]`.
 
-The host needs a Thurm daemon of this version or later; an older one is
-reported when you open the link.
+The host needs a Thurm daemon of this version or later. Thurm reports an older
+one when you open the link.
 
 ## The CLI
 
@@ -712,18 +740,18 @@ thurm --remote devbox wait --pane 3 --agent-done --timeout 600
 thurm --remote devbox launch claude
 ```
 
-Pane IDs are the host's, so pass `--pane` (the current pane is a pane of this
-Mac). When the app is not connected to the host, the command fails with, for
+Pane IDs are the host's, so pass `--pane`. The current pane is a pane on this
+Mac. When the app is not connected to the host, the command fails with, for
 example, `devbox is not connected in Thurm (state: reconnecting)`. The CLI
 never opens an ssh connection of its own for this.
 
 ## Hand off a repository
 
-Give a local repository to an agent on a remote host. Your code goes over
-through git; nothing else from the Mac does.
+Give a local repository to an agent on a remote host. Your code goes to the
+host through git. Nothing else from the Mac goes there.
 
 From a tab in the repository, press ⌘⇧P and choose **Hand Off to devbox…**,
-then an agent preset (or a shell). From a terminal:
+then an agent preset or a shell. From a terminal:
 
 ```sh
 thurm handoff --remote devbox --preset claude
@@ -731,9 +759,9 @@ thurm handoff --remote devbox --preset claude
 
 Thurm then:
 
-1. Takes a snapshot: `HEAD`, or with uncommitted changes (untracked files
-   included, ignored files not), a WIP commit on top of it. Your working tree,
-   index, and stash stay as they are.
+1. Takes a snapshot: `HEAD`, or a WIP commit on top of it when there are
+   uncommitted changes. The WIP commit includes untracked files but not ignored
+   files. Your working tree, index, and stash stay as they are.
 2. Pushes it over ssh to a bare mirror of the repository on the host
    (`~/.local/share/thurm/mirrors`), as `agent/<name>`.
 3. Checks it out in its own worktree (`~/.local/share/thurm/worktrees`).
@@ -747,74 +775,76 @@ Several handoffs of one repository can run at once, each on its own branch.
 input, Thurm fetches `agent/<name>` into
 `refs/remotes/thurm-devbox/agent/<name>`. **Fetch Handoff Result** (⌘⇧P) and
 `thurm handoff --fetch ID` fetch on demand. Thurm never merges, checks out, or
-rebases anything in your repository; review and merge the branch yourself, and
-push from the Mac. The remote host cannot push anywhere: it has no access to
-your keys.
+rebases anything in your repository. Review and merge the branch yourself, and
+push from the Mac. The remote host cannot push anywhere, because it has no
+access to your keys.
 
-Gitignored files (`.env`, `node_modules`, local config) are not copied. Set up
-what the agent needs on the host.
+Thurm does not copy gitignored files, such as `.env`, `node_modules`, or local
+config. Set up what the agent needs on the host.
 
 **Cleaning up.** Closing a handoff tab offers to remove its worktree. Thurm
-fetches first; if the worktree has uncommitted changes or commits not fetched
-yet, it asks before deleting them. The branch on the host is deleted when your
-default branch already contains it, and kept otherwise. Your local
-remote-tracking ref stays. A tab closed while the host is offline is cleaned up
-when it is back. `thurm handoff --list` and `thurm handoff --cleanup ID` do the
+fetches first. If the worktree has uncommitted changes or commits that are not
+fetched yet, Thurm asks before deleting them. Thurm deletes the branch on the
+host when your default branch already contains it, and keeps it otherwise. Your
+local remote-tracking ref stays. When you close a tab while the host is
+offline, Thurm cleans it up when the host is back. `thurm handoff --list` and `thurm handoff --cleanup ID` do the
 same from a terminal.
 
 ## Security
 
-Remote hosts are assumed to be yours and single-user. Even so, they cannot
-reach the Mac's disk, clipboard, or credentials without you doing something:
+Thurm assumes that remote hosts are yours and have a single user. Even so, a
+host cannot reach the Mac's disk, clipboard, or credentials unless you act:
 
 - **Clipboard reads (OSC 52 and clipboard tools).** A remote pane's read
-  follows the host's `clipboard_read`: with `ask` (the default) every OSC 52
+  follows the host's `clipboard_read`. With `ask`, the default, every OSC 52
   read and every paste asks "devbox wants to read your clipboard — Allow Once /
-  Always for devbox / Deny" (one question per host at a time: another read
-  meanwhile is refused, and a question left unanswered closes after 25
-  seconds as Deny: an answer given later, as to one another window kept
-  covered, is a Deny too, and saves nothing, and from then on that host may
-  ask again); with `always` they go ahead without asking
-  ("Always" writes that to the host's `[[remote]]`); with `never` they are
-  refused. Listing the clipboard's types (`xclip -selection clipboard -t TARGETS -o`,
-  `wl-paste --list-types`) never asks: it says whether there is text or an
-  image, not what, and is refused wherever reads are. Your `terminal.osc52`
-  setting caps every host, and the host's own `terminal.osc52` can only be
-  stricter.
-- **Clipboard tools' requests** come only from programs on the host itself
-  (a phone or tailnet caller sending them is refused), and go to the Thurm app
-  that last showed the pane; this Mac's own daemon asks only the Thurm app.
-- **Clipboard writes** (a copy, or a clipboard tool's clear) follow your
-  `terminal.osc52` setting, and the host's.
-- **Links.** ⌘-click opens `http` and `https` links from remote panes (a link
-  to the host's `localhost` through a forward, see [Ports](#ports)), asks for
-  other schemes, and never opens `file://` links (they are paths on the host):
-  it offers to copy the path, preview the file, or download it instead.
+  Always for devbox / Deny". Thurm asks one question per host at a time and
+  refuses another read from that host while the question is open. A question
+  left unanswered closes after 25 seconds as Deny. An answer given later, for
+  example to a question in a window that stayed covered, is also a Deny and
+  saves nothing. From then on, that host may ask again. With `always`, reads go
+  ahead without asking. "Always" writes that value to the host's `[[remote]]`.
+  With `never`, Thurm refuses them. Listing the clipboard's types
+  (`xclip -selection clipboard -t TARGETS -o`, `wl-paste --list-types`) never
+  asks. It reveals whether there is text or an image, not the content, and it
+  is refused wherever reads are. Your `terminal.osc52` setting caps every host,
+  and the host's own `terminal.osc52` can only be stricter.
+- **Clipboard tools' requests** come only from programs on the host itself.
+  The daemon refuses them from a phone or a tailnet caller. They go to the
+  Thurm app that last showed the pane. This Mac's own daemon asks only the
+  Thurm app.
+- **Clipboard writes**, meaning a copy or a clipboard tool's clear, follow your
+  `terminal.osc52` setting and the host's.
+- **Links.** ⌘-click opens `http` and `https` links from remote panes. A link
+  to the host's `localhost` opens through a forward, as described in
+  [Ports](#ports). For other schemes, ⌘-click asks first. It never opens
+  `file://` links, because they are paths on the host. Instead, it offers to
+  copy the path, preview the file, or download it.
 - **ssh.** Agent forwarding, X11 forwarding, and remote and dynamic forwards
   are always off. The only forward is the local socket for the daemon.
-- **Ports.** The Mac only ever connects out to the host: a forward is a
-  connection through the daemon's socket, and the host never reaches a port of
-  the Mac. Forwards open only when you ask for one, and closing one ends its
+- **Ports.** The Mac only connects out to the host. A forward is a connection
+  through the daemon's socket, and the host never reaches a port on the Mac. A
+  forward opens only when you ask for one, and closing it ends its
   connections. A forward listens on loopback only (`127.0.0.1` and `[::1]`), so
-  other machines can't use it, but loopback has no notion of users: any program on this Mac, run by
-  any account logged in to it, can connect to an open forward and reach the
-  host's port as you, the same as with `ssh -L`. On a Mac other people use, keep
-  forwards to services that trust their loopback (no password of their own)
-  closed when you don't need them.
+  other machines can't use it. Loopback does not separate users, though. Any
+  program on this Mac, run by any account logged in to it, can connect to an
+  open forward and reach the host's port as you, the same as with `ssh -L`. On
+  a Mac that other people use, close forwards to services that trust their
+  loopback and have no password of their own when you don't need them.
 - **Forwarded sites in the browser.** A forwarded link opens at `localhost` or
   `127.0.0.1` on this Mac, so the browser treats the site as one of this Mac's
-  loopback sites. Browsers don't keep cookies apart by port: cookies set for
-  `localhost` (by a local dev server, or another host's forward) are sent to the
-  forwarded site, which runs on the host, and cookies it sets reach those
-  sites. This is how any port forward behaves; a host you would not give those
-  cookies to should keep `forward_links = false`, and its links then open on the
-  Mac as they are.
-- **Files.** Only files you paste, drop, or send with **Send Copied Files** go to the
-  host, and only the files you preview or download come back. A download into
-  `~/Downloads` is written in a private folder of its own there, then moved in
-  under a free name (`report 2.pdf` beside an existing `report.pdf`) by a rename
-  that never replaces a file: nothing already in `~/Downloads` is written into,
-  moved or deleted.
+  loopback sites. Browsers don't separate cookies by port. Cookies set for
+  `localhost`, by a local dev server or another host's forward, are sent to the
+  forwarded site, which runs on the host. Cookies that the forwarded site sets
+  reach those sites too. Every port forward behaves this way. For a host you
+  would not give those cookies to, keep `forward_links = false`. Its links then
+  open on the Mac unchanged.
+- **Files.** Only files you paste, drop, or send with **Send Copied Files** go
+  to the host, and only the files you preview or download come back. Thurm
+  writes a download into a private folder of its own inside `~/Downloads`, then
+  moves it in under a free name, such as `report 2.pdf` beside an existing
+  `report.pdf`. The move is a rename that never replaces a file. Thurm never
+  writes into, moves, or deletes anything already in `~/Downloads`.
 - **Over Tailscale.** The host admits this Mac by its Tailscale identity. On
   this Mac, the tunnel's socket and Thurm's dial socket (next to the daemon's)
   are yours alone, and the dial socket reaches tailnet devices only.
@@ -823,9 +853,9 @@ reach the Mac's disk, clipboard, or credentials without you doing something:
 
 | State | What to do |
 | --- | --- |
-| needs attention | ssh needs you: read the message (host key, authentication, forwarding). Fix it, then **Retry**. Over Tailscale: the host refused this Mac (the message names the setting), or neither Thurm's device nor the Tailscale app is on |
+| needs attention | ssh needs you. Read the message about the host key, authentication, or forwarding, fix the problem, then click **Retry**. Over Tailscale, either the host refused this Mac, and the message names the setting, or neither Thurm's device nor the Tailscale app is on |
 | not installed | **Fix** next to Thurm in Thurm › Remotes…, or `thurm remote install NAME` |
-| upgrade needed | The host runs another protocol version. Install this build; its daemon is replaced in place and its panes keep running (daemons too old for that are restarted after you confirm) |
-| reconnecting | The host is unreachable; Thurm retries on its own |
+| upgrade needed | The host runs another protocol version. Install this build. Thurm replaces the host's daemon in place, and its panes keep running. Thurm restarts a daemon too old for that after you confirm |
+| reconnecting | The host is unreachable. Thurm retries on its own |
 
 The tunnel's local end is `~/Library/Caches/Thurm/remote/NAME.sock`.

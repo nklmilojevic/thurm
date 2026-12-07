@@ -41,16 +41,16 @@ thurm daemon install-systemd
 ```
 
 This writes `~/.config/systemd/user/thurmd.service`, enables it for your next
-login, and starts it now if no daemon answers. The unit is not restarted when
-it stops: `thurm daemon stop` stays stopped until the next login. Remove it with
-`thurm daemon uninstall-systemd`, which leaves the running daemon's sessions
-alone.
+login, and starts it now if no daemon answers. systemd does not restart the unit
+when it stops. After `thurm daemon stop`, the daemon stays stopped until the next
+login. Remove the unit with `thurm daemon uninstall-systemd`. It leaves the
+running daemon's sessions alone.
 
 ## Keep it running after you log out
 
 By default, systemd ends your user services when your last session on the host
-ends, which takes the daemon and its panes with it. Enable lingering so the
-daemon outlives your logins:
+ends. That stops the daemon and closes its panes. Enable lingering so the daemon
+outlives your logins:
 
 ```sh
 sudo loginctl enable-linger "$USER"
@@ -62,8 +62,8 @@ checks the same for a host you have added.
 ## Push notifications
 
 Agent notices reach your phone through a push relay. Set its address and
-registration code on the host, then pair the phone again so the code carries
-them:
+registration code on the host, then pair the phone again so the pairing code
+carries them:
 
 ```sh
 thurm set push.relay https://push.example.net
@@ -75,7 +75,7 @@ turn notifications off.
 
 ## Pair the iPhone
 
-There are two ways, and the phone can use either or both.
+You can pair the phone in two ways, and it can use either or both.
 
 **Over Tailscale, from the host.** When the host is on your tailnet and serves
 over Tailscale (see [Remote](/remote/#serve-over-tailscale)), run:
@@ -86,20 +86,20 @@ thurm pair
 
 It prints a QR code and the same link as text. Scan the code in the Thurm app
 with **+**. The phone connects over Tailscale alone, with no ssh fallback. A
-self-hosted Tailscale-compatible control server works too; it is covered on the
-[Remote](/remote/) page.
+self-hosted Tailscale-compatible control server also works. The
+[Remote](/remote/) page covers it.
 
-**Over ssh, through a Mac.** A host without Thurm's tools can still be paired from
-the Mac: in **Thurm › Remotes… › Pair iPhone…**, the device key the phone shows is
-added to the host's `authorized_keys` with **Add Device Key**. A key added this
-way carries the `restrict` option, which blocks terminals, so the phone can
-reach the host but cannot open a shell there. For a host the phone should open
+**Over ssh, through a Mac.** You can pair a host without Thurm's tools from the
+Mac. In **Thurm › Remotes… › Pair iPhone…**, **Add Device Key** adds the device
+key the phone shows to the host's `authorized_keys`. A key added this way carries
+the `restrict` option, which blocks terminals. The phone can reach the host but
+cannot open a shell there. For a host the phone should open
 shells on, add the key yourself without `restrict`, or use the Tailscale route.
 
 ## WireGuard listener
 
-`thurmd` can accept inbound userspace WireGuard peers directly without root or a
-kernel WireGuard interface using `[wireguard.listen]`:
+`thurmd` can accept inbound userspace WireGuard peers directly, without root or a
+kernel WireGuard interface. Configure it with `[wireguard.listen]`:
 
 ```toml
 [wireguard.listen]
@@ -116,15 +116,15 @@ public_key = "BASE64_PEER_PUBLIC_KEY"
 allowed_ips = ["10.0.10.2/32"]
 ```
 
-Only allowlisted `[[wireguard.listen.peers]]` (up to 64 peers) with verified
-Noise peer identity are admitted to the in-tunnel TCP listener on `port`. Client
-profiles can connect to it from macOS or iOS using
+The in-tunnel TCP listener admits only peers listed in
+`[[wireguard.listen.peers]]`, up to 64, whose Noise peer identity it has verified.
+It listens on `port`. Client profiles on macOS or iOS connect to it with
 [`[wireguard.<name>]`](/remote/#wireguard).
 
 ## Web Cockpit and share links
 
-Enable the embedded Tailscale node and the browser cockpit on a Linux server
-with:
+To turn on the embedded Tailscale node and the Web Cockpit on a Linux server,
+run:
 
 ```sh
 thurm tailscale on
@@ -132,8 +132,8 @@ thurm set tailscale.enabled true
 thurm set tailscale.web true
 ```
 
-Once HTTPS is ready, any device on your tailnet authorized by Tailscale can open
-the full [Web Cockpit](/remote/#in-a-browser), and you can create scoped
+Once HTTPS is ready, any device that Tailscale authorizes on your tailnet can
+open the full [Web Cockpit](/remote/#in-a-browser). You can also create scoped
 [ephemeral share links](/remote/#ephemeral-share-links) with `thurm share`.
 
 ## Troubleshooting

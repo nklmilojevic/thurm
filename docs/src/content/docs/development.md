@@ -21,10 +21,10 @@ sidebar:
 | `crates/thurm-lua/` | Embedded Lua plugin runtime, script runner, and Lua type definitions |
 | `crates/thurm-nvim/` | `thurm-nvim` multigrid Neovim integration |
 | `crates/thurm-remote/` | Remote installer, doctor, handoffs, worktree tasks, and file transfers |
-| `crates/thurm-ssh/` | Pure-Rust SSH client (`russh`) for `mode = "direct"` hosts |
-| `crates/thurm-mosh/` | Pure-Rust Mosh client (SSP / AES-128-OCB) for `mode = "direct"` hosts |
-| `crates/thurm-direct/` | Unified direct SSH/Mosh engine |
-| `crates/thurm-wg/` | Userspace WireGuard client & server (`boringtun` + `smoltcp`) |
+| `crates/thurm-ssh/` | Pure-Rust SSH client, built on `russh`, for `mode = "direct"` hosts |
+| `crates/thurm-mosh/` | Pure-Rust Mosh client with SSP / AES-128-OCB, for `mode = "direct"` hosts |
+| `crates/thurm-direct/` | Shared engine for direct SSH and Mosh |
+| `crates/thurm-wg/` | Userspace WireGuard client and server, built on `boringtun` and `smoltcp` |
 | `crates/thurm-tailnet-client/` | Rust client for `thurm-tailnet` |
 | `crates/thurm-web/` | WebAssembly terminal core used by `web/` |
 | `shell-integration/` | zsh, bash, and fish integration |
@@ -38,8 +38,8 @@ for app builds, rendering, signing, notarization, and release setup.
 
 ## Project checks
 
-Run from the repository root (inside `nix develop` or with the toolchain from
-`rust-toolchain.toml`):
+Run these commands from the repository root, inside `nix develop` or with the
+toolchain from `rust-toolchain.toml`:
 
 ```sh
 # Rust workspace tests and lints (including iOS mobile and wasm32 targets)
@@ -63,9 +63,9 @@ uv run --no-project python -m unittest discover -s macos/release -v
 (cd docs && bun install --frozen-lockfile && bun run build)
 ```
 
-CI runs Rust checks on macOS and Linux (`musl`), Go checks on `tailnet/`, Web
-WASM + Playwright tests on `web/`, release script checks, and the documentation
-build. Build the macOS app separately with `./macos/build.sh`.
+CI runs Rust checks on macOS and on Linux with `musl`. It also runs Go checks on
+`tailnet/`, WASM and Playwright tests on `web/`, the release script checks, and the
+documentation build. Build the macOS app separately with `./macos/build.sh`.
 
 ## Edit and preview these docs
 
@@ -78,26 +78,26 @@ bun install
 bun run dev
 ```
 
-Open the local address printed by Astro. Before you commit, run
+Open the local address that Astro prints. Before you commit, run
 `bun run build`. The build fails on broken internal links and anchors.
 
 Edit pages in `docs/src/content/docs/`. Each page needs a `title` in its
 frontmatter. Add new pages to `sidebar` in `docs/astro.config.mjs`. Link to other
 pages by their full path, such as `/usage/`. Edit `config.example.toml` to
-change the configuration reference; the page includes that file on each build.
+change the configuration reference. The page includes that file on each build.
 
 ## Publish to GitHub Pages
 
 The repository Pages source must be **GitHub Actions**. The `Pages` workflow
 builds and checks the docs, generates `appcast.xml` from published release
-metadata, and uploads one site artifact. This keeps documentation and app
-updates at the same site. With no published releases, it publishes only the
-docs. If releases exist but feed generation fails, deployment stops.
+metadata, and uploads one site artifact. The docs and the app update feed are then
+on the same site. If there are no published releases, the workflow publishes only
+the docs. If releases exist but the feed fails to generate, deployment stops.
 
-Changes to docs and their build files on `main` publish automatically.
+A change on `main` to the docs or their build files publishes the site.
 The `Release` workflow starts `Pages` after it publishes a build, so each
 release and tip build updates the feed. A night without a tip build deploys
-nothing. Maintainers can start `Pages` manually from
+nothing. Maintainers can also start `Pages` by hand from
 the Actions tab. All deployments share one concurrency group.
 
 The release workflow only publishes release assets. It must not deploy a
