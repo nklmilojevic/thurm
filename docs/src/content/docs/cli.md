@@ -105,6 +105,7 @@ Use `thurm COMMAND --help` for the full argument list.
 | `cp SOURCE... DEST` | Copy files between this machine and a remote host, named `NAME:PATH`; `--force` replaces a file at the destination; see [Copying files](/remote/#copying-files) |
 | `clip copy\|paste\|clear` | Copy standard input to, paste from, or empty the clipboard of the Thurm app showing this pane, also on a remote host; `paste --type image/png`; see [Using remote panes](/remote/#using-remote-panes) |
 | `handoff` | Hand the repository to a remote agent; `--remote NAME`, `--preset`, `--branch agent/NAME`, `--list`, `--fetch ID`, `--cleanup ID` |
+| `mcp` | Run a workspace-scoped Model Context Protocol (MCP) server over stdio or loopback HTTP (`--workspace ID\|NAME`, `--pane ID`, `--allow-all-workspaces`, `--todo-list NAME`, `--http [ADDR]`, `--token-file PATH`) |
 
 `--hold` keeps a pane open after its command exits. Use `--` before a command
 when you need to separate its flags from Thurm flags:
