@@ -13,9 +13,11 @@ The default is `~/.config/thurm/config.toml`. `THURM_CONFIG_DIR` overrides the
 configuration directory. Otherwise, `XDG_CONFIG_HOME` changes the base directory
 to `$XDG_CONFIG_HOME/thurm`. Set these variables before you start the app and CLI.
 
-Create the parent directory if needed. Edit the file, then run `thurm reload`
-or press Cmd+Shift+,. Cmd+, opens the
-configuration file.
+Create the parent directory if needed. Press **Cmd+,** to open **Thurm > Settings…**
+(changes in the Settings window are saved to `settings.toml` beside `config.toml`
+and apply immediately), or use **Help > Open Configuration File** to open
+`config.toml` directly. After editing `config.toml`, run `thurm reload` or
+press **Cmd+Shift+,**.
 
 ## Example
 
@@ -64,19 +66,27 @@ settings override theme colors.
 
 | Section | Controls |
 | --- | --- |
+| `ssh_agent`, `ssh_agent_socket` | Top-level SSH agent selection (`system`, `1password`, `secretive`, `bitwarden`, `yubikey_agent`, `gpg_agent`, `custom`) |
 | `font` | Family, size, ligatures, spacing, fallback fonts, and symbols |
-| `window` | Padding, opacity, blur, initial size, tabs, and pane appearance |
-| `cursor` | Shape, blink, and thickness |
-| `colors` | Theme and individual colors |
-| `terminal` | Shell, scrollback, protocols, selection, and shell integration |
+| `window` | Padding, opacity, blur, initial size, tabs, sidebar, menu bar icon, and pane appearance |
+| `cursor` | Shape, blink, thickness, and animated cursor trail shaders (`shader`, `shader_custom_path`) |
+| `colors` | Theme, linear blending, icon tinting, and individual colors |
+| `terminal` | Shell, scrollback, protocols, selection, URL scheme trust policy, and shell integration |
 | `terminal.env` | Environment variables for shell processes |
-| `session` | Saved sessions, quit behavior, program resume (OSC 7577), and agent resume |
+| `session` | Saved sessions, encrypted scrollback, idle suspend, quit behavior, program resume (OSC 7577), and agent resume |
 | `security` | Secure input and paste confirmation |
 | `notifications` | Agent, command, program, and bell notifications |
-| `agents` | Detection, launch presets, and custom definitions |
-| `ai` | Optional on-device features |
-| `updates` | Update channel, background checks, and automatic downloads |
-| `keybindings` | Key combinations mapped to action names |
+| `agents` | Detection, default view (`terminal` or `chat`), launch presets, custom definitions, and `[agents.policy]` guardrails |
+| `programs` | Known program detection, display names, Neovim split delegation, and custom program definitions |
+| `ai` | Optional AI backends (`apple`, `ollama`, `mlx`, `openai_compatible`) |
+| `plugins` | Enable/disable Lua and program plugins and pass `[plugins.settings]` |
+| `updates` | Update channel, background checks, automatic downloads, and quiet idle relaunch |
+| `quick_terminal` | Global slide-down quick terminal hotkey, placement, and size |
+| `push` | Push relay settings for iOS/iPadOS agent notifications |
+| `tailscale` | Embedded Tailscale node, host listener, headscale `control_url`, and Web Cockpit (`web`) |
+| `wireguard` | Userspace WireGuard profiles (`[wireguard.<name>]`) and daemon listener (`[wireguard.listen]`) |
+| `remote` | `[[remote]]` hosts in `thurmd` or `direct` SSH/Mosh mode |
+| `keybindings` | Single chords, multi-key `>` sequences, and modal keymaps mapped to action names |
 | `commands` | Your own commands, in the command palette and on keys |
 | `on` | Commands the daemon runs when something happens in a pane |
 
@@ -240,6 +250,30 @@ the defaults alone.
 | `bring_all_to_front` | Window > Bring All to Front |
 | `open_config_file` | Help > Open Configuration File |
 
+### Multi-key sequences and modal keymaps
+
+Bindings in `[keybindings]` also support multi-key sequences joined by `>` (up
+to 4 steps) and modal keymaps:
+
+```toml
+[keybindings]
+"ctrl+a>c" = "new_tab"
+"ctrl+a>d" = "split_down"
+"ctrl+a>r" = "mode:resize"
+```
+
+- **Pending-Key HUD**: After the first chord in a sequence (or while inside a
+  mode), Thurm shows an overlay with available next keys and their actions. A
+  pending sequence times out after 1.5 seconds; **Esc** cancels it or exits an
+  active mode.
+- **Modal keymaps**: Bind a key to `mode:<name>` to enter a mode registered by a
+  plugin (`thurm.mode`), or `mode:exit` to leave it. See
+  [Plugins and scripting](/plugins/).
+- **Conflict detection & Shortcut Recorder**: Exact collisions and
+  prefix-shadowing conflicts across Default, Config, and Lua layers are reported
+  when configuration loads and highlighted in **Thurm > Settings… > Keybindings**,
+  where you can record shortcuts visually.
+
 ## Commands
 
 A `[[commands]]` entry adds a command of your own to the command palette, and
@@ -324,17 +358,34 @@ disabled = ["watcher"]
 git-tools = { remote = "origin" }
 ```
 
-## On-device AI
+## AI backends
 
-Set `ai.enabled = true` to enable the optional Apple Intelligence model.
-This needs macOS 26 or later, Apple silicon, and Apple Intelligence enabled in
-System Settings. Model processing stays on the Mac. Thurm skips model use while
-a password prompt is active.
+Set `ai.enabled = true` to enable optional AI features for agent tab titles,
+waiting detection, notification summaries, and command explanations (**Edit >
+Explain Last Command** or `thurm explain`). Thurm skips model use while a
+password prompt is active and redacts configured API keys from prompts.
 
-The `titles`, `status`, `notifications`, and `explain` settings let you disable
-individual features. Use **Edit > Explain Last Command** or `thurm explain` to
-explain the last finished command. Agent status inference applies to agents
-without hooks.
+Choose a backend with `ai.provider`:
+
+- `"apple"` (default): uses the on-device Apple Intelligence model (requires
+  macOS 26 or later, Apple silicon, and Apple Intelligence enabled in System
+  Settings). Processing stays on the Mac.
+- `"ollama"`: local or remote Ollama `/api/chat` API (default `endpoint`:
+  `http://127.0.0.1:11434`).
+- `"mlx"`: local or remote MLX-LM `/v1/chat/completions` API (default `endpoint`:
+  `http://127.0.0.1:8080`).
+- `"openai_compatible"`: any OpenAI-compatible `/v1/chat/completions` endpoint
+  (`endpoint` is required).
+
+For HTTP providers, set `model`, `timeout_secs` (`1..=120`, default `30`), and an
+API key via `api_key_env` (preferred over inline `api_key`). By default,
+`allow_remote_send = false` restricts HTTP providers to loopback addresses;
+sending terminal or agent text to a non-loopback endpoint requires both an
+`https://` URL and `allow_remote_send = true`.
+
+The `titles`, `status`, `notifications`, and `explain` settings let you enable
+or disable individual features. Agent status inference (`status`) applies to
+agents without hooks.
 
 ## Updates
 
@@ -345,6 +396,7 @@ Release builds use these defaults:
 channel = "auto"
 check_automatically = true
 download_automatically = false
+quiet_update_relaunch = false
 ```
 
 `auto` follows the installed build: a Tip build receives Tip updates, and a
@@ -358,6 +410,7 @@ as the next Tip build.
 thurm set updates.channel tip
 thurm set updates.check_automatically true
 thurm set updates.download_automatically true
+thurm set updates.quiet_update_relaunch true
 ```
 
 Thurm checks for updates about once an hour. A background check does not
@@ -365,7 +418,8 @@ open a window. When it finds an update, an **Update available** badge appears
 in the bottom-right corner of each window. Click the badge to read the release
 notes and install. **Thurm > Check for Updates…** shows the result right away.
 
-Automatic downloads install updates when Thurm quits. Use
+Automatic downloads install updates when Thurm quits, or relaunch quietly when
+Thurm is idle in the background if `quiet_update_relaunch = true`. Use
 `thurm set updates.channel auto` to follow the installed build again.
 These settings require a build with an update feed and public signing key.
 They do not enable updates for a local build that has neither.

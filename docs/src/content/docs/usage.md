@@ -2,30 +2,34 @@
 title: Use Thurm
 ---
 
-## Tabs and split panes
+## Tabs, windows, and split panes
 
 Each pane has its own process and terminal state. A tab can contain several
-panes. Thurm has one window; use a new workspace when you need another group
-of tabs.
+panes, and you can open multiple windows or use workspaces to keep groups of
+tabs separate.
 
 | Action | Shortcut |
 | --- | --- |
 | New tab / workspace | Cmd+T / Cmd+N |
-| Close pane / tab | Cmd+W / Cmd+Shift+W |
+| Close pane / tab / undo close | Cmd+W / Cmd+Shift+W / Cmd+Shift+T |
 | Select tab 1 through 8 / last tab | Cmd+1 through Cmd+8 / Cmd+9 |
 | Previous / next tab | Cmd+Shift+[ / Cmd+Shift+] |
 | Back / forward through the tabs visited | Cmd+[ / Cmd+] |
 | Split right / down | Cmd+D / Cmd+Shift+D |
 | Move focus between panes | Cmd+Option+Arrow |
-| Move a pane with the mouse | Cmd+Option+drag inside the pane |
+| Move a pane with the mouse / keyboard | Cmd+Option+drag / Cmd+Control+Shift+Arrow |
 | Move a divider | Cmd+Control+Arrow |
+| Equalize split sizes | Cmd+Control+= |
 | Zoom the current pane | Cmd+Shift+Return |
 | Show / hide floating panes | Cmd+Option+Return |
-| Equalize split sizes | Cmd+Control+= |
+| New browser preview | Cmd+Shift+B |
+| Go to Anything… | Cmd+P |
 | Command palette | Cmd+Shift+P |
 | Insert path | Cmd+Option+P |
-| Workspace switcher | Cmd+Shift+O |
-| Agent switcher | Cmd+Shift+A |
+| Workspace switcher / agent switcher | Cmd+Shift+O / Cmd+Shift+A |
+| New agent task / attention inbox / agent wall | Cmd+Shift+K / Cmd+Shift+I / Cmd+Control+A |
+| Hide or show sidebar / tabs in sidebar | Cmd+B / Cmd+Control+S |
+| Show or hide agent chat / todo / diff inspector | Cmd+Shift+M / Cmd+Option+B / Cmd+Option+G |
 
 Menu items named here (such as **Thurm › Remotes…**) are in the menu bar and in the
 command palette.
@@ -82,8 +86,17 @@ of the history. The mouse's back and forward buttons do the same, also while a
 program uses the mouse; set `window.mouse_navigation_buttons = false` to send them
 to the program instead.
 
-Closing a pane stops its process. Quitting the app keeps processes running by
-default. See [Sessions](/sessions/).
+Closing a pane stops its process, unless closed with undo quarantine: **Shell >
+Undo Close** (**Cmd+Shift+T**, or `thurm close --undoable` / `thurm undo-close`
+on the CLI) restores recently closed panes and tabs while their quarantine TTL
+is active. Quitting the app keeps processes running by default. See
+[Sessions](/sessions/).
+
+Use **Window > Move Tab to New Window** (or drag a tab out of the tab bar or
+sidebar) to tear a tab off into its own window, and **Window > Merge All
+Windows** to combine windows back together. **Window > Mute Tab** silences a
+tab's badges and notifications, and **Window > Mark Tab as Unread** flags a tab
+for follow-up.
 
 ## Insert a path
 
@@ -151,6 +164,11 @@ The View menu changes what the sidebar lists, as do the settings below:
 - **Compact Tabs** (`window.sidebar_compact`). Single-line rows in the sidebar showing only
   the icon and title, hiding the branch or directory line. Long titles fade out at the right
   edge, and hovering a tab still shows its full details.
+- **Usage Limits in Sidebar** (**View > Usage Limits in Sidebar** for **Claude Code**, **Codex**,
+  and **Antigravity**; `window.sidebar_usage_claude`, `window.sidebar_usage_codex`,
+  `window.sidebar_usage_agy`). Shows a compact footer strip of provider quota badges; hover or
+  click a badge to open a details card with per-window quota bars, reset countdowns, and
+  Antigravity model groups without stealing terminal focus.
 
 To keep a tab in sight whatever workspace the sidebar shows, right-click it and choose
 **Pin Tab**, or use **Window > Pin Tab**. Pinned tabs show under **Pinned** at the top of the
@@ -165,20 +183,30 @@ Showing the sidebar restores the filter button, with its setting preserved.
 | Action | Shortcut |
 | --- | --- |
 | Copy / paste / select all | Cmd+C / Cmd+V / Cmd+A |
+| Enter Vim Copy Mode | Cmd+Shift+C |
 | Find text in scrollback | Cmd+F |
 | Find next / previous | Cmd+G / Cmd+Shift+G |
+| Jump to previous / next command block | Cmd+Shift+Up / Cmd+Shift+Down |
+| Copy command output / fold block / pin output | Cmd+Shift+Y / Cmd+Shift+L / Cmd+Option+Y |
+| Send command failure to agent… | Cmd+Shift+E |
 | Clear screen / scrollback | Cmd+K / Cmd+Option+K |
 | Delete to line start / go to line start / end | Cmd+Backspace / Cmd+Left / Cmd+Right |
 | Increase / decrease / reset font size | Cmd++ / Cmd+- / Cmd+0 |
 | Open a URL | Cmd+click |
 | Preview a file | Cmd+Option+click its path, or right-click it and select Quick Look |
-| Open / reload configuration | Cmd+, / Cmd+Shift+, |
+| Open Settings… / reload configuration | Cmd+, / Cmd+Shift+, |
 | Secure Keyboard Entry | Cmd+Option+I |
 | Full screen | Cmd+Control+F |
 | Quit | Cmd+Q |
 
-Change any shortcut in the `[keybindings]` table of the configuration: a key
-combination maps to an action name, or to `none` to remove it. See
+Use **Help > Open Configuration File** to open `config.toml` directly in your
+editor, and **Edit > Explain Last Command** (requires `ai.enabled = true`),
+**Edit > Insert Files…**, or **Edit > Insert Photos…** from the menu bar or
+command palette.
+
+Change any shortcut in the `[keybindings]` table of the configuration or visually
+in **Thurm > Settings… > Keybindings**: a key combination or `>`-separated
+sequence maps to an action name, or to `none` to remove it. See
 [Key bindings](/configuration/#key-bindings) for the action names.
 
 Shell integration adds prompt marks and working directory tracking for zsh,
@@ -244,3 +272,92 @@ paths there are inserted (see [Remote hosts](/remote/#files)).
 Allow notifications in macOS System Settings to receive agent and command
 notifications. By default, command notifications apply to commands that take at
 least 15 seconds and finish in a pane without focus.
+
+## Command blocks and Copy Mode
+
+With shell integration enabled (`OSC 133` / `OSC 633`), Thurm tracks prompt
+and command boundaries as structured command blocks:
+
+- **Sticky command header**: Shows the active or scrolled command at the top of
+  the pane when its output scrolls past the viewport.
+- **Navigate, fold, copy, and pin**: Jump between blocks (**Cmd+Shift+Up** /
+  **Cmd+Shift+Down**), fold or unfold a block's output (**Cmd+Shift+L**), copy a
+  command's output (**Cmd+Shift+Y**), or pin output into a floating card
+  (**Cmd+Option+Y**).
+- **Send Failure to Agent…** (**Cmd+Shift+E**): Sends a failed command's
+  context and output directly to a coding agent.
+
+Press **Cmd+Shift+C** (**Edit > Enter Copy Mode**) to navigate scrollback and
+copy text without touching the mouse:
+
+- **Motion**: `h/j/k/l` or arrow keys, `w/W/b/B/e/E`, `0`/`^`/`$`, `g g` / `G`,
+  `H`/`M`/`L`, `f`/`F`/`t`/`T`/`;`/`,`, and `Ctrl-u`/`Ctrl-d`/`Ctrl-b`/`Ctrl-f`.
+- **Search**: `/` (forward) or `?` (backward) with incremental regex matches,
+  plus `n` / `N` to step through matches.
+- **Select and yank**: `v` (character), `V` (line), or `Ctrl-v` (rectangular
+  block), `o` to swap ends, and `y` or **Return** to yank (or `Y` to yank to
+  end of line). Concealed SGR 8 cells are blanked. Press `q`, **Esc**, or
+  `Ctrl-c` to exit.
+
+## Browser preview
+
+Press **Cmd+Shift+B** (**Shell > New Browser Preview…**) to open an embedded
+`WKWebView` browser surface inside a split, floating card, minimized chip, or
+tab (accepting `http://` and `https://` URLs).
+
+- **Remote dev servers**: Opening `http://localhost:...` from a remote host
+  automatically sets up a local port forward through Thurm.
+- **Console, network, and element picker**: Inspect captured console logs and
+  `fetch`/`XHR` requests from the toolbar popover, or choose **Shell > Pick
+  Browser Element** to select an element on the page and send its selector and
+  details to a terminal or agent.
+- **Automation**: Drive browser surfaces from scripts and agents with
+  `thurm browser` on the CLI or `thurm.browser.*` in Lua plugins.
+
+## Settings, themes, visuals, and diagnostics
+
+- **Native Settings window** (**Cmd+,**, **Thurm > Settings…**): Search all
+  options, inspect whether each setting comes from `Default`, `config.toml`, or
+  `settings.toml`, record shortcuts visually in **Keybindings**, manage
+  WireGuard profiles, and edit `[agents.policy]` rules.
+- **Theme Picker & Live Theme Tweaker**: Use **View > Theme > Browse Themes…**
+  to browse built-in themes, or open the **Theme Tweaker** from **Settings >
+  Appearance** or **Customize Theme** in the Command Palette to edit core and
+  16 ANSI color slots live with undo history and save custom themes.
+- **Visual refinements**: Smooth row-reflow resize (`terminal.smooth_resize`),
+  animated cursor trail shaders (`cursor.shader` presets and custom GLSL via
+  `cursor.shader_custom_path`), copy highlight pulse (`terminal.copy_pulse`),
+  rounded selection highlights (`terminal.selection_corner_radius`), linear
+  glyph blending (`colors.linear_blending`), and edge-color padding extension
+  (`window.padding_extend`, `window.program_header_color`).
+- **Diagnostics Inspector**: Choose **Help > Diagnostics…** to inspect live
+  API & Events, Network, GPU, and Sync telemetry, or **Help > Copy Debug Info**
+  to copy a sanitized diagnostics summary.
+- **Menu bar mode & Dock menu**: Set `window.app_icon_visibility` to
+  `dock_only`, `dock_and_menu_bar`, or `menu_bar_only`. Both the Dock menu and
+  menu bar extra list active agents ordered by urgency (permission prompts,
+  needs input, failed, working, unread/finished) for one-click jumping.
+
+## URL schemes and macOS integrations
+
+- **Custom URL scheme policy**: Clicking custom-scheme links in terminal output
+  is governed by `terminal.custom_url_schemes` (`"ask"`, `"always"`, or
+  `"never"`) and `terminal.trusted_url_schemes`. Dangerous schemes such as
+  `javascript:`, `file:`, and `applescript:` are always blocked; network and
+  remote-shell schemes (`ssh:`, `smb:`, `vnc:`, `rdp:`, etc.) always prompt or
+  deny rather than auto-opening.
+- **`thurm://` URLs**: External apps can open `thurm://open?path=…`,
+  `thurm://split?path=…&direction=right|down`, `thurm://new-workspace?path=…`,
+  `thurm://settings`, and `thurm://workspace/<name>` (unknown parameters are
+  rejected).
+- **Finder Services & Drag-and-Drop**: Enable **New Thurm Tab at Folder** and
+  **New Thurm Window at Folder** under macOS Finder Services, or drop a folder
+  or file onto the Dock icon (or run `open -a Thurm`) to open a shell there.
+- **Shortcuts (App Intents)**: Includes **Open Folder in Thurm**, **Switch
+  Thurm Workspace**, **Connect to Remote Host in Thurm**, **Focus Thurm Pane**,
+  and **Run Thurm Action**.
+- **AppleScript**: Automate `terminal window`, `workspace`, `pane`, and
+  `remote host` objects via `new terminal`, `split pane`, `focus pane`,
+  `send text`, `switch workspace`, and `perform action`.
+- **Continuity Handoff**: Hands off the active pane (`com.thurm.view-pane`)
+  between your Mac and iPhone/iPad.
