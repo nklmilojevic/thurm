@@ -1310,7 +1310,19 @@ impl Daemon {
             run.pane.or_else(|| self.focused_pane())
         };
         match entry.provider {
-            Provider::Config => self.run_command(&run.name, pane).map(|_| Value::Null),
+            Provider::Config => {
+                if caller.remote_ext_ui.load(Ordering::Relaxed)
+                    || caller.mobile_ext_ui.load(Ordering::Relaxed)
+                    || client_is_remote(caller)
+                    || !caller.is_local_peer()
+                {
+                    return Err(format!(
+                        "{:?} is a configured host command and cannot be run remotely",
+                        run.name
+                    ));
+                }
+                self.run_command(&run.name, pane).map(|_| Value::Null)
+            }
             Provider::Client(id) => {
                 let client = self
                     .clients

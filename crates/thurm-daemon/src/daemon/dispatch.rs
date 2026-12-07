@@ -108,6 +108,7 @@ impl Daemon {
             req,
             Request::RunCommand { .. }
                 | Request::SetSetting { .. }
+                | Request::SetTheme { .. }
                 | Request::ReloadConfig
                 | Request::Shutdown { .. }
                 | Request::RevokePhone { .. }

@@ -315,3 +315,73 @@ fn wireguard_listen_authorized_unauthorized_streams_and_reload() {
     drop(rpc4);
     tunnel4.shutdown();
 }
+
+#[test]
+fn wireguard_caller_cannot_set_theme_over_wireguard() {
+    let env = Env::new("wg-set-theme");
+    let srv_sk = SecretKey::generate();
+    let srv_pk = srv_sk.public_key();
+    let cli_sk = SecretKey::generate();
+    let cli_pk_b64 = cli_sk.public_key().to_base64();
+
+    let key_path = env.dir.join("wg-server.key");
+    std::fs::write(&key_path, format!("{}\n", secret_b64(&srv_sk))).unwrap();
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let udp_port = free_udp_port();
+    let tcp_port = 7301;
+    let config_toml = format!(
+        r#"[terminal]
+shell = ["/bin/sh"]
+
+[wireguard.listen]
+enabled = true
+listen = "127.0.0.1:{udp_port}"
+address = "10.92.0.1/24"
+port = {tcp_port}
+mtu = 1280
+private_key_file = "{}"
+
+[[wireguard.listen.peers]]
+name = "iphone-test"
+public_key = "{cli_pk_b64}"
+allowed_ips = ["10.92.0.2/32"]
+"#,
+        key_path.display()
+    );
+    std::fs::write(env.dir.join("config/config.toml"), &config_toml).unwrap();
+    let _daemon = env.start();
+
+    let tunnel = connect_tunnel(cli_sk, "10.92.0.2/24", srv_pk, udp_port);
+    let mut rpc = {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match tunnel.dial_tcp(
+                format!("10.92.0.1:{tcp_port}").parse().unwrap(),
+                Duration::from_millis(500),
+            ) {
+                Ok(s) => break s,
+                Err(_) if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(e) => panic!("failed to connect to WG listener: {e}"),
+            }
+        }
+    };
+    rpc.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    wg_hello(&mut rpc);
+
+    let res = send_wg(
+        &mut rpc,
+        2,
+        Request::SetTheme {
+            spec: "dark:catppuccin-mocha".into(),
+        },
+    );
+    assert!(
+        res.is_err(),
+        "WireGuard peer must be denied Request::SetTheme, got: {res:?}"
+    );
+    drop(rpc);
+    tunnel.shutdown();
+}

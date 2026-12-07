@@ -2029,6 +2029,9 @@ fn tailnet_principal_is_denied_privileged_requests_but_allowed_safe_requests() {
                 key: "font.size".into(),
                 value: "14".into(),
             },
+            Request::SetTheme {
+                spec: "dark:catppuccin-mocha".into(),
+            },
             Request::ReloadConfig,
             Request::Shutdown { kill_panes: true },
             Request::RevokePhone {
@@ -11976,6 +11979,9 @@ fn wireguard_principal_denied_all_privileged_requests_and_isolated() {
             key: "font.size".into(),
             value: "14".into(),
         },
+        Request::SetTheme {
+            spec: "dark:catppuccin-mocha".into(),
+        },
         Request::ReloadConfig,
         Request::Shutdown { kill_panes: true },
         Request::RevokePhone {
@@ -12312,5 +12318,80 @@ fn wireguard_handle_wg_client_rejects_ingress_magic() {
     drop(cli_tcp);
     wg_tun.shutdown();
     wg_srv.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wireguard_caller_cannot_run_config_command_via_ext_actions_run() {
+    let dir = std::env::temp_dir().join(format!(
+        "thurm-wg-ext-config-cmd-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let marker = dir.join("executed");
+
+    let mut cfg = Config::default();
+    cfg.commands.push(thurm_config::CommandConfig {
+        name: "host-cmd".into(),
+        exec: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!("touch '{}'", marker.display()),
+        ],
+        key: String::new(),
+    });
+    let daemon = Daemon::new(
+        cfg,
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let (wg_client, _rx) = daemon.add_client();
+    wg_client.ui.store(true, Ordering::Relaxed);
+    wg_client.passive_ui.store(true, Ordering::Relaxed);
+    wg_client.ext.store(true, Ordering::Relaxed);
+    wg_client.remote_ext_ui.store(true, Ordering::Relaxed);
+    *wg_client.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::WireGuard,
+        display: "peer-1".into(),
+        node: Some("wg-pubkey-node".into()),
+        via: Some("wireguard".into()),
+        ..Default::default()
+    });
+
+    let err = daemon
+        .ext_call(
+            &wg_client,
+            thurm_proto::ext::method::ACTIONS_RUN,
+            serde_json::json!({ "name": "host-cmd" }),
+        )
+        .unwrap_err();
+    assert!(err.contains("cannot be run remotely"), "{err}");
+
+    let (ts_mobile, _rx_ts) = daemon.add_client();
+    ts_mobile.mobile.store(true, Ordering::Relaxed);
+    ts_mobile.ext.store(true, Ordering::Relaxed);
+    ts_mobile.mobile_ext_ui.store(true, Ordering::Relaxed);
+    *ts_mobile.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        display: "remote@example.com".into(),
+        ..Default::default()
+    });
+    let ts_err = daemon
+        .ext_call(
+            &ts_mobile,
+            thurm_proto::ext::method::ACTIONS_RUN,
+            serde_json::json!({ "name": "host-cmd" }),
+        )
+        .unwrap_err();
+    assert!(ts_err.contains("cannot be run remotely"), "{ts_err}");
+
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !marker.exists(),
+        "remote WireGuard/Tailscale peers must never execute [[commands]] via ext actions.run ({err}; {ts_err})"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
