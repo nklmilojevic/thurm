@@ -565,7 +565,7 @@ const UNSAFE_CONFIG_PROBE_ENV: &[(&str, &str)] = &[
 /// System and global config files are suppressed during the probe so Apple's Xcode `gitconfig`
 /// (which reports under scope `unknown`) and user-wide configs do not cause false positives.
 pub(crate) fn repo_has_unsafe_filters(dir: &str) -> bool {
-    repo_has_unsafe_filters_with_git(std::ffi::OsStr::new("git"), dir)
+    repo_has_unsafe_filters_with_git(thurm_config::resolved_git().as_os_str(), dir)
 }
 
 fn repo_has_unsafe_filters_with_git(git_bin: &std::ffi::OsStr, dir: &str) -> bool {
@@ -1105,7 +1105,13 @@ fn run_git_bounded(
     args: &[&str],
     max_bytes: usize,
 ) -> Option<(Option<i32>, String, bool)> {
-    run_git_bounded_with_git_and_env(std::ffi::OsStr::new("git"), dir, args, &[], max_bytes)
+    run_git_bounded_with_git_and_env(
+        thurm_config::resolved_git().as_os_str(),
+        dir,
+        args,
+        &[],
+        max_bytes,
+    )
 }
 
 fn run_git_bounded_with_git_and_env(
@@ -1120,6 +1126,7 @@ fn run_git_bounded_with_git_and_env(
     use std::sync::atomic::{AtomicBool, Ordering};
 
     let mut cmd = Command::new(git_bin);
+    thurm_config::configure_command_path(&mut cmd);
     cmd.arg("-C")
         .arg(dir)
         // A repository's config must not make the probe run programs.
@@ -1817,5 +1824,12 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolved_git_and_path_env_are_populated() {
+        let git_bin = thurm_config::resolved_git();
+        assert!(git_bin.file_name().is_some_and(|n| n == "git"));
+        assert!(thurm_config::resolved_path_env().is_some());
     }
 }

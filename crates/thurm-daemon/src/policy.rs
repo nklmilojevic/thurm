@@ -13,7 +13,7 @@
 
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -1483,26 +1483,24 @@ pub fn detect_destructive_command(cmd: &str) -> Option<&'static str> {
 }
 
 fn resolve_git_toplevel_off_lock(cwd: &str) -> Option<String> {
-    let mut child = crate::pty::spawn_locked(
-        Command::new("git")
-            .arg("-C")
-            .arg(cwd)
-            .args([
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.untrackedCache=false",
-                "-c",
-                "core.quotepath=false",
-                "rev-parse",
-                "--show-toplevel",
-            ])
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null()),
-    )
-    .ok()?;
+    let mut cmd = thurm_config::command_with_user_path("git");
+    cmd.arg("-C")
+        .arg(cwd)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "-c",
+            "core.quotepath=false",
+            "rev-parse",
+            "--show-toplevel",
+        ])
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = crate::pty::spawn_locked(&mut cmd).ok()?;
     let stdout = child.stdout.take()?;
     let hit_cap = Arc::new(AtomicBool::new(false));
     let hit_cap_reader = Arc::clone(&hit_cap);
@@ -2209,6 +2207,7 @@ pub fn evaluate_permission_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
 
     #[test]
     fn parses_colon_and_paren_grammars_and_rejects_generic() {
