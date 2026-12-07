@@ -711,6 +711,9 @@ final class DirectHostModelAndValidationTests: XCTestCase {
             transport: .mosh, wireguard: "wg0", moshServer: "/usr/bin/mosh-server", moshPorts: "60000:60010"
         ))
         XCTAssertNil(DirectHostValidation.validateCombination(
+            transport: .moshOnly, wireguard: "wg0", moshServer: "/usr/bin/mosh-server", moshPorts: "60000:60010"
+        ))
+        XCTAssertNil(DirectHostValidation.validateCombination(
             transport: .ssh, wireguard: "wg0", moshServer: nil, moshPorts: nil
         ))
 

@@ -2029,6 +2029,9 @@ fn tailnet_principal_is_denied_privileged_requests_but_allowed_safe_requests() {
                 key: "font.size".into(),
                 value: "14".into(),
             },
+            Request::SetTheme {
+                spec: "dark:catppuccin-mocha".into(),
+            },
             Request::ReloadConfig,
             Request::Shutdown { kill_panes: true },
             Request::RevokePhone {
@@ -11906,5 +11909,489 @@ fn browser_ext_routes_to_remote_desktop_excludes_mobile_and_bounds_inputs() {
     remote_desktop.gone.store(true, Ordering::Relaxed);
     assert!(daemon.browser_ui_client(&caller, None, None).is_none());
 
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wireguard_principal_denied_all_privileged_requests_and_isolated() {
+    let dir = test_dir("wg-priv-deny");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let (local_app, _rx_local) = daemon.add_client();
+    local_app.ui.store(true, Ordering::Relaxed);
+    local_app.ext.store(true, Ordering::Relaxed);
+    local_app.ext_ui.store(true, Ordering::Relaxed);
+    daemon
+        .ext_call(
+            &local_app,
+            thurm_proto::ext::method::ACTIONS_REGISTER,
+            serde_json::json!({ "actions": [{ "name": "quit_app", "title": "Quit" }] }),
+        )
+        .unwrap();
+
+    let (wg_client, _rx) = daemon.add_client();
+    *wg_client.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::WireGuard,
+        display: "iphone".into(),
+        node: Some("wg-pubkey-1".into()),
+        via: Some("wireguard".into()),
+        ..Default::default()
+    });
+    assert!(!wg_client.is_local_peer());
+    assert!(!wg_client.is_verified_local_peer());
+
+    // Hello refuses CAP_EXT_UI / CAP_EXT_FORWARDS and trusts clip_verified / remote_ext_ui / mobile UI.
+    daemon
+        .dispatch(
+            &wg_client,
+            Request::Hello {
+                client: "wg-desktop".into(),
+                version: thurm_proto::PROTOCOL_VERSION,
+                ui: true,
+                capabilities: vec![
+                    thurm_proto::CAP_PASSIVE_UI.into(),
+                    thurm_proto::CAP_EXT_UI.into(),
+                    thurm_proto::CAP_EXT_FORWARDS.into(),
+                    thurm_proto::CAP_REMOTE_EXT_UI.into(),
+                    thurm_proto::CAP_EXT.into(),
+                ],
+            },
+        )
+        .unwrap();
+    assert!(!wg_client.ext_ui.load(Ordering::Relaxed));
+    assert!(!wg_client.ext_forwards.load(Ordering::Relaxed));
+    assert!(wg_client.clip_verified.load(Ordering::Relaxed));
+    assert!(wg_client.remote_ext_ui.load(Ordering::Relaxed));
+    assert!(wg_client.is_trusted_remote_desktop_ui_with(false, |_| false));
+
+    // Privileged RPCs fail closed.
+    for req in [
+        Request::RunCommand {
+            name: "build".into(),
+            pane: None,
+        },
+        Request::SetSetting {
+            key: "font.size".into(),
+            value: "14".into(),
+        },
+        Request::SetTheme {
+            spec: "dark:catppuccin-mocha".into(),
+        },
+        Request::ReloadConfig,
+        Request::Shutdown { kill_panes: true },
+        Request::RevokePhone {
+            name: "iPhone".into(),
+        },
+        Request::TailscaleStatus,
+        Request::TailscaleEnable {
+            hostname: None,
+            allow_tailnet_members: false,
+            advertise_tags: vec![],
+            auth_key: None,
+        },
+        Request::TailscaleDisable,
+        Request::TailscaleLogin,
+        Request::TailscaleLogout,
+        Request::TailscaleRename {
+            hostname: "evil".into(),
+        },
+        Request::TakeResume {
+            ticket: "deadbeef".into(),
+        },
+        Request::GetPolicyAudit(thurm_proto::PolicyAuditQuery {
+            pane: None,
+            decision: None,
+            limit: Some(10),
+        }),
+        Request::ClearPolicyAudit,
+        Request::RegisterPushDevice {
+            device: "d-wg".into(),
+            relay: "http://127.0.0.1:8080".into(),
+            secret: "s".repeat(32),
+            host: "studio".into(),
+            name: "Phone".into(),
+        },
+    ] {
+        assert!(
+            daemon.dispatch(&wg_client, req).is_err(),
+            "WireGuard caller must be denied privileged request"
+        );
+    }
+    assert!(!daemon.shutdown.load(Ordering::Acquire));
+
+    // Extension APIs: SETTINGS_GET, ACTIONS_REGISTER, plugins.* mutations, and running local desktop actions fail closed.
+    for forbidden in [
+        thurm_proto::ext::method::SETTINGS_GET,
+        thurm_proto::ext::method::ACTIONS_REGISTER,
+        thurm_proto::ext::method::PLUGINS_ENABLE,
+        thurm_proto::ext::method::PLUGINS_DISABLE,
+        thurm_proto::ext::method::PLUGINS_RELOAD,
+        thurm_proto::ext::method::EXEC,
+        thurm_proto::ext::method::SCRIPT_RUN,
+        thurm_proto::ext::method::PANES_OPEN,
+        thurm_proto::ext::method::UI_OPEN,
+    ] {
+        assert!(
+            daemon
+                .ext_call(&wg_client, forbidden, serde_json::json!({}))
+                .is_err(),
+            "WireGuard caller must be denied ext method {forbidden}"
+        );
+    }
+    let act_err = daemon
+        .ext_call(
+            &wg_client,
+            thurm_proto::ext::method::ACTIONS_RUN,
+            serde_json::json!({ "name": "quit_app" }),
+        )
+        .unwrap_err();
+    assert!(act_err.contains("cannot be run remotely"), "{act_err}");
+
+    // Empty/missing node fails closed for mobile/desktop trust even on PrincipalKind::WireGuard.
+    let (wg_anon, _rx_anon) = daemon.add_client();
+    *wg_anon.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::WireGuard,
+        node: Some(String::new()),
+        ..Default::default()
+    });
+    wg_anon.ui.store(true, Ordering::Relaxed);
+    wg_anon.passive_ui.store(true, Ordering::Relaxed);
+    wg_anon.mobile.store(true, Ordering::Relaxed);
+    assert!(!wg_anon.is_trusted_mobile_ui_with(true, |_| true));
+    wg_anon.mobile.store(false, Ordering::Relaxed);
+    assert!(!wg_anon.is_trusted_remote_desktop_ui_with(true, |_| true));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn free_loopback_wg_pair() -> (
+    Arc<thurm_wg::WgServer>,
+    thurm_wg::WgTunnel,
+    thurm_wg::WgTcpStream,
+    thurm_wg::WgTcpStream,
+    String,
+) {
+    let srv_sk = thurm_wg::SecretKey::generate();
+    let cli_sk = thurm_wg::SecretKey::generate();
+    let cli_pk = cli_sk.public_key();
+    let server = {
+        let mut last_err = None;
+        let mut bound = None;
+        for _ in 0..16 {
+            let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let port = udp.local_addr().unwrap().port();
+            drop(udp);
+            match thurm_wg::WgServer::listen(thurm_wg::WgListenConfig {
+                private_key: srv_sk.clone(),
+                addresses: vec!["10.91.0.1/24".parse().unwrap()],
+                listen_addr: format!("127.0.0.1:{port}").parse().unwrap(),
+                mtu: 1280,
+                peers: vec![thurm_wg::WgListenPeerConfig {
+                    name: Some("peer-1".into()),
+                    public_key: cli_pk,
+                    preshared_key: None,
+                    allowed_ips: vec!["10.91.0.2/32".parse().unwrap()],
+                }],
+            }) {
+                Ok(s) => {
+                    bound = Some(Arc::new(s));
+                    break;
+                }
+                Err(e) => last_err = Some(e),
+            }
+        }
+        bound.unwrap_or_else(|| panic!("WgServer::listen failed: {:?}", last_err))
+    };
+    let port = server.local_udp_addr().port();
+    let listener = server.bind_listener(7297).unwrap();
+    let tunnel = thurm_wg::WgTunnel::connect(thurm_wg::config::WgConfig {
+        private_key: cli_sk,
+        addresses: vec!["10.91.0.2/24".parse().unwrap()],
+        dns: vec![],
+        mtu: 1280,
+        peer: thurm_wg::config::WgPeerConfig {
+            public_key: srv_sk.public_key(),
+            preshared_key: None,
+            endpoint: thurm_wg::config::WgEndpoint::Ip(format!("127.0.0.1:{port}").parse().unwrap()),
+            allowed_ips: vec!["10.91.0.0/24".parse().unwrap()],
+            persistent_keepalive: None,
+        },
+    })
+    .unwrap();
+    let client_stream = tunnel
+        .dial_tcp("10.91.0.1:7297".parse().unwrap(), Duration::from_secs(5))
+        .unwrap();
+    let server_stream = listener.accept(Duration::from_secs(5)).unwrap();
+    (server, tunnel, client_stream, server_stream, cli_pk.to_base64())
+}
+
+#[test]
+fn wireguard_evict_slow_reader_and_revoke_phone_close_wg_socket() {
+    use std::io::Read as _;
+
+    let dir = test_dir("wg-close-socket");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    // 1. evict_slow_reader closes wg_socket.
+    let (wg_srv, wg_tun, mut cli_tcp, srv_tcp, pubkey) = free_loopback_wg_pair();
+    cli_tcp
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let (slow, _rx) = daemon.add_client();
+    *slow.wg_socket.lock() = Some(srv_tcp);
+    slow.evict_slow_reader(Vec::new());
+    let mut buf = [0u8; 16];
+    let n = cli_tcp.read(&mut buf).unwrap_or(0);
+    assert_eq!(n, 0, "evict_slow_reader must close wg_socket");
+    drop(cli_tcp);
+    wg_tun.shutdown();
+    wg_srv.shutdown();
+
+    // 2. RevokePhone closes mobile client's wg_socket and marks revoked.
+    let (wg_srv2, wg_tun2, mut cli_tcp2, srv_tcp2, _) = free_loopback_wg_pair();
+    cli_tcp2
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let (mobile_wg, _rx_m) = daemon.add_client();
+    mobile_wg.mobile.store(true, Ordering::Relaxed);
+    *mobile_wg.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::WireGuard,
+        display: "phone".into(),
+        node: Some(pubkey),
+        via: Some("wireguard".into()),
+        ..Default::default()
+    });
+    *mobile_wg.wg_socket.lock() = Some(srv_tcp2);
+
+    let (local_cli, _rx_l) = daemon.add_client();
+    let _ = daemon.dispatch(
+        &local_cli,
+        Request::RevokePhone {
+            name: "phone".into(),
+        },
+    );
+    assert!(mobile_wg.revoked.load(Ordering::Acquire));
+    let n2 = cli_tcp2.read(&mut buf).unwrap_or(0);
+    assert_eq!(n2, 0, "RevokePhone must close mobile client wg_socket");
+
+    drop(cli_tcp2);
+    wg_tun2.shutdown();
+    wg_srv2.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wireguard_idempotency_and_undo_quarantine_isolated_per_pubkey() {
+    let dir = test_dir("wg-scope-isolation");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let mk_wg = |pubkey: Option<&str>| {
+        let (c, _rx) = daemon.add_client();
+        *c.principal.lock() = Some(thurm_proto::Principal {
+            kind: thurm_proto::PrincipalKind::WireGuard,
+            display: "wg".into(),
+            node: pubkey.map(str::to_owned),
+            via: Some("wireguard".into()),
+            ..Default::default()
+        });
+        c
+    };
+
+    let wg_a1 = mk_wg(Some("PubKeyAlpha="));
+    let wg_a2 = mk_wg(Some("PubKeyAlpha="));
+    let wg_b = mk_wg(Some("PubKeyBeta=="));
+    let wg_anon1 = mk_wg(None);
+    let wg_anon2 = mk_wg(None);
+
+    let req = |key: &str| Request::CreatePaneIdempotent {
+        pane: CreatePane {
+            command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+            size: PaneSize {
+                cols: 40,
+                rows: 10,
+                cell_width: 8,
+                cell_height: 16,
+            },
+            ..Default::default()
+        },
+        idempotency_key: Some(key.into()),
+    };
+
+    let Response::PaneCreated { pane: p_a1 } = daemon.dispatch(&wg_a1, req("k1")).unwrap() else {
+        panic!("expected PaneCreated");
+    };
+    let Response::PaneCreated { pane: p_a2 } = daemon.dispatch(&wg_a2, req("k1")).unwrap() else {
+        panic!("expected PaneCreated");
+    };
+    let Response::PaneCreated { pane: p_b } = daemon.dispatch(&wg_b, req("k1")).unwrap() else {
+        panic!("expected PaneCreated");
+    };
+    let Response::PaneCreated { pane: p_n1 } = daemon.dispatch(&wg_anon1, req("k1")).unwrap() else {
+        panic!("expected PaneCreated");
+    };
+    let Response::PaneCreated { pane: p_n2 } = daemon.dispatch(&wg_anon2, req("k1")).unwrap() else {
+        panic!("expected PaneCreated");
+    };
+    assert_eq!(p_a1, p_a2, "same WG pubkey should share idempotency scope");
+    assert_ne!(p_a1, p_b, "distinct WG pubkeys must not share idempotency scope");
+    assert_ne!(p_n1, p_n2, "missing WG node must fall back to connection scope");
+
+    // UndoQuarantine isolation: peer B cannot undo peer A's closed pane; peer A can.
+    daemon
+        .dispatch(
+            &wg_a1,
+            Request::ClosePaneUndoable {
+                pane: p_a1,
+                undoable_for_secs: 60,
+            },
+        )
+        .unwrap();
+    assert!(daemon.dispatch(&wg_b, Request::UndoClose).is_err());
+    assert!(matches!(
+        daemon.dispatch(&wg_a2, Request::UndoClose),
+        Ok(Response::UndoRestored { .. })
+    ));
+
+    for pane in [p_a1, p_b, p_n1, p_n2] {
+        daemon.close_pane(pane);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wireguard_handle_wg_client_rejects_ingress_magic() {
+    use std::io::Read as _;
+
+    let dir = test_dir("wg-reject-ingress");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (wg_srv, wg_tun, mut cli_tcp, srv_tcp, pubkey) = free_loopback_wg_pair();
+    cli_tcp
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+
+    let principal = thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::WireGuard,
+        display: "peer-1".into(),
+        node: Some(pubkey),
+        via: Some("wireguard".into()),
+        ..Default::default()
+    };
+    let d_handle = Arc::clone(&daemon);
+    let srv_thread = std::thread::spawn(move || {
+        crate::server::handle_wg_client(d_handle, srv_tcp, principal);
+    });
+
+    // Attempt to spoof a local Peer via INGRESS_MAGIC preamble: must be rejected as frame length too large.
+    let spoof = thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(0),
+        display: "root".into(),
+        ..Default::default()
+    };
+    let _ = thurm_proto::tailnet::write_ingress(&mut cli_tcp, &spoof);
+    let mut buf = [0u8; 32];
+    let n = cli_tcp.read(&mut buf).unwrap_or(0);
+    assert_eq!(n, 0, "handle_wg_client must drop INGRESS_MAGIC connection");
+
+    srv_thread.join().unwrap();
+    assert!(daemon.clients.lock().is_empty());
+    drop(cli_tcp);
+    wg_tun.shutdown();
+    wg_srv.shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn wireguard_caller_cannot_run_config_command_via_ext_actions_run() {
+    let dir = std::env::temp_dir().join(format!(
+        "thurm-wg-ext-config-cmd-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let marker = dir.join("executed");
+
+    let mut cfg = Config::default();
+    cfg.commands.push(thurm_config::CommandConfig {
+        name: "host-cmd".into(),
+        exec: vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!("touch '{}'", marker.display()),
+        ],
+        key: String::new(),
+    });
+    let daemon = Daemon::new(
+        cfg,
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let (wg_client, _rx) = daemon.add_client();
+    wg_client.ui.store(true, Ordering::Relaxed);
+    wg_client.passive_ui.store(true, Ordering::Relaxed);
+    wg_client.ext.store(true, Ordering::Relaxed);
+    wg_client.remote_ext_ui.store(true, Ordering::Relaxed);
+    *wg_client.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::WireGuard,
+        display: "peer-1".into(),
+        node: Some("wg-pubkey-node".into()),
+        via: Some("wireguard".into()),
+        ..Default::default()
+    });
+
+    let err = daemon
+        .ext_call(
+            &wg_client,
+            thurm_proto::ext::method::ACTIONS_RUN,
+            serde_json::json!({ "name": "host-cmd" }),
+        )
+        .unwrap_err();
+    assert!(err.contains("cannot be run remotely"), "{err}");
+
+    let (ts_mobile, _rx_ts) = daemon.add_client();
+    ts_mobile.mobile.store(true, Ordering::Relaxed);
+    ts_mobile.ext.store(true, Ordering::Relaxed);
+    ts_mobile.mobile_ext_ui.store(true, Ordering::Relaxed);
+    *ts_mobile.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        display: "remote@example.com".into(),
+        ..Default::default()
+    });
+    let ts_err = daemon
+        .ext_call(
+            &ts_mobile,
+            thurm_proto::ext::method::ACTIONS_RUN,
+            serde_json::json!({ "name": "host-cmd" }),
+        )
+        .unwrap_err();
+    assert!(ts_err.contains("cannot be run remotely"), "{ts_err}");
+
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(
+        !marker.exists(),
+        "remote WireGuard/Tailscale peers must never execute [[commands]] via ext actions.run ({err}; {ts_err})"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }

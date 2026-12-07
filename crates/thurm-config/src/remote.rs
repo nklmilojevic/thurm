@@ -211,12 +211,6 @@ impl RemoteConfig {
                         self.name
                     ));
                 }
-                if self.transport == Some(DirectTransport::MoshOnly) && self.wireguard.is_some() {
-                    return Err(format!(
-                        "remote {:?} cannot combine transport = \"mosh_only\" with wireguard (WireGuard carries SSH TCP only)",
-                        self.name
-                    ));
-                }
                 if self.transport == Some(DirectTransport::Ssh)
                     && (self.mosh_server.is_some() || self.mosh_ports.is_some())
                 {
@@ -1122,7 +1116,7 @@ mode = "direct"
             assert!(Config::parse(bad_thurmd).is_err(), "{bad_thurmd}");
         }
 
-        // Direct rejects socket, tailnet, mosh_only+wg, ssh+mosh_*, bad user/mosh_server/mosh_ports.
+        // Direct rejects socket, tailnet, ssh+mosh_*, bad user/mosh_server/mosh_ports.
         let wg_hdr = "[wireguard.home]\nendpoint = \"1.2.3.4:51820\"\n\
                       server_public_key = \"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=\"\n\
                       private_key = \"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=\"\n\
@@ -1148,7 +1142,15 @@ mode = "direct"
         let wg_mosh_only = format!(
             "{wg_hdr}[[remote]]\nname = \"a\"\nhost = \"10.0.0.5\"\nmode = \"direct\"\ntransport = \"mosh_only\"\nwireguard = \"home\"\n"
         );
-        assert!(Config::parse(&wg_mosh_only).is_err());
+        let wg_mosh_only_cfg = Config::parse(&wg_mosh_only).expect("mosh_only + wireguard parses");
+        assert_eq!(
+            wg_mosh_only_cfg.remote[0].transport,
+            Some(DirectTransport::MoshOnly)
+        );
+        assert_eq!(
+            wg_mosh_only_cfg.remote[0].wireguard.as_deref(),
+            Some("home")
+        );
 
         // with_remote_added & with_remote_setting round-trip.
         let r = RemoteConfig {

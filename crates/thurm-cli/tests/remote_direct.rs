@@ -249,7 +249,7 @@ fn cli_remote_direct_add_trust_list_status_edit_and_daemon_exclusions() {
     );
     assert!(!out_ws.status.success());
 
-    let out_wg_mosh_only = run_thurm(
+    let out_ssh_mosh_server = run_thurm(
         &dir,
         &[
             "remote",
@@ -259,14 +259,14 @@ fn cli_remote_direct_add_trust_list_status_edit_and_daemon_exclusions() {
             "--mode",
             "direct",
             "--transport",
-            "mosh_only",
-            "--wireguard",
-            "wg0",
+            "ssh",
+            "--mosh-server",
+            "/usr/bin/mosh-server",
             "--host-key",
             &expected_fp,
         ],
     );
-    assert!(!out_wg_mosh_only.status.success());
+    assert!(!out_ssh_mosh_server.status.success());
 
     let out_proxy = run_thurm(
         &dir,
@@ -373,7 +373,7 @@ fn cli_remote_direct_add_trust_list_status_edit_and_daemon_exclusions() {
     assert_eq!(probe_v["probe"]["trusted"], true);
     assert_eq!(probe_v["probe"]["presented"][0]["fingerprint"], expected_fp);
 
-    // 6. `remote edit` updates direct fields and enforces mosh_only + wireguard validation.
+    // 6. `remote edit` updates direct fields and allows mosh_only + wireguard.
     let out_edit_ok = run_thurm(
         &dir,
         &[
@@ -391,8 +391,22 @@ fn cli_remote_direct_add_trust_list_status_edit_and_daemon_exclusions() {
         "{}",
         String::from_utf8_lossy(&out_edit_ok.stderr)
     );
-    let out_edit_bad = run_thurm(&dir, &["remote", "edit", "lab", "--wireguard", "wg0"]);
-    assert!(!out_edit_bad.status.success());
+    let out_edit_wg = run_thurm(&dir, &["remote", "edit", "lab", "--wireguard", "wg0"]);
+    assert!(
+        out_edit_wg.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out_edit_wg.stderr)
+    );
+    let edited_cfg = thurm_config::Config::parse(
+        &std::fs::read_to_string(cfg_dir.join("config.toml")).unwrap(),
+    )
+    .unwrap();
+    let edited_lab = edited_cfg.remote("lab").expect("lab in config");
+    assert_eq!(
+        edited_lab.transport,
+        Some(thurm_config::DirectTransport::MoshOnly)
+    );
+    assert_eq!(edited_lab.wireguard.as_deref(), Some("wg0"));
 
     // 7. Daemon-only commands reject direct hosts cleanly.
     for args in [

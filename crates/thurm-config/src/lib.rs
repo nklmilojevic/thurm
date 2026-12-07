@@ -30,7 +30,9 @@ mod wireguard;
 #[cfg(test)]
 mod tests;
 
-use serde::{Deserialize, Serialize};
+use serde::de::{MapAccess, Visitor};
+use serde::ser::SerializeMap;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub use agents::{AgentDef, builtin_agents};
 pub use edit::{
@@ -103,15 +105,16 @@ pub use themes::{
     parse_color, save_custom_theme, save_custom_theme_in, theme_list, validate_custom_theme_name,
 };
 pub use wireguard::{
-    RedactedSecret, WG_DEFAULT_KEEPALIVE_SECS, WG_DEFAULT_MTU, WG_MAX_ALLOWED_IPS,
-    WG_MAX_CONF_BYTES, WG_MAX_INTERFACE_ADDRESSES, WG_MAX_MTU, WG_MIN_MTU, WG_REDACTED_SENTINEL,
-    WireGuardConfig, parse_wg_quick_conf, remove_wireguard_profile, remove_wireguard_profile_force,
-    upsert_wireguard_profile, upsert_wireguard_profile_with_validator, validate_wireguard_name,
+    RedactedSecret, WG_DEFAULT_KEEPALIVE_SECS, WG_DEFAULT_LISTEN_ADDR, WG_DEFAULT_LISTEN_PORT,
+    WG_DEFAULT_MTU, WG_MAX_ALLOWED_IPS, WG_MAX_CONF_BYTES, WG_MAX_INTERFACE_ADDRESSES,
+    WG_MAX_LISTEN_PEERS, WG_MAX_MTU, WG_MIN_MTU, WG_REDACTED_SENTINEL, WireGuardConfig,
+    WireGuardListenConfig, WireGuardListenPeerConfig, parse_wg_quick_conf,
+    remove_wireguard_profile, remove_wireguard_profile_force, upsert_wireguard_profile,
+    upsert_wireguard_profile_with_validator, validate_wireguard_listen, validate_wireguard_name,
     validate_wireguard_profile,
 };
 
-#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
-#[serde(default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Config {
     /// How many of the config migrations this file has had (see `MIGRATIONS`).
     pub config_version: usize,
@@ -139,6 +142,8 @@ pub struct Config {
     pub tailscale: TailscaleConfig,
     /// Named userspace WireGuard tunnel profiles (`[wireguard.<name>]`).
     pub wireguard: std::collections::BTreeMap<String, WireGuardConfig>,
+    /// Direct userspace WireGuard daemon listener (`[wireguard.listen]`).
+    pub wireguard_listen: WireGuardListenConfig,
     /// Plugins in the config directory's `plugins/` (`[plugins]`).
     pub plugins: PluginsConfig,
     /// Extra key bindings: `"cmd+shift+d" = "split_down"`.
@@ -149,6 +154,193 @@ pub struct Config {
     pub on: Vec<EventHook>,
     /// Other machines running `thurmd`, shown as remote workspaces (`[[remote]]`).
     pub remote: Vec<RemoteConfig>,
+}
+
+#[derive(Default)]
+struct WireGuardSection {
+    listen: WireGuardListenConfig,
+    profiles: std::collections::BTreeMap<String, WireGuardConfig>,
+}
+
+impl<'de> Deserialize<'de> for WireGuardSection {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct WireGuardVisitor;
+
+        impl<'de> Visitor<'de> for WireGuardVisitor {
+            type Value = WireGuardSection;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a [wireguard] table")
+            }
+
+            fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
+                let mut listen: Option<WireGuardListenConfig> = None;
+                let mut profiles = std::collections::BTreeMap::new();
+                while let Some(key) = map.next_key::<String>()? {
+                    if key == "listen" {
+                        if listen.is_some() {
+                            return Err(serde::de::Error::duplicate_field("listen"));
+                        }
+                        listen = Some(map.next_value::<WireGuardListenConfig>()?);
+                    } else {
+                        if profiles.contains_key(&key) {
+                            return Err(serde::de::Error::custom(format!(
+                                "duplicate wireguard profile {key:?}"
+                            )));
+                        }
+                        profiles.insert(key, map.next_value::<WireGuardConfig>()?);
+                    }
+                }
+                Ok(WireGuardSection {
+                    listen: listen.unwrap_or_default(),
+                    profiles,
+                })
+            }
+        }
+
+        deserializer.deserialize_map(WireGuardVisitor)
+    }
+}
+
+struct WireGuardSectionRef<'a> {
+    listen: &'a WireGuardListenConfig,
+    profiles: &'a std::collections::BTreeMap<String, WireGuardConfig>,
+}
+
+impl Serialize for WireGuardSectionRef<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut map = serializer.serialize_map(Some(1 + self.profiles.len()))?;
+        map.serialize_entry("listen", self.listen)?;
+        for (name, profile) in self.profiles {
+            map.serialize_entry(name, profile)?;
+        }
+        map.end()
+    }
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ConfigWire {
+    config_version: usize,
+    ssh_agent: SshAgent,
+    ssh_agent_socket: String,
+    font: FontConfig,
+    window: WindowConfig,
+    cursor: CursorConfig,
+    colors: ColorConfig,
+    terminal: TerminalConfig,
+    session: SessionConfig,
+    security: SecurityConfig,
+    notifications: NotificationConfig,
+    agents: AgentsConfig,
+    programs: ProgramsConfig,
+    ai: AiConfig,
+    updates: UpdatesConfig,
+    quick_terminal: QuickTerminalConfig,
+    push: PushConfig,
+    tailscale: TailscaleConfig,
+    wireguard: WireGuardSection,
+    plugins: PluginsConfig,
+    keybindings: std::collections::BTreeMap<String, String>,
+    commands: Vec<CommandConfig>,
+    on: Vec<EventHook>,
+    remote: Vec<RemoteConfig>,
+}
+
+#[derive(Serialize)]
+struct ConfigWireRef<'a> {
+    config_version: usize,
+    ssh_agent: &'a SshAgent,
+    ssh_agent_socket: &'a String,
+    font: &'a FontConfig,
+    window: &'a WindowConfig,
+    cursor: &'a CursorConfig,
+    colors: &'a ColorConfig,
+    terminal: &'a TerminalConfig,
+    session: &'a SessionConfig,
+    security: &'a SecurityConfig,
+    notifications: &'a NotificationConfig,
+    agents: &'a AgentsConfig,
+    programs: &'a ProgramsConfig,
+    ai: &'a AiConfig,
+    updates: &'a UpdatesConfig,
+    quick_terminal: &'a QuickTerminalConfig,
+    push: &'a PushConfig,
+    tailscale: &'a TailscaleConfig,
+    wireguard: WireGuardSectionRef<'a>,
+    plugins: &'a PluginsConfig,
+    keybindings: &'a std::collections::BTreeMap<String, String>,
+    commands: &'a Vec<CommandConfig>,
+    on: &'a Vec<EventHook>,
+    remote: &'a Vec<RemoteConfig>,
+}
+
+impl Serialize for Config {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        ConfigWireRef {
+            config_version: self.config_version,
+            ssh_agent: &self.ssh_agent,
+            ssh_agent_socket: &self.ssh_agent_socket,
+            font: &self.font,
+            window: &self.window,
+            cursor: &self.cursor,
+            colors: &self.colors,
+            terminal: &self.terminal,
+            session: &self.session,
+            security: &self.security,
+            notifications: &self.notifications,
+            agents: &self.agents,
+            programs: &self.programs,
+            ai: &self.ai,
+            updates: &self.updates,
+            quick_terminal: &self.quick_terminal,
+            push: &self.push,
+            tailscale: &self.tailscale,
+            wireguard: WireGuardSectionRef {
+                listen: &self.wireguard_listen,
+                profiles: &self.wireguard,
+            },
+            plugins: &self.plugins,
+            keybindings: &self.keybindings,
+            commands: &self.commands,
+            on: &self.on,
+            remote: &self.remote,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Config {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let w = ConfigWire::deserialize(deserializer)?;
+        Ok(Self {
+            config_version: w.config_version,
+            ssh_agent: w.ssh_agent,
+            ssh_agent_socket: w.ssh_agent_socket,
+            font: w.font,
+            window: w.window,
+            cursor: w.cursor,
+            colors: w.colors,
+            terminal: w.terminal,
+            session: w.session,
+            security: w.security,
+            notifications: w.notifications,
+            agents: w.agents,
+            programs: w.programs,
+            ai: w.ai,
+            updates: w.updates,
+            quick_terminal: w.quick_terminal,
+            push: w.push,
+            tailscale: w.tailscale,
+            wireguard: w.wireguard.profiles,
+            wireguard_listen: w.wireguard.listen,
+            plugins: w.plugins,
+            keybindings: w.keybindings,
+            commands: w.commands,
+            on: w.on,
+            remote: w.remote,
+        })
+    }
 }
 
 impl Config {

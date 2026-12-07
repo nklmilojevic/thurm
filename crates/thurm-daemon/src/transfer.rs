@@ -15,7 +15,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -23,6 +22,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 use parking_lot::{Condvar, Mutex};
 use thurm_proto::stream::{self, MAX_DATA, StreamClose, StreamFrame};
+
+use crate::server::DaemonStream;
 use thurm_proto::{DownloadInfo, PaneId, Principal, UploadBatch};
 
 use crate::daemon::Daemon;
@@ -154,7 +155,7 @@ struct Batch {
     pulse: Arc<Pulse>,
     /// The streams writing a file of the batch now, by its index: shut when the batch fails,
     /// and until they have let go, the batch's directory stays and its bytes count.
-    writers: Vec<(u32, UnixStream)>,
+    writers: Vec<(u32, DaemonStream)>,
 }
 
 /// A batch's last sign of life, kept without the transfers lock: an upload's every frame marks
@@ -747,7 +748,7 @@ impl Transfers {
         mode: u32,
         replace: bool,
         mut reader: R,
-        mut writer: UnixStream,
+        mut writer: DaemonStream,
     ) {
         // A part of this copy's own making: a name that is taken (a part left by a daemon
         // that had this one's process id, a file put there by someone) is another's, neither
@@ -1198,7 +1199,7 @@ impl Transfers {
         serial: u64,
         index: u32,
         mut reader: R,
-        mut writer: UnixStream,
+        mut writer: DaemonStream,
         open: OpenStream,
     ) {
         let slot = {
@@ -1306,7 +1307,7 @@ impl Transfers {
         size: u64,
         stamp: u64,
         mut reader: R,
-        mut writer: UnixStream,
+        mut writer: DaemonStream,
     ) {
         {
             let mut st = self.state.lock();
@@ -1369,7 +1370,7 @@ impl Transfers {
 /// `socket` (the one `inner` reads) for no more than what is left.
 struct Until<'a, R> {
     inner: R,
-    socket: &'a UnixStream,
+    socket: &'a DaemonStream,
     deadline: Instant,
 }
 
@@ -1429,11 +1430,11 @@ pub fn start_pruning(daemon: &Arc<Daemon>) {
 }
 
 /// Carries an opened upload or download stream (see [`crate::streams::serve`] for TCP).
-pub fn serve<R: Read + Send>(
+pub(crate) fn serve<R: Read + Send>(
     daemon: &Arc<Daemon>,
     kind: Kind,
     reader: R,
-    mut writer: UnixStream,
+    mut writer: DaemonStream,
     open: OpenStream,
 ) {
     let t = &daemon.transfers;
@@ -1458,7 +1459,7 @@ pub fn serve<R: Read + Send>(
     }
 }
 
-fn close(writer: &mut UnixStream, why: StreamClose) {
+fn close(writer: &mut DaemonStream, why: StreamClose) {
     let _ = stream::write_frame(writer, &StreamFrame::Close(why));
     let _ = writer.shutdown(std::net::Shutdown::Both);
 }
@@ -1553,7 +1554,12 @@ fn receive_into<R: Read>(
 /// Sends the `size` bytes of `path`, then `End`: only while it is the file stamped `expected`
 /// when asked for, before and after it is read, so new bytes never go out under the old
 /// version.
-fn send_file(writer: &mut UnixStream, path: &Path, size: u64, expected: u64) -> Result<(), String> {
+fn send_file(
+    writer: &mut DaemonStream,
+    path: &Path,
+    size: u64,
+    expected: u64,
+) -> Result<(), String> {
     let file =
         open_nonblocking(path).map_err(|e| format!("cannot open {}: {e}", path.display()))?;
     let meta = file.metadata().map_err(|e| e.to_string())?;

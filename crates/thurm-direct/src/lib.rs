@@ -59,9 +59,10 @@ pub struct DirectTarget {
     /// `Some(false)` disables SSH transport compression).
     #[serde(default)]
     pub ssh_compression: Option<bool>,
-    /// Optional in-app userspace WireGuard tunnel configuration carrying SSH traffic.
-    /// When set, all dials go strictly through `WgTunnel::connect_tcp` and raw OS UDP mosh is
-    /// disabled so traffic never leaks outside the WireGuard tunnel.
+    /// Optional in-app userspace WireGuard tunnel configuration carrying SSH and Mosh traffic.
+    /// When set, all TCP (SSH) and UDP (Mosh) dials go strictly through `WgTunnel`
+    /// (`WgTunnel::connect_tcp` / `WgTunnel::connect_udp`) and OS DNS / raw OS UDP are disabled
+    /// so traffic never leaks outside the WireGuard tunnel.
     #[serde(default)]
     pub wireguard: Option<thurm_remote::wireguard::WireGuardSpec>,
 }
@@ -226,12 +227,27 @@ impl Drop for Direct {
 type WakeResolver =
     dyn Fn(&str, u16) -> Result<Vec<SocketAddr>, DirectError> + Send + Sync + 'static;
 
-fn spawn_wake_lookup_locked(
+enum WakeAction {
+    Dns {
+        resolve: Arc<WakeResolver>,
+        timeout: Duration,
+    },
+    WgRebind {
+        tunnel: Arc<thurm_wg::WgTunnel>,
+        timeout: Duration,
+    },
+    WgReconnect {
+        spec: thurm_remote::wireguard::WireGuardSpec,
+        old_tunnel: Option<Arc<thurm_wg::WgTunnel>>,
+        timeout: Duration,
+    },
+}
+
+fn spawn_wake_action_locked(
     dns: &mut WakeDnsState,
     inner: &Arc<Inner>,
     my_gen: u64,
-    resolve: Arc<WakeResolver>,
-    timeout: Duration,
+    action: WakeAction,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let Some(rt) = inner.mosh_rt.lock().as_ref().map(|r| r.handle().clone()) else {
         dns.in_flight = dns.in_flight.saturating_sub(1);
@@ -240,86 +256,189 @@ fn spawn_wake_lookup_locked(
     if let Some(prev) = dns.active_task.take() {
         prev.abort();
     }
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let blocking_inner = Arc::clone(inner);
-    let blocking_resolve = Arc::clone(&resolve);
-    rt.spawn_blocking(move || {
-        struct SlotGuard(Arc<Inner>);
-        impl Drop for SlotGuard {
-            fn drop(&mut self) {
-                let mut dns = self.0.wake_dns.lock();
-                dns.in_flight = dns.in_flight.saturating_sub(1);
-                if self.0.closed.load(Ordering::SeqCst) {
-                    dns.pending_resolve = None;
+
+    struct SlotGuard(Arc<Inner>);
+    impl Drop for SlotGuard {
+        fn drop(&mut self) {
+            let mut dns = self.0.wake_dns.lock();
+            dns.in_flight = dns.in_flight.saturating_sub(1);
+            if self.0.closed.load(Ordering::SeqCst) {
+                dns.pending_action = None;
+                return;
+            }
+            if dns.latest_gen > dns.started_gen
+                && dns.in_flight < MAX_WAKE_DNS_IN_FLIGHT
+                && let Some(next_action) = dns.pending_action.take()
+            {
+                dns.in_flight += 1;
+                let next_gen = dns.latest_gen;
+                dns.started_gen = next_gen;
+                let _ = spawn_wake_action_locked(&mut dns, &self.0, next_gen, next_action);
+            }
+        }
+    }
+
+    let handle = match action {
+        WakeAction::Dns { resolve, timeout } => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let blocking_inner = Arc::clone(inner);
+            rt.spawn_blocking(move || {
+                let _slot = SlotGuard(Arc::clone(&blocking_inner));
+                if blocking_inner.closed.load(Ordering::SeqCst) {
                     return;
                 }
-                if dns.latest_gen > dns.started_gen
-                    && dns.in_flight < MAX_WAKE_DNS_IN_FLIGHT
-                    && let Some((next_resolve, next_timeout)) = dns.pending_resolve.take()
-                {
-                    dns.in_flight += 1;
-                    let next_gen = dns.latest_gen;
-                    dns.started_gen = next_gen;
-                    let _ = spawn_wake_lookup_locked(
-                        &mut dns,
-                        &self.0,
-                        next_gen,
-                        next_resolve,
-                        next_timeout,
-                    );
-                }
-            }
-        }
-        let _slot = SlotGuard(Arc::clone(&blocking_inner));
-        if blocking_inner.closed.load(Ordering::SeqCst) {
-            return;
-        }
-        let res = blocking_resolve(&blocking_inner.target.host, blocking_inner.target.port);
-        let _ = tx.send(res);
-    });
-    let waiter_inner = Arc::clone(inner);
-    let handle = rt.spawn(async move {
-        if let Ok(Ok(Ok(addrs))) = tokio::time::timeout(timeout, rx).await {
-            let current = {
-                let mut dns = waiter_inner.wake_dns.lock();
-                if dns.latest_gen == my_gen {
-                    dns.active_task = None;
-                    true
-                } else {
-                    false
-                }
-            };
-            if current && !waiter_inner.closed.load(Ordering::SeqCst) {
-                let panes: Vec<_> = waiter_inner.panes.lock().values().cloned().collect();
-                for pane in panes {
-                    if let Backend::Mosh { session, .. } = &pane.lock().backend {
-                        let actual_ip = session.peer_ip();
-                        if let Some(ip) =
-                            pick_wake_ip(actual_ip, &addrs).filter(|&ip| ip != actual_ip)
-                        {
-                            // A newer wake (the network changed again) may have registered
-                            // since this lookup was judged current; its address wins. The
-                            // generation is rechecked and the nonblocking retarget queued under
-                            // `wake_dns`, which `wake_with` holds to register a generation, so
-                            // the two cannot interleave. Lock order: pane, then `wake_dns`.
-                            let dns = waiter_inner.wake_dns.lock();
-                            if dns.latest_gen != my_gen
-                                || waiter_inner.closed.load(Ordering::SeqCst)
-                            {
-                                return;
+                let res = resolve(&blocking_inner.target.host, blocking_inner.target.port);
+                let _ = tx.send(res);
+            });
+            let waiter_inner = Arc::clone(inner);
+            rt.spawn(async move {
+                if let Ok(Ok(Ok(addrs))) = tokio::time::timeout(timeout, rx).await {
+                    let current = {
+                        let mut dns = waiter_inner.wake_dns.lock();
+                        if dns.latest_gen == my_gen {
+                            dns.active_task = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if current && !waiter_inner.closed.load(Ordering::SeqCst) {
+                        let panes: Vec<_> = waiter_inner.panes.lock().values().cloned().collect();
+                        for pane in panes {
+                            if let Backend::Mosh { session, .. } = &pane.lock().backend {
+                                let actual_ip = session.peer_ip();
+                                if let Some(ip) =
+                                    pick_wake_ip(actual_ip, &addrs).filter(|&ip| ip != actual_ip)
+                                {
+                                    // A newer wake (the network changed again) may have registered
+                                    // since this lookup was judged current; its address wins. The
+                                    // generation is rechecked and the nonblocking retarget queued
+                                    // under `wake_dns`, which `wake_with` holds to register a
+                                    // generation, so the two cannot interleave. Lock order: pane,
+                                    // then `wake_dns`.
+                                    let dns = waiter_inner.wake_dns.lock();
+                                    if dns.latest_gen != my_gen
+                                        || waiter_inner.closed.load(Ordering::SeqCst)
+                                    {
+                                        return;
+                                    }
+                                    session.wake_at(ip);
+                                }
                             }
-                            session.wake_at(ip);
                         }
                     }
+                } else {
+                    let mut dns = waiter_inner.wake_dns.lock();
+                    if dns.latest_gen == my_gen {
+                        dns.active_task = None;
+                    }
                 }
-            }
-        } else {
-            let mut dns = waiter_inner.wake_dns.lock();
-            if dns.latest_gen == my_gen {
-                dns.active_task = None;
-            }
+            })
         }
-    });
+        WakeAction::WgRebind { tunnel, timeout } => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let blocking_inner = Arc::clone(inner);
+            rt.spawn_blocking(move || {
+                let _slot = SlotGuard(Arc::clone(&blocking_inner));
+                if blocking_inner.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                let res = tunnel.rebind();
+                let _ = tx.send(res);
+            });
+            let waiter_inner = Arc::clone(inner);
+            rt.spawn(async move {
+                if let Ok(Ok(Ok(()))) = tokio::time::timeout(timeout, rx).await {
+                    let current = {
+                        let mut dns = waiter_inner.wake_dns.lock();
+                        if dns.latest_gen == my_gen {
+                            dns.active_task = None;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if current && !waiter_inner.closed.load(Ordering::SeqCst) {
+                        let panes: Vec<_> = waiter_inner.panes.lock().values().cloned().collect();
+                        for pane in panes {
+                            if let Backend::Mosh { session, .. } = &pane.lock().backend {
+                                let dns = waiter_inner.wake_dns.lock();
+                                if dns.latest_gen != my_gen
+                                    || waiter_inner.closed.load(Ordering::SeqCst)
+                                {
+                                    return;
+                                }
+                                session.wake();
+                            }
+                        }
+                    }
+                } else {
+                    let mut dns = waiter_inner.wake_dns.lock();
+                    if dns.latest_gen == my_gen {
+                        dns.active_task = None;
+                    }
+                }
+            })
+        }
+        WakeAction::WgReconnect {
+            spec,
+            old_tunnel,
+            timeout,
+        } => {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let blocking_inner = Arc::clone(inner);
+            rt.spawn_blocking(move || {
+                let _slot = SlotGuard(Arc::clone(&blocking_inner));
+                if blocking_inner.closed.load(Ordering::SeqCst) {
+                    return;
+                }
+                let res = spec.resolve().map_err(DirectError::Failed).and_then(|cfg| {
+                    let key = spec.pool_key(&cfg);
+                    if let Some(old) = old_tunnel.as_ref() {
+                        thurm_remote::wireguard::WgPool::shared().invalidate_if_same(&key, old);
+                    }
+                    thurm_remote::wireguard::WgPool::shared()
+                        .get_or_connect(&key, cfg)
+                        .map_err(|e| DirectError::Failed(e.to_string()))
+                });
+                let _ = tx.send(res);
+            });
+            let waiter_inner = Arc::clone(inner);
+            rt.spawn(async move {
+                if let Ok(Ok(Ok(new_tunnel))) = tokio::time::timeout(timeout, rx).await {
+                    let current = {
+                        let mut dns = waiter_inner.wake_dns.lock();
+                        if dns.latest_gen == my_gen && !waiter_inner.closed.load(Ordering::SeqCst) {
+                            dns.active_task = None;
+                            *waiter_inner.wg_tunnel.lock() = Some(Arc::clone(&new_tunnel));
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if current {
+                        let panes: Vec<_> = waiter_inner.panes.lock().values().cloned().collect();
+                        for pane in panes {
+                            if let Backend::Mosh { session, .. } = &pane.lock().backend {
+                                let dns = waiter_inner.wake_dns.lock();
+                                if dns.latest_gen != my_gen
+                                    || waiter_inner.closed.load(Ordering::SeqCst)
+                                {
+                                    return;
+                                }
+                                session.wake_wg(Arc::clone(&new_tunnel));
+                            }
+                        }
+                    }
+                } else {
+                    let mut dns = waiter_inner.wake_dns.lock();
+                    if dns.latest_gen == my_gen {
+                        dns.active_task = None;
+                    }
+                }
+            })
+        }
+    };
     dns.active_task = Some(handle.abort_handle());
     Some(handle)
 }
@@ -366,6 +485,8 @@ impl Direct {
     /// lookup never delays UDP recovery; for hostnames, a deadline-bounded, generation-gated
     /// lookup runs on the background runtime so a newer network's wake supersedes a previous
     /// network's stalled lookup without waiting, while concurrency remains strictly bounded.
+    /// For WireGuard connections, OS DNS for `target.host` is never performed; instead `WgTunnel`
+    /// rebinds or reconnects off the 1-worker runtime and retargets mosh sessions over the tunnel.
     pub fn wake(&self) {
         let _ = self.wake_with(Arc::new(resolve_addrs), WAKE_DNS_TIMEOUT);
     }
@@ -375,19 +496,56 @@ impl Direct {
         resolve: Arc<WakeResolver>,
         timeout: Duration,
     ) -> Option<tokio::task::JoinHandle<()>> {
-        if self.inner.has_wireguard() {
-            if !self.inner.wg_explicit
-                && let Some(spec) = self.inner.target.wireguard.as_ref()
-                && let Some(tunnel) = self.inner.wg_tunnel.lock().take()
-                && let Ok(cfg) = spec.resolve()
-            {
-                let key = spec.pool_key(&cfg);
-                thurm_remote::wireguard::WgPool::shared().invalidate_if_same(&key, &tunnel);
-            }
+        if self.inner.fd_backed || self.inner.closed.load(Ordering::SeqCst) {
             return None;
         }
-        if self.inner.fd_backed {
-            return None;
+        if self.inner.has_wireguard() {
+            let action = if self.inner.wg_explicit {
+                self.inner
+                    .wg_tunnel
+                    .lock()
+                    .clone()
+                    .map(|tunnel| WakeAction::WgRebind { tunnel, timeout })
+            } else {
+                let old_tunnel = self.inner.wg_tunnel.lock().clone();
+                self.inner
+                    .target
+                    .wireguard
+                    .clone()
+                    .map(|spec| WakeAction::WgReconnect {
+                        spec,
+                        old_tunnel,
+                        timeout,
+                    })
+            };
+            let my_gen = action.is_some().then(|| {
+                let mut dns = self.inner.wake_dns.lock();
+                dns.latest_gen = dns.latest_gen.saturating_add(1);
+                dns.latest_gen
+            });
+            let panes: Vec<_> = self.inner.panes.lock().values().cloned().collect();
+            for pane in panes {
+                if let Backend::Mosh { session, .. } = &pane.lock().backend {
+                    session.wake();
+                }
+            }
+            let (my_gen, action) = (my_gen?, action?);
+            let mut dns = self.inner.wake_dns.lock();
+            if dns.latest_gen != my_gen || self.inner.closed.load(Ordering::SeqCst) {
+                return None;
+            }
+            if dns.in_flight < MAX_WAKE_DNS_IN_FLIGHT {
+                dns.in_flight += 1;
+                dns.started_gen = my_gen;
+                dns.pending_action = None;
+                return spawn_wake_action_locked(&mut dns, &self.inner, my_gen, action);
+            } else {
+                if let Some(prev) = dns.active_task.take() {
+                    prev.abort();
+                }
+                dns.pending_action = Some(action);
+                return None;
+            }
         }
         let hostname = self.inner.target.host.parse::<IpAddr>().is_err()
             && !self.inner.closed.load(Ordering::SeqCst);
@@ -411,16 +569,17 @@ impl Direct {
             // A newer wake registered meanwhile and starts (or queues) its own lookup.
             return None;
         }
+        let action = WakeAction::Dns { resolve, timeout };
         if dns.in_flight < MAX_WAKE_DNS_IN_FLIGHT {
             dns.in_flight += 1;
             dns.started_gen = my_gen;
-            dns.pending_resolve = None;
-            spawn_wake_lookup_locked(&mut dns, &self.inner, my_gen, resolve, timeout)
+            dns.pending_action = None;
+            spawn_wake_action_locked(&mut dns, &self.inner, my_gen, action)
         } else {
             if let Some(prev) = dns.active_task.take() {
                 prev.abort();
             }
-            dns.pending_resolve = Some((resolve, timeout));
+            dns.pending_action = Some(action);
             None
         }
     }
@@ -530,11 +689,15 @@ pub fn serve_with_auth(
     if target.wireguard.is_some() {
         let session = connect_wg_spec_with_auth(&target, &auth, None, None)?;
         let tunnel = session.wg_tunnel().cloned();
+        let ip = tunnel
+            .as_ref()
+            .map(|t| resolve_wg_target_ip(t, &target.host))
+            .transpose()?;
         return serve_with_session(
             target,
             auth,
             session,
-            None,
+            ip,
             false,
             tunnel.map(|t| (t, false)),
         );
@@ -545,9 +708,9 @@ pub fn serve_with_auth(
 
 /// Connects to `target` strictly over an active userspace WireGuard `tunnel` and serves it.
 ///
-/// Never dials raw OS TCP/DNS or OS UDP sockets (rejects `Mode::MoshOnly`, and routes
-/// `Mode::Mosh` directly to SSH over the tunnel). Reconnects continue dialing through
-/// `tunnel`.
+/// Never dials raw OS TCP/DNS or raw OS UDP sockets: SSH runs over `WgTunnel::connect_tcp` and
+/// Mosh runs over `WgTunnel::connect_udp` (falling back to SSH over `tunnel` when `Mode::Mosh`
+/// receives no WG UDP response). Reconnects continue dialing through `tunnel`.
 pub fn serve_wg(
     tunnel: Arc<thurm_wg::WgTunnel>,
     target: DirectTarget,
@@ -572,8 +735,16 @@ pub fn serve_wg_with_auth(
         return Err(DirectError::AuthCancelled);
     }
     prepare_direct_auth(&mut auth)?;
+    let ip = resolve_wg_target_ip(&tunnel, &target.host)?;
     let session = connect_wg_with_auth(&tunnel, &target, &auth, None)?;
-    serve_with_session(target, auth, session, None, false, Some((tunnel, true)))
+    serve_with_session(
+        target,
+        auth,
+        session,
+        Some(ip),
+        false,
+        Some((tunnel, true)),
+    )
 }
 
 /// Connects to `target` over an already-connected stream socket `fd` and serves it.
@@ -666,8 +837,7 @@ fn serve_with_session(
         Some((t, explicit)) => (Some(t), explicit),
         None => (None, false),
     };
-    let has_wg = wg_tunnel.is_some() || target.wireguard.is_some();
-    let mosh_rt = if fd_backed || has_wg {
+    let mosh_rt = if fd_backed {
         None
     } else {
         Some(
@@ -748,6 +918,35 @@ fn interleave_addrs(raw: Vec<SocketAddr>) -> Vec<SocketAddr> {
         }
     }
     out
+}
+
+fn resolve_wg_target_ip(tunnel: &thurm_wg::WgTunnel, host: &str) -> Result<IpAddr, DirectError> {
+    let trimmed = host.trim();
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let parsed = unbracketed.parse::<IpAddr>().map_err(|_| {
+        DirectError::Failed(format!(
+            "target host {host:?} must be an IPv4 or IPv6 literal when using WireGuard \
+             (OS DNS resolution is disabled inside the tunnel to prevent DNS leaks)"
+        ))
+    })?;
+    let ip = match parsed {
+        IpAddr::V4(_) => parsed,
+        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(parsed),
+    };
+    let is_disallowed_special = match ip {
+        IpAddr::V4(v4) => v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast(),
+        IpAddr::V6(v6) => v6.is_unspecified() || v6.is_multicast(),
+    };
+    let cfg = tunnel.config();
+    if is_disallowed_special || !cfg.matches_allowed_ips(ip) || !cfg.has_address_family(ip) {
+        return Err(DirectError::Failed(
+            thurm_wg::WgError::AddressNotAllowed(ip).to_string(),
+        ));
+    }
+    Ok(ip)
 }
 
 fn resolve_addrs(host: &str, port: u16) -> Result<Vec<SocketAddr>, DirectError> {
@@ -1699,7 +1898,7 @@ struct WakeDnsState {
     started_gen: u64,
     in_flight: usize,
     active_task: Option<tokio::task::AbortHandle>,
-    pending_resolve: Option<(Arc<WakeResolver>, Duration)>,
+    pending_action: Option<WakeAction>,
     active_gate: Option<Arc<AuthGate>>,
     cancel_flag: Arc<AtomicBool>,
     wg_cancel: Arc<CancelToken>,
@@ -1712,7 +1911,7 @@ impl WakeDnsState {
             started_gen: 0,
             in_flight: 0,
             active_task: None,
-            pending_resolve: None,
+            pending_action: None,
             active_gate: None,
             cancel_flag: Arc::new(AtomicBool::new(false)),
             wg_cancel: CancelToken::new(),
@@ -2163,7 +2362,7 @@ impl Drop for Inner {
 
 impl Inner {
     fn has_wireguard(&self) -> bool {
-        self.target.wireguard.is_some() || self.wg_tunnel.lock().is_some()
+        self.wg_explicit || self.target.wireguard.is_some() || self.wg_tunnel.lock().is_some()
     }
 
     fn title(&self) -> String {
@@ -2254,24 +2453,28 @@ impl Inner {
                         &self.auth,
                         Some((cancel_flag, wg_cancel)),
                     )
-                    .map(|s| (s, None)),
+                    .and_then(|s| {
+                        let wg_ip = resolve_wg_target_ip(&tunnel, &self.target.host)?;
+                        Ok((s, Some(wg_ip)))
+                    }),
                     _ => Err(DirectError::Failed(
                         "wireguard tunnel closed; reconnect required".into(),
                     )),
                 }
             } else if self.target.wireguard.is_some() {
-                match connect_wg_spec_with_auth(
+                connect_wg_spec_with_auth(
                     &self.target,
                     &self.auth,
                     Some(cancel_flag),
                     Some(wg_cancel),
-                ) {
-                    Ok(s) => {
-                        *self.wg_tunnel.lock() = s.wg_tunnel().cloned();
-                        Ok((s, None))
-                    }
-                    Err(e) => Err(e),
-                }
+                )
+                .and_then(|s| {
+                    let ip = s
+                        .wg_tunnel()
+                        .map(|t| resolve_wg_target_ip(t, &self.target.host))
+                        .transpose()?;
+                    Ok((s, ip))
+                })
             } else {
                 connect_with_auth(&self.target, &self.auth, Some(cancel_flag), Some(gate))
                     .map(|(s, ip)| (s, Some(ip)))
@@ -2294,6 +2497,9 @@ impl Inner {
                         drop(slot);
                         s.disconnect();
                         return Err("the connection is closing".into());
+                    }
+                    if !self.wg_explicit && self.target.wireguard.is_some() {
+                        *self.wg_tunnel.lock() = s.wg_tunnel().cloned();
                     }
                     let s = Arc::new(s);
                     let id = self.next_session_id.fetch_add(1, Ordering::Relaxed);
@@ -2390,7 +2596,7 @@ impl Inner {
             if let Some(task) = dns.active_task.take() {
                 task.abort();
             }
-            dns.pending_resolve = None;
+            dns.pending_action = None;
             (dns.active_gate.clone(), dns.wg_cancel.clone())
         };
         wg_cancel.cancel();
@@ -2424,7 +2630,7 @@ impl Inner {
             if let Some(task) = dns.active_task.take() {
                 task.abort();
             }
-            dns.pending_resolve = None;
+            dns.pending_action = None;
             (dns.active_gate.clone(), dns.wg_cancel.clone())
         };
         wg_cancel.cancel();
@@ -2777,6 +2983,10 @@ impl Inner {
         if self.closed.load(Ordering::SeqCst) {
             return Err(BootstrapError::Failed("the connection is closing".into()));
         }
+        let is_wg = self.has_wireguard();
+        if is_wg && self.wg_tunnel.lock().is_none() {
+            return Err(BootstrapError::Failed("wireguard tunnel closed".into()));
+        }
         let opts = bootstrap::Options {
             server: self.target.mosh_server.clone(),
             ports: self.target.mosh_ports.clone(),
@@ -2796,25 +3006,48 @@ impl Inner {
             }
             return Err(BootstrapError::Failed("the connection is closing".into()));
         };
+        let wg_tunnel = if is_wg {
+            let Some(tunnel) = self.wg_tunnel.lock().clone() else {
+                if let Some(pid) = connect.pid {
+                    kill_with_timeout(session, &[pid], Duration::from_secs(2));
+                }
+                return Err(BootstrapError::Failed("wireguard tunnel closed".into()));
+            };
+            Some(tunnel)
+        } else {
+            None
+        };
         let id = pane.lock().id;
         let me = Arc::downgrade(self);
         let (answered, answer) = std::sync::mpsc::sync_channel(1);
         let mut p = pane.lock();
         let initial = p.term.serialize_state();
-        let started = MoshSession::start(
-            &rt_handle,
-            SocketAddr::new(ip, connect.port),
-            connect.key,
-            (size.cols, size.rows),
-            move |ev| {
-                if ev == MoshEvent::Status(Status::Connected) {
-                    let _ = answered.try_send(());
-                }
-                if let Some(me) = me.upgrade() {
-                    me.on_mosh(id, ev);
-                }
-            },
-        );
+        let peer_addr = SocketAddr::new(ip, connect.port);
+        let on_event = move |ev| {
+            if ev == MoshEvent::Status(Status::Connected) {
+                let _ = answered.try_send(());
+            }
+            if let Some(me) = me.upgrade() {
+                me.on_mosh(id, ev);
+            }
+        };
+        let started = match wg_tunnel {
+            Some(tunnel) => MoshSession::start_wg(
+                &rt_handle,
+                tunnel,
+                peer_addr,
+                connect.key,
+                (size.cols, size.rows),
+                on_event,
+            ),
+            None => MoshSession::start(
+                &rt_handle,
+                peer_addr,
+                connect.key,
+                (size.cols, size.rows),
+                on_event,
+            ),
+        };
         let mosh = match started {
             Ok(m) => m,
             Err(e) => {

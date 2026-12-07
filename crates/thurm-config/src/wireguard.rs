@@ -24,6 +24,15 @@ pub const WG_MAX_CONF_BYTES: usize = 64 * 1024;
 /// Maximum number of `AllowedIPs` CIDRs per WireGuard profile.
 pub const WG_MAX_ALLOWED_IPS: usize = 256;
 
+/// Default UDP listen address for `[wireguard.listen]`.
+pub const WG_DEFAULT_LISTEN_ADDR: &str = "0.0.0.0:51820";
+
+/// Default in-tunnel TCP port for `[wireguard.listen]`.
+pub const WG_DEFAULT_LISTEN_PORT: u16 = 7297;
+
+/// Maximum number of allowlisted peers in `[wireguard.listen]`.
+pub const WG_MAX_LISTEN_PEERS: usize = 64;
+
 /// Sentinel emitted in redacted views; never accepted as a literal key value.
 pub const WG_REDACTED_SENTINEL: &str = "[REDACTED]";
 
@@ -139,8 +148,60 @@ pub struct WireGuardConfig {
     pub config_file: Option<String>,
 }
 
+/// Allowlisted peer entry for `[wireguard.listen]`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct WireGuardListenPeerConfig {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    pub public_key: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preshared_key: Option<RedactedSecret>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub preshared_key_file: Option<String>,
+    #[serde(default)]
+    pub allowed_ips: Vec<String>,
+}
+
+/// Userspace WireGuard daemon listener (`[wireguard.listen]`).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default)]
+pub struct WireGuardListenConfig {
+    pub enabled: bool,
+    pub listen: String,
+    pub port: u16,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private_key: Option<RedactedSecret>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub private_key_file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u16>,
+    #[serde(default)]
+    pub peers: Vec<WireGuardListenPeerConfig>,
+}
+
+impl Default for WireGuardListenConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            listen: WG_DEFAULT_LISTEN_ADDR.to_owned(),
+            port: WG_DEFAULT_LISTEN_PORT,
+            private_key: None,
+            private_key_file: None,
+            address: None,
+            mtu: None,
+            peers: Vec::new(),
+        }
+    }
+}
+
 /// Validate a `[wireguard.<name>]` profile name.
 pub fn validate_wireguard_name(name: &str) -> Result<(), String> {
+    if name.eq_ignore_ascii_case("listen") {
+        return Err(format!("wireguard profile name {name:?} is reserved"));
+    }
     if name.is_empty() || name.len() > 32 {
         return Err(format!(
             "wireguard profile name {name:?} must be 1-32 characters"
@@ -287,8 +348,211 @@ pub fn validate_wireguard_profile(name: &str, wg: &WireGuardConfig) -> Result<()
     Ok(())
 }
 
+/// Validate `[wireguard.listen]` purely (without reading files on disk so `wasm32` and config
+/// parsing stay side-effect free). Enforces fail-closed disjoint peer `allowed_ips` and
+/// non-empty allowlist requirements when `enabled = true`.
+pub fn validate_wireguard_listen(cfg: &WireGuardListenConfig) -> Result<(), String> {
+    for (field, val) in [
+        ("listen", Some(cfg.listen.as_str())),
+        (
+            "private_key",
+            cfg.private_key.as_ref().map(RedactedSecret::expose),
+        ),
+        ("private_key_file", cfg.private_key_file.as_deref()),
+        ("address", cfg.address.as_deref()),
+    ] {
+        if let Some(s) = val
+            && s.contains('\0')
+        {
+            return Err(format!(
+                "wireguard.listen.{field} must not contain NUL bytes"
+            ));
+        }
+    }
+
+    let listen_addr: std::net::SocketAddr = cfg
+        .listen
+        .trim()
+        .parse()
+        .map_err(|_| format!("wireguard.listen.listen: invalid SocketAddr {:?}", cfg.listen))?;
+    if listen_addr.port() == 0 {
+        return Err("wireguard.listen.listen port must be non-zero".to_owned());
+    }
+    if is_disallowed_special_ip_for_listen(listen_addr.ip()) {
+        return Err(format!(
+            "wireguard.listen.listen IP {} cannot be multicast or broadcast",
+            listen_addr.ip()
+        ));
+    }
+    if cfg.port == 0 {
+        return Err("wireguard.listen.port must be non-zero".to_owned());
+    }
+    if cfg.mtu == Some(0) {
+        return Err("wireguard.listen.mtu must be non-zero".to_owned());
+    }
+
+    if cfg.private_key.is_some() && cfg.private_key_file.is_some() {
+        return Err(
+            "wireguard.listen: specify either private_key or private_key_file, not both".to_owned(),
+        );
+    }
+    if let Some(key) = &cfg.private_key {
+        validate_base64_key32(key.expose(), "wireguard.listen.private_key")?;
+    }
+    if let Some(path) = &cfg.private_key_file
+        && path.trim().is_empty()
+    {
+        return Err("wireguard.listen.private_key_file cannot be empty".to_owned());
+    }
+
+    let mut iface_addrs: Vec<(IpAddr, u8)> = Vec::new();
+    if let Some(raw_addr) = &cfg.address {
+        for part in raw_addr.split(',') {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                return Err("wireguard.listen.address contains an empty CIDR entry".to_owned());
+            }
+            let cidr = parse_cidr(trimmed, false, "wireguard.listen.address")?;
+            iface_addrs.push(cidr);
+        }
+        if iface_addrs.is_empty() || iface_addrs.len() > WG_MAX_INTERFACE_ADDRESSES {
+            return Err(format!(
+                "wireguard.listen.address must have 1..={WG_MAX_INTERFACE_ADDRESSES} CIDRs"
+            ));
+        }
+    }
+
+    if cfg.peers.len() > WG_MAX_LISTEN_PEERS {
+        return Err(format!(
+            "wireguard.listen.peers exceeds maximum of {WG_MAX_LISTEN_PEERS} peers"
+        ));
+    }
+
+    let mut seen_keys = std::collections::HashSet::with_capacity(cfg.peers.len());
+    let mut assigned_cidrs: Vec<(usize, (IpAddr, u8))> = Vec::new();
+
+    for (idx, peer) in cfg.peers.iter().enumerate() {
+        for (field, val) in [
+            ("name", peer.name.as_deref()),
+            ("public_key", Some(peer.public_key.as_str())),
+            (
+                "preshared_key",
+                peer.preshared_key.as_ref().map(RedactedSecret::expose),
+            ),
+            ("preshared_key_file", peer.preshared_key_file.as_deref()),
+        ] {
+            if let Some(s) = val
+                && s.contains('\0')
+            {
+                return Err(format!(
+                    "wireguard.listen.peers[{idx}].{field} must not contain NUL bytes"
+                ));
+            }
+        }
+        if let Some(name) = &peer.name {
+            let trimmed = name.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > 64 {
+                return Err(format!(
+                    "wireguard.listen.peers[{idx}].name must be 1-64 characters"
+                ));
+            }
+            if name
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            {
+                return Err(format!(
+                    "wireguard.listen.peers[{idx}].name must not contain control characters"
+                ));
+            }
+        }
+        let pub_bytes = decode_base64_key32(
+            &peer.public_key,
+            &format!("wireguard.listen.peers[{idx}].public_key"),
+        )?;
+        if !seen_keys.insert(pub_bytes) {
+            return Err(format!(
+                "wireguard.listen.peers[{idx}]: duplicate peer public key"
+            ));
+        }
+        if peer.preshared_key.is_some() && peer.preshared_key_file.is_some() {
+            return Err(format!(
+                "wireguard.listen.peers[{idx}]: specify either preshared_key or preshared_key_file, not both"
+            ));
+        }
+        if let Some(psk) = &peer.preshared_key {
+            validate_base64_key32(
+                psk.expose(),
+                &format!("wireguard.listen.peers[{idx}].preshared_key"),
+            )?;
+        }
+        if let Some(path) = &peer.preshared_key_file
+            && path.trim().is_empty()
+        {
+            return Err(format!(
+                "wireguard.listen.peers[{idx}].preshared_key_file cannot be empty"
+            ));
+        }
+        if peer.allowed_ips.is_empty() || peer.allowed_ips.len() > WG_MAX_ALLOWED_IPS {
+            return Err(format!(
+                "wireguard.listen.peers[{idx}].allowed_ips must have 1..={WG_MAX_ALLOWED_IPS} entries"
+            ));
+        }
+        for ip in &peer.allowed_ips {
+            if ip.contains('\0') {
+                return Err(format!(
+                    "wireguard.listen.peers[{idx}].allowed_ips must not contain NUL bytes"
+                ));
+            }
+            let cidr = parse_cidr(
+                ip.trim(),
+                true,
+                &format!("wireguard.listen.peers[{idx}].allowed_ips"),
+            )?;
+            for &(iface_ip, _) in &iface_addrs {
+                if cidr_contains(cidr, iface_ip) {
+                    return Err(format!(
+                        "wireguard.listen.peers[{idx}].allowed_ips {ip:?} overlaps local interface address {iface_ip}"
+                    ));
+                }
+            }
+            for &(other_idx, other_cidr) in &assigned_cidrs {
+                if other_idx != idx && cidrs_overlap(cidr, other_cidr) {
+                    return Err(format!(
+                        "wireguard.listen.peers[{idx}].allowed_ips {ip:?} overlaps another peer's allowed_ips"
+                    ));
+                }
+            }
+            assigned_cidrs.push((idx, cidr));
+        }
+    }
+
+    if cfg.enabled {
+        if cfg.private_key.is_none() && cfg.private_key_file.is_none() {
+            return Err(
+                "wireguard.listen: enabled = true requires private_key or private_key_file"
+                    .to_owned(),
+            );
+        }
+        if cfg.address.is_none() {
+            return Err("wireguard.listen: enabled = true requires address".to_owned());
+        }
+        if cfg.peers.is_empty() {
+            return Err("wireguard.listen: enabled = true requires at least one peer".to_owned());
+        }
+    }
+
+    Ok(())
+}
+
 /// Validates a standard-base64 32-byte non-zero key without echoing key bytes in errors.
 fn validate_base64_key32(raw: &str, label: &str) -> Result<(), String> {
+    let mut decoded = decode_base64_key32(raw, label)?;
+    zeroize_bytes(&mut decoded);
+    Ok(())
+}
+
+/// Decodes a standard-base64 32-byte non-zero key without echoing key bytes in errors.
+fn decode_base64_key32(raw: &str, label: &str) -> Result<[u8; 32], String> {
     let s = raw.trim().as_bytes();
     if s.len() != 44 || s[43] != b'=' {
         return Err(format!(
@@ -340,11 +604,23 @@ fn validate_base64_key32(raw: &str, label: &str) -> Result<(), String> {
     decoded[31] = (b << 4) | (c >> 2);
 
     let all_zero = decoded.iter().all(|&byte| byte == 0);
-    zeroize_bytes(&mut decoded);
     if all_zero {
+        zeroize_bytes(&mut decoded);
         return Err(format!("{label}: key must not be all zeros"));
     }
-    Ok(())
+    Ok(decoded)
+}
+
+fn is_disallowed_special_ip_for_listen(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_multicast() || v4.is_broadcast(),
+        IpAddr::V6(v6) => {
+            v6.is_multicast()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_multicast() || v4.is_broadcast())
+        }
+    }
 }
 
 fn is_disallowed_special_ip(ip: IpAddr) -> bool {
@@ -361,6 +637,10 @@ fn is_disallowed_special_ip(ip: IpAddr) -> bool {
 }
 
 fn validate_cidr(raw: &str, allow_special_ip: bool, label: &str) -> Result<(), String> {
+    parse_cidr(raw, allow_special_ip, label).map(|_| ())
+}
+
+fn parse_cidr(raw: &str, allow_special_ip: bool, label: &str) -> Result<(IpAddr, u8), String> {
     let (addr_str, prefix_str) = raw
         .split_once('/')
         .ok_or_else(|| format!("{label}: invalid CIDR {raw:?} (missing '/')"))?;
@@ -389,7 +669,37 @@ fn validate_cidr(raw: &str, allow_special_ip: bool, label: &str) -> Result<(), S
             "{label}: address {addr} cannot be unspecified, multicast, or broadcast"
         ));
     }
-    Ok(())
+    Ok((addr, prefix))
+}
+
+fn cidr_contains(cidr: (IpAddr, u8), ip: IpAddr) -> bool {
+    match (cidr.0, ip) {
+        (IpAddr::V4(net), IpAddr::V4(target)) => {
+            if cidr.1 > 32 {
+                return false;
+            }
+            if cidr.1 == 0 {
+                return true;
+            }
+            let mask = u32::MAX << (32 - u32::from(cidr.1));
+            (u32::from(net) & mask) == (u32::from(target) & mask)
+        }
+        (IpAddr::V6(net), IpAddr::V6(target)) => {
+            if cidr.1 > 128 {
+                return false;
+            }
+            if cidr.1 == 0 {
+                return true;
+            }
+            let mask = u128::MAX << (128 - u32::from(cidr.1));
+            (u128::from(net) & mask) == (u128::from(target) & mask)
+        }
+        _ => false,
+    }
+}
+
+fn cidrs_overlap(a: (IpAddr, u8), b: (IpAddr, u8)) -> bool {
+    a.0.is_ipv4() == b.0.is_ipv4() && (cidr_contains(a, b.0) || cidr_contains(b, a.0))
 }
 
 fn validate_endpoint(raw: &str, label: &str) -> Result<(), String> {

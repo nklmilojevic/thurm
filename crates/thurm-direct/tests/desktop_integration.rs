@@ -540,9 +540,9 @@ fn shutdown_and_wait_honors_deadline_while_creating_is_active() {
 }
 
 #[test]
-fn wireguard_direct_rejects_mosh_only_disables_udp_and_omits_non_desktop_caps() {
-    // 1. Config::validate() rejects direct + mosh_only + wireguard.
-    let bad_toml = r#"
+fn wireguard_direct_supports_mosh_udp_and_omits_non_desktop_caps() {
+    // 1. Config::validate() allows direct + mosh_only + wireguard (Mosh runs over thurm-wg UDP).
+    let wg_mosh_only_toml = r#"
 [wireguard.home]
 endpoint = "203.0.113.10:51820"
 server_public_key = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA="
@@ -557,13 +557,14 @@ transport = "mosh_only"
 wireguard = "home"
 forward_links = false
 "#;
-    let err = Config::parse(bad_toml).unwrap_err();
-    assert!(
-        err.contains("mosh_only") && err.contains("wireguard"),
-        "{err}"
+    let parsed = Config::parse(wg_mosh_only_toml).expect("mosh_only + wireguard should parse");
+    assert_eq!(
+        parsed.remote[0].transport,
+        Some(thurm_config::DirectTransport::MoshOnly)
     );
+    assert_eq!(parsed.remote[0].wireguard.as_deref(), Some("home"));
 
-    // 2. serve_wg routes SSH over WG TCP with raw Mosh UDP disabled.
+    // 2. serve_wg attempts Mosh over WG UDP (falling back to WG SSH in Mode::Mosh when UDP fails).
     let key = TestKey::new(15);
     let ssh_srv = serve_with(&key, Options::default());
     let base = target(&ssh_srv);
@@ -626,7 +627,8 @@ forward_links = false
         }),
     };
 
-    // Mode::MoshOnly fails closed in CreatePane (no UDP fallback).
+    // Mode::MoshOnly attempts Mosh over WG UDP and returns a Mosh error when no WG UDP mosh-server answers
+    // (never the old stream-connection error).
     {
         let (stream, direct) =
             serve_wg(Arc::clone(&peer_a), mk_wg_target(Mode::MoshOnly), key.clone()).unwrap();
@@ -639,12 +641,16 @@ forward_links = false
                 ..Default::default()
             }))
             .unwrap_err();
-        assert!(create_err.to_string().contains("stream connection"), "{create_err}");
+        let err_str = create_err.to_string();
+        assert!(
+            !err_str.contains("stream connection") && err_str.contains("mosh-server"),
+            "unexpected Mode::MoshOnly over WG error: {err_str}"
+        );
         direct.shutdown_and_wait(Duration::from_millis(500));
         drop(client);
     }
 
-    // Mode::Mosh connects over WG TCP SSH only, omits non-desktop Hello caps, and runs shell I/O.
+    // Mode::Mosh falls back to WG TCP SSH when WG UDP Mosh fails, omits non-desktop Hello caps, and runs shell I/O.
     {
         let (stream, direct) =
             serve_wg(Arc::clone(&peer_a), mk_wg_target(Mode::Mosh), key).unwrap();

@@ -1,19 +1,29 @@
 use crate::config::{
-    IpCidr, WgConfig, WgEndpoint, is_disallowed_special_ip, normalize_socket_addr,
+    IpCidr, WgConfig, WgEndpoint, WgListenConfig, WgPeerIdentity, is_disallowed_special_ip,
+    normalize_socket_addr,
 };
 use crate::device::WgDevice;
 use crate::error::WgError;
-use boringtun::noise::{Tunn, TunnResult};
+use boringtun::noise::rate_limiter::RateLimiter;
+use boringtun::noise::{Packet, Tunn, TunnResult, handshake::parse_handshake_anon};
 use mio::net::UdpSocket as MioUdpSocket;
 use mio::{Events, Interest, Poll, Token, Waker};
 use parking_lot::{Condvar, Mutex};
-use smoltcp::iface::{Config as IfaceConfig, Interface, SocketHandle, SocketSet};
+use smoltcp::iface::{
+    Config as IfaceConfig, Interface, PollIngressSingleResult, PollResult, SocketHandle, SocketSet,
+};
 use smoltcp::socket::tcp::{
     CongestionControl, Socket as TcpSocket, SocketBuffer as TcpSocketBuffer, State as TcpState,
 };
+use smoltcp::socket::udp::{
+    PacketBuffer as UdpPacketBuffer, PacketMetadata as UdpPacketMetadata,
+    SendError as UdpSendError, Socket as UdpSocket,
+};
 use smoltcp::time::{Duration as SmolDuration, Instant as SmolInstant};
-use smoltcp::wire::{HardwareAddress, IpAddress, IpEndpoint, Ipv4Address, Ipv6Address};
-use std::collections::VecDeque;
+use smoltcp::wire::{
+    HardwareAddress, IpAddress, IpEndpoint, IpListenEndpoint, Ipv4Address, Ipv6Address,
+};
+use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{
@@ -30,6 +40,21 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 /// Maximum number of concurrent in-tunnel TCP sockets.
 pub const MAX_SOCKETS: usize = 64;
 
+/// Maximum number of concurrent in-tunnel UDP sockets (separate pool from [`MAX_SOCKETS`]).
+pub const MAX_UDP_SOCKETS: usize = 64;
+
+/// Maximum datagrams buffered per direction in [`WgUdpSocket`] and `smoltcp` UDP rings.
+pub const UDP_QUEUE_PACKETS: usize = 64;
+
+/// Per-socket RX and TX payload ring capacity (bytes) for in-tunnel UDP sockets.
+pub const UDP_PAYLOAD_RING_BYTES: usize = 64 * 1536;
+
+/// Pre-armed `smoltcp` TCP `Listen` sockets per [`WgListener`].
+pub const LISTENER_BACKLOG: usize = 8;
+
+/// Maximum established TCP sockets queued per [`WgListener`] awaiting `accept`.
+pub const MAX_ACCEPT_QUEUE: usize = 32;
+
 /// Per-socket RX and TX buffer capacity (bytes).
 pub const TCP_BUFFER_SIZE: usize = 64 * 1024;
 
@@ -42,6 +67,8 @@ const MAX_UDP_RX_PER_POLL: usize = 128;
 const MAX_POLL_LOOPS: usize = 32;
 const MAX_PENDING_COMMANDS: usize = 128;
 const MAX_ABORT_POLLS: u8 = 4;
+const HANDSHAKE_RATE_LIMIT: u64 = 20;
+const BIND_WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 
 const WG_MSG_HANDSHAKE_RESP: u32 = 2;
 const WG_MSG_COOKIE_REPLY: u32 = 3;
@@ -88,12 +115,11 @@ struct SocketIo {
     reader_dropped: bool,
     writer_dropped: bool,
     local_closed: bool,
-    #[cfg(any(test, feature = "testing"))]
-    listener_bound: bool,
     rx_buf: VecDeque<u8>,
     tx_buf: VecDeque<u8>,
     peer_addr: Option<SocketAddr>,
     local_addr: Option<SocketAddr>,
+    peer_wg_identity: Option<WgPeerIdentity>,
     read_timeout: Option<Duration>,
     write_timeout: Option<Duration>,
     connect_waker: Option<TaskWaker>,
@@ -115,12 +141,11 @@ impl SocketIo {
             reader_dropped: false,
             writer_dropped: false,
             local_closed: false,
-            #[cfg(any(test, feature = "testing"))]
-            listener_bound: false,
             rx_buf: VecDeque::with_capacity(4096),
             tx_buf: VecDeque::with_capacity(4096),
             peer_addr,
             local_addr: None,
+            peer_wg_identity: None,
             read_timeout: None,
             write_timeout: None,
             connect_waker: None,
@@ -139,6 +164,7 @@ fn take_wakers(io: &mut SocketIo) -> [Option<TaskWaker>; 3] {
 }
 
 /// Non-secret routing and interface configuration passed to the background driver thread.
+#[derive(Clone)]
 struct DriverConfig {
     addresses: Vec<IpCidr>,
     mtu: u16,
@@ -154,6 +180,18 @@ impl DriverConfig {
         }
     }
 
+    fn from_wg_listen_config(cfg: &WgListenConfig) -> Self {
+        let mut allowed_ips = Vec::new();
+        for peer in &cfg.peers {
+            allowed_ips.extend(peer.allowed_ips.iter().copied());
+        }
+        Self {
+            addresses: cfg.addresses.clone(),
+            mtu: cfg.mtu,
+            allowed_ips,
+        }
+    }
+
     fn matches_allowed_ips(&self, ip: IpAddr) -> bool {
         self.allowed_ips.iter().any(|cidr| cidr.contains(ip))
     }
@@ -163,6 +201,159 @@ impl DriverConfig {
             .iter()
             .find(|c| c.addr.is_ipv4() == remote.is_ipv4())
             .map(|c| c.addr)
+    }
+
+    fn default_local_ip(&self) -> IpAddr {
+        self.addresses
+            .first()
+            .map(|c| c.addr)
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListenerFailure {
+    AddrInUse(u16),
+    TooManySockets,
+    TunnelClosed,
+    Protocol,
+}
+
+impl ListenerFailure {
+    fn into_wg_error(self) -> WgError {
+        match self {
+            Self::AddrInUse(port) => WgError::Io(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("wireguard tunnel port {port} already in use"),
+            )),
+            Self::TooManySockets => WgError::TooManySockets,
+            Self::TunnelClosed => WgError::TunnelClosed,
+            Self::Protocol => WgError::Protocol("TCP listen failed".into()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ListenerBindStatus {
+    Pending,
+    Bound,
+    Failed(ListenerFailure),
+}
+
+struct ListenerState {
+    bind_status: ListenerBindStatus,
+    closed: bool,
+    accepted: VecDeque<Arc<SocketShared>>,
+    bind_waker: Option<TaskWaker>,
+    accept_waker: Option<TaskWaker>,
+}
+
+struct ListenerShared {
+    state: Mutex<ListenerState>,
+    notify: Condvar,
+}
+
+impl ListenerShared {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ListenerState {
+                bind_status: ListenerBindStatus::Pending,
+                closed: false,
+                accepted: VecDeque::with_capacity(LISTENER_BACKLOG),
+                bind_waker: None,
+                accept_waker: None,
+            }),
+            notify: Condvar::new(),
+        }
+    }
+
+    fn notify_waiters(&self, wakers: [Option<TaskWaker>; 2]) {
+        self.notify.notify_all();
+        for waker in wakers.into_iter().flatten() {
+            waker.wake();
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UdpBindStatus {
+    Pending,
+    Bound(u16),
+    Failed(ConnectFailure),
+}
+
+struct UdpIo {
+    bind_status: UdpBindStatus,
+    local_closed: bool,
+    rx_queue: VecDeque<(SocketAddr, Vec<u8>)>,
+    tx_queue: VecDeque<(SocketAddr, Vec<u8>)>,
+    bind_waker: Option<TaskWaker>,
+    recv_waker: Option<TaskWaker>,
+    send_waker: Option<TaskWaker>,
+}
+
+impl UdpIo {
+    fn new() -> Self {
+        Self {
+            bind_status: UdpBindStatus::Pending,
+            local_closed: false,
+            rx_queue: VecDeque::with_capacity(UDP_QUEUE_PACKETS),
+            tx_queue: VecDeque::with_capacity(UDP_QUEUE_PACKETS),
+            bind_waker: None,
+            recv_waker: None,
+            send_waker: None,
+        }
+    }
+}
+
+fn take_udp_wakers(io: &mut UdpIo) -> [Option<TaskWaker>; 3] {
+    [
+        io.bind_waker.take(),
+        io.recv_waker.take(),
+        io.send_waker.take(),
+    ]
+}
+
+struct UdpShared {
+    state: Mutex<UdpIo>,
+    notify: Condvar,
+}
+
+impl UdpShared {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(UdpIo::new()),
+            notify: Condvar::new(),
+        }
+    }
+
+    fn notify_waiters(&self, wakers: [Option<TaskWaker>; 3]) {
+        self.notify.notify_all();
+        for waker in wakers.into_iter().flatten() {
+            waker.wake();
+        }
+    }
+}
+
+struct RebindReply {
+    result: Mutex<Option<Result<SocketAddr, WgError>>>,
+    notify: Condvar,
+}
+
+impl RebindReply {
+    fn new() -> Self {
+        Self {
+            result: Mutex::new(None),
+            notify: Condvar::new(),
+        }
+    }
+
+    fn complete(&self, res: Result<SocketAddr, WgError>) {
+        let mut slot = self.result.lock();
+        if slot.is_none() {
+            *slot = Some(res);
+        }
+        self.notify.notify_all();
     }
 }
 
@@ -192,10 +383,16 @@ enum Command {
         addr: SocketAddr,
         shared: Arc<SocketShared>,
     },
-    #[cfg(any(test, feature = "testing"))]
     Listen {
         port: u16,
-        shared: Arc<SocketShared>,
+        shared: Arc<ListenerShared>,
+    },
+    BindUdp {
+        shared: Arc<UdpShared>,
+    },
+    Rebind {
+        candidates: Vec<SocketAddr>,
+        reply: Arc<RebindReply>,
     },
 }
 
@@ -220,15 +417,223 @@ impl DriverInbox {
     }
 }
 
-/// Userspace WireGuard tunnel driving `boringtun` + `smoltcp` on a single background thread.
-pub struct WgTunnel {
-    config: WgConfig,
-    local_udp_addr: SocketAddr,
+struct TunnelHandle {
+    routing: Arc<DriverConfig>,
+    local_udp_addr: Arc<Mutex<SocketAddr>>,
     inbox: Arc<DriverInbox>,
     waker: Arc<Waker>,
     alive: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
     driver_thread: Option<JoinHandle<()>>,
+}
+
+impl TunnelHandle {
+    fn local_udp_addr(&self) -> SocketAddr {
+        *self.local_udp_addr.lock()
+    }
+
+    fn is_alive(&self) -> bool {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    fn shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        let _ = self.waker.wake();
+    }
+
+    fn validate_dial_addr(&self, addr: SocketAddr) -> Result<SocketAddr, WgError> {
+        let addr = normalize_socket_addr(addr);
+        if addr.port() == 0 {
+            return Err(WgError::Config("destination port must be non-zero".into()));
+        }
+        if is_disallowed_special_ip(addr.ip())
+            || !self.routing.matches_allowed_ips(addr.ip())
+            || self.routing.select_local_ip(addr.ip()).is_none()
+        {
+            return Err(WgError::AddressNotAllowed(addr.ip()));
+        }
+        if !self.alive.load(Ordering::Acquire) {
+            return Err(WgError::TunnelClosed);
+        }
+        Ok(addr)
+    }
+
+    fn dial_tcp(&self, addr: SocketAddr, timeout: Duration) -> Result<WgTcpStream, WgError> {
+        let addr = self.validate_dial_addr(addr)?;
+
+        let shared = Arc::new(SocketShared::new(Some(addr)));
+        self.inbox.push(Command::Dial {
+            addr,
+            shared: Arc::clone(&shared),
+        })?;
+        self.waker.wake()?;
+
+        wait_for_socket_ready(shared, &self.waker, &self.alive, timeout)
+    }
+
+    async fn connect_tcp(
+        &self,
+        addr: SocketAddr,
+        timeout: Duration,
+    ) -> Result<WgTcpStream, WgError> {
+        let addr = self.validate_dial_addr(addr)?;
+
+        let shared = Arc::new(SocketShared::new(Some(addr)));
+        self.inbox.push(Command::Dial {
+            addr,
+            shared: Arc::clone(&shared),
+        })?;
+        self.waker.wake()?;
+
+        wait_for_socket_ready_async(
+            shared,
+            Arc::clone(&self.waker),
+            Arc::clone(&self.alive),
+            timeout,
+        )
+        .await
+    }
+
+    fn bind_listener(&self, port: u16) -> Result<WgListener, WgError> {
+        if port == 0 {
+            return Err(WgError::Config("listen port must be non-zero".into()));
+        }
+        if !self.alive.load(Ordering::Acquire) {
+            return Err(WgError::TunnelClosed);
+        }
+
+        let shared = Arc::new(ListenerShared::new());
+        self.inbox.push(Command::Listen {
+            port,
+            shared: Arc::clone(&shared),
+        })?;
+        self.waker.wake()?;
+
+        let deadline = Instant::now() + BIND_WAIT_TIMEOUT;
+        let mut st = shared.state.lock();
+        loop {
+            match st.bind_status {
+                ListenerBindStatus::Bound => {
+                    drop(st);
+                    return Ok(WgListener {
+                        port,
+                        shared,
+                        waker: Arc::clone(&self.waker),
+                        alive: Arc::clone(&self.alive),
+                    });
+                }
+                ListenerBindStatus::Failed(reason) => {
+                    st.closed = true;
+                    let wakers = [st.bind_waker.take(), st.accept_waker.take()];
+                    drop(st);
+                    shared.notify_waiters(wakers);
+                    let _ = self.waker.wake();
+                    return Err(reason.into_wg_error());
+                }
+                ListenerBindStatus::Pending => {
+                    if !self.alive.load(Ordering::Acquire) {
+                        st.closed = true;
+                        let wakers = [st.bind_waker.take(), st.accept_waker.take()];
+                        drop(st);
+                        shared.notify_waiters(wakers);
+                        return Err(WgError::TunnelClosed);
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        st.closed = true;
+                        let wakers = [st.bind_waker.take(), st.accept_waker.take()];
+                        drop(st);
+                        shared.notify_waiters(wakers);
+                        let _ = self.waker.wake();
+                        return Err(WgError::ConnectTimeout);
+                    }
+                    let _ = shared.notify.wait_for(&mut st, deadline - now);
+                }
+            }
+        }
+    }
+
+    fn bind_udp(&self) -> Result<WgUdpSocket, WgError> {
+        if !self.alive.load(Ordering::Acquire) {
+            return Err(WgError::TunnelClosed);
+        }
+
+        let shared = Arc::new(UdpShared::new());
+        self.inbox.push(Command::BindUdp {
+            shared: Arc::clone(&shared),
+        })?;
+        self.waker.wake()?;
+
+        let deadline = Instant::now() + BIND_WAIT_TIMEOUT;
+        let mut io = shared.state.lock();
+        loop {
+            match io.bind_status {
+                UdpBindStatus::Bound(local_port) => {
+                    drop(io);
+                    let default_ip = self.routing.default_local_ip();
+                    return Ok(WgUdpSocket {
+                        shared,
+                        routing: Arc::clone(&self.routing),
+                        waker: Arc::clone(&self.waker),
+                        tunnel_alive: Arc::clone(&self.alive),
+                        local_port,
+                        local_addr: SocketAddr::new(default_ip, local_port),
+                        connected_peer: None,
+                    });
+                }
+                UdpBindStatus::Failed(reason) => {
+                    io.local_closed = true;
+                    let wakers = take_udp_wakers(&mut io);
+                    drop(io);
+                    shared.notify_waiters(wakers);
+                    let _ = self.waker.wake();
+                    return Err(reason.into_wg_error());
+                }
+                UdpBindStatus::Pending => {
+                    if !self.alive.load(Ordering::Acquire) {
+                        io.local_closed = true;
+                        let wakers = take_udp_wakers(&mut io);
+                        drop(io);
+                        shared.notify_waiters(wakers);
+                        return Err(WgError::TunnelClosed);
+                    }
+                    let now = Instant::now();
+                    if now >= deadline {
+                        io.local_closed = true;
+                        let wakers = take_udp_wakers(&mut io);
+                        drop(io);
+                        shared.notify_waiters(wakers);
+                        let _ = self.waker.wake();
+                        return Err(WgError::ConnectTimeout);
+                    }
+                    let _ = shared.notify.wait_for(&mut io, deadline - now);
+                }
+            }
+        }
+    }
+
+    fn connect_udp(&self, peer: SocketAddr) -> Result<WgUdpSocket, WgError> {
+        let peer = self.validate_dial_addr(peer)?;
+        let mut sock = self.bind_udp()?;
+        sock.connect(peer)?;
+        Ok(sock)
+    }
+}
+
+impl Drop for TunnelHandle {
+    fn drop(&mut self) {
+        self.shutdown.store(true, Ordering::Release);
+        let _ = self.waker.wake();
+        if let Some(handle) = self.driver_thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Userspace WireGuard client tunnel driving `boringtun` + `smoltcp` on a single background thread.
+pub struct WgTunnel {
+    config: WgConfig,
+    handle: TunnelHandle,
 }
 
 impl WgTunnel {
@@ -238,7 +643,7 @@ impl WgTunnel {
         let peer_addrs = resolve_endpoint(&config.peer.endpoint)?;
         let (std_udp, peer_addr) = bind_udp_for_candidates(&peer_addrs)?;
         std_udp.set_nonblocking(true)?;
-        let local_udp_addr = std_udp.local_addr()?;
+        let initial_local_addr = std_udp.local_addr()?;
 
         let mio_udp = MioUdpSocket::from_std(std_udp);
         let poll = Poll::new()?;
@@ -260,21 +665,29 @@ impl WgTunnel {
         let inbox = Arc::new(DriverInbox::new());
         let alive = Arc::new(AtomicBool::new(true));
         let shutdown = Arc::new(AtomicBool::new(false));
+        let local_udp_addr = Arc::new(Mutex::new(initial_local_addr));
 
-        let driver_config = DriverConfig::from_wg_config(&config);
+        let routing = Arc::new(DriverConfig::from_wg_config(&config));
+        let driver_routing = Arc::clone(&routing);
         let driver_inbox = Arc::clone(&inbox);
         let driver_alive = Arc::clone(&alive);
         let driver_shutdown = Arc::clone(&shutdown);
+        let driver_local_addr = Arc::clone(&local_udp_addr);
 
-        let handle = thread::Builder::new()
+        let engine = DriverEngine::Client {
+            tunn: Box::new(tunn),
+            peer_addr,
+        };
+
+        let thread = thread::Builder::new()
             .name("thurm-wg-driver".into())
             .spawn(move || {
                 run_driver(
-                    driver_config,
-                    tunn,
+                    driver_routing,
+                    engine,
                     poll,
                     mio_udp,
-                    peer_addr,
+                    driver_local_addr,
                     driver_inbox,
                     driver_alive,
                     driver_shutdown,
@@ -287,18 +700,21 @@ impl WgTunnel {
 
         Ok(Self {
             config,
-            local_udp_addr,
-            inbox,
-            waker,
-            alive,
-            shutdown,
-            driver_thread: Some(handle),
+            handle: TunnelHandle {
+                routing,
+                local_udp_addr,
+                inbox,
+                waker,
+                alive,
+                shutdown,
+                driver_thread: Some(thread),
+            },
         })
     }
 
     /// Return the local UDP socket address bound by this tunnel.
     pub fn local_udp_addr(&self) -> SocketAddr {
-        self.local_udp_addr
+        self.handle.local_udp_addr()
     }
 
     /// Return the parsed tunnel configuration.
@@ -308,29 +724,43 @@ impl WgTunnel {
 
     /// Return `true` while the background WireGuard driver thread is alive.
     pub fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
+        self.handle.is_alive()
     }
 
     /// Signal the background driver thread to shut down promptly.
     pub fn shutdown(&self) {
-        self.shutdown.store(true, Ordering::Release);
-        let _ = self.waker.wake();
+        self.handle.shutdown();
     }
 
-    fn validate_dial_addr(&self, addr: SocketAddr) -> Result<(), WgError> {
-        if addr.port() == 0 {
-            return Err(WgError::Config("destination port must be non-zero".into()));
-        }
-        if is_disallowed_special_ip(addr.ip())
-            || !self.config.matches_allowed_ips(addr.ip())
-            || !self.config.has_address_family(addr.ip())
-        {
-            return Err(WgError::AddressNotAllowed(addr.ip()));
-        }
-        if !self.alive.load(Ordering::Acquire) {
+    /// Resolve the endpoint off the driver thread, bind a fresh outer UDP socket, and swap it
+    /// atomically in the driver while keeping the existing socket intact on failure.
+    pub fn rebind(&self) -> Result<(), WgError> {
+        if !self.is_alive() {
             return Err(WgError::TunnelClosed);
         }
-        Ok(())
+        let candidates = resolve_endpoint(&self.config.peer.endpoint)?;
+        let reply = Arc::new(RebindReply::new());
+        self.handle.inbox.push(Command::Rebind {
+            candidates,
+            reply: Arc::clone(&reply),
+        })?;
+        self.handle.waker.wake()?;
+
+        let deadline = Instant::now() + BIND_WAIT_TIMEOUT;
+        let mut slot = reply.result.lock();
+        loop {
+            if let Some(res) = slot.take() {
+                return res.map(|_| ());
+            }
+            if !self.is_alive() {
+                return Err(WgError::TunnelClosed);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(WgError::ConnectTimeout);
+            }
+            let _ = reply.notify.wait_for(&mut slot, deadline - now);
+        }
     }
 
     /// Open a TCP stream through the WireGuard tunnel to `addr`.
@@ -339,16 +769,7 @@ impl WgTunnel {
     /// the peer's `AllowedIPs`, is unspecified/multicast/broadcast, or lacks a matching
     /// local interface address family.
     pub fn dial_tcp(&self, addr: SocketAddr, timeout: Duration) -> Result<WgTcpStream, WgError> {
-        self.validate_dial_addr(addr)?;
-
-        let shared = Arc::new(SocketShared::new(Some(addr)));
-        self.inbox.push(Command::Dial {
-            addr,
-            shared: Arc::clone(&shared),
-        })?;
-        self.waker.wake()?;
-
-        wait_for_socket_ready(shared, &self.waker, &self.alive, timeout)
+        self.handle.dial_tcp(addr, timeout)
     }
 
     /// Asynchronously open a TCP stream through the WireGuard tunnel to `addr`.
@@ -362,109 +783,504 @@ impl WgTunnel {
         addr: SocketAddr,
         timeout: Duration,
     ) -> Result<WgTcpStream, WgError> {
-        self.validate_dial_addr(addr)?;
-
-        let shared = Arc::new(SocketShared::new(Some(addr)));
-        self.inbox.push(Command::Dial {
-            addr,
-            shared: Arc::clone(&shared),
-        })?;
-        self.waker.wake()?;
-
-        wait_for_socket_ready_async(
-            shared,
-            Arc::clone(&self.waker),
-            Arc::clone(&self.alive),
-            timeout,
-        )
-        .await
+        self.handle.connect_tcp(addr, timeout).await
     }
 
-    /// Bind a listening TCP socket inside the tunnel's `smoltcp` stack and wait until
-    /// `smoltcp` places it in `Listen` state.
-    #[cfg(any(test, feature = "testing"))]
+    /// Bind a listening TCP socket inside the tunnel's `smoltcp` stack with an accept backlog.
     pub fn bind_listener(&self, port: u16) -> Result<WgListener, WgError> {
-        if port == 0 {
-            return Err(WgError::Config("listen port must be non-zero".into()));
-        }
-        if !self.alive.load(Ordering::Acquire) {
-            return Err(WgError::TunnelClosed);
-        }
+        self.handle.bind_listener(port)
+    }
 
-        let shared = Arc::new(SocketShared::new(None));
-        self.inbox.push(Command::Listen {
-            port,
-            shared: Arc::clone(&shared),
-        })?;
-        self.waker.wake()?;
+    /// Bind an unconnected in-tunnel UDP socket on a free ephemeral port (`49152..=65535`).
+    pub fn bind_udp(&self) -> Result<WgUdpSocket, WgError> {
+        self.handle.bind_udp()
+    }
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let mut io = shared.state.lock();
-        loop {
-            if let ConnectStatus::Failed(reason) = io.connect_status {
-                io.local_closed = true;
-                let wakers = take_wakers(&mut io);
-                drop(io);
-                shared.notify_waiters(wakers);
-                let _ = self.waker.wake();
-                return Err(reason.into_wg_error());
-            }
-            if io.listener_bound {
-                drop(io);
-                return Ok(WgListener {
-                    shared,
-                    waker: Arc::clone(&self.waker),
-                    alive: Arc::clone(&self.alive),
-                });
-            }
-            if !self.alive.load(Ordering::Acquire) {
-                return Err(WgError::TunnelClosed);
-            }
-            let now = Instant::now();
-            if now >= deadline {
-                io.local_closed = true;
-                let wakers = take_wakers(&mut io);
-                drop(io);
-                shared.notify_waiters(wakers);
-                let _ = self.waker.wake();
-                return Err(WgError::ConnectTimeout);
-            }
-            let _ = shared.notify.wait_for(&mut io, deadline - now);
-        }
+    /// Bind an in-tunnel UDP socket and connect it to `peer` (validated against `AllowedIPs`
+    /// and local address family).
+    pub fn connect_udp(&self, peer: SocketAddr) -> Result<WgUdpSocket, WgError> {
+        self.handle.connect_udp(peer)
     }
 }
 
 impl fmt::Debug for WgTunnel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("WgTunnel")
-            .field("local_udp_addr", &self.local_udp_addr)
+            .field("local_udp_addr", &self.local_udp_addr())
             .field("alive", &self.is_alive())
             .field("config", &self.config)
             .finish()
     }
 }
 
-#[cfg(any(test, feature = "testing"))]
+/// Multi-peer userspace WireGuard server listening on a local UDP socket.
+pub struct WgServer {
+    config: WgListenConfig,
+    handle: TunnelHandle,
+}
+
+impl WgServer {
+    /// Start a multi-peer userspace WireGuard listener validating all peer keys and
+    /// disjoint `AllowedIPs` fail-closed.
+    pub fn listen(config: WgListenConfig) -> Result<Self, WgError> {
+        config.validate()?;
+        let listen_addr = normalize_socket_addr(config.listen_addr);
+        let std_udp = StdUdpSocket::bind(listen_addr)?;
+        std_udp.set_nonblocking(true)?;
+        let initial_local_addr = std_udp.local_addr()?;
+
+        let mio_udp = MioUdpSocket::from_std(std_udp);
+        let poll = Poll::new()?;
+        let waker = Arc::new(Waker::new(poll.registry(), WAKE_TOKEN)?);
+
+        let local_secret = boringtun::x25519::StaticSecret::from(*config.private_key.as_bytes());
+        let local_pub = boringtun::x25519::PublicKey::from(&local_secret);
+        let rate_limiter = Arc::new(RateLimiter::new(&local_pub, HANDSHAKE_RATE_LIMIT));
+
+        let mut peers = Vec::with_capacity(config.peers.len());
+        let mut peers_by_pubkey = HashMap::with_capacity(config.peers.len());
+        let mut peers_by_idx = HashMap::with_capacity(config.peers.len());
+
+        for (idx, p) in config.peers.iter().enumerate() {
+            let tunn_idx = (idx as u32) + 1;
+            let peer_secret = boringtun::x25519::StaticSecret::from(*config.private_key.as_bytes());
+            let peer_public = boringtun::x25519::PublicKey::from(*p.public_key.as_bytes());
+            let psk = p.preshared_key.as_ref().map(|k| *k.as_bytes());
+            // Per-peer Tunn uses u64::MAX so outer `rate_limiter` is the single source of truth
+            // without double-counting or latching UnderLoad.
+            let peer_rl = Arc::new(RateLimiter::new(&local_pub, u64::MAX));
+            let tunn = Tunn::new(peer_secret, peer_public, psk, None, tunn_idx, Some(peer_rl));
+            peers_by_pubkey.insert(*p.public_key.as_bytes(), idx);
+            peers_by_idx.insert(tunn_idx, idx);
+            peers.push(ServerPeer {
+                identity: WgPeerIdentity {
+                    public_key: p.public_key,
+                    name: p.name.clone(),
+                },
+                tunn,
+                allowed_ips: p.allowed_ips.clone(),
+                endpoint: None,
+            });
+        }
+
+        let inbox = Arc::new(DriverInbox::new());
+        let alive = Arc::new(AtomicBool::new(true));
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let local_udp_addr = Arc::new(Mutex::new(initial_local_addr));
+
+        let routing = Arc::new(DriverConfig::from_wg_listen_config(&config));
+        let driver_routing = Arc::clone(&routing);
+        let driver_inbox = Arc::clone(&inbox);
+        let driver_alive = Arc::clone(&alive);
+        let driver_shutdown = Arc::clone(&shutdown);
+        let driver_local_addr = Arc::clone(&local_udp_addr);
+
+        let engine = DriverEngine::Server {
+            local_secret,
+            local_pub,
+            rate_limiter,
+            peers,
+            peers_by_pubkey,
+            peers_by_idx,
+        };
+
+        let thread = thread::Builder::new()
+            .name("thurm-wg-server".into())
+            .spawn(move || {
+                run_driver(
+                    driver_routing,
+                    engine,
+                    poll,
+                    mio_udp,
+                    driver_local_addr,
+                    driver_inbox,
+                    driver_alive,
+                    driver_shutdown,
+                );
+            })
+            .map_err(|e| {
+                alive.store(false, Ordering::Release);
+                WgError::Io(e)
+            })?;
+
+        Ok(Self {
+            config,
+            handle: TunnelHandle {
+                routing,
+                local_udp_addr,
+                inbox,
+                waker,
+                alive,
+                shutdown,
+                driver_thread: Some(thread),
+            },
+        })
+    }
+
+    /// Return the server listener configuration.
+    pub fn config(&self) -> &WgListenConfig {
+        &self.config
+    }
+
+    /// Return the local UDP socket address bound by this server.
+    pub fn local_udp_addr(&self) -> SocketAddr {
+        self.handle.local_udp_addr()
+    }
+
+    /// Return `true` while the background WireGuard driver thread is alive.
+    pub fn is_alive(&self) -> bool {
+        self.handle.is_alive()
+    }
+
+    /// Signal the background driver thread to shut down promptly.
+    pub fn shutdown(&self) {
+        self.handle.shutdown();
+    }
+
+    /// Bind a multi-connection listening TCP socket inside the server's `smoltcp` stack.
+    pub fn bind_listener(&self, port: u16) -> Result<WgListener, WgError> {
+        self.handle.bind_listener(port)
+    }
+
+    /// Bind an unconnected in-tunnel UDP socket on a free ephemeral port (`49152..=65535`).
+    pub fn bind_udp(&self) -> Result<WgUdpSocket, WgError> {
+        self.handle.bind_udp()
+    }
+
+    /// Bind an in-tunnel UDP socket connected to `peer` (validated against peer `allowed_ips`).
+    pub fn connect_udp(&self, peer: SocketAddr) -> Result<WgUdpSocket, WgError> {
+        self.handle.connect_udp(peer)
+    }
+
+    /// Open a TCP stream through the server tunnel to an allowlisted peer IP.
+    pub fn dial_tcp(&self, addr: SocketAddr, timeout: Duration) -> Result<WgTcpStream, WgError> {
+        self.handle.dial_tcp(addr, timeout)
+    }
+
+    /// Asynchronously open a TCP stream through the server tunnel to an allowlisted peer IP.
+    pub async fn connect_tcp(
+        &self,
+        addr: SocketAddr,
+        timeout: Duration,
+    ) -> Result<WgTcpStream, WgError> {
+        self.handle.connect_tcp(addr, timeout).await
+    }
+}
+
+impl fmt::Debug for WgServer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WgServer")
+            .field("local_udp_addr", &self.local_udp_addr())
+            .field("alive", &self.is_alive())
+            .field("peer_count", &self.config.peers.len())
+            .finish()
+    }
+}
+
+/// Multi-connection in-tunnel TCP listener bound inside `smoltcp`.
 pub struct WgListener {
-    shared: Arc<SocketShared>,
+    port: u16,
+    shared: Arc<ListenerShared>,
     waker: Arc<Waker>,
     alive: Arc<AtomicBool>,
 }
 
-#[cfg(any(test, feature = "testing"))]
 impl WgListener {
-    pub fn accept(self, timeout: Duration) -> Result<WgTcpStream, WgError> {
-        wait_for_socket_ready(self.shared, &self.waker, &self.alive, timeout)
+    /// Return the local TCP port this listener is bound to.
+    pub fn local_port(&self) -> u16 {
+        self.port
+    }
+
+    /// Block until an incoming TCP connection is accepted, `timeout` elapses, or the listener
+    /// or tunnel closes.
+    pub fn accept(&self, timeout: Duration) -> Result<WgTcpStream, WgError> {
+        let deadline = Instant::now().checked_add(timeout);
+        let mut st = self.shared.state.lock();
+        loop {
+            if let Some(sock_shared) = st.accepted.pop_front() {
+                drop(st);
+                let _ = self.waker.wake();
+                return Ok(WgTcpStream::new(
+                    sock_shared,
+                    Arc::clone(&self.waker),
+                    Arc::clone(&self.alive),
+                ));
+            }
+            if st.closed || !self.alive.load(Ordering::Acquire) {
+                return Err(WgError::TunnelClosed);
+            }
+            if let Some(dl) = deadline {
+                let now = Instant::now();
+                if now >= dl {
+                    return Err(WgError::ConnectTimeout);
+                }
+                let _ = self.shared.notify.wait_for(&mut st, dl - now);
+            } else {
+                self.shared.notify.wait(&mut st);
+            }
+        }
+    }
+
+    /// Asynchronously wait for and accept an incoming in-tunnel TCP connection.
+    pub async fn accept_async(&self) -> Result<WgTcpStream, WgError> {
+        std::future::poll_fn(|cx| {
+            let mut st = self.shared.state.lock();
+            if let Some(sock_shared) = st.accepted.pop_front() {
+                drop(st);
+                let _ = self.waker.wake();
+                return TaskPoll::Ready(Ok(WgTcpStream::new(
+                    sock_shared,
+                    Arc::clone(&self.waker),
+                    Arc::clone(&self.alive),
+                )));
+            }
+            if st.closed || !self.alive.load(Ordering::Acquire) {
+                return TaskPoll::Ready(Err(WgError::TunnelClosed));
+            }
+            st.accept_waker = Some(cx.waker().clone());
+            TaskPoll::Pending
+        })
+        .await
     }
 }
 
-impl Drop for WgTunnel {
+impl Drop for WgListener {
     fn drop(&mut self) {
-        self.shutdown.store(true, Ordering::Release);
-        let _ = self.waker.wake();
-        if let Some(handle) = self.driver_thread.take() {
-            let _ = handle.join();
+        let (wakers, unaccepted) = {
+            let mut st = self.shared.state.lock();
+            st.closed = true;
+            let unaccepted: Vec<Arc<SocketShared>> = st.accepted.drain(..).collect();
+            let wakers = [st.bind_waker.take(), st.accept_waker.take()];
+            (wakers, unaccepted)
+        };
+        for sock in unaccepted {
+            let sock_wakers = {
+                let mut io = sock.state.lock();
+                io.local_closed = true;
+                take_wakers(&mut io)
+            };
+            sock.notify_waiters(sock_wakers);
         }
+        self.shared.notify.notify_all();
+        for w in wakers.into_iter().flatten() {
+            w.wake();
+        }
+        let _ = self.waker.wake();
+    }
+}
+
+impl fmt::Debug for WgListener {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WgListener")
+            .field("port", &self.port)
+            .field("alive", &self.alive.load(Ordering::Acquire))
+            .finish()
+    }
+}
+
+fn max_udp_payload(mtu: u16, is_ipv4: bool) -> usize {
+    let hdr = if is_ipv4 { 28 } else { 48 };
+    usize::from(mtu).saturating_sub(hdr)
+}
+
+/// Bounded in-tunnel UDP socket multiplexed over a [`WgTunnel`] or [`WgServer`].
+pub struct WgUdpSocket {
+    shared: Arc<UdpShared>,
+    routing: Arc<DriverConfig>,
+    waker: Arc<Waker>,
+    tunnel_alive: Arc<AtomicBool>,
+    local_port: u16,
+    local_addr: SocketAddr,
+    connected_peer: Option<SocketAddr>,
+}
+
+impl WgUdpSocket {
+    /// Return the local in-tunnel socket address of this UDP socket.
+    pub fn local_addr(&self) -> io::Result<SocketAddr> {
+        Ok(self.local_addr)
+    }
+
+    /// Return the connected remote peer address, if [`Self::connect`] or
+    /// [`WgTunnel::connect_udp`] was called.
+    pub fn peer_addr(&self) -> Option<SocketAddr> {
+        self.connected_peer
+    }
+
+    /// Connect (filter and default-target) this UDP socket to `peer`.
+    ///
+    /// Fails closed with [`WgError::AddressNotAllowed`] if `peer` is outside `AllowedIPs`,
+    /// is a special IP, or lacks a matching local address family.
+    pub fn connect(&mut self, peer: SocketAddr) -> Result<(), WgError> {
+        let peer = normalize_socket_addr(peer);
+        if peer.port() == 0 {
+            return Err(WgError::Config("destination port must be non-zero".into()));
+        }
+        if is_disallowed_special_ip(peer.ip()) || !self.routing.matches_allowed_ips(peer.ip()) {
+            return Err(WgError::AddressNotAllowed(peer.ip()));
+        }
+        let Some(local_ip) = self.routing.select_local_ip(peer.ip()) else {
+            return Err(WgError::AddressNotAllowed(peer.ip()));
+        };
+        if !self.tunnel_alive.load(Ordering::Acquire) || self.shared.state.lock().local_closed {
+            return Err(WgError::TunnelClosed);
+        }
+        self.connected_peer = Some(peer);
+        self.local_addr = SocketAddr::new(local_ip, self.local_port);
+        Ok(())
+    }
+
+    /// Send a datagram to the connected remote peer.
+    pub async fn send(&self, buf: &[u8]) -> io::Result<usize> {
+        let Some(peer) = self.connected_peer else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "UDP socket is not connected",
+            ));
+        };
+        self.send_to(buf, peer).await
+    }
+
+    /// Send a datagram to `target` inside the WireGuard tunnel.
+    pub async fn send_to(&self, buf: &[u8], target: SocketAddr) -> io::Result<usize> {
+        let target = normalize_socket_addr(target);
+        if target.port() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "destination UDP port must be non-zero",
+            ));
+        }
+        if is_disallowed_special_ip(target.ip())
+            || !self.routing.matches_allowed_ips(target.ip())
+            || self.routing.select_local_ip(target.ip()).is_none()
+        {
+            return Err(io::Error::from(WgError::AddressNotAllowed(target.ip())));
+        }
+        let max_payload = max_udp_payload(self.routing.mtu, target.is_ipv4());
+        if buf.len() > max_payload {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "UDP datagram payload {} exceeds tunnel MTU payload limit {max_payload}",
+                    buf.len()
+                ),
+            ));
+        }
+
+        std::future::poll_fn(|cx| {
+            let mut io = self.shared.state.lock();
+            if io.local_closed || !self.tunnel_alive.load(Ordering::Acquire) {
+                return TaskPoll::Ready(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "WireGuard UDP socket closed",
+                )));
+            }
+            if io.tx_queue.len() >= UDP_QUEUE_PACKETS {
+                io.send_waker = Some(cx.waker().clone());
+                return TaskPoll::Pending;
+            }
+            io.tx_queue.push_back((target, buf.to_vec()));
+            drop(io);
+            let _ = self.waker.wake();
+            TaskPoll::Ready(Ok(buf.len()))
+        })
+        .await
+    }
+
+    /// Receive a datagram from the connected remote peer, discarding datagrams from other peers.
+    pub async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        let Some(peer) = self.connected_peer else {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "UDP socket is not connected",
+            ));
+        };
+
+        std::future::poll_fn(|cx| {
+            let mut io = self.shared.state.lock();
+            if io.local_closed {
+                return TaskPoll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "WireGuard UDP socket closed",
+                )));
+            }
+            let mut popped_any = false;
+            while let Some((src_addr, pkt)) = io.rx_queue.pop_front() {
+                popped_any = true;
+                if normalize_socket_addr(src_addr) == peer {
+                    drop(io);
+                    let _ = self.waker.wake();
+                    let n = pkt.len().min(buf.len());
+                    buf[..n].copy_from_slice(&pkt[..n]);
+                    return TaskPoll::Ready(Ok(n));
+                }
+            }
+            if !self.tunnel_alive.load(Ordering::Acquire) {
+                return TaskPoll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "WireGuard tunnel closed",
+                )));
+            }
+            io.recv_waker = Some(cx.waker().clone());
+            drop(io);
+            if popped_any {
+                let _ = self.waker.wake();
+            }
+            TaskPoll::Pending
+        })
+        .await
+    }
+
+    /// Receive a datagram from any allowed peer inside the WireGuard tunnel.
+    pub async fn recv_from(&self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        std::future::poll_fn(|cx| {
+            let mut io = self.shared.state.lock();
+            if io.local_closed {
+                return TaskPoll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "WireGuard UDP socket closed",
+                )));
+            }
+            if let Some((src_addr, pkt)) = io.rx_queue.pop_front() {
+                drop(io);
+                let _ = self.waker.wake();
+                let n = pkt.len().min(buf.len());
+                buf[..n].copy_from_slice(&pkt[..n]);
+                return TaskPoll::Ready(Ok((n, src_addr)));
+            }
+            if !self.tunnel_alive.load(Ordering::Acquire) {
+                return TaskPoll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "WireGuard tunnel closed",
+                )));
+            }
+            io.recv_waker = Some(cx.waker().clone());
+            TaskPoll::Pending
+        })
+        .await
+    }
+}
+
+impl Drop for WgUdpSocket {
+    fn drop(&mut self) {
+        let wakers = {
+            let mut io = self.shared.state.lock();
+            io.local_closed = true;
+            io.rx_queue.clear();
+            io.tx_queue.clear();
+            take_udp_wakers(&mut io)
+        };
+        self.shared.notify_waiters(wakers);
+        let _ = self.waker.wake();
+    }
+}
+
+impl fmt::Debug for WgUdpSocket {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WgUdpSocket")
+            .field("local_addr", &self.local_addr)
+            .field("connected_peer", &self.connected_peer)
+            .field("alive", &self.tunnel_alive.load(Ordering::Acquire))
+            .finish()
     }
 }
 
@@ -630,6 +1446,7 @@ pub struct WgTcpStream {
     writer: Arc<WriterGuard>,
     waker: Arc<Waker>,
     tunnel_alive: Arc<AtomicBool>,
+    peer_wg_identity: Option<WgPeerIdentity>,
 }
 
 /// Owned read half of a split [`WgTcpStream`].
@@ -650,6 +1467,7 @@ pub struct WgTcpWriter {
 
 impl WgTcpStream {
     fn new(shared: Arc<SocketShared>, waker: Arc<Waker>, tunnel_alive: Arc<AtomicBool>) -> Self {
+        let peer_wg_identity = shared.state.lock().peer_wg_identity.clone();
         let reader = Arc::new(ReaderGuard {
             shared: Arc::clone(&shared),
             waker: Arc::clone(&waker),
@@ -664,7 +1482,13 @@ impl WgTcpStream {
             writer,
             waker,
             tunnel_alive,
+            peer_wg_identity,
         }
+    }
+
+    /// Return the authenticated WireGuard peer identity if this stream was accepted by [`WgServer`].
+    pub fn peer_wg_identity(&self) -> Option<&WgPeerIdentity> {
+        self.peer_wg_identity.as_ref()
     }
 
     /// Clone this stream handle (sharing the underlying in-tunnel TCP socket).
@@ -675,6 +1499,7 @@ impl WgTcpStream {
             writer: Arc::clone(&self.writer),
             waker: Arc::clone(&self.waker),
             tunnel_alive: Arc::clone(&self.tunnel_alive),
+            peer_wg_identity: self.peer_wg_identity.clone(),
         })
     }
 
@@ -1176,13 +2001,65 @@ struct ActiveSocket {
     abort_polls: u8,
 }
 
+struct ListenerEntry {
+    port: u16,
+    shared: Arc<ListenerShared>,
+    pending_handles: Vec<SocketHandle>,
+}
+
+struct ActiveUdpSocket {
+    handle: SocketHandle,
+    shared: Arc<UdpShared>,
+    local_port: u16,
+}
+
+struct ServerPeer {
+    identity: WgPeerIdentity,
+    tunn: Tunn,
+    allowed_ips: Vec<IpCidr>,
+    endpoint: Option<SocketAddr>,
+}
+
+impl ServerPeer {
+    fn matches_allowed_ips(&self, ip: IpAddr) -> bool {
+        self.allowed_ips.iter().any(|c| c.contains(ip))
+    }
+}
+
+enum DriverEngine {
+    Client {
+        tunn: Box<Tunn>,
+        peer_addr: SocketAddr,
+    },
+    Server {
+        local_secret: boringtun::x25519::StaticSecret,
+        local_pub: boringtun::x25519::PublicKey,
+        rate_limiter: Arc<RateLimiter>,
+        peers: Vec<ServerPeer>,
+        peers_by_pubkey: HashMap<[u8; 32], usize>,
+        peers_by_idx: HashMap<u32, usize>,
+    },
+}
+
+impl DriverEngine {
+    fn resolve_peer_identity(&self, remote_ip: IpAddr) -> Option<WgPeerIdentity> {
+        match self {
+            Self::Client { .. } => None,
+            Self::Server { peers, .. } => peers
+                .iter()
+                .find(|p| p.matches_allowed_ips(remote_ip))
+                .map(|p| p.identity.clone()),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_driver(
-    config: DriverConfig,
-    mut tunn: Tunn,
+    config: Arc<DriverConfig>,
+    mut engine: DriverEngine,
     mut poll: Poll,
     mut udp_socket: MioUdpSocket,
-    mut peer_addr: SocketAddr,
+    local_udp_addr: Arc<Mutex<SocketAddr>>,
     inbox: Arc<DriverInbox>,
     alive: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
@@ -1192,7 +2069,7 @@ fn run_driver(
         .register(&mut udp_socket, UDP_TOKEN, Interest::READABLE)
     {
         log::error!("thurm-wg failed to register UDP socket with mio Poll: {err}");
-        shutdown_cleanup(&inbox, &[], &alive);
+        shutdown_cleanup(&inbox, &[], &[], &[], &alive);
         return;
     }
 
@@ -1230,34 +2107,49 @@ fn run_driver(
 
     let mut sockets = SocketSet::new(vec![]);
     let mut active_sockets: Vec<ActiveSocket> = Vec::new();
+    let mut listeners: Vec<ListenerEntry> = Vec::new();
+    let mut active_udp_sockets: Vec<ActiveUdpSocket> = Vec::new();
     let mut next_ephemeral_port: u16 = 49152 + (rand::random::<u16>() % 16384);
+    let mut next_udp_ephemeral_port: u16 = 49152 + (rand::random::<u16>() % 16384);
     let mut udp_rx_buf = [0u8; WG_BUFFER_SIZE];
     let mut wg_out = [0u8; WG_BUFFER_SIZE];
     let mut events = Events::with_capacity(64);
-    let mut next_wg_timer = Instant::now() + TIMER_TICK_INTERVAL;
+    let init_now = Instant::now();
+    let mut next_wg_timer = init_now + TIMER_TICK_INTERVAL;
+    let mut next_rl_reset = init_now + Duration::from_secs(1);
 
-    // Proactively initiate the WireGuard Noise handshake on startup.
-    if let TunnResult::WriteToNetwork(pkt) = tunn.format_handshake_initiation(&mut wg_out, false) {
-        send_udp_packet(&udp_socket, pkt, peer_addr);
+    // Proactively initiate the WireGuard Noise handshake on startup in client mode.
+    if let DriverEngine::Client { tunn, peer_addr } = &mut engine
+        && let TunnResult::WriteToNetwork(pkt) =
+            tunn.format_handshake_initiation(&mut wg_out, false)
+    {
+        send_udp_packet(&udp_socket, pkt, *peer_addr);
     }
 
     while !shutdown.load(Ordering::Acquire) {
-        // 1. Accept pending Dial/Listen commands.
+        // 1. Accept pending Dial/Listen/BindUdp/Rebind commands.
         process_commands(
             &inbox,
             &config,
+            &mut engine,
+            &mut poll,
+            &mut udp_socket,
+            &local_udp_addr,
             &mut iface,
             &mut sockets,
             &mut active_sockets,
+            &mut listeners,
+            &mut active_udp_sockets,
             &mut next_ephemeral_port,
+            &mut next_udp_ephemeral_port,
+            &mut wg_out,
         );
 
         // 2. Drain inbound UDP datagrams through boringtun.
-        let udp_hit_cap = drain_udp_rx(
+        let udp_hit_cap = drain_udp_rx_engine(
             &udp_socket,
-            &mut tunn,
+            &mut engine,
             &config,
-            &mut peer_addr,
             &mut device,
             &mut udp_rx_buf,
             &mut wg_out,
@@ -1268,21 +2160,62 @@ fn run_driver(
         for _ in 0..MAX_POLL_LOOPS {
             let mut app_tx_pushed = false;
             pump_sockets(&mut sockets, &mut active_sockets, &mut app_tx_pushed);
+            pump_udp_sockets(
+                &config,
+                &mut sockets,
+                &mut active_udp_sockets,
+                &mut app_tx_pushed,
+            );
 
             let now_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
             let smol_now = SmolInstant::from_millis(now_ms);
-            let poll_res = iface.poll(smol_now, &mut device, &mut sockets);
-
             let mut post_poll_changed = false;
-            pump_sockets(&mut sockets, &mut active_sockets, &mut post_poll_changed);
-            let tx_flushed = flush_wg_tx(
-                &mut device,
-                &mut tunn,
-                &config,
-                &udp_socket,
-                peer_addr,
-                &mut wg_out,
+            let poll_res = if listeners.is_empty() {
+                iface.poll(smol_now, &mut device, &mut sockets)
+            } else {
+                iface.poll_maintenance(smol_now);
+                let mut res = PollResult::None;
+                for _ in 0..crate::device::MAX_RX_QUEUE {
+                    match iface.poll_ingress_single(smol_now, &mut device, &mut sockets) {
+                        PollIngressSingleResult::None => break,
+                        PollIngressSingleResult::PacketProcessed => {}
+                        PollIngressSingleResult::SocketStateChanged => {
+                            res = PollResult::SocketStateChanged;
+                            pump_listeners(
+                                &engine,
+                                &mut sockets,
+                                &mut listeners,
+                                &mut active_sockets,
+                                &mut post_poll_changed,
+                            );
+                        }
+                    }
+                }
+                loop {
+                    match iface.poll_egress(smol_now, &mut device, &mut sockets) {
+                        PollResult::None => break,
+                        PollResult::SocketStateChanged => res = PollResult::SocketStateChanged,
+                    }
+                }
+                res
+            };
+
+            pump_listeners(
+                &engine,
+                &mut sockets,
+                &mut listeners,
+                &mut active_sockets,
+                &mut post_poll_changed,
             );
+            pump_sockets(&mut sockets, &mut active_sockets, &mut post_poll_changed);
+            pump_udp_sockets(
+                &config,
+                &mut sockets,
+                &mut active_udp_sockets,
+                &mut post_poll_changed,
+            );
+            let tx_flushed =
+                flush_wg_tx_engine(&mut device, &mut engine, &config, &udp_socket, &mut wg_out);
 
             if !app_tx_pushed
                 && !post_poll_changed
@@ -1296,22 +2229,49 @@ fn run_driver(
             }
         }
 
-        // 4. Reap closed / lingered sockets (and flush any abort RST immediately).
-        let abort_emitted = reap_sockets(&mut sockets, &mut active_sockets);
+        // 4. Reap closed / lingered TCP sockets, closed listeners, and closed UDP sockets.
+        let closed_listener_emitted =
+            reap_closed_listeners(&mut listeners, &mut sockets, &mut active_sockets);
+        let abort_emitted =
+            reap_sockets(&mut sockets, &mut active_sockets) || closed_listener_emitted;
+        reap_udp_sockets(&mut sockets, &mut active_udp_sockets);
 
-        // 5. Run boringtun timers periodically.
+        // 5. Run boringtun timers periodically and reset server rate limiter once per second.
         let now = Instant::now();
         if now >= next_wg_timer {
-            match tunn.update_timers(&mut wg_out) {
-                TunnResult::WriteToNetwork(pkt) => {
-                    send_udp_packet(&udp_socket, pkt, peer_addr);
+            match &mut engine {
+                DriverEngine::Client { tunn, peer_addr } => match tunn.update_timers(&mut wg_out) {
+                    TunnResult::WriteToNetwork(pkt) => {
+                        send_udp_packet(&udp_socket, pkt, *peer_addr);
+                    }
+                    TunnResult::Err(err) => {
+                        log::debug!("thurm-wg timer error: {err:?}");
+                    }
+                    _ => {}
+                },
+                DriverEngine::Server { peers, .. } => {
+                    for peer in peers.iter_mut() {
+                        match peer.tunn.update_timers(&mut wg_out) {
+                            TunnResult::WriteToNetwork(pkt) => {
+                                if let Some(ep) = peer.endpoint {
+                                    send_udp_packet(&udp_socket, pkt, ep);
+                                }
+                            }
+                            TunnResult::Err(err) => {
+                                log::debug!("thurm-wg server peer timer error: {err:?}");
+                            }
+                            _ => {}
+                        }
+                    }
                 }
-                TunnResult::Err(err) => {
-                    log::debug!("thurm-wg timer error: {err:?}");
-                }
-                _ => {}
             }
             next_wg_timer = now + TIMER_TICK_INTERVAL;
+        }
+        if now >= next_rl_reset {
+            if let DriverEngine::Server { rate_limiter, .. } = &mut engine {
+                rate_limiter.reset_count();
+            }
+            next_rl_reset = now + Duration::from_secs(1);
         }
 
         if shutdown.load(Ordering::Acquire) {
@@ -1321,7 +2281,11 @@ fn run_driver(
         // 6. Compute poll wait without busy spinning or missing edge-triggered data.
         let now_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
         let smol_now = SmolInstant::from_millis(now_ms);
-        let wg_wait = next_wg_timer.saturating_duration_since(Instant::now());
+        let next_timer = match &engine {
+            DriverEngine::Client { .. } => next_wg_timer,
+            DriverEngine::Server { .. } => next_wg_timer.min(next_rl_reset),
+        };
+        let wg_wait = next_timer.saturating_duration_since(Instant::now());
         let wait = if udp_hit_cap
             || !poll_converged
             || abort_emitted
@@ -1346,29 +2310,82 @@ fn run_driver(
     for entry in &active_sockets {
         sockets.get_mut::<TcpSocket>(entry.handle).abort();
     }
-    shutdown_cleanup(&inbox, &active_sockets, &alive);
+    for entry in &listeners {
+        for &handle in &entry.pending_handles {
+            sockets.get_mut::<TcpSocket>(handle).abort();
+        }
+    }
+    for entry in &active_udp_sockets {
+        sockets.get_mut::<UdpSocket>(entry.handle).close();
+    }
+    shutdown_cleanup(
+        &inbox,
+        &active_sockets,
+        &listeners,
+        &active_udp_sockets,
+        &alive,
+    );
 }
 
 fn fail_queued_commands(inbox: &DriverInbox) {
     let mut cmds = inbox.commands.lock();
     while let Some(cmd) = cmds.pop_front() {
-        let shared = match cmd {
-            Command::Dial { shared, .. } => shared,
-            #[cfg(any(test, feature = "testing"))]
-            Command::Listen { shared, .. } => shared,
-        };
-        let wakers = {
-            let mut io = shared.state.lock();
-            io.connect_status = ConnectStatus::Failed(ConnectFailure::TunnelClosed);
-            io.reset = true;
-            io.write_reset = true;
-            take_wakers(&mut io)
-        };
-        shared.notify_waiters(wakers);
+        match cmd {
+            Command::Dial { shared, .. } => {
+                let wakers = {
+                    let mut io = shared.state.lock();
+                    io.connect_status = ConnectStatus::Failed(ConnectFailure::TunnelClosed);
+                    io.reset = true;
+                    io.write_reset = true;
+                    take_wakers(&mut io)
+                };
+                shared.notify_waiters(wakers);
+            }
+            Command::Listen { shared, .. } => {
+                let (wakers, unaccepted) = {
+                    let mut st = shared.state.lock();
+                    st.bind_status = ListenerBindStatus::Failed(ListenerFailure::TunnelClosed);
+                    st.closed = true;
+                    let unaccepted: Vec<Arc<SocketShared>> = st.accepted.drain(..).collect();
+                    let wakers = [st.bind_waker.take(), st.accept_waker.take()];
+                    (wakers, unaccepted)
+                };
+                for sock in unaccepted {
+                    let sock_wakers = {
+                        let mut io = sock.state.lock();
+                        io.reset = true;
+                        io.write_reset = true;
+                        take_wakers(&mut io)
+                    };
+                    sock.notify_waiters(sock_wakers);
+                }
+                shared.notify_waiters(wakers);
+            }
+            Command::BindUdp { shared } => {
+                let wakers = {
+                    let mut io = shared.state.lock();
+                    io.bind_status = UdpBindStatus::Failed(ConnectFailure::TunnelClosed);
+                    io.local_closed = true;
+                    io.rx_queue.clear();
+                    io.tx_queue.clear();
+                    take_udp_wakers(&mut io)
+                };
+                shared.notify_waiters(wakers);
+            }
+            Command::Rebind { reply, .. } => {
+                reply.complete(Err(WgError::TunnelClosed));
+            }
+        }
     }
 }
 
-fn shutdown_cleanup(inbox: &DriverInbox, active: &[ActiveSocket], alive: &AtomicBool) {
+fn shutdown_cleanup(
+    inbox: &DriverInbox,
+    active: &[ActiveSocket],
+    listeners: &[ListenerEntry],
+    udp_sockets: &[ActiveUdpSocket],
+    alive: &AtomicBool,
+) {
     fail_queued_commands(inbox);
     for entry in active {
         let wakers = {
@@ -1384,7 +2401,38 @@ fn shutdown_cleanup(inbox: &DriverInbox, active: &[ActiveSocket], alive: &Atomic
         };
         entry.shared.notify_waiters(wakers);
     }
+    for entry in listeners {
+        let (wakers, unaccepted) = {
+            let mut st = entry.shared.state.lock();
+            st.closed = true;
+            let unaccepted: Vec<Arc<SocketShared>> = st.accepted.drain(..).collect();
+            let wakers = [st.bind_waker.take(), st.accept_waker.take()];
+            (wakers, unaccepted)
+        };
+        for sock in unaccepted {
+            let sock_wakers = {
+                let mut io = sock.state.lock();
+                io.reset = true;
+                io.write_reset = true;
+                take_wakers(&mut io)
+            };
+            sock.notify_waiters(sock_wakers);
+        }
+        entry.shared.notify_waiters(wakers);
+    }
+    for entry in udp_sockets {
+        let wakers = {
+            let mut io = entry.shared.state.lock();
+            io.local_closed = true;
+            io.rx_queue.clear();
+            io.tx_queue.clear();
+            take_udp_wakers(&mut io)
+        };
+        entry.shared.notify_waiters(wakers);
+    }
+
     alive.store(false, Ordering::Release);
+
     // Re-drain commands that slipped into `inbox` before `alive` became false so callers fail
     // immediately with `TunnelClosed` instead of waiting for their connect timeout.
     fail_queued_commands(inbox);
@@ -1395,15 +2443,46 @@ fn shutdown_cleanup(inbox: &DriverInbox, active: &[ActiveSocket], alive: &Atomic
         };
         entry.shared.notify_waiters(wakers);
     }
+    for entry in listeners {
+        let wakers = {
+            let mut st = entry.shared.state.lock();
+            [st.bind_waker.take(), st.accept_waker.take()]
+        };
+        entry.shared.notify_waiters(wakers);
+    }
+    for entry in udp_sockets {
+        let wakers = {
+            let mut io = entry.shared.state.lock();
+            take_udp_wakers(&mut io)
+        };
+        entry.shared.notify_waiters(wakers);
+    }
 }
 
+fn total_tcp_sockets(active_sockets: &[ActiveSocket], listeners: &[ListenerEntry]) -> usize {
+    active_sockets.len()
+        + listeners
+            .iter()
+            .map(|l| l.pending_handles.len())
+            .sum::<usize>()
+}
+
+#[allow(clippy::too_many_arguments)]
 fn process_commands(
     inbox: &DriverInbox,
     config: &DriverConfig,
+    engine: &mut DriverEngine,
+    poll: &mut Poll,
+    udp_socket: &mut MioUdpSocket,
+    local_udp_addr: &Arc<Mutex<SocketAddr>>,
     iface: &mut Interface,
     sockets: &mut SocketSet<'_>,
     active_sockets: &mut Vec<ActiveSocket>,
+    listeners: &mut Vec<ListenerEntry>,
+    active_udp_sockets: &mut Vec<ActiveUdpSocket>,
     next_ephemeral_port: &mut u16,
+    next_udp_ephemeral_port: &mut u16,
+    wg_out: &mut [u8],
 ) {
     loop {
         let cmd = {
@@ -1414,33 +2493,21 @@ fn process_commands(
             break;
         };
 
-        let is_cancelled = match &cmd {
-            Command::Dial { shared, .. } => shared.state.lock().local_closed,
-            #[cfg(any(test, feature = "testing"))]
-            Command::Listen { shared, .. } => shared.state.lock().local_closed,
-        };
-        if is_cancelled {
-            continue;
-        }
-
-        if active_sockets.len() >= MAX_SOCKETS {
-            let shared = match cmd {
-                Command::Dial { shared, .. } => shared,
-                #[cfg(any(test, feature = "testing"))]
-                Command::Listen { shared, .. } => shared,
-            };
-            let wakers = {
-                let mut io = shared.state.lock();
-                io.connect_status = ConnectStatus::Failed(ConnectFailure::TooManySockets);
-                io.local_closed = true;
-                take_wakers(&mut io)
-            };
-            shared.notify_waiters(wakers);
-            continue;
-        }
-
         match cmd {
             Command::Dial { addr, shared } => {
+                if shared.state.lock().local_closed {
+                    continue;
+                }
+                if total_tcp_sockets(active_sockets, listeners) >= MAX_SOCKETS {
+                    let wakers = {
+                        let mut io = shared.state.lock();
+                        io.connect_status = ConnectStatus::Failed(ConnectFailure::TooManySockets);
+                        io.local_closed = true;
+                        take_wakers(&mut io)
+                    };
+                    shared.notify_waiters(wakers);
+                    continue;
+                }
                 let Some(local_ip) = config.select_local_ip(addr.ip()) else {
                     let wakers = {
                         let mut io = shared.state.lock();
@@ -1451,7 +2518,8 @@ fn process_commands(
                     shared.notify_waiters(wakers);
                     continue;
                 };
-                let Some(local_port) = alloc_ephemeral_port(active_sockets, next_ephemeral_port)
+                let Some(local_port) =
+                    alloc_ephemeral_port(active_sockets, listeners, next_ephemeral_port)
                 else {
                     let wakers = {
                         let mut io = shared.state.lock();
@@ -1464,7 +2532,6 @@ fn process_commands(
                 };
 
                 let mut tcp = new_tcp_socket();
-
                 let local_ep = IpEndpoint::new(to_smol_ip(local_ip), local_port);
                 let remote_ep = IpEndpoint::new(to_smol_ip(addr.ip()), addr.port());
                 if let Err(err) = tcp.connect(iface.context(), remote_ep, local_ep) {
@@ -1490,35 +2557,186 @@ fn process_commands(
                     abort_polls: 0,
                 });
             }
-            #[cfg(any(test, feature = "testing"))]
             Command::Listen { port, shared } => {
-                let mut tcp = new_tcp_socket();
-                if let Err(err) = tcp.listen(port) {
-                    log::debug!("thurm-wg smoltcp listen error: {err:?}");
+                if shared.state.lock().closed {
+                    continue;
+                }
+                // Reap any dropped listeners before checking for duplicate port or capacity.
+                reap_closed_listeners(listeners, sockets, active_sockets);
+
+                if listeners.iter().any(|l| l.port == port) {
                     let wakers = {
-                        let mut io = shared.state.lock();
-                        io.connect_status = ConnectStatus::Failed(ConnectFailure::Protocol);
-                        io.local_closed = true;
-                        take_wakers(&mut io)
+                        let mut st = shared.state.lock();
+                        st.bind_status =
+                            ListenerBindStatus::Failed(ListenerFailure::AddrInUse(port));
+                        st.closed = true;
+                        [st.bind_waker.take(), st.accept_waker.take()]
                     };
                     shared.notify_waiters(wakers);
                     continue;
                 }
-                let handle = sockets.add(tcp);
-                active_sockets.push(ActiveSocket {
+
+                let avail =
+                    MAX_SOCKETS.saturating_sub(total_tcp_sockets(active_sockets, listeners));
+                if avail == 0 {
+                    let wakers = {
+                        let mut st = shared.state.lock();
+                        st.bind_status =
+                            ListenerBindStatus::Failed(ListenerFailure::TooManySockets);
+                        st.closed = true;
+                        [st.bind_waker.take(), st.accept_waker.take()]
+                    };
+                    shared.notify_waiters(wakers);
+                    continue;
+                }
+
+                let arm_count = LISTENER_BACKLOG.min(avail);
+                let mut pending_handles = Vec::with_capacity(arm_count);
+                let mut listen_err = false;
+                for _ in 0..arm_count {
+                    let mut tcp = new_tcp_socket();
+                    if let Err(err) = tcp.listen(port) {
+                        log::debug!("thurm-wg smoltcp listen error on port {port}: {err:?}");
+                        listen_err = true;
+                        break;
+                    }
+                    pending_handles.push(sockets.add(tcp));
+                }
+
+                if pending_handles.is_empty() && listen_err {
+                    let wakers = {
+                        let mut st = shared.state.lock();
+                        st.bind_status = ListenerBindStatus::Failed(ListenerFailure::Protocol);
+                        st.closed = true;
+                        [st.bind_waker.take(), st.accept_waker.take()]
+                    };
+                    shared.notify_waiters(wakers);
+                    continue;
+                }
+
+                listeners.push(ListenerEntry {
+                    port,
+                    shared: Arc::clone(&shared),
+                    pending_handles,
+                });
+                let wakers = {
+                    let mut st = shared.state.lock();
+                    st.bind_status = ListenerBindStatus::Bound;
+                    [st.bind_waker.take(), st.accept_waker.take()]
+                };
+                shared.notify_waiters(wakers);
+            }
+            Command::BindUdp { shared } => {
+                if shared.state.lock().local_closed {
+                    continue;
+                }
+                if active_udp_sockets.len() >= MAX_UDP_SOCKETS {
+                    let wakers = {
+                        let mut io = shared.state.lock();
+                        io.bind_status = UdpBindStatus::Failed(ConnectFailure::TooManySockets);
+                        io.local_closed = true;
+                        take_udp_wakers(&mut io)
+                    };
+                    shared.notify_waiters(wakers);
+                    continue;
+                }
+                let Some(local_port) =
+                    alloc_udp_ephemeral_port(active_udp_sockets, next_udp_ephemeral_port)
+                else {
+                    let wakers = {
+                        let mut io = shared.state.lock();
+                        io.bind_status = UdpBindStatus::Failed(ConnectFailure::TooManySockets);
+                        io.local_closed = true;
+                        take_udp_wakers(&mut io)
+                    };
+                    shared.notify_waiters(wakers);
+                    continue;
+                };
+
+                let mut udp = new_udp_socket();
+                if let Err(err) = udp.bind(IpListenEndpoint {
+                    addr: None,
+                    port: local_port,
+                }) {
+                    log::debug!("thurm-wg smoltcp UDP bind error: {err:?}");
+                    let wakers = {
+                        let mut io = shared.state.lock();
+                        io.bind_status = UdpBindStatus::Failed(ConnectFailure::Protocol);
+                        io.local_closed = true;
+                        take_udp_wakers(&mut io)
+                    };
+                    shared.notify_waiters(wakers);
+                    continue;
+                }
+
+                let handle = sockets.add(udp);
+                active_udp_sockets.push(ActiveUdpSocket {
                     handle,
                     shared: Arc::clone(&shared),
-                    local_port: port,
-                    linger_deadline: None,
-                    aborted: false,
-                    abort_polls: 0,
+                    local_port,
                 });
                 let wakers = {
                     let mut io = shared.state.lock();
-                    io.listener_bound = true;
-                    take_wakers(&mut io)
+                    io.bind_status = UdpBindStatus::Bound(local_port);
+                    take_udp_wakers(&mut io)
                 };
                 shared.notify_waiters(wakers);
+            }
+            Command::Rebind { candidates, reply } => {
+                let DriverEngine::Client { tunn, peer_addr } = engine else {
+                    reply.complete(Err(WgError::Protocol(
+                        "rebind is only supported on client WgTunnel".into(),
+                    )));
+                    continue;
+                };
+                let (new_std_udp, new_peer_addr) = match bind_udp_for_candidates(&candidates) {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        reply.complete(Err(err));
+                        continue;
+                    }
+                };
+                if let Err(err) = new_std_udp.set_nonblocking(true) {
+                    reply.complete(Err(WgError::Io(err)));
+                    continue;
+                }
+                let new_local_addr = match new_std_udp.local_addr() {
+                    Ok(addr) => addr,
+                    Err(err) => {
+                        reply.complete(Err(WgError::Io(err)));
+                        continue;
+                    }
+                };
+                let mut new_mio_udp = MioUdpSocket::from_std(new_std_udp);
+                if let Err(err) =
+                    poll.registry()
+                        .register(&mut new_mio_udp, UDP_TOKEN, Interest::READABLE)
+                {
+                    // Soft failure: keep existing `udp_socket` registered and intact.
+                    reply.complete(Err(WgError::Io(err)));
+                    continue;
+                }
+
+                let _ = poll.registry().deregister(udp_socket);
+                *udp_socket = new_mio_udp;
+                *peer_addr = new_peer_addr;
+                *local_udp_addr.lock() = new_local_addr;
+
+                // Emit a fresh keepalive (or forced HandshakeInit if no session yet) so the
+                // remote peer learns our new outer UDP source port immediately.
+                match tunn.encapsulate(&[], wg_out) {
+                    TunnResult::WriteToNetwork(pkt) => {
+                        send_udp_packet(udp_socket, pkt, *peer_addr);
+                    }
+                    _ => {
+                        if let TunnResult::WriteToNetwork(pkt) =
+                            tunn.format_handshake_initiation(wg_out, true)
+                        {
+                            send_udp_packet(udp_socket, pkt, *peer_addr);
+                        }
+                    }
+                }
+                reply.complete(Ok(new_local_addr));
             }
         }
     }
@@ -1533,6 +2751,198 @@ fn new_tcp_socket() -> TcpSocket<'static> {
     tcp.set_congestion_control(CongestionControl::Cubic);
     tcp.set_timeout(Some(SmolDuration::from_secs(TCP_SOCKET_TIMEOUT_SECS)));
     tcp
+}
+
+fn new_udp_socket() -> UdpSocket<'static> {
+    UdpSocket::new(
+        UdpPacketBuffer::new(
+            vec![UdpPacketMetadata::EMPTY; UDP_QUEUE_PACKETS],
+            vec![0u8; UDP_PAYLOAD_RING_BYTES],
+        ),
+        UdpPacketBuffer::new(
+            vec![UdpPacketMetadata::EMPTY; UDP_QUEUE_PACKETS],
+            vec![0u8; UDP_PAYLOAD_RING_BYTES],
+        ),
+    )
+}
+
+fn drain_udp_rx_engine(
+    udp_socket: &MioUdpSocket,
+    engine: &mut DriverEngine,
+    config: &DriverConfig,
+    device: &mut WgDevice,
+    udp_rx_buf: &mut [u8],
+    wg_out: &mut [u8],
+) -> bool {
+    match engine {
+        DriverEngine::Client { tunn, peer_addr } => drain_udp_rx(
+            udp_socket, tunn, config, peer_addr, device, udp_rx_buf, wg_out,
+        ),
+        DriverEngine::Server {
+            local_secret,
+            local_pub,
+            rate_limiter,
+            peers,
+            peers_by_pubkey,
+            peers_by_idx,
+        } => drain_udp_rx_server(
+            udp_socket,
+            local_secret,
+            local_pub,
+            rate_limiter,
+            peers,
+            peers_by_pubkey,
+            peers_by_idx,
+            device,
+            udp_rx_buf,
+            wg_out,
+        ),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_udp_rx_server(
+    udp_socket: &MioUdpSocket,
+    local_secret: &boringtun::x25519::StaticSecret,
+    local_pub: &boringtun::x25519::PublicKey,
+    rate_limiter: &RateLimiter,
+    peers: &mut [ServerPeer],
+    peers_by_pubkey: &HashMap<[u8; 32], usize>,
+    peers_by_idx: &HashMap<u32, usize>,
+    device: &mut WgDevice,
+    udp_rx_buf: &mut [u8],
+    wg_out: &mut [u8],
+) -> bool {
+    for _ in 0..MAX_UDP_RX_PER_POLL {
+        let (n, src_addr) = loop {
+            match udp_socket.recv_from(udp_rx_buf) {
+                Ok(pair) => break pair,
+                Err(err) if err.kind() == io::ErrorKind::WouldBlock => return false,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => {
+                    log::debug!("thurm-wg server UDP recv_from error: {err}");
+                    return false;
+                }
+            }
+        };
+        if n == 0 {
+            continue;
+        }
+
+        let datagram = &udp_rx_buf[..n];
+        let incoming_type = datagram
+            .get(..4)
+            .and_then(|b| b.try_into().ok())
+            .map(u32::from_le_bytes);
+
+        let peer_idx = match rate_limiter.verify_packet(Some(src_addr.ip()), datagram, wg_out) {
+            Ok(packet) => match packet {
+                Packet::HandshakeInit(ref p) => {
+                    let Ok(hh) = parse_handshake_anon(local_secret, local_pub, p) else {
+                        continue;
+                    };
+                    let Some(&idx) = peers_by_pubkey.get(&hh.peer_static_public) else {
+                        // Fail-closed: unknown peer static public key is dropped silently.
+                        continue;
+                    };
+                    idx
+                }
+                Packet::HandshakeResponse(ref p) => {
+                    let Some(&idx) = peers_by_idx.get(&(p.receiver_idx >> 8)) else {
+                        continue;
+                    };
+                    idx
+                }
+                Packet::PacketCookieReply(ref p) => {
+                    let Some(&idx) = peers_by_idx.get(&(p.receiver_idx >> 8)) else {
+                        continue;
+                    };
+                    idx
+                }
+                Packet::PacketData(ref p) => {
+                    let Some(&idx) = peers_by_idx.get(&(p.receiver_idx >> 8)) else {
+                        continue;
+                    };
+                    idx
+                }
+            },
+            Err(TunnResult::WriteToNetwork(cookie_pkt)) => {
+                // Stateless COOKIE_REPLY under load: reply directly to src_addr without mutating
+                // any peer's endpoint.
+                send_udp_packet(udp_socket, cookie_pkt, src_addr);
+                continue;
+            }
+            Err(_) => continue,
+        };
+
+        let peer = &mut peers[peer_idx];
+        match peer.tunn.decapsulate(Some(src_addr.ip()), datagram, wg_out) {
+            TunnResult::WriteToNetwork(pkt) => {
+                let out_type = pkt
+                    .get(..4)
+                    .and_then(|b| b.try_into().ok())
+                    .map(u32::from_le_bytes);
+                if out_type == Some(WG_MSG_COOKIE_REPLY) {
+                    send_udp_packet(udp_socket, pkt, src_addr);
+                } else {
+                    if matches!(out_type, Some(WG_MSG_HANDSHAKE_RESP | WG_MSG_DATA)) {
+                        peer.endpoint = Some(src_addr);
+                    }
+                    let ep = peer.endpoint.unwrap_or(src_addr);
+                    send_udp_packet(udp_socket, pkt, ep);
+                    if out_type == Some(WG_MSG_DATA) {
+                        drain_queued_wg(&mut peer.tunn, udp_socket, ep, wg_out);
+                    }
+                }
+            }
+            TunnResult::WriteToTunnelV4(ip_pkt, src_ip) => {
+                peer.endpoint = Some(src_addr);
+                let boringtun_src = IpAddr::V4(src_ip);
+                match validate_inbound_ip_packet(ip_pkt, true) {
+                    Some(hdr_src)
+                        if hdr_src == boringtun_src && peer.matches_allowed_ips(hdr_src) =>
+                    {
+                        let _ = device.push_rx(ip_pkt.to_vec());
+                    }
+                    _ => {
+                        log::warn!(
+                            "thurm-wg server dropped invalid/spoofed IPv4 packet from peer {} claiming {boringtun_src}",
+                            peer.identity.public_key
+                        );
+                    }
+                }
+                drain_queued_wg(&mut peer.tunn, udp_socket, src_addr, wg_out);
+            }
+            TunnResult::WriteToTunnelV6(ip_pkt, src_ip) => {
+                peer.endpoint = Some(src_addr);
+                let boringtun_src = IpAddr::V6(src_ip);
+                match validate_inbound_ip_packet(ip_pkt, false) {
+                    Some(hdr_src)
+                        if hdr_src == boringtun_src && peer.matches_allowed_ips(hdr_src) =>
+                    {
+                        let _ = device.push_rx(ip_pkt.to_vec());
+                    }
+                    _ => {
+                        log::warn!(
+                            "thurm-wg server dropped invalid/spoofed IPv6 packet from peer {} claiming {boringtun_src}",
+                            peer.identity.public_key
+                        );
+                    }
+                }
+                drain_queued_wg(&mut peer.tunn, udp_socket, src_addr, wg_out);
+            }
+            TunnResult::Done => {
+                if incoming_type == Some(WG_MSG_DATA) {
+                    peer.endpoint = Some(src_addr);
+                    drain_queued_wg(&mut peer.tunn, udp_socket, src_addr, wg_out);
+                }
+            }
+            TunnResult::Err(err) => {
+                log::trace!("thurm-wg server decapsulate error from {src_addr}: {err:?}");
+            }
+        }
+    }
+    true
 }
 
 fn drain_udp_rx(
@@ -1680,6 +3090,47 @@ fn drain_queued_wg(
     }
 }
 
+fn flush_wg_tx_engine(
+    device: &mut WgDevice,
+    engine: &mut DriverEngine,
+    config: &DriverConfig,
+    udp_socket: &MioUdpSocket,
+    wg_out: &mut [u8],
+) -> bool {
+    match engine {
+        DriverEngine::Client { tunn, peer_addr } => {
+            flush_wg_tx(device, tunn, config, udp_socket, *peer_addr, wg_out)
+        }
+        DriverEngine::Server { peers, .. } => {
+            let mut any = false;
+            while let Some(ip_pkt) = device.pop_tx() {
+                let Some(dst_ip) = Tunn::dst_address(&ip_pkt) else {
+                    continue;
+                };
+                let Some(peer) = peers.iter_mut().find(|p| p.matches_allowed_ips(dst_ip)) else {
+                    log::warn!("thurm-wg server dropped outbound packet to disallowed {dst_ip}");
+                    continue;
+                };
+                let Some(ep) = peer.endpoint else {
+                    continue;
+                };
+                any = true;
+                match peer.tunn.encapsulate(&ip_pkt, wg_out) {
+                    TunnResult::WriteToNetwork(pkt) => {
+                        send_udp_packet(udp_socket, pkt, ep);
+                    }
+                    TunnResult::Done => {}
+                    TunnResult::Err(err) => {
+                        log::debug!("thurm-wg server encapsulate error: {err:?}");
+                    }
+                    _ => {}
+                }
+            }
+            any
+        }
+    }
+}
+
 fn flush_wg_tx(
     device: &mut WgDevice,
     tunn: &mut Tunn,
@@ -1710,6 +3161,263 @@ fn flush_wg_tx(
         }
     }
     any
+}
+
+fn pump_listeners(
+    engine: &DriverEngine,
+    sockets: &mut SocketSet<'_>,
+    listeners: &mut [ListenerEntry],
+    active_sockets: &mut Vec<ActiveSocket>,
+    did_work: &mut bool,
+) {
+    let mut total_sockets = total_tcp_sockets(active_sockets, listeners);
+
+    for entry in listeners.iter_mut() {
+        let mut st = entry.shared.state.lock();
+        if st.closed {
+            continue;
+        }
+
+        let mut i = 0;
+        let mut notify_accept = false;
+        while i < entry.pending_handles.len() {
+            let handle = entry.pending_handles[i];
+            let sock = sockets.get_mut::<TcpSocket>(handle);
+            let state = sock.state();
+            match state {
+                TcpState::Listen | TcpState::SynSent | TcpState::SynReceived => {
+                    i += 1;
+                }
+                TcpState::Closed | TcpState::TimeWait => {
+                    entry.pending_handles.swap_remove(i);
+                    sockets.remove(handle);
+                    total_sockets = total_sockets.saturating_sub(1);
+                    *did_work = true;
+                }
+                TcpState::Established
+                | TcpState::CloseWait
+                | TcpState::FinWait1
+                | TcpState::FinWait2
+                | TcpState::Closing
+                | TcpState::LastAck => {
+                    if st.accepted.len() >= MAX_ACCEPT_QUEUE {
+                        i += 1;
+                        continue;
+                    }
+                    entry.pending_handles.swap_remove(i);
+                    let peer_addr = sock.remote_endpoint().map(from_smol_ep);
+                    let local_addr = sock.local_endpoint().map(from_smol_ep);
+                    let peer_wg_identity =
+                        peer_addr.and_then(|ep| engine.resolve_peer_identity(ep.ip()));
+
+                    let sock_shared = Arc::new(SocketShared::new(peer_addr));
+                    {
+                        let mut io = sock_shared.state.lock();
+                        io.connect_status = ConnectStatus::Connected;
+                        io.was_connected = true;
+                        io.peer_fin_seen = !matches!(state, TcpState::Established);
+                        io.local_addr = local_addr;
+                        io.peer_wg_identity = peer_wg_identity;
+                    }
+                    active_sockets.push(ActiveSocket {
+                        handle,
+                        shared: Arc::clone(&sock_shared),
+                        local_port: entry.port,
+                        linger_deadline: None,
+                        aborted: false,
+                        abort_polls: 0,
+                    });
+                    st.accepted.push_back(sock_shared);
+                    notify_accept = true;
+                    *did_work = true;
+                }
+            }
+        }
+
+        let accepted_len = st.accepted.len();
+        let waker = if notify_accept {
+            st.accept_waker.take()
+        } else {
+            None
+        };
+        drop(st);
+        if notify_accept {
+            entry.shared.notify.notify_all();
+            if let Some(w) = waker {
+                w.wake();
+            }
+        }
+
+        let mut listening = entry
+            .pending_handles
+            .iter()
+            .filter(|h| sockets.get::<TcpSocket>(**h).state() == TcpState::Listen)
+            .count();
+        while listening < LISTENER_BACKLOG
+            && accepted_len < MAX_ACCEPT_QUEUE
+            && total_sockets < MAX_SOCKETS
+        {
+            let mut tcp = new_tcp_socket();
+            if let Err(err) = tcp.listen(entry.port) {
+                log::debug!(
+                    "thurm-wg failed to replenish listen socket on {}: {err:?}",
+                    entry.port
+                );
+                break;
+            }
+            entry.pending_handles.push(sockets.add(tcp));
+            listening += 1;
+            total_sockets += 1;
+            *did_work = true;
+        }
+    }
+}
+
+fn reap_closed_listeners(
+    listeners: &mut Vec<ListenerEntry>,
+    sockets: &mut SocketSet<'_>,
+    active_sockets: &mut Vec<ActiveSocket>,
+) -> bool {
+    let mut emitted_abort = false;
+    let mut i = 0;
+    while i < listeners.len() {
+        let is_closed = listeners[i].shared.state.lock().closed;
+        if !is_closed {
+            i += 1;
+            continue;
+        }
+
+        let entry = listeners.swap_remove(i);
+        let unaccepted: Vec<Arc<SocketShared>> = {
+            let mut st = entry.shared.state.lock();
+            st.accepted.drain(..).collect()
+        };
+        for sock_shared in unaccepted {
+            let wakers = {
+                let mut io = sock_shared.state.lock();
+                io.local_closed = true;
+                take_wakers(&mut io)
+            };
+            sock_shared.notify_waiters(wakers);
+        }
+
+        for handle in entry.pending_handles {
+            let sock = sockets.get_mut::<TcpSocket>(handle);
+            let state = sock.state();
+            if matches!(state, TcpState::Listen | TcpState::Closed) || !sock.is_open() {
+                sock.abort();
+                sockets.remove(handle);
+            } else {
+                sock.abort();
+                let dead_shared = Arc::new(SocketShared::new(None));
+                dead_shared.state.lock().local_closed = true;
+                active_sockets.push(ActiveSocket {
+                    handle,
+                    shared: dead_shared,
+                    local_port: entry.port,
+                    linger_deadline: None,
+                    aborted: true,
+                    abort_polls: 0,
+                });
+                emitted_abort = true;
+            }
+        }
+    }
+    emitted_abort
+}
+
+fn pump_udp_sockets(
+    config: &DriverConfig,
+    sockets: &mut SocketSet<'_>,
+    active_udp_sockets: &mut [ActiveUdpSocket],
+    did_work: &mut bool,
+) {
+    for entry in active_udp_sockets.iter_mut() {
+        let sock = sockets.get_mut::<UdpSocket>(entry.handle);
+        let mut notify_recv = false;
+        let mut notify_send = false;
+        let mut io = entry.shared.state.lock();
+
+        if io.local_closed {
+            sock.close();
+            continue;
+        }
+
+        while io.rx_queue.len() < UDP_QUEUE_PACKETS {
+            match sock.recv() {
+                Ok((payload, meta)) => {
+                    let src_addr = normalize_socket_addr(from_smol_ep(meta.endpoint));
+                    io.rx_queue.push_back((src_addr, payload.to_vec()));
+                    notify_recv = true;
+                    *did_work = true;
+                }
+                Err(_) => break,
+            }
+        }
+
+        while sock.can_send() {
+            let Some(&(target, _)) = io.tx_queue.front() else {
+                break;
+            };
+            let local_address = config.select_local_ip(target.ip()).map(to_smol_ip);
+            let meta = smoltcp::socket::udp::UdpMetadata {
+                endpoint: IpEndpoint::new(to_smol_ip(target.ip()), target.port()),
+                local_address,
+                meta: Default::default(),
+            };
+            let send_res = {
+                let (_, payload) = io.tx_queue.front().expect("checked non-empty");
+                sock.send_slice(payload, meta)
+            };
+            match send_res {
+                Ok(()) => {
+                    io.tx_queue.pop_front();
+                    notify_send = true;
+                    *did_work = true;
+                }
+                Err(UdpSendError::BufferFull) => break,
+                Err(UdpSendError::Unaddressable) => {
+                    io.tx_queue.pop_front();
+                    notify_send = true;
+                }
+            }
+        }
+
+        let recv_waker = if notify_recv {
+            io.recv_waker.take()
+        } else {
+            None
+        };
+        let send_waker = if notify_send {
+            io.send_waker.take()
+        } else {
+            None
+        };
+        drop(io);
+        if notify_recv || notify_send {
+            entry.shared.notify.notify_all();
+        }
+        if let Some(w) = recv_waker {
+            w.wake();
+        }
+        if let Some(w) = send_waker {
+            w.wake();
+        }
+    }
+}
+
+fn reap_udp_sockets(sockets: &mut SocketSet<'_>, active_udp_sockets: &mut Vec<ActiveUdpSocket>) {
+    let mut i = 0;
+    while i < active_udp_sockets.len() {
+        let local_closed = active_udp_sockets[i].shared.state.lock().local_closed;
+        if local_closed {
+            let entry = active_udp_sockets.swap_remove(i);
+            sockets.get_mut::<UdpSocket>(entry.handle).close();
+            sockets.remove(entry.handle);
+        } else {
+            i += 1;
+        }
+    }
 }
 
 fn pump_sockets(
@@ -1977,12 +3685,29 @@ fn bind_udp_for_candidates(
 
 fn alloc_ephemeral_port(
     active_sockets: &[ActiveSocket],
+    listeners: &[ListenerEntry],
     next_ephemeral_port: &mut u16,
 ) -> Option<u16> {
     for _ in 0..16384 {
         let port = *next_ephemeral_port;
         *next_ephemeral_port = if port == u16::MAX { 49152 } else { port + 1 };
-        if !active_sockets.iter().any(|s| s.local_port == port) {
+        if !active_sockets.iter().any(|s| s.local_port == port)
+            && !listeners.iter().any(|l| l.port == port)
+        {
+            return Some(port);
+        }
+    }
+    None
+}
+
+fn alloc_udp_ephemeral_port(
+    active_udp_sockets: &[ActiveUdpSocket],
+    next_udp_ephemeral_port: &mut u16,
+) -> Option<u16> {
+    for _ in 0..16384 {
+        let port = *next_udp_ephemeral_port;
+        *next_udp_ephemeral_port = if port == u16::MAX { 49152 } else { port + 1 };
+        if !active_udp_sockets.iter().any(|s| s.local_port == port) {
             return Some(port);
         }
     }
@@ -2648,12 +4373,8 @@ mod tests {
         let alive = Arc::new(AtomicBool::new(true));
 
         let shared_bg = Arc::clone(&shared);
-        let fut = wait_for_socket_ready_async(
-            Arc::clone(&shared),
-            waker,
-            alive,
-            Duration::from_secs(5),
-        );
+        let fut =
+            wait_for_socket_ready_async(Arc::clone(&shared), waker, alive, Duration::from_secs(5));
         let mut pinned = Box::pin(fut);
         // Poll once to arm `DialCancelGuard` in Pending state.
         let noop_waker = std::task::Waker::noop();
@@ -2669,3 +4390,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "tunnel_m1_tests.rs"]
+mod m1_tests;

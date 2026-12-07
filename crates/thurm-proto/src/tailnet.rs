@@ -50,6 +50,8 @@ pub enum PrincipalKind {
     Peer,
     /// A tailnet caller Tailscale identified.
     Tailscale,
+    /// A WireGuard peer authenticated by its Curve25519 static public key.
+    WireGuard,
 }
 
 /// The state of serving over Tailscale, as `TailscaleStatus` answers and
@@ -252,13 +254,42 @@ mod tests {
     }
 
     #[test]
-    fn ingress_cannot_claim_a_peer() {
-        let json = br#"{"kind":"peer","uid":0,"display":"root"}"#;
-        let mut buf = (json.len() as u32).to_le_bytes().to_vec();
-        buf.extend_from_slice(json);
-        let p = read_ingress(&mut &buf[..]).unwrap();
-        assert_eq!(p.kind, PrincipalKind::Tailscale);
-        assert_eq!(p.uid, None);
+    fn ingress_cannot_claim_a_peer_or_wireguard() {
+        for json in [
+            &br#"{"kind":"peer","uid":0,"display":"root"}"#[..],
+            &br#"{"kind":"wire_guard","uid":0,"node":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","display":"wg"}"#[..],
+        ] {
+            let mut buf = (json.len() as u32).to_le_bytes().to_vec();
+            buf.extend_from_slice(json);
+            let p = read_ingress(&mut &buf[..]).unwrap();
+            assert_eq!(p.kind, PrincipalKind::Tailscale);
+            assert_eq!(p.uid, None);
+        }
+    }
+
+    #[test]
+    fn principal_kind_wireguard_roundtrips_and_preserves_discriminants() {
+        assert_eq!(postcard::to_stdvec(&PrincipalKind::Peer).unwrap(), vec![0]);
+        assert_eq!(
+            postcard::to_stdvec(&PrincipalKind::Tailscale).unwrap(),
+            vec![1]
+        );
+        assert_eq!(
+            postcard::to_stdvec(&PrincipalKind::WireGuard).unwrap(),
+            vec![2]
+        );
+        let p = Principal {
+            kind: PrincipalKind::WireGuard,
+            display: "alice".into(),
+            node: Some("AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=".into()),
+            remote_addr: Some("10.77.0.2:54321".into()),
+            via: Some("wireguard".into()),
+            ..Default::default()
+        };
+        let bytes = postcard::to_stdvec(&p).unwrap();
+        assert_eq!(postcard::from_bytes::<Principal>(&bytes).unwrap(), p);
+        let json = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<Principal>(&json).unwrap(), p);
     }
 
     #[test]

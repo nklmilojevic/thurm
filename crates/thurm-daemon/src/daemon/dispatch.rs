@@ -108,6 +108,7 @@ impl Daemon {
             req,
             Request::RunCommand { .. }
                 | Request::SetSetting { .. }
+                | Request::SetTheme { .. }
                 | Request::ReloadConfig
                 | Request::Shutdown { .. }
                 | Request::RevokePhone { .. }
@@ -610,7 +611,12 @@ impl Daemon {
                         .lock()
                         .as_ref()
                         .is_some_and(ext::peer_is_our_app);
-                    let verified = our_app || self.came_through_tailnet_helper(client);
+                    let verified = our_app
+                        || self.came_through_tailnet_helper(client)
+                        || client.principal.lock().as_ref().is_some_and(|p| {
+                            p.kind == thurm_proto::PrincipalKind::WireGuard
+                                && p.node.as_deref().is_some_and(|k| !k.is_empty())
+                        });
                     client.clip_verified.store(verified, Ordering::Relaxed);
                 }
                 // Plugins' questions go only to a desktop app of this user on this machine:
@@ -1285,6 +1291,9 @@ impl Daemon {
                     log::info!("client {}: a phone was revoked; dropping it", c.id);
                     c.revoked.store(true, Ordering::SeqCst);
                     if let Some(s) = c.socket.lock().as_ref() {
+                        let _ = s.shutdown(std::net::Shutdown::Both);
+                    }
+                    if let Some(s) = c.wg_socket.lock().as_ref() {
                         let _ = s.shutdown(std::net::Shutdown::Both);
                     }
                 }

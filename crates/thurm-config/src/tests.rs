@@ -1859,3 +1859,201 @@ command_glob = "rm *"
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn wireguard_listen_parsing_validation_unknown_warnings_overlay_and_redaction() {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt;
+
+    let priv_b64 = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+    let pub_a = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+    let pub_b = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+    let psk_b64 = "BAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQ=";
+
+    // 1. Defaults when omitted.
+    let def = Config::default();
+    assert!(!def.wireguard_listen.enabled);
+    assert_eq!(def.wireguard_listen.listen, WG_DEFAULT_LISTEN_ADDR);
+    assert_eq!(def.wireguard_listen.port, WG_DEFAULT_LISTEN_PORT);
+    assert!(def.wireguard_listen.peers.is_empty());
+
+    // 2. Valid [wireguard.listen] alongside [wireguard.<profile>] parses cleanly.
+    let valid_toml = format!(
+        r#"
+[wireguard.home]
+endpoint = "203.0.113.10:51820"
+server_public_key = "{pub_a}"
+private_key_file = "/tmp/home.key"
+address = "10.0.10.2/24"
+
+[wireguard.listen]
+enabled = true
+listen = "[::]:51821"
+port = 7299
+private_key = "{priv_b64}"
+address = "10.77.0.1/24, fd00:77::1/64"
+mtu = 1380
+
+[[wireguard.listen.peers]]
+name = "phone"
+public_key = "{pub_a}"
+preshared_key = "{psk_b64}"
+allowed_ips = ["10.77.0.2/32", "fd00:77::2/128"]
+"#
+    );
+    let (cfg, warnings) = Config::parse_with_warnings(&valid_toml).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(cfg.wireguard("home").is_some());
+    assert!(cfg.wireguard("listen").is_none());
+    assert!(cfg.wireguard_listen.enabled);
+    assert_eq!(cfg.wireguard_listen.listen, "[::]:51821");
+    assert_eq!(cfg.wireguard_listen.port, 7299);
+    assert_eq!(cfg.wireguard_listen.peers.len(), 1);
+    assert_eq!(cfg.wireguard_listen.peers[0].name.as_deref(), Some("phone"));
+
+    // RedactedSecret hides secrets in Debug and value_of().
+    let dbg = format!("{:?}", cfg.wireguard_listen);
+    assert!(!dbg.contains(priv_b64), "{dbg}");
+    assert!(!dbg.contains(psk_b64), "{dbg}");
+    let val_json = settings::value_of(&cfg, "wireguard").unwrap().to_string();
+    assert!(!val_json.contains(priv_b64), "{val_json}");
+    assert!(!val_json.contains(psk_b64), "{val_json}");
+    assert!(val_json.contains(WG_REDACTED_SENTINEL), "{val_json}");
+
+    // 3. Reserved profile name "listen" / "LISTEN" rejected.
+    assert!(validate_wireguard_name("listen").is_err());
+    assert!(validate_wireguard_name("LISTEN").is_err());
+    assert!(Config::parse(&format!(
+        "[wireguard.LISTEN]\nendpoint = \"203.0.113.10:51820\"\nserver_public_key = \"{pub_a}\"\nprivate_key_file = \"/tmp/k\"\naddress = \"10.0.0.2/24\"\n"
+    )).is_err());
+
+    // 4. Fail-closed rules when enabled = true and structural invariants.
+    for bad in [
+        // Missing key
+        format!("[wireguard.listen]\nenabled = true\naddress = \"10.77.0.1/24\"\n[[wireguard.listen.peers]]\npublic_key = \"{pub_a}\"\nallowed_ips = [\"10.77.0.2/32\"]\n"),
+        // Missing address
+        format!("[wireguard.listen]\nenabled = true\nprivate_key = \"{priv_b64}\"\n[[wireguard.listen.peers]]\npublic_key = \"{pub_a}\"\nallowed_ips = [\"10.77.0.2/32\"]\n"),
+        // Empty peers
+        format!("[wireguard.listen]\nenabled = true\nprivate_key = \"{priv_b64}\"\naddress = \"10.77.0.1/24\"\n"),
+        // Duplicate peer public keys
+        format!("[wireguard.listen]\nenabled = true\nprivate_key = \"{priv_b64}\"\naddress = \"10.77.0.1/24\"\n[[wireguard.listen.peers]]\npublic_key = \"{pub_a}\"\nallowed_ips = [\"10.77.0.2/32\"]\n[[wireguard.listen.peers]]\npublic_key = \"{pub_a}\"\nallowed_ips = [\"10.77.0.3/32\"]\n"),
+        // Overlapping peer allowed_ips
+        format!("[wireguard.listen]\nenabled = true\nprivate_key = \"{priv_b64}\"\naddress = \"10.77.0.1/24\"\n[[wireguard.listen.peers]]\npublic_key = \"{pub_a}\"\nallowed_ips = [\"10.77.0.0/25\"]\n[[wireguard.listen.peers]]\npublic_key = \"{pub_b}\"\nallowed_ips = [\"10.77.0.2/32\"]\n"),
+        // Peer allowed_ips overlaps local interface address
+        format!("[wireguard.listen]\nenabled = true\nprivate_key = \"{priv_b64}\"\naddress = \"10.77.0.1/24\"\n[[wireguard.listen.peers]]\npublic_key = \"{pub_a}\"\nallowed_ips = [\"10.77.0.0/24\"]\n"),
+        // IPv4-mapped IPv6 multicast / broadcast listen addresses
+        "[wireguard.listen]\nlisten = \"[::ffff:224.0.0.1]:51820\"\n".to_owned(),
+        "[wireguard.listen]\nlisten = \"[::ffff:255.255.255.255]:51820\"\n".to_owned(),
+        "[wireguard.listen]\nlisten = \"0.0.0.0:0\"\n".to_owned(),
+        "[wireguard.listen]\nport = 0\n".to_owned(),
+    ] {
+        assert!(Config::parse(&bad).is_err(), "must reject:\n{bad}");
+    }
+
+    // 5. serde_ignored unknown-field warnings preserved inside both [wireguard.listen] & profiles.
+    let with_unknown = format!(
+        r#"
+[wireguard.home]
+endpoint = "203.0.113.10:51820"
+server_public_key = "{pub_a}"
+private_key_file = "/tmp/home.key"
+address = "10.0.10.2/24"
+bogus_profile_key = true
+
+[wireguard.listen]
+enabled = false
+bogus_listen_key = 42
+
+[[wireguard.listen.peers]]
+public_key = "{pub_a}"
+allowed_ips = ["10.77.0.2/32"]
+bogus_peer_key = "x"
+"#
+    );
+    let (_, w) = Config::parse_with_warnings(&with_unknown).unwrap();
+    assert!(w.iter().any(|m| m.contains("wireguard.home.bogus_profile_key")), "{w:?}");
+    assert!(w.iter().any(|m| m.contains("wireguard.listen.bogus_listen_key")), "{w:?}");
+    assert!(w.iter().any(|m| m.contains("bogus_peer_key")), "{w:?}");
+
+    // 6. Partial [wireguard.listen] overlay overrides preserve base keys, [[peers]] replaces atomically,
+    //    edit_remotes preserves partial [wireguard.listen] override, view_at redacts secrets, and
+    //    inline peer preshared_key triggers 0o600 overlay write.
+    let dir = std::env::temp_dir().join(format!("thurm-wg-listen-cfg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    let overlay_path = overlay::path_beside(&cfg_path);
+
+    std::fs::write(
+        &cfg_path,
+        format!(
+            r#"
+[wireguard.listen]
+enabled = true
+listen = "0.0.0.0:51820"
+port = 7297
+private_key = "{priv_b64}"
+address = "10.77.0.1/24"
+
+[[wireguard.listen.peers]]
+name = "phone"
+public_key = "{pub_a}"
+preshared_key = "{psk_b64}"
+allowed_ips = ["10.77.0.2/32"]
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::write(&overlay_path, "[wireguard.listen]\nport = 7298\n").unwrap();
+
+    let (merged, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(merged.wireguard_listen.enabled);
+    assert_eq!(merged.wireguard_listen.port, 7298);
+    assert_eq!(merged.wireguard_listen.address.as_deref(), Some("10.77.0.1/24"));
+    assert_eq!(merged.wireguard_listen.peers.len(), 1);
+    assert_eq!(merged.wireguard_listen.peers[0].public_key, pub_a);
+
+    // edit_remotes with partial [wireguard.listen] overlay must succeed without clobbering base keys.
+    let host = RemoteConfig {
+        name: "devbox".into(),
+        host: "me@devbox".into(),
+        ..Default::default()
+    };
+    overlay::edit_remotes(&cfg_path, |t| with_remote_added(t, &host)).unwrap();
+    let (after_remote, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(after_remote.remote("devbox").is_some());
+    assert!(after_remote.wireguard_listen.enabled);
+    assert_eq!(after_remote.wireguard_listen.port, 7298);
+
+    // view_at redacts base and overlay secrets at all depths.
+    let view = settings::view_at(&cfg_path).to_string();
+    assert!(!view.contains(priv_b64), "view_at leaked listen private_key");
+    assert!(!view.contains(psk_b64), "view_at leaked listen peer preshared_key");
+
+    // Overlay with inline peer preshared_key only -> write_file enforces 0o600.
+    std::fs::write(
+        &overlay_path,
+        format!(
+            "[[wireguard.listen.peers]]\nname = \"ipad\"\npublic_key = \"{pub_b}\"\npreshared_key = \"{psk_b64}\"\nallowed_ips = [\"10.77.0.3/32\"]\n\n[[remote]]\nname = \"devbox\"\nhost = \"me@devbox\"\n"
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    std::fs::set_permissions(&overlay_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    overlay::edit_remotes(&cfg_path, |t| with_remote_setting(t, "devbox", "enabled", "false"))
+        .unwrap();
+    #[cfg(unix)]
+    {
+        let mode = std::fs::metadata(&overlay_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "inline peer preshared_key must enforce 0o600");
+    }
+    let (replaced_peers, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(replaced_peers.wireguard_listen.peers.len(), 1);
+    assert_eq!(replaced_peers.wireguard_listen.peers[0].public_key, pub_b);
+    assert!(replaced_peers.wireguard_listen.enabled);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
