@@ -316,21 +316,18 @@ impl ReplayExportSnapshot {
         title: Option<&str>,
         literal_secrets: &[&str],
     ) -> ReplayCast {
-        let mut lines: Vec<(Option<PaneSize>, String)> = Vec::with_capacity(self.events.len());
+        let mut lines: Vec<CastLine> = Vec::with_capacity(self.events.len());
         let mut run: Vec<(u64, &str)> = Vec::new();
 
-        let flush_run =
-            |run: &mut Vec<(u64, &str)>, lines: &mut Vec<(Option<PaneSize>, String)>| {
-                if run.is_empty() {
-                    return;
-                }
-                for (dt_us, chunk) in redact_output_run(run, literal_secrets) {
-                    if let Some(line) = format_output_line(dt_us, &chunk) {
-                        lines.push((None, line));
-                    }
-                }
-                run.clear();
-            };
+        let flush_run = |run: &mut Vec<(u64, &str)>, lines: &mut Vec<CastLine>| {
+            if run.is_empty() {
+                return;
+            }
+            for (dt_us, chunk) in redact_output_run(run, literal_secrets) {
+                lines.extend(CastLine::output(dt_us, &chunk));
+            }
+            run.clear();
+        };
 
         for ev in &self.events {
             match ev {
@@ -340,9 +337,7 @@ impl ReplayExportSnapshot {
                     suppressed: true,
                 } => {
                     flush_run(&mut run, &mut lines);
-                    if let Some(line) = format_output_line(*dt_us, data) {
-                        lines.push((None, line));
-                    }
+                    lines.extend(CastLine::output(*dt_us, data));
                 }
                 ReplayEvent::Output {
                     dt_us,
@@ -353,9 +348,7 @@ impl ReplayExportSnapshot {
                 }
                 ReplayEvent::Resize { dt_us, size } => {
                     flush_run(&mut run, &mut lines);
-                    if let Some(line) = format_resize_line(*dt_us, *size) {
-                        lines.push((Some(*size), line));
-                    }
+                    lines.extend(CastLine::resize(*dt_us, *size));
                 }
             }
         }
@@ -365,10 +358,23 @@ impl ReplayExportSnapshot {
         let mut header_size = self.initial_size;
         let mut truncated = self.truncated;
         let mut start_idx = 0usize;
-        let mut events_bytes: usize = lines.iter().map(|(_, l)| l.len()).sum();
+        let mut events_bytes: usize = lines.iter().map(CastLine::max_len).sum();
 
         loop {
-            let header = format_header_line(header_size, self.start_unix, clean_title.as_deref());
+            // A resize ahead of the first output belongs in the header: left as an event it
+            // would pin the start of the recording to an idle pane's creation time.
+            while let Some(line) = lines.get(start_idx)
+                && let Some(size) = line.resize
+            {
+                header_size = size;
+                events_bytes = events_bytes.saturating_sub(line.max_len());
+                start_idx += 1;
+            }
+            // Event times are stored relative to pane creation. Players wait out the time
+            // before the first event, so the export starts at the first event it keeps.
+            let base_us = lines.get(start_idx).map_or(0, |line| line.dt_us);
+            let timestamp = self.start_unix.saturating_add(base_us / 1_000_000);
+            let header = format_header_line(header_size, timestamp, clean_title.as_deref());
             if header.len().saturating_add(events_bytes) <= REPLAY_EXPORT_MAX_BYTES
                 || start_idx >= lines.len()
             {
@@ -381,15 +387,15 @@ impl ReplayExportSnapshot {
                 if header.len() <= REPLAY_EXPORT_MAX_BYTES {
                     cast.push_str(&header);
                     if header.len().saturating_add(events_bytes) <= REPLAY_EXPORT_MAX_BYTES {
-                        for (_, line) in &lines[start_idx..] {
-                            cast.push_str(line);
+                        for line in &lines[start_idx..] {
+                            line.write(base_us, &mut cast);
                         }
                     } else {
                         truncated = true;
                     }
                 } else {
                     truncated = true;
-                    let minimal = format_header_line(header_size, self.start_unix, None);
+                    let minimal = format_header_line(header_size, timestamp, None);
                     cast.push_str(&minimal);
                 }
                 return ReplayCast {
@@ -399,13 +405,61 @@ impl ReplayExportSnapshot {
                 };
             }
             truncated = true;
-            let (resize, line) = &lines[start_idx];
-            events_bytes = events_bytes.saturating_sub(line.len());
-            if let Some(sz) = resize {
-                header_size = *sz;
-            }
+            events_bytes = events_bytes.saturating_sub(lines[start_idx].max_len());
             start_idx += 1;
         }
+    }
+}
+
+/// One event line of the export, kept apart from its time so the time can be rebased to the
+/// first line the export keeps.
+struct CastLine {
+    resize: Option<PaneSize>,
+    dt_us: u64,
+    /// Everything after the time: `"o","..."]\n`.
+    rest: String,
+}
+
+impl CastLine {
+    fn output(dt_us: u64, data: &str) -> Option<Self> {
+        if data.is_empty() {
+            return None;
+        }
+        Self::new(None, dt_us, "o", data)
+    }
+
+    fn resize(dt_us: u64, size: PaneSize) -> Option<Self> {
+        let dims = format!("{}x{}", size.cols.max(1), size.rows.max(1));
+        Self::new(Some(size), dt_us, "r", &dims)
+    }
+
+    fn new(resize: Option<PaneSize>, dt_us: u64, kind: &str, payload: &str) -> Option<Self> {
+        let json = serde_json::to_string(&(kind, payload)).ok()?;
+        let mut rest = json.strip_prefix('[')?.to_owned();
+        rest.push('\n');
+        Some(Self {
+            resize,
+            dt_us,
+            rest,
+        })
+    }
+
+    /// Upper bound of the written length for any base: a rebased time has no more integer
+    /// digits than the stored one, and at most six decimals.
+    fn max_len(&self) -> usize {
+        let secs = self.dt_us / 1_000_000;
+        let secs_digits = secs.checked_ilog10().map_or(1, |d| d as usize + 1);
+        // `[` + seconds + `.` and six decimals + `,` + rest
+        1 + secs_digits + 7 + 1 + self.rest.len()
+    }
+
+    fn write(&self, base_us: u64, out: &mut String) {
+        let dt = (self.dt_us.saturating_sub(base_us) as f64) / 1_000_000.0;
+        let time = serde_json::to_string(&dt).unwrap_or_else(|_| "0.0".to_owned());
+        out.push('[');
+        out.push_str(&time);
+        out.push(',');
+        out.push_str(&self.rest);
     }
 }
 
@@ -431,11 +485,7 @@ fn sanitize_header_title(title: Option<&str>) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(256)
-        .collect();
+    let cleaned: String = raw.chars().filter(|c| !c.is_control()).take(256).collect();
     let trimmed = cleaned.trim();
     if trimmed.is_empty() {
         None
@@ -458,24 +508,6 @@ fn format_header_line(size: PaneSize, timestamp: u64, title: Option<&str>) -> St
     let mut line = serde_json::to_string(&header).expect("serialize asciicast header");
     line.push('\n');
     line
-}
-
-fn format_output_line(dt_us: u64, data: &str) -> Option<String> {
-    if data.is_empty() {
-        return None;
-    }
-    let dt = (dt_us as f64) / 1_000_000.0;
-    let mut line = serde_json::to_string(&(dt, "o", data)).ok()?;
-    line.push('\n');
-    Some(line)
-}
-
-fn format_resize_line(dt_us: u64, size: PaneSize) -> Option<String> {
-    let dt = (dt_us as f64) / 1_000_000.0;
-    let dims = format!("{}x{}", size.cols.max(1), size.rows.max(1));
-    let mut line = serde_json::to_string(&(dt, "r", dims)).ok()?;
-    line.push('\n');
-    Some(line)
 }
 
 /// Redacts secrets across a contiguous run of `(dt_us, data)` output events while preserving
@@ -555,7 +587,8 @@ fn find_edits_rec(
         .take_while(|(a, b)| a == b)
         .count();
     let mut advance = common_bytes;
-    while advance > 0 && (!joined.is_char_boundary(j + advance) || !redacted.is_char_boundary(r + advance))
+    while advance > 0
+        && (!joined.is_char_boundary(j + advance) || !redacted.is_char_boundary(r + advance))
     {
         advance -= 1;
     }
@@ -641,10 +674,7 @@ fn find_edits_rec(
             return Some(());
         }
         edits.truncate(saved);
-        let next_step = joined[j_end..]
-            .chars()
-            .next()
-            .map_or(1, char::len_utf8);
+        let next_step = joined[j_end..].chars().next().map_or(1, char::len_utf8);
         search = j_end + next_step;
     }
     None
@@ -854,15 +884,102 @@ mod tests {
         let cast = ring.export_cast(5, None, Some("my-literal-secret"));
         assert!(!cast.cast.contains("abcdef1234567890"), "{}", cast.cast);
         assert!(!cast.cast.contains("my-literal-secret"), "{}", cast.cast);
-        assert!(cast.cast.contains("export TOKEN=[REDACTED]"), "{}", cast.cast);
+        assert!(
+            cast.cast.contains("export TOKEN=[REDACTED]"),
+            "{}",
+            cast.cast
+        );
         assert!(cast.cast.contains(" && echo ok\\r\\n"), "{}", cast.cast);
         assert!(cast.cast.contains("custom=[REDACTED]"), "{}", cast.cast);
 
         let lines: Vec<&str> = cast.cast.lines().collect();
-        // Header + first redacted chunk (0.1s) + tail chunk (0.3s) + resize (0.4s) + custom chunk (0.5s) + \r\n (0.6s)
-        assert!(lines.iter().any(|l| l.contains(r#""r","110x35""#)), "{}", cast.cast);
-        assert!(lines.iter().any(|l| l.starts_with("[0.3,")), "{}", cast.cast);
-        assert!(lines.iter().any(|l| l.starts_with("[0.4,")), "{}", cast.cast);
+        // Header + first redacted chunk (0.0s) + tail chunk (0.2s) + resize (0.3s) + custom chunk (0.4s) + \r\n (0.5s)
+        assert!(
+            lines.iter().any(|l| l.contains(r#""r","110x35""#)),
+            "{}",
+            cast.cast
+        );
+        assert!(lines[1].starts_with("[0.0,"), "{}", cast.cast);
+        assert!(
+            lines.iter().any(|l| l.starts_with("[0.2,")),
+            "{}",
+            cast.cast
+        );
+        assert!(
+            lines.iter().any(|l| l.starts_with(r#"[0.3,"r""#)),
+            "{}",
+            cast.cast
+        );
+    }
+
+    #[test]
+    fn export_starts_at_the_first_event_of_an_idle_pane() {
+        let snap = ReplayExportSnapshot {
+            initial_size: sz(80, 24),
+            start_unix: 1_700_000_000,
+            events: VecDeque::from([
+                ReplayEvent::Resize {
+                    dt_us: 20_000,
+                    size: sz(190, 49),
+                },
+                ReplayEvent::Output {
+                    dt_us: 724_098_575,
+                    data: "t".into(),
+                    suppressed: false,
+                },
+                ReplayEvent::Resize {
+                    dt_us: 725_000_000,
+                    size: sz(100, 30),
+                },
+                ReplayEvent::Output {
+                    dt_us: 726_301_733,
+                    data: "done".into(),
+                    suppressed: false,
+                },
+            ]),
+            truncated: false,
+        };
+        let cast = snap.export_cast_with_secrets(1, None, &[]);
+        assert!(!cast.truncated);
+        assert_eq!(
+            cast.cast,
+            concat!(
+                r#"{"version":2,"width":190,"height":49,"timestamp":1700000724,"env":{"TERM":"xterm-256color"}}"#,
+                "\n",
+                r#"[0.0,"o","t"]"#,
+                "\n",
+                r#"[0.901425,"r","100x30"]"#,
+                "\n",
+                r#"[2.203158,"o","done"]"#,
+                "\n",
+            )
+        );
+    }
+
+    #[test]
+    fn export_dropping_old_events_for_size_restarts_the_clock() {
+        let chunk = "\x1b".repeat(16 * 1024);
+        let events: VecDeque<ReplayEvent> = (0..220u64)
+            .map(|i| ReplayEvent::Output {
+                dt_us: 600_000_000 + i * 1_500_000,
+                data: chunk.clone(),
+                suppressed: false,
+            })
+            .collect();
+        let snap = ReplayExportSnapshot {
+            initial_size: sz(80, 24),
+            start_unix: 1_700_000_000,
+            events,
+            truncated: false,
+        };
+        let cast = snap.export_cast_with_secrets(1, None, &[]);
+        assert!(cast.truncated);
+        assert!(cast.cast.len() <= REPLAY_EXPORT_MAX_BYTES);
+        let mut lines = cast.cast.lines();
+        let header: serde_json::Value = serde_json::from_str(lines.next().unwrap()).unwrap();
+        assert!(header["timestamp"].as_u64().unwrap() > 1_700_000_600);
+        assert!(lines.next().unwrap().starts_with("[0.0,"));
+        assert!(lines.next().unwrap().starts_with("[1.5,"));
     }
 
     #[test]
