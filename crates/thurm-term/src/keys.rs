@@ -373,6 +373,9 @@ fn encode_with_key_encoder(
     lnm: bool,
     configure: impl FnOnce(ffi::KeyEncoder),
 ) -> Vec<u8> {
+    if flags == 0 && ev.mods & mods::SUPER != 0 {
+        return Vec::new();
+    }
     // libghostty-vt's keys stop at F25; the kitty protocol numbers F26-F35 on.
     if let Key::Named(NamedKey::F(n @ 26..=35)) = ev.key {
         return kitty_function_key(n, ev, flags);
@@ -385,6 +388,7 @@ fn encode_with_key_encoder(
     let had_text = !ev.text.is_empty() && !ev.text.chars().all(char::is_control);
     let kitty_active = flags != 0 && flags & KITTY_REPORT_ALL == 0;
     let text = match ev.key {
+        Key::Char(_) if !had_text && ev.mods & mods::SUPER != 0 => String::new(),
         Key::Char(c) if !had_text => {
             if ev.mods & mods::SHIFT != 0 && ev.mods & mods::CTRL == 0 {
                 ev.shifted.unwrap_or(c).to_string()
