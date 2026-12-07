@@ -1,6 +1,7 @@
 //! Thurm terminal engine: libghostty-vt plus kitty graphics, OSC extensions (cwd, program status,
 //! notifications, shell-integration marks), input encoding and frame generation.
 
+pub mod blocks;
 pub mod copy_mode;
 pub mod filter;
 pub mod keys;
@@ -12,6 +13,11 @@ pub mod program_status;
 pub mod terminal;
 pub mod vt;
 
+pub use blocks::{
+    BlockFailureContext, BlockPhase, CommandBlock, CommandBlockView, MAX_BLOCK_EXTRACT_BYTES,
+    MAX_COMMAND_BLOCKS, MAX_COMMAND_LINE_BYTES, MAX_FAILURE_CONTEXT_BYTES,
+    MAX_FAILURE_CONTEXT_LINES,
+};
 pub use copy_mode::{
     CopyAction, CopyCell, CopyCellWidth, CopyGrid, CopyKey, CopyMode, CopyModeSnapshot,
     CopyModeView, CopyOutcome, CopyPoint, CopyRow, CopySearchMatch, CopySelectionKind,
