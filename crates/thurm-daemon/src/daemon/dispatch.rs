@@ -112,6 +112,9 @@ impl Daemon {
                 | Request::HostBookTrustWriter { .. }
                 | Request::HostBookUntrustWriter { .. }
                 | Request::HostBookListWriters
+                | Request::NvimRegister { .. }
+                | Request::NvimSplit { .. }
+                | Request::NvimOpen { .. }
         );
         if strictly_verified_local && !client.is_verified_local_peer() {
             return Err("not allowed over the tailnet".into());

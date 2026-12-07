@@ -49,6 +49,7 @@ impl Live {
         let child = Command::new(nvim_bin)
             .args(["--clean", "-i", "NONE", "--headless", "--listen"])
             .arg(&sock)
+            .env("HOME", &dir)
             .env("XDG_STATE_HOME", &dir)
             .env("XDG_DATA_HOME", &dir)
             .env("XDG_CACHE_HOME", &dir)
@@ -791,44 +792,37 @@ fn open_file_is_rce_safe_and_split_win_works_in_insert_mode() {
     assert!(!pwned.exists(), "command injection must not occur");
     assert!(!std::path::Path::new("pwned").exists());
 
-    // `~/` expansion occurs BEFORE cwd prepending.
-    let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
-    if let Some(home_dir) = home {
-        let rel_under_home = format!(
-            ".thurm-nvim-test-{}.txt",
-            std::process::id()
-        );
-        let full_home_file = home_dir.join(&rel_under_home);
-        let _ = std::fs::write(&full_home_file, "tilde-one\ntilde-two\n");
-        let _remove_home_file = TempDir(full_home_file.clone());
-        let tilde_arg = format!("~/{rel_under_home}");
-        live.lua(
-            "thurm_nvim.open_file(...)",
-            vec![
-                first.into(),
-                tilde_arg.into(),
-                2.into(),
-                true.into(),
-                false.into(),
-                test_dir.display().to_string().into(),
-            ],
+    // `~/` expansion occurs BEFORE cwd prepending (isolated via `HOME = live._dir`).
+    let rel_under_home = "tilde-home.txt";
+    let full_home_file = live._dir.0.join(rel_under_home);
+    std::fs::write(&full_home_file, "tilde-one\ntilde-two\n").unwrap();
+    let tilde_arg = format!("~/{rel_under_home}");
+    live.lua(
+        "thurm_nvim.open_file(...)",
+        vec![
+            first.into(),
+            tilde_arg.into(),
+            2.into(),
+            true.into(),
+            false.into(),
+            test_dir.display().to_string().into(),
+        ],
+    )
+    .unwrap();
+    live.settle();
+    let nw = nvim::handle(&live.note("thurm_split").unwrap()[0]).unwrap();
+    let buf_name = live
+        .lua(
+            "return vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(...))",
+            vec![nw.into()],
         )
         .unwrap();
-        live.settle();
-        let nw = nvim::handle(&live.note("thurm_split").unwrap()[0]).unwrap();
-        let buf_name = live
-            .lua(
-                "return vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(...))",
-                vec![nw.into()],
-            )
-            .unwrap();
-        assert_eq!(
-            std::fs::canonicalize(buf_name.as_str().unwrap()).unwrap(),
-            std::fs::canonicalize(&full_home_file).unwrap()
-        );
-        live.lua("thurm_nvim.close(...)", vec![nw.into()]).unwrap();
-        live.settle();
-    }
+    assert_eq!(
+        std::fs::canonicalize(buf_name.as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(&full_home_file).unwrap()
+    );
+    live.lua("thurm_nvim.close(...)", vec![nw.into()]).unwrap();
+    live.settle();
 
     // `split_win` succeeds in Insert mode, overrides `splitright=false`, and preserves `from`.
     live.call("nvim_set_option_value", vec!["splitright".into(), false.into(), Value::Map(vec![])])

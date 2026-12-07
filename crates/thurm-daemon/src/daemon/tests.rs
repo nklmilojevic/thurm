@@ -13911,6 +13911,46 @@ mod nvim_tests {
             Ok(Response::Ok)
         ));
 
+        // Non-verified/remote peers (tailnet, WireGuard, principal == None) fail closed on NvimSplit & NvimOpen.
+        let (tailnet_caller, _) = daemon.add_client();
+        *tailnet_caller.principal.lock() = Some(tailnet_principal());
+        let (wg_caller, _) = daemon.add_client();
+        *wg_caller.principal.lock() = Some(Principal {
+            kind: PrincipalKind::WireGuard,
+            display: "wg-peer".into(),
+            node: Some("pubkey".into()),
+            ..Default::default()
+        });
+        let (unauth_caller, _) = daemon.add_client();
+        for untrusted in [&tailnet_caller, &wg_caller, &unauth_caller] {
+            assert!(
+                daemon
+                    .dispatch(
+                        untrusted,
+                        Request::NvimSplit {
+                            pane,
+                            dir: SplitDir::Right,
+                        }
+                    )
+                    .is_err()
+            );
+            assert!(
+                daemon
+                    .dispatch(
+                        untrusted,
+                        Request::NvimOpen {
+                            pane,
+                            path: "/etc/passwd".into(),
+                            line: Some(1),
+                            dir: SplitDir::Right,
+                            cwd: Some("/tmp".into()),
+                        }
+                    )
+                    .is_err()
+            );
+        }
+        assert!(owner_rx.try_recv().is_err());
+
         // Validation rejects invalid path, line == 0, invalid cwd before routing.
         for bad in [
             Request::NvimOpen {

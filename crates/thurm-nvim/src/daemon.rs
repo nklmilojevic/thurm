@@ -1446,7 +1446,7 @@ impl Daemon {
                     Pending::UiAttach | Pending::Ignore => {}
                 }
             }
-            Message::Request { id, method } => {
+            Message::Request { id, method, .. } => {
                 self.nvim
                     .refuse(id, &format!("thurm-nvim serves no requests ({method})"))?;
             }
@@ -2822,7 +2822,8 @@ mod tests {
         })
         .unwrap();
         d.nvim.flush().unwrap();
-        assert!(nvim::read_message(&mut sock).is_err());
+        let err = nvim::read_message(&mut sock).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::WouldBlock);
 
         // Valid NvimSplit and NvimOpen with special filename pass structured args.
         d.handle_thurm_event(Event::NvimSplit {
@@ -2839,10 +2840,40 @@ mod tests {
         })
         .unwrap();
         d.nvim.flush().unwrap();
-        let m1 = nvim::read_message(&mut sock).unwrap().unwrap();
-        let m2 = nvim::read_message(&mut sock).unwrap().unwrap();
-        assert!(matches!(m1, Message::Request { method, .. } if method == "nvim_exec_lua"));
-        assert!(matches!(m2, Message::Request { method, .. } if method == "nvim_exec_lua"));
+        let Message::Request {
+            method: m1_method,
+            params: m1_params,
+            ..
+        } = nvim::read_message(&mut sock).unwrap().unwrap()
+        else {
+            panic!("expected NvimSplit Message::Request")
+        };
+        assert_eq!(m1_method, "nvim_exec_lua");
+        assert_eq!(
+            m1_params,
+            vec![
+                Value::from("thurm_nvim.split_win(...)"),
+                Value::Array(vec![Value::from(1000), Value::from(true), Value::from(true)]),
+            ]
+        );
+
+        let Message::Request {
+            method: m2_method,
+            params: m2_params,
+            ..
+        } = nvim::read_message(&mut sock).unwrap().unwrap()
+        else {
+            panic!("expected NvimOpen Message::Request")
+        };
+        assert_eq!(m2_method, "nvim_exec_lua");
+        assert_eq!(m2_params[0].as_str(), Some("thurm_nvim.open_file(...)"));
+        let args = m2_params[1].as_array().expect("open_file args array");
+        assert_eq!(args[0].as_i64(), Some(1000));
+        assert_eq!(args[1].as_str(), Some("+!touch pwned"));
+        assert_eq!(args[2].as_i64(), Some(7));
+        assert_eq!(args[3].as_bool(), Some(true));
+        assert_eq!(args[4].as_bool(), Some(false));
+        assert_eq!(args[5].as_str(), Some("~/work"));
     }
 
     #[test]
