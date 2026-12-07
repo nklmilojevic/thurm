@@ -12,7 +12,10 @@ use std::time::Duration;
 
 use thurm_client::{Client, ClientError, ConnectOptions};
 use thurm_config::{Config, DirectTransport, RemoteConfig, RemoteMode};
-use thurm_proto::{CreatePane, PaneSize, Request, Response, UiCommand};
+use thurm_proto::{
+    CreatePane, DiscoveredPeer, PaneSize, PeerProbeStatus, Request, Response,
+    TailnetDiscoverOptions, UiCommand,
+};
 use thurm_remote::add::{self, AddError, Address, Candidate};
 use thurm_remote::direct::{
     HostKeyTrustStatus, ResolveOptions, ResolvedDirectTarget,
@@ -2297,6 +2300,261 @@ pub fn remote_info() -> R {
     Ok(ExitCode::SUCCESS)
 }
 
+pub struct DiscoverOptions {
+    pub all: bool,
+    pub include_plain: bool,
+    pub timeout_ms: Option<u32>,
+    pub add: Option<String>,
+    pub assume: Option<bool>,
+    pub json: bool,
+}
+
+pub fn discover_cmd(o: DiscoverOptions) -> R {
+    discover_with(
+        o,
+        |opts| {
+            if let Ok(c) = Client::connect_with_timeout(
+                ConnectOptions {
+                    socket: thurm_config::socket_path(),
+                    spawn_daemon: None,
+                    client_name: "thurm-cli",
+                    ui: false,
+                },
+                &[],
+                Some(Duration::from_secs(2)),
+                |_| {},
+                || {},
+            ) && c.has_capability(thurm_proto::CAP_TAILNET_DISCOVER)
+            {
+                match c.request_timeout(
+                    Request::TailnetDiscover(opts.clone()),
+                    Some(Duration::from_secs(60)),
+                ) {
+                    Ok(Response::TailnetDiscovered(peers)) => return Ok(peers),
+                    Ok(other) => {
+                        return Err(format!("unexpected daemon response: {other:?}").into());
+                    }
+                    Err(ClientError::Daemon(msg)) => return Err(msg.into()),
+                    Err(_) => {}
+                }
+            }
+            let cfg = Config::load()?;
+            thurm_remote::discover::discover(
+                &thurm_config::tailnet_dial_socket_path(),
+                &cfg.remote,
+                opts,
+            )
+            .map_err(Into::into)
+        },
+        || {
+            if let Ok(c) = Client::connect_with_timeout(
+                ConnectOptions {
+                    socket: thurm_config::socket_path(),
+                    spawn_daemon: None,
+                    client_name: "thurm-cli",
+                    ui: false,
+                },
+                &[],
+                Some(Duration::from_secs(2)),
+                |_| {},
+                || {},
+            ) {
+                let _ = c.request_timeout(Request::ReloadConfig, Some(Duration::from_secs(3)));
+            }
+        },
+    )
+}
+
+fn discover_with<F, G>(o: DiscoverOptions, fetch: F, mut reload_daemon: G) -> R
+where
+    F: FnOnce(&TailnetDiscoverOptions) -> Result<Vec<DiscoveredPeer>, Box<dyn std::error::Error>>,
+    G: FnMut(),
+{
+    let opts = TailnetDiscoverOptions {
+        include_non_thurm: o.all,
+        include_offline: o.all,
+        include_plain: o.include_plain,
+        timeout_ms: o.timeout_ms,
+    };
+    let peers = fetch(&opts)?;
+
+    if !o.json {
+        if peers.is_empty() {
+            println!("no tailnet peers discovered");
+        } else {
+            print!("{}", format_discovered_peers_table(&peers));
+        }
+    }
+
+    let Some(target) = o.add.as_deref() else {
+        if o.json {
+            println!("{}", serde_json::to_string_pretty(&peers)?);
+        }
+        return Ok(ExitCode::SUCCESS);
+    };
+
+    let targets: Vec<&DiscoveredPeer> = if target.trim().is_empty() {
+        peers
+            .iter()
+            .filter(|p| !p.already_saved && p.status == PeerProbeStatus::Ready)
+            .collect()
+    } else {
+        let q = target.trim().trim_end_matches('.');
+        let matched: Vec<&DiscoveredPeer> = peers
+            .iter()
+            .filter(|p| {
+                p.name.eq_ignore_ascii_case(q)
+                    || p.dns_name
+                        .trim_end_matches('.')
+                        .eq_ignore_ascii_case(q)
+                    || p.addrs.iter().any(|ip| ip == q)
+            })
+            .collect();
+        if matched.is_empty() {
+            return Err(format!("no discovered tailnet peer matching {target:?}").into());
+        }
+        for p in &matched {
+            if p.already_saved {
+                return Err(format!("peer {:?} is already configured as a remote", p.name).into());
+            }
+            if p.status != PeerProbeStatus::Ready {
+                return Err(format!(
+                    "peer {:?} is not ready: {}",
+                    p.name,
+                    peer_status_summary(p)
+                )
+                .into());
+            }
+        }
+        matched
+    };
+
+    let mut added_names = Vec::new();
+    if targets.is_empty() && !o.json {
+        println!("no new ready tailnet peers to add");
+    }
+    for peer in targets {
+        if let Some(name) = add_discovered_peer(peer, o.assume, o.json, &mut reload_daemon)? {
+            added_names.push(name);
+        }
+    }
+    if o.json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "peers": peers,
+                "added": added_names,
+            }))?
+        );
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn add_discovered_peer(
+    peer: &DiscoveredPeer,
+    assume: Option<bool>,
+    json: bool,
+    reload_daemon: &mut impl FnMut(),
+) -> Result<Option<String>, Box<dyn std::error::Error>> {
+    if peer.status != PeerProbeStatus::Ready {
+        return Err(format!("peer {:?} is not ready", peer.name).into());
+    }
+    let url = peer
+        .url
+        .as_deref()
+        .filter(|u| !u.trim().is_empty())
+        .ok_or_else(|| format!("peer {:?} has no tailnet endpoint URL", peer.name))?;
+    let name = RemoteConfig::suggest_name(&peer.name);
+    thurm_config::validate_remote_name(&name)?;
+    let cfg = Config::load()?;
+    if let Some(existing) = cfg.remote(&name) {
+        return Err(format!(
+            "cannot add {:?}: a remote named {:?} already exists",
+            peer.dns_name, existing.name
+        )
+        .into());
+    }
+    let candidate = Candidate {
+        ssh_target: None,
+        tailnet: Some(url.to_owned()),
+        daemon_id: peer.daemon_id.clone(),
+    };
+    if let Err(e) = add::check_new(&name, &candidate, &cfg.remote) {
+        return Err(failed(e));
+    }
+
+    let question = format!("Add tailnet remote {name:?} ({url}) to config?");
+    if !ask(&question, true, assume)? {
+        if !json {
+            println!("skipped {name}");
+        }
+        return Ok(None);
+    }
+
+    let entry = RemoteConfig {
+        name: name.clone(),
+        host: String::new(),
+        tailnet: Some(url.to_owned()),
+        daemon_id: peer.daemon_id.clone(),
+        ..Default::default()
+    };
+    entry.validate()?;
+    thurm_config::edit_remotes(|t| thurm_config::with_remote_added(t, &entry))?;
+    if let Err(e) = thurm_config::mark_remote_added(&entry.name) {
+        eprintln!("warning: could not mark {name} newly added: {e}");
+    }
+    reload_daemon();
+    if !json {
+        println!("added tailnet remote {name:?} ({url})");
+    }
+    Ok(Some(name))
+}
+
+fn peer_status_summary(peer: &DiscoveredPeer) -> String {
+    match peer.status {
+        PeerProbeStatus::Ready => match (peer.protocol, peer.build.as_deref()) {
+            (Some(v), Some(b)) => format!("ready (v{v}, {b})"),
+            (Some(v), None) => format!("ready (v{v})"),
+            _ => "ready".into(),
+        },
+        PeerProbeStatus::ProtocolMismatch => {
+            let v = peer
+                .protocol
+                .map(|p| format!("v{p}"))
+                .unwrap_or_else(|| "unknown".into());
+            match peer.detail.as_deref() {
+                Some(d) => format!("protocol_mismatch ({v}: {d})"),
+                None => format!("protocol_mismatch ({v})"),
+            }
+        }
+        PeerProbeStatus::NotThurm => match peer.detail.as_deref() {
+            Some(d) => format!("not_thurm ({d})"),
+            None => "not_thurm".into(),
+        },
+        PeerProbeStatus::Offline => match peer.detail.as_deref() {
+            Some(d) => format!("offline ({d})"),
+            None => "offline".into(),
+        },
+    }
+}
+
+fn format_discovered_peers_table(peers: &[DiscoveredPeer]) -> String {
+    let mut out = String::new();
+    for p in peers {
+        let saved = if p.already_saved { " [saved]" } else { "" };
+        let url = p.url.as_deref().unwrap_or("-");
+        out.push_str(&format!(
+            "{:<18} {:<32} {:<26} {}{}\n",
+            p.name,
+            p.dns_name.trim_end_matches('.'),
+            peer_status_summary(p),
+            url,
+            saved,
+        ));
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3120,6 +3378,184 @@ mod tests {
             )
             .unwrap_err();
             assert!(err.to_string().contains("mode = \"direct\""), "{err}");
+        });
+    }
+
+    #[test]
+    fn discover_cmd_lists_confirms_and_never_overwrites_colliding_remotes() {
+        crate::wireguard::test_support::with_temp_config_dir("discover-cmd", |dir| {
+            let cfg_file = dir.join("config.toml");
+            std::fs::write(
+                &cfg_file,
+                "[[remote]]\n\
+                 name = \"studio\"\n\
+                 host = \"me@studio.example\"\n\
+                 daemon_id = \"daemon-studio\"\n\n\
+                 [[remote]]\n\
+                 name = \"lab\"\n\
+                 mode = \"direct\"\n\
+                 host = \"me@lab.example\"\n",
+            )
+            .unwrap();
+
+            let mk_ready_peer = |name: &str, dns: &str, url: &str, did: Option<&str>| {
+                DiscoveredPeer {
+                    name: name.into(),
+                    dns_name: dns.into(),
+                    addrs: vec!["100.64.0.10".into()],
+                    online: true,
+                    status: PeerProbeStatus::Ready,
+                    url: Some(url.into()),
+                    via: Some("node".into()),
+                    protocol: Some(thurm_proto::PROTOCOL_VERSION),
+                    build: Some("test".into()),
+                    daemon_id: did.map(str::to_owned),
+                    already_saved: false,
+                    detail: None,
+                }
+            };
+
+            let mini_peer = mk_ready_peer(
+                "mini",
+                "mini.tail1234.ts.net",
+                "wss://mini.tail1234.ts.net/v1/connect",
+                Some("daemon-mini"),
+            );
+            let studio_collision = mk_ready_peer(
+                "studio",
+                "studio.tail1234.ts.net",
+                "wss://studio.tail1234.ts.net/v1/connect",
+                Some("daemon-other"),
+            );
+            let daemon_collision = mk_ready_peer(
+                "studio-alias",
+                "studio-alias.tail1234.ts.net",
+                "wss://studio-alias.tail1234.ts.net/v1/connect",
+                Some("daemon-studio"),
+            );
+            let direct_collision = mk_ready_peer(
+                "lab",
+                "lab.tail1234.ts.net",
+                "wss://lab.tail1234.ts.net/v1/connect",
+                Some("daemon-lab"),
+            );
+
+            // 1. Declining confirmation (--no) must leave config untouched.
+            assert_eq!(
+                discover_with(
+                    DiscoverOptions {
+                        all: false,
+                        include_plain: false,
+                        timeout_ms: None,
+                        add: Some("mini".into()),
+                        assume: Some(false),
+                        json: false,
+                    },
+                    |_| Ok(vec![mini_peer.clone()]),
+                    || {},
+                )
+                .unwrap(),
+                ExitCode::SUCCESS
+            );
+            assert!(Config::load().unwrap().remote("mini").is_none());
+
+            // 2. Non-interactive without --yes/--no requires confirmation when not a terminal,
+            //    and explicit --no / prompt must never touch config.
+            let non_tty_err = discover_with(
+                DiscoverOptions {
+                    all: false,
+                    include_plain: false,
+                    timeout_ms: None,
+                    add: Some("mini".into()),
+                    assume: if std::io::stdin().is_terminal() {
+                        Some(false)
+                    } else {
+                        None
+                    },
+                    json: false,
+                },
+                |_| Ok(vec![mini_peer.clone()]),
+                || {},
+            );
+            if !std::io::stdin().is_terminal() {
+                let err = non_tty_err.unwrap_err();
+                assert!(
+                    err.to_string().contains("--yes") || err.to_string().contains("terminal"),
+                    "{err}"
+                );
+            } else {
+                assert_eq!(non_tty_err.unwrap(), ExitCode::SUCCESS);
+            }
+            assert!(Config::load().unwrap().remote("mini").is_none());
+
+            // 3. Name collision (existing thurmd remote), direct-host collision, and daemon_id collision must refuse cleanly.
+            for colliding in [studio_collision, direct_collision, daemon_collision] {
+                let name = colliding.name.clone();
+                let err = discover_with(
+                    DiscoverOptions {
+                        all: false,
+                        include_plain: false,
+                        timeout_ms: None,
+                        add: Some(name),
+                        assume: Some(true),
+                        json: false,
+                    },
+                    |_| Ok(vec![colliding]),
+                    || {},
+                )
+                .unwrap_err();
+                assert!(
+                    err.to_string().contains("already")
+                        || err.to_string().contains("exists")
+                        || err.to_string().contains("studio"),
+                    "{err}"
+                );
+            }
+            assert_eq!(
+                Config::load().unwrap().remote("studio").unwrap().host,
+                "me@studio.example"
+            );
+            assert_eq!(
+                Config::load().unwrap().remote("lab").unwrap().mode,
+                RemoteMode::Direct
+            );
+
+            // 4. Confirming (--yes) adds new valid ready peer cleanly with daemon_id and tailnet URL.
+            let mut reloaded = false;
+            assert_eq!(
+                discover_with(
+                    DiscoverOptions {
+                        all: false,
+                        include_plain: false,
+                        timeout_ms: Some(2500),
+                        add: Some("mini".into()),
+                        assume: Some(true),
+                        json: false,
+                    },
+                    |opts| {
+                        assert_eq!(opts.timeout_ms, Some(2500));
+                        Ok(vec![mini_peer.clone()])
+                    },
+                    || {
+                        reloaded = true;
+                    },
+                )
+                .unwrap(),
+                ExitCode::SUCCESS
+            );
+            assert!(reloaded);
+            let _ = thurm_config::take_remote_added("mini");
+            let saved = Config::load().unwrap().remote("mini").unwrap().clone();
+            assert_eq!(
+                saved.tailnet.as_deref(),
+                Some("wss://mini.tail1234.ts.net/v1/connect")
+            );
+            assert_eq!(saved.daemon_id.as_deref(), Some("daemon-mini"));
+
+            // 5. Table formatter summarizes status clearly.
+            let table = format_discovered_peers_table(&[mini_peer]);
+            assert!(table.contains("mini"), "{table}");
+            assert!(table.contains("ready"), "{table}");
         });
     }
 }

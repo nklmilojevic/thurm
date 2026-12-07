@@ -3648,7 +3648,7 @@ fn sync_from_async(launch: impl FnOnce(thurm_response_cb, *mut c_void)) -> *mut 
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct RequestCaps {
     idempotency: bool,
     undo_close: bool,
@@ -3660,6 +3660,8 @@ struct RequestCaps {
     agent_policy: bool,
     #[cfg(feature = "desktop")]
     program_resume_v2: bool,
+    tailnet_discover: bool,
+    host_book_sync: bool,
 }
 
 impl RequestCaps {
@@ -3675,6 +3677,8 @@ impl RequestCaps {
             agent_policy: client.has_capability(thurm_proto::CAP_AGENT_POLICY),
             #[cfg(feature = "desktop")]
             program_resume_v2: client.has_capability(thurm_proto::CAP_PROGRAM_RESUME_V2),
+            tailnet_discover: client.has_capability(thurm_proto::CAP_TAILNET_DISCOVER),
+            host_book_sync: client.has_capability(thurm_proto::CAP_HOST_BOOK_SYNC),
         }
     }
 }
@@ -3856,6 +3860,41 @@ fn parse_request_str(json: &str, caps: RequestCaps) -> Result<Request, String> {
                 Ok(Request::ResumeRecordsV2 { pane })
             } else {
                 Err("this daemon does not support program-resume-v2".into())
+            }
+        }
+        Request::TailnetDiscover(opts) => {
+            if caps.tailnet_discover {
+                Ok(Request::TailnetDiscover(opts))
+            } else {
+                Err("this daemon does not support tailnet peer discovery".into())
+            }
+        }
+        Request::HostBookGet => {
+            if caps.host_book_sync {
+                Ok(Request::HostBookGet)
+            } else {
+                Err("this daemon does not support host-book sync".into())
+            }
+        }
+        Request::HostBookSyncPush(patch) => {
+            if caps.host_book_sync {
+                Ok(Request::HostBookSyncPush(patch))
+            } else {
+                Err("this daemon does not support host-book sync".into())
+            }
+        }
+        Request::HostBookTrustWriter { writer } => {
+            if caps.host_book_sync {
+                Ok(Request::HostBookTrustWriter { writer })
+            } else {
+                Err("this daemon does not support host-book sync".into())
+            }
+        }
+        Request::HostBookUntrustWriter { pubkey } => {
+            if caps.host_book_sync {
+                Ok(Request::HostBookUntrustWriter { pubkey })
+            } else {
+                Err("this daemon does not support host-book sync".into())
             }
         }
         other => Ok(other),
@@ -6914,21 +6953,13 @@ mod tests {
             git_diff: true,
             git_diff_scopes: true,
             agent_policy: true,
+<<<<<<< HEAD
             #[cfg(feature = "desktop")]
             program_resume_v2: true,
+            tailnet_discover: true,
+            host_book_sync: true,
         };
-        let caps_none = RequestCaps {
-            idempotency: false,
-            undo_close: false,
-            pending_prompt: false,
-            permission_actions: false,
-            agent_interrupt: false,
-            git_diff: false,
-            git_diff_scopes: false,
-            agent_policy: false,
-            #[cfg(feature = "desktop")]
-            program_resume_v2: false,
-        };
+        let caps_none = RequestCaps::default();
         assert!(matches!(
             parse_request_str(
                 r#"{"CreatePane":{"command":null,"cwd":"/tmp","env":[],"size":{"cols":80,"rows":24,"cell_width":8,"cell_height":16},"agent_preset":null,"inherit_cwd_from":null,"hold":false,"idempotency_key":"k-123"}}"#,
@@ -12579,19 +12610,10 @@ mod tests {
             agent_policy: true,
             #[cfg(feature = "desktop")]
             program_resume_v2: true,
+            tailnet_discover: true,
+            host_book_sync: true,
         };
-        let caps_none = RequestCaps {
-            idempotency: false,
-            undo_close: false,
-            pending_prompt: false,
-            permission_actions: false,
-            agent_interrupt: false,
-            git_diff: false,
-            git_diff_scopes: false,
-            agent_policy: false,
-            #[cfg(feature = "desktop")]
-            program_resume_v2: false,
-        };
+        let caps_none = RequestCaps::default();
 
         // Gating when capability is absent.
         assert!(parse_request_str(r#"{"GetPendingPrompt":{"pane":7}}"#, caps_none).is_err());
@@ -13009,23 +13031,14 @@ mod tests {
             agent_policy: true,
             #[cfg(feature = "desktop")]
             program_resume_v2: true,
+            tailnet_discover: true,
+            host_book_sync: true,
         };
         let caps_legacy_diff = RequestCaps {
             git_diff_scopes: false,
             ..caps_all
         };
-        let caps_none = RequestCaps {
-            idempotency: false,
-            undo_close: false,
-            pending_prompt: false,
-            permission_actions: false,
-            agent_interrupt: false,
-            git_diff: false,
-            git_diff_scopes: false,
-            agent_policy: false,
-            #[cfg(feature = "desktop")]
-            program_resume_v2: false,
-        };
+        let caps_none = RequestCaps::default();
 
         // Fail closed when capabilities are absent.
         assert!(parse_request_str(r#"{"GitDiff":{"pane":4}}"#, caps_none).is_err());
@@ -13810,19 +13823,10 @@ command_glob = "sudo *"
             agent_policy: true,
             #[cfg(feature = "desktop")]
             program_resume_v2: true,
+            tailnet_discover: true,
+            host_book_sync: true,
         };
-        let caps_none = RequestCaps {
-            idempotency: false,
-            undo_close: false,
-            pending_prompt: false,
-            permission_actions: false,
-            agent_interrupt: false,
-            git_diff: false,
-            git_diff_scopes: false,
-            agent_policy: false,
-            #[cfg(feature = "desktop")]
-            program_resume_v2: false,
-        };
+        let caps_none = RequestCaps::default();
 
         #[cfg(not(feature = "desktop"))]
         {
@@ -13991,5 +13995,179 @@ command_glob = "sudo *"
         ));
         unsafe { thurm_disconnect(modern_c) };
         modern_srv.join().unwrap();
+    }
+
+    #[test]
+    fn tailnet_discover_and_host_book_request_caps_and_event_serialization() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, ServerMessage, SignedHostBook, codec};
+
+        let caps_all = RequestCaps {
+            tailnet_discover: true,
+            host_book_sync: true,
+            ..RequestCaps::default()
+        };
+        let caps_none = RequestCaps::default();
+
+        let discover_json = r#"{"TailnetDiscover":{"include_non_thurm":true,"include_offline":false,"include_plain":false,"timeout_ms":2500}}"#;
+        let get_json = r#""HostBookGet""#;
+        let push_json = r#"{"HostBookSyncPush":{"book_id":"book-1","writer_pubkey":"pk","base_revision":1,"records":[],"signature":"sig"}}"#;
+        let trust_json = r#"{"HostBookTrustWriter":{"writer":{"label":"iPhone","pubkey":"pk","added_at_ms":100}}}"#;
+        let untrust_json = r#"{"HostBookUntrustWriter":{"pubkey":"pk"}}"#;
+
+        // Fail closed when daemon lacks capabilities.
+        for j in [discover_json, get_json, push_json, trust_json, untrust_json] {
+            assert!(
+                parse_request_str(j, caps_none).is_err(),
+                "expected capability refusal for {j}"
+            );
+        }
+
+        // Cross-gating: discover cap alone does not unlock host book; host book alone does not unlock discover.
+        let discover_only = RequestCaps {
+            tailnet_discover: true,
+            ..RequestCaps::default()
+        };
+        let host_book_only = RequestCaps {
+            host_book_sync: true,
+            ..RequestCaps::default()
+        };
+        assert!(matches!(
+            parse_request_str(discover_json, discover_only),
+            Ok(Request::TailnetDiscover(_))
+        ));
+        assert!(parse_request_str(get_json, discover_only).is_err());
+        assert!(parse_request_str(discover_json, host_book_only).is_err());
+
+        // Accepted when respective capability is advertised.
+        assert!(matches!(
+            parse_request_str(discover_json, caps_all),
+            Ok(Request::TailnetDiscover(opts))
+                if opts.include_non_thurm && !opts.include_plain && opts.timeout_ms == Some(2500)
+        ));
+        assert!(matches!(
+            parse_request_str(get_json, caps_all),
+            Ok(Request::HostBookGet)
+        ));
+        assert!(matches!(
+            parse_request_str(push_json, caps_all),
+            Ok(Request::HostBookSyncPush(_))
+        ));
+        assert!(matches!(
+            parse_request_str(trust_json, caps_all),
+            Ok(Request::HostBookTrustWriter { .. })
+        ));
+        assert!(matches!(
+            parse_request_str(untrust_json, caps_all),
+            Ok(Request::HostBookUntrustWriter { .. })
+        ));
+
+        // RequestCaps::from_client + Event::HostBookUpdated JSON emission over live client.
+        let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+        let events = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let events_ctx = events.clone();
+
+        extern "C" fn collect_event(ctx: *mut c_void, json: *const c_char) {
+            let events = unsafe { &*(ctx as *const Mutex<Vec<serde_json::Value>>) };
+            let s = unsafe { CStr::from_ptr(json) }.to_str().unwrap();
+            events.lock().push(serde_json::from_str(s).unwrap());
+        }
+
+        let server = std::thread::spawn(move || {
+            let book = SignedHostBook {
+                book_id: "daemon-1".into(),
+                revision: 3,
+                updated_at_ms: 999,
+                signing_pubkey: "BKtest==".into(),
+                signature: "sig".into(),
+                records: vec![],
+            };
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_stream) {
+                match env.request {
+                    Request::Hello { .. } => {
+                        let _ = codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::Hello {
+                                    version: thurm_proto::PROTOCOL_VERSION,
+                                    daemon_pid: 1,
+                                    restored: false,
+                                    build: "test".into(),
+                                    capabilities: vec![
+                                        thurm_proto::CAP_ACTIVE_SIZE.to_owned(),
+                                        thurm_proto::CAP_TAILNET_DISCOVER.to_owned(),
+                                        thurm_proto::CAP_HOST_BOOK_SYNC.to_owned(),
+                                    ],
+                                }),
+                            },
+                        );
+                        let _ = codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Event(Event::HostBookUpdated(book.clone())),
+                        );
+                    }
+                    Request::HostBookGet => {
+                        let _ = codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::HostBook(book.clone())),
+                            },
+                        );
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let client = new_connection(
+            Some(collect_event),
+            None,
+            Arc::as_ptr(&events_ctx) as *mut c_void,
+            |on_ev, on_disc| {
+                let cl = Client::from_stream(c_stream, "ffi-hostbook", false, &[], on_ev, on_disc)
+                    .map_err(|e| e.to_string())?;
+                Ok((cl, None))
+            },
+        )
+        .unwrap();
+
+        let caps = unsafe { RequestCaps::from_client(&(*client).client) };
+        assert!(caps.tailnet_discover);
+        assert!(caps.host_book_sync);
+        assert!(unsafe { thurm_has_capability(client, c"tailnet-discover".as_ptr()) });
+        assert!(unsafe { thurm_has_capability(client, c"host-book-sync".as_ptr()) });
+
+        let ptr = unsafe { thurm_request(client, c"\"HostBookGet\"".as_ptr()) };
+        assert!(!ptr.is_null());
+        let resp_str = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+        unsafe { thurm_string_free(ptr) };
+        let resp: serde_json::Value = serde_json::from_str(&resp_str).unwrap();
+        assert_eq!(resp["HostBook"]["book_id"], "daemon-1");
+        assert_eq!(resp["HostBook"]["revision"], 3);
+
+        // Poll briefly for the pushed Event::HostBookUpdated event to be dispatched.
+        for _ in 0..50 {
+            if events
+                .lock()
+                .iter()
+                .any(|v| v.get("HostBookUpdated").is_some())
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let received = events.lock().clone();
+        assert!(
+            received
+                .iter()
+                .any(|v| v["HostBookUpdated"]["book_id"] == "daemon-1"
+                    && v["HostBookUpdated"]["revision"] == 3),
+            "expected Event::HostBookUpdated JSON, got {received:?}"
+        );
+
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
     }
 }

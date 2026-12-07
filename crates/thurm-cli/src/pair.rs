@@ -28,7 +28,33 @@ pub fn run(c: &Client, name: Option<String>, link_only: bool, json: bool) -> sup
     let push = Config::load()
         .map_err(|e| format!("could not read the config, for the push relay: {e}"))?
         .push;
-    let payload = payload(&name, &host, &user, &routes, &push);
+    let (mut sync_key, mut daemon_id) = (None, None);
+    if c.has_capability(thurm_proto::CAP_HOST_BOOK_SYNC)
+        && let Ok(Response::HostBook(book)) = c.request(Request::HostBookGet)
+    {
+        if !book.signing_pubkey.is_empty() {
+            sync_key = Some(book.signing_pubkey);
+        }
+        if !book.book_id.is_empty() {
+            daemon_id = Some(book.book_id);
+        }
+    }
+    if daemon_id.is_none()
+        && c.has_capability(thurm_proto::CAP_DAEMON_ID)
+        && let Ok(Response::Text(id)) = c.request(Request::DaemonId)
+        && !id.is_empty()
+    {
+        daemon_id = Some(id);
+    }
+    let payload = payload_with_sync(
+        &name,
+        &host,
+        &user,
+        &routes,
+        &push,
+        sync_key.as_deref(),
+        daemon_id.as_deref(),
+    );
     let link = link(&payload);
     if json {
         let out = serde_json::json!({ "link": link, "payload": payload });
@@ -138,12 +164,25 @@ fn host_of(s: &TailscaleStatus, route: &str) -> String {
 
 /// What the code carries (`PairingPayload` in the iOS app): this host's routes, and the push
 /// relay when this host's config has one. `tailnet_plain` is only there with plain routes.
+#[cfg(test)]
 fn payload(
     name: &str,
     host: &str,
     user: &str,
     routes: &Routes,
     push: &PushConfig,
+) -> serde_json::Value {
+    payload_with_sync(name, host, user, routes, push, None, None)
+}
+
+fn payload_with_sync(
+    name: &str,
+    host: &str,
+    user: &str,
+    routes: &Routes,
+    push: &PushConfig,
+    sync_key: Option<&str>,
+    daemon_id: Option<&str>,
 ) -> serde_json::Value {
     let mut d = serde_json::json!({
         "v": 1,
@@ -163,6 +202,12 @@ fn payload(
         if !push.code.is_empty() {
             d["code"] = push.code.clone().into();
         }
+    }
+    if let Some(key) = sync_key.filter(|s| !s.is_empty()) {
+        d["sync_key"] = key.into();
+    }
+    if let Some(id) = daemon_id.filter(|s| !s.is_empty()) {
+        d["daemon_id"] = id.into();
     }
     d
 }
@@ -485,5 +530,35 @@ mod tests {
             }),
             "four blank modules on each side"
         );
+    }
+
+    #[test]
+    fn payload_includes_optional_sync_key_and_daemon_id_and_round_trips() {
+        let routes = Routes {
+            wss: Some("wss://mac.tail1234.ts.net/v1/connect".into()),
+            plain: Vec::new(),
+        };
+        let push = PushConfig::default();
+        let legacy = payload_with_sync("mac", "mac.tail1234.ts.net", "me", &routes, &push, None, None);
+        assert!(legacy.get("sync_key").is_none());
+        assert!(legacy.get("daemon_id").is_none());
+
+        let with_sync = payload_with_sync(
+            "mac",
+            "mac.tail1234.ts.net",
+            "me",
+            &routes,
+            &push,
+            Some("BKpubkey=="),
+            Some("daemon-123"),
+        );
+        assert_eq!(with_sync["sync_key"], "BKpubkey==");
+        assert_eq!(with_sync["daemon_id"], "daemon-123");
+
+        let link_str = link(&with_sync);
+        let decoded = thurm_remote::pairing::PairingPayload::from_link(&link_str).unwrap();
+        assert_eq!(decoded.sync_key.as_deref(), Some("BKpubkey=="));
+        assert_eq!(decoded.daemon_id.as_deref(), Some("daemon-123"));
+        assert_eq!(decoded.name, "mac");
     }
 }
