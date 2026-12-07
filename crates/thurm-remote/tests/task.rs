@@ -7,13 +7,16 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use thurm_config::project::{TaskBackend, read_project_config_bytes};
-use thurm_remote::git_safety::{run_cmd_bounded, remove_dir_all_nofollow};
-use thurm_remote::handoff::{self, Host, LocalHost};
+use thurm_remote::git_safety::{
+    SafeFileLock, config_output_is_unsafe, ensure_repo_safe, read_private_file_nofollow,
+    remove_dir_all_nofollow, run_cmd_bounded,
+};
+use thurm_remote::handoff::{self, Handoff, Host, LocalHost};
 use thurm_remote::handoff_bundle::{HandoffBundleInput, HandoffMode, build_handoff_bundle};
 use thurm_remote::task::{
     CleanupTaskOptions, CreateTaskOptions, MergeStrategy, MergeTaskOptions, TaskBackendKind,
-    TaskRegistry, TaskStatus, TaskStores, TrustedProjects, cleanup_task, create_task, diff_task,
-    list_tasks, merge_task, set_project_trusted, set_task_pane, trust_project,
+    TaskRecord, TaskRegistry, TaskStatus, TaskStores, TrustedProjects, cleanup_task, create_task,
+    diff_task, list_tasks, merge_task, set_project_trusted, set_task_pane, trust_project,
 };
 
 static JJ_ENV_LOCK: Mutex<()> = Mutex::new(());
@@ -1174,4 +1177,159 @@ fn handoff_bundle_compaction_and_secret_redaction() {
     assert_eq!(out.omitted_secret_files, 1);
     assert!(!out.prompt.contains("API=secret"));
     assert!(!out.prompt.contains('\0'));
+}
+
+#[test]
+fn reconcile_handoffs_concurrent_with_registration_never_prunes_live_tasks() {
+    let f = TaskFixture::new("reconcile-toctou");
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stores = f.stores.clone();
+
+    std::thread::scope(|s| {
+        for r_idx in 0..4 {
+            let st = &stores;
+            let stop_flag = &stop;
+            s.spawn(move || {
+                while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    let res = st.tasks.reconcile_handoffs(&st.handoffs);
+                    assert!(res.is_ok(), "reconcile #{r_idx} failed: {res:?}");
+                }
+            });
+        }
+
+        let mut writers = Vec::new();
+        for w in 0..4 {
+            let st = &stores;
+            writers.push(s.spawn(move || {
+                for j in 0..30 {
+                    let slug = format!("w{w}-t{j}");
+                    let id = format!("box/r/{slug}");
+                    let h = Handoff {
+                        id: id.clone(),
+                        host: "box".into(),
+                        repo: "/tmp/r".into(),
+                        repo_id: "r".into(),
+                        slug: slug.clone(),
+                        branch: format!("agent/{slug}"),
+                        mirror: "/tmp/m.git".into(),
+                        worktree: format!("/tmp/wt/{slug}"),
+                        base: "deadbeef".into(),
+                        wip: false,
+                        git_remote: "thurm-box".into(),
+                        created: 1,
+                        fetched_at: None,
+                        fetched: None,
+                        fetch_error: None,
+                        pane: None,
+                        pending_cleanup: false,
+                    };
+                    st.handoffs.put(&h).unwrap();
+                    let rec = TaskRecord {
+                        id: id.clone(),
+                        host: "box".into(),
+                        repo: "/tmp/r".into(),
+                        repo_id: "r".into(),
+                        slug: slug.clone(),
+                        branch: format!("agent/{slug}"),
+                        worktree: format!("/tmp/wt/{slug}"),
+                        base: "deadbeef".into(),
+                        wip: false,
+                        backend: TaskBackendKind::RemoteHandoff,
+                        preset: None,
+                        prompt: None,
+                        pane: None,
+                        compare_group: None,
+                        handoff_id: Some(id),
+                        created: 1,
+                        status: TaskStatus::Active,
+                        pending_cleanup: false,
+                    };
+                    st.tasks.put(&rec).unwrap();
+                }
+            }));
+        }
+        for w in writers {
+            w.join().unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+
+    let tasks = list_tasks(&stores);
+    assert_eq!(
+        tasks.len(),
+        120,
+        "reconcile_handoffs pruned live RemoteHandoff task(s) during concurrent registration"
+    );
+
+    // Removing one handoff from handoffs.json still prunes its task on reconcile.
+    stores.handoffs.remove("box/r/w0-t0").unwrap();
+    let after = list_tasks(&stores);
+    assert_eq!(after.len(), 119);
+    assert!(after.iter().all(|t| t.id != "box/r/w0-t0"));
+}
+
+#[test]
+fn git_safety_blocks_all_dangerous_local_config_keys_and_fifo_files() {
+    for (key, val) in [
+        ("core.sshCommand", "evil-ssh"),
+        ("core.gitProxy", "evil-proxy"),
+        ("core.askPass", "evil-askpass"),
+        ("core.alternateRefsCommand", "evil-alt"),
+        ("merge.default", "evil"),
+        ("merge.evil.driver", "evil-merge"),
+        ("diff.external", "evil-diff"),
+        ("diff.evil.command", "evil-diff-cmd"),
+        ("diff.evil.textconv", "evil-textconv"),
+        ("commit.gpgSign", "true"),
+        ("tag.gpgSign", "true"),
+        ("gpg.program", "evil-gpg"),
+        ("gpg.ssh.program", "evil-ssh-gpg"),
+        ("remote.origin.uploadpack", "evil-up"),
+        ("remote.origin.receivepack", "evil-rp"),
+        ("remote.origin.proxy", "evil-rp-proxy"),
+        ("uploadpack.packObjectsHook", "evil-pack"),
+        ("credential.helper", "!evil"),
+        ("credential.https://example.com.helper", "!evil"),
+        ("protocol.ext.allow", "always"),
+    ] {
+        let f = TaskFixture::new("unsafe-key");
+        git(&f.repo, &["config", key, val]);
+        assert!(
+            ensure_repo_safe(&f.repo).is_err(),
+            "expected ensure_repo_safe to reject {key}={val}"
+        );
+    }
+
+    // Global scope remains permitted.
+    assert!(!config_output_is_unsafe(
+        Some(0),
+        "global\0commit.gpgsign\ntrue\0"
+    ));
+    // Local/worktree/command scopes fail closed.
+    assert!(config_output_is_unsafe(
+        Some(0),
+        "local\0gpg.ssh.program\nevil\0"
+    ));
+
+    // FIFOs never block in read_private_file_nofollow or SafeFileLock::acquire.
+    let f = TaskFixture::new("fifo-safety");
+    let fifo = f.dir.join("trap.fifo");
+    let c_fifo = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+    assert!(read_private_file_nofollow(&fifo, 1024, false).is_err());
+    assert!(SafeFileLock::acquire(&fifo).is_err());
+}
+
+#[test]
+fn run_cmd_bounded_kills_grandchild_ignoring_sigterm_within_budget() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c").arg("trap '' TERM; sleep 10 &");
+    let start = std::time::Instant::now();
+    let out = run_cmd_bounded(cmd, Duration::from_millis(200), 1024, 1024).unwrap();
+    let elapsed = start.elapsed();
+    assert!(out.timed_out);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "expected SIGKILL fallback well under 1s, took {elapsed:?}"
+    );
 }

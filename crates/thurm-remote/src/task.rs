@@ -357,7 +357,12 @@ impl TaskRegistry {
 
     /// Reconciles `RemoteHandoff` records against `handoffs.json`: removes any remote task whose
     /// `handoff_id` is no longer present in `handoffs.json`.
+    ///
+    /// Acquires `handoffs.json.lock` before `tasks.json.lock` (canonical lock order) so a
+    /// concurrent `create_task` (`RemoteHandoff`) or `cleanup_task` cannot race with a stale
+    /// `handoffs.json` snapshot.
     pub fn reconcile_handoffs(&self, handoffs: &handoff::Registry) -> Result<Vec<TaskRecord>, String> {
+        let _handoffs_lock = SafeFileLock::acquire(&handoffs.path.with_extension("json.lock"))?;
         let handoff_bytes = read_private_file_nofollow(&handoffs.path, 16 * 1024 * 1024, false)?;
         let active_ids: HashSet<String> = match handoff_bytes {
             Some(bytes) => {
@@ -374,19 +379,23 @@ impl TaskRegistry {
             }
             None => HashSet::new(),
         };
-        let mut snapshot = Vec::new();
-        self.edit(|all| {
-            all.retain(|t| {
-                if t.backend == TaskBackendKind::RemoteHandoff {
-                    let hid = t.handoff_id.as_deref().unwrap_or(&t.id);
-                    active_ids.contains(hid)
-                } else {
-                    true
-                }
-            });
-            snapshot = all.clone();
-        })?;
-        Ok(snapshot)
+        let _tasks_lock = SafeFileLock::acquire(&self.path.with_extension("json.lock"))?;
+        let mut all = self.load()?;
+        let before = all.len();
+        all.retain(|t| {
+            if t.backend == TaskBackendKind::RemoteHandoff {
+                let hid = t.handoff_id.as_deref().unwrap_or(&t.id);
+                active_ids.contains(hid)
+            } else {
+                true
+            }
+        });
+        if all.len() != before {
+            let json = serde_json::to_string_pretty(&TaskRegistryFile { tasks: all.clone() })
+                .map_err(|e| e.to_string())?;
+            write_private_file_atomic(&self.path, json.as_bytes())?;
+        }
+        Ok(all)
     }
 
     fn edit(&self, f: impl FnOnce(&mut Vec<TaskRecord>)) -> Result<(), String> {
@@ -1439,8 +1448,10 @@ fn run_hook_commands_remote(
 }
 
 pub fn list_tasks(stores: &TaskStores) -> Vec<TaskRecord> {
-    let _ = stores.tasks.reconcile_handoffs(&stores.handoffs);
-    stores.tasks.list()
+    stores
+        .tasks
+        .reconcile_handoffs(&stores.handoffs)
+        .unwrap_or_else(|_| stores.tasks.list())
 }
 
 pub fn get_task(id: &str, stores: &TaskStores) -> Option<TaskRecord> {
@@ -1772,18 +1783,37 @@ pub fn merge_task(
     let merge_res = match opts.strategy {
         MergeStrategy::Merge => {
             let msg = format!("Merge task {} ({})", task.slug, task.branch);
-            run_git_checked(repo, &["merge", "--no-ff", "--no-verify", "-m", &msg, &source_ref])
-                .map(|_| ())
+            run_git_checked(
+                repo,
+                &[
+                    "merge",
+                    "--no-ff",
+                    "--no-verify",
+                    "--no-gpg-sign",
+                    "-m",
+                    &msg,
+                    &source_ref,
+                ],
+            )
+            .map(|_| ())
         }
         MergeStrategy::FfOnly => {
             run_git_checked(repo, &["merge", "--ff-only", &source_ref]).map(|_| ())
         }
         MergeStrategy::Squash => {
             run_git_checked(repo, &["merge", "--squash", &source_ref])?;
-            let has_staged = run_git_checked(repo, &["diff", "--cached", "--quiet"]).is_err();
+            let has_staged = run_git_checked(
+                repo,
+                &["diff", "--cached", "--quiet", "--no-ext-diff", "--no-textconv"],
+            )
+            .is_err();
             if has_staged {
                 let msg = format!("Squash task {} ({})", task.slug, task.branch);
-                run_git_checked(repo, &["commit", "--no-verify", "-m", &msg]).map(|_| ())
+                run_git_checked(
+                    repo,
+                    &["commit", "--no-verify", "--no-gpg-sign", "-m", &msg],
+                )
+                .map(|_| ())
             } else {
                 Ok(())
             }
@@ -2839,7 +2869,7 @@ fn untracked_file_diff(
         libc::openat(
             parent_fd.as_raw_fd(),
             c_name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     };
     if raw < 0 {
@@ -2851,6 +2881,10 @@ fn untracked_file_diff(
         || (st.st_mode & libc::S_IFMT) != libc::S_IFREG
     {
         return empty;
+    }
+    let fl = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFL) };
+    if fl >= 0 && (fl & libc::O_NONBLOCK) != 0 {
+        let _ = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFL, fl & !libc::O_NONBLOCK) };
     }
     let too_big = (st.st_size as u64) > MAX_UNTRACKED_FILE_BYTES;
     let file = std::fs::File::from(fd);

@@ -4,8 +4,8 @@
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 pub const MAX_GIT_META_BYTES: usize = 4 * 1024 * 1024;
@@ -38,7 +38,8 @@ impl BoundedOutput {
 }
 
 /// Constructs a hardened `git` command that disables fsmonitor, untrackedCache, path quoting,
-/// repository hooks, interactive prompts, pagers, and editors.
+/// repository hooks, automatic GPG signing, untrusted SSH/proxy/ext transport overrides,
+/// interactive prompts, pagers, and editors.
 pub fn hardened_git(repo: &Path) -> Command {
     let mut cmd = Command::new("git");
     cmd.arg("-C").arg(repo).args([
@@ -50,6 +51,16 @@ pub fn hardened_git(repo: &Path) -> Command {
         "core.quotepath=false",
         "-c",
         "core.hooksPath=/dev/null",
+        "-c",
+        "commit.gpgsign=false",
+        "-c",
+        "tag.gpgsign=false",
+        "-c",
+        "protocol.ext.allow=never",
+        "-c",
+        "core.sshCommand=false",
+        "-c",
+        "core.gitProxy=none",
     ]);
     cmd.env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
@@ -66,6 +77,19 @@ pub fn run_cmd_bounded(
     max_stderr: usize,
 ) -> Result<BoundedOutput, String> {
     run_cmd_bounded_with_input(cmd, None, timeout, max_stdout, max_stderr)
+}
+
+#[derive(Default)]
+struct PipeWaitState {
+    stdout: Option<Vec<u8>>,
+    stderr: Option<Vec<u8>>,
+    stdin_done: bool,
+}
+
+impl PipeWaitState {
+    fn pipes_done(&self) -> bool {
+        self.stdout.is_some() && self.stderr.is_some()
+    }
 }
 
 /// Like [`run_cmd_bounded`], optionally feeding `input` to stdin on a background writer thread
@@ -93,18 +117,33 @@ pub fn run_cmd_bounded_with_input(
         .spawn()
         .map_err(|e| format!("failed to spawn command: {e}"))?;
     let pid = child.id();
+
+    let wait_state = Arc::new((
+        Mutex::new(PipeWaitState {
+            stdout: None,
+            stderr: None,
+            stdin_done: input.is_none(),
+        }),
+        Condvar::new(),
+    ));
+
     let stdin_writer = if let Some(bytes) = input {
         let mut stdin_pipe = child
             .stdin
             .take()
             .ok_or_else(|| "missing child stdin pipe".to_owned())?;
         let data = bytes.to_vec();
+        let ws = wait_state.clone();
         Some(
             std::thread::Builder::new()
                 .name("thurm-cmd-stdin".into())
                 .spawn(move || {
                     use std::io::Write;
                     let _ = stdin_pipe.write_all(&data);
+                    drop(stdin_pipe);
+                    let mut g = ws.0.lock().unwrap_or_else(|e| e.into_inner());
+                    g.stdin_done = true;
+                    ws.1.notify_all();
                 })
                 .map_err(|e| format!("failed to spawn stdin writer: {e}"))?,
         )
@@ -124,56 +163,126 @@ pub fn run_cmd_bounded_with_input(
     let hit_stderr_cap = Arc::new(AtomicBool::new(false));
 
     let out_flag = hit_stdout_cap.clone();
+    let out_ws = wait_state.clone();
     let out_reader = std::thread::Builder::new()
         .name("thurm-cmd-stdout".into())
-        .spawn(move || read_bounded(stdout_pipe, max_stdout, out_flag))
+        .spawn(move || {
+            let buf = read_bounded(stdout_pipe, max_stdout, out_flag);
+            let mut g = out_ws.0.lock().unwrap_or_else(|e| e.into_inner());
+            g.stdout = Some(buf);
+            out_ws.1.notify_all();
+        })
         .map_err(|e| format!("failed to spawn stdout reader: {e}"))?;
 
     let err_flag = hit_stderr_cap.clone();
+    let err_ws = wait_state.clone();
     let err_reader = std::thread::Builder::new()
         .name("thurm-cmd-stderr".into())
-        .spawn(move || read_bounded(stderr_pipe, max_stderr, err_flag))
+        .spawn(move || {
+            let buf = read_bounded(stderr_pipe, max_stderr, err_flag);
+            let mut g = err_ws.0.lock().unwrap_or_else(|e| e.into_inner());
+            g.stderr = Some(buf);
+            err_ws.1.notify_all();
+        })
         .map_err(|e| format!("failed to spawn stderr reader: {e}"))?;
 
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None)
-                if hit_stdout_cap.load(Ordering::Acquire)
-                    || hit_stderr_cap.load(Ordering::Acquire) =>
-            {
-                break terminate_process_group(&mut child, pid);
-            }
-            Ok(None) if Instant::now() < deadline => {
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Ok(None) => {
-                timed_out = true;
-                break terminate_process_group(&mut child, pid);
-            }
-            Err(e) => {
-                let _ = terminate_process_group(&mut child, pid);
-                if let Some(w) = stdin_writer {
-                    let _ = w.join();
+    let mut child_status: Option<std::process::ExitStatus> = None;
+
+    loop {
+        if child_status.is_none() {
+            match child.try_wait() {
+                Ok(Some(st)) => child_status = Some(st),
+                Ok(None) => {}
+                Err(e) => {
+                    let _ = terminate_process_group_and_drain(
+                        &mut child,
+                        pid,
+                        false,
+                        timeout,
+                        &wait_state,
+                    );
+                    return Err(format!("wait error: {e}"));
                 }
-                let _ = out_reader.join();
-                let _ = err_reader.join();
-                return Err(format!("wait error: {e}"));
             }
         }
-    };
 
-    if let Some(w) = stdin_writer {
+        let (pipes_done, stdin_done) = {
+            let g = wait_state.0.lock().unwrap_or_else(|e| e.into_inner());
+            (g.pipes_done(), g.stdin_done)
+        };
+
+        if child_status.is_some() && pipes_done && stdin_done {
+            break;
+        }
+
+        if hit_stdout_cap.load(Ordering::Acquire) || hit_stderr_cap.load(Ordering::Acquire) {
+            let term_status = terminate_process_group_and_drain(
+                &mut child,
+                pid,
+                child_status.is_some(),
+                timeout,
+                &wait_state,
+            );
+            if child_status.is_none() {
+                child_status = term_status;
+            }
+            break;
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            timed_out = true;
+            let term_status = terminate_process_group_and_drain(
+                &mut child,
+                pid,
+                child_status.is_some(),
+                timeout,
+                &wait_state,
+            );
+            if child_status.is_none() {
+                child_status = term_status;
+            }
+            break;
+        }
+
+        let remaining = deadline.saturating_duration_since(now);
+        if child_status.is_none() {
+            std::thread::sleep(remaining.min(Duration::from_millis(10)));
+        } else {
+            let g = wait_state.0.lock().unwrap_or_else(|e| e.into_inner());
+            if !(g.pipes_done() && g.stdin_done) {
+                let _ = wait_state.1.wait_timeout(g, remaining);
+            }
+        }
+    }
+
+    let (stdout, stderr, stdin_done, stdout_ready, stderr_ready) = {
+        let mut g = wait_state.0.lock().unwrap_or_else(|e| e.into_inner());
+        let out = g.stdout.take();
+        let err = g.stderr.take();
+        (
+            out.is_some(),
+            err.is_some(),
+            g.stdin_done,
+            out.unwrap_or_default(),
+            err.unwrap_or_default(),
+        )
+    };
+    if stdin_done && let Some(w) = stdin_writer {
         let _ = w.join();
     }
-    let stdout = out_reader.join().unwrap_or_default();
-    let stderr = err_reader.join().unwrap_or_default();
+    if stdout {
+        let _ = out_reader.join();
+    }
+    if stderr {
+        let _ = err_reader.join();
+    }
     Ok(BoundedOutput {
-        code: status.and_then(|s| s.code()),
-        stdout,
-        stderr,
+        code: child_status.and_then(|s| s.code()),
+        stdout: stdout_ready,
+        stderr: stderr_ready,
         stdout_capped: hit_stdout_cap.load(Ordering::Acquire),
         stderr_capped: hit_stderr_cap.load(Ordering::Acquire),
         timed_out,
@@ -191,23 +300,52 @@ fn read_bounded<R: Read>(mut reader: R, max_bytes: usize, hit_cap: Arc<AtomicBoo
     out
 }
 
-fn terminate_process_group(
+fn terminate_process_group_and_drain(
     child: &mut std::process::Child,
     pid: u32,
+    child_already_exited: bool,
+    timeout: Duration,
+    wait_state: &Arc<(Mutex<PipeWaitState>, Condvar)>,
 ) -> Option<std::process::ExitStatus> {
+    let mut status = None;
+    let mut child_done = child_already_exited;
     #[cfg(unix)]
     {
         if pid > 0 && pid <= i32::MAX as u32 {
             let pgid = -(pid as libc::pid_t);
             unsafe { libc::kill(pgid, libc::SIGTERM) };
-            let grace_deadline = Instant::now() + Duration::from_secs(2);
+            let grace = timeout.clamp(Duration::from_millis(50), Duration::from_secs(2));
+            let grace_deadline = Instant::now() + grace;
             loop {
-                match child.try_wait() {
-                    Ok(Some(st)) => return Some(st),
-                    Ok(None) if Instant::now() < grace_deadline => {
-                        std::thread::sleep(Duration::from_millis(20));
+                if !child_done {
+                    match child.try_wait() {
+                        Ok(Some(st)) => {
+                            status = Some(st);
+                            child_done = true;
+                        }
+                        Ok(None) => {}
+                        Err(_) => child_done = true,
                     }
-                    _ => break,
+                }
+                let pipes_done = {
+                    let g = wait_state.0.lock().unwrap_or_else(|e| e.into_inner());
+                    g.pipes_done() && g.stdin_done
+                };
+                if child_done && pipes_done {
+                    return status;
+                }
+                let now = Instant::now();
+                if now >= grace_deadline {
+                    break;
+                }
+                let remaining = grace_deadline.saturating_duration_since(now);
+                if !child_done {
+                    std::thread::sleep(remaining.min(Duration::from_millis(20)));
+                } else {
+                    let g = wait_state.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if !(g.pipes_done() && g.stdin_done) {
+                        let _ = wait_state.1.wait_timeout(g, remaining);
+                    }
                 }
             }
             unsafe { libc::kill(pgid, libc::SIGKILL) };
@@ -216,9 +354,28 @@ fn terminate_process_group(
     #[cfg(not(unix))]
     {
         let _ = pid;
-        let _ = child.kill();
+        let _ = timeout;
+        if !child_done {
+            let _ = child.kill();
+        }
     }
-    child.wait().ok()
+    if !child_done {
+        status = child.wait().ok();
+    }
+    // Brief bounded drain after SIGKILL so pipe readers finish before returning (while avoiding
+    // hanging indefinitely if an escaped `setsid()` grandchild still holds stdio open).
+    let post_kill_deadline = Instant::now() + Duration::from_millis(200);
+    loop {
+        let now = Instant::now();
+        let g = wait_state.0.lock().unwrap_or_else(|e| e.into_inner());
+        if (g.pipes_done() && g.stdin_done) || now >= post_kill_deadline {
+            break;
+        }
+        let _ = wait_state
+            .1
+            .wait_timeout(g, post_kill_deadline.saturating_duration_since(now));
+    }
+    status
 }
 
 /// Runs a hardened git command in `repo` with `GIT_OP_TIMEOUT` and `MAX_GIT_META_BYTES`,
@@ -255,8 +412,10 @@ pub fn run_git_cmd_checked(
     }
 }
 
-/// Returns `true` when `repo`'s local/worktree/submodule config defines filter drivers, includes,
-/// `worktreeConfig`, `attributesFile`, or `hooksPath`, or when inspecting config fails (fail closed).
+/// Returns `true` when `repo`'s local/worktree/submodule config defines unsafe execution or
+/// transport overrides (filter/merge/diff drivers, includes, `worktreeConfig`, `attributesFile`,
+/// `hooksPath`, GPG signing programs, SSH/proxy/askpass/remote uploadpack/receivepack overrides,
+/// credential helpers, or `protocol.ext.allow`), or when inspecting config fails (fail closed).
 pub fn repo_has_unsafe_filters(repo: &Path) -> bool {
     let mut cmd = Command::new("git");
     cmd.arg("-C")
@@ -273,7 +432,7 @@ pub fn repo_has_unsafe_filters(repo: &Path) -> bool {
             "--show-scope",
             "-z",
             "--get-regexp",
-            r"^(filter\..*\.(clean|smudge|process)|include\..*|includeif\..*|extensions\.worktreeconfig|core\.attributesfile|core\.hookspath)$",
+            r"^(filter\..*\.(clean|smudge|process)|include\..*|includeif\..*|extensions\.worktreeconfig|core\.attributesfile|core\.hookspath|core\.sshcommand|core\.gitproxy|core\.askpass|core\.alternaterefscommand|merge\.default|merge\..*\.driver|diff\.external|diff\..*\.(command|textconv)|commit\.gpgsign|tag\.gpgsign|gpg\.program|gpg\..*\.program|remote\..*\.(uploadpack|receivepack|proxy)|uploadpack\.packobjectshook|credential\.(.*\.)?helper|protocol\.ext\.allow)$",
         ])
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
@@ -319,12 +478,12 @@ pub fn config_output_is_unsafe(code: Option<i32>, out: &str) -> bool {
     }
 }
 
-/// Fails closed when `repo` defines unsafe local/worktree filters, includes, worktreeConfig,
-/// attributesFile, or hooksPath.
+/// Fails closed when `repo` defines unsafe local/worktree filters, drivers, hooks, includes,
+/// signing/SSH/proxy/remote overrides, `worktreeConfig`, or `attributesFile`.
 pub fn ensure_repo_safe(repo: &Path) -> Result<(), String> {
     if repo_has_unsafe_filters(repo) {
         return Err(
-            "refusing git operation: repository config defines local/worktree filters, includes, worktreeConfig, attributesFile, or hooksPath"
+            "refusing git operation: repository config defines unsafe local/worktree drivers, hooks, includes, signing/ssh/remote overrides, worktreeConfig, or attributesFile"
                 .into(),
         );
     }
@@ -344,6 +503,13 @@ pub mod unix_fs {
         Clonefile,
         Ficlone,
         Copy,
+    }
+
+    fn clear_nonblock(fd: RawFd) {
+        let fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if fl >= 0 && (fl & libc::O_NONBLOCK) != 0 {
+            let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, fl & !libc::O_NONBLOCK) };
+        }
     }
 
     fn validate_rel_components(rel: &str) -> Result<Vec<&str>, String> {
@@ -665,7 +831,7 @@ pub mod unix_fs {
             libc::openat(
                 src_dir.as_raw_fd(),
                 c_src.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
             )
         };
         if src_raw < 0 {
@@ -686,6 +852,7 @@ pub mod unix_fs {
         if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
             return Err(format!("source {src_name:?} is not a regular file"));
         }
+        clear_nonblock(src_fd.as_raw_fd());
         let mode = (st.st_mode & 0o777) as libc::c_uint;
 
         #[cfg(target_os = "macos")]
@@ -818,7 +985,7 @@ pub mod unix_fs {
             libc::openat(
                 dir_fd.as_raw_fd(),
                 c_name.as_ptr(),
-                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
             )
         };
         if raw < 0 {
@@ -846,6 +1013,7 @@ pub mod unix_fs {
         if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
             return Err(format!("{} is not a regular file", path.display()));
         }
+        clear_nonblock(fd.as_raw_fd());
         if require_private {
             let euid = unsafe { libc::geteuid() };
             if st.st_uid != euid {
@@ -1030,7 +1198,7 @@ pub mod unix_fs {
                         libc::openat(
                             dir_fd.as_raw_fd(),
                             c_name.as_ptr(),
-                            libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                            libc::O_RDWR | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
                         )
                     };
                     if raw >= 0 {
@@ -1092,6 +1260,7 @@ pub mod unix_fs {
             if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
                 return Err(format!("lock file {} is not a regular file", path.display()));
             }
+            clear_nonblock(owned.as_raw_fd());
             let file = std::fs::File::from(owned);
             loop {
                 if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {

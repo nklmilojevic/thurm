@@ -313,6 +313,8 @@ pub fn snapshot(repo: &Path) -> Result<Snapshot, String> {
         staged_added_cmd.args([
             "diff",
             "--cached",
+            "--no-ext-diff",
+            "--no-textconv",
             "--name-only",
             "--diff-filter=A",
             "-z",

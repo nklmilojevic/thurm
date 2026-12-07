@@ -303,7 +303,7 @@ pub fn read_project_config_bytes(repo_root: &std::path::Path) -> Result<Option<V
     let dir_raw = unsafe {
         libc::open(
             c_root.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     };
     if dir_raw < 0 {
@@ -321,7 +321,7 @@ pub fn read_project_config_bytes(repo_root: &std::path::Path) -> Result<Option<V
         libc::openat(
             dir_fd.as_raw_fd(),
             c_name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     };
     if file_raw < 0 {
@@ -352,6 +352,10 @@ pub fn read_project_config_bytes(repo_root: &std::path::Path) -> Result<Option<V
     }
     if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
         return Err(format!("{PROJECT_CONFIG_FILENAME} must be a regular file"));
+    }
+    let fl = unsafe { libc::fcntl(file_fd.as_raw_fd(), libc::F_GETFL) };
+    if fl >= 0 && (fl & libc::O_NONBLOCK) != 0 {
+        let _ = unsafe { libc::fcntl(file_fd.as_raw_fd(), libc::F_SETFL, fl & !libc::O_NONBLOCK) };
     }
     if st.st_size < 0 || (st.st_size as u64) > PROJECT_CONFIG_MAX_BYTES as u64 {
         return Err(format!(
