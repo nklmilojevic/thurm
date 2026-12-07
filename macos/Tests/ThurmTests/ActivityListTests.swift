@@ -88,6 +88,7 @@ final class ActivityListViewTests: XCTestCase {
         manager.workspaces = []
         manager.panes = [:]
         manager.config.sidebarTabs = true
+        manager.config.sidebarByHost = false
         manager.config.sidebarGroupByRepo = false
     }
 

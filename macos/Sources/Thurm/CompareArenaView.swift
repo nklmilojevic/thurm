@@ -426,6 +426,11 @@ struct CompareArenaView: View {
         return SessionManager.shared.effectiveFontSize
     }
 
+    private var fontSpec: DiffFontSpec {
+        _ = themeRevision
+        return DiffFontSpec.current(config: SessionManager.shared.config)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             topHeaderBar
@@ -802,6 +807,7 @@ struct CompareArenaView: View {
                         chrome: chrome,
                         chromeColors: chromeColors,
                         fontSize: fontSize,
+                        fontSpec: fontSpec,
                         scrollSyncCoordinator: scrollSyncCoordinator
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -954,6 +960,7 @@ private struct ArenaCandidateDiffColumnBody: View {
     let chrome: ChromePalette
     let chromeColors: ChromeColors
     let fontSize: CGFloat
+    let fontSpec: DiffFontSpec
     let scrollSyncCoordinator: DiffScrollSyncCoordinator
 
     @State private var loadedDoc: KeyedHighlightState<ParsedDiffDocument>? = nil
@@ -978,6 +985,7 @@ private struct ArenaCandidateDiffColumnBody: View {
                     chrome: chrome,
                     chromeColors: chromeColors,
                     fontSize: fontSize,
+                    fontSpec: fontSpec,
                     showLineNumbers: true,
                     maxEmbeddedHeight: nil,
                     scrollSyncCoordinator: scrollSyncCoordinator

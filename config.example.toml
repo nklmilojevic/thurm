@@ -88,11 +88,11 @@ sidebar_width = 240.0
 # going on: every agent that isn't idle, by status, and the tabs with progress.
 sidebar_group_by_repo = true
 sidebar_all_workspaces = false
-sidebar_by_host = false
+sidebar_by_host = true
 sidebar_host = ""
 sidebar_active_only = false
 # Single-line rows in the sidebar: icon and title only, hiding the branch or directory line.
-sidebar_compact = false
+sidebar_compact = true
 # What is left of the Claude Code / Codex / Antigravity subscription limits, at the bottom of the sidebar.
 sidebar_usage_claude = false
 sidebar_usage_codex = false

@@ -2764,3 +2764,85 @@ fn command_blocks_settings_default_validate_and_roundtrip() {
         serde_json::json!(["scrollback", "always", "off"])
     );
 }
+
+#[test]
+fn sidebar_defaults_parse_validate_and_roundtrip() {
+    let def = Config::default();
+    assert_eq!(def.window.tab_style, TabStyle::Sidebar);
+    assert!(def.window.sidebar_by_host);
+    assert!(def.window.sidebar_host.is_empty());
+    assert!(def.window.sidebar_compact);
+    assert!(!def.window.sidebar_agents);
+    assert!(
+        !def.window.sidebar_usage_claude
+            && !def.window.sidebar_usage_codex
+            && !def.window.sidebar_usage_agy
+    );
+
+    let shipped = Config::parse_strict(DEFAULT_CONFIG_TOML).unwrap();
+    assert_eq!(
+        Config {
+            config_version: 0,
+            ..shipped
+        },
+        def
+    );
+
+    let example = Config::parse_strict(include_str!("../../../config.example.toml")).unwrap();
+    assert_eq!(
+        Config {
+            config_version: 0,
+            ..example
+        },
+        def
+    );
+
+    let parsed = Config::parse(
+        "[window]\nsidebar_by_host = false\nsidebar_compact = false\nsidebar_host = \"local\"\n",
+    )
+    .unwrap();
+    assert!(!parsed.window.sidebar_by_host);
+    assert!(!parsed.window.sidebar_compact);
+    assert_eq!(parsed.window.sidebar_host, "local");
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("thurm-sidebar-defaults-cfg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = Cleanup(dir.clone());
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(&cfg_path, DEFAULT_CONFIG_TOML).unwrap();
+
+    settings::set_at(&cfg_path, "window.sidebar_by_host", &serde_json::json!(false)).unwrap();
+    settings::set_at(&cfg_path, "window.sidebar_compact", &serde_json::json!(false)).unwrap();
+    settings::set_at(&cfg_path, "window.sidebar_host", &serde_json::json!("devbox")).unwrap();
+
+    let (off_cfg, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(!off_cfg.window.sidebar_by_host);
+    assert!(!off_cfg.window.sidebar_compact);
+    assert_eq!(off_cfg.window.sidebar_host, "devbox");
+    assert_eq!(
+        settings::value_of(&off_cfg, "window.sidebar_by_host").unwrap(),
+        serde_json::json!(false)
+    );
+    assert_eq!(
+        settings::value_of(&off_cfg, "window.sidebar_compact").unwrap(),
+        serde_json::json!(false)
+    );
+
+    settings::set_at(&cfg_path, "window.sidebar_by_host", &serde_json::json!(true)).unwrap();
+    settings::set_at(&cfg_path, "window.sidebar_compact", &serde_json::json!(true)).unwrap();
+    settings::set_at(&cfg_path, "window.sidebar_host", &serde_json::json!("")).unwrap();
+
+    let (on_cfg, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(on_cfg.window.sidebar_by_host);
+    assert!(on_cfg.window.sidebar_compact);
+    assert!(on_cfg.window.sidebar_host.is_empty());
+}

@@ -1759,4 +1759,94 @@ final class GitDiffInspectorTests: XCTestCase {
         XCTAssertEqual(fetchCount, afterSwitchFetches + 1,
                        "DiffSubHeaderAndScopeSection must observe $paneInfoRevision on the newly focused pane")
     }
+
+    func testDiffContentViewUsesTerminalFontAndInvalidatesCacheOnFontConfigChange() throws {
+        let manager = SessionManager.shared
+        let savedConfig = manager.config
+        defer { manager.config = savedConfig }
+
+        let cfg = AppConfig()
+        cfg.fontFamily = "Futura"
+        cfg.fontStyle = "Condensed Medium"
+        cfg.fontFallback = ["Menlo"]
+        cfg.fontFeatures = []
+        manager.config = cfg
+
+        let doc = ParsedDiffDocument.parse("@@ -1,2 +1,2 @@\n-let oldVal = 1\n+let newVal = 2\n")
+        let chrome = cfg.chrome
+        let chromeColors = ChromeColors(
+            background: cfg.theme.background,
+            foreground: cfg.theme.foreground,
+            cursor: cfg.theme.cursor,
+            palette: cfg.theme.palette,
+            isDark: cfg.theme.isDark,
+            p3: false
+        )
+
+        let scrollView = DiffScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 300))
+        let contentView = scrollView.diffContentView
+
+        // 1. Initial configuration resolves codeFont via FontShaper.terminalFont with explicit DiffFontSpec.
+        let initialSpec = DiffFontSpec.current(config: cfg)
+        contentView.configure(
+            document: doc,
+            filePath: "Sources/Example.swift",
+            chrome: chrome,
+            chromeColors: chromeColors,
+            fontSize: 16,
+            fontSpec: initialSpec,
+            showLineNumbers: true,
+            onReviewHunk: { _ in }
+        )
+        let expectedInitial = FontShaper.terminalFont(config: cfg, size: 11.0)
+        XCTAssertEqual(contentView.codeFont.fontName, expectedInitial.fontName)
+        XCTAssertEqual(contentView.codeFont.pointSize, expectedInitial.pointSize, accuracy: 0.01)
+
+        // Populate ctLineCache (hunkPillRectForTesting caches the hunk header CTLine).
+        _ = try XCTUnwrap(contentView.hunkPillRectForTesting(row: 0))
+        XCTAssertGreaterThan(contentView.ctLineCacheCountForTesting, 0)
+
+        // 2. Changing fontFamily/fontStyle at the SAME fontSize must trigger fontChanged and clear ctLineCache.
+        cfg.fontFamily = "Helvetica Neue"
+        cfg.fontStyle = "Light"
+        let updatedSpec = DiffFontSpec.current(config: cfg)
+        XCTAssertNotEqual(initialSpec, updatedSpec)
+
+        contentView.configure(
+            document: doc,
+            filePath: "Sources/Example.swift",
+            chrome: chrome,
+            chromeColors: chromeColors,
+            fontSize: 16,
+            fontSpec: updatedSpec,
+            showLineNumbers: true,
+            onReviewHunk: { _ in }
+        )
+        XCTAssertEqual(contentView.ctLineCacheCountForTesting, 0,
+                       "Changing terminal font family/style without changing fontSize must invalidate ctLineCache")
+        let expectedUpdated = FontShaper.terminalFont(config: cfg, size: 11.0)
+        XCTAssertEqual(contentView.codeFont.fontName, expectedUpdated.fontName)
+        XCTAssertEqual(contentView.codeFont.pointSize, expectedUpdated.pointSize, accuracy: 0.01)
+        XCTAssertNotEqual(expectedInitial.fontName, expectedUpdated.fontName)
+
+        // 3. Passing fontSpec: nil falls back to SessionManager.shared.config and still detects config mutations.
+        _ = try XCTUnwrap(contentView.hunkPillRectForTesting(row: 0))
+        XCTAssertGreaterThan(contentView.ctLineCacheCountForTesting, 0)
+
+        cfg.fontFamily = "Menlo"
+        cfg.fontStyle = nil
+        contentView.configure(
+            document: doc,
+            filePath: "Sources/Example.swift",
+            chrome: chrome,
+            chromeColors: chromeColors,
+            fontSize: 24,
+            showLineNumbers: true,
+            onReviewHunk: { _ in }
+        )
+        XCTAssertEqual(contentView.ctLineCacheCountForTesting, 0)
+        let expectedScaled = FontShaper.terminalFont(config: cfg, size: 11.0 * (24.0 / 16.0))
+        XCTAssertEqual(contentView.codeFont.fontName, expectedScaled.fontName)
+        XCTAssertEqual(contentView.codeFont.pointSize, expectedScaled.pointSize, accuracy: 0.01)
+    }
 }
