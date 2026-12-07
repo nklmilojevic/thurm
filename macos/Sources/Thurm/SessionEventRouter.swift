@@ -683,8 +683,8 @@ extension SessionManager {
                 removedFromFloating = true
             }
             if !removedFromFloating {
-                let promoted = (tab.root.panes == [pane]) ? floating.popLast().map { LayoutNode.pane($0.pane) } : nil
-                var nextRoot = SplitNode(layout: tab.root).removing(pane) ?? promoted.map { SplitNode(layout: $0) }
+                var nextRoot = SplitNode(layout: tab.root).removing(pane)
+                    ?? floating.popLast().map { SplitNode.leaf($0.pane) }
                 if config.autoBalance, let r = nextRoot {
                     nextRoot = r.equalized()
                 }

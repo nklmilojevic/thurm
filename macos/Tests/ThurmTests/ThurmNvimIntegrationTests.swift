@@ -8,6 +8,7 @@ final class ThurmNvimIntegrationTests: XCTestCase {
     private var manager: SessionManager { SessionManager.shared }
 
     private var savedSessionReady = false
+    private var savedIsTerminating = false
     private var savedWorkspaces: [Workspace] = []
     private var savedPanes: [PaneKey: PaneInfo] = [:]
     private var savedTabHistory = TabHistory()
@@ -27,6 +28,7 @@ final class ThurmNvimIntegrationTests: XCTestCase {
         try await super.setUp()
         _ = NSApplication.shared
         savedSessionReady = manager.sessionReady
+        savedIsTerminating = manager.isTerminating
         savedWorkspaces = manager.workspaces
         savedPanes = manager.panes
         savedTabHistory = manager.tabHistory
@@ -43,6 +45,7 @@ final class ThurmNvimIntegrationTests: XCTestCase {
         savedEditorDispatcher = AgentMacFileMenuBuilder.editorInputDispatcher
 
         manager.sessionReady = true
+        manager.isTerminating = false
         manager.config = AppConfig()
         manager.config.sidebarTabs = true
         manager.config.autoBalance = false
@@ -76,6 +79,7 @@ final class ThurmNvimIntegrationTests: XCTestCase {
         manager.panes = savedPanes
         manager.tabHistory = savedTabHistory
         manager.sessionReady = savedSessionReady
+        manager.isTerminating = savedIsTerminating
         manager.lastLayoutJSON = savedLastLayoutJSON
         manager.layoutRevision = savedLayoutRevision
         manager.config = savedConfig
@@ -654,5 +658,105 @@ final class ThurmNvimIntegrationTests: XCTestCase {
         AgentMacFileMenuBuilder.openInEditorSplit(editorPane: pNvim, path: "src/ok.rs", line: -1)
         AgentMacFileMenuBuilder.openInEditorSplit(editorPane: pNvim, path: "src/\u{202E}evil.rs", line: 1)
         XCTAssertEqual(dispatched.count, 1)
+    }
+
+    func testOpenInNeovimSplitFallbackLifecycleGuardsRemoteMenuAndHiddenTabFloatingPreservation() throws {
+        try requireMetal()
+        let pSource = PaneKey.local(801)
+        let pNvim = PaneKey.local(802)
+        manager.panes[pSource] = makePaneInfo(id: 801, foreground: "zsh", cwd: "/work/repo")
+        manager.panes[pNvim] = makePaneInfo(id: 802, foreground: "thurm-nvim", programId: "thurm-nvim", cwd: "/work/repo")
+
+        manager.isHostConnectedForTesting = { _ in true }
+        var openCompletions: [@MainActor (Any?) -> Void] = []
+        manager.nvimOpenRequesterForTesting = { _, _, _, _, _, completion in
+            openCompletions.append(completion)
+        }
+        var spawnCalls = 0
+        manager.nvimSpawnHandlerForTesting = { _, _, _, _ in
+            spawnCalls += 1
+        }
+        manager.bundledThurmNvimPathForTesting = { "/Applications/Thurm.app/Contents/Helpers/thurm-nvim" }
+
+        // 1. Closed origin window suppresses NvimOpen async fallback (even when mode == .tab).
+        let tab1 = TabItem(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(pSource), second: .leaf(pNvim)),
+            focused: pSource,
+            zoomed: nil
+        )
+        let wc1 = manager.makeController(tabs: [tab1], selectedIndex: 0, frame: nil)
+        manager.openInNeovimSplit(path: "src/main.rs", line: 1, relativeTo: "/work/repo", pane: pSource, mode: .tab) { _ in }
+        let completion1 = try XCTUnwrap(openCompletions.first)
+        openCompletions.removeAll()
+        wc1.closingWithoutConfirmation = true
+        wc1.window?.close()
+        completion1(["error": "failed"])
+        XCTAssertEqual(spawnCalls, 0, "closed origin window must suppress NvimOpen fallback spawn")
+
+        // 2. Terminating app and closed origin pane (mode == nil) suppress NvimOpen async fallback.
+        let tab2 = TabItem(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(pSource), second: .leaf(pNvim)),
+            focused: pSource,
+            zoomed: nil
+        )
+        let wc2 = manager.makeController(tabs: [tab2], selectedIndex: 0, frame: nil)
+        defer { wc2.closingWithoutConfirmation = true; wc2.window?.close() }
+        manager.openInNeovimSplit(path: "src/main.rs", line: 2, relativeTo: "/work/repo", pane: pSource, mode: nil) { _ in }
+        let completion2 = try XCTUnwrap(openCompletions.first)
+        openCompletions.removeAll()
+        manager.isTerminating = true
+        completion2(["error": "failed"])
+        manager.isTerminating = false
+        XCTAssertEqual(spawnCalls, 0, "terminating manager must suppress NvimOpen fallback spawn")
+
+        manager.openInNeovimSplit(path: "src/main.rs", line: 3, relativeTo: "/work/repo", pane: pSource, mode: nil) { _ in }
+        let completion3 = try XCTUnwrap(openCompletions.first)
+        openCompletions.removeAll()
+        _ = tab2.content.remove(pane: pSource)
+        completion3(["error": "failed"])
+        XCTAssertEqual(spawnCalls, 0, "closed origin pane with mode == nil must suppress NvimOpen fallback spawn")
+
+        // 3. Disconnected remote host omits "Open in Neovim Split" even when activeThurmNvimPane exists.
+        let rTerm = PaneKey("offline-dev", 901)
+        let rNvim = PaneKey("offline-dev", 902)
+        manager.panes[rTerm] = makePaneInfo(host: "offline-dev", id: 901, foreground: "zsh", cwd: "/srv/repo")
+        manager.panes[rNvim] = makePaneInfo(host: "offline-dev", id: 902, foreground: "thurm-nvim", programId: "thurm-nvim", cwd: "/srv/repo")
+        let remoteTab = TabItem(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(rTerm), second: .leaf(rNvim)),
+            focused: rTerm,
+            zoomed: nil
+        )
+        let wcRemote = manager.makeController(tabs: [remoteTab], selectedIndex: 0, frame: nil)
+        defer { wcRemote.closingWithoutConfirmation = true; wcRemote.window?.close() }
+        manager.isHostConnectedForTesting = { $0 != "offline-dev" }
+        let offlineAgentMenu = AgentMacFileMenuBuilder.buildMenu(pane: rTerm, path: "src/lib.rs:5", onQuickLook: {})
+        XCTAssertNil(offlineAgentMenu.items.first { $0.title == "Open in Neovim Split" })
+
+        // 4. moveHiddenTabPaneToNewTab on a browser+pane hidden tab preserves floating panes.
+        let pTiled = PaneKey.local(951)
+        let pFloat = PaneKey.local(952)
+        manager.panes[pTiled] = makePaneInfo(id: 951)
+        manager.panes[pFloat] = makePaneInfo(id: 952)
+        let browserSpec = BrowserSurfaceSpec(id: "b1", url: "https://example.com")
+        let ws = Workspace(id: 77, name: "HiddenBrowser")
+        ws.hiddenTabs = [
+            TabLayout(
+                title: nil,
+                root: .split(dir: .right, ratio: 0.5, first: .pane(pTiled), second: .browser(browserSpec)),
+                focused: pTiled.id,
+                zoomed: nil,
+                floating: [FloatingPane(pane: pFloat, frame: [0.1, 0.1, 0.4, 0.4])]
+            )
+        ]
+        manager.workspaces = [ws]
+        manager.coreDidReceiveEvent(
+            "Ui",
+            payload: ["MoveToNewTab": ["pane": NSNumber(value: 951), "background": true]],
+            host: localHost
+        )
+        XCTAssertEqual(ws.hiddenTabs.count, 2)
+        XCTAssertEqual(ws.hiddenTabs[0].root, .browser(browserSpec))
+        XCTAssertEqual(ws.hiddenTabs[0].floating?.map(\.pane), [pFloat])
+        XCTAssertEqual(ws.hiddenTabs[1].panes, [pTiled])
     }
 }

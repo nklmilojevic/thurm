@@ -2123,7 +2123,9 @@ enum AgentMacFileMenuBuilder {
         }
 
         let validPath = NvimOpenPathValidator.isValidPath(cleanPath)
-        if validPath, SessionManager.shared.activeThurmNvimPane(inTabOf: pane) != nil {
+        let hostConnected = !pane.isRemote
+            || (SessionManager.shared.isHostConnectedForTesting?(pane.host) ?? Core.shared.isConnected(pane.host))
+        if validPath, hostConnected, SessionManager.shared.activeThurmNvimPane(inTabOf: pane) != nil {
             let nvimItem = menu.addItem(withTitle: "Open in Neovim Split", action: #selector(FileMenuTarget.performAction(_:)), keyEquivalent: "")
             let nvimTarget = FileMenuTarget {
                 SessionManager.shared.openInNeovimSplit(
@@ -2145,8 +2147,7 @@ enum AgentMacFileMenuBuilder {
             }
             edItem.target = edTarget
             edItem.representedObject = edTarget
-        } else if validPath,
-                  !pane.isRemote || (SessionManager.shared.isHostConnectedForTesting?(pane.host) ?? Core.shared.isConnected(pane.host)) {
+        } else if validPath, hostConnected {
             let nvimItem = menu.addItem(withTitle: "Open in Neovim Split", action: #selector(FileMenuTarget.performAction(_:)), keyEquivalent: "")
             let nvimTarget = FileMenuTarget {
                 SessionManager.shared.openInNeovimSplit(

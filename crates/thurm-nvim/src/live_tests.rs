@@ -916,3 +916,250 @@ fn wincmd_expr_keymaps_relay_in_tiled_windows_and_fallback_in_floats() {
     live.settle();
     assert!(live.note("thurm_wincmd").is_none());
 }
+
+#[test]
+fn tabclose_and_tabonly_preserve_other_tabs_external_splits() {
+    let Some(mut live) = Live::start() else {
+        eprintln!("no nvim on PATH: skipped");
+        return;
+    };
+    let (first, _) = setup(&mut live);
+    let t1 = nvim::handle(
+        &live
+            .lua("return thurm_nvim.tab_of(...)", vec![first.into()])
+            .unwrap(),
+    )
+    .unwrap();
+    live.call(
+        "nvim_buf_set_lines",
+        vec![
+            0.into(),
+            0.into(),
+            (-1).into(),
+            false.into(),
+            Value::Array(vec!["tab1_a".into()]),
+        ],
+    )
+    .unwrap();
+
+    // Tab 1 gets a second external split window `w1b` with its own buffer.
+    live.call("nvim_command", vec!["vnew".into()]).unwrap();
+    live.settle();
+    let w1b = nvim::handle(&live.note("thurm_split").unwrap()[0]).unwrap();
+    live.lua(
+        "thurm_nvim.adopt(...)",
+        vec![w1b.into(), 20.into(), 10.into()],
+    )
+    .unwrap();
+    live.settle();
+    live.call(
+        "nvim_buf_set_lines",
+        vec![
+            0.into(),
+            0.into(),
+            (-1).into(),
+            false.into(),
+            Value::Array(vec!["tab1_b".into()]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(live.kind(first), Some(WinKind::External));
+    assert_eq!(live.kind(w1b), Some(WinKind::External));
+
+    // Tab 2 (`:tabnew`) gets 1 external window `w2`.
+    live.call("nvim_command", vec!["tabnew".into()]).unwrap();
+    live.settle();
+    let w2 = nvim::handle(&live.note("thurm_win_tab").unwrap()[0]).unwrap();
+    live.lua(
+        "thurm_nvim.adopt(...)",
+        vec![w2.into(), 40.into(), 10.into()],
+    )
+    .unwrap();
+    live.settle();
+    live.call(
+        "nvim_buf_set_lines",
+        vec![
+            0.into(),
+            0.into(),
+            (-1).into(),
+            false.into(),
+            Value::Array(vec!["tab2_only".into()]),
+        ],
+    )
+    .unwrap();
+    assert_eq!(live.kind(w2), Some(WinKind::External));
+    assert_eq!(
+        live.lua("return #vim.api.nvim_list_tabpages()", vec![])
+            .unwrap()
+            .as_i64(),
+        Some(2)
+    );
+
+    let external_tab1_lines = |live: &mut Live| -> Vec<(i64, String, Option<i64>)> {
+        let res = live
+            .lua(
+                "local out = {}
+                 for _, w in ipairs(vim.api.nvim_list_wins()) do
+                   if vim.api.nvim_win_get_config(w).external then
+                     local b = vim.api.nvim_win_get_buf(w)
+                     local l = vim.api.nvim_buf_get_lines(b, 0, 1, false)[1] or ''
+                     table.insert(out, {w, l, thurm_nvim.tab_of(w)})
+                   end
+                 end
+                 return out",
+                vec![],
+            )
+            .unwrap();
+        res.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let a = row.as_array().unwrap();
+                (
+                    nvim::handle(&a[0]).unwrap(),
+                    a[1].as_str().unwrap().to_owned(),
+                    nvim::handle(&a[2]),
+                )
+            })
+            .collect()
+    };
+
+    // Executing :tabclose on Tab 2 must close ONLY Tab 2 (`w2` + its anchor) and keep BOTH
+    // Tab 1 splits (`tab1_a` and `tab1_b`) external in `t1` with deterministic `thurm_reopen_to`.
+    live.notes.clear();
+    live.call("nvim_command", vec!["tabclose".into()]).unwrap();
+    live.settle();
+    assert_eq!(
+        live.lua("return #vim.api.nvim_list_tabpages()", vec![])
+            .unwrap()
+            .as_i64(),
+        Some(1)
+    );
+    assert_eq!(live.kind(w2), None);
+    let after_tabclose = external_tab1_lines(&mut live);
+    assert_eq!(
+        after_tabclose.len(),
+        2,
+        "both Tab 1 splits survive: {after_tabclose:?}"
+    );
+    assert!(
+        after_tabclose
+            .iter()
+            .any(|(_, l, t)| l == "tab1_a" && *t == Some(t1))
+    );
+    assert!(
+        after_tabclose
+            .iter()
+            .any(|(_, l, t)| l == "tab1_b" && *t == Some(t1))
+    );
+    assert!(!after_tabclose.iter().any(|(_, l, _)| l == "tab2_only"));
+    let tab1_win = after_tabclose[0].0;
+
+    // Open Tab 3 (`w3`), switch focus back to Tab 1, and run :tabonly from Tab 1:
+    // `w3` and Tab 3 must close cleanly while both Tab 1 splits stay external in `t1`.
+    live.call("nvim_command", vec!["tabnew".into()]).unwrap();
+    live.settle();
+    let w3 = nvim::handle(&live.note("thurm_win_tab").unwrap()[0]).unwrap();
+    live.lua(
+        "thurm_nvim.adopt(...)",
+        vec![w3.into(), 40.into(), 10.into()],
+    )
+    .unwrap();
+    live.settle();
+    live.call(
+        "nvim_buf_set_lines",
+        vec![
+            0.into(),
+            0.into(),
+            (-1).into(),
+            false.into(),
+            Value::Array(vec!["tab3_only".into()]),
+        ],
+    )
+    .unwrap();
+    live.lua("thurm_nvim.focus_win(...)", vec![tab1_win.into()])
+        .unwrap();
+    live.settle();
+    live.call("nvim_command", vec!["tabonly".into()]).unwrap();
+    live.settle();
+    assert_eq!(
+        live.lua("return #vim.api.nvim_list_tabpages()", vec![])
+            .unwrap()
+            .as_i64(),
+        Some(1)
+    );
+    assert_eq!(live.kind(w3), None);
+    let after_tabonly = external_tab1_lines(&mut live);
+    assert_eq!(
+        after_tabonly.len(),
+        2,
+        "both Tab 1 splits survive :tabonly: {after_tabonly:?}"
+    );
+    assert!(
+        after_tabonly
+            .iter()
+            .any(|(_, l, t)| l == "tab1_a" && *t == Some(t1))
+    );
+    assert!(
+        after_tabonly
+            .iter()
+            .any(|(_, l, t)| l == "tab1_b" && *t == Some(t1))
+    );
+    assert!(!after_tabonly.iter().any(|(_, l, _)| l == "tab3_only"));
+}
+
+#[test]
+fn background_tab_close_does_not_steal_focus_in_active_tab() {
+    let Some(mut live) = Live::start() else {
+        eprintln!("no nvim on PATH: skipped");
+        return;
+    };
+    let (_first, _) = setup(&mut live);
+
+    // Tab 1 has two splits: `first` and `w1b`.
+    live.call("nvim_command", vec!["vsplit".into()]).unwrap();
+    live.settle();
+    let w1b = nvim::handle(&live.note("thurm_split").unwrap()[0]).unwrap();
+    live.lua(
+        "thurm_nvim.adopt(...)",
+        vec![w1b.into(), 20.into(), 10.into()],
+    )
+    .unwrap();
+    live.settle();
+
+    // Tab 2 has `w2`.
+    live.call("nvim_command", vec!["tabnew".into()]).unwrap();
+    live.settle();
+    let w2 = nvim::handle(&live.note("thurm_win_tab").unwrap()[0]).unwrap();
+    live.lua(
+        "thurm_nvim.adopt(...)",
+        vec![w2.into(), 40.into(), 10.into()],
+    )
+    .unwrap();
+    live.settle();
+
+    // Switch back to Tab 1 and focus `w1b` (the second split, not `first`).
+    live.lua("thurm_nvim.focus_win(...)", vec![w1b.into()])
+        .unwrap();
+    live.settle();
+    assert_eq!(
+        nvim::handle(&live.lua("return vim.api.nvim_get_current_win()", vec![]).unwrap()),
+        Some(w1b)
+    );
+
+    // Closing background Tab 2's window `w2` must close Tab 2 and NOT steal focus from `w1b`
+    // to `first`.
+    live.lua("thurm_nvim.close(...)", vec![w2.into()]).unwrap();
+    live.settle();
+    assert_eq!(
+        live.lua("return #vim.api.nvim_list_tabpages()", vec![])
+            .unwrap()
+            .as_i64(),
+        Some(1)
+    );
+    assert_eq!(live.kind(w2), None);
+    assert_eq!(
+        nvim::handle(&live.lua("return vim.api.nvim_get_current_win()", vec![]).unwrap()),
+        Some(w1b)
+    );
+}

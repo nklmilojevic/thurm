@@ -253,6 +253,8 @@ struct Pane {
     win: Option<i64>,
     /// The Neovim tabpage holding `win`.
     tab: Option<i64>,
+    /// Original Neovim window ID when waiting for a reopened window (`thurm_reopen_to`).
+    reopen_from: Option<i64>,
     /// Its window has had a grid: when the grid goes away, so does the window.
     seen_grid: bool,
     tty: Option<Tty>,
@@ -293,6 +295,7 @@ impl Pane {
             thurm: None,
             win,
             tab: None,
+            reopen_from: None,
             seen_grid: false,
             tty: None,
             helper: None,
@@ -372,6 +375,8 @@ pub struct Daemon {
     asked: HashSet<i64>,
     /// Windows closing to reopen (`:close` of the last one): their pane waits for the new one.
     reopening: HashSet<i64>,
+    /// Mapping from reopened window ID -> original window ID (`thurm_reopen_to`).
+    reopen_to: HashMap<i64, i64>,
     /// New windows and where Neovim put them: (side by side, before, split from).
     splits: HashMap<i64, (bool, bool, i64)>,
     statuslines_wanted: bool,
@@ -942,6 +947,7 @@ impl Daemon {
             win_tabs: HashMap::new(),
             asked: HashSet::new(),
             reopening: HashSet::new(),
+            reopen_to: HashMap::new(),
             splits: HashMap::new(),
             statuslines_wanted: false,
             statuslines_in_flight: false,
@@ -1286,7 +1292,33 @@ impl Daemon {
                 }
                 "thurm_reopen" => {
                     if let Some(w) = params.first().and_then(nvim::handle) {
-                        self.reopening.insert(w);
+                        let root = self.reopen_to.get(&w).copied().unwrap_or(w);
+                        self.reopening.insert(root);
+                    }
+                }
+                "thurm_reopen_to" => {
+                    if let (Some(old_w), Some(new_w)) = (
+                        params.first().and_then(nvim::handle),
+                        params.get(1).and_then(nvim::handle),
+                    ) {
+                        let root = self.reopen_to.remove(&old_w).unwrap_or(old_w);
+                        self.reopen_to.insert(new_w, root);
+                        if let Some(tab) = params.get(2).and_then(nvim::handle) {
+                            self.win_tabs.insert(new_w, tab);
+                        }
+                    }
+                }
+                "thurm_reopen_cancel" => {
+                    if let Some(w) = params.first().and_then(nvim::handle) {
+                        self.reopening.remove(&w);
+                        if let Some(i) = self
+                            .panes
+                            .iter()
+                            .position(|p| p.win.is_none() && p.reopen_from == Some(w))
+                        {
+                            let mut p = self.panes.remove(i);
+                            p.release();
+                        }
                     }
                 }
                 _ => {}
@@ -1628,6 +1660,7 @@ impl Daemon {
             {
                 self.win_tabs.remove(&w);
                 self.panes[i].win = None;
+                self.panes[i].reopen_from = Some(w);
                 self.panes[i].tab = None;
                 self.panes[i].seen_grid = false;
                 self.panes[i].asked_size = None;
@@ -1666,12 +1699,22 @@ impl Daemon {
                     if self.pending_tab_move.is_some() {
                         continue;
                     }
-                    if let Some(p) = self
-                        .panes
-                        .iter_mut()
-                        .find(|p| p.win.is_none() && p.tty.is_some() && p.card.is_none())
-                    {
+                    let target_old = self.reopen_to.remove(&win);
+                    let reopened = if let Some(old_w) = target_old {
+                        self.panes.iter_mut().find(|p| {
+                            p.win.is_none()
+                                && p.tty.is_some()
+                                && p.card.is_none()
+                                && p.reopen_from == Some(old_w)
+                        })
+                    } else {
+                        self.panes
+                            .iter_mut()
+                            .find(|p| p.win.is_none() && p.tty.is_some() && p.card.is_none())
+                    };
+                    if let Some(p) = reopened {
                         p.win = Some(win);
+                        p.reopen_from = None;
                         p.tab = self.win_tabs.get(&win).copied();
                         p.asked_size = None;
                         p.observed_grid_size = None;
@@ -2800,5 +2843,61 @@ mod tests {
         let m2 = nvim::read_message(&mut sock).unwrap().unwrap();
         assert!(matches!(m1, Message::Request { method, .. } if method == "nvim_exec_lua"));
         assert!(matches!(m2, Message::Request { method, .. } if method == "nvim_exec_lua"));
+    }
+
+    #[test]
+    fn multi_window_reopen_to_rebinds_each_pane_to_its_exact_origin() {
+        let (mut d, _rx, ops_rx, _sock) = test_daemon();
+        let mut p0 = Pane::new(0, Some(1000));
+        p0.tab = Some(1);
+        p0.thurm = Some(10);
+        p0.tty = Some(dummy_tty());
+        p0.seen_grid = true;
+        let mut p1 = Pane::new(1, Some(1003));
+        p1.tab = Some(1);
+        p1.thurm = Some(20);
+        p1.tty = Some(dummy_tty());
+        p1.seen_grid = true;
+        d.panes.push(p0);
+        d.panes.push(p1);
+        d.win_tabs.insert(1000, 1);
+        d.win_tabs.insert(1003, 1);
+
+        // Both windows close & reopen across :tabclose on Tab 2.
+        d.on_nvim(Message::Notification {
+            method: "thurm_reopen".into(),
+            params: vec![1000.into()],
+        })
+        .unwrap();
+        d.on_nvim(Message::Notification {
+            method: "thurm_reopen".into(),
+            params: vec![1003.into()],
+        })
+        .unwrap();
+        d.on_nvim(Message::Notification {
+            method: "thurm_reopen_to".into(),
+            params: vec![1000.into(), 1007.into(), 1.into()],
+        })
+        .unwrap();
+        d.on_nvim(Message::Notification {
+            method: "thurm_reopen_to".into(),
+            params: vec![1003.into(), 1006.into(), 1.into()],
+        })
+        .unwrap();
+
+        // Redraw removes old windows 1000/1003 and opens 1006/1007 in reverse order.
+        d.model.apply_redraw(&[
+            ev("grid_resize", vec![10.into(), 40.into(), 20.into()]),
+            ev("grid_resize", vec![11.into(), 40.into(), 20.into()]),
+            ev("win_external_pos", vec![10.into(), 1006.into()]),
+            ev("win_external_pos", vec![11.into(), 1007.into()]),
+            flush_ev(),
+        ]);
+        d.reconcile().unwrap();
+
+        assert_eq!(d.panes.len(), 2);
+        assert_eq!((d.panes[0].thurm, d.panes[0].win, d.panes[0].tab), (Some(10), Some(1007), Some(1)));
+        assert_eq!((d.panes[1].thurm, d.panes[1].win, d.panes[1].tab), (Some(20), Some(1006), Some(1)));
+        assert!(ops_rx.try_recv().is_err(), "no duplicate panes created");
     }
 }

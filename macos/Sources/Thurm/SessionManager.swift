@@ -1225,8 +1225,16 @@ final class SessionManager: NSObject, CoreDelegate {
         }
         let validNvimCwd = rawCwd.flatMap { NvimOpenPathValidator.isValidCwd($0) ? $0 : nil }
 
-        let spawnFallback: @MainActor () -> Void = { [weak self] in
-            guard let self else { return }
+        let originTab = tab(for: pane)
+        let originController = originTab?.windowController
+        let hadOriginTab = originTab != nil
+        let hadOriginWindow = originController != nil
+
+        let spawnFallback: @MainActor () -> Void = { [weak self, weak originController] in
+            guard let self, !self.isTerminating else { return }
+            if hadOriginWindow {
+                guard let oc = originController, !oc.isClosed else { return }
+            }
             let stillConnected = self.isHostConnectedForTesting?(pane.host) ?? Core.shared.isConnected(pane.host)
             guard stillConnected else {
                 onError("\(pane.host) is not connected.")
@@ -1237,6 +1245,9 @@ final class SessionManager: NSObject, CoreDelegate {
                 return
             }
             let owningTab = self.tab(for: pane)
+            if (hadOriginWindow || hadOriginTab), mode == nil, owningTab == nil {
+                return
+            }
             let owningContent = owningTab?.content
             let resolvedMode = mode ?? GitDiffQuickActions.neovimOpenMode(for: pane, in: owningContent)
             if resolvedMode == .split {
@@ -1248,7 +1259,15 @@ final class SessionManager: NSObject, CoreDelegate {
                     if let spawnHook = self.nvimSpawnHandlerForTesting {
                         spawnHook(pane, command, validNvimCwd ?? rawCwd, .tab)
                     } else {
-                        self.spawnNeovimPane(pane: pane, command: command, cwd: validNvimCwd ?? rawCwd, mode: .tab, onError: onError)
+                        self.spawnNeovimPane(
+                            pane: pane,
+                            command: command,
+                            cwd: validNvimCwd ?? rawCwd,
+                            mode: .tab,
+                            originController: originController,
+                            hadOriginWindow: hadOriginWindow,
+                            onError: onError
+                        )
                     }
                     return
                 }
@@ -1257,7 +1276,15 @@ final class SessionManager: NSObject, CoreDelegate {
                 spawnHook(pane, command, validNvimCwd ?? rawCwd, resolvedMode)
                 return
             }
-            self.spawnNeovimPane(pane: pane, command: command, cwd: validNvimCwd ?? rawCwd, mode: resolvedMode, onError: onError)
+            self.spawnNeovimPane(
+                pane: pane,
+                command: command,
+                cwd: validNvimCwd ?? rawCwd,
+                mode: resolvedMode,
+                originController: originController,
+                hadOriginWindow: hadOriginWindow,
+                onError: onError
+            )
         }
 
         if let targetNvim = activeThurmNvimPane(inTabOf: pane) {
@@ -1297,6 +1324,8 @@ final class SessionManager: NSObject, CoreDelegate {
         command: [String],
         cwd: String?,
         mode: NeovimOpenMode,
+        originController: TerminalWindowController?,
+        hadOriginWindow: Bool,
         onError: @escaping @MainActor (String) -> Void
     ) {
         let owningTab = tab(for: pane)
@@ -1321,12 +1350,18 @@ final class SessionManager: NSObject, CoreDelegate {
             cwd: cwd,
             command: command,
             hold: false
-        ) { [weak self] result in
+        ) { [weak self, weak originController] result in
             guard let self else { return }
             switch result {
             case .failure(let error):
+                guard !self.isTerminating else { return }
                 onError(error.localizedDescription)
             case .success(let newId):
+                guard !self.isTerminating,
+                      (!hadOriginWindow || originController?.isClosed == false) else {
+                    self.sendClosePane(newId)
+                    return
+                }
                 guard Core.shared.isConnected(pane.host),
                       Core.shared.connectionEpoch(for: pane.host) == expectedEpoch else {
                     self.sendClosePane(newId)
@@ -1335,14 +1370,19 @@ final class SessionManager: NSObject, CoreDelegate {
                 }
                 let currentTab = self.tab(for: pane)
                 let currentContent = currentTab?.content
-                if mode == .split,
-                   let content = currentContent,
-                   !content.isFloating(pane),
-                   content.root.contains(pane) {
+                if mode == .split {
+                    guard let content = currentContent,
+                          !content.isFloating(pane),
+                          content.root.contains(pane),
+                          (!hadOriginWindow || currentTab?.windowController === originController) else {
+                        self.sendClosePane(newId)
+                        onError("Target pane is no longer available for split.")
+                        return
+                    }
                     content.split(target: pane, newPane: newId, direction: .right)
                     self.scheduleLayoutSave()
                 } else {
-                    let hostController = currentTab?.windowController ?? self.currentController
+                    let hostController = currentTab?.windowController ?? originController ?? self.currentController
                     self.newTab(from: hostController, pane: newId, reveal: true)
                 }
 

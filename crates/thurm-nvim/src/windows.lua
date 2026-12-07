@@ -80,6 +80,9 @@ end
 
 local making_anchor = false
 local moving_to_tab = false
+local rescuing_tabs = false
+local rescued_closing = {}
+local closing_anchor_tabs = {}
 local split_from_override = nil
 
 --- Focuses `win` in Neovim, switching Neovim's active tabpage to `win`'s logical tab first.
@@ -279,7 +282,10 @@ end
 local left
 api.nvim_create_autocmd('WinLeave', {
   group = group,
-  callback = function() left = api.nvim_get_current_win() end,
+  callback = function()
+    if rescuing_tabs then return end
+    left = api.nvim_get_current_win()
+  end,
 })
 
 -- Before the new window is adopted, so its pane opens where Neovim put the window.
@@ -358,7 +364,7 @@ end
 api.nvim_create_autocmd('WinEnter', {
   group = group,
   callback = function()
-    if moving_to_tab then return end
+    if moving_to_tab or rescuing_tabs then return end
     schedule_report()
   end,
 })
@@ -435,12 +441,20 @@ api.nvim_create_autocmd('WinClosed', {
   callback = function(ev)
     local win = tonumber(ev.match)
     if win then closing_anchors[win] = nil end
-    if vim.v.exiting ~= vim.NIL or moving_to_tab or not shown(win) then
+    if win and rescued_closing[win] then
+      win_tabs[win] = nil
+      return
+    end
+    if vim.v.exiting ~= vim.NIL or moving_to_tab or rescuing_tabs or not shown(win) then
       if win then win_tabs[win] = nil end
       return
     end
     local tab = tab_of(win)
     local other_win, other_tab = other_shown_win(win, tab)
+    if last and last ~= win and shown(last) and tab_of(last) ~= tab then
+      other_win = last
+      other_tab = tab_of(last)
+    end
     local has_same_tab = others_shown_in_tab(win, tab)
     local has_any = others_shown_anywhere(win)
     local c = api.nvim_win_get_config(win)
@@ -454,15 +468,27 @@ api.nvim_create_autocmd('WinClosed', {
         vim.rpcnotify(chan, 'thurm_anchor', a, false)
       end
       vim.schedule(function()
-        if other_tab and api.nvim_tabpage_is_valid(other_tab) and api.nvim_get_current_tabpage() == tab then
-          pcall(api.nvim_set_current_tabpage, other_tab)
-        end
-        if other_win and api.nvim_win_is_valid(other_win) then
-          pcall(api.nvim_set_current_win, other_win)
+        local cur_tab = api.nvim_get_current_tabpage()
+        local cur_win = api.nvim_get_current_win()
+        if cur_tab == tab then
+          if other_tab and api.nvim_tabpage_is_valid(other_tab) then
+            pcall(api.nvim_set_current_tabpage, other_tab)
+          end
+          if other_win and api.nvim_win_is_valid(other_win) then
+            pcall(api.nvim_set_current_win, other_win)
+          end
+        elseif not shown(cur_win) then
+          if other_win and api.nvim_win_is_valid(other_win) then
+            pcall(api.nvim_set_current_win, other_win)
+          end
         end
         if a then
           closing_anchors[a] = nil
-          if api.nvim_win_is_valid(a) then pcall(api.nvim_win_close, a, true) end
+          if api.nvim_win_is_valid(a) then
+            closing_anchor_tabs[tab] = true
+            pcall(api.nvim_win_close, a, true)
+            closing_anchor_tabs[tab] = nil
+          end
         end
       end)
       return
@@ -478,6 +504,143 @@ api.nvim_create_autocmd('WinClosed', {
       end
       api.nvim_win_call(new, function() vim.fn.winrestview(view) end)
     end)
+  end,
+})
+
+-- :tabclose / :tabonly protection: Neovim attaches all external windows to curtab, so closing a
+-- tabpage destroys external windows mapped in `win_tabs` to other logical tabs (and E242 forbids
+-- splitting windows inside TabClosedPre). Snapshot other tabs' external windows in TabClosedPre,
+-- emit `thurm_reopen` before `win_close` flushes so `daemon.rs` keeps their Thurm panes alive,
+-- and reopen them in `TabClosed` (or `vim.schedule` fallback) with `thurm_reopen_to` so each
+-- pane rebinds deterministically 1-to-1 to its exact `PaneId`.
+local rescued_windows = {}
+local rescue_scheduled = false
+
+local function restore_rescued()
+  rescue_scheduled = false
+  if #rescued_windows == 0 then return end
+  local list = rescued_windows
+  rescued_windows = {}
+  rescuing_tabs = true
+  for _, item in ipairs(list) do
+    rescued_closing[item.win] = nil
+    if api.nvim_win_is_valid(item.win) then
+      -- Tab close was aborted (e.g. E37) before this window closed.
+      vim.rpcnotify(chan, 'thurm_reopen_cancel', item.win)
+    elseif item.tab and api.nvim_tabpage_is_valid(item.tab) then
+      local buf = item.buf
+      if not buf or not api.nvim_buf_is_valid(buf) then
+        buf = api.nvim_create_buf(true, false)
+      end
+      local enter = item.was_cur
+      local new_win = api.nvim_open_win(buf, enter, {
+        external = true,
+        width = math.max(item.width, 1),
+        height = math.max(item.height, 1),
+      })
+      win_tabs[new_win] = item.tab
+      if item.view then
+        pcall(api.nvim_win_call, new_win, function() vim.fn.winrestview(item.view) end)
+      end
+      vim.rpcnotify(chan, 'thurm_reopen_to', item.win, new_win, item.tab)
+    else
+      vim.rpcnotify(chan, 'thurm_reopen_cancel', item.win)
+    end
+  end
+  if last and shown(last) then
+    local lt = tab_of(last)
+    if lt and api.nvim_tabpage_is_valid(lt) then
+      pcall(api.nvim_set_current_tabpage, lt)
+      pcall(api.nvim_set_current_win, last)
+    end
+  else
+    local cur = api.nvim_get_current_win()
+    if not shown(cur) then
+      local cur_tab = api.nvim_get_current_tabpage()
+      local fallback
+      for _, w in ipairs(api.nvim_list_wins()) do
+        if shown(w) and tab_of(w) == cur_tab then
+          fallback = w
+          break
+        end
+      end
+      if not fallback then
+        fallback = vim.tbl_filter(shown, api.nvim_list_wins())[1]
+      end
+      if fallback then
+        pcall(api.nvim_set_current_win, fallback)
+      end
+    end
+  end
+  rescuing_tabs = false
+  schedule_report()
+end
+
+api.nvim_create_autocmd('TabClosedPre', {
+  group = group,
+  callback = function()
+    local closing_tab = api.nvim_get_current_tabpage()
+    if closing_anchor_tabs[closing_tab] then return end
+    local cur_win = api.nvim_get_current_win()
+    local count = 0
+    for _, w in ipairs(api.nvim_list_wins()) do
+      if shown(w) then
+        local c = api.nvim_win_get_config(w)
+        if c.external then
+          local t = tab_of(w)
+          if t and t ~= closing_tab and api.nvim_tabpage_is_valid(t) then
+            rescued_closing[w] = true
+            vim.rpcnotify(chan, 'thurm_reopen', w)
+            table.insert(rescued_windows, {
+              win = w,
+              tab = t,
+              buf = api.nvim_win_get_buf(w),
+              width = c.width or api.nvim_win_get_width(w),
+              height = c.height or api.nvim_win_get_height(w),
+              view = api.nvim_win_call(w, vim.fn.winsaveview),
+              was_cur = (w == cur_win or w == last),
+            })
+            count = count + 1
+          end
+        end
+      end
+    end
+    if not rescue_scheduled and count > 0 then
+      rescue_scheduled = true
+      vim.schedule(restore_rescued)
+    end
+  end,
+})
+
+api.nvim_create_autocmd('TabClosed', {
+  group = group,
+  callback = function()
+    for t, a in pairs(anchors) do
+      if not api.nvim_tabpage_is_valid(t) then
+        anchors[t] = nil
+        closing_anchors[a] = nil
+        vim.rpcnotify(chan, 'thurm_anchor', a, false)
+      end
+    end
+    -- For :tabonly, external windows belonging to a closed background tab may still sit on
+    -- curtab: close them so only surviving logical tabs' windows remain.
+    rescuing_tabs = true
+    for _, w in ipairs(api.nvim_list_wins()) do
+      if shown(w) and not rescued_closing[w] then
+        local t = win_tabs[w]
+        if t and not api.nvim_tabpage_is_valid(t) then
+          win_tabs[w] = nil
+          pcall(api.nvim_win_close, w, true)
+        end
+      end
+    end
+    rescuing_tabs = false
+    for w, t in pairs(win_tabs) do
+      if not api.nvim_win_is_valid(w) or not api.nvim_tabpage_is_valid(t) then
+        win_tabs[w] = nil
+      end
+    end
+    restore_rescued()
   end,
 })
 
