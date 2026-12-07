@@ -118,7 +118,9 @@ final class CommandBlockRendererTests: XCTestCase {
         scrollY: Float = 0,
         terminalAnchorBottom: Bool = false,
         commandBlocks: [CommandBlockInfo] = [],
-        hoveredBlockId: UInt64? = nil
+        hoveredBlockId: UInt64? = nil,
+        commandBlocksGutter: CommandBlockGutterMode = .quiet,
+        commandBlocksBadges: Bool = true
     ) -> RenderParams {
         RenderParams(
             pane: .local(1),
@@ -141,7 +143,9 @@ final class CommandBlockRendererTests: XCTestCase {
             scrollY: scrollY,
             terminalAnchorBottom: terminalAnchorBottom,
             commandBlocks: commandBlocks,
-            hoveredBlockId: hoveredBlockId
+            hoveredBlockId: hoveredBlockId,
+            commandBlocksGutter: commandBlocksGutter,
+            commandBlocksBadges: commandBlocksBadges
         )
     }
 
@@ -309,13 +313,10 @@ final class CommandBlockRendererTests: XCTestCase {
         let gPadded = CommandBlockRenderLayout.gutterGeometry(padX: 18, cellWidth: 16, viewportWidth: 800)
         XCTAssertGreaterThan(gPadded.railWidth, 0)
         XCTAssertLessThanOrEqual(gPadded.railX + gPadded.railWidth, 18)
-        XCTAssertGreaterThan(gPadded.badgeWidth, 0)
-        XCTAssertLessThanOrEqual(gPadded.badgeX + gPadded.badgeWidth, 18)
 
         let gTight = CommandBlockRenderLayout.gutterGeometry(padX: 0, cellWidth: 16, viewportWidth: 800)
         XCTAssertGreaterThan(gTight.railWidth, 0)
         XCTAssertEqual(gTight.railX, 0)
-        XCTAssertEqual(gTight.badgeWidth, 0)
 
         // Plenty of room on 80-col line when prompt ends at col 12.
         let fits = CommandBlockRenderLayout.rightBadgePlacement(
@@ -534,5 +535,155 @@ final class CommandBlockRendererTests: XCTestCase {
         for q in renderer.commandBlockBackgroundQuadsForTesting {
             XCTAssertGreaterThanOrEqual(q.rect.y, expectedMinY)
         }
+    }
+
+    func testShouldShowGutterModes() {
+        let running = CommandBlockInfo(
+            id: 1, phase: .running, command: "sleep 10",
+            totalOutputLines: 0, viewportPromptRow: 0, viewportEndRow: 1
+        )
+        let slowSuccess = CommandBlockInfo(
+            id: 2, phase: .finished, command: "cargo check",
+            exitCode: 0, durationMs: 450, totalOutputLines: 1,
+            viewportPromptRow: 2, viewportEndRow: 3
+        )
+        let multilineFast = CommandBlockInfo(
+            id: 3, phase: .finished, command: "ls -la",
+            exitCode: 0, durationMs: 12, totalOutputLines: 5,
+            viewportPromptRow: 4, viewportEndRow: 9
+        )
+        let failed = CommandBlockInfo(
+            id: 4, phase: .finished, command: "false",
+            exitCode: 1, durationMs: 5, totalOutputLines: 1,
+            viewportPromptRow: 10, viewportEndRow: 11
+        )
+        let folded = CommandBlockInfo(
+            id: 5, phase: .finished, command: "seq 50",
+            exitCode: 0, durationMs: 5, folded: true, totalOutputLines: 50, hiddenOutputLines: 50,
+            viewportPromptRow: 12, viewportEndRow: 13
+        )
+        let trivial = CommandBlockInfo(
+            id: 6, phase: .finished, command: "echo hi",
+            exitCode: 0, durationMs: 5, totalOutputLines: 1,
+            viewportPromptRow: 14, viewportEndRow: 15
+        )
+
+        // Default `.quiet`: only failed, folded, or hovered.
+        XCTAssertFalse(CommandBlockRenderLayout.shouldShowGutter(block: running, hoveredBlockId: nil, mode: .quiet))
+        XCTAssertFalse(CommandBlockRenderLayout.shouldShowGutter(block: slowSuccess, hoveredBlockId: nil, mode: .quiet))
+        XCTAssertFalse(CommandBlockRenderLayout.shouldShowGutter(block: multilineFast, hoveredBlockId: nil, mode: .quiet))
+        XCTAssertFalse(CommandBlockRenderLayout.shouldShowGutter(block: trivial, hoveredBlockId: nil, mode: .quiet))
+        XCTAssertTrue(CommandBlockRenderLayout.shouldShowGutter(block: failed, hoveredBlockId: nil, mode: .quiet))
+        XCTAssertTrue(CommandBlockRenderLayout.shouldShowGutter(block: folded, hoveredBlockId: nil, mode: .quiet))
+        XCTAssertTrue(CommandBlockRenderLayout.shouldShowGutter(block: running, hoveredBlockId: 1, mode: .quiet))
+        XCTAssertTrue(CommandBlockRenderLayout.shouldShowGutter(block: trivial, hoveredBlockId: 6, mode: .quiet))
+
+        // `.always`: also running, slow (>= 100ms), and multi-line (>= 2 lines).
+        XCTAssertTrue(CommandBlockRenderLayout.shouldShowGutter(block: running, hoveredBlockId: nil, mode: .always))
+        XCTAssertTrue(CommandBlockRenderLayout.shouldShowGutter(block: slowSuccess, hoveredBlockId: nil, mode: .always))
+        XCTAssertTrue(CommandBlockRenderLayout.shouldShowGutter(block: multilineFast, hoveredBlockId: nil, mode: .always))
+        XCTAssertTrue(CommandBlockRenderLayout.shouldShowGutter(block: failed, hoveredBlockId: nil, mode: .always))
+        XCTAssertTrue(CommandBlockRenderLayout.shouldShowGutter(block: folded, hoveredBlockId: nil, mode: .always))
+        XCTAssertFalse(CommandBlockRenderLayout.shouldShowGutter(block: trivial, hoveredBlockId: nil, mode: .always))
+        XCTAssertTrue(CommandBlockRenderLayout.shouldShowGutter(block: trivial, hoveredBlockId: 6, mode: .always))
+
+        // `.off`: never emits gutter rails, even when failed, folded, or hovered.
+        XCTAssertFalse(CommandBlockRenderLayout.shouldShowGutter(block: failed, hoveredBlockId: 4, mode: .off))
+        XCTAssertFalse(CommandBlockRenderLayout.shouldShowGutter(block: folded, hoveredBlockId: 5, mode: .off))
+        XCTAssertFalse(CommandBlockRenderLayout.shouldShowGutter(block: running, hoveredBlockId: 1, mode: .off))
+    }
+
+    func testRendererRemovesPromptBoxedDotRespectsGutterAndBadgeTogglesAndKeepsFoldStripInOffMode() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let renderer = TerminalRenderer()
+        let layer = BlockTestMetalLayer()
+        layer.device = ctx.device
+
+        let cols = 40
+        let rows = 8
+        let padX = 16
+        let padY = 10
+        let vw = padX * 2 + cols * shaper.cellWidth
+        let vh = padY * 2 + rows * shaper.cellHeight
+        layer.drawableSize = CGSize(width: vw, height: vh)
+
+        var lines = Array(repeating: "", count: rows)
+        lines[0] = "$ cargo test"
+        lines[1] = "failed"
+        renderer.snapshot.show(lines: lines, cols: cols, fg: 0xCDD6F4, bg: 0x1E1E2E)
+
+        let gutter = CommandBlockRenderLayout.gutterGeometry(
+            padX: padX,
+            cellWidth: Float(shaper.cellWidth),
+            viewportWidth: vw
+        )
+
+        // 1. Failed block in `.quiet` mode: emits left rail (at railX), NO boxed dot between rail and padX, and emits right badge.
+        let failed = CommandBlockInfo(
+            id: 1, phase: .finished, command: "cargo test",
+            exitCode: 1, durationMs: 1200, folded: false, totalOutputLines: 2, hiddenOutputLines: 0,
+            promptAbsRow: 0, commandAbsRow: 0, outputAbsRow: 1, endAbsRow: 1,
+            viewportPromptRow: 0, viewportEndRow: 1
+        )
+        XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(
+            shaper: shaper, vw: vw, vh: vh, padX: padX, padY: padY,
+            commandBlocks: [failed], commandBlocksGutter: .quiet, commandBlocksBadges: true
+        )))
+        let gutterQuads = renderer.commandBlockBackgroundQuadsForTesting.filter { $0.rect.x < Float(padX) }
+        XCTAssertEqual(gutterQuads.count, 1, "Expected only the single left rail quad, no boxed prompt dot")
+        XCTAssertEqual(gutterQuads[0].rect.x, gutter.railX, accuracy: 0.01)
+        XCTAssertEqual(gutterQuads[0].rect.z, gutter.railWidth, accuracy: 0.01)
+        XCTAssertFalse(renderer.commandBlockGlyphQuadsForTesting.isEmpty, "Expected right-aligned badge glyphs")
+
+        // 2. Normal running / slow success in `.quiet` mode: no gutter rail, right badge still renders when badges == true.
+        let slowSuccess = CommandBlockInfo(
+            id: 2, phase: .finished, command: "sleep 1",
+            exitCode: 0, durationMs: 1000, folded: false, totalOutputLines: 3, hiddenOutputLines: 0,
+            promptAbsRow: 0, commandAbsRow: 0, outputAbsRow: 1, endAbsRow: 2,
+            viewportPromptRow: 0, viewportEndRow: 2
+        )
+        XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(
+            shaper: shaper, vw: vw, vh: vh, padX: padX, padY: padY,
+            commandBlocks: [slowSuccess], commandBlocksGutter: .quiet, commandBlocksBadges: true
+        )))
+        XCTAssertTrue(renderer.commandBlockBackgroundQuadsForTesting.filter { $0.rect.x < Float(padX) }.isEmpty)
+        XCTAssertFalse(renderer.commandBlockGlyphQuadsForTesting.isEmpty)
+
+        // Same block in `.always` mode: emits left rail.
+        XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(
+            shaper: shaper, vw: vw, vh: vh, padX: padX, padY: padY,
+            commandBlocks: [slowSuccess], commandBlocksGutter: .always, commandBlocksBadges: true
+        )))
+        XCTAssertEqual(renderer.commandBlockBackgroundQuadsForTesting.filter { $0.rect.x < Float(padX) }.count, 1)
+
+        // 3. `commandBlocksBadges = false` suppresses right-aligned badge quads & glyphs on finished blocks.
+        XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(
+            shaper: shaper, vw: vw, vh: vh, padX: padX, padY: padY,
+            commandBlocks: [failed], commandBlocksGutter: .quiet, commandBlocksBadges: false
+        )))
+        XCTAssertEqual(renderer.commandBlockBackgroundQuadsForTesting.filter { $0.rect.x < Float(padX) }.count, 1)
+        XCTAssertTrue(renderer.commandBlockBackgroundQuadsForTesting.filter { $0.rect.x >= Float(padX) }.isEmpty)
+        XCTAssertTrue(renderer.commandBlockGlyphQuadsForTesting.isEmpty)
+
+        // 4. `commandBlocksGutter = .off` emits no gutter rails even on folded blocks, yet keeps folded summary strip + pill glyphs.
+        let folded = CommandBlockInfo(
+            id: 3, phase: .finished, command: "seq 20",
+            exitCode: 0, durationMs: 500, folded: true, totalOutputLines: 20, hiddenOutputLines: 20,
+            promptAbsRow: 0, commandAbsRow: 0, outputAbsRow: 1, endAbsRow: 1,
+            viewportPromptRow: 0, viewportEndRow: 1
+        )
+        XCTAssertTrue(renderer.draw(layer: layer, params: makeParams(
+            shaper: shaper, vw: vw, vh: vh, padX: padX, padY: padY,
+            commandBlocks: [folded], commandBlocksGutter: .off, commandBlocksBadges: false
+        )))
+        XCTAssertTrue(renderer.commandBlockBackgroundQuadsForTesting.filter { $0.rect.x < Float(padX) }.isEmpty)
+        let stripY = Float(padY) + Float(shaper.cellHeight) + 0.5
+        XCTAssertTrue(renderer.commandBlockBackgroundQuadsForTesting.contains {
+            abs($0.rect.x - Float(padX)) < 0.5 &&
+            abs($0.rect.y - stripY) < 0.5 &&
+            abs($0.rect.z - Float(cols * shaper.cellWidth)) < 0.5
+        })
+        XCTAssertFalse(renderer.commandBlockGlyphQuadsForTesting.isEmpty)
     }
 }

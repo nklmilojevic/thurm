@@ -86,6 +86,52 @@ final class SettingsUXAndErgonomicsTests: XCTestCase {
         XCTAssertEqual(cfg.paneHeaders, .always)
     }
 
+    func testConfigDecodesCommandBlockSettingsAndDefaults() {
+        let defaults = AppConfig()
+        XCTAssertEqual(defaults.commandBlocksGutter, .quiet)
+        XCTAssertEqual(defaults.commandBlocksStickyHeader, .scrollback)
+        XCTAssertTrue(defaults.commandBlocksBadges)
+
+        let cfg = AppConfig()
+        cfg.apply([
+            "config": [
+                "terminal": [
+                    "command_blocks_gutter": "always",
+                    "command_blocks_sticky_header": "off",
+                    "command_blocks_badges": false,
+                ],
+            ],
+        ])
+        XCTAssertEqual(cfg.commandBlocksGutter, .always)
+        XCTAssertEqual(cfg.commandBlocksStickyHeader, .off)
+        XCTAssertFalse(cfg.commandBlocksBadges)
+
+        cfg.apply([
+            "config": [
+                "terminal": [
+                    "command_blocks_gutter": "off",
+                    "command_blocks_sticky_header": "always",
+                    "command_blocks_badges": true,
+                ],
+            ],
+        ])
+        XCTAssertEqual(cfg.commandBlocksGutter, .off)
+        XCTAssertEqual(cfg.commandBlocksStickyHeader, .always)
+        XCTAssertTrue(cfg.commandBlocksBadges)
+
+        // Invalid enum values preserve prior setting instead of crashing or corrupting state.
+        cfg.apply([
+            "config": [
+                "terminal": [
+                    "command_blocks_gutter": "bogus",
+                    "command_blocks_sticky_header": "bogus",
+                ],
+            ],
+        ])
+        XCTAssertEqual(cfg.commandBlocksGutter, .off)
+        XCTAssertEqual(cfg.commandBlocksStickyHeader, .always)
+    }
+
     // MARK: - 2. Action-Unified Settings & Command Palette
 
     func testSettingsPaletteActionsGenerateLiveBoolEnumAndOpenOperations() throws {

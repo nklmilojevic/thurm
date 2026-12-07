@@ -5454,6 +5454,484 @@ fn is_ssh_daemon_peer_matches_only_sshd_executables() {
 }
 
 #[test]
+fn is_ssh_daemon_peer_hardening_rejects_spoofs_and_requires_root_origin() {
+    // macOS SIP allowlist vs rejections.
+    for path in ["/usr/sbin/sshd", "/usr/libexec/sshd-session"] {
+        assert!(
+            is_ssh_daemon_executable_for(Path::new(path), true),
+            "macOS allowlist should accept {path}"
+        );
+    }
+    for path in [
+        "/usr/bin/sshd",
+        "/usr/lib/openssh/sshd-session",
+        "/usr/libexec/openssh/sshd-session",
+        "/usr/lib/ssh/sshd-session",
+        "/tmp/sshd",
+        "/tmp/sshd-session",
+        "/opt/homebrew/sbin/sshd",
+        "/usr/local/bin/sshd",
+        "/nix/store/00000000000000000000000000000000-openssh/bin/sshd",
+        "/usr/sbin/./sshd",
+        "/usr/sbin/../sbin/sshd",
+        "sshd",
+        "",
+    ] {
+        assert!(
+            !is_ssh_daemon_executable_for(Path::new(path), true),
+            "macOS allowlist must reject {path}"
+        );
+    }
+
+    // Linux system allowlist (including NixOS store OpenSSH) vs rejections.
+    for path in [
+        "/usr/sbin/sshd",
+        "/usr/bin/sshd",
+        "/usr/lib/openssh/sshd-session",
+        "/usr/libexec/openssh/sshd-session",
+        "/usr/lib/ssh/sshd-session",
+        "/usr/libexec/sshd-session",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh/bin/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/bin/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/sbin/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/libexec/sshd-session",
+    ] {
+        assert!(
+            is_ssh_daemon_executable_for(Path::new(path), false),
+            "Linux allowlist should accept {path}"
+        );
+    }
+    for path in [
+        "/tmp/sshd",
+        "/tmp/sshd-session",
+        "/home/user/.local/bin/sshd-session",
+        "/usr/local/bin/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-evil/bin/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh2/bin/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-/bin/sshd",
+        "/nix/store/short-openssh/bin/sshd",
+        "/nix/store/0123456789ABCDFGHIJKLMNPQRSVWXYZ-openssh/bin/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/bin/sshd-session",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/libexec/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/bin/sub/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/bin/bash",
+        "/nix//store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/bin/sshd",
+        "/usr/sbin/sshd (deleted)",
+        "/usr/sbin/./sshd",
+        "/usr/sbin/../sbin/sshd",
+        "sshd-session",
+        "",
+    ] {
+        assert!(
+            !is_ssh_daemon_executable_for(Path::new(path), false),
+            "Linux allowlist must reject {path}"
+        );
+    }
+
+    // Root-owned binary + non-writable ancestor directory chain checks.
+    let root_dir = RootBinaryMeta {
+        uid: 0,
+        mode: 0o040_755,
+        is_dir: true,
+        is_file: false,
+    };
+    let root_bin = RootBinaryMeta {
+        uid: 0,
+        mode: 0o100_755,
+        is_dir: false,
+        is_file: true,
+    };
+    let bin_path = Path::new("/usr/libexec/sshd-session");
+    assert!(is_trusted_root_binary_with(bin_path, |p| {
+        Some(if p == bin_path { root_bin } else { root_dir })
+    }));
+    // Reject non-root file, group/world-writable file, symlink file.
+    assert!(!is_trusted_root_binary_with(bin_path, |p| Some(
+        if p == bin_path {
+            RootBinaryMeta {
+                uid: 501,
+                ..root_bin
+            }
+        } else {
+            root_dir
+        }
+    )));
+    assert!(!is_trusted_root_binary_with(bin_path, |p| Some(
+        if p == bin_path {
+            RootBinaryMeta {
+                mode: 0o100_775,
+                ..root_bin
+            }
+        } else {
+            root_dir
+        }
+    )));
+    assert!(!is_trusted_root_binary_with(bin_path, |p| Some(
+        if p == bin_path {
+            RootBinaryMeta {
+                mode: 0o100_757,
+                ..root_bin
+            }
+        } else {
+            root_dir
+        }
+    )));
+    assert!(!is_trusted_root_binary_with(bin_path, |p| Some(
+        if p == bin_path {
+            RootBinaryMeta {
+                is_file: false,
+                ..root_bin
+            }
+        } else {
+            root_dir
+        }
+    )));
+    // Reject non-root ancestor, group/world-writable ancestor, symlinked ancestor, missing stat.
+    assert!(!is_trusted_root_binary_with(bin_path, |p| Some(
+        if p == bin_path {
+            root_bin
+        } else if p == Path::new("/usr/libexec") {
+            RootBinaryMeta {
+                uid: 501,
+                ..root_dir
+            }
+        } else {
+            root_dir
+        }
+    )));
+    assert!(!is_trusted_root_binary_with(bin_path, |p| Some(
+        if p == bin_path {
+            root_bin
+        } else if p == Path::new("/usr") {
+            RootBinaryMeta {
+                mode: 0o040_775,
+                ..root_dir
+            }
+        } else {
+            root_dir
+        }
+    )));
+    assert!(!is_trusted_root_binary_with(bin_path, |p| Some(
+        if p == bin_path {
+            root_bin
+        } else if p == Path::new("/usr") {
+            RootBinaryMeta {
+                mode: 0o040_777,
+                ..root_dir
+            }
+        } else {
+            root_dir
+        }
+    )));
+    assert!(!is_trusted_root_binary_with(bin_path, |p| Some(
+        if p == bin_path {
+            root_bin
+        } else if p == Path::new("/usr/libexec") {
+            RootBinaryMeta {
+                is_dir: false,
+                ..root_dir
+            }
+        } else {
+            root_dir
+        }
+    )));
+    assert!(!is_trusted_root_binary_with(bin_path, |p| {
+        (p != Path::new("/usr")).then_some(if p == bin_path { root_bin } else { root_dir })
+    }));
+
+    // Live filesystem checks: unprivileged temp copy is untrusted; real system sshd is trusted.
+    let tmp_dir = std::env::temp_dir().join(format!("thurm-ssh-bin-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let fake_sshd = tmp_dir.join("sshd");
+    std::fs::write(&fake_sshd, b"#!/bin/sh\n").unwrap();
+    if let Ok(canonical_fake) = std::fs::canonicalize(&fake_sshd) {
+        assert!(!is_trusted_root_binary(&canonical_fake));
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    if let Ok(p) = std::fs::canonicalize("/usr/sbin/sshd") {
+        assert!(is_trusted_root_binary(&p));
+    }
+
+    // Full is_ssh_daemon_peer_with checks: parent origin, orphan rejection, symlink spoofs.
+    let ok_macos = is_ssh_daemon_peer_with(
+        Some(4242),
+        true,
+        501,
+        |_| Some(PathBuf::from("/usr/libexec/sshd-session")),
+        |p| Some(p.to_path_buf()),
+        |_| true,
+        |_| Some(200),
+        |ppid| (ppid == 200).then_some((0, 0)),
+    );
+    assert!(ok_macos);
+
+    let ok_linux = is_ssh_daemon_peer_with(
+        Some(4242),
+        false,
+        1000,
+        |_| Some(PathBuf::from("/usr/lib/openssh/sshd-session")),
+        |p| Some(p.to_path_buf()),
+        |_| true,
+        |_| Some(300),
+        |ppid| (ppid == 300).then_some((0, 0)),
+    );
+    assert!(ok_linux);
+
+    // Root daemon (`my_uid == 0`) accepts legitimate `ppid == 1` with root parent.
+    assert!(is_ssh_daemon_peer_with(
+        Some(200),
+        true,
+        0,
+        |_| Some(PathBuf::from("/usr/sbin/sshd")),
+        |p| Some(p.to_path_buf()),
+        |_| true,
+        |_| Some(1),
+        |ppid| (ppid == 1).then_some((0, 0)),
+    ));
+
+    // Unprivileged daemon (`my_uid != 0`) rejects orphaned `ppid == 1` even if parent uid is (0, 0).
+    assert!(!is_ssh_daemon_peer_with(
+        Some(4242),
+        true,
+        501,
+        |_| Some(PathBuf::from("/usr/libexec/sshd-session")),
+        |p| Some(p.to_path_buf()),
+        |_| true,
+        |_| Some(1),
+        |_| Some((0, 0)),
+    ));
+
+    // Rejects non-root parent UIDs (both ruid and euid must be 0).
+    for bad_uids in [Some((501, 501)), Some((0, 501)), Some((501, 0)), None] {
+        assert!(!is_ssh_daemon_peer_with(
+            Some(4242),
+            true,
+            501,
+            |_| Some(PathBuf::from("/usr/libexec/sshd-session")),
+            |p| Some(p.to_path_buf()),
+            |_| true,
+            |_| Some(200),
+            |_| bad_uids,
+        ));
+    }
+
+    // Rejects /tmp/sshd spoof and symlink escaping into /tmp even with root parent.
+    assert!(!is_ssh_daemon_peer_with(
+        Some(4242),
+        true,
+        501,
+        |_| Some(PathBuf::from("/tmp/sshd")),
+        |p| Some(p.to_path_buf()),
+        |_| true,
+        |_| Some(200),
+        |_| Some((0, 0)),
+    ));
+    assert!(!is_ssh_daemon_peer_with(
+        Some(4242),
+        true,
+        501,
+        |_| Some(PathBuf::from("/usr/sbin/sshd")),
+        |_| Some(PathBuf::from("/tmp/evil-sshd")),
+        |_| true,
+        |_| Some(200),
+        |_| Some((0, 0)),
+    ));
+
+    // Rejects untrusted binary metadata, missing parent, self-parent, failed canonicalization.
+    assert!(!is_ssh_daemon_peer_with(
+        Some(4242),
+        true,
+        501,
+        |_| Some(PathBuf::from("/usr/sbin/sshd")),
+        |p| Some(p.to_path_buf()),
+        |_| false,
+        |_| Some(200),
+        |_| Some((0, 0)),
+    ));
+    assert!(!is_ssh_daemon_peer_with(
+        Some(4242),
+        true,
+        501,
+        |_| Some(PathBuf::from("/usr/sbin/sshd")),
+        |p| Some(p.to_path_buf()),
+        |_| true,
+        |_| Some(4242),
+        |_| Some((0, 0)),
+    ));
+    assert!(!is_ssh_daemon_peer_with(
+        Some(4242),
+        true,
+        501,
+        |_| Some(PathBuf::from("/usr/sbin/sshd")),
+        |_| None,
+        |_| true,
+        |_| Some(200),
+        |_| Some((0, 0)),
+    ));
+    assert!(!is_ssh_daemon_peer_with(
+        Some(0),
+        true,
+        501,
+        |_| Some(PathBuf::from("/usr/sbin/sshd")),
+        |p| Some(p.to_path_buf()),
+        |_| true,
+        |_| Some(200),
+        |_| Some((0, 0)),
+    ));
+}
+
+#[test]
+fn is_ssh_daemon_peer_supports_nixos_linux_sticky_store_and_rejects_mac_and_spoofs() {
+    let root_dir = RootBinaryMeta {
+        uid: 0,
+        mode: 0o040_755,
+        is_dir: true,
+        is_file: false,
+    };
+    let root_bin = RootBinaryMeta {
+        uid: 0,
+        mode: 0o100_555,
+        is_dir: false,
+        is_file: true,
+    };
+    let nix_store_sticky = RootBinaryMeta {
+        uid: 0,
+        mode: 0o041_775,
+        is_dir: true,
+        is_file: false,
+    };
+    let pkg = Path::new("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1");
+
+    for exe in [
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/bin/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/sbin/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/libexec/sshd-session",
+    ] {
+        let exe_path = PathBuf::from(exe);
+        assert!(
+            is_ssh_daemon_peer_with(
+                Some(4242),
+                false,
+                1000,
+                |_| Some(exe_path.clone()),
+                |p| Some(p.to_path_buf()),
+                |p| {
+                    is_trusted_root_binary_for(p, true, |q| {
+                        Some(if q == p {
+                            root_bin
+                        } else if q == Path::new("/nix/store") {
+                            nix_store_sticky
+                        } else {
+                            root_dir
+                        })
+                    })
+                },
+                |_| Some(300),
+                |ppid| (ppid == 300).then_some((0, 0)),
+            ),
+            "Linux NixOS store binary {exe} with 0o1775 root /nix/store must be accepted"
+        );
+
+        // macOS never accepts /nix/store OpenSSH binaries or sticky /nix/store.
+        assert!(!is_trusted_root_binary_for(&exe_path, false, |q| {
+            Some(if q == exe_path {
+                root_bin
+            } else if q == Path::new("/nix/store") {
+                nix_store_sticky
+            } else {
+                root_dir
+            })
+        }));
+        assert!(!is_ssh_daemon_peer_with(
+            Some(4242),
+            true,
+            501,
+            |_| Some(exe_path.clone()),
+            |p| Some(p.to_path_buf()),
+            |_| true,
+            |_| Some(200),
+            |_| Some((0, 0)),
+        ));
+    }
+
+    let sshd = pkg.join("bin/sshd");
+    // Non-sticky /nix/store (0o0775) is rejected.
+    assert!(!is_trusted_root_binary_for(&sshd, true, |q| {
+        Some(if q == sshd {
+            root_bin
+        } else if q == Path::new("/nix/store") {
+            RootBinaryMeta {
+                mode: 0o040_775,
+                ..nix_store_sticky
+            }
+        } else {
+            root_dir
+        })
+    }));
+    // Non-root /nix/store (single-user Nix, uid 1000) is rejected.
+    assert!(!is_trusted_root_binary_for(&sshd, true, |q| {
+        Some(if q == sshd {
+            root_bin
+        } else if q == Path::new("/nix/store") {
+            RootBinaryMeta {
+                uid: 1000,
+                ..nix_store_sticky
+            }
+        } else {
+            root_dir
+        })
+    }));
+    // World-writable /nix/store (0o1777) is rejected.
+    assert!(!is_trusted_root_binary_for(&sshd, true, |q| {
+        Some(if q == sshd {
+            root_bin
+        } else if q == Path::new("/nix/store") {
+            RootBinaryMeta {
+                mode: 0o041_777,
+                ..nix_store_sticky
+            }
+        } else {
+            root_dir
+        })
+    }));
+    // Group-writable package dir (0o0775 or 0o1775) inside /nix/store is rejected.
+    assert!(!is_trusted_root_binary_for(&sshd, true, |q| {
+        Some(if q == sshd {
+            root_bin
+        } else if q == Path::new("/nix/store") {
+            nix_store_sticky
+        } else if q == pkg {
+            RootBinaryMeta {
+                mode: 0o041_775,
+                ..root_dir
+            }
+        } else {
+            root_dir
+        })
+    }));
+
+    // Non-openssh packages, wrong hash length, and nested/non-sshd paths fail is_ssh_daemon_peer_with.
+    for bad_exe in [
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-evil/bin/sshd",
+        "/nix/store/tooshort-openssh-9.9p1/bin/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/bin/nested/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/bin/nc",
+    ] {
+        assert!(!is_ssh_daemon_peer_with(
+            Some(4242),
+            false,
+            1000,
+            |_| Some(PathBuf::from(bad_exe)),
+            |p| Some(p.to_path_buf()),
+            |_| true,
+            |_| Some(300),
+            |_| Some((0, 0)),
+        ));
+    }
+}
+
+#[test]
 fn mobile_clipboard_is_denied_for_untrusted_local_socket_when_trust_env_off() {
     let dir = std::env::temp_dir().join(format!(
         "thurm-mobile-clip-untrusted-{}",
@@ -5727,6 +6205,237 @@ fn tailnet_desktop_ui_via_helper_receives_clipboard_copies() {
     assert_eq!(daemon.clipboard_ui(pane).unwrap().id, remote.id);
     daemon.focus.lock().shown_by(local.id, pane);
     assert_ne!(daemon.clipboard_ui(pane).map(|c| c.id).ok(), Some(local.id));
+
+    daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ssh_desktop_ui_gets_clip_verified_and_clipboard_without_ext_privileges() {
+    let dir = std::env::temp_dir().join(format!("thurm-clip-ssh-desktop-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut cfg = Config::default();
+    cfg.terminal.osc52 = thurm_config::Osc52Mode::CopyPaste;
+    let daemon = Daemon::new(
+        cfg,
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    const SSH_PID: u32 = 42420;
+    daemon.set_test_ssh_peer_pid(SSH_PID);
+
+    let local_principal = || thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(unsafe { libc::getuid() }),
+        display: "local".into(),
+        ..Default::default()
+    };
+    let hello_desktop = |c: &Arc<Client>, caps: Vec<String>| {
+        daemon
+            .dispatch(
+                c,
+                Request::Hello {
+                    client: "Thurm.app".into(),
+                    version: PROTOCOL_VERSION,
+                    ui: true,
+                    capabilities: caps,
+                },
+            )
+            .unwrap()
+    };
+    let desktop_caps = || {
+        vec![
+            thurm_proto::CAP_PASSIVE_UI.into(),
+            thurm_proto::CAP_REMOTE_EXT_UI.into(),
+            thurm_proto::CAP_WIDGET_ACTIONS.into(),
+            thurm_proto::CAP_CLIP_SPOOL.into(),
+            thurm_proto::CAP_CLIP_QUERY.into(),
+            thurm_proto::CAP_EXT_UI.into(),
+            thurm_proto::CAP_EXT_FORWARDS.into(),
+            thurm_proto::CAP_EXT.into(),
+        ]
+    };
+
+    // Verified same-user SSH desktop UI receives clip_verified and clipboard delivery,
+    // while ext_ui and ext_forwards stay strictly denied.
+    let (ssh_ui, rx_ssh) = daemon.add_client();
+    let (s_ssh, _peer_ssh) = std::os::unix::net::UnixStream::pair().unwrap();
+    assert!(!ext::peer_is_our_app(&s_ssh));
+    *ssh_ui.socket.lock() = Some(s_ssh);
+    *ssh_ui.peer_pid.lock() = Some(SSH_PID);
+    *ssh_ui.principal.lock() = Some(local_principal());
+    hello_desktop(&ssh_ui, desktop_caps());
+
+    assert!(ssh_ui.clip_verified.load(Ordering::Relaxed));
+    assert!(ssh_ui.clip_spool.load(Ordering::Relaxed));
+    assert!(ssh_ui.clip_query.load(Ordering::Relaxed));
+    assert!(ssh_ui.remote_ext_ui.load(Ordering::Relaxed));
+    assert!(ssh_ui.widget_actions.load(Ordering::Relaxed));
+    assert!(!ssh_ui.ext_ui.load(Ordering::Relaxed));
+    assert!(!ssh_ui.ext_forwards.load(Ordering::Relaxed));
+    assert!(!ssh_ui.is_local_desktop_app());
+    assert!(daemon.is_trusted_ssh_peer(&ssh_ui));
+    assert!(daemon.is_trusted_remote_desktop_ui(&ssh_ui));
+    assert!(daemon.client_receives_clipboard_copy(&ssh_ui, true));
+    assert!(clip::shares_clipboard(&ssh_ui));
+
+    // Unverified same-user non-SSH peer fails closed.
+    let (non_ssh, rx_non) = daemon.add_client();
+    let (s_non, _peer_non) = std::os::unix::net::UnixStream::pair().unwrap();
+    *non_ssh.socket.lock() = Some(s_non);
+    *non_ssh.peer_pid.lock() = Some(std::process::id());
+    *non_ssh.principal.lock() = Some(local_principal());
+    hello_desktop(&non_ssh, desktop_caps());
+    assert!(!non_ssh.clip_verified.load(Ordering::Relaxed));
+    assert!(!non_ssh.ext_ui.load(Ordering::Relaxed));
+    assert!(!non_ssh.ext_forwards.load(Ordering::Relaxed));
+    assert!(!daemon.is_trusted_ssh_peer(&non_ssh));
+    assert!(!daemon.client_receives_clipboard_copy(&non_ssh, true));
+    if !ext::unverified_ui_allowed() {
+        assert!(!non_ssh.remote_ext_ui.load(Ordering::Relaxed));
+        assert!(!non_ssh.widget_actions.load(Ordering::Relaxed));
+        assert!(!daemon.is_trusted_remote_desktop_ui(&non_ssh));
+    }
+
+    // Mismatched UID peer fails closed even with an SSH peer PID.
+    let (wrong_uid, _rx_wrong) = daemon.add_client();
+    let (s_wrong, _peer_wrong) = std::os::unix::net::UnixStream::pair().unwrap();
+    *wrong_uid.socket.lock() = Some(s_wrong);
+    *wrong_uid.peer_pid.lock() = Some(SSH_PID);
+    *wrong_uid.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(unsafe { libc::getuid() }.wrapping_add(1)),
+        display: "other-user".into(),
+        ..Default::default()
+    });
+    hello_desktop(&wrong_uid, desktop_caps());
+    assert!(!wrong_uid.clip_verified.load(Ordering::Relaxed));
+    assert!(!wrong_uid.ext_ui.load(Ordering::Relaxed));
+    assert!(!wrong_uid.ext_forwards.load(Ordering::Relaxed));
+    assert!(!wrong_uid.remote_ext_ui.load(Ordering::Relaxed));
+    assert!(!daemon.is_trusted_ssh_peer(&wrong_uid));
+    assert!(!daemon.is_trusted_remote_desktop_ui(&wrong_uid));
+    assert!(!daemon.is_trusted_mobile_ui(&wrong_uid));
+    assert!(!daemon.client_receives_clipboard_copy(&wrong_uid, true));
+
+    // Missing principal (None) fails closed even with an SSH peer PID.
+    let (no_principal, _rx_none) = daemon.add_client();
+    let (s_none, _peer_none) = std::os::unix::net::UnixStream::pair().unwrap();
+    *no_principal.socket.lock() = Some(s_none);
+    *no_principal.peer_pid.lock() = Some(SSH_PID);
+    hello_desktop(&no_principal, desktop_caps());
+    assert!(!no_principal.clip_verified.load(Ordering::Relaxed));
+    assert!(!no_principal.ext_ui.load(Ordering::Relaxed));
+    assert!(!no_principal.ext_forwards.load(Ordering::Relaxed));
+    assert!(!no_principal.remote_ext_ui.load(Ordering::Relaxed));
+    assert!(!daemon.is_trusted_ssh_peer(&no_principal));
+    assert!(!daemon.is_trusted_remote_desktop_ui(&no_principal));
+    assert!(!daemon.is_trusted_mobile_ui(&no_principal));
+    assert!(!daemon.client_receives_clipboard_copy(&no_principal, true));
+
+    // Verify ClipboardStore/ClipboardSpoolReady delivery, ClipboardReadChunk, clipboard_ui,
+    // and ClipboardReply work for the verified SSH desktop UI.
+    let pane = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let p = daemon.pane(pane).unwrap();
+    while rx_ssh.try_recv().is_ok() {}
+    while rx_non.try_recv().is_ok() {}
+
+    daemon.broadcast_clipboard_copy(&p, "inline-ssh-copy".into());
+    let mut inline_seen = false;
+    while let Ok(msg) = rx_ssh.try_recv() {
+        if let ServerMessage::Event(Event::ClipboardSpoolReady {
+            pane: msg_pane,
+            inline,
+            ..
+        }) = msg
+        {
+            assert_eq!(msg_pane, pane);
+            assert_eq!(inline.as_deref(), Some("inline-ssh-copy"));
+            inline_seen = true;
+        }
+    }
+    assert!(
+        inline_seen,
+        "SSH desktop UI must receive inline clipboard copy"
+    );
+
+    let large = "x".repeat(thurm_proto::CLIP_SPOOL_INLINE_MAX + 32);
+    daemon.broadcast_clipboard_copy(&p, large.clone());
+    let mut spool_id = None;
+    while let Ok(msg) = rx_ssh.try_recv() {
+        if let ServerMessage::Event(Event::ClipboardSpoolReady {
+            pane: msg_pane,
+            id,
+            bytes,
+            inline,
+        }) = msg
+        {
+            assert_eq!(msg_pane, pane);
+            assert!(inline.is_none());
+            assert_eq!(bytes, large.len() as u64);
+            spool_id = Some(id);
+        }
+    }
+    let spool_id = spool_id.expect("SSH desktop UI must receive spooled clipboard event");
+    let chunk = daemon
+        .dispatch(
+            &ssh_ui,
+            Request::ClipboardReadChunk {
+                pane,
+                id: spool_id,
+                offset: 0,
+                max_bytes: 64,
+            },
+        )
+        .unwrap();
+    assert!(
+        matches!(chunk, Response::ClipboardChunk { .. }),
+        "{chunk:?}"
+    );
+
+    // Even when the unverified non-SSH peer focused the pane last, clipboard_ui picks ssh_ui.
+    daemon.focus.lock().shown_by(ssh_ui.id, pane);
+    daemon.focus.lock().shown_by(non_ssh.id, pane);
+    assert_eq!(daemon.clipboard_ui(pane).unwrap().id, ssh_ui.id);
+
+    // ClipboardReply succeeds for verified SSH desktop UI.
+    p.state.lock().pending_osc52_read = Some(ssh_ui.id);
+    let reply = daemon
+        .dispatch(
+            &ssh_ui,
+            Request::ClipboardReply {
+                pane,
+                text: "pasted-from-mac".into(),
+            },
+        )
+        .unwrap();
+    assert!(matches!(reply, Response::Ok), "{reply:?}");
+
+    // Unverified non-SSH peer is rejected on ClipboardReply (because ssh_ui is clip_verified or verifying).
+    p.state.lock().pending_osc52_read = Some(non_ssh.id);
+    if ext::verifies_its_app() {
+        assert!(
+            daemon
+                .dispatch(
+                    &non_ssh,
+                    Request::ClipboardReply {
+                        pane,
+                        text: "spoof".into(),
+                    },
+                )
+                .is_err()
+        );
+    }
 
     daemon.close_pane(pane);
     let _ = std::fs::remove_dir_all(&dir);

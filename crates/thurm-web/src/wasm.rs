@@ -1,7 +1,7 @@
 //! The page's view of [`Session`]: pane ids as numbers, requests and events as JSON, cells
 //! as a `Uint32Array`.
 
-use thurm_proto::{KeyAction, PaneId, PaneSize, Request};
+use thurm_proto::{CreatePane, KeyAction, PaneId, PaneSize, Request};
 use wasm_bindgen::prelude::*;
 
 use crate::session::{KeyResult, Session};
@@ -117,6 +117,63 @@ impl Client {
     pub fn resize(&mut self, id: f64, cols: u16, rows: u16, cell_width: u16, cell_height: u16) {
         self.session
             .resize(pane(id), size(cols, rows, cell_width, cell_height));
+    }
+
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.session.set_read_only(read_only);
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.session.is_read_only()
+    }
+
+    pub fn authenticate_share(&mut self, share_id: &str, secret: &str) -> f64 {
+        self.session
+            .authenticate_share(share_id.to_owned(), secret.to_owned()) as f64
+    }
+
+    pub fn share_status(&mut self) -> f64 {
+        self.session.share_status() as f64
+    }
+
+    pub fn request_share_control(&mut self, reason: Option<String>) -> f64 {
+        self.session.request_share_control(reason) as f64
+    }
+
+    pub fn update_presence(&mut self, id: f64, col: Option<u16>, row: Option<u16>) -> f64 {
+        self.session.update_presence(pane(id), col, row) as f64
+    }
+
+    pub fn set_layout_if_match(&mut self, json: &str, expected_rev: f64) -> f64 {
+        self.session
+            .set_layout_if_match(json.to_owned(), expected_rev.max(0.0) as u64) as f64
+    }
+
+    pub fn create_pane_idempotent(
+        &mut self,
+        json: &str,
+        idempotency_key: Option<String>,
+    ) -> Result<f64, JsError> {
+        let pane = if json.trim().is_empty() {
+            CreatePane::default()
+        } else {
+            let wrapped = format!(r#"{{"CreatePane":{json}}}"#);
+            match serde_json::from_str::<Request>(&wrapped) {
+                Ok(Request::CreatePane(pane)) => pane,
+                Ok(_) => unreachable!(),
+                Err(e) => return Err(JsError::new(&e.to_string())),
+            }
+        };
+        Ok(self.session.create_pane_idempotent(pane, idempotency_key) as f64)
+    }
+
+    pub fn close_pane_undoable(&mut self, id: f64, undoable_for_secs: u32) -> f64 {
+        self.session
+            .close_pane_undoable(pane(id), undoable_for_secs) as f64
+    }
+
+    pub fn undo_close(&mut self) -> f64 {
+        self.session.undo_close() as f64
     }
 
     pub fn set_appearance(&mut self, dark: bool) {

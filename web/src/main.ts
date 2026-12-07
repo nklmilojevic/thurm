@@ -8,7 +8,7 @@ import {
   unwrapAgentStreamEvent,
 } from "./chat";
 import { Osc52Fallback } from "./clipboard";
-import { Conn, type Hello, type Incoming } from "./conn";
+import { Conn, type Hello, type Incoming, browserDeps } from "./conn";
 import { formatCopyModePill, type CopyModeKeyResult, type CopyModeSnapshot } from "./copy-mode";
 import {
   DIFF_PROMPT_TIMEOUT_MS,
@@ -38,7 +38,26 @@ import {
 } from "./diff";
 import { DEFAULT_UNSUBSCRIBE_GRACE_MS, UnsubscribeGrace } from "./grace";
 import { Input, isMac } from "./input";
-import { type Rect, type Tab, leaves, place, tabsOf } from "./layout";
+import {
+  type PanePlacement,
+  type RawLayout,
+  type Rect,
+  type SplitDir,
+  type Tab,
+  addTab,
+  describePanePlacement,
+  dividerRatioFromPointer,
+  dividersOf,
+  leaves,
+  place,
+  reinsertPane,
+  removePane,
+  resizeDivider,
+  splitPane,
+  synthesizeLayout,
+  tabsOf,
+  zoomPane,
+} from "./layout";
 import {
   type Notice,
   type PendingPromptPayload,
@@ -69,6 +88,20 @@ import {
   saveFontPrefs,
 } from "./prefs";
 import { type DrawMeta, type Metrics, PaneView, cssColor, measure } from "./render";
+import {
+  type PeerPresence,
+  type ShareBootstrap,
+  type ShareSessionState,
+  buildWebSocketUrl,
+  checkNewBundle,
+  defaultOwnerShareState,
+  isShareReadOnly,
+  parseShareUrl,
+  renderPresenceOverlay,
+  renderShareBanner,
+  resolveOwnerShareState,
+  shouldVisibilityReconnect,
+} from "./share";
 import {
   TodoClientStore,
   fuzzyMatchIndices,
@@ -108,6 +141,7 @@ export type ProgramRecord = {
 
 export type PaneInfo = AgentPaneMeta & {
   alive?: boolean;
+  size?: { cols: number; rows: number; cell_width?: number; cell_height?: number } | null;
   programs?: ProgramRecord[];
   cwd?: string | null;
   git?: {
@@ -276,6 +310,27 @@ let daemonCapabilities: string[] = [];
 let capPendingPrompt = false;
 let capPermissionActions = false;
 let capAgentInterrupt = false;
+let capShare = false;
+let capPresence = false;
+let capLayoutSync = false;
+let capUndoClose = false;
+let capIdempotency = false;
+let shareBootstrap: ShareBootstrap = { isShare: false, shareId: null, secret: null };
+let shareState: ShareSessionState = defaultOwnerShareState();
+let shareControlBusy = false;
+let shareControlError: string | null = null;
+let shareReasonDraft = "";
+let shareCountdownTimer: ReturnType<typeof setInterval> | undefined;
+let rawLayout: RawLayout | null = null;
+let layoutRev = 0;
+let idempCounter = 0;
+const MAX_UNDO_STACK = 20;
+let undoStack: Array<{ paneId: number; placement: PanePlacement | null }> = [];
+const localZoomByTab = new Map<number, number>();
+const panePresence = new Map<number, PeerPresence[]>();
+const paneDaemonSizes = new Map<number, { cols: number; rows: number }>();
+let lastPresenceSent: { pane: number; col: number | null; row: number | null; at: number } | null = null;
+let dividerDragging = false;
 let connEpoch = 0;
 let notices: Notice[] = [];
 const promptHydrations = new PendingPromptHydrationTracker();
@@ -308,8 +363,9 @@ let fontSeq = 0;
 let todoSupported = false;
 let gitDiffSupported = false;
 let gitDiffScopesSupported = false;
+let permissionsSupported = false;
 let todoDrawerOpen = false;
-let inspectorTab: "tasks" | "diff" | "plugin" = "tasks";
+let inspectorTab: "tasks" | "diff" | "permissions" | "plugin" = "tasks";
 let activePluginPanelKey: string | null = null;
 let todoPinnedList: TodoListKey | null = null;
 let todoFilter = "";
@@ -349,6 +405,452 @@ const diffQueue = new PromptQueueManager(() => {
 });
 const diffSubmitGuard = new DiffSubmitGuard();
 
+function isSessionReadOnly(): boolean {
+  return isShareReadOnly(shareState);
+}
+
+function stopShareCountdown() {
+  clearInterval(shareCountdownTimer);
+  shareCountdownTimer = undefined;
+}
+
+function syncShareBanner() {
+  const el = document.getElementById("share-banner");
+  if (!el) return;
+  renderShareBanner(el, shareState, {
+    nowMs: Date.now(),
+    requesting: shareControlBusy,
+    error: shareControlError,
+    reasonDraft: shareReasonDraft,
+    onReasonChange: (val) => {
+      shareReasonDraft = val;
+    },
+    onRequestControl: (reason) => void requestShareControl(reason),
+  });
+  if (shareState.is_share && shareState.expires_at_ms != null) {
+    if (!shareCountdownTimer) {
+      shareCountdownTimer = setInterval(() => {
+        if (!shareState.is_share) {
+          stopShareCountdown();
+          return;
+        }
+        renderShareBanner(el, shareState, {
+          nowMs: Date.now(),
+          requesting: shareControlBusy,
+          error: shareControlError,
+          reasonDraft: shareReasonDraft,
+          onReasonChange: (val) => {
+            shareReasonDraft = val;
+          },
+          onRequestControl: (reason) => void requestShareControl(reason),
+        });
+      }, 1000);
+    }
+  } else {
+    stopShareCountdown();
+  }
+}
+
+function applyShareSessionState(next: ShareSessionState) {
+  shareState = next;
+  conn?.with((c) => c.set_read_only(isSessionReadOnly()));
+  for (const entry of chatControllers.values()) {
+    entry.ctrl.syncReadOnly();
+  }
+  syncShareBanner();
+  syncCockpitBar();
+  for (const pane of panePresence.keys()) syncPanePresence(pane);
+  renderNotices();
+  renderWorkingAgents();
+  if (todoDrawerOpen) {
+    if (inspectorTab === "diff") renderDiffPanel();
+    else if (inspectorTab === "permissions") renderPermissionsPanel();
+  }
+}
+
+async function requestShareControl(reason?: string) {
+  if (!shareState.is_share || shareState.interactive || shareControlBusy) return;
+  shareControlBusy = true;
+  shareControlError = null;
+  syncShareBanner();
+  const epoch = connEpoch;
+  try {
+    const res = (await conn.request({ RequestShareControl: { reason: reason ?? null } })) as {
+      ShareSession?: ShareSessionState;
+    };
+    if (connEpoch !== epoch) return;
+    if (res?.ShareSession) {
+      applyShareSessionState(res.ShareSession);
+    }
+  } catch (err) {
+    if (connEpoch !== epoch) return;
+    shareControlError = err instanceof Error ? err.message : String(err);
+  } finally {
+    if (connEpoch === epoch) {
+      shareControlBusy = false;
+      syncShareBanner();
+    }
+  }
+}
+
+function effectiveZoomedPane(tab: Tab | undefined, tabIndex: number): number | null {
+  if (!tab) return null;
+  const tabLeaves = leaves(tab.root);
+  const localZ = localZoomByTab.get(tabIndex);
+  if (localZ !== undefined && tabLeaves.includes(localZ)) return localZ;
+  if (typeof tab.zoomed === "number" && tabLeaves.includes(tab.zoomed)) return tab.zoomed;
+  return null;
+}
+
+function syncCockpitBar() {
+  const bar = document.getElementById("cockpit-bar");
+  if (!bar) return;
+  const canEdit = compatible && !shareState.is_share && shareState.can_edit_layout;
+  const tab = tabs[selected];
+  const leafCount = tab ? leaves(tab.root).length : 0;
+  const canLocalZoom = compatible && leafCount > 1;
+  const canHasFocused = canEdit && focusedPane !== null;
+
+  const setHidden = (id: string, hidden: boolean) => {
+    const el = document.getElementById(id) as HTMLButtonElement | null;
+    if (el) el.hidden = hidden;
+  };
+  setHidden("btn-new-tab", !canEdit);
+  setHidden("btn-split-left", !canEdit);
+  setHidden("btn-split-right", !canEdit);
+  setHidden("btn-split-up", !canEdit);
+  setHidden("btn-split-down", !canEdit);
+  setHidden("btn-zoom", !canEdit);
+  setHidden("btn-local-zoom", !canLocalZoom && !canEdit);
+  setHidden("btn-close-pane", !canEdit);
+  setHidden("btn-undo-close", !canEdit);
+
+  const splitButtons = ["btn-split-left", "btn-split-right", "btn-split-up", "btn-split-down", "btn-close-pane"];
+  for (const id of splitButtons) {
+    const btn = document.getElementById(id) as HTMLButtonElement | null;
+    if (btn) btn.disabled = !canHasFocused;
+  }
+  const zoomBtn = document.getElementById("btn-zoom") as HTMLButtonElement | null;
+  if (zoomBtn) {
+    const persistedZoomed = Boolean(tab && typeof tab.zoomed === "number");
+    zoomBtn.disabled = !canHasFocused || leafCount <= 1;
+    zoomBtn.setAttribute("aria-pressed", String(persistedZoomed));
+  }
+  const localZoomBtn = document.getElementById("btn-local-zoom") as HTMLButtonElement | null;
+  if (localZoomBtn) {
+    const localZoomed = localZoomByTab.has(selected);
+    localZoomBtn.disabled = !canLocalZoom;
+    localZoomBtn.setAttribute("aria-pressed", String(localZoomed));
+  }
+  const undoBtn = document.getElementById("btn-undo-close") as HTMLButtonElement | null;
+  if (undoBtn) {
+    undoBtn.disabled = !canEdit || !capUndoClose || undoStack.length === 0;
+  }
+
+  bar.hidden = !canEdit && !canLocalZoom;
+}
+
+async function commitLayout(mutator: (base: RawLayout) => RawLayout): Promise<boolean> {
+  if (shareState.is_share || !shareState.can_edit_layout || !compatible) return false;
+  let base = rawLayout ?? synthesizeLayout([...infos.keys()], focusedPane);
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const next = mutator(base);
+    const json = JSON.stringify(next);
+    if (capLayoutSync) {
+      const res = (await conn.request({
+        SetLayoutIfMatch: { json, expected_rev: layoutRev },
+      })) as { LayoutUpdate?: { applied: boolean; rev: number; json?: string | null } };
+      const upd = res?.LayoutUpdate;
+      if (!upd) return false;
+      layoutRev = upd.rev;
+      if (upd.applied) {
+        rawLayout = next;
+        applyLoadedLayout(rawLayout);
+        return true;
+      }
+      base = upd.json ? (JSON.parse(upd.json) as RawLayout) : synthesizeLayout([...infos.keys()], focusedPane);
+      rawLayout = base;
+    } else {
+      await conn.request({ SetLayout: { json } });
+      rawLayout = next;
+      applyLoadedLayout(rawLayout);
+      return true;
+    }
+  }
+  return false;
+}
+
+function createPanePayload(inheritFrom?: number | null) {
+  return {
+    command: null,
+    cwd: null,
+    env: [],
+    size: {
+      cols: 80,
+      rows: 24,
+      cell_width: Math.max(1, Math.round(metrics.cw / metrics.dpr)),
+      cell_height: Math.max(1, Math.round(metrics.ch / metrics.dpr)),
+    },
+    agent_preset: null,
+    inherit_cwd_from: inheritFrom ?? null,
+    hold: false,
+    fork_from: null,
+  };
+}
+
+async function createPaneRequest(inheritFrom?: number | null): Promise<number> {
+  const pane = createPanePayload(inheritFrom);
+  const req = capIdempotency
+    ? { CreatePaneIdempotent: { pane, idempotency_key: `web-${connEpoch}-${++idempCounter}` } }
+    : { CreatePane: pane };
+  const res = (await conn.request(req)) as { PaneCreated?: { pane: number } };
+  if (typeof res?.PaneCreated?.pane !== "number") {
+    throw new Error("failed to create pane");
+  }
+  return res.PaneCreated.pane;
+}
+
+async function cleanupOrphanPane(paneId: number) {
+  try {
+    await conn.request({ ClosePane: { pane: paneId } });
+  } catch {
+    try {
+      if (capUndoClose) {
+        await conn.request({ ClosePaneUndoable: { pane: paneId, undoable_for_secs: 0 } });
+      }
+    } catch {
+      // Best-effort orphan cleanup.
+    }
+  }
+  try {
+    await loadLayout();
+  } catch {
+    // Best-effort layout re-sync.
+  }
+}
+
+async function cockpitNewTab() {
+  if (shareState.is_share || !shareState.can_edit_layout) return;
+  try {
+    const afterPane = focusedPane ?? undefined;
+    const newPane = await createPaneRequest(null);
+    let committed = false;
+    try {
+      committed = await commitLayout((base) => addTab(base, newPane, { afterPane }));
+    } catch (err) {
+      await cleanupOrphanPane(newPane);
+      throw err;
+    }
+    if (!committed) {
+      await cleanupOrphanPane(newPane);
+      banner("Failed to add tab to layout; closed orphan pane.");
+      return;
+    }
+    const idx = tabs.findIndex((t) => leaves(t.root).includes(newPane));
+    if (idx >= 0) {
+      selected = idx;
+      renderTabs();
+      showTab();
+      focusPane(newPane);
+    }
+  } catch (err) {
+    banner(err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function cockpitSplit(dir: SplitDir) {
+  if (shareState.is_share || !shareState.can_edit_layout || focusedPane === null) return;
+  const target = focusedPane;
+  try {
+    const newPane = await createPaneRequest(target);
+    let committed = false;
+    try {
+      committed = await commitLayout((base) => splitPane(base, target, newPane, dir, 0.5));
+    } catch (err) {
+      await cleanupOrphanPane(newPane);
+      throw err;
+    }
+    if (!committed) {
+      await cleanupOrphanPane(newPane);
+      banner("Failed to apply split to layout; closed orphan pane.");
+      return;
+    }
+    const idx = tabs.findIndex((t) => leaves(t.root).includes(newPane));
+    if (idx >= 0) {
+      selected = idx;
+      renderTabs();
+      showTab();
+      focusPane(newPane);
+    }
+  } catch (err) {
+    banner(err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function cockpitTogglePersistedZoom() {
+  if (shareState.is_share || !shareState.can_edit_layout || focusedPane === null) return;
+  const target = focusedPane;
+  localZoomByTab.delete(selected);
+  try {
+    await commitLayout((base) => zoomPane(base, target));
+  } catch (err) {
+    banner(err instanceof Error ? err.message : String(err));
+  }
+}
+
+function cockpitToggleLocalZoom() {
+  const tab = tabs[selected];
+  if (!tab || focusedPane === null || leaves(tab.root).length <= 1) return;
+  if (localZoomByTab.get(selected) === focusedPane) {
+    localZoomByTab.delete(selected);
+  } else {
+    localZoomByTab.set(selected, focusedPane);
+  }
+  showTab();
+  syncCockpitBar();
+}
+
+async function cockpitClosePane(targetPane: number | null = focusedPane) {
+  if (shareState.is_share || !shareState.can_edit_layout || targetPane === null) return;
+  const placement = describePanePlacement(rawLayout ?? synthesizeLayout([...infos.keys()], focusedPane), targetPane);
+  try {
+    if (capUndoClose) {
+      await conn.request({ ClosePaneUndoable: { pane: targetPane, undoable_for_secs: 300 } });
+      undoStack.push({ paneId: targetPane, placement });
+      if (undoStack.length > MAX_UNDO_STACK) undoStack.shift();
+    } else {
+      await conn.request({ ClosePane: { pane: targetPane } });
+    }
+    await commitLayout((base) => removePane(base, targetPane));
+    syncCockpitBar();
+  } catch (err) {
+    banner(err instanceof Error ? err.message : String(err));
+  }
+}
+
+async function cockpitUndoClose() {
+  if (shareState.is_share || !shareState.can_edit_layout || !capUndoClose) return;
+  try {
+    const res = (await conn.request("UndoClose")) as { UndoRestored?: { panes: PaneInfo[] } };
+    const restored = res?.UndoRestored?.panes ?? [];
+    if (restored.length === 0) return;
+    for (const p of restored) {
+      infos.set(p.id, p);
+      if (p.size) paneDaemonSizes.set(p.id, { cols: p.size.cols, rows: p.size.rows });
+    }
+    // Refresh latest layout version from daemon before re-insertion.
+    if (capLayoutSync) {
+      try {
+        const latest = (await conn.request("GetLayoutVersioned")) as {
+          LayoutVersioned?: { json?: string | null; rev: number };
+        };
+        if (latest?.LayoutVersioned) {
+          layoutRev = latest.LayoutVersioned.rev;
+          rawLayout = latest.LayoutVersioned.json ? (JSON.parse(latest.LayoutVersioned.json) as RawLayout) : null;
+        }
+      } catch {
+        // Commit helper will retry on conflict anyway.
+      }
+    }
+    const primary = restored[0].id;
+    let placement: PanePlacement | null = null;
+    let matchIdx = -1;
+    for (let i = undoStack.length - 1; i >= 0; i--) {
+      if (undoStack[i].paneId === primary) {
+        matchIdx = i;
+        break;
+      }
+    }
+    if (matchIdx >= 0) {
+      placement = undoStack[matchIdx].placement;
+      undoStack.splice(matchIdx, 1);
+    } else if (undoStack.length > 0) {
+      placement = undoStack.pop()!.placement;
+    }
+    await commitLayout((base) => {
+      let next = reinsertPane(base, primary, placement);
+      for (let i = 1; i < restored.length; i++) {
+        next = addTab(next, restored[i].id);
+      }
+      return next;
+    });
+    const idx = tabs.findIndex((t) => leaves(t.root).includes(primary));
+    if (idx >= 0) {
+      selected = idx;
+      renderTabs();
+      showTab();
+      focusPane(primary);
+    }
+    syncCockpitBar();
+  } catch (err) {
+    banner(err instanceof Error ? err.message : String(err));
+  }
+}
+
+function sendPresence(pane: number, col: number | null, row: number | null) {
+  if (!capPresence || !compatible || !conn.open) return;
+  let clampedCol = col;
+  let clampedRow = row;
+  if (clampedCol !== null && clampedRow !== null) {
+    const dSize = paneDaemonSizes.get(pane);
+    const v = views.get(pane);
+    const maxCols = dSize?.cols ?? v?.cols ?? 0;
+    const maxRows = dSize?.rows ?? v?.rows ?? 0;
+    if (maxCols <= 0 || maxRows <= 0) return;
+    clampedCol = Math.min(Math.max(0, clampedCol), maxCols - 1);
+    clampedRow = Math.min(Math.max(0, clampedRow), maxRows - 1);
+  }
+  const now = Date.now();
+  if (
+    lastPresenceSent &&
+    lastPresenceSent.pane === pane &&
+    lastPresenceSent.col === clampedCol &&
+    lastPresenceSent.row === clampedRow
+  ) {
+    return;
+  }
+  if (clampedCol !== null && lastPresenceSent && lastPresenceSent.pane === pane && now - lastPresenceSent.at < 80) {
+    return;
+  }
+  lastPresenceSent = { pane, col: clampedCol, row: clampedRow, at: now };
+  void conn.request({ UpdatePresence: { pane, col: clampedCol, row: clampedRow } }).catch(() => {});
+}
+
+function syncPanePresence(pane: number) {
+  const peers = panePresence.get(pane) ?? [];
+  const v = views.get(pane);
+  if (v && !v.hidden) {
+    let overlay = v.el.querySelector<HTMLElement>(":scope > .presence-overlay");
+    if (!overlay) {
+      overlay = document.createElement("div");
+      overlay.className = "presence-overlay";
+      v.el.append(overlay);
+    }
+    const dSize = paneDaemonSizes.get(pane);
+    renderPresenceOverlay(overlay, peers, {
+      selfPeerId: shareState.peer_id || null,
+      cellW: metrics.cw / metrics.dpr,
+      cellH: metrics.ch / metrics.dpr,
+      maxCols: dSize?.cols ?? v.cols,
+      maxRows: dSize?.rows ?? v.rows,
+    });
+  }
+  const chatEntry = chatControllers.get(pane);
+  if (chatEntry) {
+    let overlay = chatEntry.host.querySelector<HTMLElement>(":scope > .presence-overlay");
+    if (!overlay) {
+      overlay = document.createElement("div");
+      overlay.className = "presence-overlay";
+      chatEntry.host.append(overlay);
+    }
+    renderPresenceOverlay(overlay, peers, {
+      selfPeerId: shareState.peer_id || null,
+      cellW: 0,
+      cellH: 0,
+    });
+  }
+}
+
 function banner(text: string | null) {
   const b = $("banner");
   b.hidden = !text;
@@ -369,9 +871,18 @@ function incoming(msg: Incoming) {
   }
 }
 
+let loadingPanesEpoch: number | null = null;
+let panesReceivedDuringLoad = new Map<number, PaneInfo>();
+
 async function hello(h: Hello) {
+  const epoch = connEpoch;
   compatible = !!h.compatible && !h.error;
   if (!compatible) {
+    if (shareBootstrap.isShare) {
+      shareTerminalError = true;
+      conn.stopReconnect();
+      conn.disconnect();
+    }
     banner(
       h.error
         ? `The daemon refused this page: ${h.error}`
@@ -382,16 +893,70 @@ async function hello(h: Hello) {
     return;
   }
   banner(null);
-  if (connectedOnce && (await newBundle())) {
+  if (connectedOnce && !shareBootstrap.isShare && (await newBundle())) {
+    if (connEpoch !== epoch) return;
     location.reload();
     return;
   }
+  if (connEpoch !== epoch) return;
   connectedOnce = true;
   const caps = Array.isArray(h.capabilities) ? h.capabilities : [];
   daemonCapabilities = [...caps];
   capPendingPrompt = caps.includes("pending-prompt");
   capPermissionActions = caps.includes("permission-actions");
   capAgentInterrupt = caps.includes("agent-interrupt");
+  capShare = caps.includes("share");
+  capPresence = caps.includes("presence");
+  capLayoutSync = caps.includes("layout-sync");
+  capUndoClose = caps.includes("undo_close");
+  capIdempotency = caps.includes("idempotency");
+  permissionsSupported = true;
+
+  if (shareBootstrap.isShare) {
+    if (!capShare) {
+      compatible = false;
+      shareTerminalError = true;
+      banner("Share authentication failed: host daemon does not support sharing.");
+      conn.stopReconnect();
+      conn.disconnect();
+      return;
+    }
+    try {
+      const authRes = (await conn.request({
+        AuthenticateShare: {
+          share_id: shareBootstrap.shareId,
+          secret: shareBootstrap.secret ?? "",
+        },
+      })) as { ShareSession?: ShareSessionState };
+      if (connEpoch !== epoch) return;
+      if (!authRes?.ShareSession?.is_share) {
+        throw new Error("invalid or expired share token");
+      }
+      applyShareSessionState(authRes.ShareSession);
+    } catch (err) {
+      if (connEpoch !== epoch) return;
+      compatible = false;
+      shareTerminalError = true;
+      const msg = err instanceof Error ? err.message : String(err);
+      banner(`Share authentication failed: ${msg}`);
+      conn.stopReconnect();
+      conn.disconnect();
+      return;
+    }
+  } else {
+    applyShareSessionState(defaultOwnerShareState());
+    if (capShare) {
+      const epoch = connEpoch;
+      void resolveOwnerShareState(
+        true,
+        () => conn.request("ShareStatus") as Promise<{ ShareSession?: ShareSessionState }>,
+      ).then((ownerState) => {
+        if (connEpoch !== epoch || shareState.is_share) return;
+        applyShareSessionState(ownerState);
+      });
+    }
+  }
+
   conn
     .request("Whoami")
     .then((r: any) => {
@@ -400,35 +965,44 @@ async function hello(h: Hello) {
     })
     .catch(() => {});
   await loadPanes();
+  if (connEpoch !== epoch) return;
   await loadLayout();
-  todoSupported = Array.isArray(h.capabilities) && h.capabilities.includes("todo");
+  if (connEpoch !== epoch) return;
+  todoSupported = !shareState.is_share && Array.isArray(h.capabilities) && h.capabilities.includes("todo");
   gitDiffSupported = Array.isArray(h.capabilities) && h.capabilities.includes("git-diff");
   gitDiffScopesSupported = Array.isArray(h.capabilities) && h.capabilities.includes("git-diff-scopes");
   if (!gitDiffScopesSupported && diffScope !== "working") {
     diffScope = "working";
   }
   syncInspectorChrome();
+  syncCockpitBar();
   if (todoSupported) {
     void loadTodos();
   } else {
     todoStore.clear();
   }
-  if (caps.includes("ext")) {
+  if (!shareState.is_share && caps.includes("ext")) {
     void loadWidgets();
   } else {
     widgetStore.clear();
     syncWidgetUI();
   }
   const hasPlugins = widgetStore.panelsForPane(focusedPane).length > 0;
-  if (!todoSupported && !gitDiffSupported && !hasPlugins) {
+  if (!todoSupported && !gitDiffSupported && !permissionsSupported && !hasPlugins) {
     setInspectorDrawer(false);
   } else if (todoDrawerOpen) {
-    if (inspectorTab === "tasks" && !todoSupported && gitDiffSupported) {
-      setInspectorDrawer(true, "diff");
-    } else if (inspectorTab === "diff" && !gitDiffSupported && todoSupported) {
-      setInspectorDrawer(true, "tasks");
+    if (inspectorTab === "tasks" && !todoSupported) {
+      if (gitDiffSupported) setInspectorDrawer(true, "diff");
+      else if (permissionsSupported) setInspectorDrawer(true, "permissions");
+      else setInspectorDrawer(false);
+    } else if (inspectorTab === "diff" && !gitDiffSupported) {
+      if (todoSupported) setInspectorDrawer(true, "tasks");
+      else if (permissionsSupported) setInspectorDrawer(true, "permissions");
+      else setInspectorDrawer(false);
     } else if (inspectorTab === "diff" && gitDiffSupported) {
       scheduleDiffRefresh(0, true);
+    } else if (inspectorTab === "permissions") {
+      renderPermissionsPanel();
     } else if (inspectorTab === "plugin") {
       renderPluginInspectorPanel();
     }
@@ -719,6 +1293,101 @@ function syncDiffToggle() {
   btn.textContent = hasChanges ? `Diff +${git!.added}/-${git!.removed}` : "Diff";
 }
 
+function syncPermissionsToggle() {
+  const btn = document.getElementById("permissions-toggle");
+  if (!btn) return;
+  btn.hidden = !permissionsSupported;
+  btn.setAttribute("aria-expanded", String(todoDrawerOpen && inspectorTab === "permissions"));
+  const permCount = notices.filter((n) => n.permission !== null).length;
+  btn.classList.toggle("has-items", permCount > 0);
+  btn.textContent = permCount > 0 ? `Permissions (${permCount})` : "Permissions";
+}
+
+function renderPermissionsPanel() {
+  const panel = document.getElementById("permissions-panel");
+  if (!panel || !todoDrawerOpen || inspectorTab !== "permissions") return;
+  panel.replaceChildren();
+  const body = document.createElement("div");
+  body.className = "permissions-body";
+  const ro = isSessionReadOnly();
+
+  const permNotices = notices.filter((n) => n.permission !== null);
+  const permTitle = document.createElement("div");
+  permTitle.className = "permissions-section-title";
+  permTitle.textContent = "Pending Permissions";
+  body.append(permTitle);
+
+  if (permNotices.length === 0) {
+    const empty = document.createElement("div");
+    empty.className = "todo-empty";
+    empty.textContent = "No active permission prompts.";
+    body.append(empty);
+  } else {
+    for (const n of permNotices) {
+      body.append(
+        renderNoticeElement(n, {
+          capPermissionActions,
+          readOnly: ro,
+          onFocusPane: focusNoticePane,
+          onAnswer: answerNoticePermission,
+          onToggleReason: (notice, open) => {
+            notice.reasonOpen = open;
+            if (!open) notice.error = null;
+            renderNotices(open ? notice.pane : undefined);
+            renderPermissionsPanel();
+          },
+          onValidationError: (notice, error) => {
+            notice.error = error;
+            renderNotices(notice.reasonOpen ? notice.pane : undefined);
+            renderPermissionsPanel();
+          },
+        }),
+      );
+    }
+  }
+
+  const working = [...infos.values()].filter(
+    (p) => isPaneAlive(p) && (p.agent?.status === "Working" || interruptErrors.has(p.id)),
+  );
+  if (working.length > 0) {
+    const workTitle = document.createElement("div");
+    workTitle.className = "permissions-section-title";
+    workTitle.textContent = "Working Agents";
+    body.append(workTitle);
+    for (const p of working) {
+      const row = document.createElement("div");
+      row.className = "working-agent-row";
+      row.onclick = () => focusNoticePane(p.id);
+      const head = document.createElement("div");
+      head.className = "working-agent-head";
+      const dot = document.createElement("span");
+      dot.className = "agent working";
+      const title = document.createElement("span");
+      title.className = "working-agent-title";
+      const agentName = p.agent?.name || "Agent";
+      title.textContent = p.title ? `${agentName} · ${p.title}` : `${agentName} · Pane ${p.id}`;
+      head.append(dot, title);
+      if (!ro && capAgentInterrupt) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "working-interrupt-btn";
+        btn.textContent = interruptBusyPanes.has(p.id) ? "Stopping…" : "Interrupt";
+        btn.disabled = interruptBusyPanes.has(p.id) || p.agent?.status !== "Working";
+        isolateControlEvents(btn);
+        btn.onclick = (e) => {
+          e.stopPropagation();
+          interruptWorkingPane(p.id);
+        };
+        head.append(btn);
+      }
+      row.append(head);
+      body.append(row);
+    }
+  }
+
+  panel.append(body);
+}
+
 function syncInspectorChrome() {
   const drawer = document.getElementById("todo-drawer");
   if (drawer) {
@@ -735,6 +1404,11 @@ function syncInspectorChrome() {
     diffTab.hidden = !gitDiffSupported;
     diffTab.setAttribute("aria-selected", String(inspectorTab === "diff"));
   }
+  const permTab = document.getElementById("inspector-tab-permissions");
+  if (permTab) {
+    permTab.hidden = !permissionsSupported;
+    permTab.setAttribute("aria-selected", String(inspectorTab === "permissions"));
+  }
 
   const tabsStrip = drawer?.querySelector<HTMLElement>(".inspector-tabs");
   const closeBtn = document.getElementById("inspector-close");
@@ -747,7 +1421,7 @@ function syncInspectorChrome() {
       closeBtn,
       tabButtons: pluginTabButtons,
       panels,
-      inspectorTab,
+      inspectorTab: inspectorTab === "plugin" ? "plugin" : "tasks",
       activeKey,
       onSelectPanel: (key) => {
         activePluginPanelKey = key;
@@ -775,28 +1449,38 @@ function syncInspectorChrome() {
   if (todoPanel) todoPanel.hidden = inspectorTab !== "tasks";
   const diffPanel = document.getElementById("diff-panel");
   if (diffPanel) diffPanel.hidden = inspectorTab !== "diff";
+  const permPanel = document.getElementById("permissions-panel");
+  if (permPanel) permPanel.hidden = inspectorTab !== "permissions";
   syncTodoToggle();
   syncDiffToggle();
+  syncPermissionsToggle();
   syncWidgetsToggle();
 }
 
-function setInspectorDrawer(open: boolean, tab?: "tasks" | "diff" | "plugin") {
+function setInspectorDrawer(open: boolean, tab?: "tasks" | "diff" | "permissions" | "plugin") {
   if (tab) inspectorTab = tab;
   const panels = widgetStore.panelsForPane(focusedPane);
   if (inspectorTab === "tasks" && !todoSupported) {
     if (gitDiffSupported) inspectorTab = "diff";
+    else if (permissionsSupported) inspectorTab = "permissions";
     else if (panels.length > 0) inspectorTab = "plugin";
   } else if (inspectorTab === "diff" && !gitDiffSupported) {
     if (todoSupported) inspectorTab = "tasks";
+    else if (permissionsSupported) inspectorTab = "permissions";
+    else if (panels.length > 0) inspectorTab = "plugin";
+  } else if (inspectorTab === "permissions" && !permissionsSupported) {
+    if (todoSupported) inspectorTab = "tasks";
+    else if (gitDiffSupported) inspectorTab = "diff";
     else if (panels.length > 0) inspectorTab = "plugin";
   } else if (inspectorTab === "plugin" && panels.length === 0) {
     if (todoSupported) inspectorTab = "tasks";
     else if (gitDiffSupported) inspectorTab = "diff";
+    else if (permissionsSupported) inspectorTab = "permissions";
   }
   if (inspectorTab === "plugin") {
     resolveActivePluginPanel();
   }
-  todoDrawerOpen = open && (todoSupported || gitDiffSupported || panels.length > 0);
+  todoDrawerOpen = open && (todoSupported || gitDiffSupported || permissionsSupported || panels.length > 0);
   syncInspectorChrome();
   if (todoDrawerOpen) {
     if (inspectorTab === "tasks") {
@@ -804,6 +1488,8 @@ function setInspectorDrawer(open: boolean, tab?: "tasks" | "diff" | "plugin") {
     } else if (inspectorTab === "diff") {
       renderDiffPanel();
       scheduleDiffRefresh(0);
+    } else if (inspectorTab === "permissions") {
+      renderPermissionsPanel();
     } else {
       renderPluginInspectorPanel();
     }
@@ -811,9 +1497,10 @@ function setInspectorDrawer(open: boolean, tab?: "tasks" | "diff" | "plugin") {
   if (compatible) showTab();
 }
 
-function toggleInspectorTab(tab: "tasks" | "diff" | "plugin") {
+function toggleInspectorTab(tab: "tasks" | "diff" | "permissions" | "plugin") {
   if (tab === "tasks" && !todoSupported) return;
   if (tab === "diff" && !gitDiffSupported) return;
+  if (tab === "permissions" && !permissionsSupported) return;
   if (tab === "plugin" && widgetStore.panelsForPane(focusedPane).length === 0) return;
   if (todoDrawerOpen && inspectorTab === tab) {
     setInspectorDrawer(false);
@@ -1272,7 +1959,7 @@ async function fetchCommitsNow() {
 }
 
 async function submitDiffReview() {
-  if (diffSubmitGuard.inFlight || focusedPane === null || !diffReviewTarget) return;
+  if (isSessionReadOnly() || diffSubmitGuard.inFlight || focusedPane === null || !diffReviewTarget) return;
   const pane = focusedPane;
   const target = diffReviewTarget;
   const promptText = formatDiffReviewPrompt(target, diffReviewDraft);
@@ -1739,7 +2426,9 @@ function renderDiffPanel() {
         reviewBtn.className = "diff-mini-btn";
         reviewBtn.textContent = "Review";
         reviewBtn.title = "Write inline review comment for file";
+        reviewBtn.hidden = isSessionReadOnly();
         reviewBtn.onclick = () => {
+          if (isSessionReadOnly()) return;
           diffSelection = null;
           diffReviewTarget = { kind: "file", path: file.path };
           diffReviewNotice = null;
@@ -1748,7 +2437,8 @@ function renderDiffPanel() {
           document.getElementById("diff-review-input")?.focus();
         };
 
-        fActions.append(copyBtn, reviewBtn);
+        fActions.append(copyBtn);
+        if (!isSessionReadOnly()) fActions.append(reviewBtn);
         fHead.append(toggle, fActions);
         card.append(fHead);
 
@@ -1798,7 +2488,7 @@ function renderDiffPanel() {
                 hBtn.className = "diff-hunk-btn";
                 hBtn.textContent = "Review hunk";
                 hBtn.onclick = () => {
-                  if (line.hunkIndex === null) return;
+                  if (isSessionReadOnly() || line.hunkIndex === null) return;
                   const target = extractHunkTarget(file.path, lines, line.hunkIndex);
                   if (!target) return;
                   diffSelection = null;
@@ -1807,7 +2497,8 @@ function renderDiffPanel() {
                   renderDiffPanel();
                   document.getElementById("diff-review-input")?.focus();
                 };
-                row.append(hText, hBtn);
+                row.append(hText);
+                if (!isSessionReadOnly()) row.append(hBtn);
                 wrap.append(row);
               } else {
                 const isSelected = selLo >= 0 && line.index >= selLo && line.index <= selHi;
@@ -1823,7 +2514,7 @@ function renderDiffPanel() {
                 codeEl.className = "diff-ln-code";
                 codeEl.textContent = line.text;
                 row.append(oldEl, newEl, codeEl);
-                if (isSelectableDiffLine(line)) {
+                if (isSelectableDiffLine(line) && !isSessionReadOnly()) {
                   row.onclick = (e) => {
                     if (e.shiftKey && diffSelection && diffSelection.filePath === file.path) {
                       diffSelection = {
@@ -1867,7 +2558,7 @@ function renderDiffPanel() {
           }
         }
 
-        if (diffReviewTarget && diffReviewTarget.path === file.path) {
+        if (!isSessionReadOnly() && diffReviewTarget && diffReviewTarget.path === file.path) {
           const composer = document.createElement("div");
           composer.className = "diff-composer";
 
@@ -1962,21 +2653,33 @@ function renderDiffPanel() {
 
 /** After a reconnect: the node may serve a newer bundle (the daemon was upgraded). */
 async function newBundle(): Promise<boolean> {
-  try {
-    const html = await (await fetch("/", { cache: "no-store" })).text();
-    const ours = document.querySelector<HTMLScriptElement>("script[type=module]")?.getAttribute("src");
-    return !!ours && !html.includes(ours);
-  } catch {
-    return false;
-  }
+  const ours = document.querySelector<HTMLScriptElement>("script[type=module]")?.getAttribute("src") ?? null;
+  return checkNewBundle(shareBootstrap.isShare, ours);
 }
 
 async function loadPanes() {
+  const epoch = connEpoch;
+  loadingPanesEpoch = epoch;
+  panesReceivedDuringLoad = new Map();
   try {
     const prevInfos = new Map(infos);
     const r = (await conn.request("ListPanes")) as { Panes?: PaneInfo[] };
+    if (connEpoch !== epoch) return;
     infos.clear();
-    for (const p of r.Panes ?? []) infos.set(p.id, p);
+    for (const p of r.Panes ?? []) {
+      infos.set(p.id, p);
+      if (p.size) {
+        paneDaemonSizes.set(p.id, { cols: p.size.cols, rows: p.size.rows });
+      }
+    }
+    for (const [id, p] of panesReceivedDuringLoad) {
+      infos.set(id, p);
+      if (p.size) {
+        paneDaemonSizes.set(id, { cols: p.size.cols, rows: p.size.rows });
+      }
+    }
+    loadingPanesEpoch = null;
+    panesReceivedDuringLoad = new Map();
     for (const pane of [...chatPanes]) {
       const info = infos.get(pane);
       if (!isAgentChatSupported(info, daemonCapabilities)) {
@@ -2014,20 +2717,21 @@ async function loadPanes() {
     renderWorkingAgents();
     renderProgramStatus();
     syncDiffToggle();
+    syncPermissionsToggle();
     if (todoDrawerOpen && inspectorTab === "diff") scheduleDiffRefresh(0);
+    else if (todoDrawerOpen && inspectorTab === "permissions") renderPermissionsPanel();
   } catch {
     // Shown as a closed connection.
+  } finally {
+    if (loadingPanesEpoch === epoch) {
+      loadingPanesEpoch = null;
+      panesReceivedDuringLoad = new Map();
+    }
   }
 }
 
-async function loadLayout() {
-  let next: Tab[] = [];
-  try {
-    const r = (await conn.request("GetLayout")) as { Layout?: string | null };
-    if (r.Layout) next = tabsOf(JSON.parse(r.Layout));
-  } catch {
-    // No saved layout: one tab per pane.
-  }
+function applyLoadedLayout(parsed: RawLayout | null) {
+  let next: Tab[] = parsed ? tabsOf(parsed) : [];
   if (next.length === 0) {
     next = [...infos.values()].map((p) => ({ workspace: "Panes", root: { type: "pane", id: p.id }, focused: p.id }));
   }
@@ -2037,6 +2741,32 @@ async function loadLayout() {
   selected = keep >= 0 ? keep : Math.min(selected, Math.max(tabs.length - 1, 0));
   renderTabs();
   showTab();
+  syncCockpitBar();
+}
+
+async function loadLayout() {
+  if (dividerDragging) return;
+  const epoch = connEpoch;
+  let parsed: RawLayout | null = null;
+  try {
+    if (capLayoutSync) {
+      const r = (await conn.request("GetLayoutVersioned")) as {
+        LayoutVersioned?: { json?: string | null; rev: number };
+      };
+      if (r?.LayoutVersioned) {
+        layoutRev = r.LayoutVersioned.rev;
+        parsed = r.LayoutVersioned.json ? (JSON.parse(r.LayoutVersioned.json) as RawLayout) : null;
+      }
+    } else {
+      const r = (await conn.request("GetLayout")) as { Layout?: string | null };
+      if (r.Layout) parsed = JSON.parse(r.Layout) as RawLayout;
+    }
+  } catch {
+    // No saved layout: one tab per pane.
+  }
+  if (connEpoch !== epoch || !conn.open || !compatible) return;
+  rawLayout = parsed;
+  applyLoadedLayout(parsed);
 }
 
 const STATUS_RANK: Record<string, number> = { NeedsInput: 4, Error: 3, Working: 2, Done: 1, Idle: 0 };
@@ -2103,6 +2833,7 @@ function renderTabs() {
       selected = i;
       renderTabs();
       showTab();
+      syncCockpitBar();
     };
     nav.append(b);
   });
@@ -2232,6 +2963,7 @@ function makeChatEntry(pane: number): { host: HTMLElement; ctrl: ChatPaneControl
       capabilities: () => daemonCapabilities,
     },
     mediaCache: mediaBlobCache,
+    readOnly: () => isSessionReadOnly(),
     onToggleTerminal: () => togglePaneChat(pane),
     onFocusPane: () => focusPane(pane),
   });
@@ -2246,18 +2978,140 @@ function makeChatEntry(pane: number): { host: HTMLElement; ctrl: ChatPaneControl
 
 /** Lays the selected tab out, subscribing its panes and dropping the others' after a grace delay. */
 function showTab() {
+  if (!compatible || !conn.open) return;
   const tab = tabs[selected];
   const rects = new Map<number, Rect>();
   const remote: Rect[] = [];
   const box = panesEl.getBoundingClientRect();
-  if (tab) place(tab.root, { x: 0, y: 0, w: box.width, h: box.height }, rects, remote);
-  panesEl.querySelectorAll(".remote").forEach((e) => e.remove());
+  const zoomed = effectiveZoomedPane(tab, selected);
+  if (tab && zoomed !== null) {
+    rects.set(zoomed, { x: 0, y: 0, w: box.width, h: box.height });
+  } else if (tab) {
+    place(tab.root, { x: 0, y: 0, w: box.width, h: box.height }, rects, remote);
+  }
+  panesEl.querySelectorAll(".remote, .split-divider").forEach((e) => e.remove());
   for (const r of remote) {
     const el = document.createElement("div");
     el.className = "pane remote";
     Object.assign(el.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
     el.textContent = "A pane on another host: open it from that host's page.";
     panesEl.append(el);
+  }
+  if (tab && zoomed === null && !shareState.is_share && shareState.can_edit_layout && compatible) {
+    const dividers = dividersOf(tab.root, { x: 0, y: 0, w: box.width, h: box.height });
+    for (const div of dividers) {
+      const handle = document.createElement("div");
+      handle.className = `split-divider ${div.horizontal ? "horizontal" : "vertical"}`;
+      handle.setAttribute("role", "separator");
+      handle.setAttribute("aria-orientation", div.horizontal ? "vertical" : "horizontal");
+      if (div.horizontal) {
+        Object.assign(handle.style, {
+          left: `${div.dividerPos}px`,
+          top: `${div.rect.y}px`,
+          height: `${div.rect.h}px`,
+        });
+      } else {
+        Object.assign(handle.style, {
+          left: `${div.rect.x}px`,
+          top: `${div.dividerPos}px`,
+          width: `${div.rect.w}px`,
+        });
+      }
+      handle.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0 || shareState.is_share || dividerDragging) return;
+        e.preventDefault();
+        e.stopPropagation();
+        dividerDragging = true;
+        handle.classList.add("dragging");
+        try {
+          handle.setPointerCapture(e.pointerId);
+        } catch {
+          // Synthetic or detached pointers may fail capture; window fallback listeners cover completion.
+        }
+        let latestRatio = div.ratio;
+        let finished = false;
+        const previewAt = (clientX: number, clientY: number) => {
+          const curBox = panesEl.getBoundingClientRect();
+          const lx = clientX - curBox.left;
+          const ly = clientY - curBox.top;
+          latestRatio = dividerRatioFromPointer(div.dir, div.rect, lx, ly);
+          const pos = div.horizontal
+            ? div.rect.x + Math.round(div.rect.w * (div.dir === "left" ? 1 - latestRatio : latestRatio))
+            : div.rect.y + Math.round(div.rect.h * (div.dir === "up" ? 1 - latestRatio : latestRatio));
+          if (div.horizontal) handle.style.left = `${pos}px`;
+          else handle.style.top = `${pos}px`;
+          const base = rawLayout ?? synthesizeLayout([...infos.keys()], focusedPane);
+          const previewLayout = resizeDivider(base, div.anchorPane, div.path, latestRatio);
+          const previewTabs = tabsOf(previewLayout);
+          const previewTab = previewTabs[selected] ?? tab;
+          const pRects = new Map<number, Rect>();
+          place(previewTab.root, { x: 0, y: 0, w: curBox.width, h: curBox.height }, pRects, []);
+          for (const [pId, pr] of pRects) {
+            const pv = views.get(pId);
+            if (pv && !pv.hidden) {
+              Object.assign(pv.el.style, { left: `${pr.x}px`, top: `${pr.y}px`, width: `${pr.w}px`, height: `${pr.h}px` });
+            }
+            const pc = chatControllers.get(pId);
+            if (pc) {
+              Object.assign(pc.host.style, { left: `${pr.x}px`, top: `${pr.y}px`, width: `${pr.w}px`, height: `${pr.h}px` });
+            }
+          }
+        };
+        const finishDrag = (commit: boolean) => {
+          if (finished) return;
+          finished = true;
+          handle.classList.remove("dragging");
+          dividerDragging = false;
+          handle.removeEventListener("pointermove", onMove);
+          handle.removeEventListener("pointerup", onUp);
+          handle.removeEventListener("pointercancel", onCancel);
+          handle.removeEventListener("lostpointercapture", onLostCapture);
+          removeEventListener("pointerup", onWinUp);
+          removeEventListener("pointercancel", onWinCancel);
+          removeEventListener("blur", onWinBlur);
+          try {
+            if (handle.hasPointerCapture?.(e.pointerId)) handle.releasePointerCapture(e.pointerId);
+          } catch {
+            // Capture already released.
+          }
+          if (commit) {
+            const finalRatio = latestRatio;
+            void commitLayout((base) => resizeDivider(base, div.anchorPane, div.path, finalRatio)).catch((err) => {
+              banner(err instanceof Error ? err.message : String(err));
+            });
+          } else if (compatible) {
+            showTab();
+          }
+        };
+        const onMove = (ev: PointerEvent) => {
+          if (ev.pointerId === e.pointerId) previewAt(ev.clientX, ev.clientY);
+        };
+        const onUp = (ev: PointerEvent) => {
+          if (ev.pointerId !== e.pointerId) return;
+          previewAt(ev.clientX, ev.clientY);
+          finishDrag(true);
+        };
+        const onWinUp = (ev: PointerEvent) => {
+          if (ev.pointerId !== e.pointerId) return;
+          previewAt(ev.clientX, ev.clientY);
+          finishDrag(true);
+        };
+        const onCancel = () => finishDrag(false);
+        const onLostCapture = () => finishDrag(false);
+        const onWinCancel = (ev: PointerEvent) => {
+          if (ev.pointerId === e.pointerId) finishDrag(false);
+        };
+        const onWinBlur = () => finishDrag(false);
+        handle.addEventListener("pointermove", onMove);
+        handle.addEventListener("pointerup", onUp);
+        handle.addEventListener("pointercancel", onCancel);
+        handle.addEventListener("lostpointercapture", onLostCapture);
+        addEventListener("pointerup", onWinUp);
+        addEventListener("pointercancel", onWinCancel);
+        addEventListener("blur", onWinBlur);
+      });
+      panesEl.append(handle);
+    }
   }
   for (const [pane, v] of views) {
     if (chatPanes.has(pane)) {
@@ -2284,6 +3138,7 @@ function showTab() {
     }
   }
   const { cw, ch, dpr } = metrics;
+  const ro = isSessionReadOnly();
   for (const [pane, r] of rects) {
     unsubscribeGrace.cancel(pane);
     if (chatPanes.has(pane)) {
@@ -2296,6 +3151,7 @@ function showTab() {
       entry.host.classList.toggle("focused", pane === focusedPane);
       Object.assign(entry.host.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
       syncPaneHeaderBadges(pane, entry.host);
+      syncPanePresence(pane);
       continue;
     }
     const cols = Math.max(2, Math.floor((r.w * dpr) / cw));
@@ -2319,7 +3175,7 @@ function showTab() {
         dirty.add(pane);
         queueFrame();
       }
-      if (v.cols !== cols || v.rows !== rows) {
+      if (!ro && (v.cols !== cols || v.rows !== rows)) {
         conn.with((c) => c.resize(pane, cols, rows, Math.round(cw / dpr), Math.round(ch / dpr)));
       }
     }
@@ -2327,6 +3183,7 @@ function showTab() {
     v.rows = rows;
     syncPaneChatToggle(pane, v.el);
     syncPaneHeaderBadges(pane, v.el);
+    syncPanePresence(pane);
     Object.assign(v.el.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
   }
   const want = tab && rects.has(tab.focused) ? tab.focused : [...rects.keys()][0];
@@ -2336,11 +3193,14 @@ function showTab() {
     syncCopyModeUi(null);
     renderProgramStatus();
     syncDiffToggle();
+    syncPermissionsToggle();
     reconcileActivePluginPanel(false);
     syncInspectorChrome();
     if (todoDrawerOpen && inspectorTab === "diff") renderDiffPanel();
+    else if (todoDrawerOpen && inspectorTab === "permissions") renderPermissionsPanel();
     else if (todoDrawerOpen && inspectorTab === "plugin") renderPluginInspectorPanel();
   }
+  syncCockpitBar();
 }
 
 function focusPane(pane: number) {
@@ -2385,10 +3245,13 @@ function focusPane(pane: number) {
   renderProgramStatus();
   syncTodoToggle();
   syncDiffToggle();
+  syncPermissionsToggle();
+  syncCockpitBar();
   reconcileActivePluginPanel(true);
   syncInspectorChrome();
   if (todoDrawerOpen) {
     if (inspectorTab === "tasks") renderTodoDrawer();
+    else if (inspectorTab === "permissions") renderPermissionsPanel();
     else if (inspectorTab === "plugin") renderPluginInspectorPanel();
     else {
       diffCommitsOpen = false;
@@ -2637,6 +3500,12 @@ function event(ev: Record<string, any> | string) {
     const prevStatus = infos.get(p.id)?.agent?.status;
     const known = infos.has(p.id);
     infos.set(p.id, p);
+    if (loadingPanesEpoch === connEpoch) {
+      panesReceivedDuringLoad.set(p.id, p);
+    }
+    if (p.size) {
+      paneDaemonSizes.set(p.id, { cols: p.size.cols, rows: p.size.rows });
+    }
     diffQueue.onPaneStatusChanged(p.id, prevStatus, p.agent?.status, p, sendAgentPromptToDaemon);
     if (chatPanes.has(p.id) && !isAgentChatSupported(p, daemonCapabilities)) {
       togglePaneChat(p.id);
@@ -2662,6 +3531,8 @@ function event(ev: Record<string, any> | string) {
     }
     if (synced.changed) {
       renderNotices();
+      syncPermissionsToggle();
+      if (todoDrawerOpen && inspectorTab === "permissions") renderPermissionsPanel();
     }
     renderWorkingAgents();
     // A pane new to this page: with no saved layout (no desktop app) it is a tab of its own.
@@ -2688,12 +3559,18 @@ function event(ev: Record<string, any> | string) {
     const nextNotices = withdrawExitedPaneNotices(notices, exitedPane);
     const noticesChanged = noticesRenderSignature(nextNotices) !== noticesRenderSignature(notices);
     notices = nextNotices;
-    if (noticesChanged) renderNotices();
+    if (noticesChanged) {
+      renderNotices();
+      syncPermissionsToggle();
+      if (todoDrawerOpen && inspectorTab === "permissions") renderPermissionsPanel();
+    }
     renderWorkingAgents();
     renderTabs();
     if (exitedPane === focusedPane) renderProgramStatus();
   } else if (ev.PaneClosed) {
     const closedPane = ev.PaneClosed.pane as number;
+    panePresence.delete(closedPane);
+    paneDaemonSizes.delete(closedPane);
     unsubscribeGrace.cancel(closedPane);
     copyStates.delete(closedPane);
     chatPanes.delete(closedPane);
@@ -2723,7 +3600,11 @@ function event(ev: Record<string, any> | string) {
     const nextNotices = notices.filter((x) => x.pane !== closedPane);
     const noticesChanged = noticesRenderSignature(nextNotices) !== noticesRenderSignature(notices);
     notices = nextNotices;
-    if (noticesChanged) renderNotices();
+    if (noticesChanged) {
+      renderNotices();
+      syncPermissionsToggle();
+      if (todoDrawerOpen && inspectorTab === "permissions") renderPermissionsPanel();
+    }
     renderWorkingAgents();
     if (closedPane === focusedPane) {
       renderProgramStatus();
@@ -2754,6 +3635,8 @@ function event(ev: Record<string, any> | string) {
       pending,
     );
     renderNotices();
+    syncPermissionsToggle();
+    if (todoDrawerOpen && inspectorTab === "permissions") renderPermissionsPanel();
     if (document.visibilityState !== "visible" && "Notification" in window && Notification.permission === "granted") {
       new Notification(n.title, { body: n.body, tag: `thurm-${n.pane}` });
     }
@@ -2763,6 +3646,8 @@ function event(ev: Record<string, any> | string) {
     if (noticesRenderSignature(nextNotices) !== noticesRenderSignature(notices)) {
       notices = nextNotices;
       renderNotices();
+      syncPermissionsToggle();
+      if (todoDrawerOpen && inspectorTab === "permissions") renderPermissionsPanel();
     } else {
       notices = nextNotices;
     }
@@ -2771,6 +3656,32 @@ function event(ev: Record<string, any> | string) {
     syncTodoToggle();
     renderTabs();
     renderTodoDrawer();
+  } else if (ev.PanePresence) {
+    const pp = ev.PanePresence as { pane: number; peers: PeerPresence[] };
+    panePresence.set(pp.pane, pp.peers ?? []);
+    syncPanePresence(pp.pane);
+  } else if (ev.ShareControlUpdated) {
+    const upd = ev.ShareControlUpdated as {
+      share_id: string;
+      peer_id: number;
+      interactive: boolean;
+      approved_by_host: boolean;
+    };
+    if (shareState.is_share && shareState.peer_id > 0 && shareState.peer_id === upd.peer_id) {
+      applyShareSessionState({
+        ...shareState,
+        interactive: upd.interactive,
+        control_requested: false,
+      });
+      if (compatible) showTab();
+    }
+  } else if (ev.ShareRevoked) {
+    const rev = ev.ShareRevoked as { share_id?: string; reason?: string };
+    shareTerminalError = true;
+    stopShareCountdown();
+    banner(`Share ended: ${rev.reason || "share revoked"}`);
+    conn.stopReconnect();
+    conn.disconnect();
   } else if (ev.ClipboardStore) {
     // OSC 52 copy, allowed by the host's osc52 setting before it got here.
     void osc52.handleStore(ev.ClipboardStore.text);
@@ -2812,7 +3723,7 @@ function focusNoticePane(pane: number) {
 }
 
 function answerNoticePermission(n: Notice, action: WebPermissionAction, reason?: string) {
-  if (n.permission === null || n.busy) return;
+  if (isSessionReadOnly() || n.permission === null || n.busy) return;
   const built = buildPermissionAnswerRequest({
     pane: n.pane,
     prompt: n.permission,
@@ -2838,6 +3749,8 @@ function answerNoticePermission(n: Notice, action: WebPermissionAction, reason?:
       if (connEpoch !== epoch) return;
       notices = notices.filter((x) => !(x.pane === paneId && x.permission === promptId));
       renderNotices();
+      syncPermissionsToggle();
+      if (todoDrawerOpen && inspectorTab === "permissions") renderPermissionsPanel();
     })
     .catch((err: Error) => {
       if (connEpoch !== epoch) return;
@@ -2850,11 +3763,13 @@ function answerNoticePermission(n: Notice, action: WebPermissionAction, reason?:
         cur.error = err.message;
       }
       renderNotices();
+      syncPermissionsToggle();
+      if (todoDrawerOpen && inspectorTab === "permissions") renderPermissionsPanel();
     });
 }
 
 function interruptWorkingPane(pane: number) {
-  if (interruptBusyPanes.has(pane)) return;
+  if (isSessionReadOnly() || interruptBusyPanes.has(pane)) return;
   const built = buildInterruptRequest(pane, capAgentInterrupt);
   if (!built.ok) {
     interruptErrors.set(pane, built.error);
@@ -2923,7 +3838,8 @@ function renderWorkingAgents() {
     btn.type = "button";
     btn.className = "working-interrupt-btn";
     btn.textContent = interruptBusyPanes.has(p.id) ? "Stopping…" : "Interrupt";
-    btn.disabled = interruptBusyPanes.has(p.id) || p.agent?.status !== "Working";
+    btn.disabled = isSessionReadOnly() || interruptBusyPanes.has(p.id) || p.agent?.status !== "Working";
+    btn.hidden = isSessionReadOnly();
     btn.title = "Interrupt working agent";
     isolateControlEvents(btn);
     btn.onclick = (e) => {
@@ -2965,16 +3881,19 @@ function renderNotices(focusReasonPane?: number) {
     box.append(
       renderNoticeElement(n, {
         capPermissionActions,
+        readOnly: isSessionReadOnly(),
         onFocusPane: focusNoticePane,
         onAnswer: answerNoticePermission,
         onToggleReason: (notice, open) => {
           notice.reasonOpen = open;
           if (!open) notice.error = null;
           renderNotices(open ? notice.pane : undefined);
+          if (todoDrawerOpen && inspectorTab === "permissions") renderPermissionsPanel();
         },
         onValidationError: (notice, error) => {
           notice.error = error;
           renderNotices(notice.reasonOpen ? notice.pane : undefined);
+          if (todoDrawerOpen && inspectorTab === "permissions") renderPermissionsPanel();
         },
       }),
     );
@@ -3000,7 +3919,10 @@ function renderNotices(focusReasonPane?: number) {
   }
 }
 
+let shareTerminalError = false;
+
 async function main() {
+  shareBootstrap = parseShareUrl(location, history);
   panesEl = $("panes");
   const clipToast = $("clipboard-toast");
   const clipCopyBtn = $("clipboard-copy-btn") as HTMLButtonElement;
@@ -3042,6 +3964,7 @@ async function main() {
         entry.host.remove();
         chatControllers.delete(pane);
       }
+      panesEl.querySelectorAll(".remote, .split-divider").forEach((e) => e.remove());
       mediaBlobCache.revokeAll();
       connEpoch++;
       promptHydrations.clearAll();
@@ -3051,8 +3974,35 @@ async function main() {
       capPendingPrompt = false;
       capPermissionActions = false;
       capAgentInterrupt = false;
+      capShare = false;
+      capPresence = false;
+      capLayoutSync = false;
+      capUndoClose = false;
+      capIdempotency = false;
+      permissionsSupported = false;
+      todoSupported = false;
       gitDiffSupported = false;
       gitDiffScopesSupported = false;
+      rawLayout = null;
+      layoutRev = 0;
+      compatible = false;
+      dirty.clear();
+      infos.clear();
+      tabs = [];
+      selected = 0;
+      loadingPanesEpoch = null;
+      panesReceivedDuringLoad = new Map();
+      dividerDragging = false;
+      localZoomByTab.clear();
+      panePresence.clear();
+      paneDaemonSizes.clear();
+      lastPresenceSent = null;
+      shareControlBusy = false;
+      shareControlError = null;
+      stopShareCountdown();
+      shareState = defaultOwnerShareState();
+      syncShareBanner();
+      syncCockpitBar();
       clearTimeout(diffRefreshTimer);
       diffGeneration++;
       diffCommitsGeneration++;
@@ -3084,8 +4034,12 @@ async function main() {
       renderProgramStatus();
       renderTodoDrawer();
       renderDiffPanel();
+      renderPermissionsPanel();
       renderPluginInspectorPanel();
     }
+  }, {
+    ...browserDeps,
+    url: () => buildWebSocketUrl(browserDeps.url(), shareBootstrap.isShare ? shareBootstrap.shareId : null),
   });
   input = new Input(conn, {
     target: () => {
@@ -3095,10 +4049,13 @@ async function main() {
     },
     onActivity: () => {},
     preedit: (text) => showPreedit(text),
+    readOnly: () => isSessionReadOnly(),
     isCopyMode: (pane) => copyStates.has(pane),
     onToggleCopyMode: (pane) => toggleCopyMode(pane),
     onCopyModeResult: (pane, res) => handleCopyModeResult(pane, res),
     onOpenFind: (pane) => openFindBar(pane),
+    onPointerMoveCell: (pane, col, row) => sendPresence(pane, col, row),
+    onPointerLeavePane: (pane) => sendPresence(pane, null, null),
   });
   await Conn.load();
   applyChatFontVars(prefs.size);
@@ -3225,15 +4182,40 @@ async function main() {
 
   $("todo-toggle").onclick = () => toggleInspectorTab("tasks");
   $("diff-toggle").onclick = () => toggleInspectorTab("diff");
+  $("permissions-toggle").onclick = () => toggleInspectorTab("permissions");
   $("inspector-tab-tasks").onclick = () => setInspectorDrawer(true, "tasks");
   $("inspector-tab-diff").onclick = () => setInspectorDrawer(true, "diff");
+  $("inspector-tab-permissions").onclick = () => setInspectorDrawer(true, "permissions");
   $("inspector-close").onclick = () => setInspectorDrawer(false);
+
+  $("btn-new-tab").onclick = () => void cockpitNewTab();
+  $("btn-split-left").onclick = () => void cockpitSplit("left");
+  $("btn-split-right").onclick = () => void cockpitSplit("right");
+  $("btn-split-up").onclick = () => void cockpitSplit("up");
+  $("btn-split-down").onclick = () => void cockpitSplit("down");
+  $("btn-zoom").onclick = () => void cockpitTogglePersistedZoom();
+  $("btn-local-zoom").onclick = () => cockpitToggleLocalZoom();
+  $("btn-close-pane").onclick = () => void cockpitClosePane();
+  $("btn-undo-close").onclick = () => void cockpitUndoClose();
+
+  if (typeof ResizeObserver !== "undefined") {
+    let resizeRaf = false;
+    const ro = new ResizeObserver(() => {
+      if (resizeRaf) return;
+      resizeRaf = true;
+      requestAnimationFrame(() => {
+        resizeRaf = false;
+        if (compatible && !dividerDragging) showTab();
+      });
+    });
+    ro.observe(panesEl);
+  }
   $("disconnect").onclick = () => {
     if (conn.open) {
       conn.disconnect();
       $("disconnect").textContent = "Connect";
-    } else {
-      conn.connect();
+    } else if (!shareTerminalError) {
+      conn.connect({ resetStopped: true });
       $("disconnect").textContent = "Disconnect";
     }
   };
@@ -3255,7 +4237,16 @@ async function main() {
   addEventListener("blur", syncFocus);
   document.addEventListener("visibilitychange", () => {
     syncFocus();
-    if (document.visibilityState === "visible" && !conn.open) conn.connect();
+    if (
+      shouldVisibilityReconnect({
+        visibilityState: document.visibilityState,
+        open: conn.open,
+        stopped: conn.isStopped(),
+        shareTerminalError,
+      })
+    ) {
+      conn.connect();
+    }
   });
   // Ctrl+W (delete a word in a shell) would close the tab.
   addEventListener("beforeunload", (e) => {
@@ -3263,7 +4254,7 @@ async function main() {
   });
   panesEl.addEventListener("pointerdown", (e) => {
     const target = e.target as HTMLElement | null;
-    if (target?.closest("#find-bar, .chat-pane, .pane-chat-pill")) return;
+    if (target?.closest("#find-bar, .chat-pane, .pane-chat-pill, .split-divider")) return;
     input.focus();
   });
   conn.connect();
@@ -3275,6 +4266,13 @@ if (typeof document !== "undefined" && typeof window !== "undefined") {
     text: (pane?: number) => views.get(pane ?? focusedPane ?? -1)?.view.text.join("\n") ?? "",
     focusedPane: () => focusedPane,
     panes: () => [...views.entries()].filter(([, v]) => !v.hidden).map(([id]) => id),
+    tabs: () => tabs.map((t) => ({ ...t })),
+    selectedTab: () => selected,
+    layoutRev: () => layoutRev,
+    zoomedPane: () => effectiveZoomedPane(tabs[selected], selected),
+    shareState: () => ({ ...shareState }),
+    isReadOnly: () => isSessionReadOnly(),
+    presence: (pane?: number) => panePresence.get(pane ?? focusedPane ?? -1) ?? [],
     chatPanes: () => [...chatPanes],
     activeChatPanes: () => [...chatControllers.keys()],
     toggleChat: (pane?: number) => {

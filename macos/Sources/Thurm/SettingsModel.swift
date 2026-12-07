@@ -409,6 +409,8 @@ enum SettingSegmentedCatalog {
         "agents.default_view",
         "updates.channel",
         "terminal.custom_url_schemes",
+        "terminal.command_blocks_gutter",
+        "terminal.command_blocks_sticky_header",
     ]
 
     static func choices(for item: SettingItem) -> [SettingSegmentedChoice]? {

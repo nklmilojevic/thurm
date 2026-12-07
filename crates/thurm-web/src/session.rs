@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use serde_json::json;
 use thurm_proto::{
-    CAP_DEFLATE, CAP_DELTA_ATTACH, CAP_MOBILE, Envelope, Event, KeyAction, MouseButton, MouseEvent,
+    CAP_DEFLATE, CAP_DELTA_ATTACH, CAP_IDEMPOTENCY, CAP_LAYOUT_SYNC, CAP_MOBILE, CAP_PRESENCE,
+    CAP_SHARE, CAP_UNDO_CLOSE, CreatePane, Envelope, Event, KeyAction, MouseButton, MouseEvent,
     MouseKind, PROTOCOL_VERSION, PaneId, PaneSize, Request, Response, ScrollCmd, ServerMessage,
     codec, hello_compatible,
 };
@@ -67,6 +68,13 @@ pub struct Session {
     daemon_pending_prompt: bool,
     daemon_permission_actions: bool,
     daemon_agent_interrupt: bool,
+    daemon_share: bool,
+    daemon_presence: bool,
+    daemon_layout_sync: bool,
+    daemon_undo_close: bool,
+    daemon_idempotency: bool,
+    read_only: bool,
+    share_peer_id: Option<u64>,
     dark: bool,
     engine: EngineConfig,
     last_sent: Instant,
@@ -151,6 +159,13 @@ impl Session {
             daemon_pending_prompt: false,
             daemon_permission_actions: false,
             daemon_agent_interrupt: false,
+            daemon_share: false,
+            daemon_presence: false,
+            daemon_layout_sync: false,
+            daemon_undo_close: false,
+            daemon_idempotency: false,
+            read_only: false,
+            share_peer_id: None,
             dark,
             engine: EngineConfig::from_config(&default_web_config(), dark),
             last_sent: Instant::now(),
@@ -171,6 +186,11 @@ impl Session {
                 thurm_proto::CAP_PENDING_PROMPT.into(),
                 thurm_proto::CAP_EXT.into(),
                 thurm_proto::CAP_WIDGET_ACTIONS.into(),
+                CAP_SHARE.into(),
+                CAP_PRESENCE.into(),
+                CAP_LAYOUT_SYNC.into(),
+                CAP_UNDO_CLOSE.into(),
+                CAP_IDEMPOTENCY.into(),
             ],
         });
         s
@@ -186,6 +206,76 @@ impl Session {
 
     pub fn supports_agent_interrupt(&self) -> bool {
         self.daemon_agent_interrupt
+    }
+
+    pub fn supports_share(&self) -> bool {
+        self.daemon_share
+    }
+
+    pub fn supports_presence(&self) -> bool {
+        self.daemon_presence
+    }
+
+    pub fn supports_layout_sync(&self) -> bool {
+        self.daemon_layout_sync
+    }
+
+    pub fn supports_undo_close(&self) -> bool {
+        self.daemon_undo_close
+    }
+
+    pub fn supports_idempotency(&self) -> bool {
+        self.daemon_idempotency
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn set_read_only(&mut self, read_only: bool) {
+        self.read_only = read_only;
+    }
+
+    pub fn authenticate_share(&mut self, share_id: String, secret: String) -> u64 {
+        self.request(Request::AuthenticateShare { share_id, secret })
+    }
+
+    pub fn share_status(&mut self) -> u64 {
+        self.request(Request::ShareStatus)
+    }
+
+    pub fn request_share_control(&mut self, reason: Option<String>) -> u64 {
+        self.request(Request::RequestShareControl { reason })
+    }
+
+    pub fn update_presence(&mut self, pane: PaneId, col: Option<u16>, row: Option<u16>) -> u64 {
+        self.request(Request::UpdatePresence { pane, col, row })
+    }
+
+    pub fn set_layout_if_match(&mut self, json: String, expected_rev: u64) -> u64 {
+        self.request(Request::SetLayoutIfMatch { json, expected_rev })
+    }
+
+    pub fn create_pane_idempotent(
+        &mut self,
+        pane: CreatePane,
+        idempotency_key: Option<String>,
+    ) -> u64 {
+        self.request(Request::CreatePaneIdempotent {
+            pane,
+            idempotency_key,
+        })
+    }
+
+    pub fn close_pane_undoable(&mut self, pane: PaneId, undoable_for_secs: u32) -> u64 {
+        self.request(Request::ClosePaneUndoable {
+            pane,
+            undoable_for_secs,
+        })
+    }
+
+    pub fn undo_close(&mut self) -> u64 {
+        self.request(Request::UndoClose)
     }
 
     /// Bytes from the WebSocket, in any chunks.
@@ -285,6 +375,15 @@ impl Session {
                     }
                     return;
                 }
+                if let Ok(Response::ShareSession(state)) = &result {
+                    if state.is_share {
+                        self.share_peer_id = Some(state.peer_id);
+                        self.read_only = !state.interactive;
+                    } else {
+                        self.share_peer_id = None;
+                        self.read_only = false;
+                    }
+                }
                 self.events.push(match result {
                     Ok(r) => json!({"kind": "response", "id": id, "ok": r}),
                     Err(e) => json!({"kind": "response", "id": id, "error": e}),
@@ -314,6 +413,11 @@ impl Session {
                 self.daemon_agent_interrupt = capabilities
                     .iter()
                     .any(|c| c == thurm_proto::CAP_AGENT_INTERRUPT);
+                self.daemon_share = capabilities.iter().any(|c| c == CAP_SHARE);
+                self.daemon_presence = capabilities.iter().any(|c| c == CAP_PRESENCE);
+                self.daemon_layout_sync = capabilities.iter().any(|c| c == CAP_LAYOUT_SYNC);
+                self.daemon_undo_close = capabilities.iter().any(|c| c == CAP_UNDO_CLOSE);
+                self.daemon_idempotency = capabilities.iter().any(|c| c == CAP_IDEMPOTENCY);
                 json!({
                     "kind": "hello",
                     "version": version,
@@ -527,6 +631,14 @@ impl Session {
                     self.pending_subscribe_reqs.retain(|_, &mut p| p != *pane);
                     self.retained_pending.remove(pane);
                     self.remove_retained(*pane);
+                } else if let Event::ShareControlUpdated {
+                    peer_id,
+                    interactive,
+                    ..
+                } = &other
+                    && self.share_peer_id == Some(*peer_id)
+                {
+                    self.read_only = !*interactive;
                 }
                 self.events.push(json!({"kind": "event", "event": other}));
             }
@@ -541,7 +653,9 @@ impl Session {
 
     pub fn subscribe(&mut self, pane: PaneId, size: PaneSize) {
         if self.panes.contains_key(&pane) {
-            self.notify(Request::Resize { pane, size });
+            if !self.read_only {
+                self.notify(Request::Resize { pane, size });
+            }
             return;
         }
         if self.daemon_delta_attach
@@ -555,14 +669,18 @@ impl Session {
             self.next_id += 1;
             self.pending_subscribe_reqs.insert(id, pane);
             self.send(id, Request::SubscribeSince { pane, since_seq });
-            self.notify(Request::Resize { pane, size });
+            if !self.read_only {
+                self.notify(Request::Resize { pane, size });
+            }
             return;
         }
         self.pending_subscribe_reqs.retain(|_, &mut p| p != pane);
         self.retained_pending.remove(&pane);
         self.remove_retained(pane);
         self.notify(Request::Subscribe { pane });
-        self.notify(Request::Resize { pane, size });
+        if !self.read_only {
+            self.notify(Request::Resize { pane, size });
+        }
     }
 
     pub fn unsubscribe(&mut self, pane: PaneId) {
@@ -580,6 +698,9 @@ impl Session {
     }
 
     pub fn resize(&mut self, pane: PaneId, size: PaneSize) {
+        if self.read_only {
+            return;
+        }
         self.notify(Request::Resize { pane, size });
     }
 
@@ -728,7 +849,9 @@ impl Session {
             let _ = p.term.focus(focused);
             self.frame_event(pane);
         }
-        self.notify(Request::Focus { pane, focused });
+        if !self.read_only {
+            self.notify(Request::Focus { pane, focused });
+        }
     }
 
     /// A DOM key. Encoded here when the pane has a local copy, as the apps do.
@@ -740,6 +863,9 @@ impl Session {
         mods: u8,
         action: KeyAction,
     ) -> KeyResult {
+        if self.read_only {
+            return KeyResult::Ignored;
+        }
         let Some(ev) = keys::key_event(code, key, mods, action) else {
             return KeyResult::Ignored;
         };
@@ -760,7 +886,7 @@ impl Session {
     /// Text the browser's input produced (IME commits, dead keys, a layout's composed
     /// characters).
     pub fn text(&mut self, pane: PaneId, text: &str) {
-        if text.is_empty() {
+        if self.read_only || text.is_empty() {
             return;
         }
         if let Some(p) = self.panes.get_mut(&pane) {
@@ -778,6 +904,9 @@ impl Session {
     }
 
     pub fn paste(&mut self, pane: PaneId, text: &str) {
+        if self.read_only {
+            return;
+        }
         if let Some(p) = self.panes.get_mut(&pane) {
             p.term.scroll(ScrollCmd::Bottom);
             p.term.clear_selection();
@@ -822,20 +951,26 @@ impl Session {
             col,
             row,
             right_half,
-            mods,
+            mods: if self.read_only {
+                mods | thurm_proto::mods::SHIFT
+            } else {
+                mods
+            },
             clicks: clicks.max(1),
             x,
             y,
         };
         let Some(p) = self.panes.get_mut(&pane) else {
-            self.notify(Request::Mouse { pane, event: ev });
+            if !self.read_only {
+                self.notify(Request::Mouse { pane, event: ev });
+            }
             return;
         };
         let (outcome, bytes) = p.term.mouse(&ev);
         if !matches!(outcome, MouseOutcome::None) {
             self.frame_event(pane);
         }
-        if !bytes.is_empty() {
+        if !bytes.is_empty() && !self.read_only {
             self.notify(Request::Input { pane, data: bytes });
         }
     }
@@ -846,19 +981,26 @@ impl Session {
             return;
         }
         let Some(p) = self.panes.get_mut(&pane) else {
-            self.notify(Request::Wheel {
-                pane,
-                lines,
-                col,
-                row,
-                mods,
-            });
+            if !self.read_only {
+                self.notify(Request::Wheel {
+                    pane,
+                    lines,
+                    col,
+                    row,
+                    mods,
+                });
+            }
             return;
         };
-        let bytes = p.term.wheel(lines, col, row, mods);
+        let effective_mods = if self.read_only {
+            mods | thurm_proto::mods::SHIFT
+        } else {
+            mods
+        };
+        let bytes = p.term.wheel(lines, col, row, effective_mods);
         if bytes.is_empty() {
             self.frame_event(pane);
-        } else {
+        } else if !self.read_only {
             self.notify(Request::Input { pane, data: bytes });
         }
     }
@@ -1024,6 +1166,11 @@ mod tests {
                         thurm_proto::CAP_PENDING_PROMPT.to_owned(),
                         thurm_proto::CAP_EXT.to_owned(),
                         thurm_proto::CAP_WIDGET_ACTIONS.to_owned(),
+                        CAP_SHARE.to_owned(),
+                        CAP_PRESENCE.to_owned(),
+                        CAP_LAYOUT_SYNC.to_owned(),
+                        CAP_UNDO_CLOSE.to_owned(),
+                        CAP_IDEMPOTENCY.to_owned(),
                     ]
                 );
             }
@@ -2380,5 +2527,195 @@ mod tests {
 
         assert_eq!(evs[4]["id"], prompt_id);
         assert_eq!(evs[4]["ok"]["AgentPrompt"], "Submitted");
+    }
+
+    #[test]
+    fn read_only_suppresses_pty_resize_focus_while_preserving_local_selection_search_scroll() {
+        use thurm_proto::{
+            PeerPresence, ShareScope, ShareSessionState,
+        };
+
+        let mut s = Session::new(true);
+        hello_ok(&mut s);
+        assert!(s.supports_share());
+        assert!(s.supports_presence());
+        assert!(s.supports_layout_sync());
+        assert!(s.supports_undo_close());
+        assert!(s.supports_idempotency());
+        sent(&mut s);
+        s.take_events();
+
+        // AuthenticateShare response automatically sets read_only=true and records share_peer_id.
+        let auth_id = s.authenticate_share("AbCdEf0123456789_-abcd".into(), "x".repeat(43));
+        assert!(matches!(
+            &sent(&mut s)[0].request,
+            Request::AuthenticateShare { .. }
+        ));
+        s.receive(&server(&ServerMessage::Response {
+            id: auth_id,
+            result: Ok(Response::ShareSession(ShareSessionState {
+                is_share: true,
+                share_id: Some("AbCdEf0123456789_-abcd".into()),
+                peer_id: 42,
+                scope: Some(ShareScope::Pane(1)),
+                interactive: false,
+                can_edit_layout: false,
+                expires_at_ms: Some(1_800_000_000_000),
+                control_requested: false,
+            })),
+        }))
+        .unwrap();
+        assert!(s.is_read_only());
+        s.take_events();
+
+        // Subscribing in read-only mode sends Subscribe without Resize.
+        s.subscribe(1, size());
+        let out = sent(&mut s);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0].request, Request::Subscribe { pane: 1 }));
+
+        let lines: String = (0..10).map(|i| format!("line{i} hello world\r\n")).collect();
+        attach(&mut s, 1, lines.as_bytes());
+        sent(&mut s);
+        s.take_events();
+
+        // Already-subscribed subscribe(), resize(), focus(), key(), text(), paste() emit zero RPCs.
+        s.subscribe(1, size());
+        s.resize(1, size());
+        s.focus(1, true);
+        assert!(matches!(
+            s.key(1, "KeyA", "a", 0, KeyAction::Press),
+            KeyResult::Ignored
+        ));
+        s.text(1, "abc");
+        s.paste(1, "def");
+        assert!(sent(&mut s).is_empty());
+
+        // Unattached key/text/paste/mouse/wheel/resize/focus also emit zero RPCs when read_only.
+        s.resize(99, size());
+        s.focus(99, true);
+        assert!(matches!(
+            s.key(99, "KeyA", "a", 0, KeyAction::Press),
+            KeyResult::Ignored
+        ));
+        s.text(99, "abc");
+        s.paste(99, "def");
+        s.mouse(99, 0, 0, 0, 1, 0, 0, false, 0, 0);
+        s.wheel(99, 1, 0, 0, 0);
+        assert!(sent(&mut s).is_empty());
+
+        // Local selection still works even when the terminal program enabled mouse reporting.
+        s.receive(&server(&ServerMessage::Event(Event::Output {
+            pane: 1,
+            data: b"\x1b[?1000h".to_vec(),
+        })))
+        .unwrap();
+        s.mouse(1, 0, 0, 0, 2, 7, 2, false, 60, 40);
+        s.mouse(1, 1, 0, 0, 2, 7, 2, false, 60, 40);
+        assert!(sent(&mut s).is_empty());
+        assert_eq!(s.selection_text(1), "hello");
+
+        // Local wheel scroll still works without emitting Input/Wheel even when mouse mode or alt-screen is on.
+        s.wheel(1, 3, 0, 0, 0);
+        assert!(sent(&mut s).is_empty());
+        s.receive(&server(&ServerMessage::Event(Event::Output {
+            pane: 1,
+            data: b"\x1b[?1049h".to_vec(),
+        })))
+        .unwrap();
+        s.wheel(1, 1, 0, 0, 0);
+        assert!(sent(&mut s).is_empty());
+
+        // Local search still works without emitting Request::Search.
+        let search_id = s.request(Request::Search {
+            pane: 1,
+            query: Some("hello".into()),
+            direction: thurm_proto::SearchDirection::Backward,
+        });
+        assert!(sent(&mut s).is_empty());
+        let search_evs = s.take_events();
+        assert!(
+            search_evs
+                .iter()
+                .any(|e| e["kind"] == "response" && e["id"] == search_id)
+        );
+
+        // ShareControlUpdated for our peer_id unlocks interactive mode automatically.
+        s.receive(&server(&ServerMessage::Event(
+            Event::ShareControlUpdated {
+                share_id: "AbCdEf0123456789_-abcd".into(),
+                peer_id: 42,
+                interactive: true,
+                approved_by_host: true,
+            },
+        )))
+        .unwrap();
+        assert!(!s.is_read_only());
+        assert!(matches!(
+            s.key(1, "KeyA", "a", 0, KeyAction::Press),
+            KeyResult::Sent
+        ));
+        assert!(matches!(
+            &sent(&mut s)[0].request,
+            Request::Input { pane: 1, .. }
+        ));
+
+        // Presence and share/layout/undo convenience methods round-trip cleanly.
+        let _ = s.share_status();
+        let _ = s.request_share_control(Some("help".into()));
+        let _ = s.update_presence(1, Some(4), Some(2));
+        let _ = s.set_layout_if_match("{}".into(), 3);
+        let _ = s.create_pane_idempotent(CreatePane::default(), Some("k1".into()));
+        let _ = s.close_pane_undoable(1, 300);
+        let _ = s.undo_close();
+        let out = sent(&mut s);
+        assert_eq!(out.len(), 7);
+        assert!(matches!(out[0].request, Request::ShareStatus));
+        assert!(matches!(
+            out[1].request,
+            Request::RequestShareControl { .. }
+        ));
+        assert!(matches!(
+            out[2].request,
+            Request::UpdatePresence {
+                pane: 1,
+                col: Some(4),
+                row: Some(2)
+            }
+        ));
+        assert!(matches!(
+            out[3].request,
+            Request::SetLayoutIfMatch { expected_rev: 3, .. }
+        ));
+        assert!(matches!(
+            out[4].request,
+            Request::CreatePaneIdempotent { .. }
+        ));
+        assert!(matches!(
+            out[5].request,
+            Request::ClosePaneUndoable {
+                pane: 1,
+                undoable_for_secs: 300
+            }
+        ));
+        assert!(matches!(out[6].request, Request::UndoClose));
+
+        s.receive(&server(&ServerMessage::Event(Event::PanePresence {
+            pane: 1,
+            peers: vec![PeerPresence {
+                peer_id: 9,
+                label: "alice".into(),
+                color_index: 2,
+                interactive: false,
+                is_share: true,
+                col: Some(3),
+                row: Some(1),
+            }],
+        })))
+        .unwrap();
+        let evs = s.take_events();
+        assert!(evs.iter().any(|e| {
+            e["kind"] == "event" && e["event"]["PanePresence"]["peers"][0]["label"] == "alice"
+        }));
     }
 }

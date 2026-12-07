@@ -54,8 +54,9 @@ use migrate::migrate_config;
 pub use migrate::{DEFAULT_CONFIG_TOML, ensure_default_config};
 pub use notifications::{NoticeState, NotificationConfig, StateNotice};
 pub use paths::{
-    config_dir, config_path, daemon_id, expand_home, mark_remote_added, plugins_dir, remote_added,
-    remote_added_path, remote_dir, remote_socket_path, remote_state_path, resume_key_dir,
+    command_with_user_path, config_dir, config_path, configure_command_path, daemon_id,
+    expand_home, mark_remote_added, plugins_dir, remote_added, remote_added_path, remote_dir,
+    remote_socket_path, remote_state_path, resolved_git, resolved_path_env, resume_key_dir,
     state_dir, take_remote_added, themes_dir, which,
 };
 pub use overlay::save_agent_policy;
@@ -83,12 +84,13 @@ pub use resume::{
 };
 pub use schema::{
     AI_PROVIDERS, AgentDefaultView, AgentsConfig, AiConfig, AiProvider, AnimationSpeed,
-    AppIconVisibility, ColorConfig, CommandConfig, ConfigError, CursorConfig, CursorShader,
-    CursorStyle, CustomUrlSchemesMode, EventHook, FontConfig, HookEvent, OptionAsAlt, Osc52Mode,
-    PaddingExtend, PaneHeadersMode, PluginsConfig, ProgramsConfig, PushConfig,
-    QuickTerminalConfig, QuickTerminalPosition, QuickTerminalScreen, QuitBehavior, SecurityConfig,
-    SessionConfig, SshAgent, TabStyle, TailscaleConfig, TerminalAnchor, TerminalConfig,
-    ToolbarVisibility, UpdateChannel, UpdatesConfig, WindowConfig, WindowMaterial,
+    AppIconVisibility, ColorConfig, CommandBlockGutter, CommandBlockStickyHeader, CommandConfig,
+    ConfigError, CursorConfig, CursorShader, CursorStyle, CustomUrlSchemesMode, EventHook,
+    FontConfig, HookEvent, OptionAsAlt, Osc52Mode, PaddingExtend, PaneHeadersMode, PluginsConfig,
+    ProgramsConfig, PushConfig, QuickTerminalConfig, QuickTerminalPosition, QuickTerminalScreen,
+    QuitBehavior, SecurityConfig, SessionConfig, SshAgent, TabStyle, TailscaleConfig,
+    TerminalAnchor, TerminalConfig, ToolbarVisibility, UpdateChannel, UpdatesConfig, WindowConfig,
+    WindowMaterial,
 };
 pub use socket::TAILNET_DIAL_SOCKET;
 #[cfg(unix)]

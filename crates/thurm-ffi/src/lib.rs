@@ -3664,6 +3664,8 @@ struct RequestCaps {
     tailnet_discover: bool,
     host_book_sync: bool,
     replay: bool,
+    share: bool,
+    presence: bool,
 }
 
 impl RequestCaps {
@@ -3683,6 +3685,8 @@ impl RequestCaps {
             tailnet_discover: client.has_capability(thurm_proto::CAP_TAILNET_DISCOVER),
             host_book_sync: client.has_capability(thurm_proto::CAP_HOST_BOOK_SYNC),
             replay: client.has_capability(thurm_proto::CAP_REPLAY),
+            share: client.has_capability(thurm_proto::CAP_SHARE),
+            presence: client.has_capability(thurm_proto::CAP_PRESENCE),
         }
     }
 }
@@ -3946,6 +3950,86 @@ fn parse_request_str(json: &str, caps: RequestCaps) -> Result<Request, String> {
                 Ok(Request::ExportReplay { pane })
             } else {
                 Err("this daemon does not support session replay export".into())
+            }
+        }
+        Request::CreateShare {
+            scope,
+            mode,
+            ttl_secs,
+            label,
+        } => {
+            if !caps.share {
+                return Err("this daemon does not support pane sharing".into());
+            }
+            let ttl_secs =
+                thurm_proto::validate_share_ttl(ttl_secs).map_err(|e| format!("bad request: {e}"))?;
+            let label = label
+                .as_deref()
+                .map(thurm_proto::validate_share_label)
+                .transpose()
+                .map_err(|e| format!("bad request: {e}"))?;
+            Ok(Request::CreateShare {
+                scope,
+                mode,
+                ttl_secs,
+                label,
+            })
+        }
+        Request::ListShares => {
+            if caps.share {
+                Ok(Request::ListShares)
+            } else {
+                Err("this daemon does not support pane sharing".into())
+            }
+        }
+        Request::RevokeShare { share_id } => {
+            if !caps.share {
+                return Err("this daemon does not support pane sharing".into());
+            }
+            if let Some(ref id) = share_id {
+                thurm_proto::validate_share_id(id).map_err(|e| format!("bad request: {e}"))?;
+            }
+            Ok(Request::RevokeShare { share_id })
+        }
+        Request::AuthenticateShare { share_id, secret } => {
+            if !caps.share {
+                return Err("this daemon does not support pane sharing".into());
+            }
+            thurm_proto::validate_share_id(&share_id).map_err(|e| format!("bad request: {e}"))?;
+            thurm_proto::validate_share_secret(&secret)
+                .map_err(|e| format!("bad request: {e}"))?;
+            Ok(Request::AuthenticateShare { share_id, secret })
+        }
+        Request::RequestShareControl { reason } => {
+            if !caps.share {
+                return Err("this daemon does not support pane sharing".into());
+            }
+            let reason = reason
+                .as_deref()
+                .map(thurm_proto::validate_control_reason)
+                .transpose()
+                .map_err(|e| format!("bad request: {e}"))?;
+            Ok(Request::RequestShareControl { reason })
+        }
+        Request::AnswerShareControl { request_id, allow } => {
+            if caps.share {
+                Ok(Request::AnswerShareControl { request_id, allow })
+            } else {
+                Err("this daemon does not support pane sharing".into())
+            }
+        }
+        Request::ShareStatus => {
+            if caps.share {
+                Ok(Request::ShareStatus)
+            } else {
+                Err("this daemon does not support pane sharing".into())
+            }
+        }
+        Request::UpdatePresence { pane, col, row } => {
+            if caps.presence {
+                Ok(Request::UpdatePresence { pane, col, row })
+            } else {
+                Err("this daemon does not support presence cursors".into())
             }
         }
         other => Ok(other),
@@ -7010,6 +7094,8 @@ mod tests {
             tailnet_discover: true,
             host_book_sync: true,
             replay: true,
+            share: true,
+            presence: true,
         };
         let caps_none = RequestCaps::default();
         assert!(matches!(
@@ -12666,6 +12752,8 @@ mod tests {
             tailnet_discover: true,
             host_book_sync: true,
             replay: true,
+            share: true,
+            presence: true,
         };
         let caps_none = RequestCaps::default();
 
@@ -13089,6 +13177,8 @@ mod tests {
             tailnet_discover: true,
             host_book_sync: true,
             replay: true,
+            share: true,
+            presence: true,
         };
         let caps_legacy_diff = RequestCaps {
             git_diff_scopes: false,
@@ -13883,6 +13973,8 @@ command_glob = "sudo *"
             tailnet_discover: true,
             host_book_sync: true,
             replay: true,
+            share: true,
+            presence: true,
         };
         let caps_none = RequestCaps::default();
 
@@ -14405,6 +14497,283 @@ command_glob = "sudo *"
         assert_eq!(resp["ReplayCast"]["pane"], 7);
         assert_eq!(resp["ReplayCast"]["truncated"], true);
         assert!(resp["ReplayCast"]["cast"].as_str().unwrap().contains("\"version\":2"));
+
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn share_and_presence_request_caps_validation_and_event_serialization() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{
+            Envelope, ServerMessage, ShareControlRequest, ShareInfo, ShareMode, ShareScope,
+            ShareSessionState, codec,
+        };
+
+        let share_id = "AbCdEf0123456789_-abcd";
+        let secret = "0123456789abcdefghijklmnopqrstuvwxyz_-ABCDE";
+
+        let caps_all = RequestCaps {
+            share: true,
+            presence: true,
+            ..RequestCaps::default()
+        };
+        let caps_none = RequestCaps::default();
+        let share_only = RequestCaps {
+            share: true,
+            ..RequestCaps::default()
+        };
+        let presence_only = RequestCaps {
+            presence: true,
+            ..RequestCaps::default()
+        };
+
+        let create_json = r#"{"CreateShare":{"scope":{"pane":7},"mode":"read_only","ttl_secs":1800,"label":"  pair  "}}"#;
+        let list_json = r#""ListShares""#;
+        let revoke_json = format!(r#"{{"RevokeShare":{{"share_id":"{share_id}"}}}}"#);
+        let auth_json = format!(
+            r#"{{"AuthenticateShare":{{"share_id":"{share_id}","secret":"{secret}"}}}}"#
+        );
+        let req_ctrl_json = r#"{"RequestShareControl":{"reason":"  need to\nrun tests  "}}"#;
+        let ans_ctrl_json = r#"{"AnswerShareControl":{"request_id":42,"allow":true}}"#;
+        let status_json = r#""ShareStatus""#;
+        let presence_json = r#"{"UpdatePresence":{"pane":7,"col":12,"row":4}}"#;
+
+        for j in [
+            create_json,
+            list_json,
+            revoke_json.as_str(),
+            auth_json.as_str(),
+            req_ctrl_json,
+            ans_ctrl_json,
+            status_json,
+            presence_json,
+        ] {
+            assert!(
+                parse_request_str(j, caps_none).is_err(),
+                "expected capability refusal for {j}"
+            );
+        }
+
+        // Cross-gating between share and presence capabilities.
+        assert!(parse_request_str(presence_json, share_only).is_err());
+        assert!(parse_request_str(list_json, presence_only).is_err());
+        assert!(matches!(
+            parse_request_str(presence_json, presence_only),
+            Ok(Request::UpdatePresence {
+                pane: 7,
+                col: Some(12),
+                row: Some(4)
+            })
+        ));
+
+        // Validation & normalization when CAP_SHARE is present.
+        assert!(matches!(
+            parse_request_str(create_json, caps_all),
+            Ok(Request::CreateShare {
+                scope: ShareScope::Pane(7),
+                mode: ShareMode::ReadOnly,
+                ttl_secs: 1800,
+                label: Some(ref lbl),
+            }) if lbl == "pair"
+        ));
+        assert!(matches!(
+            parse_request_str(list_json, caps_all),
+            Ok(Request::ListShares)
+        ));
+        assert!(matches!(
+            parse_request_str(&revoke_json, caps_all),
+            Ok(Request::RevokeShare { share_id: Some(ref id) }) if id == share_id
+        ));
+        assert!(matches!(
+            parse_request_str(r#"{"RevokeShare":{}}"#, caps_all),
+            Ok(Request::RevokeShare { share_id: None })
+        ));
+        assert!(matches!(
+            parse_request_str(&auth_json, caps_all),
+            Ok(Request::AuthenticateShare { share_id: ref id, secret: ref s })
+                if id == share_id && s == secret
+        ));
+        assert!(matches!(
+            parse_request_str(req_ctrl_json, caps_all),
+            Ok(Request::RequestShareControl { reason: Some(ref r) })
+                if r == "need to run tests"
+        ));
+        assert!(matches!(
+            parse_request_str(ans_ctrl_json, caps_all),
+            Ok(Request::AnswerShareControl {
+                request_id: 42,
+                allow: true
+            })
+        ));
+        assert!(matches!(
+            parse_request_str(status_json, caps_all),
+            Ok(Request::ShareStatus)
+        ));
+
+        // Reject invalid TTL, labels, reasons, share IDs, and secrets.
+        for bad in [
+            r#"{"CreateShare":{"scope":{"pane":7},"mode":"read_only","ttl_secs":0}}"#,
+            r#"{"CreateShare":{"scope":{"pane":7},"mode":"read_only","ttl_secs":9}}"#,
+            r#"{"CreateShare":{"scope":{"pane":7},"mode":"read_only","ttl_secs":86401}}"#,
+            r#"{"CreateShare":{"scope":{"pane":7},"mode":"read_only","ttl_secs":60,"label":"   "}}"#,
+            r#"{"CreateShare":{"scope":{"pane":7},"mode":"read_only","ttl_secs":60,"label":"bad\nlabel"}}"#,
+            &format!(
+                r#"{{"CreateShare":{{"scope":{{"pane":7}},"mode":"read_only","ttl_secs":60,"label":"{}"}}}}"#,
+                "x".repeat(129)
+            ),
+            r#"{"RevokeShare":{"share_id":"too-short"}}"#,
+            r#"{"AuthenticateShare":{"share_id":"too-short","secret":"too-short"}}"#,
+            &format!(
+                r#"{{"AuthenticateShare":{{"share_id":"{share_id}","secret":"bad"}}}}"#
+            ),
+            r#"{"RequestShareControl":{"reason":"   "}}"#,
+            r#"{"RequestShareControl":{"reason":"bad\u001b[31m"}}"#,
+            &format!(
+                r#"{{"RequestShareControl":{{"reason":"{}"}}}}"#,
+                "r".repeat(161)
+            ),
+        ] {
+            assert!(
+                parse_request_str(bad, caps_all).is_err(),
+                "expected validation error for {bad}"
+            );
+        }
+
+        // RequestCaps::from_client + ShareControlRequested event dispatch over live stream.
+        let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+        let events = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let events_ctx = events.clone();
+
+        extern "C" fn collect_share_event(ctx: *mut c_void, json: *const c_char) {
+            let events = unsafe { &*(ctx as *const Mutex<Vec<serde_json::Value>>) };
+            let s = unsafe { CStr::from_ptr(json) }.to_str().unwrap();
+            events.lock().push(serde_json::from_str(s).unwrap());
+        }
+
+        let share_id_srv = share_id.to_owned();
+        let server = std::thread::spawn(move || {
+            let share_info = ShareInfo {
+                id: share_id_srv.clone(),
+                scope: ShareScope::Pane(7),
+                mode: ShareMode::ReadOnly,
+                label: Some("pair".into()),
+                created_at_ms: 1_700_000_000_000,
+                expires_at_ms: 1_700_001_800_000,
+                peer_count: 1,
+                pending_control_requests: vec![],
+            };
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_stream) {
+                match env.request {
+                    Request::Hello { .. } => {
+                        let _ = codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::Hello {
+                                    version: thurm_proto::PROTOCOL_VERSION,
+                                    daemon_pid: 1,
+                                    restored: false,
+                                    build: "test".into(),
+                                    capabilities: vec![
+                                        thurm_proto::CAP_ACTIVE_SIZE.to_owned(),
+                                        thurm_proto::CAP_SHARE.to_owned(),
+                                        thurm_proto::CAP_PRESENCE.to_owned(),
+                                    ],
+                                }),
+                            },
+                        );
+                        let _ = codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Event(Event::ShareControlRequested(
+                                ShareControlRequest {
+                                    request_id: 99,
+                                    share_id: share_id_srv.clone(),
+                                    peer_id: 5,
+                                    peer_display: "guest@example.com".into(),
+                                    peer_node: Some("laptop".into()),
+                                    reason: Some("let me type".into()),
+                                    scope: ShareScope::Pane(7),
+                                    requested_at_ms: 1_700_000_000_500,
+                                },
+                            )),
+                        );
+                    }
+                    Request::ListShares => {
+                        let _ = codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::Shares(vec![share_info.clone()])),
+                            },
+                        );
+                    }
+                    Request::ShareStatus => {
+                        let _ = codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::ShareSession(ShareSessionState {
+                                    is_share: false,
+                                    share_id: None,
+                                    peer_id: 1,
+                                    scope: None,
+                                    interactive: true,
+                                    can_edit_layout: true,
+                                    expires_at_ms: None,
+                                    control_requested: false,
+                                })),
+                            },
+                        );
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let client = new_connection(
+            Some(collect_share_event),
+            None,
+            Arc::as_ptr(&events_ctx) as *mut c_void,
+            |on_ev, on_disc| {
+                let cl = Client::from_stream(c_stream, "ffi-share", false, &[], on_ev, on_disc)
+                    .map_err(|e| e.to_string())?;
+                Ok((cl, None))
+            },
+        )
+        .unwrap();
+
+        let caps = unsafe { RequestCaps::from_client(&(*client).client) };
+        assert!(caps.share);
+        assert!(caps.presence);
+        assert!(unsafe { thurm_has_capability(client, c"share".as_ptr()) });
+        assert!(unsafe { thurm_has_capability(client, c"presence".as_ptr()) });
+
+        let ptr = unsafe { thurm_request(client, c"\"ListShares\"".as_ptr()) };
+        assert!(!ptr.is_null());
+        let resp_str = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+        unsafe { thurm_string_free(ptr) };
+        let resp: serde_json::Value = serde_json::from_str(&resp_str).unwrap();
+        assert_eq!(resp["Shares"][0]["id"], share_id);
+
+        for _ in 0..50 {
+            if events
+                .lock()
+                .iter()
+                .any(|v| v.get("ShareControlRequested").is_some())
+            {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let received = events.lock().clone();
+        assert!(
+            received
+                .iter()
+                .any(|v| v["ShareControlRequested"]["request_id"] == 99
+                    && v["ShareControlRequested"]["share_id"] == share_id),
+            "expected Event::ShareControlRequested JSON, got {received:?}"
+        );
 
         unsafe { thurm_disconnect(client) };
         server.join().unwrap();

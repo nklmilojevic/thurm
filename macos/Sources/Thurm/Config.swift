@@ -307,6 +307,9 @@ final class AppConfig {
     var selectionCornerRadius: Float = 3.0
     var copyPulse = true
     var terminalAnchor: TerminalAnchorMode = .top
+    var commandBlocksGutter: CommandBlockGutterMode = .quiet
+    var commandBlocksStickyHeader: CommandBlockStickyHeaderMode = .scrollback
+    var commandBlocksBadges = true
     var customURLSchemes: CustomURLSchemesPolicy = .ask
     var trustedURLSchemes: [String] = []
 
@@ -565,6 +568,13 @@ final class AppConfig {
             if let anchor = jsonString(term["terminal_anchor"]).flatMap(TerminalAnchorMode.init(rawValue:)) {
                 terminalAnchor = anchor
             }
+            if let gutter = jsonString(term["command_blocks_gutter"]).flatMap(CommandBlockGutterMode.init(rawValue:)) {
+                commandBlocksGutter = gutter
+            }
+            if let sticky = jsonString(term["command_blocks_sticky_header"]).flatMap(CommandBlockStickyHeaderMode.init(rawValue:)) {
+                commandBlocksStickyHeader = sticky
+            }
+            commandBlocksBadges = jsonBool(term["command_blocks_badges"]) ?? commandBlocksBadges
             if let policy = jsonString(term["custom_url_schemes"]).flatMap(CustomURLSchemesPolicy.init(rawValue:)) {
                 customURLSchemes = policy
             }

@@ -175,6 +175,19 @@ impl<'de> Deserialize<'de> for HttpsState {
     }
 }
 
+/// Ingress preamble written by `thurm-tailnet` before the first frame on `thurmd.sock`.
+///
+/// Wraps [`Principal`] via `#[serde(flatten)]` so [`Principal`]'s postcard wire layout stays
+/// unchanged while allowing tailnet share gateways to carry an optional `share_id`.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct IngressPreamble {
+    #[serde(flatten)]
+    pub principal: Principal,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share_id: Option<String>,
+}
+
 /// Starts a connection on the daemon's socket for a tailnet caller: [`INGRESS_MAGIC`], the
 /// JSON length, then `principal` as JSON. The daemon reads it before the first frame.
 pub fn write_ingress<W: Write>(w: &mut W, principal: &Principal) -> io::Result<()> {
@@ -191,12 +204,32 @@ pub fn write_ingress<W: Write>(w: &mut W, principal: &Principal) -> io::Result<(
     w.flush()
 }
 
+/// Starts a connection on the daemon's socket for a tailnet caller with an optional share id:
+/// [`INGRESS_MAGIC`], the JSON length, then `preamble` as JSON.
+pub fn write_ingress_with_share<W: Write>(
+    w: &mut W,
+    preamble: &IngressPreamble,
+) -> io::Result<()> {
+    let json = serde_json::to_vec(preamble)?;
+    if json.len() > MAX_INGRESS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ingress preamble too large",
+        ));
+    }
+    w.write_all(&INGRESS_MAGIC.to_le_bytes())?;
+    w.write_all(&(json.len() as u32).to_le_bytes())?;
+    w.write_all(&json)?;
+    w.flush()
+}
+
 /// Reads the rest of an ingress preamble whose [`INGRESS_MAGIC`] was already read, returning
-/// both the sanitized [`Principal`] and whether the helper's admission policy verified the caller
-/// as the tailnet owner (`is_owner`).
+/// both the sanitized [`IngressPreamble`] (`principal` + optional `share_id`) and whether the
+/// helper's admission policy verified the caller as the tailnet owner (`is_owner`).
 ///
-/// Older helpers omitting `is_owner` fail closed to `false`.
-pub fn read_ingress_with_owner<R: Read>(r: &mut R) -> io::Result<(Principal, bool)> {
+/// Older helpers omitting `is_owner` fail closed to `false`. Connections carrying a `share_id`
+/// also fail closed on `is_owner` (`false`) so share sessions never claim owner privileges.
+pub fn read_ingress_with_share<R: Read>(r: &mut R) -> io::Result<(IngressPreamble, bool)> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len) as usize;
@@ -213,13 +246,32 @@ pub fn read_ingress_with_owner<R: Read>(r: &mut R) -> io::Result<(Principal, boo
         #[serde(flatten)]
         principal: Principal,
         #[serde(default)]
+        share_id: Option<String>,
+        #[serde(default)]
         is_owner: Option<bool>,
     }
     let mut env: IngressEnvelope = serde_json::from_slice(&buf)?;
     // Only tailnet callers come in this way; a preamble can't claim a local peer's uid.
     env.principal.kind = PrincipalKind::Tailscale;
     env.principal.uid = None;
-    Ok((env.principal, env.is_owner.unwrap_or(false)))
+    let share_id = env.share_id.filter(|s| !s.is_empty());
+    let is_owner = env.is_owner.unwrap_or(false) && share_id.is_none();
+    Ok((
+        IngressPreamble {
+            principal: env.principal,
+            share_id,
+        },
+        is_owner,
+    ))
+}
+
+/// Reads the rest of an ingress preamble whose [`INGRESS_MAGIC`] was already read, returning
+/// both the sanitized [`Principal`] and whether the helper's admission policy verified the caller
+/// as the tailnet owner (`is_owner`).
+///
+/// Older helpers omitting `is_owner` fail closed to `false`.
+pub fn read_ingress_with_owner<R: Read>(r: &mut R) -> io::Result<(Principal, bool)> {
+    read_ingress_with_share(r).map(|(preamble, is_owner)| (preamble.principal, is_owner))
 }
 
 /// Reads the rest of an ingress preamble whose [`INGRESS_MAGIC`] was already read.
@@ -332,6 +384,51 @@ mod tests {
         let (p_legacy, is_owner_legacy) = read_ingress_with_owner(&mut &omitted[..]).unwrap();
         assert!(!is_owner_legacy);
         assert_eq!(p_legacy.display, "legacy@example.com");
+    }
+
+    #[test]
+    fn ingress_with_share_roundtrips_and_suppresses_owner_on_share() {
+        let p = Principal {
+            kind: PrincipalKind::Tailscale,
+            display: "guest@example.com".into(),
+            user_id: Some(99),
+            login_name: Some("guest@example.com".into()),
+            node: Some("laptop".into()),
+            via: Some("node".into()),
+            ..Default::default()
+        };
+        let preamble = IngressPreamble {
+            principal: p.clone(),
+            share_id: Some("AbCdEf0123456789_-abcd".into()),
+        };
+        let mut buf = Vec::new();
+        write_ingress_with_share(&mut buf, &preamble).unwrap();
+        let magic = u32::from_le_bytes(buf[..4].try_into().unwrap());
+        assert_eq!(magic, INGRESS_MAGIC);
+        let (decoded, is_owner) = read_ingress_with_share(&mut &buf[4..]).unwrap();
+        assert_eq!(decoded, preamble);
+        assert!(!is_owner);
+
+        // Even if is_owner: true and kind: peer are sent alongside share_id, share fails closed.
+        let spoof = br#"{"kind":"peer","uid":0,"display":"owner@example.com","is_owner":true,"share_id":"AbCdEf0123456789_-abcd","via":"node"}"#;
+        let mut frame = (spoof.len() as u32).to_le_bytes().to_vec();
+        frame.extend_from_slice(spoof);
+        let (decoded_spoof, is_owner_spoof) = read_ingress_with_share(&mut &frame[..]).unwrap();
+        assert!(!is_owner_spoof);
+        assert_eq!(decoded_spoof.principal.kind, PrincipalKind::Tailscale);
+        assert_eq!(decoded_spoof.principal.uid, None);
+        assert_eq!(
+            decoded_spoof.share_id.as_deref(),
+            Some("AbCdEf0123456789_-abcd")
+        );
+
+        // Without share_id, is_owner: true is preserved.
+        let owner_no_share = br#"{"kind":"tailscale","display":"owner@example.com","is_owner":true,"via":"node"}"#;
+        let mut owner_frame = (owner_no_share.len() as u32).to_le_bytes().to_vec();
+        owner_frame.extend_from_slice(owner_no_share);
+        let (decoded_owner, is_owner_ok) = read_ingress_with_share(&mut &owner_frame[..]).unwrap();
+        assert!(is_owner_ok);
+        assert_eq!(decoded_owner.share_id, None);
     }
 
     #[test]

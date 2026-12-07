@@ -468,7 +468,7 @@ fn find(name: &str) -> Result<thurm_config::plugins::FoundPlugin, Box<dyn std::e
 }
 
 fn git(args: &[&str]) -> Result<(), Box<dyn std::error::Error>> {
-    let status = std::process::Command::new("git")
+    let status = thurm_config::command_with_user_path("git")
         .args(args)
         .status()
         .map_err(|e| format!("cannot run git: {e}"))?;

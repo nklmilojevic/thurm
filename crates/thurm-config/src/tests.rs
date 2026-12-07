@@ -2588,3 +2588,179 @@ fn ai_providers_ssrf_and_secret_redaction() {
         assert_eq!(mode, 0o600);
     }
 }
+
+#[test]
+fn command_blocks_settings_default_validate_and_roundtrip() {
+    let def = Config::default();
+    assert_eq!(
+        def.terminal.command_blocks_gutter,
+        CommandBlockGutter::Quiet
+    );
+    assert_eq!(
+        def.terminal.command_blocks_sticky_header,
+        CommandBlockStickyHeader::Scrollback
+    );
+    assert!(def.terminal.command_blocks_badges);
+
+    let shipped = Config::parse_strict(DEFAULT_CONFIG_TOML).unwrap();
+    assert_eq!(
+        Config {
+            config_version: 0,
+            ..shipped
+        },
+        def
+    );
+
+    let example = Config::parse_strict(include_str!("../../../config.example.toml")).unwrap();
+    assert_eq!(
+        Config {
+            config_version: 0,
+            ..example
+        },
+        def
+    );
+
+    for (raw, expected) in [
+        ("quiet", CommandBlockGutter::Quiet),
+        ("always", CommandBlockGutter::Always),
+        ("off", CommandBlockGutter::Off),
+    ] {
+        let cfg =
+            Config::parse(&format!("[terminal]\ncommand_blocks_gutter = \"{raw}\"\n")).unwrap();
+        assert_eq!(cfg.terminal.command_blocks_gutter, expected);
+    }
+    for (raw, expected) in [
+        ("scrollback", CommandBlockStickyHeader::Scrollback),
+        ("always", CommandBlockStickyHeader::Always),
+        ("off", CommandBlockStickyHeader::Off),
+    ] {
+        let cfg = Config::parse(&format!(
+            "[terminal]\ncommand_blocks_sticky_header = \"{raw}\"\n"
+        ))
+        .unwrap();
+        assert_eq!(cfg.terminal.command_blocks_sticky_header, expected);
+    }
+
+    let disabled_badges = Config::parse("[terminal]\ncommand_blocks_badges = false\n").unwrap();
+    assert!(!disabled_badges.terminal.command_blocks_badges);
+
+    for bad in [
+        "[terminal]\ncommand_blocks_gutter = \"scrollback\"\n",
+        "[terminal]\ncommand_blocks_gutter = \"hidden\"\n",
+        "[terminal]\ncommand_blocks_sticky_header = \"quiet\"\n",
+        "[terminal]\ncommand_blocks_sticky_header = true\n",
+        "[terminal]\ncommand_blocks_badges = \"no\"\n",
+    ] {
+        assert!(Config::parse(bad).is_err(), "expected error for:\n{bad}");
+    }
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("thurm-cmd-blocks-cfg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = Cleanup(dir.clone());
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(&cfg_path, DEFAULT_CONFIG_TOML).unwrap();
+
+    settings::set_at(
+        &cfg_path,
+        "terminal.command_blocks_gutter",
+        &serde_json::json!("always"),
+    )
+    .unwrap();
+    settings::set_at(
+        &cfg_path,
+        "terminal.command_blocks_sticky_header",
+        &serde_json::json!("off"),
+    )
+    .unwrap();
+    settings::set_at(
+        &cfg_path,
+        "terminal.command_blocks_badges",
+        &serde_json::json!(false),
+    )
+    .unwrap();
+
+    assert!(
+        settings::set_at(
+            &cfg_path,
+            "terminal.command_blocks_gutter",
+            &serde_json::json!("invalid"),
+        )
+        .is_err()
+    );
+    assert!(
+        settings::set_at(
+            &cfg_path,
+            "terminal.command_blocks_sticky_header",
+            &serde_json::json!("invalid"),
+        )
+        .is_err()
+    );
+    assert!(
+        settings::set_at(
+            &cfg_path,
+            "terminal.command_blocks_badges",
+            &serde_json::json!("false"),
+        )
+        .is_err()
+    );
+
+    let (reloaded, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        reloaded.terminal.command_blocks_gutter,
+        CommandBlockGutter::Always
+    );
+    assert_eq!(
+        reloaded.terminal.command_blocks_sticky_header,
+        CommandBlockStickyHeader::Off
+    );
+    assert!(!reloaded.terminal.command_blocks_badges);
+
+    assert_eq!(
+        settings::value_of(&reloaded, "terminal.command_blocks_gutter").unwrap(),
+        serde_json::json!("always")
+    );
+    assert_eq!(
+        settings::value_of(&reloaded, "terminal.command_blocks_sticky_header").unwrap(),
+        serde_json::json!("off")
+    );
+    assert_eq!(
+        settings::value_of(&reloaded, "terminal.command_blocks_badges").unwrap(),
+        serde_json::json!(false)
+    );
+
+    let view = settings::view_at(&cfg_path);
+    let items = view["settings"].as_array().unwrap();
+    for key in [
+        "terminal.command_blocks_gutter",
+        "terminal.command_blocks_sticky_header",
+        "terminal.command_blocks_badges",
+    ] {
+        let item = items.iter().find(|s| s["key"] == key).unwrap();
+        assert_eq!(item["source"], "overlay", "{key}");
+        assert!(!item["doc"].as_str().unwrap().is_empty(), "{key}");
+    }
+    let gutter_item = items
+        .iter()
+        .find(|s| s["key"] == "terminal.command_blocks_gutter")
+        .unwrap();
+    assert_eq!(
+        gutter_item["options"],
+        serde_json::json!(["quiet", "always", "off"])
+    );
+    let sticky_item = items
+        .iter()
+        .find(|s| s["key"] == "terminal.command_blocks_sticky_header")
+        .unwrap();
+    assert_eq!(
+        sticky_item["options"],
+        serde_json::json!(["scrollback", "always", "off"])
+    );
+}

@@ -16,6 +16,7 @@
       <span id="status" class="status">connecting</span>
       <button id="todo-toggle" type="button" hidden aria-expanded="false" aria-controls="todo-drawer" title="Toggle todo checklist">Tasks</button>
       <button id="diff-toggle" type="button" hidden aria-expanded="false" aria-controls="todo-drawer" title="Toggle git diff inspector">Diff</button>
+      <button id="permissions-toggle" type="button" hidden aria-expanded="false" aria-controls="todo-drawer" title="Toggle permissions inspector">Permissions</button>
     </header>
     <nav id="tabs" aria-label="Tabs"></nav>
     <section id="notices" aria-label="Agent notices"></section>
@@ -30,23 +31,39 @@
       </div>
     </footer>
   </aside>
-  <main id="panes" aria-label="Terminal">
-    <div id="find-bar" role="search" aria-label="Scrollback search" hidden>
-      <input id="find-input" type="search" placeholder="Find in scrollback…" aria-label="Find in scrollback" autocomplete="off" spellcheck="false">
-      <span id="find-status" class="find-status" aria-live="polite"></span>
-      <button id="find-prev" type="button" aria-label="Previous match" title="Previous match (Enter)">↑</button>
-      <button id="find-next" type="button" aria-label="Next match" title="Next match (Shift+Enter)">↓</button>
-      <button id="find-close" type="button" aria-label="Close find bar" title="Close (Escape)">×</button>
+  <div id="workspace-col">
+    <div id="share-banner" role="region" aria-label="Shared session" hidden></div>
+    <div id="cockpit-bar" role="toolbar" aria-label="Pane layout controls" hidden>
+      <button id="btn-new-tab" type="button" title="New tab">+ Tab</button>
+      <button id="btn-split-left" type="button" title="Split pane left">Split ←</button>
+      <button id="btn-split-right" type="button" title="Split pane right">Split →</button>
+      <button id="btn-split-up" type="button" title="Split pane up">Split ↑</button>
+      <button id="btn-split-down" type="button" title="Split pane down">Split ↓</button>
+      <button id="btn-zoom" type="button" aria-pressed="false" title="Zoom pane (persisted)">Zoom</button>
+      <button id="btn-local-zoom" type="button" aria-pressed="false" title="Zoom pane locally in browser only">Local Zoom</button>
+      <button id="btn-close-pane" type="button" title="Close focused pane">Close</button>
+      <button id="btn-undo-close" type="button" disabled title="Restore last closed pane">Undo Close</button>
     </div>
-  </main>
+    <main id="panes" aria-label="Terminal">
+      <div id="find-bar" role="search" aria-label="Scrollback search" hidden>
+        <input id="find-input" type="search" placeholder="Find in scrollback…" aria-label="Find in scrollback" autocomplete="off" spellcheck="false">
+        <span id="find-status" class="find-status" aria-live="polite"></span>
+        <button id="find-prev" type="button" aria-label="Previous match" title="Previous match (Enter)">↑</button>
+        <button id="find-next" type="button" aria-label="Next match" title="Next match (Shift+Enter)">↓</button>
+        <button id="find-close" type="button" aria-label="Close find bar" title="Close (Escape)">×</button>
+      </div>
+    </main>
+  </div>
   <aside id="todo-drawer" aria-label="Inspector" hidden>
     <div class="inspector-tabs" role="tablist" aria-label="Inspector tabs">
       <button id="inspector-tab-tasks" class="inspector-tab" type="button" role="tab" aria-selected="true" aria-controls="todo-panel">Tasks</button>
       <button id="inspector-tab-diff" class="inspector-tab" type="button" role="tab" aria-selected="false" aria-controls="diff-panel">Diff</button>
+      <button id="inspector-tab-permissions" class="inspector-tab" type="button" role="tab" aria-selected="false" aria-controls="permissions-panel">Permissions</button>
       <button id="inspector-close" class="todo-icon-btn inspector-close" type="button" aria-label="Hide inspector" title="Hide inspector">×</button>
     </div>
     <div id="todo-panel" class="inspector-panel" role="tabpanel" aria-labelledby="inspector-tab-tasks"></div>
     <div id="diff-panel" class="inspector-panel" role="tabpanel" aria-labelledby="inspector-tab-diff" hidden></div>
+    <div id="permissions-panel" class="inspector-panel" role="tabpanel" aria-labelledby="inspector-tab-permissions" hidden></div>
   </aside>
 </div>
 <div id="font-popover" popover role="dialog" aria-label="Font preferences">

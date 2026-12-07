@@ -142,8 +142,23 @@ extension SessionManager {
             TodoStore.shared.applyEvent(payload, host: host)
         case "AgentStream", "AgentStreamV2":
             AgentStreamStore.shared.applyEvent(name: name, payload: payload, host: host)
+        case "ShareControlRequested":
+            if host == localHost {
+                ShareApprovalCoordinator.shared.handleControlRequested(payload, host: host)
+            }
+        case "ShareControlUpdated":
+            if host == localHost {
+                ShareApprovalCoordinator.shared.handleControlUpdated(payload, host: host)
+            }
+        case "ShareRevoked":
+            if host == localHost {
+                ShareApprovalCoordinator.shared.handleShareRevoked(payload, host: host)
+            }
         case "Disconnected":
             PostRebootResumeBannerStore.shared.clearHost(host)
+            if host == localHost {
+                ShareApprovalCoordinator.shared.handleDisconnect(host: host)
+            }
             handleDisconnect(host: host)
         default:
             // Attach / Output / Resized are consumed by the Rust core.

@@ -818,13 +818,14 @@ extension TerminalView {
             }
         }
         if !isInCopyMode, let hit = commandBlockHit(at: point) {
+            let gutterEnabled = config.commandBlocksGutter != .off
             let canToggleFold = hit.block.phase == .finished && (hit.block.totalOutputLines > 0 || hit.block.folded)
-            if hit.isGutter && event.modifierFlags.contains(.option) {
+            if gutterEnabled && hit.isGutter && event.modifierFlags.contains(.option) {
                 pressedButton = nil
                 NSMenu.popUpContextMenu(commandBlockActionMenu(for: hit.block), with: event, for: self)
                 return
             }
-            if hit.isFoldSummaryRow || (hit.isGutter && canToggleFold) {
+            if hit.isFoldSummaryRow || (gutterEnabled && hit.isGutter && canToggleFold) {
                 pressedButton = nil
                 _ = commandBlockActionRouter.toggleFold(pane: pane, blockId: hit.block.id, in: self)
                 return
@@ -954,7 +955,9 @@ extension TerminalView {
             c.handlePointerMoved(inWindow: event.locationInWindow)
         }
         updateHover(modifiers: event.modifierFlags)
-        if let c = container, c.dividerAt(convert(point, to: c)) != nil {
+        if stickyCommandHeaderContains(point) {
+            // Preserve the sticky dock's arrow cursor when the pointer is over it.
+        } else if let c = container, c.dividerAt(convert(point, to: c)) != nil {
             // The divider shows its own cursor.
         } else if hoveredBlockId != nil || hoverLink != 0 || hoverSpan != nil {
             NSCursor.pointingHand.set()
@@ -1031,6 +1034,13 @@ extension TerminalView {
 
     // MARK: Hyperlinks
 
+    func stickyCommandHeaderContains(_ point: NSPoint) -> Bool {
+        guard let sticky = stickyCommandHeader, !sticky.isHidden, !sticky.frame.isEmpty else {
+            return false
+        }
+        return sticky.frame.contains(point)
+    }
+
     /// Hit-tests `point` against command block gutters and fold summary rows.
     func commandBlockHit(at point: NSPoint) -> CommandBlockHit? {
         guard !isDetached, !isOffline, !isInCopyMode,
@@ -1059,19 +1069,22 @@ extension TerminalView {
     func updateHover(modifiers: NSEvent.ModifierFlags) {
         var newLink: UInt16 = 0
         var newSpan: (row: Int, start: Int, end: Int)?
-        if modifiers.contains(.command), let point = lastMouseLocation, bounds.contains(point) {
-            let p = cellPosition(point)
-            if let cell = renderer.snapshot.cell(col: p.col, row: p.row), cell.link != 0 {
-                newLink = cell.link
-            } else if let found = plainURL(col: p.col, row: p.row) {
-                newSpan = (row: p.row, start: found.start, end: found.end)
-            }
-        }
         var newHoveredBlockId: UInt64?
-        if let point = lastMouseLocation, bounds.contains(point),
-           let hit = commandBlockHit(at: point),
-           hit.isGutter || hit.isFoldSummaryRow {
-            newHoveredBlockId = hit.block.id
+        let overStickyHeader = lastMouseLocation.map { stickyCommandHeaderContains($0) } ?? false
+
+        if !overStickyHeader, let point = lastMouseLocation, bounds.contains(point) {
+            if modifiers.contains(.command) {
+                let p = cellPosition(point)
+                if let cell = renderer.snapshot.cell(col: p.col, row: p.row), cell.link != 0 {
+                    newLink = cell.link
+                } else if let found = plainURL(col: p.col, row: p.row) {
+                    newSpan = (row: p.row, start: found.start, end: found.end)
+                }
+            }
+            if let hit = commandBlockHit(at: point),
+               hit.isFoldSummaryRow || (hit.isGutter && config.commandBlocksGutter != .off) {
+                newHoveredBlockId = hit.block.id
+            }
         }
         let spanChanged: Bool
         switch (hoverSpan, newSpan) {
@@ -1084,10 +1097,12 @@ extension TerminalView {
             hoverSpan = newSpan
             hoveredBlockId = newHoveredBlockId
             needsRender = true
-            if newLink != 0 || newSpan != nil || newHoveredBlockId != nil {
-                NSCursor.pointingHand.set()
-            } else if lastMouseLocation != nil {
-                NSCursor.iBeam.set()
+            if !overStickyHeader {
+                if newLink != 0 || newSpan != nil || newHoveredBlockId != nil {
+                    NSCursor.pointingHand.set()
+                } else if lastMouseLocation != nil {
+                    NSCursor.iBeam.set()
+                }
             }
         }
     }

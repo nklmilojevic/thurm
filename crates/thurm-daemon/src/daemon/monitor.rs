@@ -377,6 +377,7 @@ impl Daemon {
             let resume_due = self.resume_save_due.swap(false, Ordering::Relaxed);
             let now = Instant::now();
             self.sweep_expired_undo_quarantine_at(now);
+            self.sweep_expired_shares();
             {
                 self.resume_tickets.lock().retain(|t| t.expires > now);
             }
@@ -478,9 +479,12 @@ impl Daemon {
         let _waiter = self.state_notify.register();
         loop {
             let seen = self.state_notify.snapshot();
-            // Nobody is left to tell (the client disconnected).
-            if !self.clients.lock().contains_key(&client) {
+            // Nobody is left to tell (the client disconnected), or share revoked/out-of-scope.
+            let Some(c) = self.clients.lock().get(&client).cloned() else {
                 return Ok(WaitOutcome::Timeout);
+            };
+            if c.is_share_or_pending() && !c.share_permits_pane_cached(pane) {
+                return Err("not allowed for this share".into());
             }
             let Some(p) = self.pane(pane) else {
                 return Ok(WaitOutcome::Exited { code: None });

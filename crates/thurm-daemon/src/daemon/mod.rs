@@ -90,6 +90,7 @@ mod monitor;
 mod panes;
 mod persistence;
 mod plugins;
+mod share;
 mod suspend;
 mod terminal_attach;
 mod todos;
@@ -583,7 +584,11 @@ impl PendingAttach {
             let mut state = Some(state);
             let mut retry = Vec::new();
             for (i, target) in current.targets.into_iter().enumerate() {
-                if target.client.gone.load(Ordering::Acquire) {
+                if target.client.gone.load(Ordering::Acquire)
+                    || !target
+                        .client
+                        .share_permits_pane_cached(current.pane.id)
+                {
                     st.subscribers.remove(&target.client.id);
                     continue;
                 }
@@ -1268,6 +1273,27 @@ pub struct Client {
     /// Client supports `thurm-nvim` session registration / split & open routing
     /// ([`thurm_proto::CAP_NVIM_OPEN`]).
     pub nvim_open: AtomicBool,
+    /// Entered via tailnet share ingress (`share_id` present) and still awaiting
+    /// [`Request::AuthenticateShare`].
+    pub share_pending: AtomicBool,
+    /// Authenticated ephemeral share guest session (`Request::AuthenticateShare` succeeded).
+    pub share_authenticated: AtomicBool,
+    /// Whether this share peer currently has keyboard/input control.
+    pub share_interactive: AtomicBool,
+    /// Client advertised [`thurm_proto::CAP_SHARE`].
+    pub share_cap: AtomicBool,
+    /// Client advertised [`thurm_proto::CAP_PRESENCE`].
+    pub presence_cap: AtomicBool,
+    /// Share ID expected from the tailnet ingress preamble before `AuthenticateShare`.
+    pub expected_share_id: Mutex<Option<String>>,
+    /// Active authenticated share ID for this connection.
+    pub share_id: Mutex<Option<String>>,
+    /// Active authenticated share scope for this connection.
+    pub share_scope: Mutex<Option<thurm_proto::ShareScope>>,
+    /// Wall-clock expiration timestamp (ms) for this share session.
+    pub share_expires_at_ms: Mutex<Option<u64>>,
+    /// Leaf-locked cache of pane IDs currently permitted for this share client.
+    pub share_allowed_panes: Mutex<HashSet<PaneId>>,
     /// The plugin this client is the daemon's connection for.
     pub plugin: Mutex<Option<String>>,
     /// Removed from the daemon: nothing it asks takes effect any more.
@@ -1369,6 +1395,16 @@ impl Client {
             tailnet_owner: AtomicBool::new(false),
             nvim_layout: AtomicBool::new(false),
             nvim_open: AtomicBool::new(false),
+            share_pending: AtomicBool::new(false),
+            share_authenticated: AtomicBool::new(false),
+            share_interactive: AtomicBool::new(false),
+            share_cap: AtomicBool::new(false),
+            presence_cap: AtomicBool::new(false),
+            expected_share_id: Mutex::new(None),
+            share_id: Mutex::new(None),
+            share_scope: Mutex::new(None),
+            share_expires_at_ms: Mutex::new(None),
+            share_allowed_panes: Mutex::new(HashSet::new()),
             plugin: Mutex::new(None),
             gone: AtomicBool::new(false),
             exit: parking_lot::ReentrantMutex::new(()),
@@ -1396,8 +1432,48 @@ impl Client {
         }
     }
 
+    pub fn is_share_or_pending(&self) -> bool {
+        self.share_pending.load(Ordering::Acquire) || self.share_authenticated.load(Ordering::Acquire)
+    }
+
+    pub fn is_share_authenticated(&self) -> bool {
+        self.share_authenticated.load(Ordering::Acquire)
+            && !self.share_pending.load(Ordering::Acquire)
+    }
+
+    pub fn share_is_interactive(&self) -> bool {
+        self.share_interactive.load(Ordering::Acquire)
+    }
+
+    pub fn share_permits_pane_cached(&self, pane: PaneId) -> bool {
+        if self.share_pending.load(Ordering::Acquire) {
+            return false;
+        }
+        if !self.share_authenticated.load(Ordering::Acquire) {
+            return true;
+        }
+        self.share_allowed_panes.lock().contains(&pane)
+    }
+
+    pub fn remove_share_allowed_pane(&self, pane: PaneId) {
+        self.share_allowed_panes.lock().remove(&pane);
+    }
+
+    pub fn matches_share(&self, id: &str) -> bool {
+        self.is_share_authenticated() && self.share_id.lock().as_deref() == Some(id)
+    }
+
+    pub fn is_workspace_share(&self) -> bool {
+        self.is_share_authenticated()
+            && matches!(
+                *self.share_scope.lock(),
+                Some(thurm_proto::ShareScope::Workspace(_))
+            )
+    }
+
     pub(super) fn is_layout_ui(&self) -> bool {
-        self.ui.load(Ordering::Relaxed)
+        !self.is_share_or_pending()
+            && self.ui.load(Ordering::Relaxed)
             && !self.mobile.load(Ordering::Relaxed)
             && !self.passive_ui.load(Ordering::Relaxed)
             && self.ui_window.load(Ordering::Relaxed)
@@ -1520,8 +1596,45 @@ impl Client {
         }
     }
 
+    fn permits_outbound(&self, msg: &ServerMessage) -> bool {
+        if self.share_pending.load(Ordering::Acquire) {
+            return matches!(msg, ServerMessage::Response { .. });
+        }
+        if self.is_share_authenticated() {
+            return match msg {
+                ServerMessage::Response { .. } => true,
+                ServerMessage::Event(ev) => match ev {
+                    Event::ShareControlUpdated {
+                        share_id, peer_id, ..
+                    } => self.matches_share(share_id) && self.id == *peer_id,
+                    Event::ShareRevoked { share_id, .. } => self.matches_share(share_id),
+                    Event::LayoutChanged => self.is_workspace_share(),
+                    Event::PanePresence { pane, .. } => {
+                        self.presence_cap.load(Ordering::Relaxed)
+                            && self.share_permits_pane_cached(*pane)
+                    }
+                    _ => event_pane_id(ev)
+                        .is_some_and(|pane| self.share_permits_pane_cached(pane)),
+                },
+            };
+        }
+        match msg {
+            ServerMessage::Event(Event::ShareControlRequested(_)) => self.is_verified_local_peer(),
+            ServerMessage::Event(
+                Event::ShareControlUpdated { .. } | Event::ShareRevoked { .. },
+            ) => self.is_verified_local_peer(),
+            ServerMessage::Event(Event::PanePresence { .. }) => {
+                self.presence_cap.load(Ordering::Relaxed)
+            }
+            _ => true,
+        }
+    }
+
     pub fn send(&self, msg: ServerMessage) {
         if self.evicted.load(Ordering::Acquire) || self.gone.load(Ordering::Acquire) {
+            return;
+        }
+        if !self.permits_outbound(&msg) {
             return;
         }
         // Policy audit stream is strictly for local desktop UI clients with CAP_AGENT_POLICY.
@@ -1711,17 +1824,21 @@ impl Client {
 
     /// A process of this daemon's user on this machine: not a tailnet caller, nor another user.
     pub fn is_local_peer(&self) -> bool {
-        self.principal.lock().as_ref().is_none_or(|p| {
-            p.kind == thurm_proto::PrincipalKind::Peer && p.uid == Some(unsafe { libc::getuid() })
-        })
+        !self.is_share_or_pending()
+            && self.principal.lock().as_ref().is_none_or(|p| {
+                p.kind == thurm_proto::PrincipalKind::Peer
+                    && p.uid == Some(unsafe { libc::getuid() })
+            })
     }
 
     /// Strict fail-closed local-peer check requiring an authenticated local UID principal (`None`
     /// fails closed).
     pub fn is_verified_local_peer(&self) -> bool {
-        self.principal.lock().as_ref().is_some_and(|p| {
-            p.kind == thurm_proto::PrincipalKind::Peer && p.uid == Some(unsafe { libc::getuid() })
-        })
+        !self.is_share_or_pending()
+            && self.principal.lock().as_ref().is_some_and(|p| {
+                p.kind == thurm_proto::PrincipalKind::Peer
+                    && p.uid == Some(unsafe { libc::getuid() })
+            })
     }
 
     /// Strict fail-closed check for a verified local desktop Thurm app UI client.
@@ -1804,10 +1921,24 @@ impl Client {
     ///   Noise-authenticated peer public key (`node`),
     /// - a same-user local peer whose process is an OpenSSH daemon (`sshd` / `sshd-session`), or
     /// - `THURM_TRUST_UI_CLIENTS=1` is set for local same-user peers (e.g. test harnesses).
+    #[cfg(test)]
     pub(super) fn is_trusted_remote_desktop_ui_with(
         &self,
         unverified_allowed: bool,
         is_tailnet_helper: impl FnOnce(u32) -> bool,
+    ) -> bool {
+        self.is_trusted_remote_desktop_ui_inner(
+            unverified_allowed,
+            is_tailnet_helper,
+            is_ssh_daemon_peer,
+        )
+    }
+
+    pub(super) fn is_trusted_remote_desktop_ui_inner(
+        &self,
+        unverified_allowed: bool,
+        is_tailnet_helper: impl FnOnce(u32) -> bool,
+        is_ssh_peer: impl FnOnce(Option<u32>) -> bool,
     ) -> bool {
         if !self.ui.load(Ordering::Relaxed)
             || self.mobile.load(Ordering::Relaxed)
@@ -1831,7 +1962,7 @@ impl Client {
             Some((thurm_proto::PrincipalKind::Peer, uid, _))
                 if uid == Some(unsafe { libc::getuid() }) =>
             {
-                is_ssh_daemon_peer(*self.peer_pid.lock()) || unverified_allowed
+                is_ssh_peer(*self.peer_pid.lock()) || unverified_allowed
             }
             _ => false,
         }
@@ -1866,10 +1997,20 @@ impl Client {
     ///   Noise-authenticated peer public key (`node`),
     /// - a same-user local peer whose process is an OpenSSH daemon (`sshd` / `sshd-session`), or
     /// - `THURM_TRUST_UI_CLIENTS=1` is set for local same-user peers (e.g. test harnesses).
+    #[cfg(test)]
     pub(super) fn is_trusted_mobile_ui_with(
         &self,
         unverified_allowed: bool,
         is_tailnet_helper: impl FnOnce(u32) -> bool,
+    ) -> bool {
+        self.is_trusted_mobile_ui_inner(unverified_allowed, is_tailnet_helper, is_ssh_daemon_peer)
+    }
+
+    pub(super) fn is_trusted_mobile_ui_inner(
+        &self,
+        unverified_allowed: bool,
+        is_tailnet_helper: impl FnOnce(u32) -> bool,
+        is_ssh_peer: impl FnOnce(Option<u32>) -> bool,
     ) -> bool {
         if !self.mobile.load(Ordering::Relaxed) {
             return false;
@@ -1892,7 +2033,7 @@ impl Client {
             Some((thurm_proto::PrincipalKind::Peer, uid, _))
                 if uid == Some(unsafe { libc::getuid() }) =>
             {
-                is_ssh_daemon_peer(*self.peer_pid.lock()) || unverified_allowed
+                is_ssh_peer(*self.peer_pid.lock()) || unverified_allowed
             }
             _ => false,
         }
@@ -2002,14 +2143,205 @@ impl Drop for Client {
     }
 }
 
+fn is_nixos_openssh_store_executable(canonical_exe: &Path) -> bool {
+    use std::path::Component;
+    let mut comps = canonical_exe.components();
+    let (
+        Some(Component::RootDir),
+        Some(Component::Normal(nix)),
+        Some(Component::Normal(store)),
+        Some(Component::Normal(pkg)),
+        Some(Component::Normal(subdir)),
+        Some(Component::Normal(bin)),
+        None,
+    ) = (
+        comps.next(),
+        comps.next(),
+        comps.next(),
+        comps.next(),
+        comps.next(),
+        comps.next(),
+        comps.next(),
+    )
+    else {
+        return false;
+    };
+    if nix != "nix" || store != "store" {
+        return false;
+    }
+    let (Some(pkg), Some(subdir), Some(bin)) = (pkg.to_str(), subdir.to_str(), bin.to_str()) else {
+        return false;
+    };
+    let Some((hash, rest)) = pkg.split_once('-') else {
+        return false;
+    };
+    if hash.len() != 32
+        || !hash
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return false;
+    }
+    if rest != "openssh" && !rest.strip_prefix("openssh-").is_some_and(|s| !s.is_empty()) {
+        return false;
+    }
+    (matches!(subdir, "bin" | "sbin") && bin == "sshd")
+        || (subdir == "libexec" && bin == "sshd-session")
+}
+
+pub(super) fn is_ssh_daemon_executable_for(canonical_exe: &Path, is_macos: bool) -> bool {
+    if !canonical_exe.is_absolute()
+        || canonical_exe.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )
+        })
+    {
+        return false;
+    }
+    let Some(raw) = canonical_exe.to_str() else {
+        return false;
+    };
+    if raw.contains("//") {
+        return false;
+    }
+    if is_macos {
+        matches!(raw, "/usr/sbin/sshd" | "/usr/libexec/sshd-session")
+    } else {
+        matches!(
+            raw,
+            "/usr/sbin/sshd"
+                | "/usr/bin/sshd"
+                | "/usr/lib/openssh/sshd-session"
+                | "/usr/libexec/openssh/sshd-session"
+                | "/usr/lib/ssh/sshd-session"
+                | "/usr/libexec/sshd-session"
+        ) || is_nixos_openssh_store_executable(canonical_exe)
+    }
+}
+
+#[cfg(test)]
 pub(super) fn is_ssh_daemon_executable(exe: &Path) -> bool {
-    exe.file_name()
-        .is_some_and(|n| n == "sshd" || n == "sshd-session")
+    is_ssh_daemon_executable_for(exe, cfg!(target_os = "macos"))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RootBinaryMeta {
+    pub(super) uid: u32,
+    pub(super) mode: u32,
+    pub(super) is_dir: bool,
+    pub(super) is_file: bool,
+}
+
+pub(super) fn is_trusted_root_binary_for(
+    canonical_exe: &Path,
+    allow_nix_store_sticky: bool,
+    meta: impl Fn(&Path) -> Option<RootBinaryMeta>,
+) -> bool {
+    if !canonical_exe.is_absolute()
+        || canonical_exe.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::CurDir | std::path::Component::ParentDir
+            )
+        })
+    {
+        return false;
+    }
+    let Some(file) = meta(canonical_exe) else {
+        return false;
+    };
+    if !file.is_file || file.uid != 0 || (file.mode & 0o022) != 0 {
+        return false;
+    }
+    let mut has_ancestor = false;
+    for dir in canonical_exe.ancestors().skip(1) {
+        has_ancestor = true;
+        let Some(m) = meta(dir) else {
+            return false;
+        };
+        if !m.is_dir || m.uid != 0 || (m.mode & 0o002) != 0 {
+            return false;
+        }
+        if (m.mode & 0o020) != 0
+            && !(allow_nix_store_sticky && dir == Path::new("/nix/store") && (m.mode & 0o1000) != 0)
+        {
+            return false;
+        }
+    }
+    has_ancestor
+}
+
+#[cfg(test)]
+pub(super) fn is_trusted_root_binary_with(
+    canonical_exe: &Path,
+    meta: impl Fn(&Path) -> Option<RootBinaryMeta>,
+) -> bool {
+    is_trusted_root_binary_for(canonical_exe, !cfg!(target_os = "macos"), meta)
+}
+
+fn is_trusted_root_binary(canonical_exe: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    is_trusted_root_binary_for(canonical_exe, !cfg!(target_os = "macos"), |p| {
+        std::fs::symlink_metadata(p).ok().map(|m| RootBinaryMeta {
+            uid: m.uid(),
+            mode: m.mode(),
+            is_dir: m.is_dir(),
+            is_file: m.is_file(),
+        })
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn is_ssh_daemon_peer_with(
+    pid: Option<u32>,
+    is_macos: bool,
+    my_uid: u32,
+    exe_of: impl FnOnce(u32) -> Option<PathBuf>,
+    canonicalize_path: impl FnOnce(&Path) -> Option<PathBuf>,
+    is_trusted_bin: impl FnOnce(&Path) -> bool,
+    parent_of: impl FnOnce(u32) -> Option<u32>,
+    uids_of: impl FnOnce(u32) -> Option<(u32, u32)>,
+) -> bool {
+    let Some(pid) = pid.filter(|&p| p > 0 && p <= i32::MAX as u32) else {
+        return false;
+    };
+    let Some(exe) = exe_of(pid) else {
+        return false;
+    };
+    let Some(canonical) = canonicalize_path(&exe) else {
+        return false;
+    };
+    if !is_ssh_daemon_executable_for(&canonical, is_macos) {
+        return false;
+    }
+    if !is_trusted_bin(&canonical) {
+        return false;
+    }
+    let Some(ppid) = parent_of(pid).filter(|&p| p > 0 && p <= i32::MAX as u32 && p != pid) else {
+        return false;
+    };
+    if my_uid != 0 && ppid <= 1 {
+        return false;
+    }
+    let Some((parent_ruid, parent_euid)) = uids_of(ppid) else {
+        return false;
+    };
+    parent_ruid == 0 && parent_euid == 0
 }
 
 pub(super) fn is_ssh_daemon_peer(pid: Option<u32>) -> bool {
-    pid.and_then(crate::procinfo::exe_path)
-        .is_some_and(|exe| is_ssh_daemon_executable(&exe))
+    is_ssh_daemon_peer_with(
+        pid,
+        cfg!(target_os = "macos"),
+        unsafe { libc::geteuid() },
+        crate::procinfo::exe_path,
+        |p| std::fs::canonicalize(p).ok(),
+        is_trusted_root_binary,
+        crate::procinfo::parent,
+        crate::procinfo::process_uids,
+    )
 }
 
 pub(crate) fn deflate_mode_from(
@@ -2039,6 +2371,7 @@ fn is_droppable_event(msg: &ServerMessage) -> bool {
             | Event::NotifyPromptV2 { .. }
             | Event::PolicyAuditAdded(_)
             | Event::PaneRead { .. }
+            | Event::PanePresence { .. }
             | Event::AgentStream(_)
             | Event::AgentStreamV2(_)
             | Event::PortsChanged { .. }
@@ -2070,7 +2403,10 @@ fn is_droppable_event(msg: &ServerMessage) -> bool {
             | Event::ClipboardWrite { .. }
             | Event::EventDropped { .. }
             | Event::NvimSplit { .. }
-            | Event::NvimOpen { .. } => false,
+            | Event::NvimOpen { .. }
+            | Event::ShareControlRequested(_)
+            | Event::ShareControlUpdated { .. }
+            | Event::ShareRevoked { .. } => false,
         },
     }
 }
@@ -2156,7 +2492,11 @@ fn classify_outbound(
             | Event::TodoChanged { .. }
             | Event::HostBookUpdated(_)
             | Event::NvimSplit { .. }
-            | Event::NvimOpen { .. } => Lane::High,
+            | Event::NvimOpen { .. }
+            | Event::ShareControlRequested(_)
+            | Event::ShareControlUpdated { .. }
+            | Event::ShareRevoked { .. }
+            | Event::PanePresence { .. } => Lane::High,
             Event::EventDropped { .. } => Lane::Normal,
             Event::ClipboardSpoolReady { .. } => Lane::Normal,
             Event::AgentStream(_)
@@ -2294,6 +2634,36 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                 128usize
                     .saturating_add(path.len())
                     .saturating_add(cwd.as_ref().map_or(0, String::len))
+                    .max(256),
+            ),
+            Event::ShareControlRequested(req) => (
+                false,
+                128usize
+                    .saturating_add(req.share_id.len())
+                    .saturating_add(req.peer_display.len())
+                    .saturating_add(req.peer_node.as_ref().map_or(0, String::len))
+                    .saturating_add(req.reason.as_ref().map_or(0, String::len))
+                    .max(256),
+            ),
+            Event::ShareControlUpdated { share_id, .. } => {
+                (false, 64usize.saturating_add(share_id.len()).max(256))
+            }
+            Event::ShareRevoked { share_id, reason } => (
+                false,
+                64usize
+                    .saturating_add(share_id.len())
+                    .saturating_add(reason.len())
+                    .max(256),
+            ),
+            Event::PanePresence { peers, .. } => (
+                false,
+                64usize
+                    .saturating_add(
+                        peers
+                            .iter()
+                            .map(|p| 48usize.saturating_add(p.label.len()))
+                            .sum::<usize>(),
+                    )
                     .max(256),
             ),
             Event::Resized { .. }
@@ -2503,9 +2873,82 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                     .map(|w| 64usize.saturating_add(w.name.len()).saturating_add(w.pubkey.len()))
                     .sum::<usize>()
                     .max(256),
+                Response::ShareCreated { share, secret } => share_info_weight(share)
+                    .saturating_add(secret.len())
+                    .max(256),
+                Response::Shares(shares) => {
+                    shares.iter().map(share_info_weight).sum::<usize>().max(256)
+                }
+                Response::ShareSession(s) => 96usize
+                    .saturating_add(s.share_id.as_ref().map_or(0, String::len))
+                    .max(256),
             };
             (false, w)
         }
+    }
+}
+
+fn share_info_weight(share: &thurm_proto::ShareInfo) -> usize {
+    let pending: usize = share
+        .pending_control_requests
+        .iter()
+        .map(|r| {
+            96usize
+                .saturating_add(r.share_id.len())
+                .saturating_add(r.peer_display.len())
+                .saturating_add(r.peer_node.as_ref().map_or(0, String::len))
+                .saturating_add(r.reason.as_ref().map_or(0, String::len))
+        })
+        .sum();
+    128usize
+        .saturating_add(share.id.len())
+        .saturating_add(share.label.as_ref().map_or(0, String::len))
+        .saturating_add(pending)
+        .max(256)
+}
+
+fn event_pane_id(event: &Event) -> Option<PaneId> {
+    match event {
+        Event::Attach { pane, .. }
+        | Event::AttachChunk { pane, .. }
+        | Event::AttachDelta { pane, .. }
+        | Event::Output { pane, .. }
+        | Event::Resized { pane, .. }
+        | Event::SizeOwner { pane, .. }
+        | Event::PaneExited { pane, .. }
+        | Event::PaneClosed { pane }
+        | Event::Bell { pane }
+        | Event::Notify { pane, .. }
+        | Event::NotifyPrompt { pane, .. }
+        | Event::NotifyPromptV2 { pane, .. }
+        | Event::PaneRead { pane }
+        | Event::PanePresence { pane, .. } => Some(*pane),
+        Event::PaneInfo(info) => Some(info.id),
+        Event::PaneActivity(pa) => Some(pa.info.id),
+        Event::PaneTitles(pt) => Some(pt.info.id),
+        Event::AgentStream(d) => Some(d.pane),
+        Event::AgentStreamV2(d) => Some(d.pane),
+        Event::ClipboardStore { .. }
+        | Event::ClipboardRequest { .. }
+        | Event::Ui(_)
+        | Event::ConfigReloaded
+        | Event::LayoutChanged
+        | Event::TailscaleStatusChanged(_)
+        | Event::Compressed { .. }
+        | Event::Ext { .. }
+        | Event::PortsChanged { .. }
+        | Event::ClipboardQuery { .. }
+        | Event::ClipboardWrite { .. }
+        | Event::ClipboardSpoolReady { .. }
+        | Event::TodoChanged { .. }
+        | Event::EventDropped { .. }
+        | Event::PolicyAuditAdded(_)
+        | Event::HostBookUpdated(_)
+        | Event::NvimSplit { .. }
+        | Event::NvimOpen { .. }
+        | Event::ShareControlRequested(_)
+        | Event::ShareControlUpdated { .. }
+        | Event::ShareRevoked { .. } => None,
     }
 }
 
@@ -3552,6 +3995,8 @@ pub struct Daemon {
     pub(super) push: Arc<crate::push::Pusher>,
     /// Serving over Tailscale.
     pub tailnet: Arc<crate::tailnet::Tailnet>,
+    #[cfg(test)]
+    test_ssh_peer_pids: Mutex<HashSet<u32>>,
     /// Shared count of connected Unix + WireGuard clients against `MAX_ACTIVE_CLIENTS`.
     pub active_clients: Arc<AtomicUsize>,
     /// Serving directly over userspace WireGuard (`[wireguard.listen]`).
@@ -3619,6 +4064,10 @@ pub struct Daemon {
     idempotency: idempotency::IdempotencyCache,
     /// Bounded, caller-scoped TTL quarantine for undoable pane closes.
     undo_quarantine: undo::UndoQuarantine,
+    /// Ephemeral scoped share tokens (`CAP_SHARE`).
+    shares: share::ShareRegistry,
+    /// Bounded per-pane live peer presence (`CAP_PRESENCE`).
+    presence: Mutex<share::PresenceRegistry>,
 }
 
 impl Drop for Daemon {
@@ -3972,6 +4421,8 @@ impl Daemon {
             persistent_keyring,
             push,
             tailnet,
+            #[cfg(test)]
+            test_ssh_peer_pids: Mutex::new(HashSet::new()),
             active_clients,
             wireguard,
             unread: Mutex::new(HashSet::new()),
@@ -4016,6 +4467,8 @@ impl Daemon {
                 undo::MAX_UNDO_GLOBAL,
                 undo::MAX_UNDO_PANES_GLOBAL,
             ),
+            shares: share::ShareRegistry::default(),
+            presence: Mutex::new(share::PresenceRegistry::default()),
         });
         daemon.wireguard.bind_daemon(&daemon);
         daemon.ext_config_applied();
@@ -4199,7 +4652,7 @@ impl Daemon {
         let open = || -> Vec<String> {
             clients
                 .iter()
-                .filter(|c| c.mobile.load(Ordering::Relaxed))
+                .filter(|c| c.mobile.load(Ordering::Relaxed) && !c.is_share_or_pending())
                 .filter_map(|c| c.push_device.lock().clone())
                 .collect()
         };
@@ -4342,10 +4795,75 @@ impl Daemon {
         };
         let is_policy_audit = matches!(event, Event::PolicyAuditAdded(_));
         let is_host_book_updated = matches!(event, Event::HostBookUpdated(_));
+        let is_share_control_req = matches!(event, Event::ShareControlRequested(_));
+        let is_pane_presence = matches!(event, Event::PanePresence { .. });
         let pane_titles_only = matches!(event, Event::PaneTitles(_));
+        let ev_pane = event_pane_id(&event);
         let verifies = is_clipboard && ext::verifies_its_app();
         for c in clients {
             if exclude_client == Some(c.id) {
+                continue;
+            }
+            if c.share_pending.load(Ordering::Acquire) {
+                continue;
+            }
+            if is_share_control_req {
+                if c.is_verified_local_peer() {
+                    c.send(ServerMessage::Event(event.clone()));
+                }
+                continue;
+            }
+            if let Event::ShareControlUpdated {
+                ref share_id,
+                peer_id,
+                ..
+            } = event
+            {
+                if c.is_verified_local_peer() || (c.matches_share(share_id) && c.id == peer_id) {
+                    c.send(ServerMessage::Event(event.clone()));
+                }
+                continue;
+            }
+            if let Event::ShareRevoked { ref share_id, .. } = event {
+                if c.is_verified_local_peer() || c.matches_share(share_id) {
+                    c.send(ServerMessage::Event(event.clone()));
+                }
+                continue;
+            }
+            if is_pane_presence {
+                if c.presence_cap.load(Ordering::Relaxed)
+                    && (!c.is_share_authenticated()
+                        || ev_pane.is_some_and(|p| c.share_permits_pane_cached(p)))
+                {
+                    c.send(ServerMessage::Event(event.clone()));
+                }
+                continue;
+            }
+            if c.is_share_authenticated() {
+                if let Some(pane) = ev_pane
+                    && c.share_permits_pane_cached(pane)
+                {
+                    if pane_titles_only {
+                        if c.pane_titles.load(Ordering::Relaxed) {
+                            c.send(ServerMessage::Event(event.clone()));
+                        }
+                    } else if pane_info && c.pane_titles.load(Ordering::Relaxed) {
+                        if let Event::PaneInfo(ref info) = event {
+                            c.send(ServerMessage::Event(Event::PaneTitles(
+                                thurm_proto::PaneTitles::from_info(
+                                    info.clone(),
+                                    shell_title.clone(),
+                                ),
+                            )));
+                        }
+                    } else {
+                        c.send(ServerMessage::Event(event.clone()));
+                    }
+                }
+                if let Some(pane) = closed_pane {
+                    c.remove_pane(pane);
+                    c.remove_share_allowed_pane(pane);
+                }
                 continue;
             }
             if is_policy_audit
@@ -4395,18 +4913,44 @@ impl Daemon {
                 c.remove_pane(pane);
             }
         }
+        if let Some(pane) = closed_pane {
+            self.clear_presence_pane(pane);
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_test_ssh_peer_pid(&self, pid: u32) {
+        self.test_ssh_peer_pids.lock().insert(pid);
+    }
+
+    pub(super) fn is_ssh_peer_pid(&self, pid: Option<u32>) -> bool {
+        #[cfg(test)]
+        if let Some(p) = pid
+            && self.test_ssh_peer_pids.lock().contains(&p)
+        {
+            return true;
+        }
+        is_ssh_daemon_peer(pid)
+    }
+
+    pub(super) fn is_trusted_ssh_peer(&self, client: &Client) -> bool {
+        client.is_verified_local_peer() && self.is_ssh_peer_pid(*client.peer_pid.lock())
     }
 
     pub(super) fn is_trusted_mobile_ui(&self, client: &Client) -> bool {
-        client.is_trusted_mobile_ui_with(ext::unverified_ui_allowed(), |pid| {
-            self.tailnet.is_helper_pid(pid)
-        })
+        client.is_trusted_mobile_ui_inner(
+            ext::unverified_ui_allowed(),
+            |pid| self.tailnet.is_helper_pid(pid),
+            |pid| self.is_ssh_peer_pid(pid),
+        )
     }
 
     pub(super) fn is_trusted_remote_desktop_ui(&self, client: &Client) -> bool {
-        client.is_trusted_remote_desktop_ui_with(ext::unverified_ui_allowed(), |pid| {
-            self.tailnet.is_helper_pid(pid)
-        })
+        client.is_trusted_remote_desktop_ui_inner(
+            ext::unverified_ui_allowed(),
+            |pid| self.tailnet.is_helper_pid(pid),
+            |pid| self.is_ssh_peer_pid(pid),
+        )
     }
 
     pub(super) fn is_host_book_authorized(&self, client: &Client) -> bool {
@@ -4507,7 +5051,7 @@ impl Daemon {
     }
 
     pub(super) fn client_receives_clipboard_copy(&self, c: &Client, verifies: bool) -> bool {
-        if c.gone.load(Ordering::Relaxed) {
+        if c.gone.load(Ordering::Relaxed) || c.is_share_or_pending() {
             return false;
         }
         if c.mobile.load(Ordering::Relaxed) {
@@ -4734,6 +5278,7 @@ impl Daemon {
         self.plugins_owner_gone(id);
         self.streams.client_gone(id);
         self.evict_undo_for_connection(id);
+        self.remove_share_client_state(id);
         for p in self.all_panes() {
             let mut st = p.state.lock();
             self.flush_pending_meta(&p, &mut st);
@@ -4999,7 +5544,11 @@ impl crate::ports::Host for Daemon {
                 .clients
                 .lock()
                 .values()
-                .any(|c| c.port_events.load(Ordering::Relaxed) && !c.gone.load(Ordering::Relaxed))
+                .any(|c| {
+                    !c.is_share_or_pending()
+                        && c.port_events.load(Ordering::Relaxed)
+                        && !c.gone.load(Ordering::Relaxed)
+                })
     }
 
     fn pane_roots(&self) -> Vec<(PaneId, u32)> {
@@ -5020,7 +5569,10 @@ impl crate::ports::Host for Daemon {
         self.ext_ports_changed(&event, except);
         let clients: Vec<_> = self.clients.lock().values().cloned().collect();
         for c in clients {
-            if c.port_events.load(Ordering::Relaxed) && !except.contains(&c.id) {
+            if !c.is_share_or_pending()
+                && c.port_events.load(Ordering::Relaxed)
+                && !except.contains(&c.id)
+            {
                 c.send(ServerMessage::Event(event.clone()));
             }
         }
@@ -5032,7 +5584,7 @@ impl crate::ports::Host for Daemon {
         };
         // A plugin (or socket client) that joined by subscribing to `ports_changed`.
         self.ext_ports_to(&c, &event);
-        if c.port_events.load(Ordering::Relaxed) {
+        if !c.is_share_or_pending() && c.port_events.load(Ordering::Relaxed) {
             c.send(ServerMessage::Event(event));
         }
     }

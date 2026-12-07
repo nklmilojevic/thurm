@@ -448,6 +448,7 @@ export type NoticeRenderOptions = {
   onToggleReason: (notice: Notice, open: boolean) => void;
   onReasonDraftChange?: (notice: Notice, draft: string) => void;
   onValidationError?: (notice: Notice, error: string | null) => void;
+  readOnly?: boolean;
 };
 
 export function renderNoticeElement(n: Notice, opts: NoticeRenderOptions): HTMLElement {
@@ -484,9 +485,15 @@ export function renderNoticeElement(n: Notice, opts: NoticeRenderOptions): HTMLE
       el.append(missing);
     }
 
-    const actions = document.createElement("div");
-    actions.className = "actions";
-    isolateControlEvents(actions);
+    if (opts.readOnly) {
+      const roNote = document.createElement("div");
+      roNote.className = "notice-readonly-note";
+      roNote.textContent = "Read-only share — approval disabled";
+      el.append(roNote);
+    } else {
+      const actions = document.createElement("div");
+      actions.className = "actions";
+      isolateControlEvents(actions);
 
     const allowOnceBtn = document.createElement("button");
     allowOnceBtn.type = "button";
@@ -547,83 +554,84 @@ export function renderNoticeElement(n: Notice, opts: NoticeRenderOptions): HTMLE
       actions.append(reasonToggleBtn);
     }
 
-    el.append(actions);
+      el.append(actions);
 
-    if (opts.capPermissionActions && n.reasonOpen) {
-      const form = document.createElement("form");
-      form.className = "notice-reason-form";
-      isolateControlEvents(form);
+      if (opts.capPermissionActions && n.reasonOpen) {
+        const form = document.createElement("form");
+        form.className = "notice-reason-form";
+        isolateControlEvents(form);
 
-      const inputId = `notice-reason-${n.pane}`;
-      const label = document.createElement("label");
-      label.className = "visually-hidden";
-      label.setAttribute("for", inputId);
-      label.textContent = "Denial reason";
+        const inputId = `notice-reason-${n.pane}`;
+        const label = document.createElement("label");
+        label.className = "visually-hidden";
+        label.setAttribute("for", inputId);
+        label.textContent = "Denial reason";
 
-      const input = document.createElement("input");
-      input.id = inputId;
-      input.name = "reason";
-      input.type = "text";
-      input.className = "notice-reason-input";
-      input.dataset.pane = String(n.pane);
-      input.placeholder = "Tell the agent why…";
-      input.setAttribute("enterkeyhint", "send");
-      input.value = n.reasonDraft ?? "";
-      input.disabled = Boolean(n.busy);
-      if (n.error) {
-        input.setAttribute("aria-invalid", "true");
-        input.setAttribute("aria-describedby", errId);
-      }
-      isolateControlEvents(input);
-      input.addEventListener("input", () => {
-        n.reasonDraft = input.value;
-        opts.onReasonDraftChange?.(n, input.value);
+        const input = document.createElement("input");
+        input.id = inputId;
+        input.name = "reason";
+        input.type = "text";
+        input.className = "notice-reason-input";
+        input.dataset.pane = String(n.pane);
+        input.placeholder = "Tell the agent why…";
+        input.setAttribute("enterkeyhint", "send");
+        input.value = n.reasonDraft ?? "";
+        input.disabled = Boolean(n.busy);
         if (n.error) {
-          opts.onValidationError?.(n, null);
+          input.setAttribute("aria-invalid", "true");
+          input.setAttribute("aria-describedby", errId);
         }
-      });
-      input.addEventListener("keydown", (e: KeyboardEvent) => {
-        e.stopPropagation();
-        if (e.key === "Escape") {
-          e.preventDefault();
+        isolateControlEvents(input);
+        input.addEventListener("input", () => {
+          n.reasonDraft = input.value;
+          opts.onReasonDraftChange?.(n, input.value);
+          if (n.error) {
+            opts.onValidationError?.(n, null);
+          }
+        });
+        input.addEventListener("keydown", (e: KeyboardEvent) => {
+          e.stopPropagation();
+          if (e.key === "Escape") {
+            e.preventDefault();
+            opts.onToggleReason(n, false);
+          } else if (e.key === "Enter" && (e.isComposing || e.keyCode === 229)) {
+            e.preventDefault();
+          }
+        });
+
+        const sendBtn = document.createElement("button");
+        sendBtn.type = "submit";
+        sendBtn.className = "deny";
+        sendBtn.textContent = "Send";
+        sendBtn.disabled = Boolean(n.busy);
+        isolateControlEvents(sendBtn);
+
+        const cancelBtn = document.createElement("button");
+        cancelBtn.type = "button";
+        cancelBtn.className = "notice-reason-cancel";
+        cancelBtn.textContent = "Cancel";
+        cancelBtn.disabled = Boolean(n.busy);
+        isolateControlEvents(cancelBtn);
+        cancelBtn.onclick = (e) => {
+          e.stopPropagation();
           opts.onToggleReason(n, false);
-        } else if (e.key === "Enter" && (e.isComposing || e.keyCode === 229)) {
+        };
+
+        form.onsubmit = (e) => {
           e.preventDefault();
-        }
-      });
+          e.stopPropagation();
+          const check = sanitizeDenialReason(input.value);
+          if (!check.ok) {
+            opts.onValidationError?.(n, check.error);
+            input.focus();
+            return;
+          }
+          opts.onAnswer(n, "deny_with_reason", check.reason);
+        };
 
-      const sendBtn = document.createElement("button");
-      sendBtn.type = "submit";
-      sendBtn.className = "deny";
-      sendBtn.textContent = "Send";
-      sendBtn.disabled = Boolean(n.busy);
-      isolateControlEvents(sendBtn);
-
-      const cancelBtn = document.createElement("button");
-      cancelBtn.type = "button";
-      cancelBtn.className = "notice-reason-cancel";
-      cancelBtn.textContent = "Cancel";
-      cancelBtn.disabled = Boolean(n.busy);
-      isolateControlEvents(cancelBtn);
-      cancelBtn.onclick = (e) => {
-        e.stopPropagation();
-        opts.onToggleReason(n, false);
-      };
-
-      form.onsubmit = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        const check = sanitizeDenialReason(input.value);
-        if (!check.ok) {
-          opts.onValidationError?.(n, check.error);
-          input.focus();
-          return;
-        }
-        opts.onAnswer(n, "deny_with_reason", check.reason);
-      };
-
-      form.append(label, input, sendBtn, cancelBtn);
-      el.append(form);
+        form.append(label, input, sendBtn, cancelBtn);
+        el.append(form);
+      }
     }
   }
 

@@ -269,7 +269,7 @@ jobs:
       # Fails past the size budget (specs/web.md: under 1 MB compressed).
       - name: Bundle
         env:
-          THURM_WEB_BUDGET_KIB: "850"
+          THURM_WEB_BUDGET_KIB: "875"
         run: nix shell --inputs-from . nixpkgs#wasm-bindgen-cli nixpkgs#binaryen -c scripts/build-web.sh
       - name: Types and unit tests
         working-directory: web

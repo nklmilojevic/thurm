@@ -1581,6 +1581,16 @@ struct Layout: Codable, Equatable, Sendable {
 
 // MARK: - Semantic Command Blocks (OSC 133 / 633)
 
+/// `config.terminal.command_blocks_gutter`: when command block left gutter rails render.
+enum CommandBlockGutterMode: String, Sendable {
+    case quiet, always, off
+}
+
+/// `config.terminal.command_blocks_sticky_header`: when the sticky command header docks at the top edge.
+enum CommandBlockStickyHeaderMode: String, Sendable {
+    case scrollback, always, off
+}
+
 enum CommandBlockPhase: String, Codable, Equatable, Sendable {
     case prompt
     case running

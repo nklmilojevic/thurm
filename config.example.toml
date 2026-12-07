@@ -171,6 +171,12 @@ custom_url_schemes = "ask"
 trusted_url_schemes = []
 # Where primary-screen output anchors when there are empty rows: "top" or "bottom".
 terminal_anchor = "top"
+# When command block left gutter rails are shown: "quiet" (failed, folded, or hovered), "always", or "off".
+command_blocks_gutter = "quiet"
+# When the sticky command header docks at the top edge: "scrollback" (only when scrolled up), "always", or "off".
+command_blocks_sticky_header = "scrollback"
+# Show right-aligned duration and exit-code badges on finished command prompt rows.
+command_blocks_badges = true
 
 [terminal.env]
 # Set environment variables for shell processes.
