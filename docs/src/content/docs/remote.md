@@ -5,18 +5,22 @@ sidebar:
   label: Remote workspaces
 ---
 
-Thurm can attach to `thurmd` running on other machines. A remote host's panes
-show as a workspace next to your local ones, with the same tabs, splits, agent
-sidebar, agent switcher (⌘⇧A) and notifications. Agents keep running there when
-your computer sleeps, changes networks, or quits.
+Thurm can attach to `thurmd` running on other machines, or connect directly to
+any SSH or Mosh host without a remote daemon. A remote host's panes show as a
+workspace next to your local ones, with the same tabs, splits, agent sidebar,
+agent switcher (⌘⇧A), and notifications. Agents keep running there when your
+computer sleeps, changes networks, or quits.
 
 See [Use Thurm](/usage/) for the full list of shortcuts.
 
-The connection is the system `ssh`, one tunnel per host. Thurm has no relay or
-account of its own; Tailscale or any other network works underneath. Your phone
-and other devices can also reach a daemon over Tailscale without ssh: see
-[Serve over Tailscale](#serve-over-tailscale). So can this Mac, for a host that
-serves there: see [Reach a host over Tailscale](#reach-a-host-over-tailscale).
+For `thurmd` hosts (`mode = "thurmd"`, the default), the connection runs over the
+system `ssh` (one tunnel per host), over Tailscale, or through a [userspace
+WireGuard profile](#wireguard). For hosts without `thurmd`,
+[`mode = "direct"`](#direct-ssh-and-mosh) uses Thurm's pure-Rust SSH and Mosh
+engine. Your phone and other devices can reach a `thurmd` daemon over
+Tailscale without ssh ([Serve over Tailscale](#serve-over-tailscale)), and
+this Mac can reach one that serves there
+([Reach a host over Tailscale](#reach-a-host-over-tailscale)).
 
 ## Add a host
 
@@ -58,6 +62,9 @@ host = "me@devbox.example.org"   # a Host alias, user@host, or ssh://user@host:p
 # clipboard_read = "ask"   # "ask", "always" or "never"
 # forward_links = true     # ⌘-click on a localhost link forwards that port here
 # tailnet = "wss://devbox.YOUR-TAILNET.ts.net/v1/connect"   # over Tailscale instead of ssh
+# wireguard = "office"     # route SSH/Mosh through [wireguard.office]
+# icon = "server"          # sidebar icon preset or SF Symbol
+# mode = "thurmd"          # "thurmd" (default) or "direct" (pure-Rust SSH/Mosh)
 ```
 
 The app connects to every enabled `[[remote]]` in the background. Other
@@ -66,13 +73,14 @@ commands:
 | Command | Purpose |
 | --- | --- |
 | `thurm remote list` | Hosts and their connection state |
-| `thurm remote status [NAME]` | State, remote build, last error, retry countdown |
+| `thurm remote discover` | Probe tailnet peers running `thurmd` and optionally add them |
+| `thurm remote status [NAME]` | State, remote build, last error, retry countdown (`--probe` for `mode = "direct"`) |
 | `thurm remote install NAME` | Install this build there, and upgrade its daemon in place |
 | `thurm remote doctor [NAME]` | Check what the host needs; `--fix` offers each fix, `--yes` runs them |
 | `thurm remote remove NAME` | Forget a host; its daemon and panes keep running there |
-| `thurm remote edit NAME --ssh TARGET` | Give a host its ssh target (or another one) |
+| `thurm remote edit NAME ...` | Update `--ssh`, `--icon`, `--wireguard`/`--clear-wireguard`, or direct SSH/Mosh fields |
 | `thurm remote ports NAME` | The ports programs in the host's panes listen on |
-| `thurm remote forward NAME PORT\|URL` | Open one of the host's ports on this Mac (see [Ports](#ports)) |
+| `thurm remote forward NAME PORT\|URL` | Open one of the host's ports on this Mac (see [Ports](#ports)), or `--ssh-agent` |
 | `thurm remote forwards [NAME]` | The forwards the app has open, and the connections each carries |
 | `thurm cp SOURCE... DEST` | Copy files to or from a host, named `NAME:PATH` (see [Copying files](#copying-files)) |
 
@@ -87,11 +95,14 @@ selected host's checklist with a **Fix** button for each problem.
 | --- | --- |
 | Thurm | Installs this build (see [Supported hosts](#supported-hosts)) |
 | Daemon | Replaces a daemon of another build in place |
-| Lingering | `loginctl enable-linger`, or in a tab on the host with `sudo` when that needs your password |
+| Tunnel | Verifies Unix-socket forwarding through ssh to the daemon |
+| SSH agent | Verifies the configured `ssh_agent` selector and socket |
+| Lingering | `loginctl enable-linger`, or in a tab on the host with `sudo` when that needs your password (and warns on `KillUserProcesses=yes`) |
 | Command-line tool | Links `thurm` into `~/.local/bin`, so `ssh devbox thurm …` finds it |
 | Claude Code | Runs the official installer (`https://claude.ai/install.sh`), after asking |
 | Claude Code sign-in | Opens a tab running `claude` on the host, to sign in (Linux hosts) |
-| Claude Code / Codex hooks | Installs them for exact agent status |
+| Agent hooks | Checks and installs hooks for Claude Code, Codex, Pi, Antigravity (`agy`), and OpenCode |
+| Agent skill | Checks and installs the `thurm` skill (`thurm skill setup`) for detected agents |
 | Clipboard tools | Links `pbcopy`, `pbpaste`, `xclip`, `xsel`, `wl-copy` and `wl-paste` to `thurm` in `~/.local/share/thurm/shims`, after asking (Linux hosts whose daemon runs this build); other programs already there are left alone and reported |
 
 A fix that needs you at the host (a password, a sign-in) runs over `ssh -t`:
@@ -247,28 +258,70 @@ headscale tailnet, use `host_listen` (`:7297`, see above). It needs no
 
 ### In a browser
 
-The same address can serve a web client: open
+The same address serves an **Interactive Web Cockpit**: open
 `https://thurm.YOUR-TAILNET.ts.net/` in a browser on any device of your tailnet
-and you get your workspaces and tabs, the panes as they are on the Mac and the
-phone, typing, scrollback and agent notices with Approve and Deny. It is off by
-default:
+and you get your workspaces and tabs, live terminal rendering, layout controls,
+inspectors, agent chat, and permission controls. It is off by default:
 
 ```sh
 thurm set tailscale.web true
 ```
 
 `thurm tailscale status` then prints the page's address. Release builds
-include the web client; a Thurm built from source needs `just web` before
-building, or the page says the client was not built in. There is no password
-or token: the page is admitted exactly like the phone, by who Tailscale says
-the device belongs to, so a browser that can open it has a shell on the host.
-Only that page itself may talk to the daemon; a page from any other site,
-including another `ts.net` address, is refused. Layouts, settings and images
-stay on the desktop app.
+include the web client; a Thurm built from source needs `scripts/build-web.sh`
+before building, or the page says the client was not built in. There is no
+password or token for your own tailnet devices: the page is admitted exactly
+like the phone, by who Tailscale says the device belongs to, so a browser that
+can open it has a shell on the host. Only that page itself may talk to the
+daemon; a page from any other site, including another `ts.net` address, is
+refused.
+
+The Web Cockpit supports:
+
+- **Layout toolbar:** `+ Tab`, `Split ←`, `Split →`, `Split ↑`, `Split ↓`,
+  `Zoom`, `Local Zoom`, `Close`, and `Undo Close`.
+- **Inspector drawer:** **Tasks** (live todo checklists), **Diff** (scoped Git
+  diffs), **Permissions** (verbatim prompts and audit/approval controls), and
+  declarative plugin inspector panels and badges.
+- **Agent Chat & notices:** Structured agent transcripts with inline image
+  previews, plus agent notices with **Allow Once**, **Allow for Session**,
+  **Deny**, and **Deny with Reason**.
+- **Terminal tools:** Find in scrollback (`Cmd+F` / `Ctrl+Shift+F`), Vim Copy
+  Mode (`Cmd+Shift+C` / `Ctrl+Shift+C`), a **Font** family/size popover, theme
+  sync, clickable links, and an OSC 52 clipboard fallback toast (**Copy from
+  terminal**).
 
 Browsers keep some shortcuts for themselves (Ctrl+W, Ctrl+T, Ctrl+N): the page
 asks before closing while it is connected, and in fullscreen Chromium hands
 them to the terminal. Copy is Cmd+C on a Mac and Ctrl+Shift+C elsewhere.
+
+#### Ephemeral share links
+
+To give someone temporary browser access to a single pane or local workspace
+without sharing your whole daemon, create an ephemeral guest share link with
+`thurm share`:
+
+```sh
+thurm share --pane 12 --ttl 1800 --label "pair debug"
+thurm share --workspace my-project --interactive
+thurm share list
+thurm share approve REQUEST_ID
+thurm share deny REQUEST_ID
+thurm share revoke SHARE_ID   # or --all
+```
+
+Shares default to `--read-only` and a 30-minute TTL (`--ttl 10..=86400`, default
+`1800`). Read-only guests see a **Request Keyboard Control** prompt (with an
+optional reason) in the share banner; approve or deny requests from the macOS
+notification/UI or with `thurm share approve` / `thurm share deny`. Pass
+`--interactive` to allow typing and resizing immediately. (Remote workspaces
+cannot be shared directly from the local daemon.)
+
+Share URLs use `/s/<share_id>#<secret>`: the secret stays strictly in the URL
+fragment, is scrubbed from the browser address bar with `history.replaceState`
+before the WebSocket connects, and is never sent in `?share_id=`. Active shares
+display live peer presence cursors and an expiration countdown banner, and
+require `thurm tailscale on` (HTTPS ready) with `tailscale.web = true`.
 
 | Command | What it does |
 | --- | --- |
@@ -344,6 +397,85 @@ Host bastion
 ```
 
 `thurm tailscale peers` lists the devices Thurm's device sees.
+
+### Discover peers and sync hosts
+
+When hosts on your tailnet run `thurm tailscale on`, find and add them without
+entering URLs by hand:
+
+```sh
+thurm remote discover
+thurm remote discover --all --include-plain --timeout-ms 3000
+thurm remote discover --add           # add all new ready peers (or --add HOST)
+```
+
+**Thurm › Remotes…** provides the same discovery view and one-click add.
+
+When you pair an iPhone or iPad, Thurm also maintains a P-256 signed host book
+so paired devices can sync secret-free `[[remote]]` entries (`HostBookGet`,
+`HostBookSyncFromConfig`, `HostBookAdopt`). Host records synced from another
+device appear as pending adoptions in **Thurm › Remotes…** and keep
+`clipboard_read = "ask"` and `wireguard` unset until you configure them locally.
+
+## Direct SSH and Mosh
+
+To connect to a machine that does not run `thurmd` (a router, container, or
+bastion), add it with `--mode direct`:
+
+```sh
+thurm remote add --mode direct box me@box.example.org
+thurm remote add --mode direct --transport mosh --host-key SHA256:... box me@box.example.org
+thurm remote status box --probe
+```
+
+Direct hosts use Thurm's pure-Rust SSH and Mosh engine (`thurm-direct`):
+
+- `transport`: `"mosh"` (default — starts `mosh-server` and falls back to SSH if
+  `mosh-server` is missing or UDP is blocked), `"mosh_only"`, or `"ssh"`.
+- `user`, `identity_file`, `host_keys = ["SHA256:..."]`, `mosh_server`, and
+  `mosh_ports` (a port or `START:END` range).
+- **Hardware-backed SSH agents:** Configure top-level `ssh_agent` in
+  `config.toml` as `"system"` (default), `"1password"`, `"secretive"`,
+  `"bitwarden"`, `"yubikey_agent"`, `"gpg_agent"`, or `"custom"` (with
+  `ssh_agent_socket`). For `mode = "thurmd"` hosts, `thurm remote forward NAME
+  --ssh-agent` forwards the configured agent socket on demand until interrupted.
+
+## WireGuard
+
+Thurm includes a userspace WireGuard client (`boringtun` + `smoltcp`) so remote
+connections — both `mode = "thurmd"` SSH tunnels and `mode = "direct"` SSH or
+Mosh — can traverse a WireGuard tunnel without root privileges or a system VPN
+extension:
+
+```toml
+[wireguard.office]
+endpoint = "vpn.example.com:51820"
+server_public_key = "BASE64_PUBLIC_KEY"
+private_key_file = "~/.config/thurm/wg-office.key" # mode 0600 or 0400
+address = "10.0.10.2/24"
+allowed_ips = ["10.0.10.0/24"]
+mtu = 1280
+persistent_keepalive_secs = 25
+
+[[remote]]
+name = "buildbox"
+host = "me@10.0.10.10"
+wireguard = "office"
+```
+
+You can also import an existing `wg-quick` `.conf` file (copied into
+`settings.toml` or referenced via `--link` as `config_file`) and inspect or
+manage profiles from **Settings › WireGuard** or the CLI:
+
+```sh
+thurm wireguard import office ~/Downloads/office.conf
+thurm wireguard list
+thurm wireguard show office
+thurm wireguard remove office --force
+```
+
+To let a Linux or Mac `thurmd` daemon accept inbound WireGuard peers directly,
+see [WireGuard listener](/linux-server/#wireguard-listener).
 
 ## What runs where
 

@@ -126,8 +126,9 @@ prints it and exits with 1.
 | `thurm.action{name, title, description, category, hidden, keywords, args, run}` | Adds an action; `run(ctx, args)` returns its result. `keywords` (a string or list of words) is indexed by the command palette. `ctx` has `pane`, `origin` and `depth`, and more when the app runs it (below) |
 | `thurm.unaction(name or names)` | Removes one or more actions this plugin registered |
 | `thurm.run(name, args, pane)` | Runs any action and returns its result |
-| `thurm.actions()` | Every action and binding |
-| `thurm.bind(key, action or fn, args)`, `thurm.unbind(key)` | Binds a key |
+| `thurm.actions()` | Every action, binding, and modal keymap (`{ actions, bindings, modes }`) |
+| `thurm.bind(key, action or fn, args)`, `thurm.unbind(key)` | Binds a chord or multi-key sequence (`"ctrl+a>c"`) |
+| `thurm.mode(name_or_spec, spec?)`, `thurm.unmode(name)`, `thurm.enter_mode(name)`, `thurm.exit_mode()` | Defines, removes, enters, or exits a named modal keymap (`sticky`, `exclusive`, `timeout_ms`, `bindings`) |
 | `thurm.on(event, fn)`, `thurm.emit(name, payload)` | Hears events; sends one of your own |
 | `thurm.panes()`, `thurm.info(pane)`, `thurm.focused()` | Panes, one pane, the focused pane |
 | `thurm.open{command, cwd, env, agent, split, float, frame, cells, window, target, percent, background, hold}` | Opens a pane and returns its id; `frame` and `cells` place a floating one (below) |
@@ -145,6 +146,7 @@ prints it and exits with 1.
 | `thurm.ui.input{title, placeholder, value}`, `thurm.ui.confirm{title, body, ok, cancel}` | A line of text, or yes or no |
 | `thurm.ui.open(target, {pane, leaf})` | Opens a URL (`https://...`, `http://...`, `file://...`) or host file path in the calling Thurm app (including remote clients, with automatic `localhost` port forwarding); returns `true` when opened or `false` if cancelled |
 | `thurm.ui.badge(spec)`, `thurm.ui.panel(spec)`, `thurm.ui.widgets(pane?)` | Registers declarative sidebar/header badges and inspector panels rendered across macOS, iOS/iPadOS, and Web (`badge.clear`, `badge.clear_all`, `panel.clear`, `panel.clear_all`); `widgets()` returns active badges and panels |
+| `thurm.browser.*` | Drives native `WKWebView` browser previews (`http`/`https` only): `open(url, opts?)`, `navigate(id_or_url, url_or_opts?, opts?)`, `reload(id_or_opts?, opts?)`, `close(id_or_opts?, opts?)`, `list()`, `screenshot(id_or_opts?, opts?)`, `console(id_or_opts?, opts?)`, `network(id_or_opts?, opts?)`, `eval(id_or_js, js_or_opts?, opts?)`, `click(id_or_selector, selector_or_opts?, opts?)`, `wait(id_or_opts, opts?)` |
 | `thurm.exec(argv, {cwd, env, stdin, timeout})` | Runs a program to its end through your login shell; `ok`, `code`, `stdout`, `stderr`, `timed_out`. A string runs with `sh -c` |
 | `thurm.after(s, fn)`, `thurm.every(s, fn)`, `thurm.sleep(s)` | Timers; the first two return a handle with `cancel()` (a plugin may have 4096 set at a time) |
 | `thurm.fail(message)` | Stops with a message for the user, without the file and line an error adds |
@@ -396,11 +398,12 @@ JSON.
 | Method | Parameters | Result |
 | --- | --- | --- |
 | `request` | `{request}`: any daemon request, as `thurm --json` would send it, but `Hello`, `Ext`, and the clipboard requests `ClipboardGet`, `ClipboardSet`, `ClipboardClear` and `ClipboardAnswer` (send those as requests of their own) | Its response |
-| `actions.list` | | `{actions, bindings}` |
+| `actions.list` | | `{actions, bindings, modes}` |
 | `actions.register` | `{actions: [{name, title, description, category, hidden, keywords, args}]}` | |
 | `actions.unregister` | `{names}` | |
 | `actions.run` | `{name, args, pane, no_pane, remote, selection, file}`; without `pane` the focused one, unless `no_pane`; the rest reach the action's `ctx` | The action's result |
-| `keys.bind`, `keys.unbind` | `{key, action, args}`, `{key}` | |
+| `keys.bind`, `keys.unbind` | `{key, action, args}`, `{key}` (supports multi-key sequences like `"ctrl+a>c"`) | |
+| `modes.define`, `modes.remove`, `modes.enter`, `modes.exit` | `{name, title?, sticky?, exclusive?, timeout_ms?, bindings}`, `{name}`, `{name}`, `{}` | |
 | `events.subscribe`, `events.unsubscribe` | `{names}` (`"*"` for all) | |
 | `events.emit` | `{name, payload}`; the name has a dot | |
 | `panes.open` | As `thurm.open` | `{pane, shown}` |
@@ -422,6 +425,8 @@ JSON.
 | `forwards.open` | `{host, port, browse}` | The forward, with `new` when it was opened now |
 | `forwards.close` | `{id}` | The forward |
 | `forwards.report`, `ports.report` | From the app only: its forwards, and a remote host's ports | |
+| `browser.open`, `browser.navigate`, `browser.reload`, `browser.close`, `browser.list` | `{url, id?, pane?, split?, float?, frame?, minimized?, tab?, background?, reuse?, host?}`, `{id?, pane?, url}`, `{id?, pane?, hard?}`, `{id?, pane?}`, `{}` | `BrowserInfo` (or list) |
+| `browser.screenshot`, `browser.console`, `browser.network`, `browser.eval`, `browser.click`, `browser.wait` | `{id?, pane?, selector?, full_page?}`, `{id?, pane?, level?, limit?, clear?}`, `{id?, pane?, status?, failed?, limit?, clear?}`, `{id?, pane?, script}`, `{id?, pane?, selector, timeout_ms?}`, `{id?, pane?, selector?, visible?, text?, load?, url?, timeout_ms?}` | PNG base64, console/network entries, eval value, click/wait result |
 
 The `forwards` methods need the Thurm app open (forwards live in it); without
 it, or with an app from before them, they fail and say so. Each app numbers its

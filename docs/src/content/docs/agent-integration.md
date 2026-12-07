@@ -72,3 +72,5 @@ After a cold restart, a restored agent process starts a new instance and reports
 The public requests are `AgentReport`, `AgentRelease`, and `AgentExplain`. `AgentReport` takes a pane ID and an `AgentReport` object with the same fields as the CLI. `resume_argv` is the argument array. `AgentRelease` takes `pane`, `owner_pid`, `instance`, and `sequence`. `AgentExplain` takes `pane` and returns `AgentExplanation`.
 
 `AgentReport` and `AgentRelease` return `Ok` on success and an error on invalid ownership, sequence, or arguments. They do not discard errors as the legacy hook command does. Use a CLI and daemon from the same build for these requests.
+
+See [Coding agents](/agents/) for permission policies, agent chat, the diff inspector, and `thurm mcp`, and [Plugins and scripting](/plugins/#the-lua-api) for `thurm.agent.*` Lua helpers (`explain`, `page`, `pending`, `answer`, `interrupt`).
