@@ -489,6 +489,7 @@ final class MacDictationController: ObservableObject {
     @Published private(set) var state: MacDictationState = .idle
     @Published private(set) var activePane: PaneKey? = nil
     @Published private(set) var audioLevel: Float = 0
+    private(set) var observedPane: PaneKey? = nil
 
     private let backend: MacSpeechRecognitionBackend
     private var sessionID = UUID()
@@ -531,6 +532,7 @@ final class MacDictationController: ObservableObject {
         let currentSession = UUID()
         sessionID = currentSession
         activePane = pane
+        observedPane = pane
         latestTranscript = ""
         audioLevel = 0
         state = .requestingPermission
@@ -588,6 +590,7 @@ final class MacDictationController: ObservableObject {
 
         guard sessionID == stoppingSession else { return nil }
         let finalized = latestTranscript.trimmingCharacters(in: .whitespacesAndNewlines)
+        sessionID = UUID()
         activePane = nil
         audioLevel = 0
         state = .idle
@@ -596,9 +599,21 @@ final class MacDictationController: ObservableObject {
     }
 
     @discardableResult
-    func stopAndMerge(expectedPane: PaneKey? = nil, mergeInto: (String) -> String) async -> String? {
-        guard let finalized = await stop(expectedPane: expectedPane) else { return nil }
-        return mergeInto(finalized)
+    func stopAndCommit(
+        expectedPane: PaneKey,
+        currentPane: @MainActor () -> PaneKey?,
+        applyMergedText: @MainActor (String) -> Void,
+        onFocus: @MainActor () -> Void = {}
+    ) async -> Bool {
+        guard let finalized = await stop(expectedPane: expectedPane) else { return false }
+        guard currentPane() == expectedPane else { return false }
+        applyMergedText(finalized)
+        onFocus()
+        return true
+    }
+
+    func setObservedPane(_ pane: PaneKey?) {
+        observedPane = pane
     }
 
     func cancel() async {
@@ -607,11 +622,11 @@ final class MacDictationController: ObservableObject {
         activePane = nil
         latestTranscript = ""
         audioLevel = 0
-        if hadActive {
-            await backend.cancel()
-        }
         if state != .idle {
             state = .idle
+        }
+        if hadActive {
+            await backend.cancel()
         }
     }
 
@@ -648,11 +663,15 @@ final class MacDictationController: ObservableObject {
         if case .finalizing = state, !latestTranscript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return
         }
+        let errorSession = sessionID
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.sessionID == errorSession else { return }
             await self.backend.cancel()
+            guard self.sessionID == errorSession else { return }
+            self.sessionID = UUID()
             self.activePane = nil
             self.audioLevel = 0
+            self.latestTranscript = ""
             self.applyError(error)
         }
     }

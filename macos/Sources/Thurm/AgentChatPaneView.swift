@@ -3557,10 +3557,15 @@ private struct AgentMacComposerView: View {
                     .strokeBorder(Color(nsColor: chrome.strokeStrong), lineWidth: 0.5)
             )
         }
+        .onAppear {
+            dictation.setObservedPane(pane)
+        }
         .onChange(of: pane) { _, newPane in
+            dictation.setObservedPane(newPane)
             Task { await dictation.cancelIfPaneChanged(to: newPane) }
         }
         .onDisappear {
+            dictation.setObservedPane(nil)
             Task { await dictation.cancel() }
         }
     }
@@ -3576,10 +3581,10 @@ private struct AgentMacComposerView: View {
     private func commitDictation() {
         let targetPane = pane
         Task {
-            if let finalized = await dictation.stop(expectedPane: targetPane) {
-                draftText = MacDictationController.mergeDictatedText(finalized, into: draftText)
-                onFocusPane()
-            }
+            guard let finalized = await dictation.stop(expectedPane: targetPane) else { return }
+            guard pane == targetPane, dictation.observedPane == targetPane else { return }
+            draftText = MacDictationController.mergeDictatedText(finalized, into: draftText)
+            onFocusPane()
         }
     }
 

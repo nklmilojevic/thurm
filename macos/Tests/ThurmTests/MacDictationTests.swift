@@ -10,7 +10,14 @@ private final class MockMacSpeechBackend: MacSpeechRecognitionBackend {
     var stopCount = 0
     var cancelCount = 0
     var stopFinalTranscript: String? = nil
+    var suspendCancelOnce = false
+    var suspendStopOnce = false
 
+    private var cancelContinuation: CheckedContinuation<Void, Never>?
+    private var stopContinuation: CheckedContinuation<Void, Never>?
+    private var cancelEnteredContinuation: CheckedContinuation<Void, Never>?
+    private var stopEnteredContinuation: CheckedContinuation<Void, Never>?
+    private var activeToken = UUID()
     private var eventHandler: (@MainActor @Sendable (MacSpeechRecognitionEvent) -> Void)?
     private var errorHandler: (@MainActor @Sendable (MacSpeechRecognitionError) -> Void)?
 
@@ -27,6 +34,7 @@ private final class MockMacSpeechBackend: MacSpeechRecognitionBackend {
         if let startError {
             throw startError
         }
+        activeToken = UUID()
         eventHandler = onEvent
         errorHandler = onError
     }
@@ -41,17 +49,71 @@ private final class MockMacSpeechBackend: MacSpeechRecognitionBackend {
 
     func stop() async {
         stopCount += 1
+        let token = activeToken
+        if suspendStopOnce {
+            suspendStopOnce = false
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                stopContinuation = cont
+                stopEnteredContinuation?.resume()
+                stopEnteredContinuation = nil
+            }
+        }
         if let stopFinalTranscript {
             eventHandler?(.final(stopFinalTranscript))
         }
-        eventHandler = nil
-        errorHandler = nil
+        if activeToken == token {
+            eventHandler = nil
+            errorHandler = nil
+        }
     }
 
     func cancel() async {
         cancelCount += 1
-        eventHandler = nil
-        errorHandler = nil
+        let token = activeToken
+        if suspendCancelOnce {
+            suspendCancelOnce = false
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                cancelContinuation = cont
+                cancelEnteredContinuation?.resume()
+                cancelEnteredContinuation = nil
+            }
+        }
+        if activeToken == token {
+            eventHandler = nil
+            errorHandler = nil
+        }
+    }
+
+    func waitUntilCancelSuspended() async {
+        if cancelContinuation != nil { return }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            if cancelContinuation != nil {
+                cont.resume()
+            } else {
+                cancelEnteredContinuation = cont
+            }
+        }
+    }
+
+    func waitUntilStopSuspended() async {
+        if stopContinuation != nil { return }
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            if stopContinuation != nil {
+                cont.resume()
+            } else {
+                stopEnteredContinuation = cont
+            }
+        }
+    }
+
+    func resumeSuspendedCancel() {
+        cancelContinuation?.resume()
+        cancelContinuation = nil
+    }
+
+    func resumeSuspendedStop() {
+        stopContinuation?.resume()
+        stopContinuation = nil
     }
 }
 
@@ -143,5 +205,81 @@ final class MacDictationTests: XCTestCase {
         XCTAssertNil(mismatched)
         XCTAssertEqual(otherDraft, "unchanged")
         XCTAssertEqual(controller.activePane, pane2)
+    }
+
+    func testStaleErrorTeardownDoesNotClobberSubsequentSessionOrIdleCancel() async {
+        let backend = MockMacSpeechBackend()
+        let controller = MacDictationController(backend: backend)
+        let pane1 = PaneKey.local(10)
+        let pane2 = PaneKey.local(20)
+
+        // Case 1: Late error suspends in backend.cancel(); user starts a new session on pane2 before resume.
+        await controller.start(pane: pane1, locale: Locale(identifier: "en_US"))
+        backend.suspendCancelOnce = true
+        backend.emitError(.failed("transient audio glitch"))
+        await backend.waitUntilCancelSuspended()
+
+        // Starting a new session while error's cancel() is suspended rotates sessionID & binds pane2.
+        await controller.start(pane: pane2, locale: Locale(identifier: "en_US"))
+        XCTAssertEqual(controller.activePane, pane2)
+        XCTAssertEqual(controller.state, .listening(partial: ""))
+
+        // Resuming the stale error's cancel() must NOT clobber pane2 or overwrite state with .failed.
+        backend.resumeSuspendedCancel()
+        await Task.yield()
+        await Task.yield()
+        XCTAssertEqual(controller.activePane, pane2)
+        XCTAssertEqual(controller.state, .listening(partial: ""))
+
+        // Case 2: Late error suspends in backend.cancel(); user cancels to .idle before resume.
+        backend.suspendCancelOnce = true
+        backend.emitError(.failed("late failure"))
+        await backend.waitUntilCancelSuspended()
+
+        await controller.cancel()
+        XCTAssertEqual(controller.state, .idle)
+        XCTAssertNil(controller.activePane)
+
+        backend.resumeSuspendedCancel()
+        await Task.yield()
+        await Task.yield()
+        XCTAssertEqual(controller.state, .idle)
+        XCTAssertNil(controller.activePane)
+    }
+
+    func testStopAndCommitRejectsStalePaneIfPaneSwitchesDuringStop() async {
+        let backend = MockMacSpeechBackend()
+        let controller = MacDictationController(backend: backend)
+        let pane1 = PaneKey.local(101)
+        let pane2 = PaneKey.local(102)
+        var currentPane: PaneKey? = pane1
+        var draft = "existing"
+        var focused = false
+
+        await controller.start(pane: pane1, locale: Locale(identifier: "en_US"))
+        backend.suspendStopOnce = true
+        backend.stopFinalTranscript = "dictated words"
+
+        let commitTask = Task { @MainActor in
+            await controller.stopAndCommit(
+                expectedPane: pane1,
+                currentPane: { currentPane },
+                applyMergedText: { finalized in
+                    draft = MacDictationController.mergeDictatedText(finalized, into: draft)
+                },
+                onFocus: {
+                    focused = true
+                }
+            )
+        }
+
+        await backend.waitUntilStopSuspended()
+        currentPane = pane2
+        backend.resumeSuspendedStop()
+
+        let committed = await commitTask.value
+        XCTAssertFalse(committed)
+        XCTAssertEqual(draft, "existing")
+        XCTAssertFalse(focused)
     }
 }
