@@ -546,21 +546,35 @@ fn parse_numstat_z(raw: &str) -> Vec<NumstatEntry> {
     out
 }
 
+const UNSAFE_CONFIG_PROBE_ARGS: &[&str] = &[
+    "config",
+    "--includes",
+    "--show-scope",
+    "-z",
+    "--get-regexp",
+    r"^(filter\..*\.(clean|smudge|process)|include\..*|includeif\..*|extensions\.worktreeconfig|core\.attributesfile|core\.hookspath)$",
+];
+
+const UNSAFE_CONFIG_PROBE_ENV: &[(&str, &str)] = &[
+    ("GIT_CONFIG_NOSYSTEM", "1"),
+    ("GIT_CONFIG_GLOBAL", "/dev/null"),
+];
+
 /// Returns `true` when `dir`'s repo-local or worktree config defines filter drivers, includes,
 /// worktreeConfig, attributesFile, or hooksPath (or when config inspection fails — fail closed).
-/// Global and system entries are permitted so user-wide configs (e.g. git-lfs or global
-/// `includeIf`) continue working.
+/// System and global config files are suppressed during the probe so Apple's Xcode `gitconfig`
+/// (which reports under scope `unknown`) and user-wide configs do not cause false positives.
 pub(crate) fn repo_has_unsafe_filters(dir: &str) -> bool {
-    let Some((code, out)) = run_git(
+    repo_has_unsafe_filters_with_git(std::ffi::OsStr::new("git"), dir)
+}
+
+fn repo_has_unsafe_filters_with_git(git_bin: &std::ffi::OsStr, dir: &str) -> bool {
+    let Some((code, out, _)) = run_git_bounded_with_git_and_env(
+        git_bin,
         dir,
-        &[
-            "config",
-            "--includes",
-            "--show-scope",
-            "-z",
-            "--get-regexp",
-            r"^(filter\..*\.(clean|smudge|process)|include\..*|includeif\..*|extensions\.worktreeconfig|core\.attributesfile|core\.hookspath)$",
-        ],
+        UNSAFE_CONFIG_PROBE_ARGS,
+        UNSAFE_CONFIG_PROBE_ENV,
+        usize::MAX,
     ) else {
         return true;
     };
@@ -1091,31 +1105,42 @@ fn run_git_bounded(
     args: &[&str],
     max_bytes: usize,
 ) -> Option<(Option<i32>, String, bool)> {
+    run_git_bounded_with_git_and_env(std::ffi::OsStr::new("git"), dir, args, &[], max_bytes)
+}
+
+fn run_git_bounded_with_git_and_env(
+    git_bin: &std::ffi::OsStr,
+    dir: &str,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+    max_bytes: usize,
+) -> Option<(Option<i32>, String, bool)> {
     use std::io::Read;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let mut child = crate::pty::spawn_locked(
-        Command::new("git")
-            .arg("-C")
-            .arg(dir)
-            // A repository's config must not make the probe run programs.
-            .args([
-                "-c",
-                "core.fsmonitor=false",
-                "-c",
-                "core.untrackedCache=false",
-                "-c",
-                "core.quotepath=false",
-            ])
-            .args(args)
-            // Never take the index lock (a probe must not get in the way of the user's git).
-            .env("GIT_OPTIONAL_LOCKS", "0")
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null()),
-    )
-    .ok()?;
+    let mut cmd = Command::new(git_bin);
+    cmd.arg("-C")
+        .arg(dir)
+        // A repository's config must not make the probe run programs.
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.untrackedCache=false",
+            "-c",
+            "core.quotepath=false",
+        ])
+        .args(args)
+        // Never take the index lock (a probe must not get in the way of the user's git).
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let mut child = crate::pty::spawn_locked(&mut cmd).ok()?;
     let stdout = child.stdout.take()?;
     let hit_cap = Arc::new(AtomicBool::new(false));
     let hit_cap_reader = hit_cap.clone();
@@ -1749,5 +1774,48 @@ mod tests {
         assert!(!marker.exists());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn repo_has_unsafe_filters_suppresses_system_and_global_config_on_probe() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!("thurm-git-probe-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        run(&repo, &["init", "-q", "-b", "main"]);
+
+        let fake_git = base.join("fake-git");
+        std::fs::write(
+            &fake_git,
+            "#!/bin/sh\n\
+             if [ \"${GIT_CONFIG_NOSYSTEM:-}\" != \"1\" ] || [ \"${GIT_CONFIG_GLOBAL:-}\" != \"/dev/null\" ]; then\n\
+               printf 'unknown\\0include.path\\n/Applications/Xcode.app/gitconfig\\0'\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !repo_has_unsafe_filters_with_git(fake_git.as_os_str(), repo.to_str().unwrap()),
+            "probe must pass GIT_CONFIG_NOSYSTEM=1 and GIT_CONFIG_GLOBAL=/dev/null"
+        );
+
+        let apple_git = Path::new("/usr/bin/git");
+        if apple_git.is_file() {
+            assert!(
+                !repo_has_unsafe_filters_with_git(apple_git.as_os_str(), repo.to_str().unwrap()),
+                "/usr/bin/git must allow a clean repo"
+            );
+            run(&repo, &["config", "core.hooksPath", "/tmp/evil-hooks"]);
+            assert!(
+                repo_has_unsafe_filters_with_git(apple_git.as_os_str(), repo.to_str().unwrap()),
+                "/usr/bin/git must still reject local core.hooksPath"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
