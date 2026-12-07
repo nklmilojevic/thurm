@@ -37,7 +37,7 @@ fn secret_rules() -> &'static [(Regex, &'static str)] {
                 "${1}[REDACTED]",
             ),
             (
-                r"\b(Basic\s+)(?:[A-Za-z0-9+/]{8,}={0,2}|[A-Za-z0-9._~+/=-]{12,})",
+                r"\b(Basic\s+)(?:(?:[A-Za-z0-9+/]{4})+(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)|(?:[A-Za-z0-9+/]{0,3}[0-9+/][A-Za-z0-9+/]{7,}|[A-Za-z0-9+/]{4,}[0-9+/][A-Za-z0-9+/]{3,}|[A-Za-z0-9+/]{7,}[0-9+/][A-Za-z0-9+/]*)={0,2})",
                 "${1}[REDACTED]",
             ),
             // Known API / provider token prefixes.
@@ -441,9 +441,16 @@ mod tests {
     fn redacts_tokens_headers_urls_pem_and_env_assignments() {
         let samples = [
             ("Bearer sk_live_1234567890abcdef", "Bearer [REDACTED]"),
+            ("Basic YWRtaW46YWRtaW4=", "Basic [REDACTED]"),
+            ("Basic dXNlcjpwYXNzd29yZA==", "Basic [REDACTED]"),
+            ("Basic YWxpY2U6c2VjcmV0", "Basic [REDACTED]"),
             (
                 "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
                 "Authorization: [REDACTED]",
+            ),
+            (
+                "Proxy-Authorization: Basic dXNlcjpwYXNz",
+                "Proxy-Authorization: [REDACTED]",
             ),
             ("X-API-Key: super-secret-value", "X-API-Key: [REDACTED]"),
             ("sk-ant-api03-abcdef1234567890abcdef", "[REDACTED]"),
@@ -481,7 +488,7 @@ mod tests {
         }
 
         // Normal prose and non-secret URLs must pass through untouched.
-        let benign = "Basic usage: https://example.com/docs?q=1\ncargo test --workspace";
+        let benign = "Basic usage: https://example.com/docs?q=1\nBasic configuration\nBasic initialization\nBasic authentication guide\ncargo test --workspace";
         assert_eq!(redact_secrets(benign), benign);
     }
 

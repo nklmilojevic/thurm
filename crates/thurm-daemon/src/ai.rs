@@ -177,22 +177,23 @@ impl Model {
             (http.cfg.clone(), http.agent.clone())
         };
 
-        let env_secret = resolve_env_secret(&cfg.api_key_env)?;
-        let cfg_secret = cfg
-            .api_key
-            .as_ref()
-            .map(|s| Zeroizing::new(s.expose().to_owned()))
-            .filter(|s| !s.is_empty());
-
-        let sanitized_ask = sanitize_ask(
-            ask,
-            cfg_secret.as_deref().map(String::as_str),
-            env_secret.as_deref().map(String::as_str),
-        );
-
         match cfg.provider {
-            AiProvider::Apple => self.ask_apple(&sanitized_ask),
+            AiProvider::Apple => {
+                let sanitized_ask = sanitize_ask(ask, None, None);
+                self.ask_apple(&sanitized_ask)
+            }
             AiProvider::Ollama | AiProvider::Mlx | AiProvider::OpenaiCompatible => {
+                let env_secret = resolve_env_secret(&cfg.api_key_env)?;
+                let cfg_secret = cfg
+                    .api_key
+                    .as_ref()
+                    .map(|s| Zeroizing::new(s.expose().to_owned()))
+                    .filter(|s| !s.is_empty());
+                let sanitized_ask = sanitize_ask(
+                    ask,
+                    cfg_secret.as_deref().map(String::as_str),
+                    env_secret.as_deref().map(String::as_str),
+                );
                 let api_key = env_secret
                     .filter(|s| !s.trim().is_empty())
                     .or_else(|| cfg_secret.filter(|s| !s.trim().is_empty()));
@@ -1248,5 +1249,49 @@ done
         assert_eq!(model.unavailable(), None);
         let _ = release_tx.send(());
         let _ = stalled_server.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apple_provider_ignores_invalid_api_key_env() {
+        let path = fake_helper(
+            "apple-ignore-env",
+            r#"echo '{"ready":true}'
+while read -r line; do
+  id=$(printf '%s' "$line" | sed -E 's/.*"id":([0-9]+).*/\1/')
+  case "$line" in
+    *sk-proj-*) echo "{\"id\":$id,\"error\":\"unredacted secret leaked\"}" ;;
+    *stale-word*) echo "{\"id\":$id,\"text\":\"Apple ok.\"}" ;;
+    *) echo "{\"id\":$id,\"error\":\"stale key redacted or missing prompt\"}" ;;
+  esac
+done
+"#,
+        );
+        let model = Model::with_helper(Some(path.clone()));
+        model.configure(AiConfig {
+            enabled: true,
+            provider: AiProvider::Apple,
+            api_key_env: "INVALID=ENV_NAME".into(),
+            api_key: Some(RedactedSecret::new("stale-word".into())),
+            ..Default::default()
+        });
+        let reply = model
+            .ask(&explain(
+                "echo stale-word sk-proj-1234567890abcdef1234",
+                Some(0),
+            ))
+            .unwrap();
+        assert_eq!(reply, "Apple ok.");
+
+        model.configure(AiConfig {
+            enabled: true,
+            provider: AiProvider::Apple,
+            api_key_env: "A".repeat(129),
+            api_key: Some(RedactedSecret::new("[REDACTED]".into())),
+            ..Default::default()
+        });
+        let reply2 = model.ask(&explain("echo stale-word", Some(0))).unwrap();
+        assert_eq!(reply2, "Apple ok.");
+        let _ = std::fs::remove_file(path);
     }
 }
