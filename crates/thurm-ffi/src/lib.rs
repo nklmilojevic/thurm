@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 use ::thurm_client::{Client, ClientError, ConnectOptions};
 use parking_lot::{ArcMutexGuard, Condvar, Mutex, RawMutex};
 use thurm_proto::{
-    Event, Frame, ImagePlacement, Key, KeyAction, KeyEvent, MouseButton, MouseEvent, MouseKind,
-    NamedKey, PaneId, PaneSize, PermissionAction, Request, Response,
+    Event, Frame, GitDiffScope, ImagePlacement, Key, KeyAction, KeyEvent, MouseButton, MouseEvent,
+    MouseKind, NamedKey, PaneId, PaneSize, PermissionAction, Request, Response,
 };
 use thurm_term::keys::{StandaloneKeyEncoder, key_mode};
 use thurm_term::vt::CompressOutcome;
@@ -3337,6 +3337,23 @@ pub unsafe extern "C" fn thurm_request_async(
         Err(req) => req,
     };
     // The Arc keeps the connection alive for the request, whatever the caller does.
+    dispatch_daemon_request_async(c, req, timeout_ms, cb, ctx);
+}
+
+const DEFAULT_GIT_DIFF_TIMEOUT_MS: u64 = 12_000;
+
+fn dispatch_daemon_request_async(
+    c: &thurm_client,
+    req: Request,
+    timeout_ms: u64,
+    cb: thurm_response_cb,
+    ctx: Ctx,
+) {
+    let reply = move |ctx: Ctx, out: String| {
+        if let Some(cb) = cb {
+            unsafe { cb(ctx.0, into_c(out)) };
+        }
+    };
     let shared = c.shared.clone();
     let conn = c.client.clone();
     let direct = direct_host(c);
@@ -3371,6 +3388,23 @@ pub unsafe extern "C" fn thurm_request_async(
     }
 }
 
+struct SendPtr(*mut c_char);
+unsafe impl Send for SendPtr {}
+
+fn sync_from_async(launch: impl FnOnce(thurm_response_cb, *mut c_void)) -> *mut c_char {
+    let (tx, rx) = std::sync::mpsc::sync_channel::<SendPtr>(1);
+    unsafe extern "C" fn sync_cb(ctx: *mut c_void, json: *mut c_char) {
+        let tx = unsafe { Box::from_raw(ctx as *mut std::sync::mpsc::SyncSender<SendPtr>) };
+        let _ = tx.send(SendPtr(json));
+    }
+    let ctx = Box::into_raw(Box::new(tx)) as *mut c_void;
+    launch(Some(sync_cb), ctx);
+    match rx.recv() {
+        Ok(SendPtr(ptr)) => ptr,
+        Err(_) => into_c(error_json("async request cancelled")),
+    }
+}
+
 #[derive(Clone, Copy)]
 struct RequestCaps {
     idempotency: bool,
@@ -3378,6 +3412,8 @@ struct RequestCaps {
     pending_prompt: bool,
     permission_actions: bool,
     agent_interrupt: bool,
+    git_diff: bool,
+    git_diff_scopes: bool,
 }
 
 impl RequestCaps {
@@ -3388,6 +3424,8 @@ impl RequestCaps {
             pending_prompt: client.has_capability(thurm_proto::CAP_PENDING_PROMPT),
             permission_actions: client.has_capability(thurm_proto::CAP_PERMISSION_ACTIONS),
             agent_interrupt: client.has_capability(thurm_proto::CAP_AGENT_INTERRUPT),
+            git_diff: client.has_capability(thurm_proto::CAP_GIT_DIFF),
+            git_diff_scopes: client.has_capability(thurm_proto::CAP_GIT_DIFF_SCOPES),
         }
     }
 }
@@ -3505,6 +3543,37 @@ fn parse_request_str(json: &str, caps: RequestCaps) -> Result<Request, String> {
                 Ok(Request::InterruptAgent { pane })
             } else {
                 Err("this daemon does not support agent interrupt".into())
+            }
+        }
+        Request::GitDiff { pane } => {
+            if caps.git_diff {
+                Ok(Request::GitDiff { pane })
+            } else {
+                Err("this daemon does not support git-diff".into())
+            }
+        }
+        Request::GitDiffScoped { pane, scope } => {
+            if !caps.git_diff_scopes {
+                return Err("this daemon does not support scoped git diffs".into());
+            }
+            let scope = match scope {
+                GitDiffScope::Commit { rev } => GitDiffScope::Commit {
+                    rev: rev
+                        .as_deref()
+                        .map(thurm_proto::validate_commit_ref)
+                        .transpose()
+                        .map_err(str::to_owned)?
+                        .flatten(),
+                },
+                other => other,
+            };
+            Ok(Request::GitDiffScoped { pane, scope })
+        }
+        Request::GitCommits { pane, limit } => {
+            if caps.git_diff_scopes {
+                Ok(Request::GitCommits { pane, limit })
+            } else {
+                Err("this daemon does not support git commit history".into())
             }
         }
         other => Ok(other),
@@ -3895,6 +3964,167 @@ pub unsafe extern "C" fn thurm_interrupt_agent(
         10_000,
         direct_host(c),
     ))
+}
+
+/// Whether the connected daemon advertises [`thurm_proto::CAP_GIT_DIFF`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_supports_git_diff(client: *mut thurm_client) -> bool {
+    unsafe { client_ref(client) }
+        .is_some_and(|c| c.client.has_capability(thurm_proto::CAP_GIT_DIFF))
+}
+
+/// Whether the connected daemon advertises [`thurm_proto::CAP_GIT_DIFF_SCOPES`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_supports_git_diff_scopes(client: *mut thurm_client) -> bool {
+    unsafe { client_ref(client) }
+        .is_some_and(|c| c.client.has_capability(thurm_proto::CAP_GIT_DIFF_SCOPES))
+}
+
+/// Asynchronously fetches a scoped git diff for `pane`.
+///
+/// `scope_json` may be NULL (defaults to `"working"`), or a JSON-encoded [`GitDiffScope`].
+/// `timeout_ms == 0` defaults to `12000` ms. Falls back to [`Request::GitDiff`] only when
+/// `scope` is [`GitDiffScope::Working`] and the daemon lacks `git-diff-scopes` while
+/// advertising `git-diff`. Guarantees `cb` is invoked on every exit path.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_git_diff_scoped_async(
+    client: *mut thurm_client,
+    pane: u64,
+    scope_json: *const c_char,
+    timeout_ms: u64,
+    cb: thurm_response_cb,
+    ctx: *mut c_void,
+) {
+    let reply = move |ctx: Ctx, out: String| {
+        if let Some(cb) = cb {
+            unsafe { cb(ctx.0, into_c(out)) };
+        }
+    };
+    let ctx = Ctx(ctx);
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return reply(ctx, error_json("null client"));
+    };
+    if direct_host(c) {
+        return reply(ctx, error_json("git diff requires a paired host running Thurm"));
+    }
+    let scope = if scope_json.is_null() {
+        GitDiffScope::Working
+    } else {
+        let Some(raw) = (unsafe { opt_str(scope_json) }) else {
+            return reply(ctx, error_json("invalid scope string"));
+        };
+        let parsed: GitDiffScope = match serde_json::from_str(raw) {
+            Ok(s) => s,
+            Err(e) => return reply(ctx, error_json(format!("invalid git diff scope: {e}"))),
+        };
+        match parsed {
+            GitDiffScope::Commit { rev } => match rev
+                .as_deref()
+                .map(thurm_proto::validate_commit_ref)
+                .transpose()
+            {
+                Ok(normalized) => GitDiffScope::Commit {
+                    rev: normalized.flatten(),
+                },
+                Err(e) => return reply(ctx, error_json(e)),
+            },
+            other => other,
+        }
+    };
+    let req = if c.client.has_capability(thurm_proto::CAP_GIT_DIFF_SCOPES) {
+        Request::GitDiffScoped { pane, scope }
+    } else if matches!(scope, GitDiffScope::Working) {
+        if c.client.has_capability(thurm_proto::CAP_GIT_DIFF) {
+            Request::GitDiff { pane }
+        } else {
+            return reply(ctx, error_json("this daemon does not support git-diff"));
+        }
+    } else {
+        return reply(
+            ctx,
+            error_json("this daemon does not support scoped git diffs"),
+        );
+    };
+    let effective_timeout_ms = if timeout_ms == 0 {
+        DEFAULT_GIT_DIFF_TIMEOUT_MS
+    } else {
+        timeout_ms
+    };
+    dispatch_daemon_request_async(c, req, effective_timeout_ms, cb, ctx);
+}
+
+/// Synchronous convenience wrapper over [`thurm_git_diff_scoped_async`] (12 s default timeout).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_git_diff_scoped(
+    client: *mut thurm_client,
+    pane: u64,
+    scope_json: *const c_char,
+) -> *mut c_char {
+    sync_from_async(|cb, ctx| unsafe {
+        thurm_git_diff_scoped_async(client, pane, scope_json, 0, cb, ctx);
+    })
+}
+
+/// Asynchronously fetches recent commits for `pane`'s repository. Requires `git-diff-scopes`.
+///
+/// `limit == 0` sends `limit: None` (daemon default: 20); non-zero values are clamped to
+/// `1..=50`. `timeout_ms == 0` defaults to `12000` ms. Guarantees `cb` is invoked on every exit
+/// path.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_git_commits_async(
+    client: *mut thurm_client,
+    pane: u64,
+    limit: u32,
+    timeout_ms: u64,
+    cb: thurm_response_cb,
+    ctx: *mut c_void,
+) {
+    let reply = move |ctx: Ctx, out: String| {
+        if let Some(cb) = cb {
+            unsafe { cb(ctx.0, into_c(out)) };
+        }
+    };
+    let ctx = Ctx(ctx);
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return reply(ctx, error_json("null client"));
+    };
+    if direct_host(c) {
+        return reply(ctx, error_json("git diff requires a paired host running Thurm"));
+    }
+    if !c.client.has_capability(thurm_proto::CAP_GIT_DIFF_SCOPES) {
+        return reply(
+            ctx,
+            error_json("this daemon does not support git commit history"),
+        );
+    }
+    let req_limit = (limit > 0).then(|| limit.clamp(1, 50));
+    let effective_timeout_ms = if timeout_ms == 0 {
+        DEFAULT_GIT_DIFF_TIMEOUT_MS
+    } else {
+        timeout_ms
+    };
+    dispatch_daemon_request_async(
+        c,
+        Request::GitCommits {
+            pane,
+            limit: req_limit,
+        },
+        effective_timeout_ms,
+        cb,
+        ctx,
+    );
+}
+
+/// Synchronous convenience wrapper over [`thurm_git_commits_async`] (12 s default timeout).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_git_commits(
+    client: *mut thurm_client,
+    pane: u64,
+    limit: u32,
+) -> *mut c_char {
+    sync_from_async(|cb, ctx| unsafe {
+        thurm_git_commits_async(client, pane, limit, 0, cb, ctx);
+    })
 }
 
 impl thurm_client {
@@ -5992,6 +6222,8 @@ mod tests {
             pending_prompt: true,
             permission_actions: true,
             agent_interrupt: true,
+            git_diff: true,
+            git_diff_scopes: true,
         };
         let caps_none = RequestCaps {
             idempotency: false,
@@ -5999,6 +6231,8 @@ mod tests {
             pending_prompt: false,
             permission_actions: false,
             agent_interrupt: false,
+            git_diff: false,
+            git_diff_scopes: false,
         };
         assert!(matches!(
             parse_request_str(
@@ -11577,6 +11811,8 @@ mod tests {
             pending_prompt: true,
             permission_actions: true,
             agent_interrupt: true,
+            git_diff: true,
+            git_diff_scopes: true,
         };
         let caps_none = RequestCaps {
             idempotency: false,
@@ -11584,6 +11820,8 @@ mod tests {
             pending_prompt: false,
             permission_actions: false,
             agent_interrupt: false,
+            git_diff: false,
+            git_diff_scopes: false,
         };
 
         // Gating when capability is absent.
@@ -11968,5 +12206,362 @@ mod tests {
         );
         unsafe { thurm_disconnect(modern_client) };
         modern_server.join().unwrap();
+    }
+
+    #[test]
+    fn git_diff_and_commits_parse_request_gating_and_commit_ref_validation() {
+        let caps_all = RequestCaps {
+            idempotency: true,
+            undo_close: true,
+            pending_prompt: true,
+            permission_actions: true,
+            agent_interrupt: true,
+            git_diff: true,
+            git_diff_scopes: true,
+        };
+        let caps_legacy_diff = RequestCaps {
+            git_diff_scopes: false,
+            ..caps_all
+        };
+        let caps_none = RequestCaps {
+            idempotency: false,
+            undo_close: false,
+            pending_prompt: false,
+            permission_actions: false,
+            agent_interrupt: false,
+            git_diff: false,
+            git_diff_scopes: false,
+        };
+
+        // Fail closed when capabilities are absent.
+        assert!(parse_request_str(r#"{"GitDiff":{"pane":4}}"#, caps_none).is_err());
+        assert!(
+            parse_request_str(r#"{"GitDiffScoped":{"pane":4,"scope":"working"}}"#, caps_none)
+                .is_err()
+        );
+        assert!(
+            parse_request_str(
+                r#"{"GitDiffScoped":{"pane":4,"scope":"working"}}"#,
+                caps_legacy_diff
+            )
+            .is_err()
+        );
+        assert!(
+            parse_request_str(
+                r#"{"GitDiffScoped":{"pane":4,"scope":"staged"}}"#,
+                caps_legacy_diff
+            )
+            .is_err()
+        );
+        assert!(parse_request_str(r#"{"GitCommits":{"pane":4,"limit":10}}"#, caps_none).is_err());
+        assert!(
+            parse_request_str(r#"{"GitCommits":{"pane":4,"limit":10}}"#, caps_legacy_diff).is_err()
+        );
+
+        // Legacy `git-diff` allows plain Request::GitDiff.
+        assert!(matches!(
+            parse_request_str(r#"{"GitDiff":{"pane":4}}"#, caps_legacy_diff),
+            Ok(Request::GitDiff { pane: 4 })
+        ));
+
+        // Modern `git-diff-scopes` normalizes and validates commit refs.
+        assert!(matches!(
+            parse_request_str(
+                r#"{"GitDiffScoped":{"pane":4,"scope":{"commit":{"rev":"  HEAD~1  "}}}}"#,
+                caps_all
+            ),
+            Ok(Request::GitDiffScoped {
+                pane: 4,
+                scope: GitDiffScope::Commit { rev: Some(r) },
+            }) if r == "HEAD~1"
+        ));
+        assert!(matches!(
+            parse_request_str(
+                r#"{"GitDiffScoped":{"pane":4,"scope":{"commit":{"rev":"   "}}}}"#,
+                caps_all
+            ),
+            Ok(Request::GitDiffScoped {
+                pane: 4,
+                scope: GitDiffScope::Commit { rev: None },
+            })
+        ));
+        assert!(matches!(
+            parse_request_str(r#"{"GitCommits":{"pane":4,"limit":25}}"#, caps_all),
+            Ok(Request::GitCommits {
+                pane: 4,
+                limit: Some(25),
+            })
+        ));
+
+        // Reject dangerous / invalid commit refs.
+        let long_ref = "a".repeat(257);
+        for bad in [
+            "--output=/tmp/x",
+            "-n",
+            "main..feature",
+            "HEAD~1 extra",
+            "HEAD\n--flag",
+            "HEAD\x00",
+            &long_ref,
+        ] {
+            let json = serde_json::json!({
+                "GitDiffScoped": {
+                    "pane": 4,
+                    "scope": { "commit": { "rev": bad } }
+                }
+            })
+            .to_string();
+            let err = parse_request_str(&json, caps_all).unwrap_err();
+            assert_eq!(err, "Invalid commit reference.", "for {bad:?}");
+        }
+    }
+
+    #[test]
+    fn git_diff_and_commits_ffi_exports_capability_fallback_and_async() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, GitCommitInfo, GitDiff, GitDiffFile, GitFileStatus, ServerMessage, codec};
+
+        unsafe fn take_json(ptr: *mut c_char) -> serde_json::Value {
+            assert!(!ptr.is_null());
+            let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            unsafe { thurm_string_free(ptr) };
+            serde_json::from_str(&s).unwrap_or_else(|e| panic!("invalid JSON {s:?}: {e}"))
+        }
+
+        unsafe extern "C" fn collect_cb(ctx: *mut c_void, json: *mut c_char) {
+            let tx = unsafe { Box::from_raw(ctx as *mut std::sync::mpsc::Sender<serde_json::Value>) };
+            let val = unsafe { take_json(json) };
+            let _ = tx.send(val);
+        }
+
+        let call_diff_async = |c: *mut thurm_client, pane: u64, scope: Option<&CStr>, timeout_ms: u64| -> serde_json::Value {
+            let (tx, rx) = std::sync::mpsc::channel();
+            unsafe {
+                thurm_git_diff_scoped_async(
+                    c,
+                    pane,
+                    scope.map_or(std::ptr::null(), CStr::as_ptr),
+                    timeout_ms,
+                    Some(collect_cb),
+                    Box::into_raw(Box::new(tx)) as *mut c_void,
+                );
+            }
+            rx.recv_timeout(std::time::Duration::from_secs(2))
+                .expect("async diff callback not invoked")
+        };
+
+        let call_commits_async = |c: *mut thurm_client, pane: u64, limit: u32, timeout_ms: u64| -> serde_json::Value {
+            let (tx, rx) = std::sync::mpsc::channel();
+            unsafe {
+                thurm_git_commits_async(
+                    c,
+                    pane,
+                    limit,
+                    timeout_ms,
+                    Some(collect_cb),
+                    Box::into_raw(Box::new(tx)) as *mut c_void,
+                );
+            }
+            rx.recv_timeout(std::time::Duration::from_secs(2))
+                .expect("async commits callback not invoked")
+        };
+
+        // 1. Null client checks (sync + async).
+        assert!(!unsafe { thurm_supports_git_diff(std::ptr::null_mut()) });
+        assert!(!unsafe { thurm_supports_git_diff_scopes(std::ptr::null_mut()) });
+        let v = unsafe { take_json(thurm_git_diff_scoped(std::ptr::null_mut(), 1, std::ptr::null())) };
+        assert!(v.get("error").and_then(|e| e.as_str()).is_some(), "{v}");
+        let v = unsafe { take_json(thurm_git_commits(std::ptr::null_mut(), 1, 20)) };
+        assert!(v.get("error").and_then(|e| e.as_str()).is_some(), "{v}");
+        let v = call_diff_async(std::ptr::null_mut(), 1, None, 0);
+        assert!(v.get("error").and_then(|e| e.as_str()).is_some(), "{v}");
+        let v = call_commits_async(std::ptr::null_mut(), 1, 20, 0);
+        assert!(v.get("error").and_then(|e| e.as_str()).is_some(), "{v}");
+
+        let spawn_mock = |caps: Vec<String>| {
+            let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+            let reqs = Arc::new(Mutex::new(Vec::<Request>::new()));
+            let reqs_log = reqs.clone();
+            let server = std::thread::spawn(move || {
+                while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_stream) {
+                    let resp = match &env.request {
+                        Request::Hello { .. } => Response::Hello {
+                            version: thurm_proto::PROTOCOL_VERSION,
+                            daemon_pid: 1,
+                            restored: false,
+                            build: "mock".into(),
+                            capabilities: caps.clone(),
+                        },
+                        Request::GitDiff { .. } | Request::GitDiffScoped { .. } => {
+                            reqs_log.lock().push(env.request.clone());
+                            Response::GitDiff(GitDiff {
+                                root: "/tmp/repo".into(),
+                                branch: "main".into(),
+                                files: vec![GitDiffFile {
+                                    path: "src/lib.rs".into(),
+                                    old_path: None,
+                                    status: GitFileStatus::Modified,
+                                    added: 2,
+                                    removed: 1,
+                                    patch: "@@ -1 +1,2 @@\n-a\n+a\n+b\n".into(),
+                                    binary: false,
+                                    truncated: false,
+                                }],
+                                truncated: false,
+                            })
+                        }
+                        Request::GitCommits { .. } => {
+                            reqs_log.lock().push(env.request.clone());
+                            Response::GitCommits(vec![GitCommitInfo {
+                                oid: "0123456789abcdef0123456789abcdef01234567".into(),
+                                short_oid: "0123456".into(),
+                                summary: "feat: diff".into(),
+                                author: "Test".into(),
+                                timestamp: 1_700_000_000,
+                            }])
+                        }
+                        other => {
+                            reqs_log.lock().push(other.clone());
+                            Response::Ok
+                        }
+                    };
+                    if codec::write_message(
+                        &mut s_stream,
+                        &ServerMessage::Response {
+                            id: env.id,
+                            result: Ok(resp),
+                        },
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let c = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+                let cl = Client::from_stream(c_stream, "ffi-diff", false, &[], on_ev, on_disc)
+                    .map_err(|e| e.to_string())?;
+                Ok((cl, None))
+            })
+            .unwrap();
+            (c, reqs, server)
+        };
+
+        // 2. Legacy daemon without git-diff or git-diff-scopes.
+        let (no_diff_c, no_diff_reqs, no_diff_srv) =
+            spawn_mock(vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()]);
+        assert!(!unsafe { thurm_supports_git_diff(no_diff_c) });
+        assert!(!unsafe { thurm_supports_git_diff_scopes(no_diff_c) });
+        let v = call_diff_async(no_diff_c, 7, None, 0);
+        assert!(v.get("error").is_some(), "{v}");
+        let v = call_commits_async(no_diff_c, 7, 20, 0);
+        assert!(v.get("error").is_some(), "{v}");
+        assert!(no_diff_reqs.lock().is_empty());
+        unsafe { thurm_disconnect(no_diff_c) };
+        no_diff_srv.join().unwrap();
+
+        // 3. Legacy daemon with CAP_GIT_DIFF only (no CAP_GIT_DIFF_SCOPES).
+        let (legacy_c, legacy_reqs, legacy_srv) = spawn_mock(vec![
+            thurm_proto::CAP_ACTIVE_SIZE.to_owned(),
+            thurm_proto::CAP_GIT_DIFF.to_owned(),
+        ]);
+        assert!(unsafe { thurm_supports_git_diff(legacy_c) });
+        assert!(!unsafe { thurm_supports_git_diff_scopes(legacy_c) });
+
+        // Working scope (NULL or "working") falls back to Request::GitDiff.
+        let v = call_diff_async(legacy_c, 7, None, 0);
+        assert_eq!(v["GitDiff"]["branch"], "main");
+        let v = unsafe { take_json(thurm_git_diff_scoped(legacy_c, 8, c"\"working\"".as_ptr())) };
+        assert_eq!(v["GitDiff"]["root"], "/tmp/repo");
+
+        // Scoped diffs and commits fail closed without sending wire frames.
+        for bad_scope in [c"\"staged\"", c"\"unstaged\"", c"{\"commit\":{}}"] {
+            let v = call_diff_async(legacy_c, 7, Some(bad_scope), 0);
+            assert!(v.get("error").is_some(), "{v}");
+        }
+        let v = call_commits_async(legacy_c, 7, 20, 0);
+        assert!(v.get("error").is_some(), "{v}");
+        assert!(matches!(
+            legacy_reqs.lock().as_slice(),
+            [Request::GitDiff { pane: 7 }, Request::GitDiff { pane: 8 }]
+        ));
+        unsafe { thurm_disconnect(legacy_c) };
+        legacy_srv.join().unwrap();
+
+        // 4. Modern daemon with CAP_GIT_DIFF + CAP_GIT_DIFF_SCOPES.
+        let (modern_c, modern_reqs, modern_srv) = spawn_mock(
+            thurm_proto::CAPABILITIES
+                .iter()
+                .map(|c| (*c).to_owned())
+                .collect(),
+        );
+        assert!(unsafe { thurm_supports_git_diff(modern_c) });
+        assert!(unsafe { thurm_supports_git_diff_scopes(modern_c) });
+
+        // Invalid JSON / invalid commit refs fail closed before wire dispatch.
+        assert!(call_diff_async(modern_c, 7, Some(c"not-json"), 0).get("error").is_some());
+        assert!(
+            call_diff_async(modern_c, 7, Some(c"{\"commit\":{\"rev\":\"--flag\"}}"), 0)
+                .get("error")
+                .is_some()
+        );
+        assert!(
+            call_diff_async(modern_c, 7, Some(c"{\"commit\":{\"rev\":\"a..b\"}}"), 0)
+                .get("error")
+                .is_some()
+        );
+        assert!(modern_reqs.lock().is_empty());
+
+        let v = call_diff_async(modern_c, 7, None, 0);
+        assert_eq!(v["GitDiff"]["files"][0]["path"], "src/lib.rs");
+        let v = call_diff_async(modern_c, 7, Some(c"\"staged\""), 5000);
+        assert_eq!(v["GitDiff"]["branch"], "main");
+        let v = call_diff_async(modern_c, 7, Some(c"\"unstaged\""), 0);
+        assert_eq!(v["GitDiff"]["branch"], "main");
+        let v = unsafe {
+            take_json(thurm_git_diff_scoped(
+                modern_c,
+                7,
+                c"{\"commit\":{\"rev\":\"  HEAD~1  \"}}".as_ptr(),
+            ))
+        };
+        assert_eq!(v["GitDiff"]["branch"], "main");
+
+        let v = call_commits_async(modern_c, 7, 0, 0);
+        assert_eq!(v["GitCommits"][0]["short_oid"], "0123456");
+        let v = unsafe { take_json(thurm_git_commits(modern_c, 7, 100)) };
+        assert_eq!(v["GitCommits"][0]["oid"], "0123456789abcdef0123456789abcdef01234567");
+
+        assert!(matches!(
+            modern_reqs.lock().as_slice(),
+            [
+                Request::GitDiffScoped {
+                    pane: 7,
+                    scope: GitDiffScope::Working,
+                },
+                Request::GitDiffScoped {
+                    pane: 7,
+                    scope: GitDiffScope::Staged,
+                },
+                Request::GitDiffScoped {
+                    pane: 7,
+                    scope: GitDiffScope::Unstaged,
+                },
+                Request::GitDiffScoped {
+                    pane: 7,
+                    scope: GitDiffScope::Commit { rev: Some(r) },
+                },
+                Request::GitCommits {
+                    pane: 7,
+                    limit: None,
+                },
+                Request::GitCommits {
+                    pane: 7,
+                    limit: Some(50),
+                },
+            ] if r == "HEAD~1"
+        ));
+        unsafe { thurm_disconnect(modern_c) };
+        modern_srv.join().unwrap();
     }
 }

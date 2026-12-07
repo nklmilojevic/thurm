@@ -110,19 +110,13 @@ fn resolve_repo_and_branch(cwd: &str) -> Result<(String, String, bool), String> 
     Ok((root, branch, has_head))
 }
 
-fn validate_commit_ref(rev: Option<&str>) -> Result<&str, String> {
-    let target = rev
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("HEAD");
-    if target.len() > 256
-        || target.starts_with('-')
-        || target.contains("..")
-        || target.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err("Invalid commit reference.".into());
-    }
-    Ok(target)
+fn validate_commit_ref(rev: Option<&str>) -> Result<String, String> {
+    let Some(raw) = rev else {
+        return Ok("HEAD".to_owned());
+    };
+    Ok(thurm_proto::validate_commit_ref(raw)
+        .map_err(str::to_owned)?
+        .unwrap_or_else(|| "HEAD".to_owned()))
 }
 
 /// Bounded working-tree diff (tracked changes vs HEAD plus untracked text files) for `cwd`,

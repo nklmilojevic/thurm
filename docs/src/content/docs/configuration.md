@@ -178,6 +178,7 @@ the defaults alone.
 | `toggle_sidebar` | View > Hide Sidebar |
 | `toggle_todo_inspector` | View > Show Todo Inspector |
 | `toggle_pane_chat` | View > Show Agent Chat |
+| `toggle_diff_inspector` | View > Show Diff Inspector |
 | `toggle_active_pane_border` | View > Show Active Pane Border |
 | `zoom_split` | View > Zoom Split |
 | `toggle_floating_panes` | View > Show Floating Panes |

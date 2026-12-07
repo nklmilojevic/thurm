@@ -84,6 +84,38 @@
 ---@field action thurm.PermissionAction
 ---@field reason string? Required when `action == "deny_with_reason"`.
 
+---@class thurm.GitDiffFile
+---@field path string
+---@field old_path string?
+---@field status "modified"|"added"|"deleted"|"renamed"|"untracked"|"unmerged"|"copied"|"type_changed"|"other"
+---@field added integer
+---@field removed integer
+---@field patch string
+---@field binary boolean
+---@field truncated boolean
+
+---@class thurm.GitDiff
+---@field root string
+---@field branch string
+---@field files thurm.GitDiffFile[]
+---@field truncated boolean
+
+---@class thurm.GitCommitInfo
+---@field oid string
+---@field short_oid string
+---@field summary string
+---@field author string
+---@field timestamp integer
+
+---@class thurm.GitDiffOptions
+---@field pane integer? Defaults to `thurm.pane` or `thurm.focused()`.
+---@field scope ("working"|"staged"|"unstaged"|"commit")? Defaults to `"working"` (or `"commit"` when `rev` is provided).
+---@field rev string? Commit revision when `scope == "commit"` (defaults to `"HEAD"`).
+
+---@class thurm.GitCommitsOptions
+---@field pane integer? Defaults to `thurm.pane` or `thurm.focused()`.
+---@field limit integer? Maximum commits to return (`1..50`, daemon default `20`).
+
 ---@class thurm.PanePorts
 ---@field pane integer
 ---@field ports thurm.Port[]
@@ -271,6 +303,18 @@ function thurm.answer(opts) end
 ---@param pane integer? Defaults to `thurm.pane` or `thurm.focused()`.
 ---@return boolean
 function thurm.interrupt(pane) end
+
+thurm.git = {}
+
+--- Fetches a scoped git diff for `opts` (a pane ID, an options table, or nil for the current pane's working diff).
+---@param opts (integer|thurm.GitDiffOptions)?
+---@return thurm.GitDiff
+function thurm.git.diff(opts) end
+
+--- Fetches recent git commits for `opts` (a pane ID, an options table, or nil for the current pane).
+---@param opts (integer|thurm.GitCommitsOptions)?
+---@return thurm.GitCommitInfo[]
+function thurm.git.commits(opts) end
 
 --- Waits until the pane's command finishes (default), or `match` (a regex) shows, it is `idle`
 --- for some seconds, its process `exit`s, or its `agent` is free. True when it came (with the

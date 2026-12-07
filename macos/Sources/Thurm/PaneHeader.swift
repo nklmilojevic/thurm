@@ -32,6 +32,7 @@ final class PaneHeader: NSView {
     private let copyBadgeContainer = NSView()
     private let copyBadgeLabel = NSTextField(labelWithString: "")
     private let todoButton = NSButton(title: "", target: nil, action: nil)
+    private let diffButton = NSButton(title: "", target: nil, action: nil)
     private let badgeStack = NSStackView()
     private let buttons = NSStackView()
     private var chatButton: HeaderButton?
@@ -39,8 +40,10 @@ final class PaneHeader: NSView {
     private var floatButton: NSButton?
     private var minimizeButton: NSButton?
     private var focused = false
+    private var hasDiffStats = false
     private var iconKind: PaneIcon?
     private lazy var iconLeading = icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.leading)
+    static let minDiffBadgeHeaderWidth: CGFloat = 320
 
     struct ProgramBackground: Equatable {
         let rgb: UInt32
@@ -64,6 +67,7 @@ final class PaneHeader: NSView {
         self.pane = pane
         super.init(frame: .zero)
         icon.imageScaling = .scaleProportionallyDown
+        icon.setContentCompressionResistancePriority(.required, for: .horizontal)
         dot.wantsLayer = true
         dot.layer?.cornerRadius = 3
         title.font = .systemFont(ofSize: 13, weight: .semibold)
@@ -85,8 +89,19 @@ final class PaneHeader: NSView {
         todoButton.layer?.cornerRadius = 9
         todoButton.contentTintColor = .secondaryLabelColor
         todoButton.setContentHuggingPriority(.required, for: .horizontal)
-        todoButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        todoButton.setContentCompressionResistancePriority(.defaultLow + 2, for: .horizontal)
         todoButton.isHidden = true
+        diffButton.isBordered = false
+        diffButton.target = self
+        diffButton.action = #selector(toggleDiff)
+        diffButton.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+        diffButton.imagePosition = .imageLeading
+        diffButton.wantsLayer = true
+        diffButton.layer?.cornerRadius = 9
+        diffButton.contentTintColor = .secondaryLabelColor
+        diffButton.setContentHuggingPriority(.required, for: .horizontal)
+        diffButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        diffButton.isHidden = true
         copyBadgeContainer.wantsLayer = true
         copyBadgeContainer.layer?.cornerRadius = 9
         copyBadgeContainer.layer?.borderWidth = 0.5
@@ -110,12 +125,15 @@ final class PaneHeader: NSView {
         badgeStack.spacing = 6
         badgeStack.alignment = .centerY
         badgeStack.setContentHuggingPriority(.required, for: .horizontal)
-        badgeStack.setContentCompressionResistancePriority(.required, for: .horizontal)
+        badgeStack.setContentCompressionResistancePriority(.defaultLow + 1, for: .horizontal)
         badgeStack.addArrangedSubview(copyBadgeContainer)
+        badgeStack.addArrangedSubview(diffButton)
         badgeStack.addArrangedSubview(todoButton)
+        diffButton.heightAnchor.constraint(equalToConstant: 19).isActive = true
         todoButton.heightAnchor.constraint(equalToConstant: 19).isActive = true
         buttons.orientation = .horizontal
         buttons.spacing = 0
+        buttons.setContentCompressionResistancePriority(.required, for: .horizontal)
         for (symbol, label, action) in [
             ("bubble.left.and.text.bubble.right", "Show Agent Chat", #selector(toggleChat)),
             ("rectangle.split.2x1", "Split Right", #selector(splitRight)),
@@ -146,6 +164,8 @@ final class PaneHeader: NSView {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
         }
+        let minTitleWidth = title.widthAnchor.constraint(greaterThanOrEqualToConstant: 48)
+        minTitleWidth.priority = .defaultHigh
         NSLayoutConstraint.activate([
             iconLeading,
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -157,6 +177,7 @@ final class PaneHeader: NSView {
             dot.bottomAnchor.constraint(equalTo: icon.bottomAnchor, constant: 1),
             title.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 7),
             title.centerYAnchor.constraint(equalTo: centerYAnchor),
+            minTitleWidth,
             statusLabel.leadingAnchor.constraint(equalTo: title.trailingAnchor, constant: 8),
             statusLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
             statusLabel.trailingAnchor.constraint(lessThanOrEqualTo: badgeStack.leadingAnchor, constant: -6),
@@ -174,6 +195,22 @@ final class PaneHeader: NSView {
     }
 
     override var isFlipped: Bool { true }
+
+    override func layout() {
+        let shouldHideDiff = !(hasDiffStats && bounds.width >= Self.minDiffBadgeHeaderWidth)
+        if diffButton.isHidden != shouldHideDiff {
+            diffButton.isHidden = shouldHideDiff
+        }
+        super.layout()
+    }
+
+    var isDiffBadgeVisibleForTesting: Bool {
+        !diffButton.isHidden
+    }
+
+    func clickDiffBadgeForTesting() {
+        toggleDiff()
+    }
 
     var copyBadgeTextForTesting: String? {
         copyBadgeContainer.isHidden ? nil : copyBadgeLabel.stringValue
@@ -305,6 +342,46 @@ final class PaneHeader: NSView {
         } else if !copyBadgeContainer.isHidden {
             copyBadgeContainer.isHidden = true
         }
+        if let git = info?.git, git.added > 0 || git.removed > 0 {
+            hasDiffStats = true
+            let font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
+            let attr = NSMutableAttributedString(string: " ")
+            if git.added > 0 {
+                attr.append(NSAttributedString(
+                    string: "+\(git.added)",
+                    attributes: [.font: font, .foregroundColor: cfg.chrome.success]
+                ))
+            }
+            if git.added > 0 && git.removed > 0 {
+                attr.append(NSAttributedString(
+                    string: "/",
+                    attributes: [.font: font, .foregroundColor: cfg.chrome.contentTertiary]
+                ))
+            }
+            if git.removed > 0 {
+                attr.append(NSAttributedString(
+                    string: "-\(git.removed)",
+                    attributes: [.font: font, .foregroundColor: cfg.chrome.danger]
+                ))
+            }
+            attr.append(NSAttributedString(string: " "))
+            diffButton.image = NSImage(systemSymbolName: "doc.text.magnifyingglass", accessibilityDescription: "Git diff")?
+                .withSymbolConfiguration(.init(pointSize: 9.5, weight: .semibold))
+            diffButton.attributedTitle = attr
+            diffButton.contentTintColor = cfg.chrome.contentSecondary
+            diffButton.layer?.backgroundColor = cfg.chrome.control.cgColor
+            let branchLabel = git.branch.isEmpty ? "HEAD" : git.branch
+            diffButton.toolTip = "Git diff on \(branchLabel): +\(git.added) -\(git.removed) (⌥⌘G)"
+            let shouldHideDiff = bounds.width < Self.minDiffBadgeHeaderWidth
+            if diffButton.isHidden != shouldHideDiff {
+                diffButton.isHidden = shouldHideDiff
+            }
+        } else {
+            hasDiffStats = false
+            if !diffButton.isHidden {
+                diffButton.isHidden = true
+            }
+        }
         if let todo = TodoStore.shared.summary(for: pane), todo.total > 0 {
             let pillTint = todo.isAllDone ? cfg.chrome.success : (todo.active > 0 ? cfg.chrome.info : cfg.chrome.contentSecondary)
             let symbol = todo.isAllDone ? "checkmark.circle.fill" : "checklist"
@@ -425,6 +502,7 @@ final class PaneHeader: NSView {
     @objc private func zoom() { act { $0.toggleZoom(nil) } }
     @objc private func close() { act { $0.closePane(nil) } }
     @objc private func toggleTodo() { act { $0.toggleTodoInspector(nil) } }
+    @objc private func toggleDiff() { act { $0.toggleDiffInspector(nil) } }
 }
 
 /// A pane header button: brightens and shows a rounded backdrop while the pointer is over it, so

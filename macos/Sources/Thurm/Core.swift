@@ -794,6 +794,7 @@ final class Core {
     func disconnect(_ host: HostId = localHost) {
         dirtyTracker.removeAll(host: host)
         AgentMediaLoader.shared.cancelHost(host)
+        AgentPromptQueue.shared.handleDisconnect(host: host)
         let wasConnecting = connecting.removeValue(forKey: host) != nil
         let c = clients.removeValue(forKey: host)
         if wasConnecting || c != nil {
@@ -852,6 +853,16 @@ final class Core {
                 core.dispatchingEventSequence = seq
                 defer { core.dispatchingEventSequence = prev }
                 core.delegate?.coreDidReceiveEvent(v.name, payload: v.payload, host: host)
+                switch v.name {
+                case "PaneClosed":
+                    if let d = v.payload as? [String: Any], let id = jsonUInt64(d["pane"]) {
+                        AgentPromptQueue.shared.clearPane(PaneKey(host, id))
+                    }
+                case "Disconnected":
+                    AgentPromptQueue.shared.handleDisconnect(host: host)
+                default:
+                    break
+                }
             }
         }
     }
@@ -1801,6 +1812,193 @@ final class Core {
             }
         }
         return (resolvedMime, assembled)
+    }
+
+    // MARK: Git Diff & Agent Prompt
+
+    enum GitDiffError: LocalizedError, Sendable {
+        case notConnected(HostId)
+        case unsupported(String)
+        case invalidCommitRef
+        case invalidPrompt
+        case invalidResponse
+        case daemon(String)
+
+        var errorDescription: String? {
+            switch self {
+            case .notConnected(let host):
+                return "\(host) is not connected."
+            case .unsupported(let message):
+                return message
+            case .invalidCommitRef:
+                return "Invalid commit reference."
+            case .invalidPrompt:
+                return "Prompt must contain text."
+            case .invalidResponse:
+                return "Unexpected response from daemon."
+            case .daemon(let message):
+                return message
+            }
+        }
+    }
+
+    func supportsGitDiff(host: HostId = localHost) -> Bool {
+        guard let c = clients[host] else { return false }
+        return thurm_supports_git_diff(c)
+    }
+
+    func supportsGitDiffScopes(host: HostId = localHost) -> Bool {
+        guard let c = clients[host] else { return false }
+        return thurm_supports_git_diff_scopes(c)
+    }
+
+    func fetchGitDiffAsync(
+        _ pane: PaneKey,
+        scope: GitDiffScope = .working,
+        timeoutMs: UInt64 = 12_000,
+        completion: @escaping @MainActor @Sendable (Result<GitDiff, Error>) -> Void
+    ) {
+        assert(Thread.isMainThread, "Core requests resolve connections on the main thread")
+        if case .commit(let rev) = scope, !GitDiffScope.isValidCommitRef(rev) {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { completion(.failure(GitDiffError.invalidCommitRef)) }
+            }
+            return
+        }
+        guard let c = clients[pane.host] else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { completion(.failure(GitDiffError.notConnected(pane.host))) }
+            }
+            return
+        }
+        if scope != .working, !thurm_supports_git_diff_scopes(c) {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    completion(.failure(GitDiffError.unsupported("This daemon does not support scoped git diffs.")))
+                }
+            }
+            return
+        }
+        let box = Unmanaged.passRetained(ResponseBox { resp in
+            if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
+                completion(.failure(GitDiffError.daemon(err)))
+            } else if let diff = GitDiff(json: resp) {
+                completion(.success(diff))
+            } else if resp == nil {
+                completion(.failure(GitDiffError.notConnected(pane.host)))
+            } else {
+                completion(.failure(GitDiffError.invalidResponse))
+            }
+        }).toOpaque()
+        let effectiveTimeout = timeoutMs == 0 ? 12_000 : timeoutMs
+        scope.wireJSONString.withCString { scopePtr in
+            thurm_git_diff_scoped_async(c, pane.id, scopePtr, effectiveTimeout, { ctx, raw in
+                guard let ctx else { return }
+                let box = Unmanaged<ResponseBox>.fromOpaque(ctx).takeRetainedValue()
+                let text: String? = raw.map { ptr in
+                    defer { thurm_string_free(ptr) }
+                    return String(cString: ptr)
+                }
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        box.completion(text.flatMap(JSON.decode))
+                    }
+                }
+            }, box)
+        }
+    }
+
+    func fetchGitCommitsAsync(
+        _ pane: PaneKey,
+        limit: Int = 25,
+        timeoutMs: UInt64 = 12_000,
+        completion: @escaping @MainActor @Sendable (Result<[GitCommitInfo], Error>) -> Void
+    ) {
+        assert(Thread.isMainThread, "Core requests resolve connections on the main thread")
+        guard let c = clients[pane.host] else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { completion(.failure(GitDiffError.notConnected(pane.host))) }
+            }
+            return
+        }
+        guard thurm_supports_git_diff_scopes(c) else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    completion(.failure(GitDiffError.unsupported("This daemon does not support git commit history.")))
+                }
+            }
+            return
+        }
+        let clampedLimit = UInt32(min(50, max(1, limit)))
+        let effectiveTimeout = timeoutMs == 0 ? 12_000 : timeoutMs
+        let box = Unmanaged.passRetained(ResponseBox { resp in
+            if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
+                completion(.failure(GitDiffError.daemon(err)))
+            } else if let commits = GitCommitInfo.decodeList(from: resp) {
+                completion(.success(commits))
+            } else if resp == nil {
+                completion(.failure(GitDiffError.notConnected(pane.host)))
+            } else {
+                completion(.failure(GitDiffError.invalidResponse))
+            }
+        }).toOpaque()
+        thurm_git_commits_async(c, pane.id, clampedLimit, effectiveTimeout, { ctx, raw in
+            guard let ctx else { return }
+            let box = Unmanaged<ResponseBox>.fromOpaque(ctx).takeRetainedValue()
+            let text: String? = raw.map { ptr in
+                defer { thurm_string_free(ptr) }
+                return String(cString: ptr)
+            }
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    box.completion(text.flatMap(JSON.decode))
+                }
+            }
+        }, box)
+    }
+
+    func submitAgentPromptAsync(
+        _ pane: PaneKey,
+        text: String,
+        timeoutMs: UInt64 = AgentStreamStore.defaultPromptTimeoutMs,
+        completion: @escaping @MainActor @Sendable (Result<Void, Error>) -> Void
+    ) {
+        assert(Thread.isMainThread, "Core requests resolve connections on the main thread")
+        let normalized = DiffReviewFormatter.sanitizePromptText(text)
+        guard !normalized.isEmpty else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { completion(.failure(GitDiffError.invalidPrompt)) }
+            }
+            return
+        }
+        guard isConnected(pane.host) else {
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated { completion(.failure(GitDiffError.notConnected(pane.host))) }
+            }
+            return
+        }
+        let effectiveTimeoutMs = max(1, timeoutMs)
+        let payload = AgentStreamStore.makeAgentPromptPayload(
+            pane: pane.id,
+            text: normalized,
+            timeoutMs: effectiveTimeoutMs
+        )
+        let rpcTimeout = max(15.0, TimeInterval(effectiveTimeoutMs) / 1000.0 + 5.0)
+        requestAsync(object: payload, host: pane.host, timeout: rpcTimeout) { resp in
+            guard let resp else {
+                completion(.failure(GitDiffError.notConnected(pane.host)))
+                return
+            }
+            if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
+                completion(.failure(GitDiffError.daemon(err)))
+                return
+            }
+            if JSON.variant(resp)?.name == "AgentPrompt" {
+                completion(.success(()))
+            } else {
+                completion(.failure(GitDiffError.invalidResponse))
+            }
+        }
     }
 
     // MARK: Remote operations

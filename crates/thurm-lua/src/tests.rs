@@ -41,6 +41,32 @@ impl Host for FakeHost {
             "request" if params["request"] == "Nulls" => {
                 Ok(json!({ "gone": null, "list": [1, null, { "gone": null, "deep": [null, 2] }] }))
             }
+            "request" if params["request"].get("GitDiffScoped").is_some() => Ok(json!({
+                "GitDiff": {
+                    "root": "/tmp/repo",
+                    "branch": "main",
+                    "truncated": false,
+                    "files": [{
+                        "path": "src/lib.rs",
+                        "old_path": null,
+                        "status": "modified",
+                        "added": 2,
+                        "removed": 1,
+                        "patch": "@@ -1 +1,2 @@\n-a\n+a\n+b\n",
+                        "binary": false,
+                        "truncated": false,
+                    }]
+                }
+            })),
+            "request" if params["request"].get("GitCommits").is_some() => Ok(json!({
+                "GitCommits": [{
+                    "oid": "0123456789abcdef0123456789abcdef01234567",
+                    "short_oid": "0123456",
+                    "summary": "feat: diff",
+                    "author": "Test",
+                    "timestamp": 1_700_000_000u64,
+                }]
+            })),
             "request" => Ok(json!({ "Panes": [{ "id": 7 }] })),
             "ports.list" if params["pane"] == 3 => Ok(json!([{
                 "pane": 3,
@@ -2323,6 +2349,104 @@ fn lua_pending_answer_and_interrupt_validate_and_send_expected_wire_payloads() {
             json!({ "GetPendingPrompt": { "pane": 15 } }),
             json!({ "AnswerPermissionWith": { "pane": 15, "prompt": 42, "action": "AllowOnce" } }),
             json!({ "InterruptAgent": { "pane": 15 } }),
+        ]
+    );
+}
+
+#[test]
+fn lua_git_diff_and_commits_validate_and_send_expected_wire_payloads() {
+    let f = fixture();
+    let r = run(
+        &f,
+        r#"
+        local d0 = thurm.git.diff()
+        local d1 = thurm.git.diff(7)
+        local d2 = thurm.git.diff({ pane = 7, scope = "staged" })
+        local d3 = thurm.git.diff({ pane = 7, scope = "unstaged" })
+        local d4 = thurm.git.diff({ pane = 7, scope = "commit", rev = "HEAD~1" })
+        local d5 = thurm.git.diff({ rev = "abc123" })
+        local d6 = thurm.git.diff({ pane = 7, scope = "commit" })
+        local c0 = thurm.git.commits()
+        local c1 = thurm.git.commits(7)
+        local c2 = thurm.git.commits({ pane = 7, limit = 10 })
+
+        -- Validation errors must fail before sending wire requests.
+        assert(not pcall(thurm.git.diff, 1.5))
+        assert(not pcall(thurm.git.diff, -1))
+        assert(not pcall(thurm.git.diff, "staged"))
+        assert(not pcall(thurm.git.diff, { pane = 1.5 }))
+        assert(not pcall(thurm.git.diff, { pane = -1 }))
+        assert(not pcall(thurm.git.diff, { scope = "bogus" }))
+        assert(not pcall(thurm.git.diff, { scope = "staged", rev = "HEAD~1" }))
+        assert(not pcall(thurm.git.diff, { rev = "--flag" }))
+        assert(not pcall(thurm.git.diff, { rev = "main..feat" }))
+        assert(not pcall(thurm.git.diff, { rev = "HEAD\u{00a0}1" }))
+        assert(not pcall(thurm.git.diff, { rev = "HEAD\u{0080}" }))
+        assert(not pcall(thurm.git.diff, { rev = string.rep("\xc3\xa9", 129) }))
+        assert(not pcall(thurm.git.diff, { rev = 123 }))
+        assert(not pcall(thurm.git.commits, 1.5))
+        assert(not pcall(thurm.git.commits, -1))
+        assert(not pcall(thurm.git.commits, "7"))
+        assert(not pcall(thurm.git.commits, { pane = 1.5 }))
+        assert(not pcall(thurm.git.commits, { limit = 0 }))
+        assert(not pcall(thurm.git.commits, { limit = 51 }))
+        assert(not pcall(thurm.git.commits, { limit = 1.5 }))
+
+        return {
+            branch = d0.branch,
+            file = d0.files[1].path,
+            d1_root = d1.root,
+            d2_added = d2.files[1].added,
+            d3_len = #d3.files,
+            d4_trunc = d4.truncated,
+            d5_branch = d5.branch,
+            d6_branch = d6.branch,
+            c0_oid = c0[1].short_oid,
+            c1_author = c1[1].author,
+            c2_ts = c2[1].timestamp,
+        }
+        "#,
+    )
+    .unwrap();
+    assert_eq!(
+        r,
+        json!({
+            "branch": "main",
+            "file": "src/lib.rs",
+            "d1_root": "/tmp/repo",
+            "d2_added": 2,
+            "d3_len": 1,
+            "d4_trunc": false,
+            "d5_branch": "main",
+            "d6_branch": "main",
+            "c0_oid": "0123456",
+            "c1_author": "Test",
+            "c2_ts": 1_700_000_000u64,
+        })
+    );
+
+    let reqs: Vec<Value> = f
+        .host
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(m, _)| m == "request")
+        .map(|(_, p)| p["request"].clone())
+        .collect();
+    assert_eq!(
+        reqs,
+        vec![
+            json!({ "GitDiffScoped": { "pane": 3, "scope": "working" } }),
+            json!({ "GitDiffScoped": { "pane": 7, "scope": "working" } }),
+            json!({ "GitDiffScoped": { "pane": 7, "scope": "staged" } }),
+            json!({ "GitDiffScoped": { "pane": 7, "scope": "unstaged" } }),
+            json!({ "GitDiffScoped": { "pane": 7, "scope": { "commit": { "rev": "HEAD~1" } } } }),
+            json!({ "GitDiffScoped": { "pane": 3, "scope": { "commit": { "rev": "abc123" } } } }),
+            json!({ "GitDiffScoped": { "pane": 7, "scope": { "commit": {} } } }),
+            json!({ "GitCommits": { "pane": 3 } }),
+            json!({ "GitCommits": { "pane": 7 } }),
+            json!({ "GitCommits": { "pane": 7, "limit": 10 } }),
         ]
     );
 }

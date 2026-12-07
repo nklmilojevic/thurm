@@ -38,7 +38,7 @@ final class TabSplitViewController: NSSplitViewController {
     private static var collapsedByDefault = false
 
     let sidebar = TabSidebarViewController()
-    let inspector: TodoInspectorController?
+    let inspector: InspectorController?
     private let inspectorItem: NSSplitViewItem?
     private let host = NSViewController()
     private let contentHost: TabContentHostView
@@ -46,19 +46,21 @@ final class TabSplitViewController: NSSplitViewController {
     /// `window.sidebar_width` as last applied, so a reload moves the divider only when it changed.
     private var configuredWidth: CGFloat
     /// Preferred right-side inspector width (preserved across open/close).
-    private var inspectorWidth: CGFloat = 300
+    private var inspectorWidth: CGFloat
+    private var togglingInspector = false
     // KVO token invalidated synchronously in `deinit`.
     private nonisolated(unsafe) var collapseObservation: NSKeyValueObservation?
 
-    init(content: TabContentView, width: CGFloat, inspector: TodoInspectorController? = nil) {
+    init(content: TabContentView, width: CGFloat, inspector: InspectorController? = nil) {
         configuredWidth = width
         self.inspector = inspector
+        self.inspectorWidth = inspector?.preferredWidth ?? InspectorController.defaultWidth
         contentHost = TabContentHostView(frame: content.bounds)
         if let inspector {
             let item = NSSplitViewItem(viewController: inspector)
             item.allowsFullHeightLayout = true
-            item.minimumThickness = 250
-            item.maximumThickness = 460
+            item.minimumThickness = InspectorController.minWidth
+            item.maximumThickness = InspectorController.maxWidth
             item.canCollapse = true
             item.holdingPriority = .defaultLow + 10
             item.isCollapsed = true
@@ -195,9 +197,11 @@ final class TabSplitViewController: NSSplitViewController {
         let collapse = !open
         guard inspectorItem.isCollapsed != collapse else { return }
         let duration = animated ? Motion.duration(Motion.standard) : 0
+        togglingInspector = true
         if duration == 0 {
             inspectorItem.isCollapsed = collapse
             if !collapse { placeInspectorDivider() }
+            togglingInspector = false
             view.layoutSubtreeIfNeeded()
             return
         }
@@ -209,6 +213,7 @@ final class TabSplitViewController: NSSplitViewController {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 if !collapse { self.placeInspectorDivider() }
+                self.togglingInspector = false
                 self.view.layoutSubtreeIfNeeded()
             }
         })
@@ -220,9 +225,11 @@ final class TabSplitViewController: NSSplitViewController {
 
     private func placeInspectorDivider() {
         guard splitViewItems.count >= 3 else { return }
+        let targetWidth = InspectorController.clampWidth(inspector?.preferredWidth ?? inspectorWidth)
+        inspectorWidth = targetWidth
         let total = splitView.bounds.width
-        guard total > inspectorWidth + 240 else { return }
-        splitView.setPosition(total - inspectorWidth, ofDividerAt: 1)
+        guard total > targetWidth + 240 else { return }
+        splitView.setPosition(total - targetWidth, ofDividerAt: 1)
     }
 
     private func syncSidebarToolbar() {
@@ -322,9 +329,15 @@ final class TabSplitViewController: NSSplitViewController {
     /// Remember the width the user dragged the sidebar to (in config.toml, debounced).
     override func splitViewDidResizeSubviews(_ notification: Notification) {
         super.splitViewDidResizeSubviews(notification)
-        if let inspectorItem, !inspectorItem.isCollapsed, view.window?.inLiveResize == false {
+        if let inspectorItem,
+           !togglingInspector,
+           !inspectorItem.isCollapsed,
+           view.window?.inLiveResize != true {
             let iw = inspectorItem.viewController.view.frame.width
-            if iw >= 250 && iw <= 460 { inspectorWidth = iw }
+            if iw >= InspectorController.minWidth && iw <= InspectorController.maxWidth {
+                inspectorWidth = iw
+                inspector?.preferredWidth = iw
+            }
         }
         guard sidebar.preferredWidth == nil, !togglingSidebar, !sidebarCollapsed, view.window?.inLiveResize == false,
               let w = splitViewItems.first?.viewController.view.frame.width, w >= 180 else { return }

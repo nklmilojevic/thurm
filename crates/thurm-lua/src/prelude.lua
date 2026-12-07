@@ -495,6 +495,108 @@ function thurm.interrupt(pane)
   return true
 end
 
+-- Git diff & commits --------------------------------------------------------------------------
+
+thurm.git = {}
+
+local function is_control_cp(cp)
+  return (cp >= 0x00 and cp <= 0x1F) or cp == 0x7F or (cp >= 0x80 and cp <= 0x9F)
+end
+
+local function validate_commit_ref(rev)
+  if rev == nil then
+    return nil
+  end
+  check(type(rev) == "string" and utf8.len(rev) ~= nil, "Invalid commit reference.")
+  local first_pos = nil
+  local last_end = 0
+  for pos, cp in utf8.codes(rev) do
+    if not is_unicode_whitespace(cp) then
+      if first_pos == nil then
+        first_pos = pos
+      end
+      last_end = (utf8.offset(rev, 2, pos) or (#rev + 1)) - 1
+    end
+  end
+  if first_pos == nil then
+    return nil
+  end
+  local trimmed = rev:sub(first_pos, last_end)
+  check(
+    #trimmed <= 256
+      and trimmed:sub(1, 1) ~= "-"
+      and not trimmed:find("..", 1, true),
+    "Invalid commit reference."
+  )
+  for _, cp in utf8.codes(trimmed) do
+    check(not is_control_cp(cp) and not is_unicode_whitespace(cp), "Invalid commit reference.")
+  end
+  return trimmed
+end
+
+function thurm.git.diff(opts)
+  local usage = "usage: thurm.git.diff({ pane = id, scope = 'working'|'staged'|'unstaged'|'commit', rev = '...' })"
+  local pane
+  local scope = "working"
+  local rev = nil
+  if opts == nil then
+    pane = resolve_pane(nil, usage)
+  elseif type(opts) == "number" then
+    check(math.type(opts) == "integer" and opts >= 0, usage)
+    pane = opts
+  elseif type(opts) == "table" then
+    pane = resolve_pane(opts.pane, usage)
+    if opts.rev ~= nil then
+      check(type(opts.rev) == "string", usage)
+      rev = validate_commit_ref(opts.rev)
+      if opts.scope == nil then
+        scope = "commit"
+      else
+        check(opts.scope == "commit", usage)
+        scope = "commit"
+      end
+    elseif opts.scope ~= nil then
+      scope = opts.scope
+    end
+  else
+    check(false, usage)
+  end
+
+  local wire_scope
+  if scope == "working" or scope == "staged" or scope == "unstaged" then
+    wire_scope = scope
+  elseif scope == "commit" then
+    wire_scope = { commit = { rev = rev } }
+  else
+    check(false, usage)
+  end
+
+  return request({ GitDiffScoped = { pane = pane, scope = wire_scope } }).GitDiff
+end
+
+function thurm.git.commits(opts)
+  local usage = "usage: thurm.git.commits({ pane = id, limit = 1..50 })"
+  local pane
+  local limit = nil
+  if opts == nil then
+    pane = resolve_pane(nil, usage)
+  elseif type(opts) == "number" then
+    check(math.type(opts) == "integer" and opts >= 0, usage)
+    pane = opts
+  elseif type(opts) == "table" then
+    pane = resolve_pane(opts.pane, usage)
+    limit = opts.limit
+    check(
+      limit == nil or (type(limit) == "number" and math.type(limit) == "integer" and limit >= 1 and limit <= 50),
+      usage
+    )
+  else
+    check(false, usage)
+  end
+
+  return request({ GitCommits = { pane = pane, limit = limit } }).GitCommits
+end
+
 function thurm.wait(pane, opts)
   opts = opts or {}
   local until_

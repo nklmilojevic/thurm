@@ -15,6 +15,7 @@
       <span class="brand">Thurm</span>
       <span id="status" class="status">connecting</span>
       <button id="todo-toggle" type="button" hidden aria-expanded="false" aria-controls="todo-drawer" title="Toggle todo checklist">Tasks</button>
+      <button id="diff-toggle" type="button" hidden aria-expanded="false" aria-controls="todo-drawer" title="Toggle git diff inspector">Diff</button>
     </header>
     <nav id="tabs" aria-label="Tabs"></nav>
     <section id="notices" aria-label="Agent notices"></section>
@@ -38,7 +39,15 @@
       <button id="find-close" type="button" aria-label="Close find bar" title="Close (Escape)">×</button>
     </div>
   </main>
-  <aside id="todo-drawer" aria-label="Todo checklist" hidden></aside>
+  <aside id="todo-drawer" aria-label="Inspector" hidden>
+    <div class="inspector-tabs" role="tablist" aria-label="Inspector tabs">
+      <button id="inspector-tab-tasks" class="inspector-tab" type="button" role="tab" aria-selected="true" aria-controls="todo-panel">Tasks</button>
+      <button id="inspector-tab-diff" class="inspector-tab" type="button" role="tab" aria-selected="false" aria-controls="diff-panel">Diff</button>
+      <button id="inspector-close" class="todo-icon-btn inspector-close" type="button" aria-label="Hide inspector" title="Hide inspector">×</button>
+    </div>
+    <div id="todo-panel" class="inspector-panel" role="tabpanel" aria-labelledby="inspector-tab-tasks"></div>
+    <div id="diff-panel" class="inspector-panel" role="tabpanel" aria-labelledby="inspector-tab-diff" hidden></div>
+  </aside>
 </div>
 <div id="font-popover" popover role="dialog" aria-label="Font preferences">
   <div class="font-popover-row">

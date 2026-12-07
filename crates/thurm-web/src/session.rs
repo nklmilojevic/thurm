@@ -2217,4 +2217,164 @@ mod tests {
         assert_eq!(evs[6]["id"], pending_none_id);
         assert!(evs[6]["ok"]["PendingPrompt"].is_null());
     }
+
+    #[test]
+    fn git_diff_scoped_commits_and_agent_prompt_round_trip() {
+        use thurm_proto::{
+            AgentPromptOutcome, CAP_GIT_DIFF, CAP_GIT_DIFF_SCOPES, GitCommitInfo, GitDiff,
+            GitDiffFile, GitDiffScope, GitFileStatus,
+        };
+
+        let mut s = Session::new(true);
+        let mut caps: Vec<String> = CAPABILITIES.iter().map(|c| (*c).to_owned()).collect();
+        if !caps.iter().any(|c| c == CAP_GIT_DIFF) {
+            caps.push(CAP_GIT_DIFF.to_owned());
+        }
+        if !caps.iter().any(|c| c == CAP_GIT_DIFF_SCOPES) {
+            caps.push(CAP_GIT_DIFF_SCOPES.to_owned());
+        }
+        s.receive(&server(&ServerMessage::Response {
+            id: s.hello_id,
+            result: Ok(Response::Hello {
+                version: PROTOCOL_VERSION,
+                daemon_pid: 1,
+                restored: false,
+                build: "test".into(),
+                capabilities: caps,
+            }),
+        }))
+        .unwrap();
+
+        let hello_evs = s.take_events();
+        let hello_caps = hello_evs[0]["capabilities"].as_array().unwrap();
+        assert!(hello_caps.iter().any(|c| c == CAP_GIT_DIFF));
+        assert!(hello_caps.iter().any(|c| c == CAP_GIT_DIFF_SCOPES));
+        sent(&mut s);
+
+        let working_id = s.request(Request::GitDiff { pane: 7 });
+        let staged_id = s.request(Request::GitDiffScoped {
+            pane: 7,
+            scope: GitDiffScope::Staged,
+        });
+        let commit_diff_id = s.request(Request::GitDiffScoped {
+            pane: 7,
+            scope: GitDiffScope::Commit {
+                rev: Some("HEAD~1".into()),
+            },
+        });
+        let commits_id = s.request(Request::GitCommits {
+            pane: 7,
+            limit: Some(25),
+        });
+        let prompt_id = s.request(Request::AgentPrompt {
+            pane: 7,
+            text: "Review `src/lib.rs:L10-L12`:\nPlease check this.".into(),
+            wait: false,
+            timeout_ms: 10_000,
+        });
+
+        let out = sent(&mut s);
+        assert_eq!(out.len(), 5);
+        assert!(matches!(out[0].request, Request::GitDiff { pane: 7 }));
+        assert!(matches!(
+            out[1].request,
+            Request::GitDiffScoped {
+                pane: 7,
+                scope: GitDiffScope::Staged
+            }
+        ));
+        assert!(matches!(
+            &out[2].request,
+            Request::GitDiffScoped {
+                pane: 7,
+                scope: GitDiffScope::Commit { rev: Some(r) }
+            } if r == "HEAD~1"
+        ));
+        assert!(matches!(
+            out[3].request,
+            Request::GitCommits {
+                pane: 7,
+                limit: Some(25)
+            }
+        ));
+        assert!(matches!(
+            &out[4].request,
+            Request::AgentPrompt {
+                pane: 7,
+                text,
+                wait: false,
+                timeout_ms: 10_000,
+            } if text.contains("src/lib.rs:L10-L12")
+        ));
+
+        let sample_diff = GitDiff {
+            root: "/repo".into(),
+            branch: "main".into(),
+            files: vec![GitDiffFile {
+                path: "src/lib.rs".into(),
+                old_path: None,
+                status: GitFileStatus::Modified,
+                added: 1,
+                removed: 1,
+                patch: "@@ -10,1 +10,1 @@\n-old\n+new\n".into(),
+                binary: false,
+                truncated: false,
+            }],
+            truncated: false,
+        };
+        s.receive(&server(&ServerMessage::Response {
+            id: working_id,
+            result: Ok(Response::GitDiff(sample_diff.clone())),
+        }))
+        .unwrap();
+        s.receive(&server(&ServerMessage::Response {
+            id: staged_id,
+            result: Ok(Response::GitDiff(sample_diff)),
+        }))
+        .unwrap();
+        s.receive(&server(&ServerMessage::Response {
+            id: commit_diff_id,
+            result: Err("Unknown commit reference.".into()),
+        }))
+        .unwrap();
+        s.receive(&server(&ServerMessage::Response {
+            id: commits_id,
+            result: Ok(Response::GitCommits(vec![GitCommitInfo {
+                oid: "0123456789abcdef0123456789abcdef01234567".into(),
+                short_oid: "0123456".into(),
+                summary: "feat: scoped diff".into(),
+                author: "Dev".into(),
+                timestamp: 1_700_000_000,
+            }])),
+        }))
+        .unwrap();
+        s.receive(&server(&ServerMessage::Response {
+            id: prompt_id,
+            result: Ok(Response::AgentPrompt(AgentPromptOutcome::Submitted)),
+        }))
+        .unwrap();
+
+        let evs = s.take_events();
+        assert_eq!(evs.len(), 5);
+        assert_eq!(evs[0]["kind"], "response");
+        assert_eq!(evs[0]["id"], working_id);
+        assert_eq!(evs[0]["ok"]["GitDiff"]["branch"], "main");
+        assert_eq!(evs[0]["ok"]["GitDiff"]["files"][0]["status"], "modified");
+
+        assert_eq!(evs[1]["id"], staged_id);
+        assert_eq!(evs[1]["ok"]["GitDiff"]["files"][0]["path"], "src/lib.rs");
+
+        assert_eq!(evs[2]["id"], commit_diff_id);
+        assert_eq!(evs[2]["error"], "Unknown commit reference.");
+
+        assert_eq!(evs[3]["id"], commits_id);
+        assert_eq!(evs[3]["ok"]["GitCommits"][0]["short_oid"], "0123456");
+        assert_eq!(
+            evs[3]["ok"]["GitCommits"][0]["summary"],
+            "feat: scoped diff"
+        );
+
+        assert_eq!(evs[4]["id"], prompt_id);
+        assert_eq!(evs[4]["ok"]["AgentPrompt"], "Submitted");
+    }
 }
