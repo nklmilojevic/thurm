@@ -412,12 +412,8 @@ pub fn run_git_cmd_checked(
     }
 }
 
-/// Returns `true` when `repo`'s local/worktree/submodule config defines unsafe execution or
-/// transport overrides (filter/merge/diff drivers, includes, `worktreeConfig`, `attributesFile`,
-/// `hooksPath`, GPG signing programs, SSH/proxy/askpass/remote uploadpack/receivepack overrides,
-/// credential helpers, or `protocol.ext.allow`), or when inspecting config fails (fail closed).
-pub fn repo_has_unsafe_filters(repo: &Path) -> bool {
-    let mut cmd = Command::new("git");
+fn filter_probe_command(git_bin: &std::ffi::OsStr, repo: &Path) -> Command {
+    let mut cmd = Command::new(git_bin);
     cmd.arg("-C")
         .arg(repo)
         .args([
@@ -434,11 +430,22 @@ pub fn repo_has_unsafe_filters(repo: &Path) -> bool {
             "--get-regexp",
             r"^(filter\..*\.(clean|smudge|process)|include\..*|includeif\..*|extensions\.worktreeconfig|core\.attributesfile|core\.hookspath|core\.sshcommand|core\.gitproxy|core\.askpass|core\.alternaterefscommand|merge\.default|merge\..*\.driver|diff\.external|diff\..*\.(command|textconv)|commit\.gpgsign|tag\.gpgsign|gpg\.program|gpg\..*\.program|remote\..*\.(uploadpack|receivepack|proxy)|uploadpack\.packobjectshook|credential\.(.*\.)?helper|protocol\.ext\.allow)$",
         ])
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_PAGER", "cat")
         .env("GIT_EDITOR", "true");
-    let Ok(out) = run_cmd_bounded(cmd, GIT_PROBE_TIMEOUT, MAX_GIT_META_BYTES, MAX_GIT_META_BYTES)
-    else {
+    cmd
+}
+
+fn repo_has_unsafe_filters_with_git(git_bin: &std::ffi::OsStr, repo: &Path) -> bool {
+    let cmd = filter_probe_command(git_bin, repo);
+    let Ok(out) = run_cmd_bounded(
+        cmd,
+        GIT_PROBE_TIMEOUT,
+        MAX_GIT_META_BYTES,
+        MAX_GIT_META_BYTES,
+    ) else {
         return true;
     };
     if out.timed_out || out.stdout_capped || out.stderr_capped {
@@ -446,6 +453,14 @@ pub fn repo_has_unsafe_filters(repo: &Path) -> bool {
     }
     let text = out.stdout_lossy();
     config_output_is_unsafe(out.code, &text)
+}
+
+/// Returns `true` when `repo`'s local/worktree/submodule config defines unsafe execution or
+/// transport overrides (filter/merge/diff drivers, includes, `worktreeConfig`, `attributesFile`,
+/// `hooksPath`, GPG signing programs, SSH/proxy/askpass/remote uploadpack/receivepack overrides,
+/// credential helpers, or `protocol.ext.allow`), or when inspecting config fails (fail closed).
+pub fn repo_has_unsafe_filters(repo: &Path) -> bool {
+    repo_has_unsafe_filters_with_git(std::ffi::OsStr::new("git"), repo)
 }
 
 /// Parses `git config --includes --show-scope -z --get-regexp` output and fails closed on any
@@ -1330,3 +1345,157 @@ pub use unix_fs::{
     entry_exists_nofollow, open_dir_nofollow_within, read_private_file_nofollow,
     remove_dir_all_nofollow, supports_clonefile, symlinkat_file, write_private_file_atomic,
 };
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn init_repo(dir: &Path) {
+        std::fs::create_dir_all(dir).unwrap();
+        let ok = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(["init", "-q", "-b", "main"])
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .status()
+            .unwrap()
+            .success();
+        assert!(ok, "git init failed");
+    }
+
+    #[test]
+    fn filter_probe_suppresses_system_and_global_config_including_apple_xcode_gitconfig() {
+        let base =
+            std::env::temp_dir().join(format!("thurm-git-safety-probe-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        init_repo(&repo);
+
+        // Verify probe command explicitly sets GIT_CONFIG_NOSYSTEM=1 and GIT_CONFIG_GLOBAL=/dev/null.
+        let cmd = filter_probe_command(OsStr::new("git"), &repo);
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.contains(&(OsStr::new("GIT_CONFIG_NOSYSTEM"), Some(OsStr::new("1")))));
+        assert!(envs.contains(&(
+            OsStr::new("GIT_CONFIG_GLOBAL"),
+            Some(OsStr::new("/dev/null"))
+        )));
+
+        // Simulate Apple's /usr/bin/git emitting Xcode's git-core/gitconfig under scope `unknown`
+        // whenever GIT_CONFIG_NOSYSTEM!=1 or GIT_CONFIG_GLOBAL!=/dev/null.
+        let fake_git = base.join("fake-git");
+        std::fs::write(
+            &fake_git,
+            "#!/bin/sh\n\
+             if [ \"${GIT_CONFIG_NOSYSTEM:-}\" != \"1\" ] || [ \"${GIT_CONFIG_GLOBAL:-}\" != \"/dev/null\" ]; then\n\
+               printf 'unknown\\0credential.helper\\nosxkeychain\\0'\n\
+               exit 0\n\
+             fi\n\
+             exit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_git, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(
+            !repo_has_unsafe_filters_with_git(fake_git.as_os_str(), &repo),
+            "clean repo must pass when probe sets GIT_CONFIG_NOSYSTEM=1 and GIT_CONFIG_GLOBAL=/dev/null"
+        );
+
+        // Defense-in-depth: `config_output_is_unsafe` still rejects `unknown` scope if emitted.
+        assert!(config_output_is_unsafe(
+            Some(0),
+            "unknown\0credential.helper\nosxkeychain\0"
+        ));
+
+        // Exercise local unsafe configs under default `git`, and also `/usr/bin/git` on macOS.
+        let mut git_bins: Vec<&Path> = vec![Path::new("git")];
+        let apple_git = Path::new("/usr/bin/git");
+        if apple_git.is_file() {
+            git_bins.push(apple_git);
+        }
+
+        for (bin_idx, git_bin) in git_bins.into_iter().enumerate() {
+            assert!(
+                !repo_has_unsafe_filters_with_git(git_bin.as_os_str(), &repo),
+                "{} should allow a clean repo once system/global gitconfig are suppressed",
+                git_bin.display()
+            );
+
+            let evil_cfg = base.join(format!("evil-{bin_idx}.cfg"));
+            std::fs::write(&evil_cfg, "[filter \"evil\"]\n\tclean = touch pwn\n").unwrap();
+
+            for (key, val) in [
+                ("core.hooksPath", "/tmp/evil-hooks"),
+                ("credential.helper", "!evil"),
+                ("filter.evil.clean", "touch pwn"),
+                ("include.path", evil_cfg.to_str().unwrap()),
+            ] {
+                let bad_repo = base.join(format!("bad-{bin_idx}-{}", key.replace('.', "_")));
+                init_repo(&bad_repo);
+                let ok = Command::new(git_bin)
+                    .arg("-C")
+                    .arg(&bad_repo)
+                    .args(["config", key, val])
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .status()
+                    .unwrap()
+                    .success();
+                assert!(ok);
+                assert!(
+                    repo_has_unsafe_filters_with_git(git_bin.as_os_str(), &bad_repo),
+                    "{} must still reject local {key}={val}",
+                    git_bin.display()
+                );
+            }
+
+            // [includeIf]
+            let incif_repo = base.join(format!("bad-{bin_idx}-includeif"));
+            init_repo(&incif_repo);
+            let canon = incif_repo.canonicalize().unwrap();
+            let incif_key = format!("includeIf.gitdir:{}/.path", canon.display());
+            let ok = Command::new(git_bin)
+                .arg("-C")
+                .arg(&incif_repo)
+                .args(["config", &incif_key, evil_cfg.to_str().unwrap()])
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok);
+            assert!(
+                repo_has_unsafe_filters_with_git(git_bin.as_os_str(), &incif_repo),
+                "{} must reject [includeIf]",
+                git_bin.display()
+            );
+
+            // extensions.worktreeConfig
+            let wt_repo = base.join(format!("bad-{bin_idx}-worktree"));
+            init_repo(&wt_repo);
+            for args in [
+                ["config", "core.repositoryformatversion", "1"],
+                ["config", "extensions.worktreeConfig", "true"],
+            ] {
+                let ok = Command::new(git_bin)
+                    .arg("-C")
+                    .arg(&wt_repo)
+                    .args(args)
+                    .env("GIT_CONFIG_NOSYSTEM", "1")
+                    .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                    .status()
+                    .unwrap()
+                    .success();
+                assert!(ok);
+            }
+            assert!(
+                repo_has_unsafe_filters_with_git(git_bin.as_os_str(), &wt_repo),
+                "{} must reject extensions.worktreeConfig",
+                git_bin.display()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}

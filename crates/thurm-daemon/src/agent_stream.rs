@@ -3347,7 +3347,11 @@ fn resolve_local_image_path(
     }
 
     let decoded_storage: String;
-    let raw_path = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+    let raw_path = if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|p| p.eq_ignore_ascii_case(b"file://"))
+    {
         let rest = &trimmed[7..];
         let path_part = if let Some(after_host) = rest.strip_prefix("localhost/") {
             format!("/{after_host}")
@@ -3684,7 +3688,7 @@ fn split_shell_whitespace(line: &str) -> Vec<&str> {
             match quote {
                 Some(q) => {
                     if b == b'\\' && q == b'"' && i + 1 < bytes.len() {
-                        i += 2;
+                        i += 1 + line[i + 1..].chars().next().map_or(0, char::len_utf8);
                         continue;
                     }
                     if b == q {
@@ -3694,7 +3698,7 @@ fn split_shell_whitespace(line: &str) -> Vec<&str> {
                 }
                 None => {
                     if b == b'\\' && i + 1 < bytes.len() {
-                        i += 2;
+                        i += 1 + line[i + 1..].chars().next().map_or(0, char::len_utf8);
                         continue;
                     }
                     if b == b'"' || b == b'\'' {
@@ -3719,7 +3723,10 @@ fn is_candidate_path_token(tok: &str) -> bool {
         || tok.starts_with("~/")
         || tok.starts_with("./")
         || tok.starts_with("../")
-        || (tok.len() >= 7 && tok[..7].eq_ignore_ascii_case("file://"))
+        || tok
+            .as_bytes()
+            .get(..7)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"file://"))
         || (tok.contains('/') && !tok.contains("://") && !tok.starts_with("data:"))
 }
 
@@ -5816,6 +5823,95 @@ mod tests {
         assert_eq!(chunk.total_bytes, 32);
 
         drop(file);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn multibyte_utf8_straddling_byte_7_and_escaped_multibyte_tokens_never_panic() {
+        // 1. `is_candidate_path_token` with curly apostrophes / accented chars straddling byte 7.
+        assert!(!is_candidate_path_token("doesn’t"));
+        assert!(!is_candidate_path_token("can’t"));
+        assert!(!is_candidate_path_token("café"));
+        assert!(is_candidate_path_token("didn’t/foo.png"));
+        assert!(is_candidate_path_token("café/img.png"));
+        assert!(is_candidate_path_token("file://localhost/café/img.png"));
+        assert!(is_candidate_path_token("FILE://localhost/café/img.png"));
+
+        // 2. `resolve_local_image_path` on multibyte UTF-8 strings straddling byte 7.
+        assert!(resolve_local_image_path("doesn’t", Some("/tmp")).is_none());
+        assert!(resolve_local_image_path("can’t", Some("/tmp")).is_none());
+        let (rel1, mime1, _) =
+            resolve_local_image_path("didn’t/foo.png", Some("/tmp")).expect("didn’t/foo.png");
+        assert_eq!(rel1, PathBuf::from("/tmp/didn’t/foo.png"));
+        assert_eq!(mime1, "image/png");
+
+        let (rel2, mime2, _) =
+            resolve_local_image_path("café/img.png", Some("/tmp")).expect("café/img.png");
+        assert_eq!(rel2, PathBuf::from("/tmp/café/img.png"));
+        assert_eq!(mime2, "image/png");
+
+        let (uri1, mime3, _) =
+            resolve_local_image_path("file://localhost/café/img.png", Some("/tmp"))
+                .expect("file://localhost/café/img.png");
+        assert_eq!(uri1, PathBuf::from("/café/img.png"));
+        assert_eq!(mime3, "image/png");
+
+        let (uri2, _, _) =
+            resolve_local_image_path("FILE:///caf%C3%A9/img.png", Some("/tmp"))
+                .expect("FILE:///caf%C3%A9/img.png");
+        assert_eq!(uri2, PathBuf::from("/café/img.png"));
+
+        // 3. `split_shell_whitespace` on backslash-escaped multibyte characters.
+        assert_eq!(split_shell_whitespace(r"foo\’bar"), vec![r"foo\’bar"]);
+        assert_eq!(
+            split_shell_whitespace(r#""foo\’bar" doesn’t didn’t/foo.png"#),
+            vec![r#""foo\’bar""#, "doesn’t", "didn’t/foo.png"]
+        );
+
+        // 4. End-to-end `AgentStream::sync_v2` (SubscribeAgentV2 path) with prose containing
+        //    multibyte apostrophes/accents, escaped multibyte text, and multibyte image paths.
+        let dir = std::env::temp_dir().join(format!("thurm-utf8-media-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("didn’t")).unwrap();
+        std::fs::create_dir_all(dir.join("café")).unwrap();
+        let png = minimal_png_2x3();
+        std::fs::write(dir.join("didn’t/foo.png"), &png).unwrap();
+        let cafe_img = dir.join("café/img.png");
+        std::fs::write(&cafe_img, &png).unwrap();
+
+        let jsonl = dir.join("claude.jsonl");
+        let file_uri = format!("file://localhost{}", cafe_img.display());
+        append(
+            &jsonl,
+            &format!(
+                "{}\n",
+                serde_json::json!({
+                    "type": "user",
+                    "isSidechain": false,
+                    "message": {
+                        "role": "user",
+                        "content": format!(
+                            "It doesn’t work and can’t load foo\\’bar; see didn’t/foo.png and {file_uri}"
+                        )
+                    }
+                })
+            ),
+        );
+
+        let mut stream = AgentStream::new();
+        let delta = stream
+            .sync_v2(
+                1,
+                Some(TranscriptSource {
+                    agent_kind: "claude".into(),
+                    session_id: Some("utf8".into()),
+                    path: jsonl,
+                }),
+                dir.to_str(),
+            )
+            .expect("sync_v2 must handle multibyte UTF-8 tokens without panicking");
+        assert_eq!(delta.items[0].attachments.len(), 2);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -31,6 +31,40 @@ struct TaskLaunchRequest: Equatable, Sendable {
     var isRemoteHost: Bool { host != localHost }
 }
 
+enum NewTaskSheet {
+    enum BootstrapShieldTone: Equatable, Sendable {
+        case success
+        case warning
+        case danger
+
+        func color(in theme: SettingsTheme) -> Color {
+            switch self {
+            case .success: return theme.success
+            case .warning: return theme.warning
+            case .danger: return theme.danger
+            }
+        }
+    }
+
+    struct BootstrapShieldState: Equatable, Sendable {
+        let systemImage: String
+        let tone: BootstrapShieldTone
+    }
+
+    static func bootstrapShieldState(
+        requiresTrustDecision: Bool,
+        projectCheckError: String?
+    ) -> BootstrapShieldState {
+        if projectCheckError != nil {
+            return BootstrapShieldState(systemImage: "xmark.shield.fill", tone: .danger)
+        }
+        if requiresTrustDecision {
+            return BootstrapShieldState(systemImage: "exclamationmark.shield.fill", tone: .warning)
+        }
+        return BootstrapShieldState(systemImage: "checkmark.shield.fill", tone: .success)
+    }
+}
+
 /// View-model driving the "New Agent Task" / "Compare Agents in Arena" modal sheet.
 @MainActor
 final class NewTaskSheetModel: ObservableObject {
@@ -230,6 +264,13 @@ final class NewTaskSheetModel: ObservableObject {
     var trustGateBlockingReason: String? {
         guard bootstrapInfo.requiresTrustDecision, !trustGateSatisfied else { return nil }
         return "Trust .thurm.toml commands for this repository or check \"Skip setup\" before launching."
+    }
+
+    var bootstrapShieldState: NewTaskSheet.BootstrapShieldState {
+        NewTaskSheet.bootstrapShieldState(
+            requiresTrustDecision: bootstrapInfo.requiresTrustDecision,
+            projectCheckError: projectCheckError
+        )
     }
 
     var launchDisabledReason: String? {
@@ -604,8 +645,9 @@ struct NewTaskSheetView: View {
         SettingsCard {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
-                    Image(systemName: model.bootstrapInfo.requiresTrustDecision ? "exclamationmark.shield.fill" : "checkmark.shield.fill")
-                        .foregroundStyle(model.bootstrapInfo.requiresTrustDecision ? theme.warning : theme.success)
+                    let shield = model.bootstrapShieldState
+                    Image(systemName: shield.systemImage)
+                        .foregroundStyle(shield.tone.color(in: theme))
                     Text(".thurm.toml Bootstrap")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(theme.primaryText)
