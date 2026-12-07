@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import QuartzCore
 
 /// Small colored dot shown in the native tab (window.tab.accessoryView) for agent status:
@@ -99,6 +100,17 @@ final class TabItem {
     /// The agent wall (see AgentWall.swift): the tabs its agents came from.
     var wall: [WallOrigin]? {
         didSet { SessionManager.shared.refreshSidebars() }
+    }
+
+    /// Multi-agent Compare Arena group id (see CompareArenaView.swift).
+    /// Kept separate from `wall` so AgentWall never gathers or tears down Arena tabs.
+    var compareGroup: String? {
+        didSet {
+            if compareGroup != oldValue {
+                SessionManager.shared.refreshSidebars()
+                windowController?.syncArenaBar()
+            }
+        }
     }
 
     var pinned = false {
@@ -269,6 +281,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         get { selectedTab.wall }
         set { selectedTab.wall = newValue }
     }
+    /// Multi-agent Compare Arena group id of the selected tab.
+    var compareGroup: String? {
+        get { selectedTab.compareGroup }
+        set { selectedTab.compareGroup = newValue }
+    }
     var pinned: Bool {
         get { selectedTab.pinned }
         set { selectedTab.pinned = newValue }
@@ -344,7 +361,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         layoutObservation = window.observe(\.contentLayoutRect) { [weak controller] _, _ in
             let target = controller
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { target?.content.needsLayout = true }
+                MainActor.assumeIsolated {
+                    target?.content.needsLayout = true
+                    target?.layoutArenaBar()
+                }
             }
         }
         responderObservation = window.observe(\.firstResponder, options: [.new]) { [weak controller] win, _ in
@@ -364,9 +384,19 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         cursorEffectRouter.onPipelineAvailabilityChanged = { [weak self] in
             self?.syncCursorEffectOverlay()
         }
+        arenaTasksCancellable = TasksStore.shared.$tasks
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                MainActor.assumeIsolated {
+                    guard let self, !self.isClosed, self.selectedTab.compareGroup != nil else { return }
+                    self.syncArenaBar()
+                }
+            }
         applyConfig()
         syncTabMetadata(selectedTab)
         updateTitle()
+        syncArenaBar()
     }
 
     convenience init(root: SplitNode, focused: PaneKey, zoomed: PaneKey?, floating: [FloatingPane] = [],
@@ -381,10 +411,13 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     private var layoutObservation: NSKeyValueObservation?
     private var responderObservation: NSKeyValueObservation?
+    private var arenaTasksCancellable: AnyCancellable?
     lazy var keySequenceController = KeySequenceController(windowController: self)
     let cursorEffectRouter = CursorEffectRouter()
     private var _cursorEffectOverlay: CursorEffectOverlayView?
     var cursorEffectOverlayIfLoaded: CursorEffectOverlayView? { _cursorEffectOverlay }
+    private var _arenaBannerBar: ArenaBannerBar?
+    var arenaBannerBarIfLoaded: ArenaBannerBar? { _arenaBannerBar }
 
     func syncCursorEffectOverlay() {
         guard cursorEffectRouter.hasActivePipeline else {
@@ -411,6 +444,82 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             target.restack()
         }
         layoutCursorOverlay()
+    }
+
+    func syncArenaBar() {
+        guard !isQuick,
+              let group = selectedTab.compareGroup,
+              !group.isEmpty else {
+            if let existing = _arenaBannerBar {
+                existing.removeFromSuperview()
+                _arenaBannerBar = nil
+            }
+            return
+        }
+        let bar: ArenaBannerBar
+        if let existing = _arenaBannerBar {
+            bar = existing
+        } else {
+            bar = ArenaBannerBar()
+            _arenaBannerBar = bar
+        }
+        let target = content
+        if bar.superview !== target {
+            bar.removeFromSuperview()
+            target.addSubview(bar, positioned: .above, relativeTo: nil)
+            target.restack()
+        }
+
+        let storeTasks = TasksStore.shared.tasks(inCompareGroup: group)
+        let panes = SessionManager.shared.panes
+        let candidates: [ArenaBannerBar.CandidatePill] = storeTasks.map { task in
+            let info = task.paneKey.flatMap { panes[$0] }
+            return ArenaBannerBar.CandidatePill(
+                taskID: task.id,
+                preset: (task.preset?.isEmpty == false) ? task.preset! : task.slug,
+                paneKey: task.paneKey,
+                agentStatus: info?.agent?.status,
+                taskStatus: task.status
+            )
+        }
+        let tabRef = selectedTab
+        bar.onFocusCandidate = { pane in
+            SessionManager.shared.focusPane(pane, activate: true)
+        }
+        bar.onCompareDiffs = { [weak tabRef] in
+            SessionManager.shared.showCompareArena(for: tabRef, focusWinnerSelection: false)
+        }
+        bar.onSelectWinner = { [weak tabRef] in
+            SessionManager.shared.showCompareArena(for: tabRef, focusWinnerSelection: true)
+        }
+        bar.onExitArena = { [weak tabRef] in
+            guard let tabRef else { return }
+            SessionManager.shared.exitCompareArena(tab: tabRef)
+        }
+        bar.update(group: group, candidates: candidates)
+        bar.applyTheme()
+        layoutArenaBar()
+    }
+
+    func layoutArenaBar() {
+        guard let bar = _arenaBannerBar, bar.superview === content else { return }
+        let area = content.paneArea
+        guard area.width > 0 && area.height > 0 else { return }
+        let fitting = bar.fittingSize
+        let maxWidth = max(240, area.width - 24)
+        let width = min(max(fitting.width, 280), maxWidth)
+        let height = max(24, fitting.height)
+        var topY = area.minY + (content.showsHeaders ? PaneHeader.height + 8 : 8)
+        if let findBar = content.findBar, !findBar.isHidden, findBar.frame.maxY + 6 > topY {
+            topY = findBar.frame.maxY + 6
+        }
+        let x = area.minX + max(12, (area.width - width) / 2)
+        let maxY = max(area.minY + 4, area.maxY - height - 8)
+        let y = min(max(area.minY + 4, topY), maxY)
+        let frame = NSRect(x: round(x), y: round(y), width: round(width), height: round(height))
+        if bar.frame != frame {
+            bar.frame = frame
+        }
     }
 
     func layoutCursorOverlay() {
@@ -539,6 +648,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         }
         content.needsLayout = true
         syncCursorEffectOverlay()
+        syncArenaBar()
     }
 
     func syncTodoInspectorFocus() {
@@ -564,6 +674,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         tabSplit?.setContent(tab.content)
         if changed { cursorEffectRouter.resetForTabSwitch() }
         syncCursorEffectOverlay()
+        syncArenaBar()
         syncTodoInspectorFocus()
 
         if focus, let window, let responder = tab.content.activeResponder(for: tab.content.focusedPane),
@@ -640,6 +751,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             tabSplit?.setContent(next.content)
             cursorEffectRouter.resetForTabSwitch()
             syncCursorEffectOverlay()
+            syncArenaBar()
             if let window, let responder = next.content.activeResponder(for: next.content.focusedSurface),
                !((window.firstResponder as? NSView)?.isDescendant(of: next.content) ?? false) {
                 window.makeFirstResponder(responder)
@@ -705,6 +817,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         tabSplit?.setContent(active.content)
         cursorEffectRouter.resetForTabSwitch()
         syncCursorEffectOverlay()
+        syncArenaBar()
         if let window, let responder = active.content.activeResponder(for: active.content.focusedPane),
            !((window.firstResponder as? NSView)?.isDescendant(of: active.content) ?? false) {
             window.makeFirstResponder(responder)
@@ -733,6 +846,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         tabSplit?.setContent(selectedTab.content)
         cursorEffectRouter.resetForTabSwitch()
         syncCursorEffectOverlay()
+        syncArenaBar()
         if let window, let responder = selectedTab.content.activeResponder(for: selectedTab.content.focusedPane),
            !((window.firstResponder as? NSView)?.isDescendant(of: selectedTab.content) ?? false) {
             window.makeFirstResponder(responder)
@@ -851,6 +965,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         }
         content.needsLayout = true
         syncCursorEffectOverlay()
+        syncArenaBar()
     }
 
     required init?(coder: NSCoder) {
@@ -898,6 +1013,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         }
         cursorEffectRouter.applyConfig(cfg)
         syncCursorEffectOverlay()
+        syncArenaBar()
     }
 
     /// Behind-window blur for translucent windows. With `window.blur` it is an untinted visual
@@ -1033,6 +1149,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         if !SessionManager.shared.isSwitchingWorkspace {
             SessionManager.shared.refreshSidebars()
         }
+        syncArenaBar()
     }
 
     /// Called by a hosted content view when its focused pane changes.
@@ -1053,17 +1170,36 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     // MARK: Tab close confirmation
 
-    /// Runs the handoff or busy-process confirmation for closing `tab`.
-    func confirmClose(tab: TabItem) -> (confirmed: Bool, handoffRemove: String?) {
+    enum ArenaCloseChoice: Equatable, Sendable {
+        case keepWorktrees
+        case removeCleanWorktrees
+        case cancel
+    }
+
+    /// Runs the handoff, compare-arena, or busy-process confirmation for closing `tab`.
+    func confirmClose(tab: TabItem) -> (confirmed: Bool, handoffRemove: String?, arenaRemoveGroup: String?) {
         let manager = SessionManager.shared
-        if manager.isTerminating || closingWithoutConfirmation { return (true, nil) }
+        if manager.isTerminating || closingWithoutConfirmation { return (true, nil, nil) }
         let busy = tab.content.paneIds.compactMap { manager.panes[$0] }.filter { $0.hasRunningProcess }
         var handoffChoice = SessionManager.HandoffClose.keepWorktree
         if let handoff = tab.handoffID, Remotes.shared.handoffs[handoff] != nil {
             // Before any pane is closed: that stops the agent.
             handoffChoice = manager.askHandoffTabClose(handoff)
-            if handoffChoice == .cancel { return (false, nil) }
-        } else if manager.config.confirmClose && !busy.isEmpty {
+            if handoffChoice == .cancel { return (false, nil, nil) }
+        } else if let group = tab.compareGroup, !group.isEmpty {
+            let candidates = TasksStore.shared.tasks(inCompareGroup: group)
+            if !candidates.isEmpty {
+                switch manager.askArenaTabClose(group, candidates: candidates) {
+                case .cancel:
+                    return (false, nil, nil)
+                case .keepWorktrees:
+                    return (true, nil, nil)
+                case .removeCleanWorktrees:
+                    return (true, nil, group)
+                }
+            }
+        }
+        if handoffChoice == .keepWorktree && tab.handoffID == nil && manager.config.confirmClose && !busy.isEmpty {
             let names = busy.compactMap { $0.foregroundName }.joined(separator: ", ")
             let alert = NSAlert()
             alert.messageText = "Close this tab?"
@@ -1071,9 +1207,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             alert.alertStyle = .warning
             alert.addButton(withTitle: "Close")
             alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return (false, nil) }
+            guard alert.runModal() == .alertFirstButtonReturn else { return (false, nil, nil) }
         }
-        return (true, handoffChoice == .removeWorktree ? tab.handoffID : nil)
+        return (true, handoffChoice == .removeWorktree ? tab.handoffID : nil, nil)
     }
 
     // MARK: NSWindowDelegate
@@ -1082,12 +1218,19 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         let manager = SessionManager.shared
         if manager.isTerminating || closingWithoutConfirmation { return true }
         let target = selectedTab
-        let (confirmed, handoffRemove) = confirmClose(tab: target)
+        let (confirmed, handoffRemove, arenaRemoveGroup) = confirmClose(tab: target)
         guard confirmed else { return false }
-        manager.closeTabPanes(target, in: self, handoffRemove: handoffRemove)
-        if let handoffRemove {
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated { manager.removeHandoffWorktree(handoffRemove) }
+        if let arenaRemoveGroup {
+            for id in target.content.paneIds { manager.sendClosePane(id) }
+            Task { @MainActor in
+                await manager.cleanupCleanArenaCandidates(group: arenaRemoveGroup)
+            }
+        } else {
+            manager.closeTabPanes(target, in: self, handoffRemove: handoffRemove)
+            if let handoffRemove {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated { manager.removeHandoffWorktree(handoffRemove) }
+                }
             }
         }
         // In single-window sidebar mode, closing one of several tabs switches to a neighbor tab
@@ -1106,6 +1249,12 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         keySequenceController.teardown()
+        arenaTasksCancellable?.cancel()
+        arenaTasksCancellable = nil
+        if let bar = _arenaBannerBar {
+            bar.removeFromSuperview()
+            _arenaBannerBar = nil
+        }
         if let overlay = _cursorEffectOverlay {
             overlay.stopAndHide()
             overlay.removeFromSuperview()
@@ -1152,6 +1301,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func windowDidResize(_ notification: Notification) {
+        layoutArenaBar()
         SessionManager.shared.scheduleLayoutSave()
     }
 
@@ -1526,5 +1676,212 @@ private final class NativeInspectorSplitDelegate: NSObject, NSSplitViewDelegate 
         if width >= InspectorController.minWidth && width <= InspectorController.maxWidth {
             inspector?.preferredWidth = width
         }
+    }
+}
+
+// MARK: - Compare Arena Floating HUD
+
+/// Compact floating HUD mounted inside `TabContentView` when `selectedTab.compareGroup != nil`,
+/// working identically in both sidebar (`tabSplit`) and native (`nativeInspectorSplit`) modes.
+@MainActor
+final class ArenaBannerBar: NSView {
+    struct CandidatePill: Equatable, Sendable {
+        let taskID: String
+        let preset: String
+        let paneKey: PaneKey?
+        let agentStatus: AgentStatus?
+        let taskStatus: TaskStatus
+    }
+
+    var onFocusCandidate: ((PaneKey) -> Void)?
+    var onCompareDiffs: (() -> Void)?
+    var onSelectWinner: (() -> Void)?
+    var onExitArena: (() -> Void)?
+
+    private let stack = NSStackView()
+    private let titleLabel = NSTextField(labelWithString: "Arena")
+    private let pillsStack = NSStackView()
+    private let divider = NSView()
+    private let compareButton: NSButton
+    private let winnerButton: NSButton
+    private let exitButton: NSButton
+    private var pillPaneByTag: [Int: PaneKey] = [:]
+    private(set) var currentGroup: String = ""
+    private(set) var currentCandidates: [CandidatePill] = []
+
+    override init(frame frameRect: NSRect) {
+        compareButton = NSButton(title: "Compare Diffs…", target: nil, action: nil)
+        winnerButton = NSButton(title: "Select Winner…", target: nil, action: nil)
+        exitButton = NSButton(title: "Exit Arena", target: nil, action: nil)
+        let initialFrame = frameRect.width > 0 && frameRect.height > 0
+            ? frameRect
+            : NSRect(x: 0, y: 0, width: 460, height: 34)
+        super.init(frame: initialFrame)
+
+        wantsLayer = true
+        layer?.cornerRadius = ChromeRadius.control
+        layer?.borderWidth = ChromeStroke.width
+        shadow = NSShadow()
+        layer?.shadowOpacity = 0.25
+        layer?.shadowRadius = 6
+        layer?.shadowOffset = CGSize(width: 0, height: -2)
+
+        titleLabel.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+
+        pillsStack.orientation = .horizontal
+        pillsStack.spacing = 4
+        pillsStack.alignment = .centerY
+
+        divider.wantsLayer = true
+        divider.translatesAutoresizingMaskIntoConstraints = false
+        divider.widthAnchor.constraint(equalToConstant: 1).isActive = true
+        let dividerHeight = divider.heightAnchor.constraint(equalToConstant: 14)
+        dividerHeight.priority = .defaultHigh
+        dividerHeight.isActive = true
+
+        compareButton.target = self
+        compareButton.action = #selector(compareClicked(_:))
+        compareButton.bezelStyle = .recessed
+        compareButton.isBordered = true
+        compareButton.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        compareButton.controlSize = .small
+
+        winnerButton.target = self
+        winnerButton.action = #selector(winnerClicked(_:))
+        winnerButton.bezelStyle = .recessed
+        winnerButton.isBordered = true
+        winnerButton.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        winnerButton.controlSize = .small
+
+        exitButton.target = self
+        exitButton.action = #selector(exitClicked(_:))
+        exitButton.bezelStyle = .recessed
+        exitButton.isBordered = true
+        exitButton.font = NSFont.systemFont(ofSize: 11, weight: .regular)
+        exitButton.controlSize = .small
+
+        stack.orientation = .horizontal
+        stack.spacing = 6
+        stack.alignment = .centerY
+        stack.edgeInsets = NSEdgeInsets(top: 5, left: 10, bottom: 5, right: 10)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        stack.addArrangedSubview(titleLabel)
+        stack.addArrangedSubview(pillsStack)
+        stack.addArrangedSubview(divider)
+        stack.addArrangedSubview(compareButton)
+        stack.addArrangedSubview(winnerButton)
+        stack.addArrangedSubview(exitButton)
+
+        addSubview(stack)
+        let trailing = stack.trailingAnchor.constraint(equalTo: trailingAnchor)
+        trailing.priority = .defaultHigh
+        let bottom = stack.bottomAnchor.constraint(equalTo: bottomAnchor)
+        bottom.priority = .defaultHigh
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            trailing,
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            bottom,
+        ])
+        applyTheme()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override var fittingSize: NSSize {
+        stack.fittingSize
+    }
+
+    var candidatePillTitlesForTesting: [String] {
+        pillsStack.arrangedSubviews.compactMap { ($0 as? NSButton)?.title }
+    }
+
+    var buttonTitlesForTesting: [String] {
+        [compareButton.title, winnerButton.title, exitButton.title]
+    }
+
+    func clickCompareDiffsForTesting() { compareClicked(nil) }
+    func clickSelectWinnerForTesting() { winnerClicked(nil) }
+    func clickExitArenaForTesting() { exitClicked(nil) }
+
+    func update(group: String, candidates: [CandidatePill]) {
+        currentGroup = group
+        currentCandidates = candidates
+        titleLabel.stringValue = "Arena"
+
+        for sub in pillsStack.arrangedSubviews {
+            pillsStack.removeArrangedSubview(sub)
+            sub.removeFromSuperview()
+        }
+        pillPaneByTag.removeAll()
+
+        let chrome = SessionManager.shared.config.chrome
+        for (idx, candidate) in candidates.enumerated() {
+            let dotGlyph: String
+            switch candidate.agentStatus {
+            case .working: dotGlyph = "◌"
+            case .needsInput: dotGlyph = "●"
+            case .done: dotGlyph = "✓"
+            case .error: dotGlyph = "✗"
+            case .idle, .none:
+                dotGlyph = candidate.taskStatus == .merged ? "✓" : "•"
+            }
+            let btn = NSButton(
+                title: "\(dotGlyph) \(candidate.preset)",
+                target: self,
+                action: #selector(candidatePillClicked(_:))
+            )
+            btn.tag = idx
+            btn.bezelStyle = .recessed
+            btn.isBordered = false
+            btn.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+            btn.wantsLayer = true
+            btn.layer?.cornerRadius = 4
+            btn.layer?.backgroundColor = chrome.control.cgColor
+            btn.contentTintColor = color(for: candidate, chrome: chrome)
+            btn.isEnabled = candidate.paneKey != nil
+            if let pane = candidate.paneKey {
+                pillPaneByTag[idx] = pane
+            }
+            pillsStack.addArrangedSubview(btn)
+        }
+    }
+
+    func applyTheme() {
+        let chrome = SessionManager.shared.config.chrome
+        layer?.backgroundColor = chrome.surfaceRaised.withAlphaComponent(0.96).cgColor
+        layer?.borderColor = chrome.stroke.cgColor
+        titleLabel.textColor = chrome.contentPrimary
+        divider.layer?.backgroundColor = chrome.stroke.cgColor
+        compareButton.contentTintColor = chrome.contentPrimary
+        winnerButton.contentTintColor = chrome.accent
+        exitButton.contentTintColor = chrome.contentSecondary
+    }
+
+    private func color(for candidate: CandidatePill, chrome: ChromePalette) -> NSColor {
+        if candidate.taskStatus == .merged { return chrome.success }
+        if candidate.taskStatus == .failed { return chrome.danger }
+        if let status = candidate.agentStatus { return status.color }
+        return chrome.contentSecondary
+    }
+
+    @objc private func candidatePillClicked(_ sender: NSButton) {
+        guard let pane = pillPaneByTag[sender.tag] else { return }
+        onFocusCandidate?(pane)
+    }
+
+    @objc private func compareClicked(_ sender: Any?) {
+        onCompareDiffs?()
+    }
+
+    @objc private func winnerClicked(_ sender: Any?) {
+        onSelectWinner?()
+    }
+
+    @objc private func exitClicked(_ sender: Any?) {
+        onExitArena?()
     }
 }

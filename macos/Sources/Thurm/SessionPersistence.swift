@@ -92,6 +92,10 @@ extension SessionManager {
         prewarmHiddenWorkspaces()
         TailscaleService.shared.refresh()
         TodoStore.shared.syncAll(host: localHost)
+        Task { @MainActor [weak self] in
+            _ = try? await TasksStore.shared.listTasks()
+            self?.reconcileCompareGroups()
+        }
         syncUiWindowState(force: true)
         saveLayoutNow(force: true)
         focusChanged()
@@ -475,6 +479,7 @@ extension SessionManager {
 
             invalidateLiveTabIndex()
             refreshSidebars()
+            reconcileCompareGroups()
             for c in liveControllers { c.updateTitle() }
         }
         lastLayoutJSON = buildLayout().jsonString()
@@ -1218,6 +1223,7 @@ extension SessionManager {
             action: { ThemeTweakerWindowController.shared.show() }
         ))
         items += remotePaletteItems()
+        items += taskAndHandoffPaletteItems()
         for preset in presets(for: currentHost) {
             let name = preset.name
             let detail = preset.command.joined(separator: " ")

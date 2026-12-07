@@ -129,7 +129,7 @@ enum AgentWall {
 extension SessionManager {
     /// The wall tab of `c`'s window, if one is up.
     func agentWallTab(near c: TerminalWindowController) -> TabItem? {
-        windowTabs(of: c).first { $0.wall != nil }
+        windowTabs(of: c).first { $0.wall != nil && $0.compareGroup == nil }
     }
 
     /// The wall tab's window controller, if one is up.
@@ -170,11 +170,11 @@ extension SessionManager {
     }
 
     private func gatherAgents(in c: TerminalWindowController) {
-        // Handoff tabs stay: closing one asks about its worktree.
+        // Handoff and Compare Arena tabs stay: closing one asks about its worktree(s).
         var taken: [(tab: TabItem, agents: [PaneKey])] = []
         var origins: [WallOrigin] = []
         let tabs = windowTabs(of: c).filter { !$0.isQuick }
-        for (i, t) in tabs.enumerated() where t.handoffID == nil {
+        for (i, t) in tabs.enumerated() where t.handoffID == nil && t.compareGroup == nil {
             let agents = t.content.paneIds.filter(runsAgent)
             guard !agents.isEmpty else { continue }
             taken.append((t, agents))
@@ -318,7 +318,8 @@ extension SessionManager {
     /// back to its tab with the others. Not from a tab that already gave the wall agents: its
     /// layout there is already taken.
     func agentStarted(_ pane: PaneKey) {
-        guard let t = tab(for: pane), let c = t.windowController, !c.isQuick, t.wall == nil, t.handoffID == nil,
+        guard let t = tab(for: pane), let c = t.windowController, !c.isQuick,
+              t.wall == nil, t.handoffID == nil, t.compareGroup == nil,
               let wall = agentWallTab(near: c), var origins = wall.wall, !isWallOrigin(t) else { return }
         let tabs = windowTabs(of: c).filter { $0 !== wall && !$0.isQuick }
         let i = tabs.firstIndex { $0 === t } ?? tabs.count
