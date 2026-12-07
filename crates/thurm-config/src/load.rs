@@ -1,3 +1,4 @@
+use std::net::{IpAddr, Ipv6Addr};
 use std::path::Path;
 
 use crate::Config;
@@ -6,9 +7,9 @@ use crate::overlay;
 use crate::paths::config_path;
 use crate::policy::PolicyAction;
 use crate::resume::{ResumeProgramsMode, resume_rule_warnings};
-use crate::schema::{ConfigError, HookEvent};
+use crate::schema::{AiConfig, ConfigError, HookEvent};
 use crate::themes::ThemeSpec;
-use crate::wireguard::{validate_wireguard_listen, validate_wireguard_profile};
+use crate::wireguard::{REDACTED_SENTINEL, validate_wireguard_listen, validate_wireguard_profile};
 
 /// The theme chosen in this process when the config file cannot record it (read-only, e.g.
 /// managed by Nix or Home Manager): [`Config::load`] puts it over the file's for this session.
@@ -324,6 +325,7 @@ impl Config {
             return Err("cursor.shader_custom_path must not contain NUL bytes".to_owned());
         }
         self.agents.policy.validate()?;
+        validate_ai_config(&self.ai)?;
         crate::ssh_agent::validate_ssh_agent_socket_str(&self.ssh_agent_socket)?;
         if t.trusted_url_schemes.len() > MAX_TRUSTED_URL_SCHEMES {
             return Err(format!(
@@ -449,4 +451,294 @@ pub fn normalize_trusted_url_schemes(schemes: &[String]) -> Result<Vec<String>, 
         }
     }
     Ok(out)
+}
+
+/// Validated AI backend endpoint components.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AiEndpointInfo {
+    pub url: String,
+    pub scheme: String,
+    pub host: String,
+    pub port: u16,
+    pub is_loopback: bool,
+}
+
+fn is_valid_ai_dns_label(label: &str) -> bool {
+    !label.is_empty()
+        && label.len() <= 63
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_ipv4_numeric_part(part: &str) -> bool {
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    } else {
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+    }
+}
+
+fn is_canonical_ipv4_part(part: &str) -> bool {
+    (part == "0" || (!part.starts_with('0') && !part.is_empty()))
+        && part.bytes().all(|b| b.is_ascii_digit())
+        && part.parse::<u8>().is_ok()
+}
+
+fn is_disallowed_ai_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_unspecified() || v4.is_link_local() || v4.is_broadcast() || v4.is_multicast()
+        }
+        IpAddr::V6(v6) => {
+            let link_local = (v6.segments()[0] & 0xffc0) == 0xfe80;
+            v6.is_unspecified()
+                || v6.is_multicast()
+                || link_local
+                || v6.to_ipv4_mapped().is_some_and(|v4| {
+                    v4.is_unspecified()
+                        || v4.is_link_local()
+                        || v4.is_broadcast()
+                        || v4.is_multicast()
+                })
+        }
+    }
+}
+
+/// Returns `true` if `host` (with or without `[...]` brackets or a trailing `.`) is a loopback
+/// host (`localhost`, `*.localhost`, `127.0.0.0/8`, `::1`, or `::ffff:127.0.0.0/104`).
+pub fn is_loopback_host(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let unbracketed = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
+        return match ip {
+            IpAddr::V4(v4) => v4.is_loopback(),
+            IpAddr::V6(v6) => {
+                v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+            }
+        };
+    }
+    let normalized = trimmed.strip_suffix('.').unwrap_or(trimmed);
+    if normalized.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if normalized.len() > ".localhost".len() {
+        let split_at = normalized.len() - ".localhost".len();
+        if normalized.is_char_boundary(split_at)
+            && normalized[split_at..].eq_ignore_ascii_case(".localhost")
+        {
+            return normalized[..split_at]
+                .split('.')
+                .all(is_valid_ai_dns_label);
+        }
+    }
+    false
+}
+
+/// Validates an `[ai] endpoint` URL:
+/// - rejects empty strings, whitespace, control characters, `?`, `#`, and `userinfo@`
+/// - requires `http://` or `https://`
+/// - requires non-empty valid host (`[ipv6]`, canonical IPv4, or DNS name) and `1..=65535` port
+/// - rejects unspecified, link-local, broadcast, and multicast IP literals (including IPv4-mapped IPv6)
+/// - enforces `https://` for all non-loopback hosts (`http://` is permitted only on loopback).
+pub fn validate_ai_endpoint(endpoint: &str) -> Result<AiEndpointInfo, String> {
+    if endpoint
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("ai.endpoint must not contain control characters".into());
+    }
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return Err("ai.endpoint cannot be empty".into());
+    }
+    if trimmed.chars().any(char::is_whitespace) {
+        return Err("ai.endpoint must not contain whitespace".into());
+    }
+    if trimmed.contains('?') || trimmed.contains('#') {
+        return Err("ai.endpoint must not contain query strings or fragments".into());
+    }
+    let Some((scheme_raw, after)) = trimmed.split_once("://") else {
+        return Err("ai.endpoint must use http:// or https://".into());
+    };
+    let scheme = if scheme_raw.eq_ignore_ascii_case("http") {
+        "http"
+    } else if scheme_raw.eq_ignore_ascii_case("https") {
+        "https"
+    } else {
+        return Err("ai.endpoint scheme must be http or https".into());
+    };
+
+    let (authority, path) = match after.find('/') {
+        Some(idx) => (&after[..idx], &after[idx..]),
+        None => (after, ""),
+    };
+    if authority.is_empty() {
+        return Err("ai.endpoint must include a host".into());
+    }
+    if authority.contains('@') {
+        return Err("ai.endpoint must not contain userinfo".into());
+    }
+    if authority.contains('\\') || authority.contains('%') || path.contains('\\') {
+        return Err("ai.endpoint contains invalid characters".into());
+    }
+
+    let (host_clean, port_opt) = if authority.starts_with('[') {
+        let Some(close) = authority.find(']') else {
+            return Err("ai.endpoint has an unclosed IPv6 host".into());
+        };
+        let inner = &authority[1..close];
+        let v6 = inner
+            .parse::<Ipv6Addr>()
+            .map_err(|_| "ai.endpoint has an invalid IPv6 host".to_owned())?;
+        if is_disallowed_ai_ip(IpAddr::V6(v6)) {
+            return Err("ai.endpoint IP address is disallowed (unspecified, link-local, broadcast, or multicast)".into());
+        }
+        let rest = &authority[close + 1..];
+        let port = if rest.is_empty() {
+            None
+        } else {
+            Some(
+                rest.strip_prefix(':')
+                    .ok_or_else(|| "ai.endpoint has invalid characters after IPv6 host".to_owned())?,
+            )
+        };
+        (v6.to_string(), port)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err("ai.endpoint host has stray brackets".into());
+        }
+        let (host_raw, port) = match authority.split_once(':') {
+            Some((h, p)) => {
+                if p.contains(':') {
+                    return Err("ai.endpoint host has invalid port separator".into());
+                }
+                (h, Some(p))
+            }
+            None => (authority, None),
+        };
+        if host_raw.is_empty() || host_raw.len() > 253 {
+            return Err("ai.endpoint must include a valid non-empty host".into());
+        }
+        let trimmed_dot = host_raw.strip_suffix('.').unwrap_or(host_raw);
+        if trimmed_dot.is_empty() {
+            return Err("ai.endpoint must include a non-empty host".into());
+        }
+        let parts: Vec<&str> = trimmed_dot.split('.').collect();
+        if (1..=4).contains(&parts.len()) && parts.iter().all(|p| is_ipv4_numeric_part(p)) {
+            let is_canonical = !host_raw.ends_with('.')
+                && parts.len() == 4
+                && parts.iter().all(|p| is_canonical_ipv4_part(p));
+            if !is_canonical {
+                return Err("ai.endpoint non-canonical IPv4 host is not allowed".into());
+            }
+        }
+        if let Ok(ip) = host_raw.parse::<IpAddr>() {
+            if is_disallowed_ai_ip(ip) {
+                return Err("ai.endpoint IP address is disallowed (unspecified, link-local, broadcast, or multicast)".into());
+            }
+            (ip.to_string(), port)
+        } else {
+            if !parts.iter().all(|p| is_valid_ai_dns_label(p)) {
+                return Err("ai.endpoint has an invalid hostname".into());
+            }
+            (host_raw.to_ascii_lowercase(), port)
+        }
+    };
+
+    let port = match port_opt {
+        Some(port_str) => {
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return Err("ai.endpoint port must be 1..=65535".into());
+            }
+            port_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&p| p >= 1)
+                .ok_or_else(|| "ai.endpoint port must be 1..=65535".to_owned())?
+        }
+        None => {
+            if scheme == "https" {
+                443
+            } else {
+                80
+            }
+        }
+    };
+
+    let is_loopback = is_loopback_host(&host_clean);
+    if scheme == "http" && !is_loopback {
+        return Err(
+            "ai.endpoint must use https:// for non-loopback hosts (plain http:// is allowed only for loopback hosts)"
+                .into(),
+        );
+    }
+
+    Ok(AiEndpointInfo {
+        url: format!("{scheme}://{authority}{path}"),
+        scheme: scheme.to_owned(),
+        host: host_clean,
+        port,
+        is_loopback,
+    })
+}
+
+/// Validates `[ai]` configuration fields without performing network or filesystem I/O
+/// (`wasm32`-clean).
+pub fn validate_ai_config(ai: &AiConfig) -> Result<(), String> {
+    if !(1..=120).contains(&ai.timeout_secs) {
+        return Err(format!(
+            "ai.timeout_secs = {} is out of range (1 to 120)",
+            ai.timeout_secs
+        ));
+    }
+    if !ai.endpoint.trim().is_empty() {
+        validate_ai_endpoint(&ai.endpoint)?;
+    }
+    if ai
+        .model
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("ai.model must not contain control characters".into());
+    }
+    if let Some(secret) = &ai.api_key {
+        let raw = secret.expose();
+        if raw.trim().is_empty() {
+            return Err("ai.api_key cannot be empty".into());
+        }
+        if raw.trim() == REDACTED_SENTINEL {
+            return Err(format!("ai.api_key cannot be {REDACTED_SENTINEL}"));
+        }
+        if raw
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+        {
+            return Err("ai.api_key must not contain control characters".into());
+        }
+    }
+    if !ai.api_key_env.is_empty() {
+        if ai.api_key_env.len() > 128 {
+            return Err("ai.api_key_env exceeds 128 characters".into());
+        }
+        let bytes = ai.api_key_env.as_bytes();
+        if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_')
+            || !bytes[1..]
+                .iter()
+                .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        {
+            return Err(
+                "ai.api_key_env must match ^[A-Za-z_][A-Za-z0-9_]*$".into(),
+            );
+        }
+    }
+    Ok(())
 }

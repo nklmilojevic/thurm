@@ -33,8 +33,11 @@ pub const WG_DEFAULT_LISTEN_PORT: u16 = 7297;
 /// Maximum number of allowlisted peers in `[wireguard.listen]`.
 pub const WG_MAX_LISTEN_PEERS: usize = 64;
 
+/// Sentinel emitted in redacted views; never accepted as a literal secret value.
+pub const REDACTED_SENTINEL: &str = "[REDACTED]";
+
 /// Sentinel emitted in redacted views; never accepted as a literal key value.
-pub const WG_REDACTED_SENTINEL: &str = "[REDACTED]";
+pub const WG_REDACTED_SENTINEL: &str = REDACTED_SENTINEL;
 
 fn zeroize_bytes(bytes: &mut [u8]) {
     for b in bytes.iter_mut() {

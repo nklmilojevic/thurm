@@ -2346,3 +2346,64 @@ fn tailnet_discovery_and_host_book_wire_contracts_and_p256_canonical_vectors() {
         serde_json::to_value(&ev).unwrap()
     );
 }
+
+#[test]
+fn replay_export_wire_and_capability_contract() {
+    use thurm_proto::{CAP_REPLAY, ReplayCast};
+
+    assert_eq!(CAP_REPLAY, "replay");
+    assert!(CAPABILITIES.contains(&CAP_REPLAY));
+
+    let raw_req = r#"{"ExportReplay":{"pane":42}}"#;
+    let req: Request = serde_json::from_str(raw_req).unwrap();
+    assert!(matches!(req, Request::ExportReplay { pane: 42 }));
+    let back_req = postcard_roundtrip(&Envelope {
+        id: 700,
+        request: req.clone(),
+    });
+    assert_eq!(back_req.id, 700);
+    assert_eq!(serde_json::to_string(&back_req.request).unwrap(), raw_req);
+
+    let cast = ReplayCast {
+        pane: 42,
+        cast: "{\"version\":2,\"width\":80,\"height\":24,\"timestamp\":1700000000,\"env\":{\"TERM\":\"xterm-256color\"}}\n[0.1,\"o\",\"hello\\r\\n\"]\n".into(),
+        truncated: true,
+    };
+    let resp = Response::ReplayCast(cast.clone());
+    let resp_json = serde_json::to_value(&resp).unwrap();
+    let inner = assert_variant(&resp_json, "ReplayCast", "Response::ReplayCast");
+    assert_keys(inner, &["pane", "cast", "truncated"], "ReplayCast");
+    assert_eq!(inner["pane"].as_u64(), Some(42));
+    assert_eq!(inner["truncated"].as_bool(), Some(true));
+
+    let msg = ServerMessage::Response {
+        id: 700,
+        result: Ok(resp.clone()),
+    };
+    let back_msg = postcard_roundtrip(&msg);
+    assert_eq!(
+        serde_json::to_string(&back_msg).unwrap(),
+        serde_json::to_string(&msg).unwrap()
+    );
+
+    // Frozen postcard indices: Request appends after HostBookListWriters (121) -> NvimOpen (124) -> ExportReplay (125),
+    // and Response appends after HostBookWriters (49) -> ReplayCast (50).
+    assert_eq!(codec::encode(&Request::HostBookListWriters).unwrap()[4], 121);
+    assert_eq!(
+        codec::encode(&Request::NvimOpen {
+            pane: 1,
+            path: "a".into(),
+            line: None,
+            dir: thurm_proto::SplitDir::Right,
+            cwd: None,
+        })
+        .unwrap()[4],
+        124
+    );
+    assert_eq!(codec::encode(&req).unwrap()[4], 125);
+    assert_eq!(
+        codec::encode(&Response::HostBookWriters(Vec::new())).unwrap()[4],
+        49
+    );
+    assert_eq!(codec::encode(&resp).unwrap()[4], 50);
+}

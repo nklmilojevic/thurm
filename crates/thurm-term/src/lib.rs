@@ -10,6 +10,7 @@ pub mod mode;
 pub mod osc;
 pub mod placeholder;
 pub mod program_status;
+pub mod redact;
 pub mod terminal;
 pub mod vt;
 

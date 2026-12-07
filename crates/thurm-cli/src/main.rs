@@ -20,6 +20,7 @@ mod migrate;
 mod open;
 mod pair;
 mod remote;
+mod replay;
 mod skill;
 mod tailscale;
 mod task;
@@ -846,6 +847,11 @@ enum Cmd {
     Migrate(migrate::MigrateArgs),
     /// Run a workspace-scoped Model Context Protocol (MCP) server over stdio or loopback HTTP.
     Mcp(mcp::McpArgs),
+    /// Export a pane's bounded, secret-redacted session replay in asciicast v2 (`.cast`) format.
+    Replay {
+        #[command(subcommand)]
+        action: replay::ReplayCmd,
+    },
 }
 
 fn main() -> ExitCode {
@@ -1987,6 +1993,7 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
         Cmd::Browser(args) => return browser::run(c, args, json),
         Cmd::Diff(args) => return diff::run_diff(c, args, json),
         Cmd::Commits(args) => return diff::run_commits(c, args, json),
+        Cmd::Replay { action } => return replay::run(c, action, json),
         Cmd::List => {
             let panes = list(c)?;
             if json {

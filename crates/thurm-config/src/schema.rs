@@ -785,12 +785,56 @@ impl PluginsConfig {
     }
 }
 
-/// Apple Intelligence's on-device model (macOS 26+, Apple silicon, Apple Intelligence on).
-/// Nothing leaves the Mac, but it is opt-in: `enabled` turns the features below on.
+/// Supported AI backend providers (`[ai] provider`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum AiProvider {
+    /// On-device Apple Intelligence model (macOS 26+, Apple silicon).
+    #[default]
+    Apple,
+    /// Local or remote Ollama `/api/chat` server.
+    Ollama,
+    /// Local or remote MLX LM `/v1/chat/completions` server.
+    Mlx,
+    /// Any OpenAI-compatible `/v1/chat/completions` endpoint.
+    OpenaiCompatible,
+}
+
+impl AiProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Apple => "apple",
+            Self::Ollama => "ollama",
+            Self::Mlx => "mlx",
+            Self::OpenaiCompatible => "openai_compatible",
+        }
+    }
+}
+
+/// Valid string values for `ai.provider`, matching [`AiProvider`].
+pub const AI_PROVIDERS: &[&str] = &["apple", "ollama", "mlx", "openai_compatible"];
+
+/// AI features for agent tab titles, waiting detection, notification summaries, and command
+/// explanations (`[ai]`). Opt-in: `enabled` turns the features below on.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct AiConfig {
     pub enabled: bool,
+    /// Backend provider: `apple` (default, on-device), `ollama`, `mlx`, or `openai_compatible`.
+    pub provider: AiProvider,
+    /// Base URL for HTTP providers (default: `http://127.0.0.1:11434` for `ollama`,
+    /// `http://127.0.0.1:8080` for `mlx`, required for `openai_compatible`).
+    pub endpoint: String,
+    /// Model identifier for HTTP providers (e.g. `llama3.2`, `gpt-4o-mini`).
+    pub model: String,
+    /// Optional inline API key for HTTP providers (prefer `api_key_env`).
+    pub api_key: Option<crate::wireguard::RedactedSecret>,
+    /// Environment variable name holding the API key for HTTP providers.
+    pub api_key_env: String,
+    /// HTTP request timeout in seconds (`1..=120`, default `30`).
+    pub timeout_secs: u32,
+    /// Allow sending terminal/agent text to non-loopback endpoints (requires `https://`).
+    pub allow_remote_send: bool,
     /// Name agent tabs after the task when the agent gives the session no title.
     pub titles: bool,
     /// Ask the model whether a quiet agent waits for an answer when no `attention` pattern
@@ -808,6 +852,13 @@ impl Default for AiConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            provider: AiProvider::Apple,
+            endpoint: String::new(),
+            model: String::new(),
+            api_key: None,
+            api_key_env: String::new(),
+            timeout_secs: 30,
+            allow_remote_send: false,
             titles: true,
             status: true,
             notifications: true,

@@ -3666,6 +3666,7 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
                 compress_activity: 0,
                 compress_done: false,
                 ring: OutputRing::new(),
+                replay: crate::replay::ReplayRing::new(PaneSize::default()),
                 last_activity: Instant::now(),
                 suspend_epoch: 0,
                 suspend: suspend::SuspendState::Active,
@@ -4158,6 +4159,7 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
             compress_activity: 0,
             compress_done: false,
             ring: OutputRing::new(),
+            replay: crate::replay::ReplayRing::new(initial_size),
             last_activity: Instant::now(),
             suspend_epoch: 0,
             suspend: suspend::SuspendState::Active,
@@ -14164,6 +14166,307 @@ mod nvim_tests {
         }
 
         daemon.close_pane(pane);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod ai_and_replay_tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+    use std::net::TcpListener;
+    use std::sync::atomic::AtomicUsize;
+    use thurm_config::{AiConfig, AiProvider, RedactedSecret};
+    use thurm_proto::{Principal, PrincipalKind};
+
+    fn local_principal() -> Principal {
+        Principal {
+            kind: PrincipalKind::Peer,
+            uid: Some(unsafe { libc::getuid() }),
+            display: "local".into(),
+            ..Default::default()
+        }
+    }
+
+    fn tailnet_principal() -> Principal {
+        Principal {
+            kind: PrincipalKind::Tailscale,
+            display: "remote@example.com".into(),
+            user_id: Some(7),
+            ..Default::default()
+        }
+    }
+
+    fn spawn_counting_ai_server(
+        reply_json: &'static str,
+    ) -> (String, Arc<AtomicUsize>, std::sync::mpsc::Sender<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_c = Arc::clone(&count);
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            loop {
+                if stop_rx.try_recv().is_ok() {
+                    break;
+                }
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        count_c.fetch_add(1, Ordering::SeqCst);
+                        let mut buf = [0u8; 4096];
+                        let _ = stream.read(&mut buf);
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            reply_json.len(),
+                            reply_json
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (format!("http://{addr}"), count, stop_tx)
+    }
+
+    #[test]
+    fn password_prompt_and_sgr8_suppress_all_ai_entrypoints() {
+        let dir = std::env::temp_dir().join(format!("thurm-ai-suppress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (url, hits, stop_tx) =
+            spawn_counting_ai_server(r#"{"choices":[{"message":{"content":"should not run"}}]}"#);
+
+        let cfg = Config {
+            ai: AiConfig {
+                enabled: true,
+                provider: AiProvider::OpenaiCompatible,
+                endpoint: url,
+                model: "test-model".into(),
+                titles: true,
+                status: true,
+                notifications: true,
+                explain: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let d = Daemon::new(
+            cfg.clone(),
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let pane = d
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let pane_arc = d.pane(pane).unwrap();
+
+        // 1. SGR 8 concealed cell on visible screen suppresses explain, queue_ai, and notifications.
+        d.parse_output(
+            &pane_arc,
+            b"\x1b]133;A\x07$ \x1b]133;B\x07echo \x1b[8msecret\x1b[28m\r\n\x1b]133;A\x07$ \x1b]133;B\x07",
+            None,
+        );
+        let err = d.explain(pane).unwrap_err();
+        assert!(err.contains("password or concealed"), "{err}");
+
+        {
+            let mut st = pane_arc.state.lock();
+            st.agent.saw_foreground(Some(1));
+            st.agent.apply_hook(
+                Some(1),
+                "codex",
+                "Codex",
+                "prompt-submit",
+                None,
+                Some("do work".into()),
+            );
+            st.agent.apply_hook(
+                Some(1),
+                "codex",
+                "Codex",
+                "notification",
+                None,
+                Some("Codex waiting".into()),
+            );
+            if let Some(new) = st.agent.refresh() {
+                st.info.agent = new;
+            }
+            assert!(st.info.agent.is_some());
+            let screen = st.term.screen_text();
+            d.queue_ai(pane, &mut st, &cfg.ai, &screen);
+            let out = d.agent_notifications_with_notice(
+                pane,
+                &st,
+                None,
+                None,
+                st.info.agent.as_ref(),
+                Some(NoticeState::Waiting),
+            );
+            assert_eq!(out.len(), 1, "fallback non-AI notification must still emit");
+        }
+        assert!(d.ai_rx.try_recv().is_err(), "SGR 8 must suppress queue_ai and Detail");
+
+        // 2. Password prompt text on trailing lines suppresses all AI entrypoints.
+        d.parse_output(
+            &pane_arc,
+            b"\x1b[2J\x1b[H\x1b]133;A\x07$ \x1b]133;B\x07sudo id\r\nPassword: ",
+            None,
+        );
+        let err = d.explain(pane).unwrap_err();
+        assert!(err.contains("password or concealed"), "{err}");
+        {
+            let mut st = pane_arc.state.lock();
+            let screen = st.term.screen_text();
+            d.queue_ai(pane, &mut st, &cfg.ai, &screen);
+            let out = d.agent_notifications_with_notice(
+                pane,
+                &st,
+                None,
+                Some(NoticeState::Working),
+                st.info.agent.as_ref(),
+                Some(NoticeState::Waiting),
+            );
+            assert_eq!(out.len(), 1);
+        }
+        assert!(d.ai_rx.try_recv().is_err());
+
+        // 3. Cached `password_input = true` suppresses all AI entrypoints.
+        d.parse_output(
+            &pane_arc,
+            b"\x1b[2J\x1b[H\x1b]133;A\x07$ \x1b]133;B\x07ls\r\nok\r\n\x1b]133;A\x07$ \x1b]133;B\x07",
+            None,
+        );
+        {
+            let mut st = pane_arc.state.lock();
+            st.info.password_input = true;
+            let screen = st.term.screen_text();
+            d.queue_ai(pane, &mut st, &cfg.ai, &screen);
+            let out = d.agent_notifications_with_notice(
+                pane,
+                &st,
+                None,
+                Some(NoticeState::Working),
+                st.info.agent.as_ref(),
+                Some(NoticeState::Finished),
+            );
+            assert_eq!(out.len(), 1);
+        }
+        let err = d.explain(pane).unwrap_err();
+        assert!(err.contains("password or concealed"), "{err}");
+        assert!(d.ai_rx.try_recv().is_err());
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let _ = stop_tx.send(());
+        d.close_pane(pane);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn export_replay_enforces_local_auth_redacts_secrets_and_does_not_wake_suspended_pane() {
+        let dir = std::env::temp_dir().join(format!("thurm-replay-auth-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = Config::default();
+        cfg.ai.api_key = Some(RedactedSecret::new("literal-ai-secret-987".into()));
+        let d = Daemon::new(
+            cfg,
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let pane = d
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let pane_arc = d.pane(pane).unwrap();
+
+        d.parse_output(&pane_arc, b"key=literal-ai-secret-987\r\n", None);
+        d.parse_output(&pane_arc, b"\x1b[8mconcealed-val\x1b[28m visible\r\n", None);
+
+        // Simulate idle-suspended state: ExportReplay must use `with_pane`, NOT `with_awake_pane`.
+        {
+            let mut st = pane_arc.state.lock();
+            st.set_suspend(suspend::SuspendState::Suspended(
+                suspend::SuspendedScrollback {
+                    file_name: "missing.seal".into(),
+                    file_id: [1u8; crate::sealfile::FILE_ID_LEN],
+                    sealed_bytes: 128,
+                },
+            ));
+        }
+
+        let (local, _) = d.add_client();
+        *local.principal.lock() = Some(local_principal());
+        let (none_principal, _) = d.add_client();
+        let (tailnet, _) = d.add_client();
+        *tailnet.principal.lock() = Some(tailnet_principal());
+
+        // Tailnet & unauthenticated clients fail closed.
+        for caller in [&tailnet, &none_principal] {
+            assert_eq!(
+                d.dispatch(caller, Request::ExportReplay { pane }).unwrap_err(),
+                "not allowed over the tailnet"
+            );
+        }
+
+        // Extension API `method::REQUEST` rejects ExportReplay.
+        assert_eq!(
+            d.ext_call(
+                &local,
+                thurm_proto::ext::method::REQUEST,
+                serde_json::json!({ "request": { "ExportReplay": { "pane": pane } } }),
+            )
+            .unwrap_err(),
+            "not through `request`"
+        );
+
+        // Verified local peer succeeds without waking the suspended pane.
+        let Response::ReplayCast(rc) = d.dispatch(&local, Request::ExportReplay { pane }).unwrap()
+        else {
+            panic!("expected Response::ReplayCast");
+        };
+        assert_eq!(rc.pane, pane);
+        assert!(!rc.cast.contains("literal-ai-secret-987"), "{}", rc.cast);
+        assert!(!rc.cast.contains("concealed-val"), "{}", rc.cast);
+        assert!(rc.cast.contains("key=[REDACTED]"), "{}", rc.cast);
+        assert!(rc.cast.contains("visible"), "{}", rc.cast);
+        assert!(
+            matches!(pane_arc.state.lock().suspend, suspend::SuspendState::Suspended(_)),
+            "ExportReplay must not wake a suspended pane"
+        );
+
+        // Verify classify_outbound routes large ReplayCast to Lane::Bulk and weights match.
+        let big_msg = ServerMessage::Response {
+            id: 1,
+            result: Ok(Response::ReplayCast(thurm_proto::ReplayCast {
+                pane,
+                cast: "a".repeat(128 * 1024),
+                truncated: false,
+            })),
+        };
+        let (is_out, weight) = message_weights(&big_msg);
+        assert!(!is_out);
+        assert_eq!(weight, 128 * 1024 + 64);
+        assert_eq!(classify_outbound(&local, &big_msg, is_out, weight), Lane::Bulk);
+
+        d.close_pane(pane);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

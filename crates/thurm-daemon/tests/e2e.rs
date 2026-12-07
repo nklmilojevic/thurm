@@ -60,6 +60,9 @@ mod clipboard;
 #[path = "e2e/undo_close.rs"]
 mod undo_close;
 
+#[path = "e2e/ai_replay.rs"]
+mod ai_replay;
+
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 use std::sync::Arc;

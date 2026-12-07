@@ -74,7 +74,7 @@ const SECTIONS: &[(&str, &str)] = &[
     ("security", "Security"),
     ("notifications", "Notifications"),
     ("agents", "Agents"),
-    ("ai", "Apple Intelligence"),
+    ("ai", "AI"),
     ("programs", "Programs"),
     ("plugins", "Plugins"),
     ("updates", "Updates"),
@@ -531,7 +531,18 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("plugins.enabled", "Run plugins", Kind::Bool),
     ("plugins.disabled", "Disabled plugins", Kind::List),
     ("plugins.settings", "Plugin settings", Kind::Table),
-    ("ai.enabled", "Apple Intelligence features", Kind::Bool),
+    ("ai.enabled", "AI features", Kind::Bool),
+    ("ai.provider", "Provider", Kind::Enum(crate::AI_PROVIDERS)),
+    ("ai.endpoint", "Endpoint URL", Kind::Text),
+    ("ai.model", "Model", Kind::Text),
+    ("ai.api_key", "API key", Kind::Text),
+    ("ai.api_key_env", "API key env var", Kind::Text),
+    (
+        "ai.timeout_secs",
+        "Request timeout (seconds)",
+        Kind::Int(Some((1.0, 120.0))),
+    ),
+    ("ai.allow_remote_send", "Allow remote endpoint", Kind::Bool),
     ("ai.titles", "Name tabs after the task", Kind::Bool),
     ("ai.status", "Detect waiting agents", Kind::Bool),
     (
@@ -700,9 +711,9 @@ pub fn view_at(config: &Path) -> Json {
         Err(e) => (None, defaults.clone(), vec![], Some(e.message)),
     };
     let mut base: Table = toml::from_str(&base_text).unwrap_or_default();
-    redact_wireguard_toml(&mut base);
+    redact_toml_secrets(&mut base);
     let mut overlay_table: Table = toml::from_str(&overlay_text).unwrap_or_default();
-    redact_wireguard_toml(&mut overlay_table);
+    redact_toml_secrets(&mut overlay_table);
     let applied = overlay::merge(&base_text, &overlay_text)
         .map(|merged| merged.applied)
         .unwrap_or_default();
@@ -831,9 +842,14 @@ fn wireguard_profile_summaries(
         .collect()
 }
 
-fn redact_wireguard_toml(root: &mut Table) {
+fn redact_toml_secrets(root: &mut Table) {
     if let Some(wg) = root.get_mut("wireguard") {
         redact_toml_value_secrets(wg);
+    }
+    if let Some(toml::Value::Table(ai)) = root.get_mut("ai")
+        && let Some(val) = ai.get_mut("api_key")
+    {
+        *val = toml::Value::String(crate::REDACTED_SENTINEL.to_owned());
     }
 }
 
@@ -842,7 +858,7 @@ fn redact_toml_value_secrets(value: &mut toml::Value) {
         toml::Value::Table(table) => {
             for (k, v) in table.iter_mut() {
                 if matches!(k.as_str(), "private_key" | "preshared_key") {
-                    *v = toml::Value::String("[REDACTED]".to_owned());
+                    *v = toml::Value::String(crate::REDACTED_SENTINEL.to_owned());
                 } else {
                     redact_toml_value_secrets(v);
                 }
@@ -879,6 +895,26 @@ pub fn set_at(config: &Path, key: &str, value: &Json) -> Result<(), String> {
         .ok_or_else(|| format!("{key:?} is not a setting"))?;
     let literal = match value {
         Json::Null => None,
+        _ if key == "ai.api_key" => {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| format!("{key}: expected text"))?;
+            if raw.trim().is_empty() {
+                None
+            } else if raw.trim() == crate::REDACTED_SENTINEL {
+                return Err(format!(
+                    "{key}: cannot set value to {}",
+                    crate::REDACTED_SENTINEL
+                ));
+            } else if raw
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+            {
+                return Err(format!("{key}: must not contain control characters"));
+            } else {
+                Some(toml_edit::Value::from(raw).to_string())
+            }
+        }
         _ if key == "terminal.trusted_url_schemes" => {
             let raw_items = parse_string_list(value).map_err(|e| format!("{key}: {e}"))?;
             let normalized = crate::normalize_trusted_url_schemes(&raw_items)?;
@@ -955,6 +991,11 @@ pub fn value_of(cfg: &Config, key: &str) -> Result<Json, String> {
     {
         redact_json_secrets(wg);
     }
+    if (key == "ai" || key == "ai.api_key")
+        && let Some(ai) = root.get_mut("ai")
+    {
+        redact_json_secrets(ai);
+    }
     let path: Vec<&str> = key.split('.').collect();
     let val = lookup_json(&root, &path).cloned().unwrap_or(Json::Null);
     if key == "colors.theme" && val.is_null() {
@@ -967,8 +1008,10 @@ fn redact_json_secrets(value: &mut Json) {
     match value {
         Json::Object(map) => {
             for (k, v) in map.iter_mut() {
-                if matches!(k.as_str(), "private_key" | "preshared_key") {
-                    *v = Json::String("[REDACTED]".to_owned());
+                if matches!(k.as_str(), "private_key" | "preshared_key" | "api_key")
+                    && !v.is_null()
+                {
+                    *v = Json::String(crate::REDACTED_SENTINEL.to_owned());
                 } else {
                     redact_json_secrets(v);
                 }

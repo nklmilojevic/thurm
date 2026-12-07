@@ -2130,6 +2130,7 @@ fn classify_outbound(
                         | Response::HostBook(_)
                         | Response::HostBookWriters(_)
                         | Response::Text(_)
+                        | Response::ReplayCast(_)
                 )
             {
                 Lane::Bulk
@@ -2353,6 +2354,7 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                     .saturating_add(16)
                     .saturating_add(pt.shell_title.as_ref().map_or(0, String::len)),
                 Response::Text(s) => s.len().max(256),
+                Response::ReplayCast(rc) => rc.cast.len().saturating_add(64).max(256),
                 Response::Layout(s) => s.as_ref().map_or(0, String::len).max(256),
                 Response::LayoutVersioned { json, .. } | Response::LayoutUpdate { json, .. } => {
                     json.as_ref().map_or(0, String::len).max(256)
@@ -3257,6 +3259,7 @@ pub struct PaneState {
     pub(super) compress_done: bool,
     pub(super) next_attach_gen: u64,
     pub(super) ring: OutputRing,
+    pub(super) replay: crate::replay::ReplayRing,
     /// Last user/PTY activity timestamp for idle scrollback suspension.
     pub(super) last_activity: Instant,
     /// Monotonic generation bumped on any terminal/activity mutation to race-guard idle parking.
@@ -3907,6 +3910,8 @@ impl Daemon {
             &active_clients,
         )));
         let policy_audit_max = config.agents.policy.audit_max_entries;
+        let ai = ai::Model::new();
+        ai.configure(config.ai.clone());
         let daemon = Arc::new(Daemon {
             engine: RwLock::new(EngineConfig::from_config(&config, true)),
             dark: AtomicBool::new(true),
@@ -3945,7 +3950,7 @@ impl Daemon {
             pending_layouts: Mutex::new(HashMap::new()),
             git_tx: git_channel.0,
             git_rx: git_channel.1,
-            ai: ai::Model::new(),
+            ai,
             ai_tx: ai_channel.0,
             request_pool: WorkerPool::new("request", 32, 96),
             wait_pool: WorkerPool::with_idle_timeout("wait", 64, 0, Some(Duration::from_secs(5))),
@@ -4794,27 +4799,38 @@ impl Daemon {
 
     pub fn apply_config(&self, cfg: Config) {
         let (
+            ai_changed,
+            stop_apple_ai,
             resume_changed,
             prev_persist,
             prev_persist_enc,
             prev_persist_ttl,
         ) = {
             let prev = self.config.read();
-            if cfg.ai != prev.ai {
-                // Turned off, or on again: ask the model afresh (it may have become available).
-                self.ai.stop();
-            }
+            let ai_changed = cfg.ai != prev.ai;
+            let stop_apple_ai = ai_changed
+                && (prev.ai.provider == thurm_config::AiProvider::Apple
+                    || cfg.ai.provider == thurm_config::AiProvider::Apple);
             let r = cfg.session.resume_programs != prev.session.resume_programs
                 || cfg.session.resume_default_rules != prev.session.resume_default_rules
                 || cfg.session.resume_detect_foreground != prev.session.resume_detect_foreground
                 || cfg.session.resume_rules != prev.session.resume_rules;
             (
+                ai_changed,
+                stop_apple_ai,
                 r,
                 prev.session.persist,
                 prev.session.persist_scrollback_encrypted,
                 prev.session.persist_scrollback_ttl_secs,
             )
         };
+        if stop_apple_ai {
+            // Turned off, switched away from Apple, or on again: stop helper & clear cache.
+            self.ai.stop();
+        }
+        if ai_changed {
+            self.ai.configure(cfg.ai.clone());
+        }
         let prev_persist_sb_enabled =
             prev_persist && prev_persist_enc && prev_persist_ttl > 0;
         let new_persist_sb_enabled = cfg.session.persist

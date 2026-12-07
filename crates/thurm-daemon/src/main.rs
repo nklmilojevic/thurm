@@ -21,6 +21,7 @@ mod procinfo;
 mod program_resume;
 mod pty;
 mod push;
+mod replay;
 mod sealfile;
 mod server;
 mod shell;

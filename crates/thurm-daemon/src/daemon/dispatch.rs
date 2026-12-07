@@ -115,6 +115,7 @@ impl Daemon {
                 | Request::NvimRegister { .. }
                 | Request::NvimSplit { .. }
                 | Request::NvimOpen { .. }
+                | Request::ExportReplay { .. }
         );
         if strictly_verified_local && !client.is_verified_local_peer() {
             return Err("not allowed over the tailnet".into());
@@ -474,7 +475,8 @@ impl Daemon {
             | Request::DownloadBegin { .. }
             | Request::CopyTo { .. }
             | Request::CopyFrom { .. }
-            | Request::WriteTempFile { .. }) => {
+            | Request::WriteTempFile { .. }
+            | Request::ExportReplay { .. }) => {
                 let daemon = self.clone();
                 let c = client.clone();
                 match self.spawn_request(client, id, move || daemon.dispatch(&c, slow)) {
@@ -1546,6 +1548,7 @@ impl Daemon {
                     st.note_activity();
                     st.term.reset();
                     st.invalidate_ring();
+                    st.replay.reset_filter();
                     (stale, stale_persist)
                 })?;
                 self.remove_sealed_file(stale_seal);
@@ -2725,6 +2728,45 @@ impl Daemon {
                     cwd,
                 }));
                 Ok(Response::Ok)
+            }
+            Request::ExportReplay { pane } => {
+                if !client.is_verified_local_peer() {
+                    return Err("not allowed over the tailnet".into());
+                }
+                let (replay, title) = self.with_pane(pane, |_, st| {
+                    (st.replay.snapshot_for_export(), Some(st.info.title.clone()))
+                })?;
+                let (cfg_secret, env_secret) = {
+                    let cfg = self.config.read();
+                    let cfg_secret = cfg
+                        .ai
+                        .api_key
+                        .as_ref()
+                        .map(|s| zeroize::Zeroizing::new(s.expose().to_owned()))
+                        .filter(|s| !s.is_empty());
+                    let env_secret = if !cfg.ai.api_key_env.is_empty() {
+                        std::env::var(&cfg.ai.api_key_env)
+                            .ok()
+                            .map(zeroize::Zeroizing::new)
+                            .filter(|s| !s.is_empty())
+                    } else {
+                        None
+                    };
+                    (cfg_secret, env_secret)
+                };
+                let mut secrets: Vec<&str> = Vec::new();
+                if let Some(ref s) = cfg_secret {
+                    secrets.push(s.as_str());
+                }
+                if let Some(ref s) = env_secret {
+                    secrets.push(s.as_str());
+                }
+                let cast = replay.export_cast_with_secrets(
+                    pane,
+                    title.as_deref().filter(|t| !t.is_empty()),
+                    &secrets,
+                );
+                Ok(Response::ReplayCast(cast))
             }
         }
     }

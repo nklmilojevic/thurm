@@ -130,6 +130,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_HOST_BOOK_SYNC,
     CAP_NVIM_LAYOUT,
     CAP_NVIM_OPEN,
+    CAP_REPLAY,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -318,6 +319,10 @@ pub const CAP_TAILNET_DISCOVER: &str = "tailnet-discover";
 /// [`Request::HostBookSyncPush`], [`Request::HostBookTrustWriter`],
 /// [`Request::HostBookUntrustWriter`], [`Response::HostBook`], and [`Event::HostBookUpdated`].
 pub const CAP_HOST_BOOK_SYNC: &str = "host-book-sync";
+
+/// The daemon records bounded, secret-redacted per-pane terminal replays and answers
+/// [`Request::ExportReplay`] with [`Response::ReplayCast`].
+pub const CAP_REPLAY: &str = "replay";
 
 /// The UI carries out [`UiCommand::Open`], [`UiCommand::Zoom`], [`UiCommand::MovePane`] and
 /// [`UiCommand::SwapPanes`]; the daemon refuses them with [`UI_TOO_OLD`] when no open UI does.
@@ -1420,6 +1425,11 @@ pub enum Request {
         dir: SplitDir,
         cwd: Option<String>,
     },
+    /// Export the pane's bounded, secret-redacted session replay in asciicast v2 (`.cast`) format.
+    /// Local owner callers only. Answers [`Response::ReplayCast`]. Requires [`CAP_REPLAY`].
+    ExportReplay {
+        pane: PaneId,
+    },
 }
 
 /// Extended action for [`Request::AnswerPermissionWith`].
@@ -1725,6 +1735,19 @@ pub enum Response {
     HostBook(SignedHostBook),
     /// Currently trusted host-book writer keys ([`Request::HostBookListWriters`]).
     HostBookWriters(Vec<HostBookWriterInfo>),
+    /// Redacted asciicast v2 (`.cast`) recording returned by [`Request::ExportReplay`].
+    ReplayCast(ReplayCast),
+}
+
+/// Redacted asciicast v2 (`.cast`) session recording returned by [`Request::ExportReplay`]
+/// ([`CAP_REPLAY`]).
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct ReplayCast {
+    pub pane: PaneId,
+    /// Asciicast v2 NDJSON document (UTF-8).
+    pub cast: String,
+    /// True when older events were evicted by the bounded ring or export cap.
+    pub truncated: bool,
 }
 
 /// An agent's untouched permission prompt in a pane, as returned by [`Request::GetPendingPrompt`].
@@ -5247,5 +5270,64 @@ mod tests {
                 "expected err cwd for {bad_cwd:?}"
             );
         }
+    }
+
+    #[test]
+    fn replay_cast_postcard_indices_and_wire_compat() {
+        assert_eq!(PROTOCOL_VERSION, 18);
+        assert_eq!(CAP_REPLAY, "replay");
+        assert!(CAPABILITIES.contains(&CAP_REPLAY));
+
+        // Existing tail indices stay frozen.
+        assert_eq!(
+            postcard::to_allocvec(&Request::HostBookListWriters).unwrap()[0],
+            121
+        );
+        assert_eq!(
+            postcard::to_allocvec(&Request::NvimOpen {
+                pane: 1,
+                path: "a".into(),
+                line: None,
+                dir: SplitDir::Right,
+                cwd: None,
+            })
+            .unwrap()[0],
+            124
+        );
+        assert_eq!(
+            postcard::to_allocvec(&Response::HostBookWriters(Vec::new())).unwrap()[0],
+            49
+        );
+
+        let req = Request::ExportReplay { pane: 42 };
+        let env_bytes = postcard::to_allocvec(&Envelope {
+            id: 7,
+            request: req.clone(),
+        })
+        .unwrap();
+        assert_eq!(env_bytes[1], 125);
+        let back: Envelope = postcard::from_bytes(&env_bytes).unwrap();
+        assert_eq!(to_json(&back.request), to_json(&req));
+        let req_json = serde_json::to_string(&req).unwrap();
+        assert_eq!(
+            to_json(&serde_json::from_str::<Request>(&req_json).unwrap()),
+            req_json
+        );
+
+        let cast = ReplayCast {
+            pane: 42,
+            cast: "{\"version\":2,\"width\":80,\"height\":24}\n[0.1,\"o\",\"hi\"]\n".into(),
+            truncated: true,
+        };
+        let resp = Response::ReplayCast(cast.clone());
+        let resp_bytes = postcard::to_allocvec(&resp).unwrap();
+        assert_eq!(resp_bytes[0], 50);
+        let decoded: Response = postcard::from_bytes(&resp_bytes).unwrap();
+        assert_eq!(to_json(&decoded), to_json(&resp));
+        let resp_json = serde_json::to_string(&resp).unwrap();
+        assert_eq!(
+            to_json(&serde_json::from_str::<Response>(&resp_json).unwrap()),
+            resp_json
+        );
     }
 }

@@ -335,6 +335,7 @@ impl Daemon {
                         | Request::Ext { .. }
                         | Request::GetPolicyAudit(_)
                         | Request::ClearPolicyAudit
+                        | Request::ExportReplay { .. }
                 ) {
                     return Err("not through `request`".into());
                 }
