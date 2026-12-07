@@ -129,6 +129,111 @@
 ---@field url string The link it was last opened for, on its local port (`http://localhost:<local_port>/app`); else `http://localhost:<local_port>/`.
 ---@field new boolean? From `thurm.forward.open`: it was opened now, rather than found open.
 
+---@class thurm.BrowserInfo
+---@field id string
+---@field url string Loaded URL (may be the forwarded localhost URL when remote).
+---@field logical_url string Logical `http`/`https` URL displayed in the address bar.
+---@field title string?
+---@field host string? Logical `[[remote]]` host, or nil when local.
+---@field pane integer? Paired terminal/agent pane ID.
+---@field mode "split"|"float"|"tab"
+---@field minimized boolean
+---@field forward table? Active port-forward lease info when tunneled.
+
+---@class thurm.BrowserOpenOptions
+---@field id string? Explicit browser surface ID (`1..=64` `[A-Za-z0-9_-]`).
+---@field pane integer? Paired/target terminal pane ID (defaults to `thurm.pane`).
+---@field split "right"|"down"|"left"|"up"? Split `pane` instead of floating or opening a tab.
+---@field float boolean? Float above the tab's splits.
+---@field frame number[]? Float frame `{x, y, width, height}` as fractions of the tab area (`0..=1`).
+---@field minimized boolean? Start minimized to a chip in the tab.
+---@field tab boolean? Open in a new tab.
+---@field background boolean? Leave focus where it is.
+---@field reuse boolean? Reuse an existing matching browser surface.
+---@field host string?
+
+---@class thurm.BrowserTargetOptions
+---@field id string?
+---@field pane integer?
+
+---@class thurm.BrowserReloadOptions
+---@field id string?
+---@field pane integer?
+---@field hard boolean? Bypass caches (`reloadFromOrigin`).
+
+---@class thurm.BrowserScreenshotOptions
+---@field id string?
+---@field pane integer?
+---@field selector string? CSS selector to crop around.
+---@field full_page boolean? Capture full scrollable page height (capped at 5 MiB PNG).
+
+---@class thurm.BrowserScreenshot
+---@field png_base64 string Base64-encoded PNG bytes (<= 5 MiB raw PNG).
+---@field width integer
+---@field height integer
+---@field id string
+---@field url string
+
+---@class thurm.BrowserConsoleEntry
+---@field level "log"|"info"|"warn"|"error"|"debug"
+---@field message string
+---@field source string?
+---@field line integer?
+---@field column integer?
+---@field timestampMs number?
+
+---@class thurm.BrowserConsoleOptions
+---@field id string?
+---@field pane integer?
+---@field level ("all"|"log"|"info"|"warn"|"error"|"debug")?
+---@field limit integer? Maximum entries (`1..=500`).
+---@field clear boolean? Clear captured entries after reading.
+
+---@class thurm.BrowserNetworkEntry
+---@field method string
+---@field url string
+---@field status integer?
+---@field durationMs number?
+---@field resourceType string?
+---@field error string?
+---@field timestampMs number?
+
+---@class thurm.BrowserNetworkOptions
+---@field id string?
+---@field pane integer?
+---@field status string? HTTP status code or class (`"200"`, `"4xx"`, `"5xx"`, `"error"`).
+---@field failed boolean?
+---@field limit integer? Maximum entries (`1..=500`).
+---@field clear boolean? Clear captured entries after reading.
+
+---@class thurm.BrowserClickOptions
+---@field id string?
+---@field pane integer?
+---@field timeout number? Seconds to wait before failing (`0..=120`).
+---@field timeout_ms integer? Milliseconds to wait before failing (`0..=120000`).
+
+---@class thurm.BrowserClickResult
+---@field clicked boolean
+---@field tag string?
+---@field selector string
+
+---@class thurm.BrowserWaitOptions
+---@field id string?
+---@field pane integer?
+---@field selector string? Wait for CSS selector.
+---@field visible boolean? With `selector`, require element visibility.
+---@field text string? Wait until `document.body.innerText` contains this text.
+---@field load boolean? Wait for document load completion.
+---@field url string? Wait until current URL contains this substring.
+---@field timeout number? Seconds before timing out (`> 0`, capped at `120`).
+---@field timeout_ms integer? Milliseconds before timing out (`1..=120000`).
+
+---@class thurm.BrowserWaitResult
+---@field satisfied boolean
+---@field url string?
+---@field title string?
+---@field timed_out boolean?
+
 ---@class thurm.Timer
 ---@field cancel fun()
 
@@ -381,6 +486,75 @@ function thurm.ui.confirm(opts) end
 ---@param opts { pane: integer?, leaf: boolean? }?
 ---@return boolean
 function thurm.ui.open(target, opts) end
+
+thurm.browser = {}
+
+--- Opens or focuses a native WKWebView browser preview surface (`http`/`https` only).
+---@param url string
+---@param opts thurm.BrowserOpenOptions?
+---@return thurm.BrowserInfo
+function thurm.browser.open(url, opts) end
+
+--- Navigates an existing browser surface to `url` (`http`/`https` only).
+---@param id_or_url string
+---@param url_or_opts (string|thurm.BrowserTargetOptions)?
+---@param opts thurm.BrowserTargetOptions?
+---@return thurm.BrowserInfo
+function thurm.browser.navigate(id_or_url, url_or_opts, opts) end
+
+--- Reloads a browser surface.
+---@param id_or_opts (string|thurm.BrowserReloadOptions)?
+---@param opts thurm.BrowserReloadOptions?
+---@return thurm.BrowserInfo
+function thurm.browser.reload(id_or_opts, opts) end
+
+--- Closes a browser surface.
+---@param id_or_opts (string|thurm.BrowserTargetOptions)?
+---@param opts thurm.BrowserTargetOptions?
+---@return table
+function thurm.browser.close(id_or_opts, opts) end
+
+--- Lists open browser preview surfaces.
+---@return thurm.BrowserInfo[]
+function thurm.browser.list() end
+
+--- Captures a PNG screenshot of a browser surface (viewport or CSS selector crop).
+---@param id_or_opts (string|thurm.BrowserScreenshotOptions)?
+---@param opts thurm.BrowserScreenshotOptions?
+---@return thurm.BrowserScreenshot
+function thurm.browser.screenshot(id_or_opts, opts) end
+
+--- Reads (and optionally clears) captured console entries from a browser surface.
+---@param id_or_opts (string|thurm.BrowserConsoleOptions)?
+---@param opts thurm.BrowserConsoleOptions?
+---@return thurm.BrowserConsoleEntry[]
+function thurm.browser.console(id_or_opts, opts) end
+
+--- Reads (and optionally clears) captured network entries from a browser surface.
+---@param id_or_opts (string|thurm.BrowserNetworkOptions)?
+---@param opts thurm.BrowserNetworkOptions?
+---@return thurm.BrowserNetworkEntry[]
+function thurm.browser.network(id_or_opts, opts) end
+
+--- Evaluates JavaScript in a browser surface and returns the decoded result value.
+---@param id_or_js string
+---@param js_or_opts (string|thurm.BrowserTargetOptions)?
+---@param opts thurm.BrowserTargetOptions?
+---@return any
+function thurm.browser.eval(id_or_js, js_or_opts, opts) end
+
+--- Clicks the first element matching a CSS selector in a browser surface.
+---@param id_or_selector string
+---@param selector_or_opts (string|thurm.BrowserClickOptions)?
+---@param opts thurm.BrowserClickOptions?
+---@return thurm.BrowserClickResult
+function thurm.browser.click(id_or_selector, selector_or_opts, opts) end
+
+--- Waits for a selector, text, load, or URL condition in a browser surface.
+---@param id_or_opts string|thurm.BrowserWaitOptions
+---@param opts thurm.BrowserWaitOptions?
+---@return thurm.BrowserWaitResult
+function thurm.browser.wait(id_or_opts, opts) end
 
 --- Runs a program to its end, through your login shell. A string runs with `sh -c`.
 ---@param argv string[]|string

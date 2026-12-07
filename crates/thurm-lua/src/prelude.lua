@@ -744,6 +744,293 @@ function thurm.ui.open(target, opts)
   return r == true
 end
 
+-- Browser -------------------------------------------------------------------------------------
+
+thurm.browser = {}
+
+local function check_browser_id_opt(id, usage)
+  check(id == nil or (type(id) == "string" and id ~= ""), usage)
+end
+
+local function check_browser_pane_opt(pane, usage)
+  check(pane == nil or (type(pane) == "number" and math.type(pane) == "integer" and pane >= 0), usage)
+end
+
+local function parse_browser_id_and_opts(id_or_opts, maybe_opts, usage)
+  if id_or_opts == nil then
+    check(maybe_opts == nil or type(maybe_opts) == "table", usage)
+    local opts = maybe_opts or {}
+    check_browser_id_opt(opts.id, usage)
+    check_browser_pane_opt(opts.pane, usage)
+    return opts.id, opts
+  elseif type(id_or_opts) == "string" then
+    check(id_or_opts ~= "", usage)
+    check(maybe_opts == nil or type(maybe_opts) == "table", usage)
+    local opts = maybe_opts or {}
+    check_browser_id_opt(opts.id, usage)
+    check_browser_pane_opt(opts.pane, usage)
+    return id_or_opts, opts
+  elseif type(id_or_opts) == "table" and maybe_opts == nil then
+    check_browser_id_opt(id_or_opts.id, usage)
+    check_browser_pane_opt(id_or_opts.pane, usage)
+    return id_or_opts.id, id_or_opts
+  else
+    check(false, usage)
+  end
+end
+
+local function parse_browser_id_arg_opts(id_or_arg, arg_or_opts, maybe_opts, usage)
+  if type(arg_or_opts) == "string" then
+    check(type(id_or_arg) == "string" and id_or_arg ~= "", usage)
+    check(arg_or_opts ~= "", usage)
+    check(maybe_opts == nil or type(maybe_opts) == "table", usage)
+    local opts = maybe_opts or {}
+    check_browser_pane_opt(opts.pane, usage)
+    return id_or_arg, arg_or_opts, opts
+  elseif arg_or_opts == nil or type(arg_or_opts) == "table" then
+    check(type(id_or_arg) == "string" and id_or_arg ~= "", usage)
+    check(maybe_opts == nil, usage)
+    local opts = arg_or_opts or {}
+    check_browser_id_opt(opts.id, usage)
+    check_browser_pane_opt(opts.pane, usage)
+    return opts.id, id_or_arg, opts
+  else
+    check(false, usage)
+  end
+end
+
+local function browser_pane_for(id, opts)
+  if opts.pane ~= nil then
+    return opts.pane
+  end
+  if id == nil then
+    return thurm.pane
+  end
+  return nil
+end
+
+local function browser_timeout_ms(opts, min_ms, usage)
+  check(opts.timeout == nil or opts.timeout_ms == nil, usage)
+  if opts.timeout ~= nil then
+    check(type(opts.timeout) == "number"
+      and opts.timeout == opts.timeout
+      and opts.timeout ~= math.huge
+      and opts.timeout ~= -math.huge, usage)
+    if min_ms == 0 then
+      check(opts.timeout >= 0, usage)
+    else
+      check(opts.timeout > 0, usage)
+    end
+    local ms = math.floor(opts.timeout * 1000 + 0.5)
+    if ms < min_ms then ms = min_ms end
+    if ms > 120000 then ms = 120000 end
+    return ms
+  elseif opts.timeout_ms ~= nil then
+    check(type(opts.timeout_ms) == "number"
+      and math.type(opts.timeout_ms) == "integer"
+      and opts.timeout_ms >= min_ms, usage)
+    local ms = opts.timeout_ms
+    if ms > 120000 then ms = 120000 end
+    return ms
+  end
+  return nil
+end
+
+function thurm.browser.open(url, opts)
+  local usage = "usage: thurm.browser.open(url, { id?, pane?, split?, float?, frame?, minimized?, tab?, background?, reuse?, host? })"
+  check(type(url) == "string" and url ~= "" and (opts == nil or type(opts) == "table"), usage)
+  opts = opts or {}
+  check_browser_id_opt(opts.id, usage)
+  check_browser_pane_opt(opts.pane, usage)
+  check(opts.split == nil or (opts.split == "right" or opts.split == "down" or opts.split == "left" or opts.split == "up"), usage)
+  check(opts.float == nil or type(opts.float) == "boolean", usage)
+  check(opts.minimized == nil or type(opts.minimized) == "boolean", usage)
+  check(opts.tab == nil or type(opts.tab) == "boolean", usage)
+  check(opts.background == nil or type(opts.background) == "boolean", usage)
+  check(opts.reuse == nil or type(opts.reuse) == "boolean", usage)
+  check(opts.host == nil or (type(opts.host) == "string" and opts.host ~= ""), usage)
+  if opts.frame ~= nil then
+    check(type(opts.frame) == "table" and #opts.frame == 4, usage)
+    for k, _ in pairs(opts.frame) do
+      check(math.type(k) == "integer" and k >= 1 and k <= 4, usage)
+    end
+    for i = 1, 4 do
+      local v = opts.frame[i]
+      check(type(v) == "number" and v == v and v >= 0 and v <= 1, usage)
+    end
+    check(opts.frame[3] > 0 and opts.frame[4] > 0, usage)
+  end
+  if opts.split ~= nil then
+    check(opts.float ~= true and opts.minimized ~= true and opts.frame == nil and opts.tab ~= true,
+      "usage: cannot combine split with float, minimized, frame, or tab")
+  end
+  if opts.tab == true then
+    check(opts.float ~= true and opts.minimized ~= true and opts.frame == nil,
+      "usage: cannot combine tab with float, minimized, or frame")
+  end
+  local pane = opts.pane ~= nil and opts.pane or thurm.pane
+  return call("browser.open", with_invocation({
+    url = url,
+    id = opts.id,
+    pane = pane,
+    split = opts.split,
+    float = opts.float == true or nil,
+    frame = opts.frame,
+    minimized = opts.minimized == true or nil,
+    tab = opts.tab == true or nil,
+    background = opts.background == true or nil,
+    reuse = opts.reuse == true or nil,
+    host = opts.host,
+  }))
+end
+
+function thurm.browser.navigate(id_or_url, url_or_opts, maybe_opts)
+  local usage = "usage: thurm.browser.navigate(id?, url, { id?, pane? })"
+  local id, url, opts = parse_browser_id_arg_opts(id_or_url, url_or_opts, maybe_opts, usage)
+  return call("browser.navigate", with_invocation({
+    id = id,
+    pane = browser_pane_for(id, opts),
+    url = url,
+  }))
+end
+
+function thurm.browser.reload(id_or_opts, maybe_opts)
+  local usage = "usage: thurm.browser.reload(id?, { hard?, id?, pane? })"
+  local id, opts = parse_browser_id_and_opts(id_or_opts, maybe_opts, usage)
+  check(opts.hard == nil or type(opts.hard) == "boolean", usage)
+  return call("browser.reload", with_invocation({
+    id = id,
+    pane = browser_pane_for(id, opts),
+    hard = opts.hard == true or nil,
+  }))
+end
+
+function thurm.browser.close(id_or_opts, maybe_opts)
+  local usage = "usage: thurm.browser.close(id?, { id?, pane? })"
+  local id, opts = parse_browser_id_and_opts(id_or_opts, maybe_opts, usage)
+  return call("browser.close", with_invocation({
+    id = id,
+    pane = browser_pane_for(id, opts),
+  }))
+end
+
+function thurm.browser.list()
+  return call("browser.list", with_invocation({}))
+end
+
+function thurm.browser.screenshot(id_or_opts, maybe_opts)
+  local usage = "usage: thurm.browser.screenshot(id?, { selector?, full_page?, id?, pane? })"
+  local id, opts = parse_browser_id_and_opts(id_or_opts, maybe_opts, usage)
+  check(opts.selector == nil or (type(opts.selector) == "string" and opts.selector ~= "" and #opts.selector <= 4096), usage)
+  check(opts.full_page == nil or type(opts.full_page) == "boolean", usage)
+  return call("browser.screenshot", with_invocation({
+    id = id,
+    pane = browser_pane_for(id, opts),
+    selector = opts.selector,
+    full_page = opts.full_page == true or nil,
+  }))
+end
+
+function thurm.browser.console(id_or_opts, maybe_opts)
+  local usage = "usage: thurm.browser.console(id?, { level?, limit?, clear?, id?, pane? })"
+  local id, opts = parse_browser_id_and_opts(id_or_opts, maybe_opts, usage)
+  check(opts.level == nil
+    or (opts.level == "all" or opts.level == "log" or opts.level == "info"
+      or opts.level == "warn" or opts.level == "error" or opts.level == "debug"), usage)
+  check(opts.limit == nil or (type(opts.limit) == "number" and math.type(opts.limit) == "integer" and opts.limit >= 1), usage)
+  check(opts.clear == nil or type(opts.clear) == "boolean", usage)
+  local r = call("browser.console", with_invocation({
+    id = id,
+    pane = browser_pane_for(id, opts),
+    level = opts.level,
+    limit = opts.limit,
+    clear = opts.clear == true or nil,
+  }))
+  if type(r) == "table" and type(r.entries) == "table" then
+    return r.entries
+  end
+  if type(r) == "table" then
+    return r
+  end
+  return {}
+end
+
+function thurm.browser.network(id_or_opts, maybe_opts)
+  local usage = "usage: thurm.browser.network(id?, { status?, failed?, limit?, clear?, id?, pane? })"
+  local id, opts = parse_browser_id_and_opts(id_or_opts, maybe_opts, usage)
+  check(opts.status == nil or (type(opts.status) == "string" and opts.status ~= "" and #opts.status <= 32), usage)
+  check(opts.failed == nil or type(opts.failed) == "boolean", usage)
+  check(opts.limit == nil or (type(opts.limit) == "number" and math.type(opts.limit) == "integer" and opts.limit >= 1), usage)
+  check(opts.clear == nil or type(opts.clear) == "boolean", usage)
+  local r = call("browser.network", with_invocation({
+    id = id,
+    pane = browser_pane_for(id, opts),
+    status = opts.status,
+    failed = opts.failed == true or nil,
+    limit = opts.limit,
+    clear = opts.clear == true or nil,
+  }))
+  if type(r) == "table" and type(r.entries) == "table" then
+    return r.entries
+  end
+  if type(r) == "table" then
+    return r
+  end
+  return {}
+end
+
+function thurm.browser.eval(id_or_js, js_or_opts, maybe_opts)
+  local usage = "usage: thurm.browser.eval(id?, script, { id?, pane? })"
+  local id, script, opts = parse_browser_id_arg_opts(id_or_js, js_or_opts, maybe_opts, usage)
+  check(#script <= 65536, "usage: browser eval script must be <= 65536 bytes")
+  local r = call("browser.eval", with_invocation({
+    id = id,
+    pane = browser_pane_for(id, opts),
+    script = script,
+  }))
+  if type(r) == "table" and (r.type ~= nil or r.value ~= nil) then
+    return r.value
+  end
+  return r
+end
+
+function thurm.browser.click(id_or_selector, selector_or_opts, maybe_opts)
+  local usage = "usage: thurm.browser.click(id?, selector, { timeout?, timeout_ms?, id?, pane? })"
+  local id, selector, opts = parse_browser_id_arg_opts(id_or_selector, selector_or_opts, maybe_opts, usage)
+  check(#selector <= 4096, usage)
+  local timeout_ms = browser_timeout_ms(opts, 0, usage)
+  return call("browser.click", with_invocation({
+    id = id,
+    pane = browser_pane_for(id, opts),
+    selector = selector,
+    timeout_ms = timeout_ms,
+  }))
+end
+
+function thurm.browser.wait(id_or_opts, maybe_opts)
+  local usage = "usage: thurm.browser.wait(id?, { selector?, visible?, text?, load?, url?, timeout?, timeout_ms?, id?, pane? })"
+  local id, opts = parse_browser_id_and_opts(id_or_opts, maybe_opts, usage)
+  check(opts.selector == nil or (type(opts.selector) == "string" and opts.selector ~= "" and #opts.selector <= 4096), usage)
+  check(opts.visible == nil or type(opts.visible) == "boolean", usage)
+  check(not (opts.visible == true and opts.selector == nil), usage)
+  check(opts.text == nil or (type(opts.text) == "string" and opts.text ~= "" and #opts.text <= 4096), usage)
+  check(opts.load == nil or type(opts.load) == "boolean", usage)
+  check(opts.url == nil or (type(opts.url) == "string" and opts.url ~= "" and #opts.url <= 4096), usage)
+  check(opts.selector ~= nil or opts.text ~= nil or opts.load == true or opts.url ~= nil,
+    "usage: thurm.browser.wait requires at least one of selector, text, load, or url")
+  local timeout_ms = browser_timeout_ms(opts, 1, usage)
+  return call("browser.wait", with_invocation({
+    id = id,
+    pane = browser_pane_for(id, opts),
+    selector = opts.selector,
+    visible = opts.visible == true or nil,
+    text = opts.text,
+    load = opts.load == true or nil,
+    url = opts.url,
+    timeout_ms = timeout_ms,
+  }))
+end
+
 -- Programs and time ---------------------------------------------------------------------------
 
 function thurm.exec(argv, opts)

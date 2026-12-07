@@ -7,6 +7,7 @@
 mod agent;
 mod agent_prompt;
 mod attach;
+mod browser;
 mod clip;
 mod cp;
 mod diff;
@@ -733,6 +734,8 @@ enum Cmd {
         #[arg(required = true, num_args = 2.., value_name = "SOURCE... DEST")]
         paths: Vec<String>,
     },
+    /// Open and control native WKWebView browser preview surfaces (`open`, `screenshot`, `console`, `network`, `eval`, `click`, `wait`).
+    Browser(browser::BrowserArgs),
     /// Migrate settings, colors, fonts, and keybindings from Ghostty, Alacritty, Kitty,
     /// tmux, WezTerm, iTerm2, or Zellij into Thurm's config.toml.
     Migrate(migrate::MigrateArgs),
@@ -1829,6 +1832,7 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
             targets,
         } => return open::run(c, pane, leaf, &targets, json, remote.is_some()),
         Cmd::Todo(args) => return todo::run(c, args, json),
+        Cmd::Browser(args) => return browser::run(c, args, json),
         Cmd::Diff(args) => return diff::run_diff(c, args, json),
         Cmd::Commits(args) => return diff::run_commits(c, args, json),
         Cmd::List => {

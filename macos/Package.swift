@@ -55,6 +55,7 @@ let package = Package(
                 .linkedFramework("PhotosUI"),
                 .linkedFramework("UserNotifications"),
                 .linkedFramework("AppIntents"),
+                .linkedFramework("WebKit"),
                 // Needed by Rust's std / dependencies inside the static library.
                 .linkedFramework("CoreFoundation"),
                 .linkedFramework("Security"),
