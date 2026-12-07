@@ -1,5 +1,8 @@
 import Foundation
 import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
 
 /// Single-pass lexical syntax highlighter with hard length caps and `BoundedValueCache` memoization.
 /// Colors are derived purely from `ChromeColors` so every theme and unit test stays isolated from
@@ -167,6 +170,284 @@ enum SyntaxHighlighter: Sendable {
         }
         return result
     }
+
+    #if os(macOS)
+    @MainActor
+    struct NSColorPalette: Sendable {
+        let plain: NSColor
+        let comment: NSColor
+        let keyword: NSColor
+        let string: NSColor
+        let number: NSColor
+        let type: NSColor
+        let property: NSColor
+
+        init(chrome: ChromeColors, background: ChromeRGBA) {
+            plain = NSColor(chrome: chrome.contentPrimary)
+            comment = Self.readableColor(chrome.contentTertiary, on: background, minimumContrast: 3.2)
+            keyword = Self.readableColor(chrome.accent ?? ChromeRGBA(0x0A84FF), on: background, minimumContrast: 4.5)
+            string = Self.readableColor(chrome.success ?? ChromeRGBA(0x30D158), on: background, minimumContrast: 4.5)
+            number = Self.readableColor(chrome.warning ?? ChromeRGBA(0xFF9F0A), on: background, minimumContrast: 4.5)
+            type = Self.readableColor(chrome.info ?? ChromeRGBA(0x5AC8FA), on: background, minimumContrast: 4.5)
+            property = Self.readableColor(chrome.danger ?? ChromeRGBA(0xFF453A), on: background, minimumContrast: 4.5)
+        }
+
+        func color(for kind: TokenKind) -> NSColor {
+            switch kind {
+            case .plain: plain
+            case .comment: comment
+            case .keyword: keyword
+            case .string: string
+            case .number: number
+            case .type: type
+            case .property: property
+            }
+        }
+
+        private static func readableColor(
+            _ foreground: ChromeRGBA,
+            on background: ChromeRGBA,
+            minimumContrast: Double
+        ) -> NSColor {
+            let adjusted = ColorAdjuster.contrasted(
+                foreground.rgb24,
+                over: background.rgb24,
+                minimum: minimumContrast,
+                p3: false
+            )
+            return NSColor(chrome: ChromeRGBA(adjusted))
+        }
+    }
+
+    struct TabExpansionSpan: Equatable, Sendable {
+        let rawUTF16Offset: Int
+        let renderedUTF16Offset: Int
+        let spaceCount: Int
+    }
+
+    struct RenderedLineAttribution {
+        let attributedString: NSAttributedString
+        let renderedUTF16Length: Int
+        let renderedPrefixUTF16Length: Int
+        let rawPrefixUTF16Length: Int
+        let wasTruncated: Bool
+        let tabSpans: [TabExpansionSpan]
+
+        func renderedOffset(forRawUTF16 rawOffset: Int) -> Int {
+            if rawOffset <= 0 { return 0 }
+            if wasTruncated && rawOffset > rawPrefixUTF16Length {
+                return renderedUTF16Length
+            }
+            if tabSpans.isEmpty {
+                return min(rawOffset, renderedPrefixUTF16Length)
+            }
+            var delta = 0
+            for span in tabSpans {
+                if rawOffset <= span.rawUTF16Offset { break }
+                delta += (span.spaceCount - 1)
+            }
+            return min(rawOffset + delta, renderedPrefixUTF16Length)
+        }
+
+        func rawOffset(forRenderedUTF16 renderedOffset: Int, fullRawUTF16Length: Int) -> Int {
+            if renderedOffset <= 0 { return 0 }
+            if wasTruncated && renderedOffset >= renderedPrefixUTF16Length {
+                return fullRawUTF16Length
+            }
+            if tabSpans.isEmpty {
+                return min(renderedOffset, fullRawUTF16Length)
+            }
+            var delta = 0
+            for span in tabSpans {
+                if renderedOffset <= span.renderedUTF16Offset { break }
+                let tabEndRendered = span.renderedUTF16Offset + span.spaceCount
+                if renderedOffset < tabEndRendered {
+                    let mid = span.renderedUTF16Offset + span.spaceCount / 2
+                    return renderedOffset <= mid ? span.rawUTF16Offset : min(fullRawUTF16Length, span.rawUTF16Offset + 1)
+                }
+                delta += (span.spaceCount - 1)
+            }
+            return min(max(0, renderedOffset - delta), fullRawUTF16Length)
+        }
+    }
+
+    @MainActor
+    static func nsAttributedString(
+        marker: String,
+        markerColor: NSColor,
+        tokens: [Token],
+        palette: NSColorPalette,
+        font: NSFont,
+        maxChars: Int = 4_096
+    ) -> NSAttributedString {
+        nsAttributedStringWithMapping(
+            marker: marker,
+            markerColor: markerColor,
+            tokens: tokens,
+            palette: palette,
+            font: font,
+            maxChars: maxChars
+        ).attributedString
+    }
+
+    @MainActor
+    static func nsAttributedStringWithMapping(
+        marker: String,
+        markerColor: NSColor,
+        tokens: [Token],
+        palette: NSColorPalette,
+        font: NSFont,
+        maxChars: Int = 4_096
+    ) -> RenderedLineAttribution {
+        let limit = max(0, maxChars)
+        if limit == 0 {
+            let hasAny = !marker.isEmpty || tokens.contains { !$0.text.isEmpty }
+            return RenderedLineAttribution(
+                attributedString: NSAttributedString(),
+                renderedUTF16Length: 0,
+                renderedPrefixUTF16Length: 0,
+                rawPrefixUTF16Length: 0,
+                wasTruncated: hasAny,
+                tabSpans: []
+            )
+        }
+
+        let result = NSMutableAttributedString()
+        var column = 0
+        var emittedChars = 0
+        var rawUTF16 = 0
+        var renderedUTF16 = 0
+        var lastCharRawDelta = 0
+        var lastCharRenderedDelta = 0
+        var lastSegmentColor = markerColor
+        var wasTruncated = false
+        var tabSpans: [TabExpansionSpan] = []
+
+        func popLastEmittedCharIfNeeded() {
+            guard limit > 1, emittedChars >= limit, lastCharRenderedDelta > 0, result.length >= lastCharRenderedDelta else {
+                if limit == 1 {
+                    result.deleteCharacters(in: NSRange(location: 0, length: result.length))
+                    rawUTF16 = 0
+                    renderedUTF16 = 0
+                    tabSpans.removeAll()
+                }
+                return
+            }
+            result.deleteCharacters(in: NSRange(location: result.length - lastCharRenderedDelta, length: lastCharRenderedDelta))
+            rawUTF16 = max(0, rawUTF16 - lastCharRawDelta)
+            renderedUTF16 = max(0, renderedUTF16 - lastCharRenderedDelta)
+            while let lastSpan = tabSpans.last, lastSpan.renderedUTF16Offset >= renderedUTF16 {
+                tabSpans.removeLast()
+            }
+        }
+
+        func appendSegment(_ text: String, color: NSColor) -> Bool {
+            guard !text.isEmpty else { return true }
+            lastSegmentColor = color
+
+            if !text.utf8.contains(0x09) && emittedChars + text.count <= limit {
+                result.append(NSAttributedString(string: text, attributes: [
+                    .font: font,
+                    .foregroundColor: color,
+                ]))
+                let charCount = text.count
+                let u16Count = text.utf16.count
+                column += charCount
+                emittedChars += charCount
+                rawUTF16 += u16Count
+                renderedUTF16 += u16Count
+                if let lastChar = text.last {
+                    let lastU16 = lastChar.utf16.count
+                    lastCharRawDelta = lastU16
+                    lastCharRenderedDelta = lastU16
+                }
+                return true
+            }
+
+            var chunk = ""
+            chunk.reserveCapacity(min(text.count, max(0, limit - emittedChars)))
+            func flushChunk() {
+                guard !chunk.isEmpty else { return }
+                result.append(NSAttributedString(string: chunk, attributes: [
+                    .font: font,
+                    .foregroundColor: color,
+                ]))
+                chunk.removeAll(keepingCapacity: true)
+            }
+
+            for ch in text {
+                if ch == "\t" {
+                    let spaces = 4 - (column % 4)
+                    if emittedChars + spaces > limit {
+                        flushChunk()
+                        if emittedChars >= limit {
+                            popLastEmittedCharIfNeeded()
+                        }
+                        wasTruncated = true
+                        return false
+                    }
+                    tabSpans.append(TabExpansionSpan(
+                        rawUTF16Offset: rawUTF16,
+                        renderedUTF16Offset: renderedUTF16,
+                        spaceCount: spaces
+                    ))
+                    chunk.append(String(repeating: " ", count: spaces))
+                    column += spaces
+                    emittedChars += spaces
+                    rawUTF16 += 1
+                    renderedUTF16 += spaces
+                    lastCharRawDelta = 1
+                    lastCharRenderedDelta = spaces
+                } else {
+                    if emittedChars + 1 > limit {
+                        flushChunk()
+                        popLastEmittedCharIfNeeded()
+                        wasTruncated = true
+                        return false
+                    }
+                    let u16 = ch.utf16.count
+                    chunk.append(ch)
+                    column += 1
+                    emittedChars += 1
+                    rawUTF16 += u16
+                    renderedUTF16 += u16
+                    lastCharRawDelta = u16
+                    lastCharRenderedDelta = u16
+                }
+            }
+            flushChunk()
+            return true
+        }
+
+        var completed = appendSegment(marker, color: markerColor)
+        if completed {
+            for token in tokens {
+                if !appendSegment(token.text, color: palette.color(for: token.kind)) {
+                    completed = false
+                    break
+                }
+            }
+        }
+
+        let rawPrefix = rawUTF16
+        let renderedPrefix = renderedUTF16
+        if wasTruncated {
+            result.append(NSAttributedString(string: "…", attributes: [
+                .font: font,
+                .foregroundColor: lastSegmentColor,
+            ]))
+        }
+
+        return RenderedLineAttribution(
+            attributedString: result,
+            renderedUTF16Length: result.length,
+            renderedPrefixUTF16Length: renderedPrefix,
+            rawPrefixUTF16Length: rawPrefix,
+            wasTruncated: wasTruncated,
+            tabSpans: tabSpans
+        )
+    }
+    #endif
 
     // MARK: - Single-Pass Line Scanner
 

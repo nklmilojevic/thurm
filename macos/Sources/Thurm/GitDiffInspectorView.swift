@@ -4,9 +4,13 @@ import SwiftUI
 /// Per-window state for the scoped Git Diff inspector tab.
 @MainActor
 final class GitDiffInspectorState: ObservableObject {
+    nonisolated static let autoExpandMaxPatchBytes = 128 * 1024
+    nonisolated static let autoExpandMaxChangedLines: UInt32 = 2_000
+
     @Published var focusedPane: PaneKey
     @Published var scope: GitDiffScope = .working
     @Published var diff: GitDiff? = nil
+    @Published private(set) var diffRevision: UInt64 = 0
     @Published var loadedScope: GitDiffScope = .working
     @Published var loading: Bool = false
     @Published var error: String? = nil
@@ -16,6 +20,17 @@ final class GitDiffInspectorState: ObservableObject {
     @Published var expandedFiles: Set<String> = []
     @Published var statusNotice: String? = nil
 
+    let reviewCoordinator: GitDiffReviewCoordinator
+    var scrollOffsets: [String: CGPoint] = [:]
+
+    var isActive: Bool = true {
+        didSet {
+            if !isActive {
+                cancelScheduledReload()
+            }
+        }
+    }
+
     private(set) var loadGeneration: UInt64 = 0
     private(set) var commitsGeneration: UInt64 = 0
     private var lastLoadedKey: String = ""
@@ -23,6 +38,7 @@ final class GitDiffInspectorState: ObservableObject {
     private var lastCommitsRepoKey: String = ""
     private var userCollapsedFiles: Set<String> = []
     private var userExpandedFiles: Set<String> = []
+    private var scheduledReloadTask: Task<Void, Never>? = nil
 
     // MARK: Transport & Capability Hooks (overridable in tests)
 
@@ -44,8 +60,12 @@ final class GitDiffInspectorState: ObservableObject {
         Core.shared.fetchGitCommitsAsync(pane, limit: limit, completion: completion)
     }
 
-    init(focusedPane: PaneKey) {
+    init(
+        focusedPane: PaneKey,
+        reviewCoordinator: GitDiffReviewCoordinator = GitDiffReviewCoordinator()
+    ) {
         self.focusedPane = focusedPane
+        self.reviewCoordinator = reviewCoordinator
     }
 
     var canUseScopes: Bool {
@@ -59,6 +79,27 @@ final class GitDiffInspectorState: ObservableObject {
     var allFilesExpanded: Bool {
         guard let files = diff?.files, !files.isEmpty else { return false }
         return files.allSatisfy { expandedFiles.contains($0.id) }
+    }
+
+    nonisolated static func shouldSkipAutoExpand(_ file: GitDiffFile) -> Bool {
+        if file.patch.utf8.count > autoExpandMaxPatchBytes {
+            return true
+        }
+        let totalChanged = UInt64(file.added) + UInt64(file.removed)
+        return totalChanged > UInt64(autoExpandMaxChangedLines)
+    }
+
+    func scrollOffset(for fileID: String) -> CGPoint? {
+        scrollOffsets[fileID]
+    }
+
+    func setScrollOffset(_ offset: CGPoint, for fileID: String) {
+        if let existing = scrollOffsets[fileID],
+           abs(existing.x - offset.x) < 0.5,
+           abs(existing.y - offset.y) < 0.5 {
+            return
+        }
+        scrollOffsets[fileID] = offset
     }
 
     nonisolated static func makeReloadKey(
@@ -92,10 +133,42 @@ final class GitDiffInspectorState: ObservableObject {
         )
     }
 
+    func cancelScheduledReload() {
+        scheduledReloadTask?.cancel()
+        scheduledReloadTask = nil
+    }
+
+    func scheduleReloadIfActive(paneInfo: PaneInfo?, delayNs: UInt64 = 150_000_000) {
+        guard isActive else {
+            cancelScheduledReload()
+            return
+        }
+        let targetPane = focusedPane
+        let key = currentReloadKey(paneInfo: paneInfo)
+        guard key != lastLoadedKey else { return }
+
+        cancelScheduledReload()
+        scheduledReloadTask = Task { @MainActor [weak self] in
+            if delayNs > 0 {
+                try? await Task.sleep(nanoseconds: delayNs)
+            }
+            guard let self,
+                  !Task.isCancelled,
+                  self.isActive,
+                  self.focusedPane == targetPane else {
+                return
+            }
+            self.scheduledReloadTask = nil
+            let latestInfo = SessionManager.shared.panes[targetPane] ?? paneInfo
+            self.reloadIfNeeded(paneInfo: latestInfo, force: false)
+        }
+    }
+
     func setFocusedPane(_ pane: PaneKey, paneInfo: PaneInfo?, reloadIfActive: Bool) {
         guard focusedPane != pane else { return }
+        cancelScheduledReload()
         focusedPane = pane
-        // Reset per-pane scope, in-flight state, expansion, and commit cache so the new pane gets clean defaults.
+        // Reset per-pane scope, in-flight state, expansion, scroll offsets, and commit cache.
         scope = .working
         loadedScope = .working
         lastLoadedScopeKey = ""
@@ -104,6 +177,7 @@ final class GitDiffInspectorState: ObservableObject {
         loadGeneration &+= 1
         commitsGeneration &+= 1
         diff = nil
+        diffRevision &+= 1
         error = nil
         commits = []
         commitsError = nil
@@ -111,18 +185,28 @@ final class GitDiffInspectorState: ObservableObject {
         expandedFiles.removeAll()
         userCollapsedFiles.removeAll()
         userExpandedFiles.removeAll()
+        scrollOffsets.removeAll()
         lastLoadedKey = ""
+        reviewCoordinator.resetSelection(clearDraft: true)
+        reviewCoordinator.cancelRemoteTransfer()
+        reviewCoordinator.actionError = nil
         if reloadIfActive {
             reloadIfNeeded(paneInfo: paneInfo, force: true)
         }
     }
 
     func selectScope(_ newScope: GitDiffScope, paneInfo: PaneInfo?) {
+        cancelScheduledReload()
+        if scope != newScope {
+            scrollOffsets.removeAll()
+            reviewCoordinator.resetSelection(clearDraft: true)
+        }
         scope = newScope
         reloadIfNeeded(paneInfo: paneInfo, force: true)
     }
 
     func reloadIfNeeded(paneInfo: PaneInfo?, force: Bool = false) {
+        cancelScheduledReload()
         let key = currentReloadKey(paneInfo: paneInfo)
         if !force && key == lastLoadedKey {
             return
@@ -139,7 +223,10 @@ final class GitDiffInspectorState: ObservableObject {
         guard supportsGitDiff(host) else {
             loadGeneration &+= 1
             loading = false
-            diff = nil
+            if diff != nil {
+                diff = nil
+                diffRevision &+= 1
+            }
             error = nil
             return
         }
@@ -164,8 +251,10 @@ final class GitDiffInspectorState: ObservableObject {
                 self.lastLoadedScopeKey = targetScope.cacheKey
                 self.loadedScope = targetScope
                 self.diff = newDiff
+                self.diffRevision &+= 1
                 self.error = nil
                 self.reconcileExpandedFiles(for: newDiff.files, resetUserOverrides: scopeChanged)
+                self.reviewCoordinator.reconcileWithDiff(newDiff)
             case .failure(let err):
                 self.error = err.localizedDescription
             }
@@ -233,10 +322,12 @@ final class GitDiffInspectorState: ObservableObject {
         if resetUserOverrides {
             userCollapsedFiles.removeAll()
             userExpandedFiles.removeAll()
+            scrollOffsets.removeAll()
         }
         let validIDs = Set(files.map(\.id))
         userCollapsedFiles.formIntersection(validIDs)
         userExpandedFiles.formIntersection(validIDs)
+        scrollOffsets = scrollOffsets.filter { validIDs.contains($0.key) }
 
         let autoExpandLimit = files.count <= 5 ? files.count : 2
         var nextExpanded: Set<String> = []
@@ -244,7 +335,9 @@ final class GitDiffInspectorState: ObservableObject {
             if userCollapsedFiles.contains(file.id) {
                 continue
             }
-            if userExpandedFiles.contains(file.id) || idx < autoExpandLimit {
+            if userExpandedFiles.contains(file.id) {
+                nextExpanded.insert(file.id)
+            } else if idx < autoExpandLimit && !Self.shouldSkipAutoExpand(file) {
                 nextExpanded.insert(file.id)
             }
         }
@@ -282,79 +375,73 @@ struct GitDiffInspectorHooks {
     var inlineComposerView: ((GitDiffFile) -> AnyView)? = nil
 }
 
+// MARK: - Appearance Snapshot
+
+private struct DiffRenderAppearance: Equatable {
+    let themeRevision: UInt64
+    let chrome: ChromePalette
+    let chromeColors: ChromeColors
+    let fontSize: CGFloat
+
+    @MainActor
+    static func current(revision: UInt64 = 0) -> DiffRenderAppearance {
+        let sm = SessionManager.shared
+        let theme = sm.config.theme
+        return DiffRenderAppearance(
+            themeRevision: revision,
+            chrome: sm.config.chrome,
+            chromeColors: ChromeColors(
+                background: theme.background,
+                foreground: theme.foreground,
+                cursor: theme.cursor,
+                palette: theme.palette,
+                isDark: theme.isDark,
+                p3: themeColorsAreDisplayP3
+            ),
+            fontSize: sm.effectiveFontSize
+        )
+    }
+
+    static func == (lhs: DiffRenderAppearance, rhs: DiffRenderAppearance) -> Bool {
+        lhs.themeRevision == rhs.themeRevision && lhs.fontSize == rhs.fontSize
+    }
+}
+
 // MARK: - Main Inspector View
 
 struct GitDiffInspectorView: View {
     @ObservedObject var state: GitDiffInspectorState
-    @ObservedObject private var promptQueue = AgentPromptQueue.shared
-    @ObservedObject private var streamStore = AgentStreamStore.shared
-    @ObservedObject private var todoStore = TodoStore.shared
-    @StateObject private var reviewCoordinator = GitDiffReviewCoordinator()
-
     var hooks: GitDiffInspectorHooks = GitDiffInspectorHooks()
+    var reviewCoordinatorOverride: GitDiffReviewCoordinator? = nil
 
-    @State private var commitPopoverPresented = false
-    @State private var copiedFilePath: String? = nil
+    @State private var appearance = DiffRenderAppearance.current()
 
-    private var chrome: ChromePalette {
-        _ = todoStore.themeRevision
-        return SessionManager.shared.config.chrome
-    }
-
-    private var chromeColors: ChromeColors {
-        _ = todoStore.themeRevision
-        let theme = SessionManager.shared.config.theme
-        return ChromeColors(
-            background: theme.background,
-            foreground: theme.foreground,
-            cursor: theme.cursor,
-            palette: theme.palette,
-            isDark: theme.isDark,
-            p3: themeColorsAreDisplayP3
-        )
-    }
-
-    private var paneInfo: PaneInfo? {
-        _ = streamStore.paneInfoRevision[state.focusedPane]
-        return SessionManager.shared.panes[state.focusedPane]
-    }
-
-    private var reloadKey: String {
-        state.currentReloadKey(paneInfo: paneInfo)
-    }
-
-    private var queueState: AgentPromptQueue.PaneQueueState {
-        promptQueue.state(for: state.focusedPane)
+    private var reviewCoordinator: GitDiffReviewCoordinator {
+        reviewCoordinatorOverride ?? state.reviewCoordinator
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            subHeaderBar
-            scopeBar
-            Divider().overlay(Color(nsColor: chrome.divider))
-            queueAndErrorBanners
-            contentArea
-            if hooks.inlineComposerView == nil, let target = reviewCoordinator.activeTarget {
-                Divider().overlay(Color(nsColor: chrome.divider))
-                DiffInlineReviewComposer(
-                    target: target,
-                    commentDraft: $reviewCoordinator.commentDraft,
-                    focusToken: reviewCoordinator.composerFocusToken,
-                    agent: paneInfo?.agent,
-                    queueState: queueState,
-                    isSubmitting: reviewCoordinator.isSubmitting,
-                    composerError: reviewCoordinator.composerError,
-                    chrome: chrome,
-                    onSubmit: {
-                        reviewCoordinator.submitReview(
-                            pane: state.focusedPane,
-                            agentName: paneInfo?.agent?.name,
-                            diffState: state
-                        )
-                    },
-                    onCancel: {
-                        reviewCoordinator.resetSelection(clearDraft: true)
-                    }
+            DiffSubHeaderAndScopeSection(state: state, chrome: appearance.chrome)
+            Divider().overlay(Color(nsColor: appearance.chrome.divider))
+            DiffBannersSection(
+                state: state,
+                reviewCoordinator: reviewCoordinator,
+                transferProgressState: reviewCoordinator.transferProgressState,
+                chrome: appearance.chrome
+            )
+            DiffFilesListSection(
+                state: state,
+                reviewCoordinator: reviewCoordinator,
+                hooks: hooks,
+                appearance: appearance
+            )
+            if hooks.inlineComposerView == nil {
+                DiffComposerHostSection(
+                    state: state,
+                    reviewCoordinator: reviewCoordinator,
+                    draftState: reviewCoordinator.draftState,
+                    chrome: appearance.chrome
                 )
             }
         }
@@ -362,32 +449,72 @@ struct GitDiffInspectorView: View {
             DiffQuickLookAnchorRepresentable(coordinator: reviewCoordinator.quickLookCoordinator)
                 .frame(width: 0, height: 0)
         )
-        .background(Color(nsColor: chrome.surface))
-        .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+        .background(Color(nsColor: appearance.chrome.surface))
+        .foregroundStyle(Color(nsColor: appearance.chrome.contentPrimary))
         .frame(minWidth: 250, maxWidth: .infinity, maxHeight: .infinity)
-        .onAppear {
-            state.reloadIfNeeded(paneInfo: paneInfo, force: state.diff == nil && state.error == nil)
+        .onReceive(TodoStore.shared.$themeRevision.dropFirst().removeDuplicates()) { _ in
+            appearance = DiffRenderAppearance.current(revision: appearance.themeRevision &+ 1)
+        }
+        .onReceive(AgentStreamStore.shared.$themeRevision.dropFirst().removeDuplicates()) { _ in
+            appearance = DiffRenderAppearance.current(revision: appearance.themeRevision &+ 1)
+        }
+        .onChange(of: state.diffRevision) { _, _ in
+            reviewCoordinator.reconcileWithDiff(state.diff)
         }
         .onDisappear {
-            reviewCoordinator.teardown()
-        }
-        .onChange(of: reloadKey) { _, _ in
-            state.reloadIfNeeded(paneInfo: paneInfo, force: false)
-        }
-        .onChange(of: state.focusedPane) { _, _ in
-            reviewCoordinator.resetSelection(clearDraft: true)
+            state.cancelScheduledReload()
             reviewCoordinator.cancelRemoteTransfer()
-            reviewCoordinator.actionError = nil
-        }
-        .onChange(of: state.scope) { _, _ in
-            reviewCoordinator.resetSelection(clearDraft: true)
-        }
-        .onChange(of: state.diff) { _, newDiff in
-            reviewCoordinator.reconcileWithDiff(newDiff)
+            reviewCoordinator.quickLookCoordinator.teardown()
         }
     }
+}
 
-    // MARK: Sub-Header & Scope Bar
+// MARK: - Isolated Sub-Header & Scope Bar
+
+private struct DiffSubHeaderAndScopeSection: View {
+    @ObservedObject var state: GitDiffInspectorState
+    let chrome: ChromePalette
+
+    @State private var paneInfo: PaneInfo? = nil
+    @State private var commitPopoverPresented = false
+
+    var body: some View {
+        let pane = state.focusedPane
+        VStack(spacing: 0) {
+            subHeaderBar
+            scopeBar
+        }
+        .onAppear {
+            let info = SessionManager.shared.panes[pane]
+            paneInfo = info
+            if state.isActive && state.diff == nil && state.error == nil && !state.loading {
+                state.reloadIfNeeded(paneInfo: info, force: true)
+            }
+        }
+        .onChange(of: state.focusedPane) { _, newPane in
+            paneInfo = SessionManager.shared.panes[newPane]
+        }
+        .onReceive(
+            AgentStreamStore.shared.$paneInfoRevision
+                .map { $0[pane] }
+                .removeDuplicates()
+        ) { _ in
+            let latest = SessionManager.shared.panes[pane]
+            paneInfo = latest
+            if state.isActive {
+                state.scheduleReloadIfActive(paneInfo: latest)
+            } else {
+                state.cancelScheduledReload()
+            }
+        }
+        .onChange(of: state.scope) { _, _ in
+            if state.isActive {
+                state.scheduleReloadIfActive(paneInfo: paneInfo)
+            } else {
+                state.cancelScheduledReload()
+            }
+        }
+    }
 
     private var subHeaderBar: some View {
         HStack(spacing: 8) {
@@ -670,137 +797,164 @@ struct GitDiffInspectorView: View {
         .background(Color(nsColor: chrome.surfaceRaised))
         .foregroundStyle(Color(nsColor: chrome.contentPrimary))
     }
+}
 
-    // MARK: Banners (Refresh Errors, Truncation, Agent Prompt Queue & Recovery)
+// MARK: - Isolated Banners Section
 
-    @ViewBuilder
-    private var queueAndErrorBanners: some View {
-        if let err = state.error, state.diff != nil {
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color(nsColor: chrome.danger))
-                Text(err)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color(nsColor: chrome.contentPrimary))
-                    .lineLimit(2)
-                Spacer(minLength: 4)
-                Button("Retry") {
-                    state.reloadIfNeeded(paneInfo: paneInfo, force: true)
+private struct DiffBannersSection: View {
+    @ObservedObject var state: GitDiffInspectorState
+    @ObservedObject var reviewCoordinator: GitDiffReviewCoordinator
+    @ObservedObject var transferProgressState: GitDiffReviewCoordinator.TransferProgressState
+    let chrome: ChromePalette
+
+    @State private var queueState: AgentPromptQueue.PaneQueueState = .init()
+
+    var body: some View {
+        let pane = state.focusedPane
+        VStack(spacing: 0) {
+            if let err = state.error, state.diff != nil {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color(nsColor: chrome.danger))
+                    Text(err)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button("Retry") {
+                        state.reloadIfNeeded(paneInfo: SessionManager.shared.panes[pane], force: true)
+                    }
+                    .font(.system(size: 11, weight: .medium))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color(nsColor: chrome.accent))
+                    Button {
+                        state.error = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                    }
+                    .buttonStyle(.plain)
                 }
-                .font(.system(size: 11, weight: .medium))
-                .buttonStyle(.plain)
-                .foregroundStyle(Color(nsColor: chrome.accent))
-                Button {
-                    state.error = nil
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10))
-                        .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .background(Color(nsColor: chrome.danger).opacity(chrome.isDark ? 0.16 : 0.10))
+            }
+
+            if let diff = state.diff, diff.truncated, !diff.files.isEmpty {
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color(nsColor: chrome.warning))
+                    Text("Diff output was truncated at daemon size limits.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                    Spacer(minLength: 0)
                 }
-                .buttonStyle(.plain)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color(nsColor: chrome.warning).opacity(chrome.isDark ? 0.12 : 0.08))
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .background(Color(nsColor: chrome.danger).opacity(chrome.isDark ? 0.16 : 0.10))
-        }
 
-        if let diff = state.diff, diff.truncated, !diff.files.isEmpty {
-            HStack(spacing: 6) {
-                Image(systemName: "info.circle")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color(nsColor: chrome.warning))
-                Text("Diff output was truncated at daemon size limits.")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
-                Spacer(minLength: 0)
-            }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color(nsColor: chrome.warning).opacity(chrome.isDark ? 0.12 : 0.08))
-        }
-
-        if let notice = state.statusNotice {
-            HStack(spacing: 6) {
-                Image(systemName: "checkmark.circle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color(nsColor: chrome.success))
-                Text(notice)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color(nsColor: chrome.contentPrimary))
-                    .lineLimit(2)
-                Spacer(minLength: 4)
-                Button {
-                    state.statusNotice = nil
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10))
-                        .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+            if let notice = state.statusNotice {
+                HStack(spacing: 6) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color(nsColor: chrome.success))
+                    Text(notice)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button {
+                        state.statusNotice = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color(nsColor: chrome.success).opacity(chrome.isDark ? 0.14 : 0.09))
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color(nsColor: chrome.success).opacity(chrome.isDark ? 0.14 : 0.09))
-        }
 
-        if let transferText = reviewCoordinator.transferProgressText {
-            HStack(spacing: 8) {
-                ProgressView()
-                    .controlSize(.small)
-                    .scaleEffect(0.65)
-                Text(transferText)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color(nsColor: chrome.contentPrimary))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
-                Spacer(minLength: 4)
-                Button("Cancel") {
-                    reviewCoordinator.cancelRemoteTransfer()
+            if let transferText = transferProgressState.text {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.65)
+                    Text(transferText)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 4)
+                    Button("Cancel") {
+                        reviewCoordinator.cancelRemoteTransfer()
+                    }
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color(nsColor: chrome.accent))
                 }
-                .font(.system(size: 10.5, weight: .semibold))
-                .buttonStyle(.plain)
-                .foregroundStyle(Color(nsColor: chrome.accent))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color(nsColor: chrome.info).opacity(chrome.isDark ? 0.14 : 0.09))
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color(nsColor: chrome.info).opacity(chrome.isDark ? 0.14 : 0.09))
-        }
 
-        if let actionError = reviewCoordinator.actionError {
-            HStack(spacing: 8) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color(nsColor: chrome.danger))
-                Text(actionError)
-                    .font(.system(size: 11))
-                    .foregroundStyle(Color(nsColor: chrome.contentPrimary))
-                    .lineLimit(2)
-                Spacer(minLength: 4)
-                Button {
-                    reviewCoordinator.actionError = nil
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.system(size: 10))
-                        .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+            if let actionError = reviewCoordinator.actionError {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color(nsColor: chrome.danger))
+                    Text(actionError)
+                        .font(.system(size: 11))
+                        .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    Button {
+                        reviewCoordinator.actionError = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10))
+                            .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                    }
+                    .buttonStyle(.plain)
                 }
-                .buttonStyle(.plain)
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color(nsColor: chrome.danger).opacity(chrome.isDark ? 0.16 : 0.10))
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
-            .background(Color(nsColor: chrome.danger).opacity(chrome.isDark ? 0.16 : 0.10))
-        }
 
-        if let failed = queueState.failedPrompt {
-            failedPromptRecoveryBanner(failed)
-        }
+            if let failed = queueState.failedPrompt {
+                failedPromptRecoveryBanner(failed, pane: pane)
+            }
 
-        if !queueState.queued.isEmpty || queueState.isSending {
-            queuedPromptsBanner
+            if !queueState.queued.isEmpty || queueState.isSending {
+                queuedPromptsBanner(pane: pane)
+            }
+        }
+        .onAppear {
+            queueState = AgentPromptQueue.shared.state(for: pane)
+        }
+        .onChange(of: state.focusedPane) { _, newPane in
+            queueState = AgentPromptQueue.shared.state(for: newPane)
+        }
+        .onReceive(
+            AgentPromptQueue.shared.$queues
+                .map { $0[pane] }
+                .removeDuplicates()
+        ) { newState in
+            queueState = newState ?? .init()
         }
     }
 
-    private func failedPromptRecoveryBanner(_ failed: AgentPromptQueue.FailedReviewPrompt) -> some View {
+    private func failedPromptRecoveryBanner(
+        _ failed: AgentPromptQueue.FailedReviewPrompt,
+        pane: PaneKey
+    ) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Image(systemName: "exclamationmark.circle.fill")
@@ -818,14 +972,14 @@ struct GitDiffInspectorView: View {
             HStack(spacing: 8) {
                 if failed.kind == .bracketedPaste {
                     Button("Send Single-Line") {
-                        promptQueue.retryFailedPrompt(for: state.focusedPane, singleLine: true)
+                        AgentPromptQueue.shared.retryFailedPrompt(for: pane, singleLine: true)
                     }
                     .font(.system(size: 11, weight: .semibold))
                     .buttonStyle(.plain)
                     .foregroundStyle(Color(nsColor: chrome.accent))
                 } else {
                     Button("Retry") {
-                        promptQueue.retryFailedPrompt(for: state.focusedPane, singleLine: false)
+                        AgentPromptQueue.shared.retryFailedPrompt(for: pane, singleLine: false)
                     }
                     .font(.system(size: 11, weight: .semibold))
                     .buttonStyle(.plain)
@@ -838,7 +992,7 @@ struct GitDiffInspectorView: View {
                 .buttonStyle(.plain)
                 .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                 Button("Discard") {
-                    promptQueue.discardFailedPrompt(for: state.focusedPane)
+                    AgentPromptQueue.shared.discardFailedPrompt(for: pane)
                 }
                 .font(.system(size: 11, weight: .medium))
                 .buttonStyle(.plain)
@@ -857,7 +1011,7 @@ struct GitDiffInspectorView: View {
         )
     }
 
-    private var queuedPromptsBanner: some View {
+    private func queuedPromptsBanner(pane: PaneKey) -> some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack(spacing: 6) {
                 if queueState.isSending {
@@ -874,7 +1028,7 @@ struct GitDiffInspectorView: View {
                 Spacer()
                 if !queueState.queued.isEmpty {
                     Button("Send Now") {
-                        promptQueue.sendNextNow(for: state.focusedPane)
+                        AgentPromptQueue.shared.sendNextNow(for: pane)
                     }
                     .font(.system(size: 10.5, weight: .semibold))
                     .buttonStyle(.plain)
@@ -882,7 +1036,7 @@ struct GitDiffInspectorView: View {
                     .disabled(queueState.isSending)
 
                     Button("Clear") {
-                        promptQueue.clearQueue(for: state.focusedPane)
+                        AgentPromptQueue.shared.clearQueue(for: pane)
                     }
                     .font(.system(size: 10.5, weight: .medium))
                     .buttonStyle(.plain)
@@ -899,7 +1053,7 @@ struct GitDiffInspectorView: View {
                         .truncationMode(.middle)
                     Spacer()
                     Button {
-                        promptQueue.removeQueuedItem(id: item.id, for: state.focusedPane)
+                        AgentPromptQueue.shared.removeQueuedItem(id: item.id, for: pane)
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 9.5, weight: .medium))
@@ -920,11 +1074,19 @@ struct GitDiffInspectorView: View {
             alignment: .bottom
         )
     }
+}
 
-    // MARK: Content Area
+// MARK: - Isolated Diff Files List
 
-    @ViewBuilder
-    private var contentArea: some View {
+private struct DiffFilesListSection: View {
+    @ObservedObject var state: GitDiffInspectorState
+    @ObservedObject var reviewCoordinator: GitDiffReviewCoordinator
+    let hooks: GitDiffInspectorHooks
+    let appearance: DiffRenderAppearance
+
+    private var chrome: ChromePalette { appearance.chrome }
+
+    var body: some View {
         let host = state.focusedPane.host
         if !state.isConnected(host) {
             emptyState(
@@ -955,7 +1117,16 @@ struct GitDiffInspectorView: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
                         ForEach(diff.files) { file in
-                            fileCard(file: file, diff: diff)
+                            DiffFileCard(
+                                file: file,
+                                diff: diff,
+                                diffRevision: state.diffRevision,
+                                isExpanded: state.expandedFiles.contains(file.id),
+                                state: state,
+                                reviewCoordinator: reviewCoordinator,
+                                hooks: hooks,
+                                appearance: appearance
+                            )
                         }
                     }
                     .padding(10)
@@ -966,7 +1137,9 @@ struct GitDiffInspectorView: View {
                 symbol: "exclamationmark.triangle",
                 title: "Diff Unavailable",
                 message: err,
-                retryAction: { state.reloadIfNeeded(paneInfo: paneInfo, force: true) }
+                retryAction: {
+                    state.reloadIfNeeded(paneInfo: SessionManager.shared.panes[state.focusedPane], force: true)
+                }
             )
         } else {
             VStack(spacing: 10) {
@@ -1009,17 +1182,40 @@ struct GitDiffInspectorView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+}
 
-    @ViewBuilder
-    private func fileCard(file: GitDiffFile, diff: GitDiff) -> some View {
-        let isExpanded = state.expandedFiles.contains(file.id)
-        let colors = chromeColors
-        let lines = isExpanded ? DiffLineCache.shared.lines(for: file.patch) : []
+private struct DiffFileCard: View {
+    let file: GitDiffFile
+    let diff: GitDiff
+    let diffRevision: UInt64
+    let isExpanded: Bool
+    @ObservedObject var state: GitDiffInspectorState
+    @ObservedObject var reviewCoordinator: GitDiffReviewCoordinator
+    let hooks: GitDiffInspectorHooks
+    let appearance: DiffRenderAppearance
+
+    @State private var copiedFilePath: String? = nil
+
+    private var chrome: ChromePalette { appearance.chrome }
+    private var colors: ChromeColors { appearance.chromeColors }
+
+    private var collapsedLargeBadge: String? {
+        guard !isExpanded, GitDiffInspectorState.shouldSkipAutoExpand(file) else { return nil }
+        let bytes = file.patch.utf8.count
+        if bytes > 0 {
+            return ByteCountFormatter.string(fromByteCount: Int64(bytes), countStyle: .file)
+        }
+        let changed = UInt64(file.added) + UInt64(file.removed)
+        return changed > 0 ? "\(changed)L" : nil
+    }
+
+    var body: some View {
         let activeFilePath = hooks.selectedFilePath ?? reviewCoordinator.selectedFilePath
         let activeLineRange = (activeFilePath == file.path)
             ? (hooks.selectedLineIndices ?? reviewCoordinator.selectedLineIndices)
             : nil
-        let hasRangeAnchor = (activeFilePath == file.path) && (reviewCoordinator.selectionAnchorIndex != nil || activeLineRange != nil)
+        let hasRangeAnchor = (activeFilePath == file.path)
+            && (reviewCoordinator.selectionAnchorIndex != nil || activeLineRange != nil)
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
@@ -1067,6 +1263,17 @@ struct GitDiffInspectorView: View {
                 }
                 .buttonStyle(.plain)
 
+                if let sizeBadge = collapsedLargeBadge {
+                    Text(sizeBadge)
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(
+                            Capsule().fill(Color(nsColor: chrome.control))
+                        )
+                }
+
                 if file.binary {
                     Text("BIN")
                         .font(.system(size: 10, weight: .semibold, design: .monospaced))
@@ -1085,13 +1292,13 @@ struct GitDiffInspectorView: View {
                     .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                 }
 
-                fileTrailingButtons(file: file, diff: diff)
+                fileTrailingButtons
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 7)
             .background(Color(nsColor: chrome.surfaceRaised))
             .contextMenu {
-                fileContextMenu(file: file, diff: diff)
+                fileContextMenu
             }
 
             if isExpanded {
@@ -1104,27 +1311,16 @@ struct GitDiffInspectorView: View {
                         .padding(.vertical, 10)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 } else {
-                    MacUnifiedDiffView(
-                        lines: lines,
-                        filePath: file.path,
-                        chrome: chrome,
-                        chromeColors: colors,
-                        selectedLineIndices: activeLineRange,
+                    DiffFilePatchHost(
+                        file: file,
+                        diff: diff,
+                        diffRevision: diffRevision,
+                        appearance: appearance,
+                        activeLineRange: activeLineRange,
                         hasRangeAnchor: hasRangeAnchor,
-                        onReviewHunk: { hunkInfo in
-                            if let handler = hooks.onReviewHunk {
-                                handler(file, hunkInfo, diff)
-                            } else {
-                                reviewCoordinator.beginHunkReview(file: file, hunk: hunkInfo)
-                            }
-                        },
-                        onTapLine: { lineIndex, isShift in
-                            if let handler = hooks.onTapDiffLine {
-                                handler(file, lines, lineIndex, isShift)
-                            } else {
-                                reviewCoordinator.tapLine(file: file, lines: lines, index: lineIndex, extendRange: isShift)
-                            }
-                        }
+                        state: state,
+                        reviewCoordinator: reviewCoordinator,
+                        hooks: hooks
                     )
                 }
 
@@ -1143,7 +1339,7 @@ struct GitDiffInspectorView: View {
     }
 
     @ViewBuilder
-    private func fileTrailingButtons(file: GitDiffFile, diff: GitDiff) -> some View {
+    private var fileTrailingButtons: some View {
         let nvimMode = GitDiffQuickActions.neovimOpenMode(for: state.focusedPane)
         let nvimEnabled = hooks.canOpenInNeovim?(file, diff)
             ?? GitDiffQuickActions.canOpenInNeovim(file: file, pane: state.focusedPane)
@@ -1166,10 +1362,11 @@ struct GitDiffInspectorView: View {
 
             if nvimEnabled {
                 Button {
+                    let info = SessionManager.shared.panes[state.focusedPane]
                     if let onOpenInNeovim = hooks.onOpenInNeovim {
                         onOpenInNeovim(file, diff)
                     } else {
-                        reviewCoordinator.openInNeovim(file: file, diff: diff, pane: state.focusedPane, paneInfo: paneInfo)
+                        reviewCoordinator.openInNeovim(file: file, diff: diff, pane: state.focusedPane, paneInfo: info)
                     }
                 } label: {
                     Image(systemName: nvimMode.systemImage)
@@ -1200,14 +1397,15 @@ struct GitDiffInspectorView: View {
     }
 
     @ViewBuilder
-    private func fileContextMenu(file: GitDiffFile, diff: GitDiff) -> some View {
+    private var fileContextMenu: some View {
+        let info = SessionManager.shared.panes[state.focusedPane]
         let nvimMode = GitDiffQuickActions.neovimOpenMode(for: state.focusedPane)
         let nvimEnabled = hooks.canOpenInNeovim?(file, diff)
             ?? GitDiffQuickActions.canOpenInNeovim(file: file, pane: state.focusedPane)
         let leafTitle = hooks.leafActionTitle?(file, diff)
-            ?? GitDiffQuickActions.leafMenuTitle(file: file, diff: diff, pane: state.focusedPane, paneCwd: paneInfo?.cwd)
+            ?? GitDiffQuickActions.leafMenuTitle(file: file, diff: diff, pane: state.focusedPane, paneCwd: info?.cwd)
         let quickLookEnabled = hooks.canQuickLook?(file, diff)
-            ?? GitDiffQuickActions.canQuickLook(file: file, diff: diff, pane: state.focusedPane, paneCwd: paneInfo?.cwd)
+            ?? GitDiffQuickActions.canQuickLook(file: file, diff: diff, pane: state.focusedPane, paneCwd: info?.cwd)
 
         Button("Review File with Agent") {
             if let onReviewFile = hooks.onReviewFile {
@@ -1221,7 +1419,7 @@ struct GitDiffInspectorView: View {
                 if let onOpenInNeovim = hooks.onOpenInNeovim {
                     onOpenInNeovim(file, diff)
                 } else {
-                    reviewCoordinator.openInNeovim(file: file, diff: diff, pane: state.focusedPane, paneInfo: paneInfo)
+                    reviewCoordinator.openInNeovim(file: file, diff: diff, pane: state.focusedPane, paneInfo: info)
                 }
             }
         }
@@ -1230,7 +1428,7 @@ struct GitDiffInspectorView: View {
                 if let onOpenInLeaf = hooks.onOpenInLeaf {
                     onOpenInLeaf(file, diff)
                 } else {
-                    reviewCoordinator.openInLeaf(file: file, diff: diff, pane: state.focusedPane, paneInfo: paneInfo)
+                    reviewCoordinator.openInLeaf(file: file, diff: diff, pane: state.focusedPane, paneInfo: info)
                 }
             }
         }
@@ -1239,7 +1437,7 @@ struct GitDiffInspectorView: View {
                 if let onQuickLook = hooks.onQuickLook {
                     onQuickLook(file, diff)
                 } else {
-                    reviewCoordinator.quickLook(file: file, diff: diff, pane: state.focusedPane, paneInfo: paneInfo)
+                    reviewCoordinator.quickLook(file: file, diff: diff, pane: state.focusedPane, paneInfo: info)
                 }
             }
         }
@@ -1248,298 +1446,166 @@ struct GitDiffInspectorView: View {
             _ = GitDiffQuickActions.copyRelativePath(file: file)
         }
         Button("Copy Full Path") {
-            _ = GitDiffQuickActions.copyFullPath(file: file, diff: diff, paneCwd: paneInfo?.cwd)
+            _ = GitDiffQuickActions.copyFullPath(file: file, diff: diff, paneCwd: info?.cwd)
         }
     }
 }
 
-// MARK: - Syntax-Highlighted Unified Diff View
+private struct DiffFilePatchHost: View {
+    let file: GitDiffFile
+    let diff: GitDiff
+    let diffRevision: UInt64
+    let appearance: DiffRenderAppearance
+    let activeLineRange: ClosedRange<Int>?
+    let hasRangeAnchor: Bool
+    let state: GitDiffInspectorState
+    let reviewCoordinator: GitDiffReviewCoordinator
+    let hooks: GitDiffInspectorHooks
 
-struct MacUnifiedDiffView: View {
-    let lines: [DiffLine]
-    let filePath: String?
-    let chrome: ChromePalette
-    let chromeColors: ChromeColors
-    var showLineNumbers: Bool = true
-    var selectedLineIndices: ClosedRange<Int>? = nil
-    var hasRangeAnchor: Bool = false
-    var onReviewHunk: ((DiffLine.HunkHeaderInfo) -> Void)? = nil
-    var onTapLine: ((Int, Bool) -> Void)? = nil
-
-    private let totalCodeBytes: Int
-    private let contentHash: Int
-    private let hasLineNumbers: Bool
-    private let gutterDigits: Int
-
-    @State private var asyncTokens: KeyedHighlightState<[Int: [SyntaxHighlighter.Token]]>? = nil
-
-    init(
-        lines: [DiffLine],
-        filePath: String?,
-        chrome: ChromePalette,
-        chromeColors: ChromeColors,
-        showLineNumbers: Bool = true,
-        selectedLineIndices: ClosedRange<Int>? = nil,
-        hasRangeAnchor: Bool = false,
-        onReviewHunk: ((DiffLine.HunkHeaderInfo) -> Void)? = nil,
-        onTapLine: ((Int, Bool) -> Void)? = nil
-    ) {
-        self.lines = lines
-        self.filePath = filePath
-        self.chrome = chrome
-        self.chromeColors = chromeColors
-        self.showLineNumbers = showLineNumbers
-        self.selectedLineIndices = selectedLineIndices
-        self.hasRangeAnchor = hasRangeAnchor
-        self.onReviewHunk = onReviewHunk
-        self.onTapLine = onTapLine
-
-        var bytes = 0
-        var maxLineNum = 0
-        var anyLineNum = false
-        var hasher = Hasher()
-        for line in lines {
-            bytes += line.text.utf8.count
-            hasher.combine(line.id)
-            hasher.combine(line.text)
-            if let oldLine = line.oldLine {
-                anyLineNum = true
-                maxLineNum = max(maxLineNum, oldLine)
-            }
-            if let newLine = line.newLine {
-                anyLineNum = true
-                maxLineNum = max(maxLineNum, newLine)
-            }
-        }
-        self.totalCodeBytes = bytes
-        self.contentHash = hasher.finalize()
-        self.hasLineNumbers = anyLineNum
-        self.gutterDigits = max(2, String(maxLineNum).count)
-    }
-
-    private var language: SyntaxHighlighter.Language {
-        filePath.map(SyntaxHighlighter.Language.detect(forPath:)) ?? .plain
-    }
-
-    private var isLargeBlock: Bool {
-        totalCodeBytes > SyntaxHighlighter.asyncHighlightThresholdBytes
-    }
+    @State private var loadedDoc: KeyedHighlightState<ParsedDiffDocument>? = nil
 
     private var taskKey: String {
-        Self.makeTaskKey(
-            language: language,
-            lineCount: lines.count,
-            totalCodeBytes: totalCodeBytes,
-            contentHash: contentHash
-        )
+        "\(diffRevision)|\(file.id)|\(file.patch.utf8.count)"
     }
 
-    nonisolated static func makeTaskKey(
-        language: SyntaxHighlighter.Language,
-        lineCount: Int,
-        totalCodeBytes: Int,
-        contentHash: Int
-    ) -> String {
-        "\(language.rawValue)/\(lineCount)/\(totalCodeBytes)/\(contentHash)"
-    }
-
-    nonisolated static func resolvedTokens(
-        for line: DiffLine,
-        language: SyntaxHighlighter.Language,
-        isLargeBlock: Bool,
-        taskKey: String,
-        asyncState: KeyedHighlightState<[Int: [SyntaxHighlighter.Token]]>?,
-        cache: SyntaxHighlightCache = .shared
-    ) -> [SyntaxHighlighter.Token]? {
-        guard language != .plain,
-              line.kind == .added || line.kind == .removed || line.kind == .context else {
-            return nil
+    private var resolvedDocument: ParsedDiffDocument? {
+        if file.patch.utf8.count <= DiffLineCache.asyncParseThresholdBytes {
+            return DiffLineCache.shared.document(for: file.patch)
         }
-        let code = line.splitMarkerAndCode.code
-        guard !code.isEmpty else { return nil }
-        if isLargeBlock {
-            return asyncState?.value(for: taskKey)?[line.id]
-        }
-        return cache.tokens(for: code, language: language)
+        return loadedDoc?.value(for: taskKey) ?? DiffLineCache.shared.cachedDocument(for: file.patch)
     }
 
     var body: some View {
-        let lang = language
-        let palette = SyntaxHighlighter.Palette(chrome: chromeColors, background: chromeColors.canvas)
-        let displayGutter = showLineNumbers && hasLineNumbers
-        let gutterWidth = CGFloat(gutterDigits) * 7.0 + 4
-
-        ScrollView(.horizontal, showsIndicators: true) {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(Array(lines.enumerated()), id: \.element.id) { index, line in
-                    let hunkInfo = (line.kind == .hunk && onReviewHunk != nil)
-                        ? DiffLine.hunkInfo(in: lines, startingAt: index)
-                        : nil
-                    let tokens = Self.resolvedTokens(
-                        for: line,
-                        language: lang,
-                        isLargeBlock: isLargeBlock,
-                        taskKey: taskKey,
-                        asyncState: asyncTokens
-                    )
-                    let isSelected = line.isSelectable && (selectedLineIndices?.contains(index) ?? false)
-
-                    MacDiffLineRow(
-                        line: line,
-                        tokens: tokens,
-                        palette: palette,
-                        chrome: chrome,
-                        showLineNumbers: displayGutter,
-                        gutterWidth: gutterWidth,
-                        foregroundColor: foregroundColor(for: line.kind),
-                        backgroundColor: isSelected
-                            ? Color(nsColor: chrome.accent).opacity(chrome.isDark ? 0.24 : 0.16)
-                            : backgroundColor(for: line.kind),
-                        hasRangeAnchor: hasRangeAnchor,
-                        onReviewHunk: hunkInfo.flatMap { info in
-                            onReviewHunk.map { handler in { handler(info) } }
-                        },
-                        onTapLine: (line.isSelectable && onTapLine != nil)
-                            ? { extendRange in
-                                onTapLine?(index, extendRange)
-                            }
-                            : nil
-                    )
+        Group {
+            if let document = resolvedDocument {
+                MacVirtualizedDiffView(
+                    document: document,
+                    filePath: file.path,
+                    chrome: appearance.chrome,
+                    chromeColors: appearance.chromeColors,
+                    fontSize: appearance.fontSize,
+                    showLineNumbers: true,
+                    selectedLineIndices: activeLineRange,
+                    hasRangeAnchor: hasRangeAnchor,
+                    maxEmbeddedHeight: 560,
+                    scrollSyncCoordinator: nil,
+                    preservedScrollOffset: state.scrollOffset(for: file.id),
+                    onScrollOffsetChange: { offset in
+                        state.setScrollOffset(offset, for: file.id)
+                    },
+                    onReviewHunk: { hunkInfo in
+                        if let handler = hooks.onReviewHunk {
+                            handler(file, hunkInfo, diff)
+                        } else {
+                            reviewCoordinator.beginHunkReview(file: file, hunk: hunkInfo)
+                        }
+                    },
+                    onTapLine: { lineIndex, isShift in
+                        if let handler = hooks.onTapDiffLine {
+                            handler(file, document.lines, lineIndex, isShift)
+                        } else {
+                            reviewCoordinator.tapLine(
+                                file: file,
+                                lines: document.lines,
+                                index: lineIndex,
+                                extendRange: isShift
+                            )
+                        }
+                    }
+                )
+            } else {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.7)
+                    Text("Parsing diff…")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Color(nsColor: appearance.chrome.contentSecondary))
+                    Spacer()
                 }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 12)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color(nsColor: appearance.chrome.canvas))
             }
-            .textSelection(.enabled)
-            .padding(.vertical, 4)
         }
-        .background(Color(nsColor: chrome.canvas))
         .task(id: taskKey) {
-            asyncTokens = nil
-            guard lang != .plain, isLargeBlock else { return }
+            guard file.patch.utf8.count > DiffLineCache.asyncParseThresholdBytes else { return }
+            if let cached = DiffLineCache.shared.cachedDocument(for: file.patch) {
+                loadedDoc = KeyedHighlightState(key: taskKey, value: cached)
+                return
+            }
             let key = taskKey
-            let snapshot = lines
-            let precomputed = await Task.detached(priority: .utility) {
-                var result: [Int: [SyntaxHighlighter.Token]] = [:]
-                result.reserveCapacity(snapshot.count)
-                for line in snapshot where line.kind == .added || line.kind == .removed || line.kind == .context {
-                    let code = line.splitMarkerAndCode.code
-                    guard !code.isEmpty else { continue }
-                    result[line.id] = SyntaxHighlightCache.shared.tokens(for: code, language: lang)
-                }
-                return result
-            }.value
+            let patch = file.patch
+            let doc = await DiffLineCache.shared.documentAsync(for: patch)
             guard !Task.isCancelled, key == taskKey else { return }
-            asyncTokens = KeyedHighlightState(key: key, value: precomputed)
-        }
-    }
-
-    private func foregroundColor(for kind: DiffLine.Kind) -> Color {
-        switch kind {
-        case .added: return Color(nsColor: chrome.success)
-        case .removed: return Color(nsColor: chrome.danger)
-        case .hunk: return Color(nsColor: chrome.info)
-        case .meta: return Color(nsColor: chrome.contentTertiary)
-        case .context: return Color(nsColor: chrome.contentPrimary)
-        }
-    }
-
-    private func backgroundColor(for kind: DiffLine.Kind) -> Color {
-        switch kind {
-        case .added: return Color(nsColor: chrome.success).opacity(0.12)
-        case .removed: return Color(nsColor: chrome.danger).opacity(0.12)
-        case .hunk: return Color(nsColor: chrome.info).opacity(0.08)
-        case .meta, .context: return .clear
+            loadedDoc = KeyedHighlightState(key: key, value: doc)
         }
     }
 }
 
-private struct MacDiffLineRow: View {
-    let line: DiffLine
-    let tokens: [SyntaxHighlighter.Token]?
-    let palette: SyntaxHighlighter.Palette
+// MARK: - Isolated Inline Review Composer Host
+
+private struct DiffComposerHostSection: View {
+    @ObservedObject var state: GitDiffInspectorState
+    @ObservedObject var reviewCoordinator: GitDiffReviewCoordinator
+    @ObservedObject var draftState: GitDiffReviewCoordinator.DraftState
     let chrome: ChromePalette
-    let showLineNumbers: Bool
-    let gutterWidth: CGFloat
-    let foregroundColor: Color
-    let backgroundColor: Color
-    let hasRangeAnchor: Bool
-    let onReviewHunk: (() -> Void)?
-    let onTapLine: ((Bool) -> Void)?
+
+    @State private var paneInfo: PaneInfo? = nil
+    @State private var queueState: AgentPromptQueue.PaneQueueState = .init()
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
-            if showLineNumbers {
-                HStack(spacing: 3) {
-                    Text(line.oldLine.map(String.init) ?? "")
-                        .frame(width: gutterWidth, alignment: .trailing)
-                    Text(line.newLine.map(String.init) ?? "")
-                        .frame(width: gutterWidth, alignment: .trailing)
-                }
-                .font(.system(size: 10, design: .monospaced).monospacedDigit())
-                .allowsTightening(false)
-                .foregroundStyle(Color(nsColor: chrome.contentTertiary))
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    onTapLine?(NSEvent.modifierFlags.contains(.shift))
-                }
-            }
-
-            if line.kind == .hunk, let onReviewHunk {
-                Text(line.text.isEmpty ? " " : line.text)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(foregroundColor)
-                Button(action: onReviewHunk) {
-                    Label("Review Hunk", systemImage: "bubble.left")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(Color(nsColor: chrome.accent))
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 2)
-                        .background(
-                            Capsule().fill(Color(nsColor: chrome.accent).opacity(0.14))
+        let pane = state.focusedPane
+        Group {
+            if let target = reviewCoordinator.activeTarget {
+                Divider().overlay(Color(nsColor: chrome.divider))
+                DiffInlineReviewComposer(
+                    target: target,
+                    commentDraft: $draftState.text,
+                    focusToken: reviewCoordinator.composerFocusToken,
+                    agent: paneInfo?.agent,
+                    queueState: queueState,
+                    isSubmitting: reviewCoordinator.isSubmitting,
+                    composerError: reviewCoordinator.composerError,
+                    chrome: chrome,
+                    onSubmit: {
+                        reviewCoordinator.submitReview(
+                            pane: pane,
+                            agentName: paneInfo?.agent?.name,
+                            diffState: state
                         )
-                }
-                .buttonStyle(.plain)
-            } else if let tokens {
-                let split = line.splitMarkerAndCode
-                Text(renderedCodeText(marker: split.marker, tokens: tokens))
-                    .font(.system(size: 11, design: .monospaced))
-            } else {
-                Text(line.text.isEmpty ? " " : line.text)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(foregroundColor)
-            }
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 1.5)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(backgroundColor)
-        .contentShape(Rectangle())
-        .onTapGesture {
-            onTapLine?(NSEvent.modifierFlags.contains(.shift))
-        }
-        .contextMenu {
-            if let onTapLine, line.isSelectable {
-                Button("Select Line for Review") {
-                    onTapLine(false)
-                }
-                Button("Select Range Start") {
-                    onTapLine(false)
-                }
-                if hasRangeAnchor {
-                    Button("Select Range End") {
-                        onTapLine(true)
+                    },
+                    onCancel: {
+                        reviewCoordinator.resetSelection(clearDraft: true)
                     }
-                }
+                )
             }
         }
-    }
-
-    private func renderedCodeText(marker: String, tokens: [SyntaxHighlighter.Token]) -> AttributedString {
-        var result = AttributedString()
-        if !marker.isEmpty {
-            var markerAttr = AttributedString(marker)
-            markerAttr[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = foregroundColor
-            result.append(markerAttr)
+        .onAppear {
+            paneInfo = SessionManager.shared.panes[pane]
+            queueState = AgentPromptQueue.shared.state(for: pane)
         }
-        result.append(SyntaxHighlighter.attributedString(tokens: tokens, palette: palette))
-        return result
+        .onChange(of: state.focusedPane) { _, newPane in
+            paneInfo = SessionManager.shared.panes[newPane]
+            queueState = AgentPromptQueue.shared.state(for: newPane)
+        }
+        .onReceive(
+            AgentStreamStore.shared.$paneInfoRevision
+                .map { $0[pane] }
+                .removeDuplicates()
+        ) { _ in
+            let next = SessionManager.shared.panes[pane]
+            if paneInfo?.agent != next?.agent {
+                paneInfo = next
+            }
+        }
+        .onReceive(
+            AgentPromptQueue.shared.$queues
+                .map { $0[pane] }
+                .removeDuplicates()
+        ) { newState in
+            queueState = newState ?? .init()
+        }
     }
 }

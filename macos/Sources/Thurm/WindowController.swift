@@ -536,13 +536,19 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     var sidebar: TabSidebarViewController? { tabSplit?.sidebar }
 
     /// Right-side unified inspector drawer (`Tasks | Diff`) for this window.
-    private(set) lazy var inspectorController: InspectorController = {
-        let vc = InspectorController(focusedPane: focusedPane)
-        vc.onClose = { [weak self] in
-            self?.setInspector(open: false, mode: nil)
+    private var _inspectorController: InspectorController?
+    private(set) var inspectorController: InspectorController {
+        get {
+            if let existing = _inspectorController { return existing }
+            let vc = InspectorController(focusedPane: focusedPane)
+            vc.onClose = { [weak self] in
+                self?.setInspector(open: false, mode: nil)
+            }
+            _inspectorController = vc
+            return vc
         }
-        return vc
-    }()
+        set { _inspectorController = newValue }
+    }
 
     /// Compatibility accessor for existing `TodoInspector` callers.
     var todoInspector: InspectorController { inspectorController }
@@ -612,6 +618,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         }
         guard let window else { return }
         nativeInspectorOpen = open
+        inspectorController.setVisible(open)
         if open {
             if nativeInspectorSplit == nil {
                 let split = NSSplitView(frame: window.contentLayoutRect)
@@ -929,7 +936,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             window.suppressTabBar = true
             window.setFrame(frame, display: true)
             tabSplit = split
-            if wasOpen { split.setInspectorOpen(true, animated: false) }
+            if wasOpen {
+                split.setInspectorOpen(true, animated: false)
+            } else {
+                _inspectorController?.setVisible(false)
+            }
             window.sidebarCollapsed = split.sidebarCollapsed
             split.sidebar.reload()
         } else {
@@ -956,6 +967,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             if hadSplit { window.setFrame(frame, display: true) }
             if wasOpen && !nativeInspectorOpen {
                 setInspector(open: true, mode: inspectorController.mode)
+            } else if !wasOpen {
+                _inspectorController?.setVisible(false)
             }
             if !isQuick, window.tabStrip == nil {
                 let strip = TabStrip()
@@ -1255,6 +1268,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     func windowWillClose(_ notification: Notification) {
         keySequenceController.teardown()
+        _inspectorController?.teardown()
         arenaTasksCancellable?.cancel()
         arenaTasksCancellable = nil
         if let bar = _arenaBannerBar {

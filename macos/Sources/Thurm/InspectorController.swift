@@ -10,8 +10,17 @@ enum InspectorMode: Hashable, Sendable {
 /// Unified per-window state for the right-side inspector drawer (`Tasks | Diff | Plugin Panels`).
 @MainActor
 final class InspectorState: ObservableObject {
-    @Published var mode: InspectorMode
+    @Published var mode: InspectorMode {
+        didSet {
+            syncDiffActivity()
+        }
+    }
     @Published var focusedPane: PaneKey
+    @Published var isVisible: Bool = false {
+        didSet {
+            syncDiffActivity()
+        }
+    }
     let todoState: TodoInspectorState
     let diffState: GitDiffInspectorState
     let widgetStore: PluginWidgetStore
@@ -26,6 +35,25 @@ final class InspectorState: ObservableObject {
         self.todoState = TodoInspectorState(focusedPane: focusedPane)
         self.diffState = GitDiffInspectorState(focusedPane: focusedPane)
         self.widgetStore = widgetStore
+        self.diffState.isActive = (isVisible && mode == .diff)
+    }
+
+    func setVisible(_ visible: Bool) {
+        if isVisible != visible {
+            isVisible = visible
+        }
+    }
+
+    private func syncDiffActivity() {
+        let wasActive = diffState.isActive
+        let nowActive = isVisible && mode == .diff
+        diffState.isActive = nowActive
+        if !wasActive && nowActive {
+            diffState.reloadIfNeeded(
+                paneInfo: SessionManager.shared.panes[focusedPane],
+                force: false
+            )
+        }
     }
 
     func availableModes() -> [InspectorMode] {
@@ -130,6 +158,16 @@ final class InspectorController: NSViewController {
         self.view = host.view
     }
 
+    func setVisible(_ visible: Bool) {
+        state.setVisible(visible)
+    }
+
+    func teardown() {
+        state.setVisible(false)
+        state.diffState.cancelScheduledReload()
+        state.diffState.reviewCoordinator.teardown()
+    }
+
     func updateFocus(_ pane: PaneKey) {
         if state.focusedPane != pane {
             state.focusedPane = pane
@@ -140,7 +178,7 @@ final class InspectorController: NSViewController {
         state.diffState.setFocusedPane(
             pane,
             paneInfo: SessionManager.shared.panes[pane],
-            reloadIfActive: state.mode == .diff && view.superview != nil
+            reloadIfActive: state.isVisible && state.mode == .diff
         )
         state.reconcileMode()
     }
@@ -159,9 +197,8 @@ final class InspectorController: NSViewController {
 
 struct InspectorContainerView: View {
     @ObservedObject var state: InspectorState
-    @ObservedObject var todoStore: TodoStore
-    @ObservedObject var widgetStore: PluginWidgetStore
-    @ObservedObject private var streamStore = AgentStreamStore.shared
+    let todoStore: TodoStore
+    let widgetStore: PluginWidgetStore
     let diffHooksProvider: @MainActor (GitDiffInspectorState) -> GitDiffInspectorHooks
     let onClose: () -> Void
     var onTriggerPluginButton: @MainActor (_ panel: PluginPanelInfo, _ buttonId: String, _ host: HostId) -> Void = {
@@ -175,40 +212,42 @@ struct InspectorContainerView: View {
         )
     }
 
+    @State private var themeRevision: UInt64 = 0
+
     private var chrome: ChromePalette {
-        _ = todoStore.themeRevision
+        _ = themeRevision
         return SessionManager.shared.config.chrome
     }
 
-    private var todoSummary: TodoSummary? {
-        let host = state.todoState.activeHost
-        let key = state.todoState.activeListKey
-        return todoStore.list(host: host, key: key)?.summary
-    }
-
-    private var focusedGitSummary: GitInfo? {
-        _ = streamStore.paneInfoRevision[state.focusedPane]
-        return SessionManager.shared.panes[state.focusedPane]?.git
-    }
-
-    private var matchingPanels: [PluginPanelInfo] {
-        widgetStore.panels(for: state.focusedPane)
-    }
-
-    private var availableModes: [InspectorMode] {
-        [.tasks, .diff] + matchingPanels.map { .plugin(plugin: $0.plugin, panelId: $0.id) }
-    }
-
     var body: some View {
-        VStack(spacing: 0) {
-            modeBar
-            Divider().overlay(Color(nsColor: chrome.divider))
-            contentBody
+        Group {
+            if !state.isVisible {
+                Color.clear
+                    .frame(minWidth: InspectorController.minWidth, maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                VStack(spacing: 0) {
+                    InspectorModeBar(
+                        state: state,
+                        todoStore: todoStore,
+                        widgetStore: widgetStore,
+                        chrome: chrome,
+                        onClose: onClose
+                    )
+                    Divider().overlay(Color(nsColor: chrome.divider))
+                    contentBody
+                }
+                .background(Color(nsColor: chrome.surface))
+                .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                .frame(minWidth: InspectorController.minWidth, maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
-        .background(Color(nsColor: chrome.surface))
-        .foregroundStyle(Color(nsColor: chrome.contentPrimary))
-        .frame(minWidth: InspectorController.minWidth, maxWidth: .infinity, maxHeight: .infinity)
-        .onChange(of: widgetStore.panelsByHost) { _, _ in
+        .onReceive(todoStore.$themeRevision.dropFirst().removeDuplicates()) { _ in
+            themeRevision &+= 1
+        }
+        .onReceive(AgentStreamStore.shared.$themeRevision.dropFirst().removeDuplicates()) { _ in
+            themeRevision &+= 1
+        }
+        .onReceive(widgetStore.$panelsByHost.dropFirst()) { _ in
             state.reconcileMode()
         }
         .onChange(of: state.focusedPane) { _, _ in
@@ -232,29 +271,76 @@ struct InspectorContainerView: View {
                 hooks: diffHooksProvider(state.diffState)
             )
         case .plugin(let plugin, let panelId):
-            if let panel = widgetStore.panel(plugin: plugin, id: panelId, for: state.focusedPane) {
-                AnyView(
-                    PluginPanelView(
-                        panel: panel,
-                        pane: state.focusedPane,
-                        chrome: chrome,
-                        onTriggerButton: { p, buttonId in
-                            onTriggerPluginButton(p, buttonId, state.focusedPane.host)
-                        }
-                    )
-                )
-            } else {
-                TodoInspectorView(
-                    store: todoStore,
-                    state: state.todoState,
-                    showCloseButton: false,
-                    onClose: onClose
-                )
-            }
+            InspectorPluginPanelHost(
+                widgetStore: widgetStore,
+                todoStore: todoStore,
+                state: state,
+                plugin: plugin,
+                panelId: panelId,
+                chrome: chrome,
+                onClose: onClose,
+                onTriggerPluginButton: onTriggerPluginButton
+            )
         }
     }
+}
 
-    private var modeBar: some View {
+private struct InspectorPluginPanelHost: View {
+    @ObservedObject var widgetStore: PluginWidgetStore
+    let todoStore: TodoStore
+    @ObservedObject var state: InspectorState
+    let plugin: String
+    let panelId: String
+    let chrome: ChromePalette
+    let onClose: () -> Void
+    let onTriggerPluginButton: @MainActor (_ panel: PluginPanelInfo, _ buttonId: String, _ host: HostId) -> Void
+
+    var body: some View {
+        if let panel = widgetStore.panel(plugin: plugin, id: panelId, for: state.focusedPane) {
+            PluginPanelView(
+                panel: panel,
+                pane: state.focusedPane,
+                chrome: chrome,
+                onTriggerButton: { p, buttonId in
+                    onTriggerPluginButton(p, buttonId, state.focusedPane.host)
+                }
+            )
+        } else {
+            TodoInspectorView(
+                store: todoStore,
+                state: state.todoState,
+                showCloseButton: false,
+                onClose: onClose
+            )
+        }
+    }
+}
+
+private struct InspectorModeBar: View {
+    @ObservedObject var state: InspectorState
+    @ObservedObject var todoStore: TodoStore
+    @ObservedObject var widgetStore: PluginWidgetStore
+    let chrome: ChromePalette
+    let onClose: () -> Void
+
+    @State private var focusedGitSummary: GitInfo? = nil
+
+    private var todoSummary: TodoSummary? {
+        let host = state.todoState.activeHost
+        let key = state.todoState.activeListKey
+        return todoStore.list(host: host, key: key)?.summary
+    }
+
+    private var matchingPanels: [PluginPanelInfo] {
+        widgetStore.panels(for: state.focusedPane)
+    }
+
+    private var availableModes: [InspectorMode] {
+        [.tasks, .diff] + matchingPanels.map { .plugin(plugin: $0.plugin, panelId: $0.id) }
+    }
+
+    var body: some View {
+        let pane = state.focusedPane
         HStack(spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 2) {
@@ -283,6 +369,28 @@ struct InspectorContainerView: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 8)
         .background(Color(nsColor: chrome.surface))
+        .onAppear {
+            let next = SessionManager.shared.panes[pane]?.git
+            if focusedGitSummary != next {
+                focusedGitSummary = next
+            }
+        }
+        .onChange(of: state.focusedPane) { _, newPane in
+            let next = SessionManager.shared.panes[newPane]?.git
+            if focusedGitSummary != next {
+                focusedGitSummary = next
+            }
+        }
+        .onReceive(
+            AgentStreamStore.shared.$paneInfoRevision
+                .map { $0[pane] }
+                .removeDuplicates()
+        ) { _ in
+            let next = SessionManager.shared.panes[pane]?.git
+            if focusedGitSummary != next {
+                focusedGitSummary = next
+            }
+        }
     }
 
     private func modeSegment(_ mode: InspectorMode) -> some View {

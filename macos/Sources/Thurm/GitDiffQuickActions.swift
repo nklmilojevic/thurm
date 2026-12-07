@@ -333,16 +333,45 @@ struct DiffQuickLookAnchorRepresentable: NSViewRepresentable {
 
 @MainActor
 final class GitDiffReviewCoordinator: ObservableObject {
+    @MainActor
+    final class DraftState: ObservableObject {
+        @Published var text: String = ""
+    }
+
+    @MainActor
+    final class TransferProgressState: ObservableObject {
+        @Published var text: String? = nil
+    }
+
     @Published var activeTarget: DiffReviewTarget? = nil
     @Published var selectedFilePath: String? = nil
     @Published var selectionAnchorIndex: Int? = nil
     @Published var selectedLineIndices: ClosedRange<Int>? = nil
-    @Published var commentDraft: String = ""
     @Published var composerFocusToken: Int = 0
     @Published var composerError: String? = nil
     @Published private(set) var isSubmitting: Bool = false
-    @Published var transferProgressText: String? = nil
     @Published var actionError: String? = nil
+
+    let draftState = DraftState()
+    let transferProgressState = TransferProgressState()
+
+    var commentDraft: String {
+        get { draftState.text }
+        set {
+            if draftState.text != newValue {
+                draftState.text = newValue
+            }
+        }
+    }
+
+    var transferProgressText: String? {
+        get { transferProgressState.text }
+        set {
+            if transferProgressState.text != newValue {
+                transferProgressState.text = newValue
+            }
+        }
+    }
 
     let quickLookCoordinator = DiffQuickLookCoordinator()
     private var activeRemoteCancel: (() -> Void)? = nil

@@ -575,4 +575,144 @@ final class CompareArenaTests: XCTestCase {
         XCTAssertTrue(confirmed.confirmed)
         XCTAssertNil(confirmed.handoffRemove)
     }
+
+    // MARK: - 6. Synchronized Compare Arena Scrolling & Large-Diff Virtualization (§6)
+
+    func testCompareArenaDiffScrollSyncCoordinatorAndLargeColumnVirtualization() throws {
+        var patchLines: [String] = ["@@ -1,10000 +1,10000 @@"]
+        patchLines.reserveCapacity(10_005)
+        for idx in 0..<10_000 {
+            patchLines.append("+\tlet veryLongCandidateLine_\(idx) = \"value_\(idx)_\(String(repeating: "a", count: 80))\"")
+        }
+        let doc = ParsedDiffDocument.parse(patchLines.joined(separator: "\n") + "\n")
+        let chrome = SessionManager.shared.config.chrome
+        let theme = SessionManager.shared.config.theme
+        let chromeColors = ChromeColors(
+            background: theme.background,
+            foreground: theme.foreground,
+            cursor: theme.cursor,
+            palette: theme.palette,
+            isDark: theme.isDark,
+            p3: false
+        )
+
+        let syncCoordinator = DiffScrollSyncCoordinator()
+
+        func makeColumnScrollView() throws -> (NSWindow, DiffScrollView) {
+            let sv = DiffScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 500))
+            sv.diffContentView.configure(
+                document: doc,
+                filePath: "Sources/BigArena.swift",
+                chrome: chrome,
+                chromeColors: chromeColors,
+                fontSize: 16,
+                showLineNumbers: true,
+                selectedLineIndices: nil,
+                hasRangeAnchor: false,
+                onReviewHunk: nil,
+                onTapLine: nil
+            )
+            syncCoordinator.register(sv)
+            let win = NSWindow(
+                contentRect: NSRect(x: 0, y: 0, width: 400, height: 500),
+                styleMask: [.titled],
+                backing: .buffered,
+                defer: false
+            )
+            win.isReleasedWhenClosed = false
+            win.contentView = sv
+            sv.frame = NSRect(x: 0, y: 0, width: 400, height: 500)
+            sv.layoutSubtreeIfNeeded()
+            let vis = sv.diffContentView.visibleRect
+            let rep = try XCTUnwrap(sv.diffContentView.bitmapImageRepForCachingDisplay(in: vis))
+            sv.diffContentView.cacheDisplay(in: vis, to: rep)
+            return (win, sv)
+        }
+
+        let (win1, col1) = try makeColumnScrollView()
+        let (win2, col2) = try makeColumnScrollView()
+        defer {
+            win1.orderOut(nil); win1.close()
+            win2.orderOut(nil); win2.close()
+        }
+        XCTAssertGreaterThan(col1.diffContentView.lastDrawnRowCountForTesting, 0)
+        XCTAssertLessThanOrEqual(col1.diffContentView.lastDrawnRowCountForTesting, 60)
+        XCTAssertGreaterThan(col2.diffContentView.lastDrawnRowCountForTesting, 0)
+        XCTAssertLessThanOrEqual(col2.diffContentView.lastDrawnRowCountForTesting, 60)
+
+        // Scroll column 1 vertically & horizontally; column 2 must sync Y while preserving X = 0.
+        col1.contentView.setBoundsOrigin(NSPoint(x: 120, y: 2_000))
+        col1.reflectScrolledClipView(col1.contentView)
+
+        XCTAssertEqual(syncCoordinator.verticalOffset, 2_000, accuracy: 0.5)
+        XCTAssertEqual(col2.contentView.bounds.origin.y, 2_000, accuracy: 0.5)
+        XCTAssertEqual(col2.contentView.bounds.origin.x, 0, accuracy: 0.5,
+                       "Horizontal scroll must remain independent per column")
+
+        // Late-registered column 3 must automatically sync to coordinator.verticalOffset.
+        let (win3, col3) = try makeColumnScrollView()
+        defer {
+            win3.orderOut(nil)
+            win3.close()
+        }
+        XCTAssertEqual(col3.contentView.bounds.origin.y, 2_000, accuracy: 0.5)
+
+        // Resetting vertical offset resets all columns to y = 0 while keeping independent x.
+        syncCoordinator.resetVerticalOffset()
+        XCTAssertEqual(syncCoordinator.verticalOffset, 0, accuracy: 0.5)
+        XCTAssertEqual(col1.contentView.bounds.origin.y, 0, accuracy: 0.5)
+        XCTAssertEqual(col2.contentView.bounds.origin.y, 0, accuracy: 0.5)
+        XCTAssertEqual(col3.contentView.bounds.origin.y, 0, accuracy: 0.5)
+        XCTAssertEqual(col1.contentView.bounds.origin.x, 120, accuracy: 0.5)
+    }
+
+    func testCompareArenaModelCachesUnifiedFilesAndUpdatesDiffRevision() {
+        let t1 = makeTask(id: "c1", slug: "s1", preset: "claude")
+        let t2 = makeTask(id: "c2", slug: "s2", preset: "codex")
+        let model = CompareArenaModel(group: "arena-cache", initialCandidates: [t1, t2])
+        let initialRev = model.diffRevision
+        XCTAssertTrue(model.unifiedFiles.isEmpty)
+        XCTAssertEqual(model.multiCandidateFileCount, 0)
+
+        let d1 = TaskDiffResult(
+            task: t1,
+            diff: WireGitDiff(
+                root: "/tmp/wt/1",
+                branch: "agent/s1",
+                files: [
+                    WireGitDiffFile(path: "Sources/Shared.swift", status: .modified, added: 5, removed: 2, patch: "@@ -1 +1 @@\n+a"),
+                    WireGitDiffFile(path: "Sources/Only1.swift", status: .added, added: 3, removed: 0, patch: "@@ -0,0 +1 @@\n+b"),
+                ]
+            ),
+            commits: [],
+            dirty: false,
+            ahead: 1
+        )
+        let d2 = TaskDiffResult(
+            task: t2,
+            diff: WireGitDiff(
+                root: "/tmp/wt/2",
+                branch: "agent/s2",
+                files: [
+                    WireGitDiffFile(path: "Sources/Shared.swift", status: .modified, added: 4, removed: 1, patch: "@@ -1 +1 @@\n+c"),
+                ]
+            ),
+            commits: [],
+            dirty: false,
+            ahead: 1
+        )
+
+        model.applyDiffForTesting(d1)
+        model.applyDiffForTesting(d2)
+        XCTAssertGreaterThan(model.diffRevision, initialRev)
+        XCTAssertEqual(model.unifiedFiles.map(\.path), ["Sources/Shared.swift", "Sources/Only1.swift"])
+        XCTAssertEqual(model.multiCandidateFileCount, 1)
+
+        // Changing selection or filter must not recompute/bump diffRevision.
+        let revAfterApply = model.diffRevision
+        model.selectedFilePath = "Sources/Only1.swift"
+        model.fileFilter = "Only1"
+        XCTAssertEqual(model.filteredUnifiedFiles.map(\.path), ["Sources/Only1.swift"])
+        XCTAssertEqual(model.diffRevision, revAfterApply)
+    }
 }
