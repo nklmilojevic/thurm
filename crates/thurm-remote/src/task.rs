@@ -948,6 +948,7 @@ pub fn create_task(
         let hook_res = if record.backend == TaskBackendKind::RemoteHandoff {
             let host = remote_host.ok_or_else(|| "missing remote host".to_owned())?;
             run_hook_commands_remote(host, &project_cfg.task.setup, &record)
+                .map_err(|e| e.to_string())
         } else {
             run_hook_commands_local(&project_cfg.task.setup, &record)
         };
@@ -1389,15 +1390,50 @@ fn build_remote_hook_payload(cmd_str: &str, record: &TaskRecord) -> Result<Vec<u
     .into_bytes())
 }
 
+#[derive(Debug)]
+enum RemoteHookError {
+    Host {
+        cmd: String,
+        host: String,
+        err: String,
+    },
+    Invalid(String),
+}
+
+impl std::fmt::Display for RemoteHookError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            RemoteHookError::Host { cmd, host, err } => {
+                write!(f, "command {cmd:?} failed on {host}: {err}")
+            }
+            RemoteHookError::Invalid(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl RemoteHookError {
+    fn offline_detail(&self) -> Option<&str> {
+        match self {
+            RemoteHookError::Host { err, .. } if is_offline_error(err) => Some(err.as_str()),
+            _ => None,
+        }
+    }
+}
+
 fn run_hook_commands_remote(
     host: &dyn Host,
     commands: &[String],
     record: &TaskRecord,
-) -> Result<(), String> {
+) -> Result<(), RemoteHookError> {
     for cmd_str in commands {
-        let payload = build_remote_hook_payload(cmd_str, record)?;
+        let payload =
+            build_remote_hook_payload(cmd_str, record).map_err(RemoteHookError::Invalid)?;
         host.run_with_input("/bin/sh -s", &[], Some(&payload))
-            .map_err(|e| format!("command {cmd_str:?} failed on {}: {e}", host.name()))?;
+            .map_err(|err| RemoteHookError::Host {
+                cmd: cmd_str.clone(),
+                host: host.name().to_owned(),
+                err,
+            })?;
     }
     Ok(())
 }
@@ -1803,22 +1839,24 @@ pub fn cleanup_task(
                                     .into(),
                             );
                         }
-                        let branch_oid =
-                            run_git_checked(repo, &["rev-parse", "-q", "--verify", &task.branch])
-                                .unwrap_or_default();
-                        if branch_oid != task.base {
-                            let ahead = run_git_checked(
-                                repo,
-                                &["rev-list", "--count", &format!("HEAD..{}", task.branch)],
-                            )
-                            .ok()
-                            .and_then(|s| s.trim().parse::<u32>().ok())
-                            .unwrap_or(0);
-                            if ahead > 0 {
-                                return Err(format!(
-                                    "branch {} has {ahead} unmerged commit(s); merge or pass --force",
-                                    task.branch
-                                ));
+                        if task.status != TaskStatus::Merged {
+                            let branch_oid =
+                                run_git_checked(repo, &["rev-parse", "-q", "--verify", &task.branch])
+                                    .unwrap_or_default();
+                            if branch_oid != task.base {
+                                let ahead = run_git_checked(
+                                    repo,
+                                    &["rev-list", "--count", &format!("HEAD..{}", task.branch)],
+                                )
+                                .ok()
+                                .and_then(|s| s.trim().parse::<u32>().ok())
+                                .unwrap_or(0);
+                                if ahead > 0 {
+                                    return Err(format!(
+                                        "branch {} has {ahead} unmerged commit(s); merge or pass --force",
+                                        task.branch
+                                    ));
+                                }
                             }
                         }
                     }
@@ -1835,8 +1873,9 @@ pub fn cleanup_task(
                                     .into(),
                             );
                         }
-                        if let Ok(wt_head) =
-                            run_git_checked(wt, &["rev-parse", "-q", "--verify", "HEAD"])
+                        if task.status != TaskStatus::Merged
+                            && let Ok(wt_head) =
+                                run_git_checked(wt, &["rev-parse", "-q", "--verify", "HEAD"])
                             && wt_head != task.base
                         {
                             let mut mb = hardened_git(repo);
@@ -1867,7 +1906,7 @@ pub fn cleanup_task(
             TaskBackendKind::JjWorkspace => {
                 let jj = resolve_jj_bin()
                     .ok_or_else(|| "`jj` executable not found on PATH".to_owned())?;
-                if wt.exists() && !opts.force {
+                if wt.exists() && !opts.force && task.status != TaskStatus::Merged {
                     let st =
                         run_jj_checked(&jj, wt, &["status"], GIT_PROBE_TIMEOUT).unwrap_or_default();
                     if st.contains("Working copy changes:") {
@@ -1923,20 +1962,28 @@ pub fn cleanup_task(
     }
 
     if !teardown_cmds.is_empty() {
-        let td_res = if task.backend == TaskBackendKind::RemoteHandoff {
+        if task.backend == TaskBackendKind::RemoteHandoff {
             let host = remote_host.ok_or_else(|| {
                 format!(
                     "remote host {:?} is required to run teardown on remote task",
                     task.host
                 )
             })?;
-            run_hook_commands_remote(host, &teardown_cmds, &task)
-        } else if wt.exists() {
-            run_hook_commands_local(&teardown_cmds, &task)
-        } else {
-            Ok(())
-        };
-        if let Err(e) = td_res {
+            if let Err(e) = run_hook_commands_remote(host, &teardown_cmds, &task) {
+                if opts.defer_on_offline
+                    && !opts.force
+                    && let Some(raw_err) = e.offline_detail()
+                {
+                    return defer_remote_cleanup(&task, host.name(), raw_err, stores);
+                }
+                if !opts.force {
+                    return Err(format!("teardown command failed: {e}"));
+                }
+                teardown_warning = Some(format!("teardown failed (forced cleanup): {e}"));
+            }
+        } else if wt.exists()
+            && let Err(e) = run_hook_commands_local(&teardown_cmds, &task)
+        {
             if !opts.force {
                 return Err(format!("teardown command failed: {e}"));
             }
@@ -1966,7 +2013,7 @@ pub fn cleanup_task(
             };
             let branch_deleted = if merged {
                 run_git_checked(repo, &["branch", "-d", &task.branch]).is_ok()
-            } else if opts.force {
+            } else if opts.force || task.status == TaskStatus::Merged {
                 run_git_checked(repo, &["branch", "-D", &task.branch]).is_ok()
             } else {
                 false
@@ -1982,19 +2029,20 @@ pub fn cleanup_task(
         }
         TaskBackendKind::ApfsCow => {
             let branch_deleted = if wt.exists() {
-                run_git_checked(wt, &["rev-parse", "-q", "--verify", "HEAD"])
-                    .ok()
-                    .is_some_and(|wt_head| {
-                        let mut mb = hardened_git(repo);
-                        mb.args(["merge-base", "--is-ancestor", &wt_head, "HEAD"]);
-                        run_cmd_bounded(
-                            mb,
-                            GIT_PROBE_TIMEOUT,
-                            MAX_GIT_META_BYTES,
-                            MAX_GIT_META_BYTES,
-                        )
-                        .is_ok_and(|o| o.code == Some(0))
-                    })
+                task.status == TaskStatus::Merged
+                    || run_git_checked(wt, &["rev-parse", "-q", "--verify", "HEAD"])
+                        .ok()
+                        .is_some_and(|wt_head| {
+                            let mut mb = hardened_git(repo);
+                            mb.args(["merge-base", "--is-ancestor", &wt_head, "HEAD"]);
+                            run_cmd_bounded(
+                                mb,
+                                GIT_PROBE_TIMEOUT,
+                                MAX_GIT_META_BYTES,
+                                MAX_GIT_META_BYTES,
+                            )
+                            .is_ok_and(|o| o.code == Some(0))
+                        })
             } else {
                 false
             };
@@ -2041,15 +2089,7 @@ pub fn cleanup_task(
                     out
                 }
                 Err(e) if opts.defer_on_offline && is_offline_error(&e) => {
-                    let _ = stores.handoffs.update(hid, |x| x.pending_cleanup = true);
-                    let _ = stores.tasks.update(id, |t| t.pending_cleanup = true);
-                    return Ok(CleanupOutcome {
-                        branch_deleted: false,
-                        message: format!(
-                            "Deferred cleanup for {} (host {} unreachable: {e}).",
-                            task.slug, host.name()
-                        ),
-                    });
+                    return defer_remote_cleanup(&task, host.name(), &e, stores);
                 }
                 Err(e) => return Err(e),
             }
@@ -2061,6 +2101,26 @@ pub fn cleanup_task(
     }
     stores.tasks.remove(id)?;
     Ok(outcome)
+}
+
+fn defer_remote_cleanup(
+    task: &TaskRecord,
+    host_name: &str,
+    err: &str,
+    stores: &TaskStores,
+) -> Result<CleanupOutcome, String> {
+    let hid = task.handoff_id.as_deref().unwrap_or(&task.id);
+    if stores.handoffs.update(hid, |x| x.pending_cleanup = true)?.is_none() {
+        return Err(format!("linked handoff {hid:?} not found"));
+    }
+    stores.tasks.update(&task.id, |t| t.pending_cleanup = true)?;
+    Ok(CleanupOutcome {
+        branch_deleted: false,
+        message: format!(
+            "Deferred cleanup for {} (host {host_name} unreachable: {err}).",
+            task.slug
+        ),
+    })
 }
 
 fn is_offline_error(msg: &str) -> bool {

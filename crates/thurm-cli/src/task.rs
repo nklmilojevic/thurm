@@ -931,36 +931,7 @@ fn run_merge(args: MergeArgs, json: bool, stores: &TaskStores) -> crate::R {
             run_teardown: true,
             defer_on_offline: false,
         };
-        match task::cleanup_task(&args.id, &cleanup_opts, host_ref, stores) {
-            Ok(c) => Some(c),
-            Err(e)
-                if !args.force
-                    && strategy == MergeStrategy::Squash
-                    && e.contains("unmerged commit(s)") =>
-            {
-                if let Some(rec) = stores.tasks.get(&args.id) {
-                    let info = task::trust_project(std::path::Path::new(&rec.repo), stores)?;
-                    if info.has_config && !info.teardown.is_empty() && !info.trusted {
-                        return Err(format!(
-                            "merged {}, but refusing to run untrusted .thurm.toml teardown commands; pass --force or --no-teardown",
-                            outcome.target_branch
-                        )
-                        .into());
-                    }
-                }
-                Some(task::cleanup_task(
-                    &args.id,
-                    &CleanupTaskOptions {
-                        force: true,
-                        run_teardown: true,
-                        defer_on_offline: false,
-                    },
-                    host_ref,
-                    stores,
-                )?)
-            }
-            Err(e) => return Err(e.into()),
-        }
+        Some(task::cleanup_task(&args.id, &cleanup_opts, host_ref, stores)?)
     } else {
         None
     };
@@ -1346,5 +1317,135 @@ mod tests {
             }
             _ => panic!("expected Task::Handoff"),
         }
+    }
+
+    #[test]
+    fn run_merge_cleanup_handles_merge_ff_only_and_squash_without_force_hack() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-cli-merge-cleanup-{}-{}",
+            std::process::id(),
+            task::next_seq()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        let state = dir.join("state");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+
+        let git = |cwd: &PathBuf, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.org")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.org")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&repo, &["init", "-q", "-b", "main"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+
+        let stores = TaskStores {
+            tasks: task::TaskRegistry {
+                path: state.join("tasks.json"),
+            },
+            handoffs: thurm_remote::handoff::Registry {
+                path: state.join("handoffs.json"),
+            },
+            trusted: task::TrustedProjects {
+                path: state.join("trusted-projects.json"),
+            },
+            worktrees_dir: state.join("worktrees"),
+        };
+
+        for (idx, strat) in [
+            StrategyArg::Merge,
+            StrategyArg::FfOnly,
+            StrategyArg::Squash,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let rec = task::create_task(
+                &CreateTaskOptions {
+                    path: repo.clone(),
+                    branch: Some(format!("agent/strat-{idx}")),
+                    backend: thurm_config::project::TaskBackend::GitWorktree,
+                    ..Default::default()
+                },
+                None,
+                &stores,
+            )
+            .unwrap();
+            let wt = PathBuf::from(&rec.worktree);
+            std::fs::write(wt.join(format!("f{idx}.txt")), "ok\n").unwrap();
+            git(&wt, &["add", "."]);
+            git(&wt, &["commit", "-q", "-m", "work"]);
+
+            let code = run_merge(
+                MergeArgs {
+                    id: rec.id.clone(),
+                    strategy: strat,
+                    into: None,
+                    force: false,
+                    cleanup: true,
+                },
+                true,
+                &stores,
+            )
+            .unwrap();
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(!wt.exists());
+            assert!(stores.tasks.get(&rec.id).is_none());
+        }
+
+        // Failing trusted teardown after Squash must still fail when --force is false
+        // (proving run_merge does not silently retry with force: true).
+        std::fs::write(repo.join(".thurm.toml"), "[task]\nteardown = [\"exit 1\"]\n").unwrap();
+        git(&repo, &["add", ".thurm.toml"]);
+        git(&repo, &["commit", "-q", "-m", "add .thurm.toml"]);
+        let rec = task::create_task(
+            &CreateTaskOptions {
+                path: repo.clone(),
+                branch: Some("agent/squash-fail-td".into()),
+                backend: thurm_config::project::TaskBackend::GitWorktree,
+                trust: true,
+                ..Default::default()
+            },
+            None,
+            &stores,
+        )
+        .unwrap();
+        let wt = PathBuf::from(&rec.worktree);
+        std::fs::write(wt.join("td.txt"), "ok\n").unwrap();
+        git(&wt, &["add", "."]);
+        git(&wt, &["commit", "-q", "-m", "td work"]);
+
+        let err = run_merge(
+            MergeArgs {
+                id: rec.id.clone(),
+                strategy: StrategyArg::Squash,
+                into: None,
+                force: false,
+                cleanup: true,
+            },
+            false,
+            &stores,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("teardown command failed"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

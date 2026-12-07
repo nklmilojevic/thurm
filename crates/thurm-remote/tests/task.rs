@@ -170,11 +170,11 @@ fn git_worktree_lifecycle_diff_merge_conflict_abort_and_cleanup() {
         "new file\n"
     );
 
-    // Force cleanup removes worktree and cleans task record.
+    // Non-forced cleanup after Squash removes worktree, deletes squashed branch, and cleans task record.
     let out = cleanup_task(
         &task.id,
         &CleanupTaskOptions {
-            force: true,
+            force: false,
             run_teardown: false,
             defer_on_offline: false,
         },
@@ -182,6 +182,7 @@ fn git_worktree_lifecycle_diff_merge_conflict_abort_and_cleanup() {
         &f.stores,
     )
     .unwrap();
+    assert!(out.branch_deleted, "{}", out.message);
     assert!(!Path::new(&task.worktree).exists(), "{}", out.message);
     assert!(f.stores.tasks.get(&task.id).is_none());
 
@@ -719,6 +720,117 @@ fn remote_handoff_task_unifies_registries_stdin_hooks_and_offline_defer() {
 }
 
 #[test]
+fn remote_handoff_teardown_defers_on_offline_and_fails_on_script_error() {
+    let f = TaskFixture::new("remote-teardown-defer");
+    let td_marker = f.dir.join("teardown-ran.txt");
+    std::fs::write(
+        f.repo.join(".thurm.toml"),
+        format!(
+            "[task]\nteardown = [\"echo ok > {}\"]\n",
+            td_marker.display()
+        ),
+    )
+    .unwrap();
+
+    struct ToggleHost {
+        inner: LocalHost,
+        offline_mode: Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Host for ToggleHost {
+        fn name(&self) -> &str {
+            self.inner.name()
+        }
+        fn run(&self, script: &str, args: &[&str]) -> Result<String, String> {
+            if self.offline_mode.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("ssh: connect to host box port 22: Connection refused".into());
+            }
+            self.inner.run(script, args)
+        }
+        fn run_with_input(
+            &self,
+            script: &str,
+            args: &[&str],
+            input: Option<&[u8]>,
+        ) -> Result<String, String> {
+            if self.offline_mode.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err("ssh: connect to host box port 22: Connection refused".into());
+            }
+            self.inner.run_with_input(script, args, input)
+        }
+        fn git_url(&self, path: &str) -> String {
+            self.inner.git_url(path)
+        }
+        fn git_env(&self) -> Result<Vec<(String, String)>, String> {
+            self.inner.git_env()
+        }
+    }
+
+    let host = ToggleHost {
+        inner: LocalHost {
+            name: f.host.name.clone(),
+            home: f.host.home.clone(),
+        },
+        offline_mode: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+    };
+
+    let task = create_task(
+        &CreateTaskOptions {
+            path: f.repo.clone(),
+            host: Some("box".into()),
+            trust: true,
+            ..Default::default()
+        },
+        Some(&host),
+        &f.stores,
+    )
+    .unwrap();
+    let hid = task.handoff_id.as_deref().unwrap().to_owned();
+
+    // Host goes offline before cleanup with trusted teardown + defer_on_offline: true.
+    host.offline_mode
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    let defer_out = cleanup_task(
+        &task.id,
+        &CleanupTaskOptions {
+            force: false,
+            run_teardown: true,
+            defer_on_offline: true,
+        },
+        Some(&host),
+        &f.stores,
+    )
+    .unwrap();
+    assert!(!defer_out.branch_deleted);
+    assert!(defer_out.message.contains("Deferred"), "{}", defer_out.message);
+    assert!(!td_marker.exists());
+    assert!(f.stores.tasks.get(&task.id).unwrap().pending_cleanup);
+    assert!(f.stores.handoffs.get(&hid).unwrap().pending_cleanup);
+
+    // Online failing teardown command (even if command text contains "offline") must NOT defer.
+    host.offline_mode
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    std::fs::write(
+        f.repo.join(".thurm.toml"),
+        "[task]\nteardown = [\"offline_flag=1; echo boom >&2; exit 1\"]\n",
+    )
+    .unwrap();
+    let info = trust_project(&f.repo, &f.stores).unwrap();
+    set_project_trusted(&f.repo, info.sha256.as_deref().unwrap(), &f.stores).unwrap();
+    let err = cleanup_task(
+        &task.id,
+        &CleanupTaskOptions {
+            force: false,
+            run_teardown: true,
+            defer_on_offline: true,
+        },
+        Some(&host),
+        &f.stores,
+    )
+    .unwrap_err();
+    assert!(err.contains("teardown command failed"), "{err}");
+}
+
+#[test]
 fn jj_workspace_lifecycle_with_mock_jj() {
     let _guard = JJ_ENV_LOCK.lock().unwrap();
     let f = TaskFixture::new("jj-mock");
@@ -766,6 +878,8 @@ case "$1" in
   log)
     if echo "$*" | grep -q "conflict"; then
       echo "false"
+    elif echo "$*" | grep -q "~empty()"; then
+      echo "2222222222222222"
     elif echo "$*" | grep -q "empty"; then
       echo "true"
     elif echo "$*" | grep -q "commit_id ++"; then
@@ -823,7 +937,7 @@ exit 0
         cleanup_task(
             &task.id,
             &CleanupTaskOptions {
-                force: true,
+                force: false,
                 run_teardown: false,
                 defer_on_offline: false,
             },
@@ -833,6 +947,165 @@ exit 0
         let log_txt = std::fs::read_to_string(&log_file).unwrap();
         assert!(log_txt.contains("--revision main@origin"), "{log_txt}");
         assert!(log_txt.contains("workspace forget"), "{log_txt}");
+        Ok::<(), String>(())
+    })();
+    unsafe { std::env::remove_var("THURM_JJ") };
+    res.unwrap();
+}
+
+#[test]
+fn jj_workspace_non_forced_cleanup_refuses_unmerged_and_succeeds_after_merge_and_ff_only() {
+    let _guard = JJ_ENV_LOCK.lock().unwrap();
+    let f = TaskFixture::new("jj-nonforce-cleanup");
+    std::fs::remove_dir_all(f.repo.join(".git")).unwrap();
+    std::fs::create_dir_all(f.repo.join(".jj")).unwrap();
+
+    let dirty_flag = f.dir.join("jj-dirty");
+    let mock_jj = f.dir.join("jj");
+    let script = format!(
+        r#"#!/bin/sh
+if [ "$1" = "--repository" ]; then
+    shift 2
+fi
+case "$1" in
+  workspace)
+    case "$2" in
+      add)
+        shift 2
+        wt=""
+        while [ $# -gt 0 ]; do
+          case "$1" in
+            --name|--revision) shift 2 ;;
+            *) wt="$1"; shift ;;
+          esac
+        done
+        mkdir -p "$wt/.jj"
+        echo "working" > "$wt/file.txt"
+        exit 0
+        ;;
+      list)
+        echo "default: abcdef12"
+        exit 0
+        ;;
+      forget)
+        exit 0
+        ;;
+    esac
+    ;;
+  log)
+    if echo "$*" | grep -q "conflict"; then
+      echo "false"
+    elif echo "$*" | grep -q "~empty()"; then
+      echo "2222222222222222"
+    elif echo "$*" | grep -q "empty"; then
+      echo "true"
+    else
+      echo "1111111111111111"
+    fi
+    exit 0
+    ;;
+  status)
+    if [ -f "{dirty_flag}" ]; then
+      echo "Working copy changes:"
+      echo "M file.txt"
+    else
+      echo "The working copy has no changes."
+    fi
+    exit 0
+    ;;
+  rebase|squash|bookmark|op)
+    exit 0
+    ;;
+esac
+exit 0
+"#,
+        dirty_flag = dirty_flag.display()
+    );
+    std::fs::write(&mock_jj, script).unwrap();
+    std::fs::set_permissions(&mock_jj, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    unsafe { std::env::set_var("THURM_JJ", &mock_jj) };
+    let res = (|| {
+        // 1. Unmerged workspace refuses non-forced cleanup on both dirty status and non-empty commit.
+        let t_merge = create_task(
+            &CreateTaskOptions {
+                path: f.repo.clone(),
+                backend: TaskBackend::JjWorkspace,
+                ..Default::default()
+            },
+            None,
+            &f.stores,
+        )?;
+        std::fs::write(&dirty_flag, "1").unwrap();
+        let err_dirty = cleanup_task(
+            &t_merge.id,
+            &CleanupTaskOptions::default(),
+            None,
+            &f.stores,
+        )
+        .unwrap_err();
+        assert!(err_dirty.contains("uncommitted"), "{err_dirty}");
+
+        std::fs::remove_file(&dirty_flag).unwrap();
+        let err_unmerged = cleanup_task(
+            &t_merge.id,
+            &CleanupTaskOptions::default(),
+            None,
+            &f.stores,
+        )
+        .unwrap_err();
+        assert!(err_unmerged.contains("unmerged"), "{err_unmerged}");
+
+        // 2. After MergeStrategy::Merge (which leaves `<slug>@` non-empty and status dirty in real jj),
+        // non-forced cleanup succeeds.
+        std::fs::write(&dirty_flag, "1").unwrap();
+        let merged = merge_task(
+            &t_merge.id,
+            &MergeTaskOptions {
+                strategy: MergeStrategy::Merge,
+                target_branch: None,
+                force: false,
+            },
+            None,
+            &f.stores,
+        )?;
+        assert!(merged.merged);
+        cleanup_task(
+            &t_merge.id,
+            &CleanupTaskOptions::default(),
+            None,
+            &f.stores,
+        )?;
+        assert!(f.stores.tasks.get(&t_merge.id).is_none());
+
+        // 3. After MergeStrategy::FfOnly, non-forced cleanup also succeeds.
+        let t_ff = create_task(
+            &CreateTaskOptions {
+                path: f.repo.clone(),
+                backend: TaskBackend::JjWorkspace,
+                ..Default::default()
+            },
+            None,
+            &f.stores,
+        )?;
+        let merged_ff = merge_task(
+            &t_ff.id,
+            &MergeTaskOptions {
+                strategy: MergeStrategy::FfOnly,
+                target_branch: None,
+                force: false,
+            },
+            None,
+            &f.stores,
+        )?;
+        assert!(merged_ff.merged);
+        cleanup_task(
+            &t_ff.id,
+            &CleanupTaskOptions::default(),
+            None,
+            &f.stores,
+        )?;
+        assert!(f.stores.tasks.get(&t_ff.id).is_none());
         Ok::<(), String>(())
     })();
     unsafe { std::env::remove_var("THURM_JJ") };
