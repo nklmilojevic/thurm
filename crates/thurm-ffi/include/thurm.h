@@ -678,6 +678,43 @@ char *thurm_pane_copy_mode_state(thurm_client *client, thurm_pane_id pane);
 char *thurm_pane_copy_mode_key(thurm_client *client, thurm_pane_id pane, const char *key_json);
 
 /* ---------------------------------------------------------------------------------------
+ * Semantic Command Blocks (OSC 133 / 633).
+ * ------------------------------------------------------------------------------------- */
+
+/* Command block metadata array for `pane` as JSON:
+ *   [{"id":1,"phase":"finished"|"running"|"prompt","command":"...","exit_code":0|null,
+ *     "duration_ms":123|null,"folded":false,"total_output_lines":40,"hidden_output_lines":0,
+ *     "prompt_abs_row":10,"command_abs_row":10,"output_abs_row":11,"end_abs_row":50,
+ *     "viewport_prompt_row":-5,"viewport_end_row":35}, ...]
+ * `command` has SGR 8 concealed text blanked and control sequences stripped.
+ * Returns NULL if `client` is NULL, `pane` has no local terminal state, or the pane is on
+ * the alternate screen. Free with `thurm_string_free()`. */
+char *thurm_pane_blocks_json(thurm_client *client, thurm_pane_id pane);
+
+/* Toggle scrollback fold state for `block_id` on `pane`. Returns 1 if now folded, 0 if now
+ * unfolded, or -1 if `client`/`pane`/`block_id` is invalid, on alternate screen, or the block
+ * is not foldable. Schedules a frame callback when state changes. */
+int32_t thurm_pane_block_toggle_fold(thurm_client *client, thurm_pane_id pane, uint64_t block_id);
+
+/* Explicitly set scrollback fold state for `block_id` on `pane`. Returns true if fold state
+ * changed (and schedules a frame callback), false otherwise. */
+bool thurm_pane_block_set_folded(thurm_client *client, thurm_pane_id pane, uint64_t block_id,
+                                 bool folded);
+
+/* Extract `A_HIDDEN`-blanked plain output text for `block_id` on `pane`. `max_bytes == 0`
+ * defaults to 512 KiB and all inputs clamp to 512 KiB. Returns NULL if unavailable or on the
+ * alternate screen. Free with `thurm_string_free()`. */
+char *thurm_pane_block_output_text(thurm_client *client, thurm_pane_id pane, uint64_t block_id,
+                                   size_t max_bytes);
+
+/* Extract bounded, sanitized, `A_HIDDEN`-blanked failure context JSON for `block_id` on `pane`:
+ *   {"id":1,"command":"...","exit_code":2|null,"duration_ms":123|null,"cwd":"..."|null,
+ *    "output_tail":"...","truncated":bool}
+ * Returns NULL if unavailable or on the alternate screen. Free with `thurm_string_free()`. */
+char *thurm_pane_block_failure_context_json(thurm_client *client, thurm_pane_id pane,
+                                            uint64_t block_id);
+
+/* ---------------------------------------------------------------------------------------
  * Configuration.
  * ------------------------------------------------------------------------------------- */
 

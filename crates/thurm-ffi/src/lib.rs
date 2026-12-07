@@ -26,8 +26,9 @@ use thurm_proto::{
 use thurm_term::keys::{StandaloneKeyEncoder, key_mode};
 use thurm_term::vt::CompressOutcome;
 use thurm_term::{
-    ClientView, CopyModeSnapshot, CopyOutcome, CopySelectionKind, EngineConfig, MouseOutcome,
-    PendingKey, TermEvent, Terminal,
+    BlockFailureContext, BlockPhase, ClientView, CommandBlockView, CopyModeSnapshot, CopyOutcome,
+    CopySelectionKind, EngineConfig, MAX_BLOCK_EXTRACT_BYTES, MouseOutcome, PendingKey, TermEvent,
+    Terminal,
 };
 
 pub type thurm_event_cb = Option<unsafe extern "C" fn(ctx: *mut c_void, json: *const c_char)>;
@@ -5543,6 +5544,179 @@ pub unsafe extern "C" fn thurm_pane_copy_mode_key(
         }),
     };
     into_c(json.to_string())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Semantic Command Blocks
+// ---------------------------------------------------------------------------------------------
+
+fn command_block_view_json(b: &CommandBlockView) -> serde_json::Value {
+    let phase = match b.phase {
+        BlockPhase::Prompt => "prompt",
+        BlockPhase::Running => "running",
+        BlockPhase::Finished => "finished",
+    };
+    serde_json::json!({
+        "id": b.id,
+        "phase": phase,
+        "command": b.command,
+        "exit_code": b.exit_code,
+        "duration_ms": b.duration_ms,
+        "folded": b.folded,
+        "total_output_lines": b.total_output_lines,
+        "hidden_output_lines": b.hidden_output_lines,
+        "prompt_abs_row": b.prompt_abs_row,
+        "command_abs_row": b.command_abs_row,
+        "output_abs_row": b.output_abs_row,
+        "end_abs_row": b.end_abs_row,
+        "viewport_prompt_row": b.viewport_prompt_row,
+        "viewport_end_row": b.viewport_end_row,
+    })
+}
+
+fn block_failure_context_json(ctx: &BlockFailureContext) -> serde_json::Value {
+    serde_json::json!({
+        "id": ctx.id,
+        "command": ctx.command,
+        "exit_code": ctx.exit_code,
+        "duration_ms": ctx.duration_ms,
+        "cwd": ctx.cwd,
+        "output_tail": ctx.output_tail,
+        "truncated": ctx.truncated,
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_blocks_json(
+    client: *mut thurm_client,
+    pane: u64,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return std::ptr::null_mut();
+    };
+    let blocks = {
+        let guard = local.pane.lock();
+        let Some(l) = guard.as_ref() else {
+            return std::ptr::null_mut();
+        };
+        if l.term.is_alt_screen() {
+            return std::ptr::null_mut();
+        }
+        l.term.command_blocks()
+    };
+    let arr: Vec<serde_json::Value> = blocks.iter().map(command_block_view_json).collect();
+    into_c(serde_json::Value::Array(arr).to_string())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_block_toggle_fold(
+    client: *mut thurm_client,
+    pane: u64,
+    block_id: u64,
+) -> i32 {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return -1;
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return -1;
+    };
+    let result = {
+        let mut guard = local.pane.lock();
+        let Some(l) = guard.as_mut() else {
+            return -1;
+        };
+        l.term.toggle_block_fold(block_id)
+    };
+    let Some(folded) = result else {
+        return -1;
+    };
+    fire_frame(c.on_frame, &c.ctx, pane);
+    if folded { 1 } else { 0 }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_block_set_folded(
+    client: *mut thurm_client,
+    pane: u64,
+    block_id: u64,
+    folded: bool,
+) -> bool {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return false;
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return false;
+    };
+    let changed = {
+        let mut guard = local.pane.lock();
+        let Some(l) = guard.as_mut() else {
+            return false;
+        };
+        l.term.set_block_folded(block_id, folded)
+    };
+    if changed {
+        fire_frame(c.on_frame, &c.ctx, pane);
+    }
+    changed
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_block_output_text(
+    client: *mut thurm_client,
+    pane: u64,
+    block_id: u64,
+    max_bytes: usize,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return std::ptr::null_mut();
+    };
+    let capped_max = if max_bytes == 0 {
+        MAX_BLOCK_EXTRACT_BYTES
+    } else {
+        max_bytes.min(MAX_BLOCK_EXTRACT_BYTES)
+    };
+    let text = {
+        let guard = local.pane.lock();
+        let Some(l) = guard.as_ref() else {
+            return std::ptr::null_mut();
+        };
+        l.term.block_output_text(block_id, capped_max)
+    };
+    match text {
+        Some(t) => into_c(t),
+        None => std::ptr::null_mut(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_pane_block_failure_context_json(
+    client: *mut thurm_client,
+    pane: u64,
+    block_id: u64,
+) -> *mut c_char {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return std::ptr::null_mut();
+    };
+    let Some(local) = c.shared.local_entry(pane) else {
+        return std::ptr::null_mut();
+    };
+    let ctx = {
+        let guard = local.pane.lock();
+        let Some(l) = guard.as_ref() else {
+            return std::ptr::null_mut();
+        };
+        l.term.block_failure_context(block_id)
+    };
+    match ctx {
+        Some(ctx) => into_c(block_failure_context_json(&ctx).to_string()),
+        None => std::ptr::null_mut(),
+    }
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -13054,5 +13228,256 @@ command_glob = "sudo *"
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_blocks_ffi_null_safety_osc_lifecycle_fold_fire_frame_and_sgr8() {
+        use thurm_proto::{Envelope, ServerMessage, codec};
+
+        // 1. Null-pointer safety on all 5 command-block C ABI entrypoints.
+        unsafe {
+            assert!(thurm_pane_blocks_json(std::ptr::null_mut(), 1).is_null());
+            assert_eq!(thurm_pane_block_toggle_fold(std::ptr::null_mut(), 1, 1), -1);
+            assert!(!thurm_pane_block_set_folded(std::ptr::null_mut(), 1, 1, true));
+            assert!(thurm_pane_block_output_text(std::ptr::null_mut(), 1, 1, 0).is_null());
+            assert!(thurm_pane_block_failure_context_json(std::ptr::null_mut(), 1, 1).is_null());
+        }
+
+        let (client_stream, server_stream) = std::os::unix::net::UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let mut peer = server_stream;
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: String::new(),
+                        capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()],
+                    }),
+                },
+            )
+            .unwrap();
+            while let Ok(Some(_env)) = codec::read_message::<_, Envelope>(&mut peer) {}
+        });
+
+        struct FrameProbe {
+            shared: std::sync::Mutex<Option<Arc<Shared>>>,
+            frames: Mutex<Vec<(PaneId, bool)>>,
+        }
+        unsafe extern "C" fn on_frame(ctx: *mut c_void, pane: u64) {
+            let probe = unsafe { &*ctx.cast::<FrameProbe>() };
+            let lock_free = probe
+                .shared
+                .lock()
+                .unwrap()
+                .as_ref()
+                .and_then(|s| s.local_entry(pane))
+                .is_some_and(|e| e.pane.try_lock().is_some());
+            probe.frames.lock().push((pane, lock_free));
+        }
+        unsafe extern "C" fn on_drop(ctx: *mut c_void) {
+            drop(unsafe { Box::from_raw(ctx.cast::<FrameProbe>()) });
+        }
+
+        let probe_ptr: *mut FrameProbe = Box::into_raw(Box::new(FrameProbe {
+            shared: std::sync::Mutex::new(None),
+            frames: Mutex::new(Vec::new()),
+        }));
+        let client = new_connection(None, Some(on_frame), probe_ptr.cast(), |on_ev, on_disc| {
+            Client::from_stream(client_stream, "test-blocks", true, &[], on_ev, on_disc)
+                .map(|c| (c, None))
+                .map_err(|e| e.to_string())
+        })
+        .unwrap();
+        unsafe { thurm_client_set_ctx_drop(client, Some(on_drop)) };
+
+        let c = unsafe { client_ref(client) }.unwrap();
+        unsafe {
+            *(*probe_ptr).shared.lock().unwrap() = Some(Arc::clone(&c.shared));
+        }
+
+        // Missing pane returns NULL / -1 / false.
+        unsafe {
+            assert!(thurm_pane_blocks_json(client, 99).is_null());
+            assert_eq!(thurm_pane_block_toggle_fold(client, 99, 1), -1);
+            assert!(!thurm_pane_block_set_folded(client, 99, 1, true));
+            assert!(thurm_pane_block_output_text(client, 99, 1, 0).is_null());
+            assert!(thurm_pane_block_failure_context_json(client, 99, 1).is_null());
+        }
+
+        let size = PaneSize {
+            cols: 60,
+            rows: 10,
+            cell_width: 8,
+            cell_height: 16,
+        };
+        let mut term = Terminal::new(size, EngineConfig::default());
+
+        // Set cwd via OSC 7.
+        term.advance(b"\x1b]7;file://localhost/tmp/work\x07");
+
+        // Block 1: zero-output command `true` (exit 0).
+        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07true\r\n");
+        term.advance(b"\x1b]633;E;true\x07\x1b]133;C\x07\x1b]133;D;0\x07");
+
+        // Block 2: multi-line failed command with SGR 8 concealed output and bidi override in 633;E.
+        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07run-job\r\n");
+        term.advance(b"\x1b]633;E;run-job \xe2\x80\xae--flag\x07\x1b]133;C\x07");
+        term.advance(b"line1 \x1b[8mSECRET_OUT\x1b[28m tail1\r\n");
+        term.advance(b"line2 error detail\r\n");
+        term.advance(b"line3 final\r\n");
+        term.advance(b"\x1b]133;D;2\x07");
+
+        // Block 3: fallback command extraction without 633;E, containing SGR 8 in typed command + >120 lines output.
+        term.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07echo \x1b[8mSECRET_CMD\x1b[28m ok\r\n");
+        term.advance(b"\x1b]133;C\x07");
+        for i in 0..140 {
+            term.advance(format!("row-{i}\r\n").as_bytes());
+        }
+        term.advance(b"\x1b]133;D;1\x07");
+
+        let entry = LocalEntry::new(LocalPane {
+            term,
+            view: ClientView::new(),
+            seq: None,
+        });
+        c.shared.locals.lock().insert(1, entry);
+
+        let take_json = |ptr: *mut c_char| -> serde_json::Value {
+            assert!(!ptr.is_null());
+            let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            unsafe { thurm_string_free(ptr) };
+            serde_json::from_str(&s).unwrap()
+        };
+        let take_str = |ptr: *mut c_char| -> String {
+            assert!(!ptr.is_null());
+            let s = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            unsafe { thurm_string_free(ptr) };
+            s
+        };
+
+        // Verify unknown block_id returns -1 / false / NULL.
+        unsafe {
+            assert_eq!(thurm_pane_block_toggle_fold(client, 1, 999_999), -1);
+            assert!(!thurm_pane_block_set_folded(client, 1, 999_999, true));
+            assert!(thurm_pane_block_output_text(client, 1, 999_999, 0).is_null());
+            assert!(thurm_pane_block_failure_context_json(client, 1, 999_999).is_null());
+        }
+
+        let blocks = take_json(unsafe { thurm_pane_blocks_json(client, 1) });
+        let arr = blocks.as_array().unwrap();
+        assert_eq!(arr.len(), 3, "got {blocks}");
+
+        let b1 = &arr[0];
+        let b1_id = b1["id"].as_u64().unwrap();
+        assert_eq!(b1["phase"], "finished");
+        assert_eq!(b1["command"], "true");
+        assert_eq!(b1["exit_code"], 0);
+        assert_eq!(b1["total_output_lines"], 0);
+        assert_eq!(b1["hidden_output_lines"], 0);
+        assert_eq!(b1["folded"], false);
+
+        let b2 = &arr[1];
+        let b2_id = b2["id"].as_u64().unwrap();
+        assert_eq!(b2["phase"], "finished");
+        assert_eq!(b2["command"], "run-job --flag");
+        assert_eq!(b2["exit_code"], 2);
+        assert!(b2["duration_ms"].as_u64().is_some());
+        assert_eq!(b2["total_output_lines"], 3);
+        assert_eq!(b2["hidden_output_lines"], 0);
+        assert_eq!(b2["folded"], false);
+        assert!(b2["prompt_abs_row"].as_u64().is_some());
+        assert!(b2["command_abs_row"].as_u64().is_some());
+        assert!(b2["output_abs_row"].as_u64().is_some());
+        assert!(b2["end_abs_row"].as_u64().is_some());
+
+        let b3 = &arr[2];
+        let b3_id = b3["id"].as_u64().unwrap();
+        let b3_cmd = b3["command"].as_str().unwrap();
+        assert!(b3_cmd.contains("echo"), "got {b3_cmd:?}");
+        assert!(b3_cmd.contains("ok"), "got {b3_cmd:?}");
+        assert!(!b3_cmd.contains("SECRET_CMD"), "SGR 8 leaked in command: {b3_cmd:?}");
+        assert_eq!(b3["exit_code"], 1);
+
+        // Zero-output block cannot fold and does not fire frame.
+        assert_eq!(unsafe { thurm_pane_block_toggle_fold(client, 1, b1_id) }, -1);
+        assert!(!unsafe { thurm_pane_block_set_folded(client, 1, b2_id, false) });
+        assert!(unsafe { &*probe_ptr }.frames.lock().is_empty());
+
+        // Fold block 2 via toggle -> returns 1 and fires frame outside LocalPane lock.
+        assert_eq!(unsafe { thurm_pane_block_toggle_fold(client, 1, b2_id) }, 1);
+        let after_fold = take_json(unsafe { thurm_pane_blocks_json(client, 1) });
+        assert_eq!(after_fold[1]["folded"], true);
+        assert_eq!(after_fold[1]["total_output_lines"], 3);
+        assert_eq!(after_fold[1]["hidden_output_lines"], 3);
+
+        // Idempotent set_folded(true) returns false without extra frame; set_folded(false) unfolds.
+        assert!(!unsafe { thurm_pane_block_set_folded(client, 1, b2_id, true) });
+        assert!(unsafe { thurm_pane_block_set_folded(client, 1, b2_id, false) });
+        let after_unfold = take_json(unsafe { thurm_pane_blocks_json(client, 1) });
+        assert_eq!(after_unfold[1]["folded"], false);
+        assert_eq!(after_unfold[1]["hidden_output_lines"], 0);
+
+        // Output extraction blanks SGR 8 and respects max_bytes cap.
+        let out_full = take_str(unsafe { thurm_pane_block_output_text(client, 1, b2_id, 0) });
+        assert!(out_full.contains("line1"), "got {out_full:?}");
+        assert!(out_full.contains("tail1"), "got {out_full:?}");
+        assert!(out_full.contains("line2 error detail"), "got {out_full:?}");
+        assert!(out_full.contains("line3 final"), "got {out_full:?}");
+        assert!(!out_full.contains("SECRET_OUT"), "SGR 8 leaked in output: {out_full:?}");
+
+        let out_capped = take_str(unsafe { thurm_pane_block_output_text(client, 1, b2_id, 10) });
+        assert!(out_capped.len() <= 10, "cap violated: {out_capped:?}");
+
+        // Failure context JSON blanks SGR 8, preserves exit_code/cwd, and sets truncated when >120 lines.
+        let fail2 = take_json(unsafe { thurm_pane_block_failure_context_json(client, 1, b2_id) });
+        assert_eq!(fail2["id"], b2_id);
+        assert_eq!(fail2["command"], "run-job --flag");
+        assert_eq!(fail2["exit_code"], 2);
+        assert_eq!(fail2["cwd"], "/tmp/work");
+        assert_eq!(fail2["truncated"], false);
+        let tail2 = fail2["output_tail"].as_str().unwrap();
+        assert!(tail2.contains("line2 error detail"), "got {tail2:?}");
+        assert!(!tail2.contains("SECRET_OUT"), "SGR 8 leaked in failure context: {tail2:?}");
+
+        let fail3 = take_json(unsafe { thurm_pane_block_failure_context_json(client, 1, b3_id) });
+        assert_eq!(fail3["truncated"], true);
+        let tail3 = fail3["output_tail"].as_str().unwrap();
+        assert!(tail3.contains("row-139"), "got {tail3:?}");
+        assert!(!tail3.contains("row-0\n"), "older rows should be truncated: {tail3:?}");
+        assert!(!fail3["command"].as_str().unwrap().contains("SECRET_CMD"));
+
+        // Alt-screen returns NULL / -1 / false; exiting alt-screen restores primary blocks.
+        {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            guard.as_mut().unwrap().term.advance(b"\x1b[?1049h");
+        }
+        unsafe {
+            assert!(thurm_pane_blocks_json(client, 1).is_null());
+            assert_eq!(thurm_pane_block_toggle_fold(client, 1, b2_id), -1);
+            assert!(!thurm_pane_block_set_folded(client, 1, b2_id, true));
+            assert!(thurm_pane_block_output_text(client, 1, b2_id, 0).is_null());
+            assert!(thurm_pane_block_failure_context_json(client, 1, b2_id).is_null());
+        }
+        {
+            let local = c.shared.local_entry(1).unwrap();
+            let mut guard = local.pane.lock();
+            guard.as_mut().unwrap().term.advance(b"\x1b[?1049l");
+        }
+        let restored = take_json(unsafe { thurm_pane_blocks_json(client, 1) });
+        assert_eq!(restored.as_array().unwrap().len(), 3);
+
+        // Every fire_frame call observed `entry.pane` unlocked.
+        let frames = unsafe { &*probe_ptr }.frames.lock().clone();
+        assert_eq!(frames.len(), 2, "expected 2 frame callbacks for fold + unfold, got {frames:?}");
+        assert!(frames.iter().all(|(p, free)| *p == 1 && *free));
+
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
     }
 }

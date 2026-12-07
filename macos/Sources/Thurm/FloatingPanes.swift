@@ -76,6 +76,11 @@ enum FloatingGeometry {
         return CGRect(x: x, y: y, width: w, height: h).integral
     }
 
+    /// Clamps a pinned output card's `fraction` rect strictly inside `area` (`paneArea`).
+    static func pinnedOutputRect(_ fraction: CGRect, in area: CGRect, minSize: CGSize) -> CGRect {
+        rect(fraction, in: area, minSize: minSize)
+    }
+
     /// How far a chip dragged out of the row keeps from the tab's edges.
     static let chipInset: CGFloat = 8
 
@@ -226,11 +231,11 @@ enum FloatingGeometry {
                 case .horizontal:
                     return [CGRect(x: part.minX, y: part.minY, width: part.width, height: hole.minY - part.minY),
                             CGRect(x: part.minX, y: hole.maxY, width: part.width, height: part.maxY - hole.maxY)]
-                        .filter { $0.height > 0 }
+                        .filter { $0.size.height > 0 }
                 case .vertical:
                     return [CGRect(x: part.minX, y: part.minY, width: hole.minX - part.minX, height: part.height),
                             CGRect(x: hole.maxX, y: part.minY, width: part.maxX - hole.maxX, height: part.height)]
-                        .filter { $0.width > 0 }
+                        .filter { $0.size.width > 0 }
                 }
             }
         }

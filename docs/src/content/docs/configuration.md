@@ -160,6 +160,12 @@ the defaults alone.
 | `clear_screen` | Edit > Clear Screen |
 | `clear_scrollback` | Edit > Clear Scrollback |
 | `explain` | Edit > Explain Last Command |
+| `previous_command_block` | Edit > Jump to Previous Command Block |
+| `next_command_block` | Edit > Jump to Next Command Block |
+| `copy_command_output` | Edit > Copy Command Output |
+| `toggle_fold_command_block` | Edit > Fold/Unfold Command Block |
+| `pin_command_output` | Edit > Pin Command Output |
+| `send_failure_to_agent` | Edit > Send Failure to Agent… |
 | `find` | Edit > Find… |
 | `find_next` | Edit > Find Next |
 | `find_previous` | Edit > Find Previous |

@@ -1060,3 +1060,163 @@ struct Layout: Codable, Equatable, Sendable {
         }
     }
 }
+
+// MARK: - Semantic Command Blocks (OSC 133 / 633)
+
+enum CommandBlockPhase: String, Codable, Equatable, Sendable {
+    case prompt
+    case running
+    case finished
+}
+
+struct CommandBlockInfo: Codable, Equatable, Sendable, Identifiable {
+    let id: UInt64
+    let phase: CommandBlockPhase
+    let command: String
+    let exitCode: Int32?
+    let durationMs: UInt64?
+    let folded: Bool
+    let totalOutputLines: UInt32
+    let hiddenOutputLines: UInt32
+    let promptAbsRow: Int
+    let commandAbsRow: Int
+    let outputAbsRow: Int
+    let endAbsRow: Int
+    let viewportPromptRow: Int?
+    let viewportEndRow: Int?
+
+    enum CodingKeys: String, CodingKey {
+        case id, phase, command, folded
+        case exitCode = "exit_code"
+        case durationMs = "duration_ms"
+        case totalOutputLines = "total_output_lines"
+        case hiddenOutputLines = "hidden_output_lines"
+        case promptAbsRow = "prompt_abs_row"
+        case commandAbsRow = "command_abs_row"
+        case outputAbsRow = "output_abs_row"
+        case endAbsRow = "end_abs_row"
+        case viewportPromptRow = "viewport_prompt_row"
+        case viewportEndRow = "viewport_end_row"
+    }
+
+    init(
+        id: UInt64,
+        phase: CommandBlockPhase,
+        command: String = "",
+        exitCode: Int32? = nil,
+        durationMs: UInt64? = nil,
+        folded: Bool = false,
+        totalOutputLines: UInt32 = 0,
+        hiddenOutputLines: UInt32 = 0,
+        promptAbsRow: Int = 0,
+        commandAbsRow: Int = 0,
+        outputAbsRow: Int = 0,
+        endAbsRow: Int = 0,
+        viewportPromptRow: Int? = nil,
+        viewportEndRow: Int? = nil
+    ) {
+        self.id = id
+        self.phase = phase
+        self.command = command
+        self.exitCode = exitCode
+        self.durationMs = durationMs
+        self.folded = folded
+        self.totalOutputLines = totalOutputLines
+        self.hiddenOutputLines = hiddenOutputLines
+        self.promptAbsRow = promptAbsRow
+        self.commandAbsRow = commandAbsRow
+        self.outputAbsRow = outputAbsRow
+        self.endAbsRow = endAbsRow
+        self.viewportPromptRow = viewportPromptRow
+        self.viewportEndRow = viewportEndRow
+    }
+}
+
+struct CommandBlockFailureContext: Codable, Equatable, Sendable {
+    let id: UInt64
+    let command: String
+    let exitCode: Int32?
+    let durationMs: UInt64?
+    let cwd: String?
+    let outputTail: String
+    let truncated: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, command, cwd, truncated
+        case exitCode = "exit_code"
+        case durationMs = "duration_ms"
+        case outputTail = "output_tail"
+    }
+
+    init(
+        id: UInt64,
+        command: String,
+        exitCode: Int32? = nil,
+        durationMs: UInt64? = nil,
+        cwd: String? = nil,
+        outputTail: String = "",
+        truncated: Bool = false
+    ) {
+        self.id = id
+        self.command = command
+        self.exitCode = exitCode
+        self.durationMs = durationMs
+        self.cwd = cwd
+        self.outputTail = outputTail
+        self.truncated = truncated
+    }
+}
+
+enum CommandBlockDurationFormatter {
+    /// Minimum duration (ms) before a successful command surfaces a duration badge,
+    /// keeping trivial instant commands/prompts uncluttered. Failed commands (`exitCode != 0`)
+    /// always surface their status badge regardless of duration.
+    static let minimumDisplayMilliseconds: UInt64 = 100
+
+    static func shouldShowBadge(phase: CommandBlockPhase, exitCode: Int32?, durationMs: UInt64?) -> Bool {
+        guard phase == .finished else { return false }
+        if let exitCode, exitCode != 0 { return true }
+        guard let durationMs else { return false }
+        return durationMs >= minimumDisplayMilliseconds
+    }
+
+    static func format(milliseconds ms: UInt64) -> String {
+        if ms < 10 {
+            return "<10ms"
+        }
+        if ms < 1000 {
+            return "\(ms)ms"
+        }
+        if ms < 60_000 {
+            let tenths = (ms + 50) / 100
+            if tenths >= 600 {
+                return "1m 00s"
+            }
+            return "\(tenths / 10).\(tenths % 10)s"
+        }
+        let totalSeconds = ms / 1000
+        if totalSeconds < 3600 {
+            return String(format: "%dm %02ds", totalSeconds / 60, totalSeconds % 60)
+        }
+        return String(format: "%dh %02dm", totalSeconds / 3600, (totalSeconds % 3600) / 60)
+    }
+
+    /// Formats the compact badge label for a finished command block, or `nil` when trivial.
+    static func badgeText(phase: CommandBlockPhase, exitCode: Int32?, durationMs: UInt64?) -> String? {
+        guard shouldShowBadge(phase: phase, exitCode: exitCode, durationMs: durationMs) else {
+            return nil
+        }
+        if let exitCode, exitCode != 0 {
+            if let durationMs, durationMs >= minimumDisplayMilliseconds {
+                return "✗ \(exitCode) · \(format(milliseconds: durationMs))"
+            }
+            return "✗ \(exitCode)"
+        }
+        guard let durationMs else { return nil }
+        return format(milliseconds: durationMs)
+    }
+
+    static func badgeText(for block: CommandBlockInfo) -> String? {
+        badgeText(phase: block.phase, exitCode: block.exitCode, durationMs: block.durationMs)
+    }
+}

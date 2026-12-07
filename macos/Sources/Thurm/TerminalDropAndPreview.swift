@@ -999,10 +999,169 @@ extension TerminalView {
         }
     }
 
+    // MARK: Command Block Actions
+
+    func targetedCommandBlock(preferFailure: Bool = false) -> CommandBlockInfo? {
+        guard (snapshotModes & TermMode.altScreen) == 0 else { return nil }
+        if let hovered = hoveredBlockId,
+           let block = commandBlocks.first(where: { $0.id == hovered }) {
+            if !preferFailure || (block.exitCode ?? 0) != 0 {
+                return block
+            }
+        }
+        if let point = pointerLocation() {
+            let p = cellPosition(point)
+            if p.inGrid,
+               let hovered = CommandBlockUIState.blockAt(viewportRow: p.row, in: commandBlocks) {
+                if !preferFailure || (hovered.exitCode ?? 0) != 0 {
+                    return hovered
+                }
+            }
+        }
+        return CommandBlockUIState.latestActionableBlock(in: commandBlocks, preferFailure: preferFailure)
+    }
+
+    private func blockForMenuSender(_ sender: Any?, preferFailure: Bool = false) -> CommandBlockInfo? {
+        if let item = sender as? NSMenuItem,
+           let id = item.representedObject as? UInt64,
+           let found = commandBlocks.first(where: { $0.id == id }) {
+            return found
+        }
+        return targetedCommandBlock(preferFailure: preferFailure)
+    }
+
+    func sendFailureToAgent(for block: CommandBlockInfo, anchorView: NSView? = nil) {
+        let currentTabPanes = container?.paneIds ?? [pane]
+        let currentWorkspacePanes: [PaneKey]
+        if let wc = window?.windowController as? TerminalWindowController {
+            currentWorkspacePanes = wc.tabs.flatMap { $0.content.paneIds }
+        } else {
+            currentWorkspacePanes = currentTabPanes
+        }
+        commandBlockActionRouter.sendFailureToAgent(
+            pane: pane,
+            block: block,
+            currentTabPanes: currentTabPanes,
+            currentWorkspacePanes: currentWorkspacePanes,
+            allPanes: SessionManager.shared.panes,
+            anchorView: anchorView,
+            in: self
+        )
+    }
+
+    @objc func jumpPreviousCommandBlock(_ sender: Any?) {
+        guard !isDetached, !isOffline, !isInCopyMode,
+              (snapshotModes & TermMode.altScreen) == 0 else { return }
+        Core.shared.send(object: ["Scroll": ["pane": pane.number, "scroll": "PrevPrompt"]], host: pane.host)
+    }
+
+    @objc func jumpNextCommandBlock(_ sender: Any?) {
+        guard !isDetached, !isOffline, !isInCopyMode,
+              (snapshotModes & TermMode.altScreen) == 0 else { return }
+        Core.shared.send(object: ["Scroll": ["pane": pane.number, "scroll": "NextPrompt"]], host: pane.host)
+    }
+
+    @objc func copyTargetedCommandOutput(_ sender: Any?) {
+        copyCommandBlockOutput(sender)
+    }
+
+    @objc func toggleFoldTargetedCommandBlock(_ sender: Any?) {
+        toggleFoldCommandBlock(sender)
+    }
+
+    @objc func pinTargetedCommandOutput(_ sender: Any?) {
+        pinCommandBlockOutput(sender)
+    }
+
+    @objc func sendTargetedFailureToAgent(_ sender: Any?) {
+        sendCommandBlockFailureToAgent(sender)
+    }
+
+    @objc func copyCommandBlockOutput(_ sender: Any?) {
+        guard !isDetached, !isOffline, !isInCopyMode,
+              let block = blockForMenuSender(sender) else { return }
+        _ = commandBlockActionRouter.copyOutput(pane: pane, block: block, in: self)
+    }
+
+    @objc func toggleFoldCommandBlock(_ sender: Any?) {
+        guard !isDetached, !isOffline, !isInCopyMode,
+              let block = blockForMenuSender(sender),
+              block.phase == .finished && (block.totalOutputLines > 0 || block.folded) else { return }
+        _ = commandBlockActionRouter.toggleFold(pane: pane, blockId: block.id, in: self)
+    }
+
+    @objc func pinCommandBlockOutput(_ sender: Any?) {
+        guard !isDetached, !isOffline, !isInCopyMode,
+              let block = blockForMenuSender(sender) else { return }
+        _ = commandBlockActionRouter.pinOutput(pane: pane, block: block, in: self)
+    }
+
+    @objc func sendCommandBlockFailureToAgent(_ sender: Any?) {
+        guard !isDetached, !isOffline, !isInCopyMode,
+              let block = blockForMenuSender(sender, preferFailure: true) else { return }
+        sendFailureToAgent(for: block, anchorView: nil)
+    }
+
+    @objc func jumpToCommandBlockTop(_ sender: Any?) {
+        guard !isDetached, !isOffline, !isInCopyMode,
+              let block = blockForMenuSender(sender) else { return }
+        commandBlockActionRouter.jumpToTop(
+            pane: pane,
+            block: block,
+            displayOffset: renderer.snapshot.info.display_offset
+        )
+    }
+
+    private func addCommandBlockMenuItems(for block: CommandBlockInfo, to menu: NSMenu) {
+        if let promptRow = block.viewportPromptRow, promptRow < 0 {
+            let jumpItem = menu.addItem(withTitle: "Jump to Command Top",
+                                        action: #selector(jumpToCommandBlockTop(_:)),
+                                        keyEquivalent: "")
+            jumpItem.target = self
+            jumpItem.representedObject = block.id
+        }
+        let copyBlockItem = menu.addItem(withTitle: "Copy Command Output",
+                                         action: #selector(copyCommandBlockOutput(_:)),
+                                         keyEquivalent: "")
+        copyBlockItem.target = self
+        copyBlockItem.representedObject = block.id
+        if block.phase == .finished && (block.totalOutputLines > 0 || block.folded) {
+            let foldTitle = block.folded ? "Unfold Command Output" : "Fold Command Output"
+            let foldItem = menu.addItem(withTitle: foldTitle,
+                                        action: #selector(toggleFoldCommandBlock(_:)),
+                                        keyEquivalent: "")
+            foldItem.target = self
+            foldItem.representedObject = block.id
+        }
+        let pinItem = menu.addItem(withTitle: "Pin Output to Floating Card",
+                                   action: #selector(pinCommandBlockOutput(_:)),
+                                   keyEquivalent: "")
+        pinItem.target = self
+        pinItem.representedObject = block.id
+        if let code = block.exitCode, code != 0 {
+            let agentItem = menu.addItem(withTitle: "Send Failure to Agent…",
+                                         action: #selector(sendCommandBlockFailureToAgent(_:)),
+                                         keyEquivalent: "")
+            agentItem.target = self
+            agentItem.representedObject = block.id
+        }
+    }
+
+    func commandBlockActionMenu(for block: CommandBlockInfo) -> NSMenu {
+        let menu = NSMenu(title: "Command Block")
+        addCommandBlockMenuItems(for: block, to: menu)
+        return menu
+    }
+
     // MARK: Context menu
 
-    func contextMenu(link: URL?, file: TerminalFileReference? = nil) -> NSMenu {
+    func contextMenu(link: URL?, file: TerminalFileReference? = nil, commandBlock: CommandBlockInfo? = nil) -> NSMenu {
         let menu = NSMenu(title: "Terminal")
+        if let commandBlock,
+           commandBlock.phase == .finished || commandBlock.totalOutputLines > 0 {
+            addCommandBlockMenuItems(for: commandBlock, to: menu)
+            menu.addItem(NSMenuItem.separator())
+        }
         if let file {
             let request = filePreviewRequest(file)
             if let leafAction = LeafViewer.fileAction(for: request, hasAction: {
@@ -1219,13 +1378,39 @@ extension TerminalView: NSMenuItemValidation {
                  #selector(insertFiles(_:)),
                  #selector(insertPhotos(_:)),
                  #selector(clearScreen(_:)),
-                 #selector(clearScrollback(_:)):
+                 #selector(clearScrollback(_:)),
+                 #selector(jumpPreviousCommandBlock(_:)),
+                 #selector(jumpNextCommandBlock(_:)),
+                 #selector(copyTargetedCommandOutput(_:)),
+                 #selector(toggleFoldTargetedCommandBlock(_:)),
+                 #selector(pinTargetedCommandOutput(_:)),
+                 #selector(sendTargetedFailureToAgent(_:)):
                 return false
             case #selector(copy(_:)):
                 return copyModeState?.pending == CopyModePendingKey.none && copyModeState?.selectionKind != nil
             default:
                 break
             }
+        }
+        switch menuItem.action {
+        case #selector(jumpPreviousCommandBlock(_:)),
+             #selector(jumpNextCommandBlock(_:)):
+            return !isDetached && !isOffline && (snapshotModes & TermMode.altScreen) == 0 && !commandBlocks.isEmpty
+        case #selector(copyTargetedCommandOutput(_:)),
+             #selector(pinTargetedCommandOutput(_:)):
+            return !isDetached && !isOffline && (snapshotModes & TermMode.altScreen) == 0
+                && targetedCommandBlock(preferFailure: false) != nil
+        case #selector(toggleFoldTargetedCommandBlock(_:)):
+            guard !isDetached, !isOffline, (snapshotModes & TermMode.altScreen) == 0,
+                  let block = targetedCommandBlock(preferFailure: false) else { return false }
+            let foldable = block.phase == .finished && (block.totalOutputLines > 0 || block.folded)
+            menuItem.title = block.folded ? "Unfold Command Block" : "Fold/Unfold Command Block"
+            return foldable
+        case #selector(sendTargetedFailureToAgent(_:)):
+            return !isDetached && !isOffline && (snapshotModes & TermMode.altScreen) == 0
+                && targetedCommandBlock(preferFailure: true) != nil
+        default:
+            break
         }
         if menuItem.action == #selector(explainLastCommand(_:)) {
             return SessionManager.shared.config.aiExplain

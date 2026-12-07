@@ -618,6 +618,19 @@ enum MainMenu {
                           name: "clear_scrollback"))
         menu.addItem(item("Explain Last Command", #selector(TerminalView.explainLastCommand(_:)), name: "explain"))
         menu.addItem(.separator())
+        menu.addItem(item("Jump to Previous Command Block", #selector(TerminalView.jumpPreviousCommandBlock(_:)),
+                          upArrow, [.command, .shift], name: "previous_command_block"))
+        menu.addItem(item("Jump to Next Command Block", #selector(TerminalView.jumpNextCommandBlock(_:)),
+                          downArrow, [.command, .shift], name: "next_command_block"))
+        menu.addItem(item("Copy Command Output", #selector(TerminalView.copyTargetedCommandOutput(_:)),
+                          "y", [.command, .shift], name: "copy_command_output"))
+        menu.addItem(item("Fold/Unfold Command Block", #selector(TerminalView.toggleFoldTargetedCommandBlock(_:)),
+                          "l", [.command, .shift], name: "toggle_fold_command_block"))
+        menu.addItem(item("Pin Command Output", #selector(TerminalView.pinTargetedCommandOutput(_:)),
+                          "y", [.command, .option], name: "pin_command_output"))
+        menu.addItem(item("Send Failure to Agent…", #selector(TerminalView.sendTargetedFailureToAgent(_:)),
+                          "e", [.command, .shift], name: "send_failure_to_agent"))
+        menu.addItem(.separator())
         menu.addItem(item("Find…", #selector(TerminalWindowController.showFind(_:)), "f", name: "find"))
         menu.addItem(item("Find Next", #selector(TerminalWindowController.findNext(_:)), "g", name: "find_next"))
         menu.addItem(item("Find Previous", #selector(TerminalWindowController.findPrevious(_:)), "g",

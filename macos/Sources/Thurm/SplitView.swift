@@ -54,6 +54,8 @@ final class TabContentView: NSView {
 
     private(set) var findBar: FindBar?
     private var noticeBadges: [NoticeBadge] = []
+    private(set) var pinnedOutputCards: [PinnedOutputCardModel] = []
+    private var pinnedOutputViews: [UUID: PinnedOutputCardView] = [:]
     var dragging: SplitDivider?
     var isInteractivelyResizing: Bool { dragging != nil || resizing != nil }
     /// Pane rectangles where a layout move (zoom, a pane opening or closing) started;
@@ -332,6 +334,9 @@ final class TabContentView: NSView {
             set(headers[id] ?? leaving[id]?.header, base + 3)
             set(cardParts[id]?.rim, base + 4)
         }
+        for (i, card) in pinnedOutputCards.enumerated() {
+            set(pinnedOutputViews[card.id], 25_000 + i)
+        }
         set(minimizedBar, 40_000)
         for chip in placedChips.values { set(chip, 40_001) }
         if let overlay = controller?.cursorEffectOverlayIfLoaded, overlay.superview === self {
@@ -392,6 +397,11 @@ final class TabContentView: NSView {
         if let bar = findBar, !bar.isHidden { occluding.append(bar.frame) }
         if !minimizedBar.isHidden { occluding.append(minimizedBar.frame) }
         for chip in placedChips.values where !chip.isHidden { occluding.append(chip.frame) }
+        for card in pinnedOutputCards {
+            if let view = pinnedOutputViews[card.id], !view.isHidden {
+                occluding.append(view.frame)
+            }
+        }
         let suppressed = CommandPalette.shared.isVisible || MenuTrackingMonitor.shared.isTracking
         let next = PaneHeaderHoverPolicy.hoveredPane(
             mode: mode,
@@ -423,6 +433,12 @@ final class TabContentView: NSView {
             return super.hitTest(point)
         }
         if placedChips.values.contains(where: { !$0.isHidden && $0.frame.contains(local) }) {
+            return super.hitTest(point)
+        }
+        if pinnedOutputCards.contains(where: { card in
+            guard let view = pinnedOutputViews[card.id], !view.isHidden else { return false }
+            return view.frame.contains(local)
+        }) {
             return super.hitTest(point)
         }
         if cardEdges(at: local) != nil || dividerAt(local) != nil {
@@ -574,6 +590,7 @@ final class TabContentView: NSView {
                                height: max(size.height, 34))
         }
         layoutBottomRight(in: full)
+        layoutPinnedOutputCards(in: full)
         updateBackdrop()
         if controller?.selectedTab.content === self {
             controller?.layoutCursorOverlay()
@@ -1349,6 +1366,88 @@ final class TabContentView: NSView {
         for view in views.values {
             view.detach()
         }
+        for cardView in pinnedOutputViews.values {
+            cardView.removeFromSuperview()
+        }
+        pinnedOutputViews.removeAll()
+        pinnedOutputCards.removeAll()
+    }
+
+    // MARK: Pinned command output cards
+
+    func pinnedOutputCardRect(_ model: PinnedOutputCardModel, in area: NSRect? = nil) -> CGRect {
+        FloatingGeometry.pinnedOutputRect(model.fractionRect, in: area ?? paneArea, minSize: PinnedOutputCardView.minSize)
+    }
+
+    func pinnedOutputViewForTesting(_ id: UUID) -> PinnedOutputCardView? {
+        pinnedOutputViews[id]
+    }
+
+    var pinnedOutputCardFrames: [CGRect] {
+        pinnedOutputCards.compactMap { card in
+            guard let view = pinnedOutputViews[card.id], !view.isHidden else { return nil }
+            return view.frame
+        }
+    }
+
+    @discardableResult
+    func addPinnedOutputCard(_ model: PinnedOutputCardModel) -> Bool {
+        if let idx = pinnedOutputCards.firstIndex(where: { $0.id == model.id }) {
+            pinnedOutputCards[idx] = model
+            pinnedOutputViews[model.id]?.update(model: model)
+            focusPinnedOutputCard(model.id)
+            return true
+        }
+        while pinnedOutputCards.count >= PinnedOutputCardModel.maxCardsPerTab {
+            let evicted = pinnedOutputCards.removeFirst()
+            pinnedOutputViews.removeValue(forKey: evicted.id)?.removeFromSuperview()
+        }
+        pinnedOutputCards.append(model)
+        let cardView = PinnedOutputCardView(model: model)
+        cardView.areaProvider = { [weak self] in self?.paneArea ?? .zero }
+        cardView.onFocus = { [weak self] id in self?.focusPinnedOutputCard(id) }
+        cardView.onCopy = { [weak self] m in
+            self?.views[m.sourcePane]?.showToast("Copied pinned output")
+                ?? self?.focusedView?.showToast("Copied pinned output")
+        }
+        cardView.onClose = { [weak self] id in self?.removePinnedOutputCard(id) }
+        cardView.onGeometryChange = { [weak self] id, fraction in
+            self?.updatePinnedOutputCardFrame(id, fractionRect: fraction)
+        }
+        pinnedOutputViews[model.id] = cardView
+        addSubview(cardView)
+        restack()
+        layoutPinnedOutputCards(in: paneArea)
+        window?.invalidateCursorRects(for: self)
+        return true
+    }
+
+    func removePinnedOutputCard(_ id: UUID) {
+        pinnedOutputCards.removeAll { $0.id == id }
+        pinnedOutputViews.removeValue(forKey: id)?.removeFromSuperview()
+        window?.invalidateCursorRects(for: self)
+    }
+
+    func focusPinnedOutputCard(_ id: UUID) {
+        guard let idx = pinnedOutputCards.firstIndex(where: { $0.id == id }) else { return }
+        if idx != pinnedOutputCards.count - 1 {
+            let card = pinnedOutputCards.remove(at: idx)
+            pinnedOutputCards.append(card)
+            restack()
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+
+    func updatePinnedOutputCardFrame(_ id: UUID, fractionRect: CGRect) {
+        guard let idx = pinnedOutputCards.firstIndex(where: { $0.id == id }) else { return }
+        pinnedOutputCards[idx].fractionRect = fractionRect
+    }
+
+    private func layoutPinnedOutputCards(in area: NSRect) {
+        for card in pinnedOutputCards {
+            guard let view = pinnedOutputViews[card.id] else { continue }
+            view.frame = pinnedOutputCardRect(card, in: area)
+        }
     }
 
     // MARK: Find bar
@@ -1414,6 +1513,7 @@ final class TabContentView: NSView {
         minimizedBar.refresh()
         placedChips.values.forEach { $0.refresh() }
         findBar?.applyTheme()
+        pinnedOutputViews.values.forEach { $0.applyTheme() }
         views.values.forEach {
             $0.needsRender = true
             if $0.isInCopyMode { $0.updateCopyModeOverlay() }
