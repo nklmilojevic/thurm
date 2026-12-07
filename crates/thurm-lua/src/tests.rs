@@ -2679,3 +2679,1054 @@ fn lua_browser_api_validates_suspends_and_passes_invocation() {
         .unwrap();
     assert_eq!(wait_call["invocation"], 77);
 }
+
+#[test]
+fn lua_todo_api_validates_parses_markdown_and_sends_wire_payloads() {
+    struct TodoHost {
+        calls: Mutex<Vec<(String, Value)>>,
+    }
+
+    impl Host for TodoHost {
+        fn call(&self, _instance: u64, method: &str, params: Value) -> Result<Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), params.clone()));
+            assert_eq!(method, "request");
+            let req = &params["request"];
+            if *req == json!("FocusHistory") {
+                return Ok(json!({ "FocusHistory": [{ "pane": 9, "focused": true }] }));
+            }
+            if *req == json!("TodoListAll") {
+                return Ok(json!({
+                    "TodoLists": [{
+                        "list": { "pane": 9 },
+                        "groups": [],
+                        "next_id": 1,
+                        "rev": 1,
+                        "updated_at_ms": 10
+                    }]
+                }));
+            }
+            if let Some(get) = req.get("TodoGet") {
+                if get["list"] == json!({ "named": "empty" }) {
+                    return Ok(json!({ "TodoList": null }));
+                }
+                return Ok(json!({
+                    "TodoList": {
+                        "list": get["list"],
+                        "groups": [{
+                            "title": "Core",
+                            "progress": null,
+                            "items": [{ "id": 1, "text": "Task 1", "status": "active" }]
+                        }],
+                        "next_id": 2,
+                        "rev": 3,
+                        "updated_at_ms": 100
+                    }
+                }));
+            }
+            if let Some(set) = req.get("TodoSet") {
+                let empty = set["groups"].as_array().is_some_and(Vec::is_empty);
+                if empty {
+                    return Ok(json!({ "TodoList": null }));
+                }
+                return Ok(json!({
+                    "TodoList": {
+                        "list": set["list"],
+                        "groups": set["groups"],
+                        "next_id": 5,
+                        "rev": 4,
+                        "updated_at_ms": 200
+                    }
+                }));
+            }
+            if let Some(mut_req) = req.get("TodoMutate") {
+                return Ok(json!({
+                    "TodoMutated": {
+                        "list": {
+                            "list": mut_req["list"],
+                            "groups": [],
+                            "next_id": 4,
+                            "rev": 5,
+                            "updated_at_ms": 300
+                        },
+                        "added_id": if mut_req["op"].get("add_item").is_some() { json!(3) } else { Value::Null }
+                    }
+                }));
+            }
+            if req.get("TodoClear").is_some() {
+                return Ok(json!("Ok"));
+            }
+            Err(format!("unexpected request {req}"))
+        }
+
+        fn report(&self, _instance: u64, error: &str) {
+            panic!("unexpected plugin error: {error}");
+        }
+    }
+
+    let host = Arc::new(TodoHost {
+        calls: Mutex::new(Vec::new()),
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+    let done = rt.load(Spec {
+        instance: 92,
+        name: "todo-test".into(),
+        source: r##"
+            -- Validation failures must error before sending RPCs.
+            assert(not pcall(thurm.todo.get, -1))
+            assert(not pcall(thurm.todo.get, 1.5))
+            assert(not pcall(thurm.todo.get, ""))
+            assert(not pcall(thurm.todo.get, "  padded  "))
+            assert(not pcall(thurm.todo.get, "bad/name"))
+            assert(not pcall(thurm.todo.get, string.rep("a", 129)))
+            assert(not pcall(thurm.todo.get, {}))
+            assert(not pcall(thurm.todo.get, { pane = 1, named = "x" }))
+            assert(not pcall(thurm.todo.set, 1, 123))
+            assert(not pcall(thurm.todo.set, 1, { groups = { { items = { { text = "   " } } } } }))
+            assert(not pcall(thurm.todo.set, 1, { groups = { { items = { { text = "x", status = "bogus" } } } } }))
+            assert(not pcall(thurm.todo.set, 1, { groups = { { progress = 1.5, items = {} } } }))
+            assert(not pcall(thurm.todo.add_item, 1, "  "))
+            assert(not pcall(thurm.todo.set_status, 1, 1, "bogus"))
+            assert(not pcall(thurm.todo.set_status, 1, {}, "pending"))
+            assert(not pcall(thurm.todo.toggle, 1, 0))
+            assert(not pcall(thurm.todo.edit, 1, 1, " "))
+            assert(not pcall(thurm.todo.remove, 1, {}))
+            assert(not pcall(thurm.todo.set_group_progress, 1, "Core", 1.2))
+            assert(not pcall(thurm.todo.set_group_progress, 1, "Core", 0/0))
+
+            local all = thurm.todo.list_all()
+            assert(#all == 1 and all[1].list.pane == 9)
+
+            local g1 = thurm.todo.get(7)
+            assert(g1.groups[1].items[1].status == "active")
+            assert(thurm.todo.get("empty") == nil)
+            assert(thurm.todo.get({ named = "sprint" }).list.named == "sprint")
+            assert(thurm.todo.get({ pane = 8 }).list.pane == 8)
+
+            local md_set = thurm.todo.set(7, "# Phase 1\n- [x] Done {#10}\n- [~] Doing\n- [ ] Later\n")
+            assert(md_set.groups[1].title == "Phase 1")
+            assert(md_set.groups[1].items[1].status == "done" and md_set.groups[1].items[1].id == 10)
+            assert(md_set.groups[1].items[2].status == "active")
+            assert(md_set.groups[1].items[3].status == "pending")
+
+            -- Empty markdown clears via empty groups array.
+            assert(thurm.todo.set(7, "") == nil)
+
+            local struct_set = thurm.todo.set("sprint", {
+                title = "Fallback Title",
+                groups = { { progress = 0.5, items = { { text = "Item A", status = "active" } } } },
+            })
+            assert(struct_set.groups[1].title == "Fallback Title")
+
+            assert(thurm.todo.add_group(7, "Ship").list.rev == 5)
+            local added = thurm.todo.add_item(7, "Write tests", "Ship")
+            assert(added.added_id == 3)
+            thurm.todo.add_item(7, "Verify CI", { group = "Ship" })
+            thurm.todo.set_status(7, 3, "active")
+            thurm.todo.set_status(7, { 3, 4 }, "done")
+            thurm.todo.toggle(7, 3)
+            thurm.todo.next(7)
+            thurm.todo.edit(7, 3, "Updated text")
+            thurm.todo.remove(7, 3)
+            thurm.todo.remove(7, { 4, 5 })
+            thurm.todo.set_group_progress(7, "Ship", 0.75)
+            thurm.todo.set_group_progress(7, 1, nil)
+            thurm.todo.rename_group(7, "Ship", "Release")
+            thurm.todo.remove_group(7, "Release")
+            thurm.todo.clear(7)
+        "##
+        .into(),
+        file: "todo.lua".into(),
+        dir: None,
+        modules: Default::default(),
+        settings: json!({}),
+        args: Vec::new(),
+        pane: None,
+        log: None,
+        script: true,
+    });
+    assert_eq!(
+        done.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Ok(Value::Null)
+    );
+
+    let reqs: Vec<Value> = host
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|(_, p)| p["request"].clone())
+        .collect();
+    assert_eq!(reqs[0], json!("TodoListAll"));
+    assert_eq!(reqs[1], json!({ "TodoGet": { "list": { "pane": 7 } } }));
+    assert_eq!(reqs[2], json!({ "TodoGet": { "list": { "named": "empty" } } }));
+    assert_eq!(reqs[3], json!({ "TodoGet": { "list": { "named": "sprint" } } }));
+    assert_eq!(reqs[4], json!({ "TodoGet": { "list": { "pane": 8 } } }));
+    assert_eq!(
+        reqs[6],
+        json!({ "TodoSet": { "list": { "pane": 7 }, "groups": [] } })
+    );
+    assert_eq!(
+        reqs[8],
+        json!({ "TodoMutate": { "list": { "pane": 7 }, "op": { "add_group": { "title": "Ship" } } } })
+    );
+    assert_eq!(
+        reqs[9],
+        json!({ "TodoMutate": { "list": { "pane": 7 }, "op": { "add_item": { "group": "Ship", "text": "Write tests" } } } })
+    );
+    assert_eq!(
+        reqs[10],
+        json!({ "TodoMutate": { "list": { "pane": 7 }, "op": { "add_item": { "group": "Ship", "text": "Verify CI" } } } })
+    );
+    assert_eq!(
+        reqs[11],
+        json!({ "TodoMutate": { "list": { "pane": 7 }, "op": { "set_status": { "ids": [3], "status": "active" } } } })
+    );
+    assert_eq!(
+        reqs[12],
+        json!({ "TodoMutate": { "list": { "pane": 7 }, "op": { "set_status": { "ids": [3, 4], "status": "done" } } } })
+    );
+    assert_eq!(
+        reqs[13],
+        json!({ "TodoMutate": { "list": { "pane": 7 }, "op": { "toggle_item": { "id": 3 } } } })
+    );
+    assert_eq!(
+        reqs[14],
+        json!({ "TodoMutate": { "list": { "pane": 7 }, "op": "next" } })
+    );
+    assert_eq!(
+        reqs[15],
+        json!({ "TodoMutate": { "list": { "pane": 7 }, "op": { "edit_item": { "id": 3, "text": "Updated text" } } } })
+    );
+    assert_eq!(
+        reqs[16],
+        json!({ "TodoMutate": { "list": { "pane": 7 }, "op": { "remove_items": { "ids": [3] } } } })
+    );
+    assert_eq!(
+        reqs[17],
+        json!({ "TodoMutate": { "list": { "pane": 7 }, "op": { "remove_items": { "ids": [4, 5] } } } })
+    );
+    assert_eq!(
+        reqs[18],
+        json!({ "TodoMutate": { "list": { "pane": 7 }, "op": { "set_group_progress": { "group": "Ship", "progress": 0.75 } } } })
+    );
+    assert_eq!(
+        reqs[19],
+        json!({ "TodoMutate": { "list": { "pane": 7 }, "op": { "set_group_progress": { "group": "1" } } } })
+    );
+    assert_eq!(
+        reqs[20],
+        json!({ "TodoMutate": { "list": { "pane": 7 }, "op": { "rename_group": { "group": "Ship", "title": "Release" } } } })
+    );
+    assert_eq!(
+        reqs[21],
+        json!({ "TodoMutate": { "list": { "pane": 7 }, "op": { "remove_group": { "group": "Release" } } } })
+    );
+    assert_eq!(
+        reqs[22],
+        json!({ "TodoClear": { "list": { "pane": 7 } } })
+    );
+}
+
+#[test]
+fn lua_close_undoable_and_undo_close_validate_and_send_wire_payloads() {
+    struct UndoHost {
+        calls: Mutex<Vec<Value>>,
+    }
+
+    impl Host for UndoHost {
+        fn call(&self, _instance: u64, method: &str, params: Value) -> Result<Value, String> {
+            assert_eq!(method, "request");
+            let req = params["request"].clone();
+            self.calls.lock().unwrap().push(req.clone());
+            if req == json!("UndoClose") {
+                return Ok(json!({
+                    "UndoRestored": {
+                        "panes": [
+                            { "id": 10, "title": "zsh", "alive": true },
+                            { "id": 11, "title": "vim", "alive": true }
+                        ]
+                    }
+                }));
+            }
+            Ok(json!("Ok"))
+        }
+
+        fn report(&self, _instance: u64, error: &str) {
+            panic!("unexpected plugin error: {error}");
+        }
+    }
+
+    let host = Arc::new(UndoHost {
+        calls: Mutex::new(Vec::new()),
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+    let done = rt.load(Spec {
+        instance: 93,
+        name: "undo-test".into(),
+        source: r#"
+            assert(not pcall(thurm.close, -1))
+            assert(not pcall(thurm.close, 1, { undoable_for_secs = 601 }))
+            assert(not pcall(thurm.close, 1, { undoable_for_secs = -1 }))
+            assert(not pcall(thurm.close_many, {}))
+            assert(not pcall(thurm.close_many, { 1, 1 }))
+            local too_many = {}
+            for i = 1, 33 do too_many[i] = i end
+            assert(not pcall(thurm.close_many, too_many, { undoable_for_secs = 10 }))
+
+            thurm.close(4)
+            thurm.close(5, { undoable_for_secs = 30 })
+            thurm.close_many({ 6, 7 })
+            thurm.close_many({ 8, 9 }, { undoable_for_secs = 120 })
+            local restored = thurm.undo_close()
+            assert(#restored == 2 and restored[1].id == 10 and restored[2].id == 11)
+        "#
+        .into(),
+        file: "undo.lua".into(),
+        dir: None,
+        modules: Default::default(),
+        settings: json!({}),
+        args: Vec::new(),
+        pane: None,
+        log: None,
+        script: true,
+    });
+    assert_eq!(
+        done.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Ok(Value::Null)
+    );
+    let calls = host.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![
+            json!({ "ClosePane": { "pane": 4 } }),
+            json!({ "ClosePaneUndoable": { "pane": 5, "undoable_for_secs": 30 } }),
+            json!({ "ClosePane": { "pane": 6 } }),
+            json!({ "ClosePane": { "pane": 7 } }),
+            json!({ "ClosePanesUndoable": { "panes": [8, 9], "undoable_for_secs": 120 } }),
+            json!("UndoClose"),
+        ]
+    );
+}
+
+#[test]
+fn lua_agent_and_git_status_validate_and_send_wire_payloads() {
+    struct AgentHost {
+        calls: Mutex<Vec<Value>>,
+    }
+
+    impl Host for AgentHost {
+        fn call(&self, _instance: u64, method: &str, params: Value) -> Result<Value, String> {
+            assert_eq!(method, "request");
+            let req = params["request"].clone();
+            self.calls.lock().unwrap().push(req.clone());
+            if req == json!("FocusHistory") {
+                return Ok(json!({ "FocusHistory": [{ "pane": 12, "focused": true }] }));
+            }
+            if let Some(p) = req.get("AgentPrompt") {
+                return Ok(json!({
+                    "AgentPrompt": if p["wait"] == json!(true) { "Completed" } else { "Submitted" }
+                }));
+            }
+            if let Some(e) = req.get("AgentExplain") {
+                return Ok(json!({
+                    "AgentExplanation": {
+                        "pane": e["pane"],
+                        "state": { "name": "Claude Code", "kind": "claude", "status": "Working" },
+                        "source": "hooks",
+                        "rules": ["hook:session-start"],
+                        "screen_tail": "> working",
+                        "idle_ms": 120,
+                        "idle_after_ms": 5000
+                    }
+                }));
+            }
+            if let Some(p) = req.get("AgentStreamPageV2") {
+                return Ok(json!({
+                    "AgentStreamV2": {
+                        "pane": p["pane"],
+                        "supported": true,
+                        "agent_kind": "claude",
+                        "items": [{ "seq": 5, "kind": { "Assistant": { "text": "ok" } }, "attachments": [] }],
+                        "has_more": false,
+                        "total_items": 5
+                    }
+                }));
+            }
+            if let Some(info) = req.get("PaneInfo") {
+                let git = if info["pane"] == json!(12) {
+                    json!({ "root": "/repo", "branch": "feat/test", "added": 4, "removed": 1 })
+                } else {
+                    Value::Null
+                };
+                return Ok(json!({
+                    "PaneInfo": { "id": info["pane"], "title": "sh", "alive": true, "git": git }
+                }));
+            }
+            if req.get("GetPendingPrompt").is_some() {
+                return Ok(json!({
+                    "PendingPrompt": { "pane": 12, "prompt": 9, "title": "Claude", "body": "Run?" }
+                }));
+            }
+            if req.get("AnswerPermissionWith").is_some() || req.get("InterruptAgent").is_some() {
+                return Ok(json!("Ok"));
+            }
+            Err(format!("unexpected request {req}"))
+        }
+
+        fn report(&self, _instance: u64, error: &str) {
+            panic!("unexpected plugin error: {error}");
+        }
+    }
+
+    let host = Arc::new(AgentHost {
+        calls: Mutex::new(Vec::new()),
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+    let done = rt.load(Spec {
+        instance: 94,
+        name: "agent-test".into(),
+        source: r#"
+            assert(not pcall(thurm.agent.prompt, 12, "   "))
+            assert(not pcall(thurm.agent.prompt, 12, "bad\x1b"))
+            assert(not pcall(thurm.agent.prompt, 12, "hi", { timeout = 1, timeout_ms = 1000 }))
+            assert(not pcall(thurm.agent.prompt, 12, "hi", { timeout_ms = 0 }))
+            assert(not pcall(thurm.agent.prompt, 12, "hi", { timeout_ms = 86400001 }))
+            assert(not pcall(thurm.agent.page, 12, { limit = 0 }))
+
+            -- Default wait = false, timeout_ms = 30000
+            assert(thurm.agent.prompt("check tests") == "Submitted")
+            assert(thurm.agent.prompt(12, "run\tline1\nline2", { wait = true, timeout = 12.5 }) == "Completed")
+            assert(thurm.agent.prompt({ pane = 14, text = "quick", wait = false, timeout_ms = 5000 }) == "Submitted")
+
+            local exp = thurm.agent.explain()
+            assert(exp.pane == 12 and exp.source == "hooks" and exp.state.status == "Working")
+
+            local pg = thurm.agent.page(12, { before_seq = 10, limit = 20 })
+            assert(pg.supported and pg.total_items == 5)
+            local hist = thurm.agent.history({ pane = 12, limit = 5 })
+            assert(hist.items[1].seq == 5)
+
+            assert(thurm.agent.pending().prompt == 9)
+            assert(thurm.agent.answer(12, "allow_once", { prompt = 9 }) == true)
+            assert(thurm.agent.interrupt(12) == true)
+
+            local gs = thurm.git.status()
+            assert(gs.branch == "feat/test" and gs.added == 4 and gs.removed == 1)
+            assert(thurm.git.status(99) == nil)
+        "#
+        .into(),
+        file: "agent.lua".into(),
+        dir: None,
+        modules: Default::default(),
+        settings: json!({}),
+        args: Vec::new(),
+        pane: None,
+        log: None,
+        script: true,
+    });
+    assert_eq!(
+        done.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Ok(Value::Null)
+    );
+    let calls = host.calls.lock().unwrap().clone();
+    assert_eq!(
+        calls,
+        vec![
+            json!("FocusHistory"),
+            json!({ "AgentPrompt": { "pane": 12, "text": "check tests", "wait": false, "timeout_ms": 30000 } }),
+            json!({ "AgentPrompt": { "pane": 12, "text": "run\tline1\nline2", "wait": true, "timeout_ms": 12500 } }),
+            json!({ "AgentPrompt": { "pane": 14, "text": "quick", "wait": false, "timeout_ms": 5000 } }),
+            json!("FocusHistory"),
+            json!({ "AgentExplain": { "pane": 12 } }),
+            json!({ "AgentStreamPageV2": { "pane": 12, "before_seq": 10, "limit": 20 } }),
+            json!({ "AgentStreamPageV2": { "pane": 12, "limit": 5 } }),
+            json!("FocusHistory"),
+            json!({ "GetPendingPrompt": { "pane": 12 } }),
+            json!({ "AnswerPermissionWith": { "pane": 12, "prompt": 9, "action": "AllowOnce" } }),
+            json!({ "InterruptAgent": { "pane": 12 } }),
+            json!("FocusHistory"),
+            json!({ "PaneInfo": { "pane": 12 } }),
+            json!({ "PaneInfo": { "pane": 99 } }),
+        ]
+    );
+}
+
+#[test]
+fn lua_ui_badges_panels_callbacks_eviction_and_widgets() {
+    struct WidgetHost {
+        calls: Mutex<Vec<(String, Value)>>,
+        events: Sender<(String, Value)>,
+    }
+
+    impl Host for WidgetHost {
+        fn call(&self, _instance: u64, method: &str, params: Value) -> Result<Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), params.clone()));
+            let _ = self.events.send((method.to_owned(), params.clone()));
+            match method {
+                "ui.badge.set" => Ok(json!({ "seq": 1 })),
+                "ui.badge.clear" => Ok(json!({ "removed": 1 })),
+                "ui.panel.set" => {
+                    if params["title"] == json!("V2-fail") {
+                        return Err("widget update rate limit exceeded".into());
+                    }
+                    Ok(json!({ "seq": 2 }))
+                }
+                "ui.panel.clear" => Ok(json!({ "removed": 1 })),
+                "ui.widgets.list" => Ok(json!({
+                    "badges": [{ "plugin": "plugin:w", "id": "b1", "text": "ok" }],
+                    "panels": [],
+                    "seq": 2
+                })),
+                "exec" => Ok(json!({ "ok": true, "stdout": "done" })),
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn report(&self, _instance: u64, error: &str) {
+            let _ = self
+                .events
+                .send(("report".into(), Value::String(error.to_owned())));
+        }
+    }
+
+    let (tx, rx) = unbounded();
+    let host = Arc::new(WidgetHost {
+        calls: Mutex::new(Vec::new()),
+        events: tx,
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+
+    let done = rt.load(Spec {
+        instance: 95,
+        name: "widget-plugin".into(),
+        source: r#"
+            assert(not pcall(thurm.ui.badge.set, { id = "", text = "bad" }))
+            assert(not pcall(thurm.ui.badge.set, { id = "b", text = "bad", tone = "magenta" }))
+            assert(not pcall(thurm.ui.badge.set, { id = "b", text = "bad", target = "footer" }))
+            assert(not pcall(thurm.ui.panel.set, {
+                id = "p",
+                title = "Dup",
+                nodes = {
+                    { kind = "button", id = "dup", label = "A" },
+                    { kind = "button", id = "dup", label = "B" },
+                }
+            }))
+            assert(not pcall(thurm.ui.panel.set, {
+                id = "p",
+                title = "Conflict",
+                nodes = {
+                    { kind = "button", id = "b", label = "A", action = "x.y", on_click = function() end },
+                }
+            }))
+
+            thurm.ui.badge({
+                id = "b1",
+                pane = 4,
+                text = "main (+2)",
+                icon = "git-branch",
+                tone = "accent",
+                tooltip = "2 changes",
+                target = "both",
+                order = 5,
+            })
+
+            thurm.ui.panel({
+                id = "pulse",
+                pane = 4,
+                title = "Pulse",
+                icon = "waveform.path.ecg",
+                order = 1,
+                nodes = {
+                    {
+                        kind = "section",
+                        title = "Controls",
+                        children = {
+                            { kind = "list", title = "Empty", items = {} },
+                            {
+                                kind = "row",
+                                children = {
+                                    {
+                                        kind = "button",
+                                        id = "run-btn",
+                                        label = "Run",
+                                        style = "primary",
+                                        on_click = function(ev)
+                                            -- Yielding call inside on_click coroutine must work!
+                                            local r = thurm.exec({ "echo", "hi" })
+                                            thurm.log("clicked", ev.panel_id, ev.button_id, ev.pane, r.stdout)
+                                        end
+                                    },
+                                    {
+                                        kind = "button",
+                                        id = "err-btn",
+                                        label = "Boom",
+                                        on_click = function()
+                                            error("boom!")
+                                        end
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+
+            -- Global panel with fallback when ev.pane is set.
+            thurm.ui.panel({
+                id = "global",
+                title = "Global",
+                nodes = {
+                    {
+                        kind = "button",
+                        id = "ping",
+                        label = "Ping",
+                        on_click = function(ev)
+                            thurm.log("global-click", tostring(ev.pane))
+                        end
+                    }
+                }
+            })
+
+            local snap = thurm.ui.widgets(4)
+            assert(#snap.badges == 1 and snap.badges[1].id == "b1")
+        "#
+        .into(),
+        file: "widgets.lua".into(),
+        dir: None,
+        modules: Default::default(),
+        settings: json!({}),
+        args: Vec::new(),
+        pane: None,
+        log: None,
+        script: false,
+    });
+    assert_eq!(
+        done.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Ok(Value::Null)
+    );
+
+    // Verify wire JSON stripped on_click and encoded empty items as [].
+    {
+        let calls = host.calls.lock().unwrap();
+        let panel_call = calls
+            .iter()
+            .find(|(m, p)| m == "ui.panel.set" && p["id"] == "pulse")
+            .map(|(_, p)| p.clone())
+            .unwrap();
+        let children = panel_call["nodes"][0]["children"].as_array().unwrap();
+        assert_eq!(children[0]["items"], json!([]));
+        let run_btn = &children[1]["children"][0];
+        assert_eq!(run_btn["id"], "run-btn");
+        assert!(run_btn.get("on_click").is_none());
+    }
+
+    // Trigger on_click for pane-scoped button and global fallback button.
+    rt.notice(
+        95,
+        notice::UI_PANEL_ACTION,
+        json!({ "plugin": "plugin:widget-plugin", "panel_id": "pulse", "button_id": "run-btn", "pane": 4, "source": "Thurm.app" }),
+    );
+    rt.notice(
+        95,
+        notice::UI_PANEL_ACTION,
+        json!({ "plugin": "plugin:widget-plugin", "panel_id": "global", "button_id": "ping", "pane": 7, "source": "Thurm.app" }),
+    );
+    rt.notice(
+        95,
+        notice::UI_PANEL_ACTION,
+        json!({ "plugin": "plugin:widget-plugin", "panel_id": "pulse", "button_id": "err-btn", "pane": 4, "source": "Thurm.app" }),
+    );
+
+    let mut logs = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while logs.len() < 3 && Instant::now() < deadline {
+        if let Ok((m, p)) = rx.recv_timeout(Duration::from_millis(250))
+            && m == "log"
+        {
+            logs.push((
+                p["level"].as_str().unwrap().to_owned(),
+                p["message"].as_str().unwrap().to_owned(),
+            ));
+        }
+    }
+    assert!(
+        logs.contains(&("info".into(), "clicked pulse run-btn 4 done".into())),
+        "{logs:?}"
+    );
+    assert!(
+        logs.contains(&("info".into(), "global-click 7".into())),
+        "{logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .any(|(lvl, msg)| lvl == "error" && msg.contains("pulse/err-btn") && msg.contains("boom!")),
+        "{logs:?}"
+    );
+
+    // Now test atomic rollback on failed ui.panel.set, followed by callback eviction on update and clear.
+    let update_res = rt
+        .load(Spec {
+            instance: 96,
+            name: "evict-test".into(),
+            source: r#"
+                thurm.ui.panel({
+                    id = "p",
+                    pane = 2,
+                    title = "V1",
+                    nodes = {
+                        { kind = "button", id = "old", label = "Old", on_click = function() thurm.log("old-v1") end },
+                    }
+                })
+                -- V2 fails on host -> old callback must stay alive!
+                local ok = pcall(thurm.ui.panel.set, {
+                    id = "p",
+                    pane = 2,
+                    title = "V2-fail",
+                    nodes = {
+                        { kind = "button", id = "new", label = "New", on_click = function() thurm.log("new-v2") end },
+                    }
+                })
+                assert(not ok)
+            "#
+            .into(),
+            file: "evict.lua".into(),
+            dir: None,
+            modules: Default::default(),
+            settings: json!({}),
+            args: Vec::new(),
+            pane: None,
+            log: None,
+            script: false,
+        })
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap();
+    assert_eq!(update_res, Ok(Value::Null));
+
+    // Old callback still works after failed V2 update.
+    rt.notice(
+        96,
+        notice::UI_PANEL_ACTION,
+        json!({ "plugin": "plugin:evict-test", "panel_id": "p", "button_id": "old", "pane": 2, "source": "Thurm.app" }),
+    );
+    let mut saw_old = false;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok((m, p)) = rx.recv_timeout(Duration::from_millis(100))
+            && m == "log"
+            && p["message"] == "old-v1"
+        {
+            saw_old = true;
+            break;
+        }
+    }
+    assert!(saw_old, "old callback must remain active when ui.panel.set fails");
+
+    // Register an action on instance 95 to update/clear its panels and verify eviction.
+    // Use a dedicated plugin 97 for clean eviction assertions.
+    let done97 = rt.load(Spec {
+        instance: 97,
+        name: "evict2".into(),
+        source: r#"
+            thurm.ui.panel({
+                id = "p",
+                pane = 1,
+                title = "V1",
+                nodes = {
+                    { kind = "button", id = "b1", label = "B1", on_click = function() thurm.log("b1-v1") end },
+                }
+            })
+            thurm.action{
+                name = "evict2.update",
+                run = function()
+                    thurm.ui.panel({
+                        id = "p",
+                        pane = 1,
+                        title = "V2",
+                        nodes = {
+                            { kind = "button", id = "b2", label = "B2", on_click = function() thurm.log("b2-v2") end },
+                        }
+                    })
+                end
+            }
+            thurm.action{
+                name = "evict2.clear",
+                run = function()
+                    thurm.ui.panel.clear("p", 1)
+                    thurm.ui.badge.clear_all()
+                end
+            }
+            thurm.action{
+                name = "evict2.clear_all",
+                run = function()
+                    thurm.ui.panel.clear_all()
+                end
+            }
+        "#
+        .into(),
+        file: "evict2.lua".into(),
+        dir: None,
+        modules: Default::default(),
+        settings: json!({}),
+        args: Vec::new(),
+        pane: None,
+        log: None,
+        script: false,
+    });
+    assert_eq!(
+        done97.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Ok(Value::Null)
+    );
+
+    // Update panel p -> b1 is evicted, b2 works.
+    rt.notice(
+        97,
+        notice::ACTION_INVOKE,
+        json!({ "id": 1, "name": "evict2.update", "ctx": {} }),
+    );
+    next_for(&rx, "actions.result");
+    rt.notice(
+        97,
+        notice::UI_PANEL_ACTION,
+        json!({ "plugin": "plugin:evict2", "panel_id": "p", "button_id": "b1", "pane": 1, "source": "Thurm.app" }),
+    );
+    rt.notice(
+        97,
+        notice::UI_PANEL_ACTION,
+        json!({ "plugin": "plugin:evict2", "panel_id": "p", "button_id": "b2", "pane": 1, "source": "Thurm.app" }),
+    );
+    let mut b2_logs = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < deadline {
+        if let Ok((m, p)) = rx.recv_timeout(Duration::from_millis(100))
+            && m == "log"
+        {
+            b2_logs.push(p["message"].as_str().unwrap().to_owned());
+            if b2_logs.contains(&"b2-v2".to_owned()) {
+                break;
+            }
+        }
+    }
+    assert_eq!(b2_logs, vec!["b2-v2"]);
+
+    // Clear panel p -> b2 is evicted too.
+    rt.notice(
+        97,
+        notice::ACTION_INVOKE,
+        json!({ "id": 2, "name": "evict2.clear", "ctx": {} }),
+    );
+    next_for(&rx, "actions.result");
+    rt.notice(
+        97,
+        notice::UI_PANEL_ACTION,
+        json!({ "plugin": "plugin:evict2", "panel_id": "p", "button_id": "b2", "pane": 1, "source": "Thurm.app" }),
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    let late_logs: Vec<_> = rx
+        .try_iter()
+        .filter(|(m, _)| m == "log")
+        .collect();
+    assert!(late_logs.is_empty(), "cleared panel callback must not fire: {late_logs:?}");
+}
+
+fn next_for(rx: &Receiver<(String, Value)>, method: &str) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        let (m, p) = rx.recv_timeout(left).unwrap_or_else(|_| panic!("no {method}"));
+        if m == method {
+            return p;
+        }
+    }
+}
+
+#[test]
+fn workspace_pulse_example_plugin_exercises_widgets_todos_agent_git_and_undo() {
+    use thurm_proto::ext::{BadgeSpec, PanelSpec, validate_badge_spec, validate_panel_spec};
+
+    struct PulseHost {
+        calls: Mutex<Vec<(String, Value)>>,
+        events: Sender<(String, Value)>,
+    }
+
+    impl Host for PulseHost {
+        fn call(&self, _instance: u64, method: &str, params: Value) -> Result<Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), params.clone()));
+            let _ = self.events.send((method.to_owned(), params.clone()));
+            match method {
+                "request" => {
+                    let req = &params["request"];
+                    if *req == json!("FocusHistory") {
+                        return Ok(json!({ "FocusHistory": [{ "pane": 4, "focused": true }] }));
+                    }
+                    if let Some(info) = req.get("PaneInfo") {
+                        return Ok(json!({
+                            "PaneInfo": {
+                                "id": info["pane"],
+                                "title": "Claude",
+                                "alive": true,
+                                "git": {
+                                    "root": "/tmp/workspace",
+                                    "branch": "main",
+                                    "added": 3,
+                                    "removed": 1
+                                }
+                            }
+                        }));
+                    }
+                    if req.get("GitCommits").is_some() {
+                        return Ok(json!({
+                            "GitCommits": [{
+                                "oid": "0123456789abcdef0123456789abcdef01234567",
+                                "short_oid": "0123456",
+                                "summary": "feat: pulse check",
+                                "author": "Builder",
+                                "timestamp": 1_700_000_000u64
+                            }]
+                        }));
+                    }
+                    if let Some(get) = req.get("TodoGet") {
+                        return Ok(json!({
+                            "TodoList": {
+                                "list": get["list"],
+                                "groups": [{
+                                    "title": "Pulse",
+                                    "items": [
+                                        { "id": 1, "text": "Check tests", "status": "done" },
+                                        { "id": 2, "text": "Review diff", "status": "active" }
+                                    ]
+                                }],
+                                "next_id": 3,
+                                "rev": 1,
+                                "updated_at_ms": 100
+                            }
+                        }));
+                    }
+                    if let Some(mut_req) = req.get("TodoMutate") {
+                        return Ok(json!({
+                            "TodoMutated": {
+                                "list": mut_req["list"],
+                                "added_id": 3
+                            }
+                        }));
+                    }
+                    if let Some(exp) = req.get("AgentExplain") {
+                        return Ok(json!({
+                            "AgentExplanation": {
+                                "pane": exp["pane"],
+                                "state": { "name": "Claude Code", "kind": "claude", "status": "Working" },
+                                "source": "hooks",
+                                "rules": [],
+                                "screen_tail": "",
+                                "idle_ms": 50,
+                                "idle_after_ms": 5000
+                            }
+                        }));
+                    }
+                    if req.get("ClosePaneUndoable").is_some() || req.get("ClosePane").is_some() {
+                        return Ok(json!("Ok"));
+                    }
+                    if *req == json!("UndoClose") {
+                        return Ok(json!({
+                            "UndoRestored": {
+                                "panes": [{ "id": 44, "title": "sh", "alive": true }]
+                            }
+                        }));
+                    }
+                    Ok(Value::Null)
+                }
+                "panes.open" => Ok(json!({ "pane": 44, "shown": false })),
+                "ui.badge.set" => Ok(json!({ "seq": 1 })),
+                "ui.badge.clear" => Ok(json!({ "removed": 1 })),
+                "ui.panel.set" => Ok(json!({ "seq": 2 })),
+                "ui.panel.clear" => Ok(json!({ "removed": 1 })),
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn report(&self, _instance: u64, error: &str) {
+            panic!("workspace-pulse reported error: {error}");
+        }
+    }
+
+    let (tx, rx) = unbounded();
+    let host = Arc::new(PulseHost {
+        calls: Mutex::new(Vec::new()),
+        events: tx,
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+    let mut s = spec(
+        50,
+        include_str!("../../../examples/plugins/workspace-pulse/init.lua"),
+        false,
+    );
+    s.pane = None;
+    s.settings = json!({ "refresh_seconds": 60.0 });
+    let done = rt.load(s);
+    assert_eq!(
+        done.recv_timeout(Duration::from_secs(10)).unwrap(),
+        Ok(Value::Null)
+    );
+
+    // Initial load refreshes focused pane 4 -> badge + panel set.
+    let badge = next_for(&rx, "ui.badge.set");
+    let badge_spec: BadgeSpec = serde_json::from_value(badge.clone()).unwrap();
+    validate_badge_spec(&badge_spec).unwrap();
+    assert_eq!(badge_spec.id, "pulse-status");
+    assert_eq!(badge_spec.pane, Some(4));
+    assert!(badge_spec.text.contains("main"), "{badge_spec:?}");
+    assert!(badge_spec.text.contains("1/2"), "{badge_spec:?}");
+
+    let panel = next_for(&rx, "ui.panel.set");
+    let panel_spec: PanelSpec = serde_json::from_value(panel.clone()).unwrap();
+    validate_panel_spec(&panel_spec).unwrap();
+    assert_eq!(panel_spec.id, "workspace-pulse");
+    assert_eq!(panel_spec.pane, Some(4));
+
+    // Verify all 3 interactive buttons work via UI_PANEL_ACTION.
+    rt.notice(
+        50,
+        notice::UI_PANEL_ACTION,
+        json!({ "plugin": "plugin:test", "panel_id": "workspace-pulse", "button_id": "add-todo", "pane": 4, "source": "Thurm.app" }),
+    );
+    let toast1 = next_for(&rx, "ui.toast");
+    assert!(toast1["text"].as_str().unwrap().contains("#3"), "{toast1}");
+
+    rt.notice(
+        50,
+        notice::UI_PANEL_ACTION,
+        json!({ "plugin": "plugin:test", "panel_id": "workspace-pulse", "button_id": "explain-agent", "pane": 4, "source": "Thurm.app" }),
+    );
+    let toast2 = next_for(&rx, "ui.toast");
+    assert!(toast2["text"].as_str().unwrap().contains("Working"), "{toast2}");
+
+    rt.notice(
+        50,
+        notice::UI_PANEL_ACTION,
+        json!({ "plugin": "plugin:test", "panel_id": "workspace-pulse", "button_id": "test-scratch-undo", "pane": 4, "source": "Thurm.app" }),
+    );
+    let toast3 = next_for(&rx, "ui.toast");
+    assert!(toast3["text"].as_str().unwrap().contains("44"), "{toast3}");
+
+    // Pane close clears both badge and panel for pane 4.
+    rt.notice(50, notice::EVENT, json!({ "event": "pane_closed", "id": 4 }));
+    let badge_clear = next_for(&rx, "ui.badge.clear");
+    assert_eq!(badge_clear, json!({ "id": "pulse-status", "pane": 4 }));
+    let panel_clear = next_for(&rx, "ui.panel.clear");
+    assert_eq!(panel_clear, json!({ "id": "workspace-pulse", "pane": 4 }));
+
+    // Verify undo round-trip requests were actually sent.
+    let calls = host.calls.lock().unwrap();
+    assert!(calls.iter().any(|(m, _)| m == "panes.open"));
+    assert!(calls.iter().any(|(m, p)| m == "request"
+        && p["request"] == json!({ "ClosePaneUndoable": { "pane": 44, "undoable_for_secs": 15 } })));
+    assert!(calls.iter().any(|(m, p)| m == "request" && p["request"] == json!("UndoClose")));
+}

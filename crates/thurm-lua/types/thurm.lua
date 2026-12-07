@@ -14,6 +14,16 @@
 ---@field agent table?
 ---@field size { cols: integer, rows: integer, cell_width: integer, cell_height: integer } Cells, and a cell's size in pixels.
 ---@field foreground { pid: integer, name: string, argv: string[] }? The program in the foreground.
+---@field git thurm.GitInfo? Git status of the working directory, when inside a repository.
+
+---@class thurm.GitInfo
+---@field root string Work tree root.
+---@field branch string Branch name, or short commit when detached.
+---@field added integer Lines added vs HEAD.
+---@field removed integer Lines removed vs HEAD.
+
+---@class thurm.CloseOptions
+---@field undoable_for_secs integer? Quarantine TTL in seconds (`0..=600`) for `thurm.undo_close()`.
 
 ---@class thurm.Context
 ---@field pane integer? The pane it runs for: the focused one, when a person asked.
@@ -115,6 +125,147 @@
 ---@class thurm.GitCommitsOptions
 ---@field pane integer? Defaults to `thurm.pane` or `thurm.focused()`.
 ---@field limit integer? Maximum commits to return (`1..50`, daemon default `20`).
+
+---@alias thurm.TodoStatus "pending"|"active"|"done"
+---@alias thurm.TodoListKey { pane: integer }|{ named: string }
+---@alias thurm.TodoTarget integer|string|thurm.TodoListKey
+
+---@class thurm.TodoItem
+---@field id integer
+---@field text string
+---@field status thurm.TodoStatus
+
+---@class thurm.TodoGroup
+---@field title string
+---@field progress number?
+---@field items thurm.TodoItem[]
+
+---@class thurm.TodoList
+---@field list thurm.TodoListKey
+---@field groups thurm.TodoGroup[]
+---@field next_id integer
+---@field rev integer
+---@field updated_at_ms integer
+
+---@class thurm.TodoMutateResult
+---@field list thurm.TodoList
+---@field added_id integer?
+
+---@class thurm.TodoSetSpec
+---@field title string?
+---@field next_id integer?
+---@field groups { title: string?, progress: number?, items: { id: integer?, text: string, status: thurm.TodoStatus? }[]? }[]
+
+---@alias thurm.AgentPromptOutcome "Submitted"|"Completed"|"NeedsInput"|"Timeout"|"Exited"
+
+---@class thurm.AgentPromptOptions
+---@field pane integer?
+---@field text string?
+---@field wait boolean? Wait for the agent turn to finish (default `false`).
+---@field timeout number? Seconds before timing out (`> 0`).
+---@field timeout_ms integer? Milliseconds before timing out (`1..=86400000`, default `30000`).
+
+---@class thurm.AgentExplanation
+---@field pane integer
+---@field state table?
+---@field foreground { pid: integer, name: string, argv: string[] }?
+---@field source string
+---@field rules string[]
+---@field screen_tail string
+---@field idle_ms integer
+---@field idle_after_ms integer
+---@field report_instance string?
+---@field report_sequence integer?
+---@field report_owner_pid integer?
+
+---@class thurm.AgentStreamPageOptions
+---@field pane integer?
+---@field before_seq integer?
+---@field limit integer?
+
+---@class thurm.AgentStreamSnapshot
+---@field pane integer
+---@field supported boolean
+---@field agent_kind string?
+---@field session_id string?
+---@field items table[]
+---@field has_more boolean
+---@field total_items integer
+
+---@alias thurm.BadgeTone "neutral"|"accent"|"success"|"warning"|"danger"
+---@alias thurm.BadgeTarget "both"|"sidebar"|"header"
+---@alias thurm.TextStyle "body"|"caption"|"mono"
+---@alias thurm.ProgressStyle "ring"|"bar"
+---@alias thurm.ButtonStyle "secondary"|"primary"|"destructive"
+
+---@class thurm.BadgeSpec
+---@field id string ASCII `[a-zA-Z0-9._-]`, 1..=64 bytes.
+---@field pane integer? Scoped pane ID, or nil for a global badge.
+---@field text string Badge label (<= 64 bytes, single-line).
+---@field icon string? Optional icon identifier (`[a-zA-Z0-9._-]`).
+---@field tone thurm.BadgeTone? Semantic tone (default `"neutral"`).
+---@field tooltip string? Hover tooltip (<= 256 bytes, single-line).
+---@field target thurm.BadgeTarget? Where to show the badge (default `"both"`).
+---@field order integer? Sort order (ascending).
+
+---@class thurm.BadgeInfo : thurm.BadgeSpec
+---@field plugin string
+---@field updated_seq integer
+
+---@class thurm.WidgetListItem
+---@field id string?
+---@field title string
+---@field subtitle string?
+---@field badge string?
+---@field icon string?
+---@field tone thurm.BadgeTone?
+
+---@class thurm.PanelActionEvent
+---@field plugin string
+---@field panel_id string
+---@field button_id string
+---@field pane integer?
+---@field source string
+
+---@class thurm.WidgetNode
+---@field kind "section"|"row"|"text"|"markdown"|"key_value"|"progress"|"list"|"button"
+---@field title string?
+---@field children thurm.WidgetNode[]?
+---@field text string?
+---@field tone thurm.BadgeTone?
+---@field style (thurm.TextStyle|thurm.ProgressStyle|thurm.ButtonStyle)?
+---@field multiline boolean?
+---@field key string?
+---@field value string?
+---@field monospace boolean?
+---@field max number?
+---@field label string?
+---@field sublabel string?
+---@field items thurm.WidgetListItem[]?
+---@field empty_text string?
+---@field id string?
+---@field icon string?
+---@field disabled boolean?
+---@field action string?
+---@field args any?
+---@field on_click fun(ev: thurm.PanelActionEvent)?
+
+---@class thurm.PanelSpec
+---@field id string ASCII `[a-zA-Z0-9._-]`, 1..=64 bytes.
+---@field pane integer? Scoped pane ID, or nil for a global inspector panel.
+---@field title string Panel tab title (<= 64 bytes, single-line).
+---@field icon string? Optional icon identifier (`[a-zA-Z0-9._-]`).
+---@field order integer? Sort order (ascending).
+---@field nodes thurm.WidgetNode[]
+
+---@class thurm.PanelInfo : thurm.PanelSpec
+---@field plugin string
+---@field updated_seq integer
+
+---@class thurm.WidgetsSnapshot
+---@field badges thurm.BadgeInfo[]
+---@field panels thurm.PanelInfo[]
+---@field seq integer
 
 ---@class thurm.PanePorts
 ---@field pane integer
@@ -388,7 +539,17 @@ function thurm.send(pane, text, opts) end
 function thurm.capture(pane, opts) end
 
 ---@param pane integer
-function thurm.close(pane) end
+---@param opts thurm.CloseOptions?
+function thurm.close(pane, opts) end
+
+--- Closes multiple panes (atomically quarantined when `opts.undoable_for_secs` is set).
+---@param panes integer[]
+---@param opts thurm.CloseOptions?
+function thurm.close_many(panes, opts) end
+
+--- Restores the most recently closed undoable pane or pane group within this caller's scope.
+---@return thurm.Pane[]
+function thurm.undo_close() end
 
 ---@param pane integer
 function thurm.focus(pane) end
@@ -409,6 +570,46 @@ function thurm.answer(opts) end
 ---@return boolean
 function thurm.interrupt(pane) end
 
+thurm.agent = {}
+
+--- Submits a prompt to the running agent in `pane`.
+---@param pane_or_opts integer|string|thurm.AgentPromptOptions
+---@param text (string|thurm.AgentPromptOptions)?
+---@param opts thurm.AgentPromptOptions?
+---@return thurm.AgentPromptOutcome
+function thurm.agent.prompt(pane_or_opts, text, opts) end
+
+--- Explains the agent detection state and rules for `pane`.
+---@param pane integer? Defaults to `thurm.pane` or `thurm.focused()`.
+---@return thurm.AgentExplanation
+function thurm.agent.explain(pane) end
+
+--- Fetches a page of structured v2 agent transcript entries for `pane`.
+---@param pane_or_opts (integer|thurm.AgentStreamPageOptions)?
+---@param opts thurm.AgentStreamPageOptions?
+---@return thurm.AgentStreamSnapshot
+function thurm.agent.page(pane_or_opts, opts) end
+
+--- Alias of `thurm.agent.page`.
+thurm.agent.history = thurm.agent.page
+
+--- Returns the pane's active untouched permission prompt, or `nil` when none is pending.
+---@param pane integer?
+---@return thurm.PendingPrompt?
+function thurm.agent.pending(pane) end
+
+--- Answers an agent's active permission prompt.
+---@param pane_or_opts integer|string|thurm.AnswerOptions
+---@param decision (thurm.PermissionAction|{ prompt: integer?, reason: string? }|string)?
+---@param opts ({ prompt: integer?, reason: string? }|string)?
+---@return boolean
+function thurm.agent.answer(pane_or_opts, decision, opts) end
+
+--- Interrupts a currently working agent in `pane`.
+---@param pane integer?
+---@return boolean
+function thurm.agent.interrupt(pane) end
+
 thurm.git = {}
 
 --- Fetches a scoped git diff for `opts` (a pane ID, an options table, or nil for the current pane's working diff).
@@ -420,6 +621,102 @@ function thurm.git.diff(opts) end
 ---@param opts (integer|thurm.GitCommitsOptions)?
 ---@return thurm.GitCommitInfo[]
 function thurm.git.commits(opts) end
+
+--- Returns cached git status (`info.git`) for `pane` (or the focused pane), or `nil`.
+---@param pane integer?
+---@return thurm.GitInfo?
+function thurm.git.status(pane) end
+
+thurm.todo = {}
+
+--- Lists every non-empty todo checklist stored on the daemon.
+---@return thurm.TodoList[]
+function thurm.todo.list_all() end
+
+--- Fetches a pane or named todo checklist, or `nil` when absent.
+---@param target thurm.TodoTarget?
+---@return thurm.TodoList?
+function thurm.todo.get(target) end
+
+--- Replaces a todo checklist from a Markdown string or structured group spec.
+---@param target thurm.TodoTarget?
+---@param spec string|thurm.TodoSetSpec
+---@return thurm.TodoList?
+function thurm.todo.set(target, spec) end
+
+--- Clears (deletes) a todo checklist.
+---@param target thurm.TodoTarget?
+function thurm.todo.clear(target) end
+
+--- Applies a raw `TodoOp` mutation to a todo checklist.
+---@param target thurm.TodoTarget?
+---@param op string|table
+---@return thurm.TodoMutateResult
+function thurm.todo.mutate(target, op) end
+
+--- Adds a group to a todo checklist.
+---@param target thurm.TodoTarget?
+---@param title string
+---@return thurm.TodoMutateResult
+function thurm.todo.add_group(target, title) end
+
+--- Adds a todo item to `target` (optionally inside `opts` group selector).
+---@param target thurm.TodoTarget?
+---@param text string
+---@param opts (string|{ group: string? })?
+---@return thurm.TodoMutateResult
+function thurm.todo.add_item(target, text, opts) end
+
+--- Sets the status of one or more todo items (`"pending"`, `"active"`, or `"done"`).
+---@param target thurm.TodoTarget?
+---@param ids_or_id integer|integer[]
+---@param status thurm.TodoStatus
+---@return thurm.TodoMutateResult
+function thurm.todo.set_status(target, ids_or_id, status) end
+
+--- Toggles a todo item between done and pending.
+---@param target thurm.TodoTarget?
+---@param id integer
+---@return thurm.TodoMutateResult
+function thurm.todo.toggle(target, id) end
+
+--- Completes active items and advances to the next pending item.
+---@param target thurm.TodoTarget?
+---@return thurm.TodoMutateResult
+function thurm.todo.next(target) end
+
+--- Edits a todo item's text.
+---@param target thurm.TodoTarget?
+---@param id integer
+---@param text string
+---@return thurm.TodoMutateResult
+function thurm.todo.edit(target, id, text) end
+
+--- Removes one or more todo items by ID.
+---@param target thurm.TodoTarget?
+---@param ids_or_id integer|integer[]
+---@return thurm.TodoMutateResult
+function thurm.todo.remove(target, ids_or_id) end
+
+--- Overrides a group's progress (`0.0..=1.0`) or clears the override when `nil`.
+---@param target thurm.TodoTarget?
+---@param group string|integer
+---@param progress number?
+---@return thurm.TodoMutateResult
+function thurm.todo.set_group_progress(target, group, progress) end
+
+--- Renames a todo group.
+---@param target thurm.TodoTarget?
+---@param group string|integer
+---@param title string
+---@return thurm.TodoMutateResult
+function thurm.todo.rename_group(target, group, title) end
+
+--- Removes a todo group.
+---@param target thurm.TodoTarget?
+---@param group string|integer
+---@return thurm.TodoMutateResult
+function thurm.todo.remove_group(target, group) end
 
 --- Waits until the pane's command finishes (default), or `match` (a regex) shows, it is `idle`
 --- for some seconds, its process `exit`s, or its `agent` is free. True when it came (with the
@@ -486,6 +783,49 @@ function thurm.ui.confirm(opts) end
 ---@param opts { pane: integer?, leaf: boolean? }?
 ---@return boolean
 function thurm.ui.open(target, opts) end
+
+---@class thurm.UiBadgeApi
+---@overload fun(spec: thurm.BadgeSpec): { seq: integer }
+thurm.ui.badge = {}
+
+--- Registers or updates a declarative plugin badge.
+---@param spec thurm.BadgeSpec
+---@return { seq: integer }
+function thurm.ui.badge.set(spec) end
+
+--- Clears a plugin badge (or all badges for `pane` when `id` is nil).
+---@param id (string|{ id: string?, pane: integer?, all: boolean? })?
+---@param pane integer?
+---@return { removed: integer }
+function thurm.ui.badge.clear(id, pane) end
+
+--- Clears all badges owned by this plugin.
+---@return { removed: integer }
+function thurm.ui.badge.clear_all() end
+
+---@class thurm.UiPanelApi
+---@overload fun(spec: thurm.PanelSpec): { seq: integer }
+thurm.ui.panel = {}
+
+--- Registers or updates a declarative plugin inspector panel.
+---@param spec thurm.PanelSpec
+---@return { seq: integer }
+function thurm.ui.panel.set(spec) end
+
+--- Clears a plugin inspector panel (or all panels for `pane` when `id` is nil).
+---@param id (string|{ id: string?, pane: integer?, all: boolean? })?
+---@param pane integer?
+---@return { removed: integer }
+function thurm.ui.panel.clear(id, pane) end
+
+--- Clears all inspector panels owned by this plugin.
+---@return { removed: integer }
+function thurm.ui.panel.clear_all() end
+
+--- Lists active declarative badges and inspector panels.
+---@param pane integer?
+---@return thurm.WidgetsSnapshot
+function thurm.ui.widgets(pane) end
 
 thurm.browser = {}
 
