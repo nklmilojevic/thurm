@@ -499,6 +499,13 @@ fn spawn_options_with(
         (ENV_PANE_ID.into(), l.id.to_string()),
         (ENV_SOCKET.into(), l.socket.display().to_string()),
     ];
+    if matches!(cfg.terminal.osc52, Osc52Mode::Copy | Osc52Mode::CopyPaste) {
+        // Panes intentionally strip SSH_* variables and may be viewed from a remote desktop,
+        // web, or mobile client even on a host with a local clipboard (macOS or a Linux
+        // desktop). Pi uses its native clipboard before pbcopy on macOS and only emits OSC 52
+        // when SSH_*/MOSH_CONNECTION or PI_CLIPBOARD_OSC52=1 is set.
+        env.push(("PI_CLIPBOARD_OSC52".into(), "1".into()));
+    }
     if std::env::var_os("LANG").is_none() && std::env::var_os("LC_ALL").is_none() {
         env.push(("LANG".into(), "en_US.UTF-8".into()));
     }
@@ -1248,6 +1255,73 @@ mod tests {
             .env
             .insert("TERM_FEATURES".into(), String::new());
         assert_eq!(last(&env_of(&cfg), "TERM_FEATURES"), Some(""));
+    }
+
+    #[test]
+    fn pi_clipboard_osc52_env() {
+        // Default (`osc52 = "copy"`) and `copy-paste` opt Pi into OSC 52 so copies from
+        // remote macOS and desktop Linux panes still reach attached Thurm clients.
+        assert_eq!(
+            last(&env_of(&Config::default()), "PI_CLIPBOARD_OSC52"),
+            Some("1")
+        );
+
+        let mut cfg = Config::default();
+        cfg.terminal.osc52 = Osc52Mode::CopyPaste;
+        assert_eq!(last(&env_of(&cfg), "PI_CLIPBOARD_OSC52"), Some("1"));
+
+        // Explicit command panes get the same default.
+        let sock = PathBuf::from("/tmp/x.sock");
+        let cmd_opts = spawn_options_with(
+            PaneLaunch {
+                id: 1,
+                command: Some(vec!["pi".into()]),
+                cwd: None,
+                extra_env: Vec::new(),
+                size: PaneSize::default(),
+                config: &cfg,
+                socket: &sock,
+                integration_dir: None,
+                token: "",
+                resume_token: None,
+                resume_hook: None,
+            },
+            None,
+            |_| None,
+        );
+        assert_eq!(last(&cmd_opts.env, "PI_CLIPBOARD_OSC52"), Some("1"));
+
+        // Copies off (`disabled` / `paste`): not set.
+        cfg.terminal.osc52 = Osc52Mode::Paste;
+        assert_eq!(last(&env_of(&cfg), "PI_CLIPBOARD_OSC52"), None);
+        cfg.terminal.osc52 = Osc52Mode::Disabled;
+        assert_eq!(last(&env_of(&cfg), "PI_CLIPBOARD_OSC52"), None);
+
+        // User `[terminal.env]` and client `extra_env` still override the default.
+        let mut cfg = Config::default();
+        cfg.terminal
+            .env
+            .insert("PI_CLIPBOARD_OSC52".into(), "0".into());
+        assert_eq!(last(&env_of(&cfg), "PI_CLIPBOARD_OSC52"), Some("0"));
+
+        let extra_opts = spawn_options_with(
+            PaneLaunch {
+                id: 1,
+                command: None,
+                cwd: None,
+                extra_env: vec![("PI_CLIPBOARD_OSC52".into(), String::new())],
+                size: PaneSize::default(),
+                config: &Config::default(),
+                socket: &sock,
+                integration_dir: None,
+                token: "",
+                resume_token: None,
+                resume_hook: None,
+            },
+            None,
+            |_| None,
+        );
+        assert_eq!(last(&extra_opts.env, "PI_CLIPBOARD_OSC52"), Some(""));
     }
 
     #[test]
