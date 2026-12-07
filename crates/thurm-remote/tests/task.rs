@@ -4,7 +4,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use thurm_config::project::{TaskBackend, read_project_config_bytes};
 use thurm_remote::git_safety::{
@@ -1177,6 +1177,26 @@ exit 0
     res.unwrap();
 }
 
+fn pid_is_alive(pid: i32) -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        if unsafe { libc::kill(pid, 0) } != 0 {
+            return false;
+        }
+        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            && let Some((_, rest)) = stat.rsplit_once(") ")
+            && matches!(rest.as_bytes().first(), Some(b'Z' | b'X'))
+        {
+            return false;
+        }
+        true
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+}
+
 #[test]
 fn run_cmd_bounded_kills_process_group_on_timeout_and_output_cap() {
     let dir = std::env::temp_dir().join(format!("thurm-pgkill-{}", std::process::id()));
@@ -1195,10 +1215,15 @@ fn run_cmd_bounded_kills_process_group_on_timeout_and_output_cap() {
     if let Ok(pid_str) = std::fs::read_to_string(&pid_file)
         && let Ok(pid) = pid_str.trim().parse::<i32>()
     {
-        // Give kernel a brief moment to reap/signal pgid, then verify grandchild is dead.
-        std::thread::sleep(Duration::from_millis(50));
-        let alive = unsafe { libc::kill(pid, 0) } == 0;
-        assert!(!alive, "grandchild pid {pid} survived process-group kill!");
+        // Poll briefly for kernel/init reaping and treat Linux zombie ('Z'/'X') states as dead.
+        let deadline = Instant::now() + Duration::from_millis(500);
+        while pid_is_alive(pid) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !pid_is_alive(pid),
+            "grandchild pid {pid} survived process-group kill!"
+        );
     }
 
     // 2. Output cap terminates runaway stdout promptly.

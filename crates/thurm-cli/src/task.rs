@@ -927,7 +927,7 @@ fn run_merge(args: MergeArgs, json: bool, stores: &TaskStores) -> crate::R {
     )?;
     let cleanup = if args.cleanup && outcome.merged {
         let cleanup_opts = CleanupTaskOptions {
-            force: args.force,
+            force: false,
             run_teardown: true,
             defer_on_offline: false,
         };
@@ -1447,6 +1447,98 @@ mod tests {
         .unwrap_err()
         .to_string();
         assert!(err.contains("teardown command failed"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn run_merge_force_cleanup_preserves_uncommitted_worktree_changes() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-cli-merge-force-cleanup-{}-{}",
+            std::process::id(),
+            task::next_seq()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let repo = dir.join("repo");
+        let state = dir.join("state");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&state).unwrap();
+
+        let git = |cwd: &PathBuf, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.org")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.org")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Tester"]);
+        git(&repo, &["config", "user.email", "tester@example.org"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+
+        let stores = TaskStores {
+            tasks: task::TaskRegistry {
+                path: state.join("tasks.json"),
+            },
+            handoffs: thurm_remote::handoff::Registry {
+                path: state.join("handoffs.json"),
+            },
+            trusted: task::TrustedProjects {
+                path: state.join("trusted-projects.json"),
+            },
+            worktrees_dir: state.join("worktrees"),
+        };
+
+        let rec = task::create_task(
+            &CreateTaskOptions {
+                path: repo.clone(),
+                branch: Some("agent/dirty-wt".into()),
+                backend: thurm_config::project::TaskBackend::GitWorktree,
+                ..Default::default()
+            },
+            None,
+            &stores,
+        )
+        .unwrap();
+        let wt = PathBuf::from(&rec.worktree);
+        std::fs::write(wt.join("committed.txt"), "committed\n").unwrap();
+        git(&wt, &["add", "committed.txt"]);
+        git(&wt, &["commit", "-q", "-m", "work"]);
+        std::fs::write(wt.join("uncommitted.txt"), "keep me\n").unwrap();
+
+        let err = run_merge(
+            MergeArgs {
+                id: rec.id.clone(),
+                strategy: StrategyArg::Merge,
+                into: None,
+                force: true,
+                cleanup: true,
+            },
+            false,
+            &stores,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("uncommitted changes"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(wt.join("uncommitted.txt")).unwrap(),
+            "keep me\n"
+        );
+        assert!(repo.join("committed.txt").exists());
+        assert!(stores.tasks.get(&rec.id).is_some());
 
         let _ = std::fs::remove_dir_all(&dir);
     }
