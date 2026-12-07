@@ -2351,14 +2351,62 @@ final class RemoteHosts: ObservableObject {
     @Published private(set) var adoptingHostIds: Set<String> = []
     @Published var hostBookError: String?
 
+    private final class RemoteWorkerPool: @unchecked Sendable {
+        private let lock = NSCondition()
+        private var queue: [@Sendable () -> Void] = []
+        private var activeWorkers = 0
+        private let maxWorkers: Int
+
+        init(maxWorkers: Int) {
+            self.maxWorkers = max(1, maxWorkers)
+        }
+
+        func async(_ work: @escaping @Sendable () -> Void) {
+            lock.lock()
+            queue.append(work)
+            if activeWorkers < maxWorkers {
+                activeWorkers += 1
+                lock.unlock()
+                Thread.detachNewThread { [self] in
+                    self.workerLoop()
+                }
+                return
+            }
+            lock.signal()
+            lock.unlock()
+        }
+
+        private func workerLoop() {
+            while true {
+                lock.lock()
+                while queue.isEmpty {
+                    let deadline = Date(timeIntervalSinceNow: 15)
+                    if !lock.wait(until: deadline), queue.isEmpty {
+                        activeWorkers -= 1
+                        lock.unlock()
+                        return
+                    }
+                }
+                let job = queue.removeFirst()
+                lock.unlock()
+                job()
+            }
+        }
+    }
+
+    private static let remoteWorkerQueue = RemoteWorkerPool(maxWorkers: 6)
+
     private var discoveryGeneration: UInt64 = 0
     private var hostBookGeneration: UInt64 = 0
+    private var configStateGeneration: UInt64 = 0
     private var configuredRemoteEntries: [RemoteHostEntry] = []
     private var configuredDaemonIds: Set<String> = []
     private var dismissedAdoptionKeys: Set<String> = []
 
     typealias RemoteCallRunner = @Sendable (_ requestJSON: String) -> String?
+    typealias ConfiguredRemoteStateLoader = @Sendable () -> (entries: [RemoteHostEntry], daemonIds: Set<String>)
     var remoteCallRunnerForTesting: RemoteCallRunner?
+    var configuredRemoteStateLoaderForTesting: ConfiguredRemoteStateLoader?
     var reloadConfigAfterAdoptForTesting: (() -> Void)?
 
     func show() {
@@ -2717,6 +2765,14 @@ final class RemoteHosts: ObservableObject {
         }
     }
 
+    private var shouldLoadConfiguredRemoteState: Bool {
+        remoteCallRunnerForTesting == nil || configuredRemoteStateLoaderForTesting != nil
+    }
+
+    private func currentConfigStateLoader() -> ConfiguredRemoteStateLoader {
+        configuredRemoteStateLoaderForTesting ?? { Self.loadConfiguredRemoteState() }
+    }
+
     /// Discovers tailnet peers off the main thread via `Call::DiscoverTailnet`.
     func discoverTailnet(
         includeNonThurm: Bool = false,
@@ -2742,7 +2798,7 @@ final class RemoteHosts: ObservableObject {
         let requestJSON = JSON.encode(payload)
         let runner: RemoteCallRunner = remoteCallRunnerForTesting ?? { Core.shared.remoteCallRaw($0) }
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        Self.remoteWorkerQueue.async {
             let responseJSON = runner(requestJSON)
             let result = Self.parseDiscoveredPeersResponse(responseJSON)
             DispatchQueue.main.async {
@@ -2770,25 +2826,43 @@ final class RemoteHosts: ObservableObject {
     ) {
         hostBookGeneration &+= 1
         let gen = hostBookGeneration
+        let loadConfig = shouldLoadConfiguredRemoteState
+        let cfgGen: UInt64
+        if loadConfig {
+            configStateGeneration &+= 1
+            cfgGen = configStateGeneration
+        } else {
+            cfgGen = 0
+        }
         let op = syncFromConfig ? "host_book_sync_from_config" : "host_book_get"
         let requestJSON = JSON.encode(["op": op])
         let runner: RemoteCallRunner = remoteCallRunnerForTesting ?? { Core.shared.remoteCallRaw($0) }
-        let useLiveConfig = remoteCallRunnerForTesting == nil
+        let configLoader = currentConfigStateLoader()
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        Self.remoteWorkerQueue.async {
             let responseJSON = runner(requestJSON)
             let result = Self.parseSignedHostBookResponse(responseJSON)
-            let cfgState = useLiveConfig ? Self.loadConfiguredRemoteState() : (entries: [], daemonIds: Set<String>())
+            let cfgState = loadConfig ? configLoader() : (entries: [], daemonIds: Set<String>())
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard self.hostBookGeneration == gen else { return }
-                    if useLiveConfig {
+                    if loadConfig, self.configStateGeneration == cfgGen {
                         self.configuredRemoteEntries = cfgState.entries
                         self.configuredDaemonIds = cfgState.daemonIds
+                        self.recomputePendingAdoptions()
+                    }
+                    guard self.hostBookGeneration == gen else {
+                        completion?(result)
+                        return
                     }
                     switch result {
                     case .success(let book):
-                        self.applyHostBookSnapshot(book)
+                        if let current = self.hostBook,
+                           current.bookId == book.bookId,
+                           book.revision < current.revision {
+                            // Ignore stale snapshot superseded by a newer HostBookUpdated event.
+                        } else {
+                            self.applyHostBookSnapshot(book)
+                        }
                         self.hostBookError = nil
                     case .failure(let err):
                         self.hostBookError = err.message
@@ -2810,15 +2884,15 @@ final class RemoteHosts: ObservableObject {
             return
         }
         applyHostBookSnapshot(book)
-        if remoteCallRunnerForTesting == nil {
-            let expectedRev = book.revision
-            let expectedBookId = book.bookId
-            DispatchQueue.global(qos: .utility).async {
-                let cfgState = Self.loadConfiguredRemoteState()
+        if shouldLoadConfiguredRemoteState {
+            configStateGeneration &+= 1
+            let cfgGen = configStateGeneration
+            let configLoader = currentConfigStateLoader()
+            Self.remoteWorkerQueue.async {
+                let cfgState = configLoader()
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
-                        guard self.hostBook?.bookId == expectedBookId,
-                              (self.hostBook?.revision ?? 0) <= expectedRev else { return }
+                        guard self.configStateGeneration == cfgGen else { return }
                         self.configuredRemoteEntries = cfgState.entries
                         self.configuredDaemonIds = cfgState.daemonIds
                         self.recomputePendingAdoptions()
@@ -2829,11 +2903,15 @@ final class RemoteHosts: ObservableObject {
     }
 
     func handleLocalConfigChanged() {
-        if remoteCallRunnerForTesting == nil {
-            DispatchQueue.global(qos: .utility).async {
-                let cfgState = Self.loadConfiguredRemoteState()
+        if shouldLoadConfiguredRemoteState {
+            configStateGeneration &+= 1
+            let cfgGen = configStateGeneration
+            let configLoader = currentConfigStateLoader()
+            Self.remoteWorkerQueue.async {
+                let cfgState = configLoader()
                 DispatchQueue.main.async {
                     MainActor.assumeIsolated {
+                        guard self.configStateGeneration == cfgGen else { return }
                         self.configuredRemoteEntries = cfgState.entries
                         self.configuredDaemonIds = cfgState.daemonIds
                         self.recomputePendingAdoptions()
@@ -2848,9 +2926,26 @@ final class RemoteHosts: ObservableObject {
 
     /// Updates the configured hosts snapshot (for tests or immediate UI updates) and recomputes adoptions.
     func updateConfiguredHostsForTesting(_ entries: [RemoteHostEntry], daemonIds: Set<String> = []) {
+        configStateGeneration &+= 1
         configuredRemoteEntries = entries
         configuredDaemonIds = daemonIds
         recomputePendingAdoptions()
+    }
+
+    func resetHostBookStateForTesting() {
+        hostBookGeneration &+= 1
+        configStateGeneration &+= 1
+        discoveryGeneration &+= 1
+        hostBook = nil
+        hostBookError = nil
+        pendingHostBookAdoptions = []
+        adoptingHostIds = []
+        dismissedAdoptionKeys = []
+        discoveredPeers = []
+        discoveringTailnet = false
+        discoveryError = nil
+        configuredRemoteEntries = []
+        configuredDaemonIds = []
     }
 
     private func applyHostBookSnapshot(_ book: SignedHostBook) {
@@ -2914,11 +3009,19 @@ final class RemoteHosts: ObservableObject {
         hostBookError = nil
         let requestJSON = JSON.encode(["op": "host_book_adopt", "record": recordObj])
         let runner: RemoteCallRunner = remoteCallRunnerForTesting ?? { Core.shared.remoteCallRaw($0) }
-        let useLiveConfig = remoteCallRunnerForTesting == nil
+        let loadConfig = shouldLoadConfiguredRemoteState
+        let cfgGen: UInt64
+        if loadConfig {
+            configStateGeneration &+= 1
+            cfgGen = configStateGeneration
+        } else {
+            cfgGen = 0
+        }
+        let configLoader = currentConfigStateLoader()
 
-        DispatchQueue.global(qos: .userInitiated).async {
+        Self.remoteWorkerQueue.async {
             let responseJSON = runner(requestJSON)
-            let cfgState = useLiveConfig ? Self.loadConfiguredRemoteState() : (entries: [], daemonIds: Set<String>())
+            let cfgState = loadConfig ? configLoader() : (entries: [], daemonIds: Set<String>())
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     self.adoptingHostIds.remove(record.id)
@@ -2930,7 +3033,7 @@ final class RemoteHosts: ObservableObject {
                         done(error)
                         return
                     }
-                    if useLiveConfig {
+                    if loadConfig, self.configStateGeneration == cfgGen {
                         self.configuredRemoteEntries = cfgState.entries
                         self.configuredDaemonIds = cfgState.daemonIds
                     }

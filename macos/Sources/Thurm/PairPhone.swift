@@ -761,6 +761,91 @@ enum PhonePairing {
         }
     }
 
+    struct TrustedSyncWriter: Identifiable, Equatable, Sendable {
+        var name: String
+        var pubkey: String
+        var addedAtMs: UInt64 = 0
+        var id: String { "\(name):\(pubkey)" }
+    }
+
+    static func parseHostBookWritersResponse(_ response: Any?) -> [TrustedSyncWriter]? {
+        guard let v = JSON.variant(response), v.name == "HostBookWriters",
+              let items = v.payload as? [[String: Any]]
+        else { return nil }
+        return items.compactMap { item in
+            guard let name = jsonString(item["name"]), !name.isEmpty,
+                  let pubkey = jsonString(item["pubkey"]), !pubkey.isEmpty
+            else { return nil }
+            let addedAtMs = jsonUInt64(item["added_at_ms"]) ?? 0
+            return TrustedSyncWriter(name: name, pubkey: pubkey, addedAtMs: addedAtMs)
+        }
+    }
+
+    /// Queries persisted trusted host-book writers from the local daemon via
+    /// `Request::HostBookListWriters` (`"HostBookListWriters"`). Returns empty on daemons
+    /// without `host-book-sync` and fails closed when disconnected.
+    @MainActor
+    static func requestTrustedSyncWriters(
+        on host: HostId = localHost,
+        timeout: TimeInterval = 10,
+        isConnected: (HostId) -> Bool = { Core.shared.isConnected($0) },
+        hasCapability: (HostId, String) -> Bool = { Core.shared.hasCapability($0, $1) },
+        sendRequest: @escaping (_ object: Any, _ host: HostId, _ timeout: TimeInterval, _ done: @escaping @MainActor @Sendable (Any?) -> Void) -> Void = { obj, host, timeout, done in
+            Core.shared.requestAsync(object: obj, host: host, timeout: timeout, completion: done)
+        },
+        done: @escaping @MainActor @Sendable (Result<[TrustedSyncWriter], RemoteCallError>) -> Void
+    ) {
+        guard isConnected(host) else {
+            let why = host == localHost
+                ? "this Mac's Thurm daemon is not connected"
+                : "\(host) is not connected"
+            done(.failure(RemoteCallError(why)))
+            return
+        }
+        guard hasCapability(host, "host-book-sync") else {
+            done(.success([]))
+            return
+        }
+        sendRequest("HostBookListWriters", host, timeout) { resp in
+            if let writers = parseHostBookWritersResponse(resp) {
+                done(.success(writers))
+            } else {
+                let why = ((resp as? [String: Any])?["error"] as? String) ?? "the daemon did not answer"
+                done(.failure(RemoteCallError(why)))
+            }
+        }
+    }
+
+    /// Records `(writer.name, localHost)` in `pendingStore` before invoking `RevokePhone`,
+    /// keeping the entry persisted if the daemon is offline or fails so reconnect retries cleanup.
+    @MainActor
+    static func revokeSyncWriterWithPushCleanup(
+        _ writer: TrustedSyncWriter,
+        pendingStore: PendingPushRevokesStore = .shared,
+        revokePhone: @escaping (_ name: String, _ done: @escaping @MainActor @Sendable (CleanupResult) -> Void) -> Void = { name, done in
+            requestRevokePhone(name, on: localHost, timeout: 15) { result in
+                MainActor.assumeIsolated { done(result) }
+            }
+        },
+        completion: @escaping @MainActor @Sendable (RevokeResult) -> Void
+    ) {
+        do {
+            try pendingStore.insert(writer.name, host: localHost)
+        } catch {
+            completion(.failed("Could not revoke \(writer.name): could not record cleanup at \(pendingStore.path) (\(error.localizedDescription))."))
+            return
+        }
+        revokePhone(writer.name) { result in
+            switch result {
+            case .success:
+                pendingStore.remove(writer.name, host: localHost)
+                completion(.revoked)
+            case .failure(let why):
+                completion(.revokedKeyPushPending("Could not revoke \(writer.name) now; queued cleanup to retry when connected (\(why))."))
+            }
+        }
+    }
+
     /// Registers a phone's P-256 public key as a `TrustedWriter` on the local daemon via
     /// `Request::HostBookTrustWriter` (`thurm_request_async`), failing closed when disconnected
     /// or when the daemon lacks the `host-book-sync` capability.
@@ -1126,17 +1211,11 @@ struct PairPhoneSheet: View {
     @State private var localDaemonID: String?
     @State private var trustForHostBookSync = true
     @State private var trustingWriter = false
-    @State private var trustedSyncWriters: [TrustedSyncWriterEntry] = []
+    @State private var trustedSyncWriters: [PhonePairing.TrustedSyncWriter] = []
     private let hostKeys = PhonePairing.hostKeyFingerprints()
     private let user = NSUserName()
     private let push = SessionManager.shared.config.push
     @ObservedObject private var tailscale = TailscaleService.shared
-
-    private struct TrustedSyncWriterEntry: Identifiable, Equatable, Sendable {
-        var name: String
-        var pubkey: String
-        var id: String { "\(name):\(pubkey)" }
-    }
 
     private enum KeyResult: Equatable, Sendable {
         case adding
@@ -1318,10 +1397,18 @@ struct PairPhoneSheet: View {
             loadRemoteHosts()
             loadLocalSyncIdentity()
             tailscale.refresh()
-            PhonePairing.flushPendingPushRevokes(for: localHost)
+            PhonePairing.flushPendingPushRevokes(for: localHost, completion: {
+                loadTrustedSyncWriters()
+            })
             for remoteHost in Core.shared.connectedRemotes {
                 PhonePairing.flushPendingPushRevokes(for: remoteHost)
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Core.localDaemonConnectionDidChangeNotification)) { _ in
+            loadLocalSyncIdentity()
+            PhonePairing.flushPendingPushRevokes(for: localHost, completion: {
+                loadTrustedSyncWriters()
+            })
         }
         .onDisappear {
             remoteLoginGeneration &+= 1
@@ -1527,6 +1614,14 @@ struct PairPhoneSheet: View {
         }
     }
 
+    private func loadTrustedSyncWriters() {
+        PhonePairing.requestTrustedSyncWriters(on: localHost) { result in
+            if case .success(let writers) = result {
+                trustedSyncWriters = writers
+            }
+        }
+    }
+
     private func trustDeviceForSyncOnly() {
         guard !trustingWriter, let parsed = PhonePairing.parseDeviceKey(deviceKey) else { return }
         trustingWriter = true
@@ -1541,8 +1636,9 @@ struct PairPhoneSheet: View {
             case .success:
                 deviceKey = ""
                 if !trustedSyncWriters.contains(where: { $0.pubkey == parsed.sec1Base64 }) {
-                    trustedSyncWriters.append(TrustedSyncWriterEntry(name: parsed.device, pubkey: parsed.sec1Base64))
+                    trustedSyncWriters.append(PhonePairing.TrustedSyncWriter(name: parsed.device, pubkey: parsed.sec1Base64))
                 }
+                loadTrustedSyncWriters()
                 message = "Trusted \(parsed.device) for Host-Book Sync on this Mac."
             case .failure(let why):
                 message = "Could not trust \(parsed.device) for Host-Book Sync: \(why)"
@@ -1550,14 +1646,15 @@ struct PairPhoneSheet: View {
         }
     }
 
-    private func revokeSyncWriter(_ writer: TrustedSyncWriterEntry) {
-        PhonePairing.requestRevokePhone(writer.name, on: localHost, timeout: 15) { result in
+    private func revokeSyncWriter(_ writer: PhonePairing.TrustedSyncWriter) {
+        PhonePairing.revokeSyncWriterWithPushCleanup(writer) { result in
             switch result {
-            case .success:
+            case .revoked:
                 trustedSyncWriters.removeAll { $0.name == writer.name }
+                loadTrustedSyncWriters()
                 message = "Revoked \(writer.name)."
-            case .failure(let why):
-                message = "Could not revoke \(writer.name): \(why)"
+            case .revokedKeyPushPending(let msg), .failed(let msg):
+                message = msg
             }
         }
     }
@@ -1599,8 +1696,9 @@ struct PairPhoneSheet: View {
                             switch trustResult {
                             case .success:
                                 if !trustedSyncWriters.contains(where: { $0.pubkey == sec1Base64 }) {
-                                    trustedSyncWriters.append(TrustedSyncWriterEntry(name: device, pubkey: sec1Base64))
+                                    trustedSyncWriters.append(PhonePairing.TrustedSyncWriter(name: device, pubkey: sec1Base64))
                                 }
+                                loadTrustedSyncWriters()
                                 message = replaced
                                     ? "Replaced \(device) on this Mac (host-book sync trusted). The app can connect now."
                                     : "Added \(device) on this Mac (host-book sync trusted). The app can connect now."
@@ -1666,6 +1764,7 @@ struct PairPhoneSheet: View {
                 devices = PhonePairing.devices()
                 switch result {
                 case .revoked:
+                    loadTrustedSyncWriters()
                     message = "Revoked \(device.name)."
                 case .revokedKeyPushPending(let msg), .failed(let msg):
                     message = msg

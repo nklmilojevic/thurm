@@ -7,8 +7,9 @@ import XCTest
 final class TailnetDiscoverAndSyncTests: XCTestCase {
     override func tearDown() async throws {
         RemoteHosts.shared.remoteCallRunnerForTesting = nil
+        RemoteHosts.shared.configuredRemoteStateLoaderForTesting = nil
         RemoteHosts.shared.reloadConfigAfterAdoptForTesting = nil
-        RemoteHosts.shared.updateConfiguredHostsForTesting([])
+        RemoteHosts.shared.resetHostBookStateForTesting()
         try await super.tearDown()
     }
 
@@ -559,6 +560,227 @@ final class TailnetDiscoverAndSyncTests: XCTestCase {
         wait(for: [flushExp], timeout: 2)
 
         XCTAssertEqual(flushedNames, ["iPad-Pro"])
+        XCTAssertEqual(reloadedStore.pending(for: localHost), [])
+    }
+
+    func testRefreshHostBookAndConfigStateDoNotRegressUnderConcurrentUpdates() throws {
+        let refreshStarted = DispatchSemaphore(value: 0)
+        let releaseRefresh = DispatchSemaphore(value: 0)
+
+        RemoteHosts.shared.remoteCallRunnerForTesting = { _ in
+            refreshStarted.signal()
+            _ = releaseRefresh.wait(timeout: .now() + 2)
+            return """
+            {
+              "book_id": "mac-book-race",
+              "revision": 5,
+              "updated_at_ms": 1700000005000,
+              "signing_pubkey": "BTest==",
+              "signature": "SigRev5==",
+              "records": []
+            }
+            """
+        }
+
+        let refreshExp = expectation(description: "in-flight refresh completes")
+        RemoteHosts.shared.refreshHostBook { result in
+            guard case .success(let book) = result else {
+                return XCTFail("expected success")
+            }
+            XCTAssertEqual(book.revision, 5)
+            refreshExp.fulfill()
+        }
+
+        XCTAssertEqual(refreshStarted.wait(timeout: .now() + 2), .success)
+
+        // Newer HostBookUpdated push arrives while rev-5 refresh is in flight.
+        RemoteHosts.shared.handleHostBookUpdatedEvent([
+            "book_id": "mac-book-race",
+            "revision": NSNumber(value: 6),
+            "updated_at_ms": NSNumber(value: 1_700_000_006_000),
+            "signing_pubkey": "BTest==",
+            "signature": "SigRev6==",
+            "records": [
+                [
+                    "id": "rec-new",
+                    "name": "newbox",
+                    "daemon_id": "daemon-newbox",
+                    "ssh_host_keys": [] as [String],
+                    "tailnet_url": "wss://newbox.tail.ts.net/v1/connect",
+                    "plain_urls": [] as [String],
+                    "forward_links": false,
+                    "enabled": true,
+                    "rev": 1,
+                    "updated_at_ms": 60,
+                    "writer_id": "iphone-key",
+                    "deleted": false,
+                ],
+            ],
+        ])
+        XCTAssertEqual(RemoteHosts.shared.hostBook?.revision, 6)
+        XCTAssertEqual(RemoteHosts.shared.pendingHostBookAdoptions.map(\.id), ["rec-new"])
+
+        releaseRefresh.signal()
+        wait(for: [refreshExp], timeout: 3)
+
+        // Rev-5 response must NOT overwrite rev-6 snapshot or drop rec-new.
+        XCTAssertEqual(RemoteHosts.shared.hostBook?.revision, 6)
+        XCTAssertEqual(RemoteHosts.shared.pendingHostBookAdoptions.map(\.id), ["rec-new"])
+
+        // Now verify stale loadConfiguredRemoteState from an older handleLocalConfigChanged cannot regress newer state.
+        let load1Started = DispatchSemaphore(value: 0)
+        let releaseLoad1 = DispatchSemaphore(value: 0)
+        let load1Returned = DispatchSemaphore(value: 0)
+        let load2Returned = DispatchSemaphore(value: 0)
+        let callIndex = OSAllocatedUnfairLock(initialState: 0)
+
+        RemoteHosts.shared.configuredRemoteStateLoaderForTesting = {
+            let idx = callIndex.withLock { n -> Int in
+                n += 1
+                return n
+            }
+            if idx == 1 {
+                load1Started.signal()
+                _ = releaseLoad1.wait(timeout: .now() + 2)
+                defer { load1Returned.signal() }
+                // Stale config snapshot: does NOT include rec-new's daemon-id yet.
+                return (entries: [], daemonIds: Set<String>())
+            }
+            defer { load2Returned.signal() }
+            // Newer config snapshot: already adopted daemon-newbox.
+            return (
+                entries: [RemoteHostEntry(name: "newbox", target: "", tailnet: "wss://newbox.tail.ts.net/v1/connect", mode: .thurmd)],
+                daemonIds: ["daemon-newbox"]
+            )
+        }
+
+        RemoteHosts.shared.handleLocalConfigChanged()
+        XCTAssertEqual(load1Started.wait(timeout: .now() + 2), .success)
+
+        // Second config reload finishes immediately with adopted daemon-newbox.
+        RemoteHosts.shared.handleLocalConfigChanged()
+        XCTAssertEqual(load2Returned.wait(timeout: .now() + 2), .success)
+        let load2Applied = expectation(description: "newer config load applied on main")
+        DispatchQueue.main.async { load2Applied.fulfill() }
+        wait(for: [load2Applied], timeout: 2)
+        XCTAssertTrue(RemoteHosts.shared.pendingHostBookAdoptions.isEmpty)
+
+        // Release stale first load and verify it does NOT resurrect rec-new.
+        releaseLoad1.signal()
+        XCTAssertEqual(load1Returned.wait(timeout: .now() + 2), .success)
+        let drainExp = expectation(description: "stale config load drained")
+        DispatchQueue.main.async { drainExp.fulfill() }
+        wait(for: [drainExp], timeout: 2)
+        XCTAssertTrue(RemoteHosts.shared.pendingHostBookAdoptions.isEmpty)
+    }
+
+    func testHostBookWritersListingAndSyncWriterRevokeUsesPendingPushRevokesStore() throws {
+        // 1. JSON decoding of Response::HostBookWriters
+        let rawResp = JSON.decode("""
+        {"HostBookWriters":[{"name":"iPhone 16","pubkey":"BTestWriterKey==","added_at_ms":4242}]}
+        """)
+        let decoded = try XCTUnwrap(PhonePairing.parseHostBookWritersResponse(rawResp))
+        XCTAssertEqual(decoded, [
+            PhonePairing.TrustedSyncWriter(name: "iPhone 16", pubkey: "BTestWriterKey==", addedAtMs: 4242),
+        ])
+
+        // 2. Request shape matches externally tagged serde Request::HostBookListWriters -> "\"HostBookListWriters\"".
+        var encodedRequestJSON: String?
+        let listExp = expectation(description: "list trusted sync writers")
+        PhonePairing.requestTrustedSyncWriters(
+            isConnected: { $0 == localHost },
+            hasCapability: { $0 == localHost && $1 == "host-book-sync" },
+            sendRequest: { obj, host, _, done in
+                XCTAssertEqual(host, localHost)
+                encodedRequestJSON = JSON.encode(obj)
+                done(rawResp)
+            },
+            done: { result in
+                guard case .success(let writers) = result else {
+                    return XCTFail("expected success")
+                }
+                XCTAssertEqual(writers.map(\.name), ["iPhone 16"])
+                listExp.fulfill()
+            }
+        )
+        wait(for: [listExp], timeout: 2)
+        XCTAssertEqual(encodedRequestJSON, "\"HostBookListWriters\"")
+
+        // Older daemons without host-book-sync gracefully return empty list without sending RPC.
+        let legacyExp = expectation(description: "legacy daemon returns empty writers")
+        PhonePairing.requestTrustedSyncWriters(
+            isConnected: { _ in true },
+            hasCapability: { _, _ in false },
+            sendRequest: { _, _, _, _ in XCTFail("must not send without host-book-sync") },
+            done: { result in
+                guard case .success(let writers) = result else {
+                    return XCTFail("expected empty success")
+                }
+                XCTAssertTrue(writers.isEmpty)
+                legacyExp.fulfill()
+            }
+        )
+        wait(for: [legacyExp], timeout: 2)
+
+        // 3. Revoking a Tailscale-only sync writer persists to PendingPushRevokesStore on failure and removes on success.
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let storeFile = dir.appendingPathComponent("pending-revokes.json")
+        let store = PhonePairing.PendingPushRevokesStore(file: storeFile)
+        let writer = PhonePairing.TrustedSyncWriter(name: "iPhone 16", pubkey: "BTestWriterKey==", addedAtMs: 4242)
+
+        let offlineExp = expectation(description: "offline sync writer revoke queued")
+        PhonePairing.revokeSyncWriterWithPushCleanup(
+            writer,
+            pendingStore: store,
+            revokePhone: { name, done in
+                XCTAssertEqual(name, "iPhone 16")
+                done(.failure("daemon offline"))
+            },
+            completion: { result in
+                guard case .revokedKeyPushPending = result else {
+                    return XCTFail("expected queued pending revoke, got \(result)")
+                }
+                offlineExp.fulfill()
+            }
+        )
+        wait(for: [offlineExp], timeout: 2)
+
+        // Reload store from disk and verify flush cleans up on reconnect.
+        let reloadedStore = PhonePairing.PendingPushRevokesStore(file: storeFile)
+        XCTAssertEqual(reloadedStore.pending(for: localHost), ["iPhone 16"])
+
+        var flushedNames: [String] = []
+        let flushExp = expectation(description: "sync writer revoke flushed on reconnect")
+        PhonePairing.flushPendingPushRevokes(
+            for: localHost,
+            pendingStore: reloadedStore,
+            isConnected: { $0 == localHost },
+            revokePhone: { _, name, done in
+                flushedNames.append(name)
+                done(.success)
+            },
+            completion: { flushExp.fulfill() }
+        )
+        wait(for: [flushExp], timeout: 2)
+        XCTAssertEqual(flushedNames, ["iPhone 16"])
+        XCTAssertEqual(reloadedStore.pending(for: localHost), [])
+
+        // Direct online revoke inserts & removes cleanly.
+        let onlineExp = expectation(description: "online sync writer revoke succeeds")
+        PhonePairing.revokeSyncWriterWithPushCleanup(
+            writer,
+            pendingStore: reloadedStore,
+            revokePhone: { _, done in done(.success) },
+            completion: { result in
+                guard case .revoked = result else {
+                    return XCTFail("expected .revoked, got \(result)")
+                }
+                onlineExp.fulfill()
+            }
+        )
+        wait(for: [onlineExp], timeout: 2)
         XCTAssertEqual(reloadedStore.pending(for: localHost), [])
     }
 
