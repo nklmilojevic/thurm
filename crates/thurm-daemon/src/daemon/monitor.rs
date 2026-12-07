@@ -147,7 +147,8 @@ impl Daemon {
                     let idle = st.term.last_output.elapsed();
                     st.info.idle_ms = idle.as_millis().min(u64::MAX as u128) as u64;
                     let mut agent_changed = false;
-                    let transcript_poll = if detect {
+                    let policy_pending = st.agent.is_policy_pending();
+                    let transcript_poll = if detect && !policy_pending {
                         let is_agent = fg
                             .as_ref()
                             .is_some_and(|p| defs.iter().any(|d| d.matches(&p.name, &p.argv)));
@@ -179,11 +180,13 @@ impl Daemon {
                             self.queue_ai(pane.id, &mut st, &ai_cfg, &screen);
                         }
                         st.agent.snapshot_transcript_for_poll()
-                    } else {
+                    } else if !detect {
                         if let Some(new) = st.agent.update_report_foreground(fg.as_ref()) {
                             st.info.agent = new;
                             agent_changed = true;
                         }
+                        None
+                    } else {
                         None
                     };
                     if let Some(p) = &fg {
@@ -304,16 +307,18 @@ impl Daemon {
                     let mut cmp = st.info.clone();
                     cmp.idle_ms = before.idle_ms;
                     let info_changed = cmp != before;
-                    if info_changed || programs_changed || tick.is_multiple_of(4) {
-                        events.push(Outgoing::pane_info(&mut st));
-                    } else if st.shell_title != st.last_broadcast_shell_title {
-                        st.last_broadcast_shell_title = st.shell_title.clone();
-                        events.push(Outgoing::from(Event::PaneTitles(
-                            thurm_proto::PaneTitles::from_info(
-                                st.info.clone(),
-                                st.shell_title.clone(),
-                            ),
-                        )));
+                    if !st.agent.is_policy_pending() {
+                        if info_changed || programs_changed || tick.is_multiple_of(4) {
+                            events.push(Outgoing::pane_info(&mut st));
+                        } else if st.shell_title != st.last_broadcast_shell_title {
+                            st.last_broadcast_shell_title = st.shell_title.clone();
+                            events.push(Outgoing::from(Event::PaneTitles(
+                                thurm_proto::PaneTitles::from_info(
+                                    st.info.clone(),
+                                    st.shell_title.clone(),
+                                ),
+                            )));
+                        }
                     }
                     // Under the pane's lock, as everywhere: a state taken before a hook's must
                     // not reach clients after it.
@@ -379,10 +384,14 @@ impl Daemon {
             }
             if self.shutting_down.load(Ordering::Acquire) {
                 self.flush_todos();
+                self.flush_policy_audit();
                 break;
             }
             if self.todo_save_pending.load(Ordering::Acquire) {
                 self.schedule_todo_save();
+            }
+            if self.policy_audit_save_pending.load(Ordering::Acquire) {
+                self.schedule_policy_audit_save();
             }
             if self.store.is_some() && (resume_expired || resume_due || resume_detected_changed) {
                 // A record came or went: saved now, and again a second later if that fails.

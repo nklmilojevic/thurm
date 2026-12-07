@@ -139,6 +139,15 @@ struct HookState {
     permission: Option<u64>,
     /// Exact, un-summarized permission request text from the hook, when it carried real detail.
     permission_request: Option<String>,
+    /// True while `[agents.policy]` evaluation is running off-lock for the active permission prompt,
+    /// locking out `monitor.rs` / `AiJob` from firing premature notifications.
+    policy_pending: bool,
+    /// True if `[agents.policy]` escalated the active permission prompt.
+    permission_escalated: bool,
+    /// Matched policy rule name for the active permission prompt, if any.
+    policy_rule: Option<String>,
+    /// Consecutive auto-denies in the current turn (breaks retry loops when exceeding limit).
+    consecutive_auto_denies: u8,
     /// On-disk JSONL conversation transcript path (kept separately from `TitleReader`, since
     /// Antigravity reads titles from `.pbtxt` annotations while its conversation lives in `.jsonl`).
     conversation_path: Option<std::path::PathBuf>,
@@ -170,6 +179,9 @@ impl AgentTracker {
         if let Some(h) = &mut self.hook {
             h.permission = None;
             h.permission_request = None;
+            h.policy_pending = false;
+            h.permission_escalated = false;
+            h.policy_rule = None;
         }
         self.ai.typed = true;
         self.acknowledge();
@@ -197,6 +209,7 @@ impl AgentTracker {
             h.status = AgentStatus::Working;
             h.message = None;
             h.answered = true;
+            h.consecutive_auto_denies = 0;
         }
     }
 
@@ -235,6 +248,93 @@ impl AgentTracker {
             body,
             request: self.permission_request(),
         })
+    }
+
+    /// Snapshot of the pane's active untouched permission prompt with policy escalation metadata,
+    /// for [`thurm_proto::Request::GetPendingPromptV2`].
+    pub fn pending_prompt_v2(
+        &self,
+        pane: thurm_proto::PaneId,
+    ) -> Option<thurm_proto::PendingPromptV2> {
+        let prompt = self.permission_prompt()?;
+        let state = self.current.as_ref()?;
+        let body = state
+            .message
+            .clone()
+            .unwrap_or_else(|| "is waiting for your input".into());
+        Some(thurm_proto::PendingPromptV2 {
+            pane,
+            prompt,
+            title: state.name.clone(),
+            body,
+            request: self.permission_request(),
+            escalated: self.is_permission_escalated(),
+            policy_rule: self.permission_policy_rule(),
+        })
+    }
+
+    pub fn is_policy_pending(&self) -> bool {
+        self.hook.as_ref().is_some_and(|h| h.policy_pending)
+    }
+
+    pub fn set_policy_pending(&mut self, prompt: u64, pending: bool) {
+        if let Some(h) = &mut self.hook
+            && h.permission == Some(prompt)
+        {
+            h.policy_pending = pending;
+        }
+    }
+
+    pub fn hook_permission_id(&self) -> Option<u64> {
+        self.hook.as_ref()?.permission
+    }
+
+    pub fn clear_policy_pending(&mut self) {
+        if let Some(h) = &mut self.hook {
+            h.policy_pending = false;
+        }
+    }
+
+    pub fn set_permission_policy_meta(
+        &mut self,
+        prompt: u64,
+        escalated: bool,
+        rule_name: Option<String>,
+    ) {
+        if self.permission_prompt() == Some(prompt)
+            && let Some(h) = &mut self.hook
+        {
+            h.permission_escalated = escalated;
+            h.policy_rule = rule_name;
+        }
+    }
+
+    pub fn is_permission_escalated(&self) -> bool {
+        self.permission_prompt().is_some()
+            && self.hook.as_ref().is_some_and(|h| h.permission_escalated)
+    }
+
+    pub fn permission_policy_rule(&self) -> Option<String> {
+        self.permission_prompt()?;
+        self.hook.as_ref()?.policy_rule.clone()
+    }
+
+    pub fn consecutive_auto_denies(&self) -> u8 {
+        self.hook
+            .as_ref()
+            .map_or(0, |h| h.consecutive_auto_denies)
+    }
+
+    pub fn reset_consecutive_auto_denies(&mut self) {
+        if let Some(h) = &mut self.hook {
+            h.consecutive_auto_denies = 0;
+        }
+    }
+
+    pub fn increment_consecutive_auto_denies(&mut self, prev: u8) {
+        if let Some(h) = &mut self.hook {
+            h.consecutive_auto_denies = prev.saturating_add(1);
+        }
     }
 
     /// Answer permission prompt `prompt` if it still shows: the bytes to type, Enter for the
@@ -456,7 +556,11 @@ impl AgentTracker {
                 h.transcript_gen = next_transcript_gen();
                 h
             }
-            _ => self.hook.insert(HookState {
+            _ => {
+                if self.plain.as_ref().is_some_and(|p| p.hooked && p.kind != kind) {
+                    self.plain = None;
+                }
+                self.hook.insert(HookState {
                 kind: kind.to_owned(),
                 name: name.to_owned(),
                 status: AgentStatus::Idle,
@@ -471,12 +575,23 @@ impl AgentTracker {
                 pgrp: None,
                 permission: None,
                 permission_request: None,
+                policy_pending: false,
+                permission_escalated: false,
+                policy_rule: None,
+                consecutive_auto_denies: 0,
                 conversation_path: None,
-            }),
+            })
+            }
         };
         h.answered = false;
         h.permission = None;
         h.permission_request = None;
+        h.policy_pending = false;
+        h.permission_escalated = false;
+        h.policy_rule = None;
+        if event != "permission-prompt" {
+            h.consecutive_auto_denies = 0;
+        }
         if event != "stop" {
             self.stop_signal = None;
         }
@@ -1135,23 +1250,7 @@ pub fn tail(screen: &str, n: usize) -> String {
 /// Never pass AI-paraphrased text here.
 pub fn verbatim_permission_request(message: Option<&str>) -> Option<String> {
     let trimmed = message?.trim();
-    const PREFIX: &str = "claude needs your permission to use ";
-    let body = if trimmed.len() >= PREFIX.len()
-        && trimmed.is_char_boundary(PREFIX.len())
-        && trimmed[..PREFIX.len()].eq_ignore_ascii_case(PREFIX)
-    {
-        &trimmed[PREFIX.len()..]
-    } else {
-        trimmed
-    };
-    let (tool, detail) = body.split_once(':')?;
-    let tool_ok = !tool.is_empty()
-        && tool.len() <= 64
-        && tool.starts_with(|c: char| c.is_ascii_alphabetic())
-        && tool
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'));
-    (tool_ok && !detail.trim().is_empty()).then(|| trimmed.to_owned())
+    crate::policy::parse_permission_target(trimmed).map(|_| trimmed.to_owned())
 }
 
 fn parse_numbered_option(line: &str) -> Option<(u8, bool, &str)> {

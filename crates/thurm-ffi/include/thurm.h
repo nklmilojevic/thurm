@@ -28,7 +28,8 @@ typedef uint64_t thurm_pane_id;
 /* A daemon event, JSON encoded. See docs/PROTOCOL.md for the shapes. Examples:
  *   {"PaneInfo":{"id":1,"title":"zsh",...}}
  *   {"PaneExited":{"pane":1,"code":0}}
- *   {"Notify":{"pane":1,"title":"Claude Code","body":"needs your input"}}
+ *   {"Notify":{"pane":1,"title":"Claude Code","body":"needs your input","escalated":false,"policy_rule":null}}
+ *   {"PolicyAuditAdded":{"id":1,"timestamp_ms":...,"pane":1,...}}
  *   {"Ui":{"Split":{"target":1,"pane":4,"dir":"right"}}}
  *   "ConfigReloaded"                     (unit variants are bare strings)
  *   "Disconnected"                       (connection to the daemon was lost)
@@ -750,6 +751,20 @@ char *thurm_settings_set_keybinding(const char *chord, const char *action);
 
 /* Path of settings.toml, created with a header when it does not exist. Free the result. */
 char *thurm_settings_overlay_path(void);
+
+/* Returns the effective `[agents.policy]` configuration and lock/floor metadata as JSON:
+ *   {"default":"ask"|"escalate"|"deny","audit_enabled":bool,"audit_max_entries":number,
+ *    "source":"default"|"file"|"overlay","locked_default":"escalate"|"deny"|null,
+ *    "file_deny_rules":[...],"rules":[...]}
+ * Free the returned string with `thurm_string_free()`. */
+char *thurm_agent_policy_json(void);
+
+/* Validates and atomically saves `[agents.policy]` JSON (`{"default","audit_enabled",
+ * "audit_max_entries","rules"}`) into `settings.toml` (0600, O_NOFOLLOW, honoring
+ * `config.toml` floors and immutable `deny` rules). Returns NULL on success, or a
+ * heap-allocated UTF-8 error string to free with `thurm_string_free()`. Reload the daemon
+ * config (`ReloadConfig`) afterwards. Unsupported on mobile (returns an error string). */
+char *thurm_agent_policy_save(const char *json);
 
 /* ---------------------------------------------------------------------------------------
  * Remote workspaces (`[[remote]]` in the config).

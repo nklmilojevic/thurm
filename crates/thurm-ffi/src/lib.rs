@@ -1109,6 +1109,7 @@ unsafe fn connect_to(
     let mut capabilities = capabilities.to_vec();
     capabilities.push(thurm_proto::CAP_AGENT_ACTIVITY);
     capabilities.push(thurm_proto::CAP_PENDING_PROMPT);
+    capabilities.push(thurm_proto::CAP_AGENT_POLICY);
     capabilities.push(thurm_proto::CAP_CLIP_SPOOL);
     let streams_on = socket.clone();
     let connected = new_connection(on_event, on_frame, ctx, |on_ev, on_disc| {
@@ -3181,18 +3182,41 @@ fn handle_event(
             sound,
             request,
         } => {
-            let mut obj = serde_json::json!({
-                "pane": pane,
-                "title": title,
-                "body": body,
-                "permission": permission,
-                "sound": sound,
-            });
-            if let Some(req) = request {
-                obj["request"] = serde_json::Value::String(req);
-            }
-            let json = serde_json::json!({ "Notify": obj }).to_string();
-            emit_json(on_event, ctx, &json);
+            emit_notify_json(
+                on_event,
+                ctx,
+                pane,
+                title,
+                body,
+                permission,
+                sound,
+                request,
+                false,
+                None,
+            );
+        }
+        Event::NotifyPromptV2 {
+            pane,
+            title,
+            body,
+            permission,
+            sound,
+            request,
+            escalated,
+            policy_rule,
+        } => {
+            emit_notify_json(
+                on_event,
+                ctx,
+                pane,
+                title,
+                body,
+                permission,
+                sound,
+                request,
+                escalated,
+                policy_rule,
+            );
         }
         Event::EventDropped { count } => {
             log::warn!("daemon dropped {count} outbound event(s)");
@@ -3218,6 +3242,35 @@ fn handle_event(
             }
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_notify_json(
+    on_event: thurm_event_cb,
+    ctx: &CallbackCtx,
+    pane: PaneId,
+    title: String,
+    body: String,
+    permission: Option<u64>,
+    sound: Option<String>,
+    request: Option<String>,
+    escalated: bool,
+    policy_rule: Option<String>,
+) {
+    let mut obj = serde_json::json!({
+        "pane": pane,
+        "title": title,
+        "body": body,
+        "permission": permission,
+        "sound": sound,
+        "escalated": escalated,
+        "policy_rule": policy_rule,
+    });
+    if let Some(req) = request {
+        obj["request"] = serde_json::Value::String(req);
+    }
+    let json = serde_json::json!({ "Notify": obj }).to_string();
+    emit_json(on_event, ctx, &json);
 }
 
 #[unsafe(no_mangle)]
@@ -3414,6 +3467,7 @@ struct RequestCaps {
     agent_interrupt: bool,
     git_diff: bool,
     git_diff_scopes: bool,
+    agent_policy: bool,
 }
 
 impl RequestCaps {
@@ -3426,6 +3480,7 @@ impl RequestCaps {
             agent_interrupt: client.has_capability(thurm_proto::CAP_AGENT_INTERRUPT),
             git_diff: client.has_capability(thurm_proto::CAP_GIT_DIFF),
             git_diff_scopes: client.has_capability(thurm_proto::CAP_GIT_DIFF_SCOPES),
+            agent_policy: client.has_capability(thurm_proto::CAP_AGENT_POLICY),
         }
     }
 }
@@ -3574,6 +3629,27 @@ fn parse_request_str(json: &str, caps: RequestCaps) -> Result<Request, String> {
                 Ok(Request::GitCommits { pane, limit })
             } else {
                 Err("this daemon does not support git commit history".into())
+            }
+        }
+        Request::GetPolicyAudit(query) => {
+            if caps.agent_policy {
+                Ok(Request::GetPolicyAudit(query))
+            } else {
+                Err("this daemon does not support agent policy auditing".into())
+            }
+        }
+        Request::ClearPolicyAudit => {
+            if caps.agent_policy {
+                Ok(Request::ClearPolicyAudit)
+            } else {
+                Err("this daemon does not support agent policy auditing".into())
+            }
+        }
+        Request::GetPendingPromptV2 { pane } => {
+            if caps.agent_policy {
+                Ok(Request::GetPendingPromptV2 { pane })
+            } else {
+                Err("this daemon does not support agent policy inspection".into())
             }
         }
         other => Ok(other),
@@ -5729,6 +5805,158 @@ pub extern "C" fn thurm_settings_overlay_path() -> *mut c_char {
     )
 }
 
+fn agent_policy_json_for(config_path: &Path) -> String {
+    let view = thurm_config::settings::view_at(config_path);
+    let base_policy = thurm_config::Config::load_from(config_path)
+        .map(|c| c.agents.policy)
+        .unwrap_or_default();
+    let locked_default =
+        (base_policy.default > thurm_config::PolicyDefault::Ask).then_some(base_policy.default);
+    let file_deny_rules: Vec<thurm_config::AgentPolicyRule> = base_policy
+        .rules
+        .iter()
+        .filter(|r| r.action == thurm_config::PolicyAction::Deny)
+        .cloned()
+        .collect();
+
+    let mut policy_default = thurm_config::PolicyDefault::Ask;
+    let mut audit_enabled = true;
+    let mut audit_max_entries = thurm_config::DEFAULT_POLICY_AUDIT_ENTRIES;
+    let mut effective_rules: Vec<thurm_config::AgentPolicyRule> = Vec::new();
+    let mut any_overlay = false;
+    let mut any_file = false;
+
+    if let Some(items) = view.get("settings").and_then(|v| v.as_array()) {
+        for item in items {
+            let Some(key) = item.get("key").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            if !key.starts_with("agents.policy.") {
+                continue;
+            }
+            match item.get("source").and_then(|v| v.as_str()) {
+                Some("overlay") => any_overlay = true,
+                Some("file") => any_file = true,
+                _ => {}
+            }
+            let Some(val) = item.get("value") else {
+                continue;
+            };
+            match key {
+                "agents.policy.default" => {
+                    if let Ok(d) = serde_json::from_value(val.clone()) {
+                        policy_default = d;
+                    }
+                }
+                "agents.policy.audit_enabled" => {
+                    if let Some(b) = val.as_bool() {
+                        audit_enabled = b;
+                    }
+                }
+                "agents.policy.audit_max_entries" => {
+                    if let Some(n) = val.as_u64() {
+                        audit_max_entries = n as usize;
+                    }
+                }
+                "agents.policy.rules" => {
+                    if let Ok(r) = serde_json::from_value(val.clone()) {
+                        effective_rules = r;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let editable_rules: Vec<thurm_config::AgentPolicyRule> = if !file_deny_rules.is_empty()
+        && effective_rules.len() >= file_deny_rules.len()
+        && effective_rules[..file_deny_rules.len()] == file_deny_rules[..]
+    {
+        effective_rules[file_deny_rules.len()..].to_vec()
+    } else if !file_deny_rules.is_empty() {
+        let mut remaining_denies = file_deny_rules.clone();
+        effective_rules
+            .into_iter()
+            .filter(|r| {
+                if r.action == thurm_config::PolicyAction::Deny
+                    && let Some(pos) = remaining_denies.iter().position(|d| d == r)
+                {
+                    remaining_denies.remove(pos);
+                    return false;
+                }
+                true
+            })
+            .collect()
+    } else {
+        effective_rules
+    };
+
+    let source = if any_overlay {
+        "overlay"
+    } else if any_file {
+        "file"
+    } else {
+        "default"
+    };
+
+    let mut obj = serde_json::json!({
+        "default": policy_default,
+        "audit_enabled": audit_enabled,
+        "audit_max_entries": audit_max_entries,
+        "source": source,
+        "locked_default": locked_default,
+        "file_deny_rules": file_deny_rules,
+        "rules": editable_rules,
+    });
+    if let Some(err) = view.get("error").filter(|v| !v.is_null())
+        && let Some(map) = obj.as_object_mut()
+    {
+        map.insert("error".to_owned(), err.clone());
+    }
+    obj.to_string()
+}
+
+#[cfg(not(feature = "mobile"))]
+fn agent_policy_save_for(config_path: &Path, raw: &str) -> Result<(), String> {
+    let policy: thurm_config::AgentPolicyConfig =
+        serde_json::from_str(raw).map_err(|e| format!("invalid policy JSON: {e}"))?;
+    policy.validate()?;
+    thurm_config::save_agent_policy(config_path, &policy)
+}
+
+/// Returns the effective `[agents.policy]` configuration and lock/floor metadata as JSON.
+/// Free the returned string with [`thurm_string_free`].
+#[unsafe(no_mangle)]
+pub extern "C" fn thurm_agent_policy_json() -> *mut c_char {
+    into_c(agent_policy_json_for(&thurm_config::config_path()))
+}
+
+/// Validates and atomically saves `[agents.policy]` JSON into `settings.toml` (`0600`,
+/// `O_NOFOLLOW`, honoring `config.toml` floors and immutable `deny` rules). Returns `NULL` on
+/// success, or a heap-allocated UTF-8 error string to free with [`thurm_string_free`].
+/// Unsupported on mobile (`feature = "mobile"`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_agent_policy_save(json: *const c_char) -> *mut c_char {
+    #[cfg(feature = "mobile")]
+    {
+        let _ = json;
+        into_c("unsupported on mobile".into())
+    }
+    #[cfg(not(feature = "mobile"))]
+    {
+        if json.is_null() {
+            return into_c("null policy JSON".into());
+        }
+        let Ok(raw) = (unsafe { CStr::from_ptr(json) }).to_str() else {
+            return into_c("invalid UTF-8 in policy JSON".into());
+        };
+        match agent_policy_save_for(&thurm_config::config_path(), raw) {
+            Ok(()) => std::ptr::null_mut(),
+            Err(e) => into_c(e),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6224,6 +6452,7 @@ mod tests {
             agent_interrupt: true,
             git_diff: true,
             git_diff_scopes: true,
+            agent_policy: true,
         };
         let caps_none = RequestCaps {
             idempotency: false,
@@ -6233,6 +6462,7 @@ mod tests {
             agent_interrupt: false,
             git_diff: false,
             git_diff_scopes: false,
+            agent_policy: false,
         };
         assert!(matches!(
             parse_request_str(
@@ -7293,9 +7523,50 @@ mod tests {
         assert_eq!(v0["Notify"]["pane"], 4);
         assert_eq!(v0["Notify"]["permission"], 9);
         assert_eq!(v0["Notify"]["request"], "Bash: git status");
+        assert_eq!(v0["Notify"]["escalated"], false);
+        assert_eq!(v0["Notify"]["policy_rule"], serde_json::Value::Null);
         let v1: serde_json::Value = serde_json::from_str(&got[1]).unwrap();
         assert_eq!(v1["Notify"]["pane"], 5);
         assert!(v1["Notify"].get("request").is_none());
+        assert_eq!(v1["Notify"]["escalated"], false);
+        assert_eq!(v1["Notify"]["policy_rule"], serde_json::Value::Null);
+
+        handle_event(
+            &shared,
+            Event::NotifyPromptV2 {
+                pane: 6,
+                title: "Claude Code".into(),
+                body: "Permission escalated".into(),
+                permission: Some(11),
+                sound: Some("Sosumi".into()),
+                request: Some("Bash: rm -rf target".into()),
+                escalated: true,
+                policy_rule: Some("escalate-destructive".into()),
+            },
+            Some(on_ev),
+            None,
+            &ctx,
+        );
+        handle_event(
+            &shared,
+            Event::PolicyAuditAdded(thurm_proto::PolicyAuditEntry {
+                id: 1,
+                timestamp_ms: 1_700_000_000_000,
+                pane: 6,
+                agent: "claude".into(),
+                workspace: None,
+                repo_root: None,
+                tool: Some("Bash".into()),
+                verbatim_request: Some("Bash: rm -rf target".into()),
+                decision: thurm_proto::PolicyDecisionKind::Escalate,
+                rule_name: Some("escalate-destructive".into()),
+                safety_override: Some("destructive".into()),
+                escalated: true,
+            }),
+            Some(on_ev),
+            None,
+            &ctx,
+        );
 
         handle_event(
             &shared,
@@ -7305,9 +7576,20 @@ mod tests {
             &ctx,
         );
         let got_after = events.lock().clone();
-        assert_eq!(got_after.len(), 3);
+        assert_eq!(got_after.len(), 5);
         let v2: serde_json::Value = serde_json::from_str(&got_after[2]).unwrap();
-        assert_eq!(v2["EventDropped"]["count"], 12);
+        assert_eq!(v2["Notify"]["pane"], 6);
+        assert_eq!(v2["Notify"]["permission"], 11);
+        assert_eq!(v2["Notify"]["sound"], "Sosumi");
+        assert_eq!(v2["Notify"]["request"], "Bash: rm -rf target");
+        assert_eq!(v2["Notify"]["escalated"], true);
+        assert_eq!(v2["Notify"]["policy_rule"], "escalate-destructive");
+        let v3: serde_json::Value = serde_json::from_str(&got_after[3]).unwrap();
+        assert_eq!(v3["PolicyAuditAdded"]["id"], 1);
+        assert_eq!(v3["PolicyAuditAdded"]["decision"], "escalate");
+        assert_eq!(v3["PolicyAuditAdded"]["escalated"], true);
+        let v4: serde_json::Value = serde_json::from_str(&got_after[4]).unwrap();
+        assert_eq!(v4["EventDropped"]["count"], 12);
 
         drop(ctx);
         unsafe { drop(Arc::from_raw(raw as *const Mutex<Vec<String>>)) };
@@ -11813,6 +12095,7 @@ mod tests {
             agent_interrupt: true,
             git_diff: true,
             git_diff_scopes: true,
+            agent_policy: true,
         };
         let caps_none = RequestCaps {
             idempotency: false,
@@ -11822,6 +12105,7 @@ mod tests {
             agent_interrupt: false,
             git_diff: false,
             git_diff_scopes: false,
+            agent_policy: false,
         };
 
         // Gating when capability is absent.
@@ -11848,11 +12132,30 @@ mod tests {
             .is_err()
         );
         assert!(parse_request_str(r#"{"InterruptAgent":{"pane":7}}"#, caps_none).is_err());
+        assert!(parse_request_str(r#"{"GetPolicyAudit":{}}"#, caps_none).is_err());
+        assert!(parse_request_str(r#""ClearPolicyAudit""#, caps_none).is_err());
+        assert!(parse_request_str(r#"{"GetPendingPromptV2":{"pane":7}}"#, caps_none).is_err());
 
         // Accepted when capability is present.
         assert!(matches!(
             parse_request_str(r#"{"GetPendingPrompt":{"pane":7}}"#, caps_all),
             Ok(Request::GetPendingPrompt { pane: 7 })
+        ));
+        assert!(matches!(
+            parse_request_str(r#"{"GetPolicyAudit":{"pane":7,"decision":"deny","limit":20}}"#, caps_all),
+            Ok(Request::GetPolicyAudit(thurm_proto::PolicyAuditQuery {
+                pane: Some(7),
+                decision: Some(thurm_proto::PolicyDecisionKind::Deny),
+                limit: Some(20),
+            }))
+        ));
+        assert!(matches!(
+            parse_request_str(r#""ClearPolicyAudit""#, caps_all),
+            Ok(Request::ClearPolicyAudit)
+        ));
+        assert!(matches!(
+            parse_request_str(r#"{"GetPendingPromptV2":{"pane":7}}"#, caps_all),
+            Ok(Request::GetPendingPromptV2 { pane: 7 })
         ));
         assert!(matches!(
             parse_request_str(r#"{"InterruptAgent":{"pane":7}}"#, caps_all),
@@ -12218,6 +12521,7 @@ mod tests {
             agent_interrupt: true,
             git_diff: true,
             git_diff_scopes: true,
+            agent_policy: true,
         };
         let caps_legacy_diff = RequestCaps {
             git_diff_scopes: false,
@@ -12231,6 +12535,7 @@ mod tests {
             agent_interrupt: false,
             git_diff: false,
             git_diff_scopes: false,
+            agent_policy: false,
         };
 
         // Fail closed when capabilities are absent.
@@ -12563,5 +12868,189 @@ mod tests {
         ));
         unsafe { thurm_disconnect(modern_c) };
         modern_srv.join().unwrap();
+    }
+
+    #[test]
+    fn connect_to_advertises_agent_policy_capability() {
+        use std::os::unix::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("thurm-ffi-caps-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("thurm.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            let (mut s_stream, _) = listener.accept().unwrap();
+            let hello: thurm_proto::Envelope =
+                thurm_proto::codec::read_message(&mut s_stream).unwrap().unwrap();
+            let caps = hello_caps(&hello.request);
+            assert!(
+                caps.contains(&thurm_proto::CAP_AGENT_POLICY.to_owned()),
+                "expected CAP_AGENT_POLICY in Hello caps: {caps:?}"
+            );
+            assert!(caps.contains(&thurm_proto::CAP_PENDING_PROMPT.to_owned()));
+            thurm_proto::codec::write_message(
+                &mut s_stream,
+                &thurm_proto::ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .copied()
+                            .map(str::to_owned)
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+            let _ = thurm_proto::codec::read_message::<_, thurm_proto::Envelope>(&mut s_stream);
+        });
+
+        let c_sock = CString::new(sock.to_str().unwrap()).unwrap();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let client = unsafe {
+            thurm_connect_socket(
+                c_sock.as_ptr(),
+                std::ptr::null(),
+                c"ffi-cap-test".as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(!client.is_null());
+        if !err.is_null() {
+            unsafe { thurm_string_free(err) };
+        }
+        assert!(unsafe {
+            thurm_has_capability(client, c"agent-policy".as_ptr())
+        });
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn agent_policy_ffi_validates_pointers_and_mobile_stub() {
+        let null_err = unsafe { thurm_agent_policy_save(std::ptr::null()) };
+        assert!(!null_err.is_null());
+        let null_msg = unsafe { CStr::from_ptr(null_err) }.to_str().unwrap().to_owned();
+        unsafe { thurm_string_free(null_err) };
+        #[cfg(feature = "mobile")]
+        assert_eq!(null_msg, "unsupported on mobile");
+        #[cfg(not(feature = "mobile"))]
+        assert!(null_msg.contains("null"), "{null_msg}");
+
+        let bad_utf8 = [0xffu8, 0];
+        let utf8_err = unsafe { thurm_agent_policy_save(bad_utf8.as_ptr().cast()) };
+        assert!(!utf8_err.is_null());
+        let utf8_msg = unsafe { CStr::from_ptr(utf8_err) }.to_str().unwrap().to_owned();
+        unsafe { thurm_string_free(utf8_err) };
+        #[cfg(feature = "mobile")]
+        assert_eq!(utf8_msg, "unsupported on mobile");
+        #[cfg(not(feature = "mobile"))]
+        assert!(utf8_msg.contains("UTF-8"), "{utf8_msg}");
+    }
+
+    #[cfg(not(feature = "mobile"))]
+    #[test]
+    fn agent_policy_json_and_save_enforce_validation_floor_and_symlinks() {
+        let dir = std::env::temp_dir().join(format!("thurm-ffi-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.toml");
+        let overlay_path = dir.join("settings.toml");
+
+        std::fs::write(
+            &cfg_path,
+            r#"
+[agents.policy]
+default = "escalate"
+
+[[agents.policy.rules]]
+name = "deny-sudo"
+action = "deny"
+tools = ["Bash"]
+command_glob = "sudo *"
+"#,
+        )
+        .unwrap();
+
+        let initial: serde_json::Value =
+            serde_json::from_str(&agent_policy_json_for(&cfg_path)).unwrap();
+        assert_eq!(initial["default"], "escalate");
+        assert_eq!(initial["audit_enabled"], true);
+        assert_eq!(initial["audit_max_entries"], 1000);
+        assert_eq!(initial["source"], "file");
+        assert_eq!(initial["locked_default"], "escalate");
+        assert_eq!(initial["file_deny_rules"].as_array().unwrap().len(), 1);
+        assert_eq!(initial["file_deny_rules"][0]["name"], "deny-sudo");
+        assert!(initial["rules"].as_array().unwrap().is_empty());
+
+        // Reject default = "allow", invalid regex, empty selector, unknown field, and relaxing floor.
+        for bad_json in [
+            r#"{"default":"allow","audit_enabled":true,"audit_max_entries":1000,"rules":[]}"#,
+            r#"{"default":"escalate","audit_enabled":true,"audit_max_entries":1000,"rules":[{"name":"bad","action":"allow","tools":["Bash"],"command_regex":"["}]}"#,
+            r#"{"default":"escalate","audit_enabled":true,"audit_max_entries":1000,"rules":[{"name":"empty","action":"ask"}]}"#,
+            r#"{"default":"escalate","audit_enabled":true,"audit_max_entries":1000,"rules":[],"unknown_field":1}"#,
+            r#"{"default":"ask","audit_enabled":true,"audit_max_entries":1000,"rules":[]}"#,
+        ] {
+            assert!(
+                agent_policy_save_for(&cfg_path, bad_json).is_err(),
+                "expected rejection for {bad_json}"
+            );
+        }
+        assert!(!overlay_path.exists());
+
+        // Valid save writes settings.toml privately (0o600) and surfaces overlay source + rules.
+        let good_json = serde_json::json!({
+            "default": "deny",
+            "audit_enabled": false,
+            "audit_max_entries": 250,
+            "rules": [{
+                "name": "allow-read",
+                "action": "allow",
+                "tools": ["Read"]
+            }]
+        })
+        .to_string();
+        agent_policy_save_for(&cfg_path, &good_json).unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&overlay_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let after: serde_json::Value =
+            serde_json::from_str(&agent_policy_json_for(&cfg_path)).unwrap();
+        assert_eq!(after["default"], "deny");
+        assert_eq!(after["audit_enabled"], false);
+        assert_eq!(after["audit_max_entries"], 250);
+        assert_eq!(after["source"], "overlay");
+        assert_eq!(after["locked_default"], "escalate");
+        assert_eq!(after["file_deny_rules"].as_array().unwrap().len(), 1);
+        assert_eq!(after["file_deny_rules"][0]["name"], "deny-sudo");
+        assert_eq!(after["rules"].as_array().unwrap().len(), 1);
+        assert_eq!(after["rules"][0]["name"], "allow-read");
+
+        // Symlinked settings.toml is refused by replace_file_private (O_NOFOLLOW).
+        #[cfg(unix)]
+        {
+            let target = dir.join("elsewhere.toml");
+            std::fs::write(&target, "").unwrap();
+            std::fs::remove_file(&overlay_path).unwrap();
+            std::os::unix::fs::symlink(&target, &overlay_path).unwrap();
+            assert!(agent_policy_save_for(&cfg_path, &good_json).is_err());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

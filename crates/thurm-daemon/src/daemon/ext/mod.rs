@@ -264,8 +264,19 @@ impl Daemon {
                 let req: Request =
                     serde_json::from_value(p.get("request").cloned().ok_or("missing \"request\"")?)
                         .map_err(|e| format!("bad request: {e}"))?;
-                if matches!(req, Request::Hello { .. } | Request::Ext { .. }) {
+                if matches!(
+                    req,
+                    Request::Hello { .. }
+                        | Request::Ext { .. }
+                        | Request::GetPolicyAudit(_)
+                        | Request::ClearPolicyAudit
+                ) {
                     return Err("not through `request`".into());
+                }
+                if let Request::SetSetting { ref key, .. } = req
+                    && (key == "agents.policy" || key.starts_with("agents.policy."))
+                {
+                    return Err("agents.policy settings cannot be modified by extensions".into());
                 }
                 // Clipboard requests carry up to 32 MiB, which JSON would make many times that,
                 // past the daemon's bound on clipboard data: sent as themselves.
@@ -1468,6 +1479,9 @@ impl Daemon {
                 pane, title, body, ..
             }
             | Event::NotifyPrompt {
+                pane, title, body, ..
+            }
+            | Event::NotifyPromptV2 {
                 pane, title, body, ..
             } => self.emit(
                 "notification",

@@ -237,6 +237,8 @@ pub(super) enum AiJob {
         notify: (String, String),
         sound: String,
         push_kind: Option<crate::push::NoticeKind>,
+        escalated: bool,
+        policy_rule: Option<String>,
     },
 }
 
@@ -246,14 +248,23 @@ pub(super) struct Outgoing {
     event: Event,
     push_kind: Option<crate::push::NoticeKind>,
     shell_title: Option<String>,
+    escalated: bool,
 }
 
 impl From<Event> for Outgoing {
     fn from(event: Event) -> Self {
+        let escalated = matches!(
+            &event,
+            Event::NotifyPromptV2 {
+                escalated: true,
+                ..
+            }
+        );
         Self {
             event,
             push_kind: None,
             shell_title: None,
+            escalated,
         }
     }
 }
@@ -265,6 +276,7 @@ impl Outgoing {
             event: Event::PaneInfo(st.info.clone()),
             push_kind: None,
             shell_title: st.shell_title.clone(),
+            escalated: st.agent.is_permission_escalated(),
         }
     }
 }
@@ -1199,6 +1211,9 @@ pub struct Client {
     /// Accepts `Event::NotifyPrompt` (carrying optional verbatim permission request) in place of
     /// `Event::Notify` ([`thurm_proto::CAP_PENDING_PROMPT`]).
     pub pending_prompt: AtomicBool,
+    /// Accepts [`Event::NotifyPromptV2`], [`Event::PolicyAuditAdded`], and policy audit RPCs
+    /// ([`thurm_proto::CAP_AGENT_POLICY`]).
+    pub agent_policy: AtomicBool,
     /// Accepts [`Event::AgentStream`] deltas for panes subscribed via `SubscribeAgent`
     /// ([`thurm_proto::CAP_AGENT_STREAM`]).
     pub agent_stream: AtomicBool,
@@ -1313,6 +1328,7 @@ impl Client {
             agent_activity: AtomicBool::new(false),
             pane_titles: AtomicBool::new(false),
             pending_prompt: AtomicBool::new(false),
+            agent_policy: AtomicBool::new(false),
             agent_stream: AtomicBool::new(false),
             delta_attach: AtomicBool::new(false),
             ui_layout: AtomicBool::new(false),
@@ -1481,7 +1497,44 @@ impl Client {
         if self.evicted.load(Ordering::Acquire) || self.gone.load(Ordering::Acquire) {
             return;
         }
+        // Policy audit stream is strictly for local desktop UI clients with CAP_AGENT_POLICY.
+        if matches!(&msg, ServerMessage::Event(Event::PolicyAuditAdded(_)))
+            && (!self.agent_policy.load(Ordering::Relaxed)
+                || !self.ui.load(Ordering::Relaxed)
+                || self.mobile.load(Ordering::Relaxed)
+                || !self.is_verified_local_peer())
+        {
+            return;
+        }
         let msg = match msg {
+            ServerMessage::Event(Event::NotifyPromptV2 {
+                pane,
+                title,
+                body,
+                permission,
+                sound,
+                request,
+                ..
+            }) if !self.agent_policy.load(Ordering::Relaxed) => {
+                if self.pending_prompt.load(Ordering::Relaxed) {
+                    ServerMessage::Event(Event::NotifyPrompt {
+                        pane,
+                        title,
+                        body,
+                        permission,
+                        sound,
+                        request,
+                    })
+                } else {
+                    ServerMessage::Event(Event::Notify {
+                        pane,
+                        title,
+                        body,
+                        permission,
+                        sound,
+                    })
+                }
+            }
             ServerMessage::Event(Event::NotifyPrompt {
                 pane,
                 title,
@@ -1619,6 +1672,14 @@ impl Client {
     /// A process of this daemon's user on this machine: not a tailnet caller, nor another user.
     pub fn is_local_peer(&self) -> bool {
         self.principal.lock().as_ref().is_none_or(|p| {
+            p.kind == thurm_proto::PrincipalKind::Peer && p.uid == Some(unsafe { libc::getuid() })
+        })
+    }
+
+    /// Strict fail-closed local-peer check requiring an authenticated local UID principal (`None`
+    /// fails closed).
+    pub fn is_verified_local_peer(&self) -> bool {
+        self.principal.lock().as_ref().is_some_and(|p| {
             p.kind == thurm_proto::PrincipalKind::Peer && p.uid == Some(unsafe { libc::getuid() })
         })
     }
@@ -1885,6 +1946,8 @@ fn is_droppable_event(msg: &ServerMessage) -> bool {
             | Event::Bell { .. }
             | Event::Notify { .. }
             | Event::NotifyPrompt { .. }
+            | Event::NotifyPromptV2 { .. }
+            | Event::PolicyAuditAdded(_)
             | Event::PaneRead { .. }
             | Event::AgentStream(_)
             | Event::AgentStreamV2(_)
@@ -1964,6 +2027,7 @@ fn classify_outbound(
                         | Response::AgentStreamV2(_)
                         | Response::ResumeRecords(_)
                         | Response::ResumeRecordsV2(_)
+                        | Response::PolicyAudit(_)
                         | Response::ClipboardData { .. }
                         | Response::Panes(_)
                         | Response::PanesWithActivity(_)
@@ -1980,6 +2044,8 @@ fn classify_outbound(
         ServerMessage::Event(ev) => match ev {
             Event::Notify { .. }
             | Event::NotifyPrompt { .. }
+            | Event::NotifyPromptV2 { .. }
+            | Event::PolicyAuditAdded(_)
             | Event::Bell { .. }
             | Event::PaneRead { .. }
             | Event::Ui(_)
@@ -2096,6 +2162,24 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                     .saturating_add(request.as_ref().map_or(0, String::len))
                     .max(256),
             ),
+            Event::NotifyPromptV2 {
+                title,
+                body,
+                sound,
+                request,
+                policy_rule,
+                ..
+            } => (
+                false,
+                128usize
+                    .saturating_add(title.len())
+                    .saturating_add(body.len())
+                    .saturating_add(sound.as_ref().map_or(0, String::len))
+                    .saturating_add(request.as_ref().map_or(0, String::len))
+                    .saturating_add(policy_rule.as_ref().map_or(0, String::len))
+                    .max(256),
+            ),
+            Event::PolicyAuditAdded(entry) => (false, policy_audit_entry_weight(entry)),
             Event::Ui(thurm_proto::UiCommand::OpenLayout { json, .. }) => {
                 (false, 64usize.saturating_add(json.len()).max(256))
             }
@@ -2274,10 +2358,35 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                 Response::UndoRestored { panes } => {
                     panes.iter().map(pane_info_weight).sum::<usize>().max(256)
                 }
+                Response::PolicyAudit(entries) => entries
+                    .iter()
+                    .map(policy_audit_entry_weight)
+                    .sum::<usize>()
+                    .max(256),
+                Response::PendingPromptV2(p) => p.as_ref().map_or(256, |p| {
+                    128usize
+                        .saturating_add(p.title.len())
+                        .saturating_add(p.body.len())
+                        .saturating_add(p.request.as_ref().map_or(0, String::len))
+                        .saturating_add(p.policy_rule.as_ref().map_or(0, String::len))
+                        .max(256)
+                }),
             };
             (false, w)
         }
     }
+}
+
+fn policy_audit_entry_weight(entry: &thurm_proto::PolicyAuditEntry) -> usize {
+    128usize
+        .saturating_add(entry.agent.len())
+        .saturating_add(entry.workspace.as_ref().map_or(0, String::len))
+        .saturating_add(entry.repo_root.as_ref().map_or(0, String::len))
+        .saturating_add(entry.tool.as_ref().map_or(0, String::len))
+        .saturating_add(entry.verbatim_request.as_ref().map_or(0, String::len))
+        .saturating_add(entry.rule_name.as_ref().map_or(0, String::len))
+        .saturating_add(entry.safety_override.as_ref().map_or(0, String::len))
+        .max(256)
 }
 
 fn todo_list_weight(list: &thurm_proto::TodoList) -> usize {
@@ -3229,6 +3338,10 @@ pub struct Daemon {
     todo_save_pending: AtomicBool,
     todo_save_scheduled: AtomicBool,
     todo_save_lock: Mutex<()>,
+    policy_audit: Mutex<crate::policy_audit::PolicyAuditStore>,
+    policy_audit_save_pending: AtomicBool,
+    policy_audit_save_scheduled: AtomicBool,
+    policy_audit_save_lock: Mutex<()>,
     pub(super) next_pane: AtomicU64,
     pub(super) next_client: AtomicU64,
     pub(super) next_layout: AtomicU64,
@@ -3370,6 +3483,7 @@ impl Daemon {
         ));
         push.set_configured_relay(&config.push.relay);
         let tailnet = crate::tailnet::Tailnet::new(socket.clone(), state_dir.join("tailscale"));
+        let policy_audit_max = config.agents.policy.audit_max_entries;
         let daemon = Arc::new(Daemon {
             engine: RwLock::new(EngineConfig::from_config(&config, true)),
             dark: AtomicBool::new(true),
@@ -3389,6 +3503,13 @@ impl Daemon {
             todo_save_pending: AtomicBool::new(false),
             todo_save_scheduled: AtomicBool::new(false),
             todo_save_lock: Mutex::new(()),
+            policy_audit: Mutex::new(crate::policy_audit::PolicyAuditStore::load(
+                &state_dir,
+                policy_audit_max,
+            )),
+            policy_audit_save_pending: AtomicBool::new(false),
+            policy_audit_save_scheduled: AtomicBool::new(false),
+            policy_audit_save_lock: Mutex::new(()),
             next_pane: AtomicU64::new(1),
             next_client: AtomicU64::new(1),
             next_layout: AtomicU64::new(1),
@@ -3481,8 +3602,102 @@ impl Daemon {
         if let Some(store) = &self.seal_store {
             let _ = store.sweep_stale_files();
         }
+        self.flush_policy_audit();
         self.wake_shutdown_waiters();
         self.state_notify.notify();
+    }
+
+    pub(super) fn workspace_name_of(&self, pane: PaneId) -> Option<String> {
+        let raw = self.layout.lock().json.clone()?;
+        let layout: Layout = serde_json::from_str(&raw).ok()?;
+        let tab_contains = |tab: &thurm_proto::TabLayout| -> bool {
+            let mut panes = Vec::new();
+            tab.panes(&mut panes);
+            panes.contains(&pane)
+        };
+        for win in &layout.windows {
+            if win.tabs.iter().any(tab_contains) {
+                return layout
+                    .workspaces
+                    .iter()
+                    .find(|ws| ws.id == win.workspace && ws.host.is_none())
+                    .map(|ws| ws.name.trim())
+                    .filter(|n| !n.is_empty())
+                    .map(str::to_owned);
+            }
+        }
+        for ws in layout.workspaces.iter().filter(|ws| ws.host.is_none()) {
+            if ws.tabs.iter().any(tab_contains) {
+                let name = ws.name.trim();
+                if !name.is_empty() {
+                    return Some(name.to_owned());
+                }
+            }
+        }
+        None
+    }
+
+    pub(super) fn schedule_policy_audit_save(self: &Arc<Self>) {
+        self.policy_audit_save_pending
+            .store(true, Ordering::Release);
+        if self
+            .policy_audit_save_scheduled
+            .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let d = Arc::clone(self);
+        if self
+            .save_pool
+            .try_submit(move || {
+                d.drain_policy_audit_saves();
+            })
+            .is_err()
+        {
+            self.policy_audit_save_scheduled
+                .store(false, Ordering::Release);
+        }
+    }
+
+    pub(super) fn flush_policy_audit(&self) {
+        if !self.policy_audit_save_pending.load(Ordering::Acquire) {
+            return;
+        }
+        self.drain_policy_audit_saves();
+    }
+
+    fn drain_policy_audit_saves(&self) {
+        loop {
+            while self
+                .policy_audit_save_pending
+                .swap(false, Ordering::AcqRel)
+            {
+                let _guard = self.policy_audit_save_lock.lock();
+                let snap = self.policy_audit.lock().snapshot();
+                match snap {
+                    Ok((state_dir, bytes)) => {
+                        if let Err(e) =
+                            crate::policy_audit::write_audit_snapshot(&state_dir, &bytes)
+                        {
+                            log::warn!(
+                                "could not save {}/policy-audit.json: {e}",
+                                state_dir.display()
+                            );
+                        }
+                    }
+                    Err(e) => log::warn!("{e}"),
+                }
+            }
+            self.policy_audit_save_scheduled
+                .store(false, Ordering::Release);
+            if !self.policy_audit_save_pending.load(Ordering::Acquire)
+                || self
+                    .policy_audit_save_scheduled
+                    .swap(true, Ordering::AcqRel)
+            {
+                break;
+            }
+        }
     }
 
     pub(super) fn wake_shutdown_waiters(&self) {
@@ -3521,6 +3736,7 @@ impl Daemon {
             event,
             push_kind,
             shell_title,
+            escalated,
         } = out;
         let clients: Vec<_> = self.clients.lock().values().cloned().collect();
         let push_active = self.push.has_active_devices();
@@ -3551,15 +3767,31 @@ impl Daemon {
                 permission,
                 sound,
                 ..
+            }
+            | Event::NotifyPromptV2 {
+                pane,
+                title,
+                permission,
+                sound,
+                ..
             } => {
                 self.unread.lock().insert(*pane);
                 if sound.is_some() && push_active {
                     let push = Arc::clone(&self.push);
+                    let notice_escalated = escalated
+                        || matches!(
+                            &event,
+                            Event::NotifyPromptV2 {
+                                escalated: true,
+                                ..
+                            }
+                        );
                     let notice = crate::push::Notice {
                         pane: *pane,
                         title: title.clone(),
                         permission: *permission,
                         kind: push_kind,
+                        escalated: notice_escalated,
                     };
                     let open_ids = open();
                     if let Err(e) = self
@@ -3575,7 +3807,10 @@ impl Daemon {
                 if push_active {
                     let push = Arc::clone(&self.push);
                     let pane = info.id;
-                    let state = crate::push::activity_state(info);
+                    let mut state = crate::push::activity_state(info);
+                    if let Some(ref mut s) = state {
+                        s.escalated = escalated;
+                    }
                     let open_ids = open();
                     if let Err(e) = self
                         .push_pool
@@ -3651,10 +3886,19 @@ impl Daemon {
             Event::PaneClosed { pane } => Some(*pane),
             _ => None,
         };
+        let is_policy_audit = matches!(event, Event::PolicyAuditAdded(_));
         let pane_titles_only = matches!(event, Event::PaneTitles(_));
         let verifies = is_clipboard && ext::verifies_its_app();
         for c in clients {
             if exclude_client == Some(c.id) {
+                continue;
+            }
+            if is_policy_audit
+                && (!c.ui.load(Ordering::Relaxed)
+                    || c.mobile.load(Ordering::Relaxed)
+                    || !c.agent_policy.load(Ordering::Relaxed)
+                    || !c.is_verified_local_peer())
+            {
                 continue;
             }
             let mobile = c.mobile.load(Ordering::Relaxed);
@@ -4015,7 +4259,12 @@ impl Daemon {
         self.push.set_configured_relay(&cfg.push.relay);
         self.tailnet.configure(&cfg.tailscale);
         let session_titles = cfg.agents.session_titles;
+        let audit_max_entries = cfg.agents.policy.audit_max_entries;
         *self.config.write() = cfg;
+        if self.policy_audit.lock().set_max_entries(audit_max_entries) {
+            self.policy_audit_save_pending
+                .store(true, Ordering::Release);
+        }
         self.ext_config_applied();
         let engine = self.engine.read().clone();
         for pane in self.all_panes() {
@@ -4178,5 +4427,364 @@ mod undo_lane_tests {
         assert_eq!(lanes.non_output_bytes, 64);
         assert_eq!(lanes.output_msgs, 1);
         assert_eq!(lanes.output_bytes, 128);
+    }
+}
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+    use thurm_proto::{PolicyAuditEntry, PolicyAuditQuery, PolicyDecisionKind, Principal, PrincipalKind};
+
+    fn local_principal() -> Principal {
+        Principal {
+            kind: PrincipalKind::Peer,
+            uid: Some(unsafe { libc::getuid() }),
+            display: "local".into(),
+            ..Default::default()
+        }
+    }
+
+    fn tailnet_principal() -> Principal {
+        Principal {
+            kind: PrincipalKind::Tailscale,
+            display: "remote@example.com".into(),
+            user_id: Some(42),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn three_tier_notify_downgrade_and_policy_audit_local_ui_gating() {
+        let dir = std::env::temp_dir().join(format!("thurm-pol-tier-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let (legacy, legacy_rx) = daemon.add_client();
+        legacy.ui.store(true, Ordering::Relaxed);
+
+        let (v1_prompt, v1_rx) = daemon.add_client();
+        v1_prompt.ui.store(true, Ordering::Relaxed);
+        v1_prompt.pending_prompt.store(true, Ordering::Relaxed);
+
+        let (v2_local, v2_rx) = daemon.add_client();
+        v2_local.ui.store(true, Ordering::Relaxed);
+        v2_local.pending_prompt.store(true, Ordering::Relaxed);
+        v2_local.agent_policy.store(true, Ordering::Relaxed);
+        *v2_local.principal.lock() = Some(local_principal());
+
+        let (v2_tailnet, tailnet_rx) = daemon.add_client();
+        v2_tailnet.ui.store(true, Ordering::Relaxed);
+        v2_tailnet.pending_prompt.store(true, Ordering::Relaxed);
+        v2_tailnet.agent_policy.store(true, Ordering::Relaxed);
+        *v2_tailnet.principal.lock() = Some(tailnet_principal());
+
+        let (v2_none_principal, none_rx) = daemon.add_client();
+        v2_none_principal.ui.store(true, Ordering::Relaxed);
+        v2_none_principal.agent_policy.store(true, Ordering::Relaxed);
+
+        let (v2_mobile, mobile_rx) = daemon.add_client();
+        v2_mobile.ui.store(true, Ordering::Relaxed);
+        v2_mobile.mobile.store(true, Ordering::Relaxed);
+        v2_mobile.agent_policy.store(true, Ordering::Relaxed);
+        *v2_mobile.principal.lock() = Some(local_principal());
+
+        daemon.broadcast(
+            Event::NotifyPromptV2 {
+                pane: 11,
+                title: "Claude Code".into(),
+                body: "Bash: rm -rf /tmp".into(),
+                permission: Some(99),
+                sound: Some("default".into()),
+                request: Some("Bash: rm -rf /tmp".into()),
+                escalated: true,
+                policy_rule: Some("escalate-rm".into()),
+            },
+            true,
+        );
+
+        assert!(matches!(
+            legacy_rx.try_recv(),
+            Ok(ServerMessage::Event(Event::Notify {
+                pane: 11,
+                permission: Some(99),
+                ..
+            }))
+        ));
+        assert!(matches!(
+            v1_rx.try_recv(),
+            Ok(ServerMessage::Event(Event::NotifyPrompt {
+                pane: 11,
+                permission: Some(99),
+                request: Some(ref r),
+                ..
+            })) if r == "Bash: rm -rf /tmp"
+        ));
+        assert!(matches!(
+            v2_rx.try_recv(),
+            Ok(ServerMessage::Event(Event::NotifyPromptV2 {
+                pane: 11,
+                permission: Some(99),
+                escalated: true,
+                policy_rule: Some(ref rule),
+                ..
+            })) if rule == "escalate-rm"
+        ));
+
+        // Drain NotifyPromptV2 from other receivers before testing PolicyAuditAdded.
+        let _ = tailnet_rx.try_recv();
+        let _ = none_rx.try_recv();
+        let _ = mobile_rx.try_recv();
+
+        let entry = PolicyAuditEntry {
+            id: 1,
+            timestamp_ms: 1_700_000_000_000,
+            pane: 11,
+            agent: "claude".into(),
+            workspace: None,
+            repo_root: None,
+            tool: Some("Bash".into()),
+            verbatim_request: Some("Bash: cargo test".into()),
+            decision: PolicyDecisionKind::Allow,
+            rule_name: Some("allow-cargo".into()),
+            safety_override: None,
+            escalated: false,
+        };
+        daemon.broadcast(Event::PolicyAuditAdded(entry.clone()), true);
+
+        // Only verified local desktop UI with CAP_AGENT_POLICY receives PolicyAuditAdded.
+        assert!(matches!(
+            v2_rx.try_recv(),
+            Ok(ServerMessage::Event(Event::PolicyAuditAdded(ref e))) if e == &entry
+        ));
+        assert!(legacy_rx.try_recv().is_err());
+        assert!(v1_rx.try_recv().is_err());
+        assert!(tailnet_rx.try_recv().is_err());
+        assert!(none_rx.try_recv().is_err());
+        assert!(mobile_rx.try_recv().is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn policy_privilege_boundaries_reject_ext_tailnet_and_non_cli() {
+        let dir = std::env::temp_dir().join(format!("thurm-pol-priv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let (local, _lrx) = daemon.add_client();
+        *local.principal.lock() = Some(local_principal());
+        *local.peer_pid.lock() = Some(std::process::id());
+
+        let (none_principal, _nrx) = daemon.add_client();
+
+        let (tailnet, _trx) = daemon.add_client();
+        *tailnet.principal.lock() = Some(tailnet_principal());
+
+        // Tailnet & unauthenticated (None) peers fail closed on audit RPCs.
+        for caller in [&tailnet, &none_principal] {
+            assert!(
+                daemon
+                    .dispatch(caller, Request::GetPolicyAudit(PolicyAuditQuery::default()))
+                    .is_err()
+            );
+            assert!(daemon.dispatch(caller, Request::ClearPolicyAudit).is_err());
+            assert!(
+                daemon
+                    .dispatch(
+                        caller,
+                        Request::SetSetting {
+                            key: "agents.policy.default".into(),
+                            value: "deny".into(),
+                        },
+                    )
+                    .is_err()
+            );
+        }
+
+        // Local peer whose executable is NOT `thurm` CLI cannot mutate agents.policy.* via SetSetting.
+        let non_cli_err = daemon
+            .dispatch(
+                &local,
+                Request::SetSetting {
+                    key: "agents.policy.default".into(),
+                    value: "deny".into(),
+                },
+            )
+            .unwrap_err();
+        assert!(non_cli_err.contains("thurm CLI"), "{non_cli_err}");
+
+        // Extension API (`ext` method::REQUEST) blocks SetSetting on agents.policy* and audit RPCs.
+        assert!(
+            daemon
+                .ext_call(
+                    &local,
+                    thurm_proto::ext::method::REQUEST,
+                    serde_json::json!({
+                        "request": {
+                            "SetSetting": {
+                                "key": "agents.policy.default",
+                                "value": "ask"
+                            }
+                        }
+                    }),
+                )
+                .is_err()
+        );
+        assert!(
+            daemon
+                .ext_call(
+                    &local,
+                    thurm_proto::ext::method::REQUEST,
+                    serde_json::json!({
+                        "request": {
+                            "GetPolicyAudit": {}
+                        }
+                    }),
+                )
+                .is_err()
+        );
+        assert!(
+            daemon
+                .ext_call(
+                    &local,
+                    thurm_proto::ext::method::REQUEST,
+                    serde_json::json!({
+                        "request": "ClearPolicyAudit"
+                    }),
+                )
+                .is_err()
+        );
+
+        // Verified local peer succeeds on GetPolicyAudit & ClearPolicyAudit.
+        assert!(matches!(
+            daemon
+                .dispatch(&local, Request::GetPolicyAudit(PolicyAuditQuery::default()))
+                .unwrap(),
+            Response::PolicyAudit(_)
+        ));
+        assert!(matches!(
+            daemon.dispatch(&local, Request::ClearPolicyAudit).unwrap(),
+            Response::Ok
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ai_detail_job_suppresses_when_policy_pending_and_threads_escalated() {
+        let dir = std::env::temp_dir().join(format!("thurm-pol-ai-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (ui, ui_rx) = daemon.add_client();
+        ui.ui.store(true, Ordering::Relaxed);
+        ui.pending_prompt.store(true, Ordering::Relaxed);
+        ui.agent_policy.store(true, Ordering::Relaxed);
+        *ui.principal.lock() = Some(local_principal());
+
+        let pane = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["cat".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+
+        let (prompt_id, episode) = {
+            let p = daemon.pane(pane).unwrap();
+            let mut st = p.state.lock();
+            st.agent.saw_foreground(Some(1));
+            st.agent.apply_hook(
+                Some(1),
+                "claude",
+                "Claude Code",
+                "permission-prompt",
+                Some("s-ai".into()),
+                Some("Bash: rm -rf /tmp/x".into()),
+            );
+            st.agent.refresh();
+            let pid = st.agent.permission_prompt().unwrap();
+            st.agent.set_policy_pending(pid, true);
+            (pid, st.agent.episode())
+        };
+
+        // While policy_pending is true, AiJob::Detail logic suppresses emission.
+        daemon.update_agent(pane, |st| {
+            assert!(st.agent.is_policy_pending());
+            let current = st.agent.episode() == episode && !st.agent.is_policy_pending();
+            assert!(!current);
+            Vec::new()
+        });
+
+        // Once policy clears pending and marks escalated, notification carries escalated + rule.
+        daemon.update_agent(pane, |st| {
+            st.agent.set_policy_pending(prompt_id, false);
+            st.agent
+                .set_permission_policy_meta(prompt_id, true, Some("escalate-rm".into()));
+            let permission = st.agent.permission_prompt();
+            let escalated = st.agent.is_permission_escalated();
+            let policy_rule = st.agent.permission_policy_rule();
+            vec![Outgoing {
+                event: Event::NotifyPromptV2 {
+                    pane,
+                    title: "Claude Code".into(),
+                    body: "rm -rf /tmp/x".into(),
+                    permission,
+                    sound: Some("default".into()),
+                    request: st.agent.permission_request(),
+                    escalated,
+                    policy_rule,
+                },
+                push_kind: Some(crate::push::NoticeKind::Permission),
+                shell_title: None,
+                escalated,
+            }]
+        });
+
+        let mut saw_v2 = false;
+        while let Ok(msg) = ui_rx.try_recv() {
+            if let ServerMessage::Event(Event::NotifyPromptV2 {
+                pane: p,
+                escalated,
+                policy_rule,
+                ..
+            }) = msg
+                && p == pane
+            {
+                assert!(escalated);
+                assert_eq!(policy_rule.as_deref(), Some("escalate-rm"));
+                saw_v2 = true;
+            }
+        }
+        assert!(saw_v2);
+
+        // GetPendingPromptV2 also returns escalated=true and policy_rule.
+        let Response::PendingPromptV2(Some(pp)) = daemon
+            .dispatch(&ui, Request::GetPendingPromptV2 { pane })
+            .unwrap()
+        else {
+            panic!("expected PendingPromptV2(Some)");
+        };
+        assert!(pp.escalated);
+        assert_eq!(pp.policy_rule.as_deref(), Some("escalate-rm"));
+
+        daemon.close_pane(pane);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

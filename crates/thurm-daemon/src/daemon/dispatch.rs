@@ -108,6 +108,8 @@ impl Daemon {
                 | Request::TailscaleLogin
                 | Request::TailscaleLogout
                 | Request::TailscaleRename { .. }
+                | Request::GetPolicyAudit(_)
+                | Request::ClearPolicyAudit
         );
         if privileged && !client.is_local_peer() {
             return Err("not allowed over the tailnet".into());
@@ -519,6 +521,9 @@ impl Daemon {
                 }
                 if has(thurm_proto::CAP_PENDING_PROMPT) {
                     client.pending_prompt.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_AGENT_POLICY) {
+                    client.agent_policy.store(true, Ordering::Relaxed);
                 }
                 if has(thurm_proto::CAP_AGENT_STREAM) {
                     client.agent_stream.store(true, Ordering::Relaxed);
@@ -1281,7 +1286,10 @@ impl Daemon {
                 // preserved, then drop `pane.state.lock()` before waiting on `save_json`.
                 let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
                 self.with_pane(pane, |_, st| {
-                    let state = crate::push::activity_state(&st.info);
+                    let mut state = crate::push::activity_state(&st.info);
+                    if let Some(ref mut s) = state {
+                        s.escalated = st.agent.is_permission_escalated();
+                    }
                     let push = Arc::clone(&self.push);
                     let device_id = device.clone();
                     self.push_pool
@@ -1476,6 +1484,7 @@ impl Daemon {
                 self.shutting_down.store(true, Ordering::Release);
                 self.drain_undo_quarantine();
                 self.flush_todos();
+                self.flush_policy_audit();
                 self.wake_shutdown_waiters();
                 self.state_notify.notify();
                 if kill_panes {
@@ -1509,11 +1518,27 @@ impl Daemon {
                         return Ok(Response::Ok);
                     }
                 }
+                struct PolicyEvalSnapshot {
+                    prompt_id: u64,
+                    agent_kind: String,
+                    verbatim_request: Option<String>,
+                    cwd: Option<String>,
+                    cached_repo_root: Option<String>,
+                    consecutive_auto_denies: u8,
+                    before_agent: Option<AgentState>,
+                    before_notice: Option<NoticeState>,
+                }
                 enum HookPhase {
                     Done(bool),
+                    EvaluatePolicy {
+                        snap: PolicyEvalSnapshot,
+                        subs: bool,
+                    },
                     Poll {
                         generation: u64,
                         reader: crate::transcript::TitleReader,
+                        before_agent: Option<AgentState>,
+                        before_notice: Option<NoticeState>,
                     },
                 }
                 let titles = self.config.read().agents.session_titles;
@@ -1529,7 +1554,8 @@ impl Daemon {
                     if !st.info.alive {
                         return HookPhase::Done(false);
                     }
-                    let before = st.info.agent.clone();
+                    let before_agent = st.info.agent.clone();
+                    let before_notice = st.agent.notice_state_for(before_agent.as_ref());
                     let invalidated = st.agent.invalidate_dead_report_owner();
                     if invalidated {
                         st.info.agent = st.agent.state().cloned();
@@ -1545,6 +1571,11 @@ impl Daemon {
                     st.agent
                         .apply_hook(pgrp, &agent, &name, &event, session_id, message);
                     st.agent.titles = titles;
+                    if event == "permission-prompt"
+                        && let Some(pid) = st.agent.hook_permission_id()
+                    {
+                        st.agent.set_policy_pending(pid, true);
+                    }
                     // Hooks without a path (Notification) keep following the current file.
                     // Followed even without titles: it is where interrupts show up.
                     if event != "session-title"
@@ -1552,11 +1583,47 @@ impl Daemon {
                         && let Some((generation, reader)) =
                             st.agent.prepare_transcript(transcript_path.as_deref())
                     {
-                        return HookPhase::Poll { generation, reader };
+                        return HookPhase::Poll {
+                            generation,
+                            reader,
+                            before_agent,
+                            before_notice,
+                        };
                     }
-                    if let Some(new) = st.agent.refresh() {
-                        let events =
-                            self.agent_notifications(pane, st, before.as_ref(), new.as_ref());
+                    let refreshed = st.agent.refresh();
+                    if event == "permission-prompt"
+                        && let Some(prompt_id) = st.agent.permission_prompt()
+                    {
+                        st.agent.set_policy_pending(prompt_id, true);
+                        if let Some(new) = refreshed {
+                            st.info.agent = new;
+                            st.info.title = pane_title(st, st.info.foreground.as_ref());
+                        }
+                        let snap = PolicyEvalSnapshot {
+                            prompt_id,
+                            agent_kind: agent.clone(),
+                            verbatim_request: st.agent.permission_request(),
+                            cwd: st.info.cwd.clone(),
+                            cached_repo_root: st.info.git.as_ref().map(|g| g.root.clone()),
+                            consecutive_auto_denies: st.agent.consecutive_auto_denies(),
+                            before_agent,
+                            before_notice,
+                        };
+                        return HookPhase::EvaluatePolicy {
+                            snap,
+                            subs: !st.agent_subscribers.is_empty(),
+                        };
+                    }
+                    st.agent.clear_policy_pending();
+                    if let Some(new) = refreshed {
+                        let events = self.agent_notifications_with_notice(
+                            pane,
+                            st,
+                            before_agent.as_ref(),
+                            before_notice,
+                            new.as_ref(),
+                            st.agent.notice_state_for(new.as_ref()),
+                        );
                         st.info.agent = new;
                         st.info.title = pane_title(st, st.info.foreground.as_ref());
                         self.broadcast_pane_info(st, false);
@@ -1567,11 +1634,14 @@ impl Daemon {
                     self.state_notify.notify();
                     HookPhase::Done(!st.agent_subscribers.is_empty())
                 })?;
-                let has_agent_subs = match phase {
-                    HookPhase::Done(subs) => subs,
+                let (has_agent_subs, policy_snap) = match phase {
+                    HookPhase::Done(subs) => (subs, None),
+                    HookPhase::EvaluatePolicy { snap, subs } => (subs, Some(snap)),
                     HookPhase::Poll {
                         generation,
                         mut reader,
+                        before_agent,
+                        before_notice,
                     } => {
                         reader.poll();
                         self.with_awake_pane(pane, |p, st| {
@@ -1579,16 +1649,40 @@ impl Daemon {
                             if !st.info.alive
                                 || (st.agent.public_report_active() && event != "session-title")
                             {
-                                return false;
+                                st.agent.clear_policy_pending();
+                                return (false, None);
                             }
-                            let before = st.info.agent.clone();
                             st.agent.apply_polled_transcript(generation, reader, true);
-                            if let Some(new) = st.agent.refresh() {
-                                let events = self.agent_notifications(
+                            let refreshed = st.agent.refresh();
+                            if event == "permission-prompt"
+                                && let Some(prompt_id) = st.agent.permission_prompt()
+                            {
+                                st.agent.set_policy_pending(prompt_id, true);
+                                if let Some(new) = refreshed {
+                                    st.info.agent = new;
+                                    st.info.title = pane_title(st, st.info.foreground.as_ref());
+                                }
+                                let snap = PolicyEvalSnapshot {
+                                    prompt_id,
+                                    agent_kind: agent.clone(),
+                                    verbatim_request: st.agent.permission_request(),
+                                    cwd: st.info.cwd.clone(),
+                                    cached_repo_root: st.info.git.as_ref().map(|g| g.root.clone()),
+                                    consecutive_auto_denies: st.agent.consecutive_auto_denies(),
+                                    before_agent,
+                                    before_notice,
+                                };
+                                return (!st.agent_subscribers.is_empty(), Some(snap));
+                            }
+                            st.agent.clear_policy_pending();
+                            if let Some(new) = refreshed {
+                                let events = self.agent_notifications_with_notice(
                                     pane,
                                     st,
-                                    before.as_ref(),
+                                    before_agent.as_ref(),
+                                    before_notice,
                                     new.as_ref(),
+                                    st.agent.notice_state_for(new.as_ref()),
                                 );
                                 st.info.agent = new;
                                 st.info.title = pane_title(st, st.info.foreground.as_ref());
@@ -1598,10 +1692,167 @@ impl Daemon {
                                 }
                             }
                             self.state_notify.notify();
-                            !st.agent_subscribers.is_empty()
+                            (!st.agent_subscribers.is_empty(), None)
                         })?
                     }
                 };
+                if let Some(snap) = policy_snap {
+                    let workspace = self.workspace_name_of(pane);
+                    let policy_cfg = self.config.read().agents.policy.clone();
+                    let eval = crate::policy::evaluate_permission_policy(
+                        &policy_cfg,
+                        &crate::policy::PolicyEvalContext {
+                            agent: snap.agent_kind.clone(),
+                            verbatim_request: snap.verbatim_request.clone(),
+                            cwd: snap.cwd,
+                            cached_repo_root: snap.cached_repo_root,
+                            workspace: workspace.clone(),
+                            consecutive_auto_denies: snap.consecutive_auto_denies,
+                        },
+                    );
+                    let mut audit_decision = eval.decision;
+                    let mut audit_override = eval.safety_override.clone();
+                    let mut audit_escalated = eval.escalated;
+                    let mut record_audit = false;
+
+                    if matches!(
+                        eval.decision,
+                        thurm_proto::PolicyDecisionKind::Allow | thurm_proto::PolicyDecisionKind::Deny
+                    ) {
+                        let allow = eval.decision == thurm_proto::PolicyDecisionKind::Allow;
+                        let auto_res = self.update_awake_agent(
+                            0,
+                            pane,
+                            |st| {
+                                if !st.info.alive {
+                                    return Err("pane is no longer running".into());
+                                }
+                                if st.agent.permission_prompt() != Some(snap.prompt_id)
+                                    || !st.agent.is_policy_pending()
+                                {
+                                    return Err("prompt_stale".into());
+                                }
+                                Ok(())
+                            },
+                            |p, st| {
+                                st.agent.set_policy_pending(snap.prompt_id, false);
+                                let keys = st
+                                    .agent
+                                    .answer_permission(snap.prompt_id, allow)
+                                    .ok_or_else(|| "prompt_stale".to_owned())?;
+                                if allow {
+                                    st.agent.reset_consecutive_auto_denies();
+                                } else {
+                                    st.agent
+                                        .increment_consecutive_auto_denies(snap.consecutive_auto_denies);
+                                }
+                                p.write(keys.to_vec());
+                                Ok(Vec::new())
+                            },
+                        );
+                        match auto_res {
+                            Ok(()) => {
+                                self.pane_read(pane);
+                                record_audit = true;
+                            }
+                            Err(_) => {
+                                // Delivery-failure fallback (e.g. `terminal_attachment` held or
+                                // PTY unavailable): if the prompt is still active, coerce to
+                                // `Escalate` with `delivery_failed` and notify the user.
+                                let _ = self.with_pane(pane, |_, st| {
+                                    if st.agent.permission_prompt() == Some(snap.prompt_id)
+                                        && st.agent.is_policy_pending()
+                                    {
+                                        st.agent.set_policy_pending(snap.prompt_id, false);
+                                        st.agent.reset_consecutive_auto_denies();
+                                        st.agent.set_permission_policy_meta(
+                                            snap.prompt_id,
+                                            true,
+                                            eval.rule_name.clone(),
+                                        );
+                                        if let Some(new) = st.agent.refresh() {
+                                            st.info.agent = new;
+                                        }
+                                        st.info.title =
+                                            pane_title(st, st.info.foreground.as_ref());
+                                        audit_decision = thurm_proto::PolicyDecisionKind::Escalate;
+                                        audit_escalated = true;
+                                        audit_override = Some("delivery_failed".to_owned());
+                                        record_audit = true;
+                                        let events = self.agent_notifications_with_notice(
+                                            pane,
+                                            st,
+                                            snap.before_agent.as_ref(),
+                                            snap.before_notice,
+                                            st.info.agent.as_ref(),
+                                            st.agent.notice_state_for(st.info.agent.as_ref()),
+                                        );
+                                        self.broadcast_pane_info(st, false);
+                                        for ev in events {
+                                            self.broadcast_outgoing(ev, true);
+                                        }
+                                        self.state_notify.notify();
+                                    } else {
+                                        st.agent.clear_policy_pending();
+                                    }
+                                });
+                            }
+                        }
+                    } else {
+                        let _ = self.with_pane(pane, |_, st| {
+                            if st.agent.permission_prompt() != Some(snap.prompt_id)
+                                || !st.agent.is_policy_pending()
+                            {
+                                st.agent.clear_policy_pending();
+                                return;
+                            }
+                            st.agent.set_policy_pending(snap.prompt_id, false);
+                            st.agent.reset_consecutive_auto_denies();
+                            st.agent.set_permission_policy_meta(
+                                snap.prompt_id,
+                                eval.escalated,
+                                eval.rule_name.clone(),
+                            );
+                            if let Some(new) = st.agent.refresh() {
+                                st.info.agent = new;
+                            }
+                            st.info.title = pane_title(st, st.info.foreground.as_ref());
+                            record_audit = true;
+                            let events = self.agent_notifications_with_notice(
+                                pane,
+                                st,
+                                snap.before_agent.as_ref(),
+                                snap.before_notice,
+                                st.info.agent.as_ref(),
+                                st.agent.notice_state_for(st.info.agent.as_ref()),
+                            );
+                            self.broadcast_pane_info(st, false);
+                            for ev in events {
+                                self.broadcast_outgoing(ev, true);
+                            }
+                            self.state_notify.notify();
+                        });
+                    }
+
+                    if record_audit && policy_cfg.audit_enabled {
+                        let entry = self.policy_audit.lock().record(
+                            crate::policy_audit::NewAuditEntry {
+                                pane,
+                                agent: snap.agent_kind,
+                                workspace,
+                                repo_root: eval.repo_root,
+                                tool: eval.tool,
+                                verbatim_request: snap.verbatim_request,
+                                decision: audit_decision,
+                                rule_name: eval.rule_name,
+                                safety_override: audit_override,
+                                escalated: audit_escalated,
+                            },
+                        );
+                        self.schedule_policy_audit_save();
+                        self.broadcast_outgoing(Outgoing::from(Event::PolicyAuditAdded(entry)), true);
+                    }
+                }
                 if has_agent_subs && let Some(p) = self.pane(pane) {
                     self.push_agent_stream_delta(&p, false);
                 }
@@ -1736,6 +1987,13 @@ impl Daemon {
                 Ok(Response::Ok)
             }
             Request::SetSetting { key, value } => {
+                if (key == "agents.policy" || key.starts_with("agents.policy."))
+                    && (!client.is_verified_local_peer() || !client.is_local_cli())
+                {
+                    return Err(
+                        "agents.policy settings can only be modified by the local thurm CLI".into(),
+                    );
+                }
                 thurm_config::write_setting(&key, &value)?;
                 let cfg = Config::load().map_err(|e| e.to_string())?;
                 self.apply_config(cfg);
@@ -1994,6 +2252,26 @@ impl Daemon {
             Request::GetPendingPrompt { pane } => self.with_pane(pane, |_, st| {
                 Response::PendingPrompt(st.agent.pending_prompt(pane))
             }),
+            Request::GetPendingPromptV2 { pane } => self.with_pane(pane, |_, st| {
+                Response::PendingPromptV2(st.agent.pending_prompt_v2(pane))
+            }),
+            Request::GetPolicyAudit(query) => {
+                if !client.is_verified_local_peer() {
+                    return Err("not allowed over the tailnet".into());
+                }
+                Ok(Response::PolicyAudit(
+                    self.policy_audit.lock().query(&query),
+                ))
+            }
+            Request::ClearPolicyAudit => {
+                if !client.is_verified_local_peer() {
+                    return Err("not allowed over the tailnet".into());
+                }
+                if self.policy_audit.lock().clear() {
+                    self.schedule_policy_audit_save();
+                }
+                Ok(Response::Ok)
+            }
             Request::ResumeRecords { pane } => {
                 self.handle_resume_records(client, pane, false)
             }

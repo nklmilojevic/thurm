@@ -122,6 +122,13 @@ pub struct ActivityState {
     /// OSC 7501 blocked kind ("permission", "question", "auth") when `status == "needs_input"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_kind: Option<String>,
+    /// Whether `[agents.policy]` escalated this permission prompt for urgent attention.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub escalated: bool,
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
 }
 
 impl ActivityState {
@@ -136,6 +143,7 @@ impl ActivityState {
             || self.turn_seconds.is_some()
             || self.turns.is_some()
             || self.blocked_kind.is_some()
+            || self.escalated
     }
 
     /// Core 5-field payload compatible with older relays that reject optional enrichment keys.
@@ -164,6 +172,7 @@ impl ActivityState {
             && self.blocked_kind == other.blocked_kind
             && self.progress_state == other.progress_state
             && self.progress_bucket() == other.progress_bucket()
+            && self.escalated == other.escalated
             && (self.status == "working" || self.detail == other.detail)
     }
 }
@@ -248,7 +257,7 @@ pub enum NoticeKind {
     Error,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct Notice {
     pub pane: PaneId,
     pub title: String,
@@ -256,6 +265,8 @@ pub struct Notice {
     pub permission: Option<u64>,
     /// What kind of agent state triggered the notice (optional for older callers).
     pub kind: Option<NoticeKind>,
+    /// Whether `[agents.policy]` escalated this notice for urgent delivery.
+    pub escalated: bool,
 }
 
 /// Maximum registered push devices kept by the daemon.
@@ -1399,6 +1410,7 @@ impl Pusher {
                         title: String::new(),
                         permission: None,
                         kind: None,
+                        escalated: false,
                     },
                     0,
                     Vec::new(),
@@ -1913,6 +1925,7 @@ pub fn activity_state(info: &thurm_proto::PaneInfo) -> Option<ActivityState> {
         turn_seconds,
         turns,
         blocked_kind,
+        escalated: false,
     })
 }
 
@@ -1989,7 +2002,7 @@ pub fn body(device: &Device, notice: &Notice, seq: u64) -> String {
         Some(NoticeKind::Error) => "failed",
         None => "needs your attention",
     };
-    serde_json::json!({
+    let mut payload = serde_json::json!({
         "device": device.device,
         "host": device.host,
         "pane": notice.pane,
@@ -1997,8 +2010,11 @@ pub fn body(device: &Device, notice: &Notice, seq: u64) -> String {
         "body": text,
         "permission": notice.permission,
         "seq": seq,
-    })
-    .to_string()
+    });
+    if notice.escalated {
+        payload["escalated"] = serde_json::Value::Bool(true);
+    }
+    payload.to_string()
 }
 
 /// The request body the relay gets when `pane` was read, up to its notice `seq`, for `device`.
@@ -2173,6 +2189,7 @@ mod tests {
             title: "Claude Code".into(),
             permission,
             kind: None,
+            escalated: false,
         };
         assert!(p.fresh(&n(1, None)));
         assert!(
@@ -2212,6 +2229,7 @@ mod tests {
             title: "Claude Code".into(),
             permission: None,
             kind: None,
+            escalated: false,
         };
         p.notify(n(1), &[]);
         let _stuck = held.join().unwrap();
@@ -2296,6 +2314,7 @@ mod tests {
             title: "Claude Code".into(),
             permission: None,
             kind: None,
+            escalated: false,
         };
         let wait = Duration::from_secs(10);
         p.notify(n(1), &[]);
@@ -2394,6 +2413,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(9),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             42,
         ))
@@ -2427,6 +2447,7 @@ mod tests {
                     title: "Codex".into(),
                     permission: None,
                     kind: Some(kind),
+                    escalated: false,
                 },
                 99,
             ))
@@ -2720,6 +2741,7 @@ mod tests {
             title: "Codex".into(),
             permission: None,
             kind: None,
+            escalated: false,
         };
         p.notify(notice(1), &[]);
         posts
@@ -2786,6 +2808,7 @@ mod tests {
             title: "Codex".into(),
             permission: None,
             kind: None,
+            escalated: false,
         };
         p.notify(notice(1), &[]);
         posts
@@ -3007,6 +3030,7 @@ mod tests {
                 title: "Codex".into(),
                 permission: Some(1),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &["d2".to_owned()],
         );
@@ -3065,6 +3089,7 @@ mod tests {
                     title: "Codex".into(),
                     permission: Some(1),
                     kind: Some(NoticeKind::Permission),
+                    escalated: false,
                 },
                 &[],
             );
@@ -3499,6 +3524,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(1),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -3515,6 +3541,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(2),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -3534,6 +3561,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(3),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -3699,6 +3727,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(1),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -3811,6 +3840,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(1),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -3979,6 +4009,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(1),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -3997,6 +4028,7 @@ mod tests {
                 title: "Codex".into(),
                 permission: Some(2),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -4084,6 +4116,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(1),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -4153,6 +4186,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(1),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -4181,6 +4215,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(2),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -4224,6 +4259,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(1),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -4309,6 +4345,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(1),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -4366,6 +4403,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(2),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -4459,6 +4497,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(1),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -4976,6 +5015,7 @@ mod tests {
                 title: "Claude Code".into(),
                 permission: Some(9),
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -5080,6 +5120,7 @@ mod tests {
                     title: "Claude Code".into(),
                     permission,
                     kind,
+                    escalated: false,
                 },
                 42,
             );
@@ -5596,6 +5637,7 @@ mod tests {
                 title: "Claude".into(),
                 permission: None,
                 kind: Some(NoticeKind::Done),
+                escalated: false,
             },
             &[],
         );
@@ -5647,6 +5689,7 @@ mod tests {
                 title: "Claude".into(),
                 permission: None,
                 kind: Some(NoticeKind::NeedsInput),
+                escalated: false,
             },
             &[],
         );
@@ -5661,6 +5704,7 @@ mod tests {
                 title: "Claude".into(),
                 permission: None,
                 kind: Some(NoticeKind::Error),
+                escalated: false,
             },
             &[],
         );
@@ -5686,6 +5730,7 @@ mod tests {
                 title: "terraform".into(),
                 permission: None,
                 kind: Some(NoticeKind::Permission),
+                escalated: false,
             },
             &[],
         );
@@ -5846,6 +5891,7 @@ mod tests {
                     title: "Hold".into(),
                     permission: None,
                     kind: None,
+                    escalated: false,
                 },
                 &[],
             );
@@ -6584,5 +6630,63 @@ mod tests {
         p.settle();
         drop(p);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn escalated_omits_false_on_wire_and_triggers_strict_relay_enrichment() {
+        let dev = Device {
+            device: "d1".into(),
+            relay: "https://relay.example.com".into(),
+            secret: "s".repeat(32),
+            host: "mac".into(),
+            name: "iPhone".into(),
+            ..Default::default()
+        };
+        let normal = Notice {
+            pane: 1,
+            title: "Claude Code".into(),
+            permission: Some(7),
+            kind: Some(NoticeKind::Permission),
+            escalated: false,
+        };
+        let normal_json: serde_json::Value =
+            serde_json::from_str(&body(&dev, &normal, 1)).unwrap();
+        assert!(
+            normal_json.get("escalated").is_none(),
+            "non-escalated push body must omit `escalated` for older strict relays: {normal_json}"
+        );
+
+        let escalated = Notice {
+            escalated: true,
+            ..normal
+        };
+        let escalated_json: serde_json::Value =
+            serde_json::from_str(&body(&dev, &escalated, 2)).unwrap();
+        assert_eq!(escalated_json["escalated"], true);
+
+        let mut act = ActivityState {
+            agent: "Claude Code".into(),
+            status: "permission".into(),
+            title: "Build".into(),
+            since: 1_800_000_000,
+            permission: Some(7),
+            ..Default::default()
+        };
+        assert!(!act.has_enrichment());
+        let act_plain: serde_json::Value = serde_json::to_value(&act).unwrap();
+        assert!(act_plain.get("escalated").is_none());
+
+        let mut act_esc = act.clone();
+        act_esc.escalated = true;
+        assert!(act_esc.has_enrichment());
+        assert!(!act.same_as(&act_esc));
+        let act_esc_val: serde_json::Value = serde_json::to_value(&act_esc).unwrap();
+        assert_eq!(act_esc_val["escalated"], true);
+
+        let min = act_esc.minimal();
+        assert!(!min.escalated);
+        assert!(!min.has_enrichment());
+        act.escalated = false;
+        assert!(act.same_as(&min));
     }
 }

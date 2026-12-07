@@ -32,6 +32,12 @@ pub struct HookHandoff {
     session_title: Option<String>,
     #[serde(default)]
     conversation_path: Option<String>,
+    #[serde(default)]
+    permission_escalated: bool,
+    #[serde(default)]
+    policy_rule: Option<String>,
+    #[serde(default)]
+    consecutive_auto_denies: u8,
 }
 
 impl AgentTracker {
@@ -63,6 +69,9 @@ impl AgentTracker {
                 .as_ref()
                 .and_then(|p| p.to_str())
                 .map(str::to_owned),
+            permission_escalated: h.permission_escalated,
+            policy_rule: h.policy_rule.clone(),
+            consecutive_auto_denies: h.consecutive_auto_denies,
         })
     }
 
@@ -109,6 +118,10 @@ impl AgentTracker {
             pgrp: Some(saved.pgrp),
             permission: None,
             permission_request: None,
+            policy_pending: false,
+            permission_escalated: saved.permission_escalated,
+            policy_rule: saved.policy_rule,
+            consecutive_auto_denies: saved.consecutive_auto_denies,
             conversation_path,
         });
         // Published now: a snapshot before the next monitor tick must have the session.
