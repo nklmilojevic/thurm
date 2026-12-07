@@ -192,10 +192,25 @@ struct TaskMergeOutcome: Codable, Equatable, Sendable {
 struct TaskCleanupOutcome: Codable, Equatable, Sendable {
     let branchDeleted: Bool
     let message: String
+    var deferred: Bool
 
     private enum CodingKeys: String, CodingKey {
         case branchDeleted = "branch_deleted"
         case message
+        case deferred
+    }
+
+    init(branchDeleted: Bool, message: String, deferred: Bool = false) {
+        self.branchDeleted = branchDeleted
+        self.message = message
+        self.deferred = deferred
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        branchDeleted = try c.decode(Bool.self, forKey: .branchDeleted)
+        message = try c.decode(String.self, forKey: .message)
+        deferred = try c.decodeIfPresent(Bool.self, forKey: .deferred) ?? false
     }
 }
 
@@ -1098,7 +1113,7 @@ final class TasksStore: ObservableObject {
         let outcome: TaskCleanupOutcome = try await invoke(
             TaskCleanupRequest(id: id, force: force, runTeardown: runTeardown, deferOnOffline: deferOnOffline)
         )
-        if deferOnOffline, outcome.message.lowercased().contains("deferred") {
+        if outcome.deferred {
             if let idx = tasks.firstIndex(where: { $0.id == id }) {
                 tasks[idx].pendingCleanup = true
             }

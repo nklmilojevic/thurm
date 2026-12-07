@@ -757,6 +757,8 @@ pub struct CleanupOutcome {
     /// `agent/<slug>` was deleted on the host (it was merged into the default branch).
     pub branch_deleted: bool,
     pub message: String,
+    #[serde(default)]
+    pub deferred: bool,
 }
 
 /// Final fetch, then removes the worktree on the host; deletes the branch there when the
@@ -813,6 +815,7 @@ pub fn cleanup(host: &dyn Host, h: &mut Handoff, force: bool) -> Result<CleanupO
                 host.name()
             )
         },
+        deferred: false,
     })
 }
 

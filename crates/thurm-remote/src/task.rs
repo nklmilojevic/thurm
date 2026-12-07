@@ -1641,10 +1641,14 @@ pub fn merge_task(
         if !main_empty {
             return Err("main jj repository has uncommitted changes in @; commit or squash them before merging".into());
         }
-        let target_branch = match opts.target_branch.as_deref() {
-            Some(b) => validate_base_ref(b)?,
-            None => "main".to_owned(),
-        };
+        let explicit_target = opts
+            .target_branch
+            .as_deref()
+            .map(validate_base_ref)
+            .transpose()?;
+        let target_label = explicit_target
+            .clone()
+            .unwrap_or_else(|| "@".to_owned());
         let rev_expr = format!("{}@", task.slug);
         match opts.strategy {
             MergeStrategy::Merge | MergeStrategy::FfOnly => {
@@ -1679,11 +1683,11 @@ pub fn merge_task(
             let _ = run_jj_checked(&jj, repo, &["op", "undo"], GIT_PROBE_TIMEOUT);
             return Err("jj merge produced conflicts; aborted cleanly".into());
         }
-        if opts.target_branch.is_some() {
+        if let Some(ref bookmark) = explicit_target {
             run_jj_checked(
                 &jj,
                 repo,
-                &["bookmark", "set", &target_branch, "-r", "@"],
+                &["bookmark", "set", bookmark, "-r", "@"],
                 GIT_OP_TIMEOUT,
             )?;
         }
@@ -1697,10 +1701,10 @@ pub fn merge_task(
         let _ = stores.tasks.update(id, |t| t.status = TaskStatus::Merged);
         return Ok(TaskMergeOutcome {
             merged: true,
-            target_branch: target_branch.clone(),
+            target_branch: target_label.clone(),
             strategy: opts.strategy,
             commit,
-            message: format!("Merged jj workspace {} into {target_branch}.", task.slug),
+            message: format!("Merged jj workspace {} into {target_label}.", task.slug),
         });
     }
 
@@ -1767,17 +1771,22 @@ pub fn merge_task(
         TaskBackendKind::JjWorkspace => unreachable!(),
     };
 
-    let current_branch = run_git_checked(repo, &["symbolic-ref", "--short", "HEAD"])
+    let original_branch = run_git_checked(repo, &["rev-parse", "--abbrev-ref", "HEAD"])
         .unwrap_or_else(|_| "HEAD".to_owned());
+    let original_oid = (original_branch == "HEAD")
+        .then(|| run_git_checked(repo, &["rev-parse", "--verify", "HEAD"]).ok())
+        .flatten();
+    let mut checked_out_target = false;
     let target_branch = match opts.target_branch.as_deref() {
         Some(b) => {
             let validated = validate_base_ref(b)?;
-            if validated != current_branch {
+            if validated != original_branch {
                 run_git_checked(repo, &["checkout", "-q", &validated])?;
+                checked_out_target = true;
             }
             validated
         }
-        None => current_branch,
+        None => original_branch.clone(),
     };
 
     let merge_res = match opts.strategy {
@@ -1823,6 +1832,13 @@ pub fn merge_task(
     if let Err(e) = merge_res {
         let _ = run_git_checked(repo, &["merge", "--abort"]);
         let _ = run_git_checked(repo, &["reset", "--merge"]);
+        if checked_out_target {
+            if original_branch != "HEAD" {
+                let _ = run_git_checked(repo, &["checkout", "-q", &original_branch]);
+            } else if let Some(ref oid) = original_oid {
+                let _ = run_git_checked(repo, &["checkout", "-q", "--detach", oid]);
+            }
+        }
         return Err(format!("merge failed (aborted cleanly): {e}"));
     }
 
@@ -2055,6 +2071,7 @@ pub fn cleanup_task(
                 } else {
                     format!("Removed worktree; {} kept (unmerged).", task.branch)
                 },
+                deferred: false,
             }
         }
         TaskBackendKind::ApfsCow => {
@@ -2084,6 +2101,7 @@ pub fn cleanup_task(
             CleanupOutcome {
                 branch_deleted,
                 message: format!("Removed APFS CoW worktree for {}.", task.slug),
+                deferred: false,
             }
         }
         TaskBackendKind::JjWorkspace => {
@@ -2099,6 +2117,7 @@ pub fn cleanup_task(
             CleanupOutcome {
                 branch_deleted: true,
                 message: format!("Removed jj workspace {}.", task.slug),
+                deferred: false,
             }
         }
         TaskBackendKind::RemoteHandoff => {
@@ -2150,6 +2169,7 @@ fn defer_remote_cleanup(
             "Deferred cleanup for {} (host {host_name} unreachable: {err}).",
             task.slug
         ),
+        deferred: true,
     })
 }
 

@@ -78,6 +78,7 @@ final class CrossAgentHandoffCoordinator {
         var buildBundle: @MainActor @Sendable (HandoffBundleInput) async throws -> HandoffBundleOutput
         var setProjectTrusted: @MainActor @Sendable (_ path: String, _ sha256: String) async throws -> Void
         var prepareTask: @MainActor @Sendable (CrossAgentHandoffRequest, String) async throws -> TaskRecord
+        var cleanupTask: @MainActor @Sendable (_ id: String) async -> Void
         var setTaskPane: @MainActor @Sendable (String, UInt64?) async throws -> Void
         var openTargetPane: @MainActor @Sendable (
             _ sourcePane: PaneKey,
@@ -101,6 +102,7 @@ final class CrossAgentHandoffCoordinator {
                 try await TasksStore.shared.setTrusted(path: path, sha256: sha256)
             },
             prepareTask: @escaping @MainActor @Sendable (CrossAgentHandoffRequest, String) async throws -> TaskRecord,
+            cleanupTask: @escaping @MainActor @Sendable (_ id: String) async -> Void = { _ in },
             setTaskPane: @escaping @MainActor @Sendable (String, UInt64?) async throws -> Void,
             openTargetPane: @escaping @MainActor @Sendable (
                 _ sourcePane: PaneKey,
@@ -121,6 +123,7 @@ final class CrossAgentHandoffCoordinator {
             self.buildBundle = buildBundle
             self.setProjectTrusted = setProjectTrusted
             self.prepareTask = prepareTask
+            self.cleanupTask = cleanupTask
             self.setTaskPane = setTaskPane
             self.openTargetPane = openTargetPane
             self.dispatchPrompt = dispatchPrompt
@@ -219,6 +222,14 @@ final class CrossAgentHandoffCoordinator {
                     compareGroup: nil,
                     trust: false,
                     noSetup: req.noSetup
+                )
+            },
+            cleanupTask: { id in
+                _ = try? await TasksStore.shared.cleanup(
+                    id: id,
+                    force: false,
+                    runTeardown: true,
+                    deferOnOffline: false
                 )
             },
             setTaskPane: { taskId, paneId in
@@ -352,14 +363,23 @@ final class CrossAgentHandoffCoordinator {
             commits: rawCommits.map(WireGitCommitInfo.init(from:))
         )
 
-        let bundle = try await transport.buildBundle(input)
-        let targetPane = try await transport.openTargetPane(
-            pane,
-            targetPreset,
-            targetCwd,
-            !request.createNewWorktree,
-            request.splitDirection
-        )
+        let bundle: HandoffBundleOutput
+        let targetPane: PaneKey
+        do {
+            bundle = try await transport.buildBundle(input)
+            targetPane = try await transport.openTargetPane(
+                pane,
+                targetPreset,
+                targetCwd,
+                !request.createNewWorktree,
+                request.splitDirection
+            )
+        } catch {
+            if let taskId = createdTask?.id {
+                await transport.cleanupTask(taskId)
+            }
+            throw error
+        }
 
         if let taskId = createdTask?.id {
             try? await transport.setTaskPane(taskId, targetPane.id)

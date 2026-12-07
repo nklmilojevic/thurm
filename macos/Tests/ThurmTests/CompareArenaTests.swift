@@ -8,6 +8,7 @@ final class CompareArenaTests: XCTestCase {
     private var savedWorkspaces: [Workspace] = []
     private var savedPanes: [PaneKey: PaneInfo] = [:]
     private var savedSidebarTabs = true
+    private var savedConfirmClose = true
     private var savedExitedGroups: Set<String> = []
 
     override func setUp() async throws {
@@ -16,21 +17,25 @@ final class CompareArenaTests: XCTestCase {
         savedWorkspaces = manager.workspaces
         savedPanes = manager.panes
         savedSidebarTabs = manager.config.sidebarTabs
+        savedConfirmClose = manager.config.confirmClose
         savedExitedGroups = manager.exitedCompareGroups
         manager.config.sidebarTabs = true
         manager.workspaces = []
         manager.panes = [:]
         manager.exitedCompareGroups = []
         manager.askArenaTabCloseHandlerForTesting = nil
+        manager.askBusyCloseHandlerForTesting = nil
     }
 
     override func tearDown() async throws {
         manager.askArenaTabCloseHandlerForTesting = nil
+        manager.askBusyCloseHandlerForTesting = nil
         for c in manager.liveControllers {
             c.closingWithoutConfirmation = true
             c.window?.close()
         }
         manager.config.sidebarTabs = savedSidebarTabs
+        manager.config.confirmClose = savedConfirmClose
         manager.workspaces = savedWorkspaces
         manager.panes = savedPanes
         manager.exitedCompareGroups = savedExitedGroups
@@ -468,12 +473,17 @@ final class CompareArenaTests: XCTestCase {
             "Hand Off to Agent…",
         ])
 
-        // Exiting arena hides the HUD and prevents re-attaching on next reconcile.
+        // Exiting arena hides the HUD and prevents re-attaching on next reconcile or fallback lookup.
+        XCTAssertEqual(manager.activeCompareGroupForCurrentTab(using: store)?.group, "arena-restored")
         manager.exitCompareArena(tab: c.selectedTab)
         XCTAssertNil(c.selectedTab.compareGroup)
         XCTAssertNil(c.arenaBannerBarIfLoaded)
         manager.reconcileCompareGroups(using: store)
         XCTAssertNil(c.selectedTab.compareGroup)
+        XCTAssertNil(
+            manager.activeCompareGroupForCurrentTab(using: store),
+            "Exited compare group must not be returned by activeCompareGroupForCurrentTab fallback"
+        )
     }
 
     // MARK: - 5. Arena HUD & Tab Close Confirmation
@@ -532,5 +542,37 @@ final class CompareArenaTests: XCTestCase {
         let removed = c.confirmClose(tab: arenaTab)
         XCTAssertTrue(removed.confirmed)
         XCTAssertEqual(removed.arenaRemoveGroup, "arena-ui")
+    }
+
+    func testConfirmClosePromptsForBusyProcessWhenHandoffIDIsStale() throws {
+        let ws = manager.makeWorkspace(name: "stale-handoff")
+        let busyTab = TabItem(root: .leaf(.local(70)), focused: .local(70), zoomed: nil, title: "Busy")
+        busyTab.handoffID = "box/r1/stale-missing"
+        manager.panes[.local(70)] = PaneInfo(json: [
+            "id": 70,
+            "title": "cargo",
+            "alive": true,
+            "foreground": ["name": "cargo"],
+        ], host: localHost)
+        manager.config.confirmClose = true
+
+        let c = manager.makeController(tabs: [busyTab], selectedIndex: 0, frame: nil)
+        c.workspaceID = ws.id
+
+        var busyPromptCount = 0
+        manager.askBusyCloseHandlerForTesting = { busy in
+            busyPromptCount += 1
+            XCTAssertEqual(busy.map(\.id), [70])
+            return false
+        }
+        let cancelled = c.confirmClose(tab: busyTab)
+        XCTAssertEqual(busyPromptCount, 1)
+        XCTAssertFalse(cancelled.confirmed)
+        XCTAssertNil(cancelled.handoffRemove)
+
+        manager.askBusyCloseHandlerForTesting = { _ in true }
+        let confirmed = c.confirmClose(tab: busyTab)
+        XCTAssertTrue(confirmed.confirmed)
+        XCTAssertNil(confirmed.handoffRemove)
     }
 }

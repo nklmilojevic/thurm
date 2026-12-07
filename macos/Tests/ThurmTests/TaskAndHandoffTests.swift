@@ -263,12 +263,63 @@ final class TaskAndHandoffTests: XCTestCase {
 
         let cleanup = try await store.cleanup(id: sampleTask.id)
         XCTAssertTrue(cleanup.branchDeleted)
+        XCTAssertFalse(cleanup.deferred)
         XCTAssertTrue(store.tasks.isEmpty)
 
         XCTAssertEqual(
             recorder.ops,
             ["task_trust_project", "task_set_trusted", "task_prepare", "task_set_pane", "task_list", "task_diff", "task_merge", "task_cleanup"]
         )
+    }
+
+    @MainActor
+    func testTasksStoreCleanupBranchesOnStructuredDeferredFlagRatherThanMessage() async throws {
+        let taskA = TaskRecord(
+            id: "box/r1/a",
+            host: "box",
+            repo: "/tmp/repo",
+            repoId: "r1",
+            slug: "a",
+            branch: "agent/a",
+            worktree: "/tmp/wt/a",
+            base: "abc",
+            wip: false,
+            backend: .remoteHandoff,
+            created: 1
+        )
+        let taskB = TaskRecord(
+            id: "box/r1/b",
+            host: "box",
+            repo: "/tmp/repo",
+            repoId: "r1",
+            slug: "b",
+            branch: "agent/b",
+            worktree: "/tmp/wt/b",
+            base: "abc",
+            wip: false,
+            backend: .remoteHandoff,
+            created: 2
+        )
+        let store = TasksStore { raw in
+            let obj = try! JSONSerialization.jsonObject(with: Data(raw.utf8)) as! [String: Any]
+            let id = obj["id"] as? String
+            if id == "box/r1/a" {
+                // deferred: true even when message does NOT mention "deferred"
+                return "{\"branch_deleted\":false,\"message\":\"Host offline\",\"deferred\":true}"
+            }
+            // deferred omitted (defaults to false) even when message contains "deferred"
+            return "{\"branch_deleted\":true,\"message\":\"Removed previously deferred worktree\"}"
+        }
+        store.upsertTask(taskA)
+        store.upsertTask(taskB)
+
+        let outA = try await store.cleanup(id: taskA.id, deferOnOffline: true)
+        XCTAssertTrue(outA.deferred)
+        XCTAssertEqual(store.tasks.first(where: { $0.id == taskA.id })?.pendingCleanup, true)
+
+        let outB = try await store.cleanup(id: taskB.id, deferOnOffline: true)
+        XCTAssertFalse(outB.deferred)
+        XCTAssertNil(store.tasks.first(where: { $0.id == taskB.id }))
     }
 
     @MainActor
@@ -932,6 +983,75 @@ final class TaskAndHandoffTests: XCTestCase {
         XCTAssertEqual(capture.bundleInput?.commits, [])
         XCTAssertEqual(capture.bundleInput?.diff?.files.count, 1)
         XCTAssertEqual(capture.bundleInput?.branch, "agent/handoff")
+    }
+
+    @MainActor
+    func testCrossAgentHandoffCleansUpCreatedWorktreeWhenOpenTargetPaneFails() async {
+        final class Capture: @unchecked Sendable {
+            var cleanedTaskIds: [String] = []
+        }
+        let capture = Capture()
+
+        let paneInfo = PaneInfo(json: [
+            "id": 30,
+            "title": "Work",
+            "cwd": "/tmp/repo",
+            "alive": true,
+        ], host: localHost)
+
+        let createdTask = TaskRecord(
+            id: "local/r1/handoff-fail",
+            host: localHost,
+            repo: "/tmp/repo",
+            repoId: "r1",
+            slug: "handoff-fail",
+            branch: "agent/handoff-fail",
+            worktree: "/tmp/wt/handoff-fail",
+            base: "HEAD",
+            wip: false,
+            backend: .gitWorktree,
+            created: 1
+        )
+
+        let transport = CrossAgentHandoffCoordinator.Transport(
+            paneInfo: { _ in paneInfo },
+            hasCapability: { _, _ in false },
+            fetchAgentStreamPage: { _, _ in nil },
+            fetchTodo: { _ in nil },
+            fetchGitDiffScoped: { _, _ in nil },
+            fetchGitDiff: { _ in nil },
+            fetchGitCommits: { _, _ in [] },
+            buildBundle: { _ in
+                HandoffBundleOutput(prompt: "PROMPT", byteLen: 6, omittedSecretFiles: 0, truncated: false)
+            },
+            prepareTask: { _, _ in createdTask },
+            cleanupTask: { id in
+                capture.cleanedTaskIds.append(id)
+            },
+            setTaskPane: { _, _ in XCTFail("setTaskPane must not run if openTargetPane fails") },
+            openTargetPane: { _, _, _, _, _ in
+                throw CrossAgentHandoffError.paneCreationFailed("daemon unreachable")
+            },
+            dispatchPrompt: { _, _ in XCTFail("dispatchPrompt must not run if openTargetPane fails") }
+        )
+
+        let coordinator = CrossAgentHandoffCoordinator(transport: transport)
+        do {
+            _ = try await coordinator.performHandoff(
+                CrossAgentHandoffRequest(
+                    sourcePane: .local(30),
+                    mode: .review,
+                    targetPreset: "codex",
+                    createNewWorktree: true
+                )
+            )
+            XCTFail("Expected paneCreationFailed")
+        } catch let err as CrossAgentHandoffError {
+            XCTAssertEqual(err, .paneCreationFailed("daemon unreachable"))
+            XCTAssertEqual(capture.cleanedTaskIds, [createdTask.id])
+        } catch {
+            XCTFail("Unexpected error: \(error)")
+        }
     }
 
     @MainActor

@@ -494,7 +494,7 @@ pub fn ensure_repo_safe(repo: &Path) -> Result<(), String> {
 pub mod unix_fs {
     use std::ffi::CString;
     use std::io::{Read, Write};
-    use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
@@ -1322,10 +1322,6 @@ pub mod unix_fs {
         }
     }
 
-    /// Raw fd helper for creating a directory with `0o700` or `0o755` securely.
-    pub fn into_raw_fd_unused(_fd: OwnedFd) -> RawFd {
-        _fd.into_raw_fd()
-    }
 }
 
 #[cfg(unix)]

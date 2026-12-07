@@ -1182,8 +1182,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         if manager.isTerminating || closingWithoutConfirmation { return (true, nil, nil) }
         let busy = tab.content.paneIds.compactMap { manager.panes[$0] }.filter { $0.hasRunningProcess }
         var handoffChoice = SessionManager.HandoffClose.keepWorktree
+        var askedHandoff = false
         if let handoff = tab.handoffID, Remotes.shared.handoffs[handoff] != nil {
             // Before any pane is closed: that stops the agent.
+            askedHandoff = true
             handoffChoice = manager.askHandoffTabClose(handoff)
             if handoffChoice == .cancel { return (false, nil, nil) }
         } else if let group = tab.compareGroup, !group.isEmpty {
@@ -1199,17 +1201,21 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
                 }
             }
         }
-        if handoffChoice == .keepWorktree && tab.handoffID == nil && manager.config.confirmClose && !busy.isEmpty {
-            let names = busy.compactMap { $0.foregroundName }.joined(separator: ", ")
-            let alert = NSAlert()
-            alert.messageText = "Close this tab?"
-            alert.informativeText = "Processes are still running: \(names). Closing the tab terminates them."
-            alert.alertStyle = .warning
-            alert.addButton(withTitle: "Close")
-            alert.addButton(withTitle: "Cancel")
-            guard alert.runModal() == .alertFirstButtonReturn else { return (false, nil, nil) }
+        if !askedHandoff && manager.config.confirmClose && !busy.isEmpty {
+            if let handler = manager.askBusyCloseHandlerForTesting {
+                guard handler(busy) else { return (false, nil, nil) }
+            } else {
+                let names = busy.compactMap { $0.foregroundName }.joined(separator: ", ")
+                let alert = NSAlert()
+                alert.messageText = "Close this tab?"
+                alert.informativeText = "Processes are still running: \(names). Closing the tab terminates them."
+                alert.alertStyle = .warning
+                alert.addButton(withTitle: "Close")
+                alert.addButton(withTitle: "Cancel")
+                guard alert.runModal() == .alertFirstButtonReturn else { return (false, nil, nil) }
+            }
         }
-        return (true, handoffChoice == .removeWorktree ? tab.handoffID : nil, nil)
+        return (true, askedHandoff && handoffChoice == .removeWorktree ? tab.handoffID : nil, nil)
     }
 
     // MARK: NSWindowDelegate

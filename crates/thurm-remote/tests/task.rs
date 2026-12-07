@@ -186,6 +186,7 @@ fn git_worktree_lifecycle_diff_merge_conflict_abort_and_cleanup() {
     )
     .unwrap();
     assert!(out.branch_deleted, "{}", out.message);
+    assert!(!out.deferred);
     assert!(!Path::new(&task.worktree).exists(), "{}", out.message);
     assert!(f.stores.tasks.get(&task.id).is_none());
 
@@ -213,6 +214,28 @@ fn git_worktree_lifecycle_diff_merge_conflict_abort_and_cleanup() {
         !f.repo.join(".git/MERGE_HEAD").exists(),
         "MERGE_HEAD left behind after conflict"
     );
+
+    // Failed merge with explicit `target_branch` restores the main repo's original branch.
+    git(&f.repo, &["checkout", "-q", "-b", "other-branch"]);
+    let err_restore = merge_task(
+        &t2.id,
+        &MergeTaskOptions {
+            strategy: MergeStrategy::Merge,
+            target_branch: Some("main".into()),
+            force: false,
+        },
+        None,
+        &f.stores,
+    )
+    .unwrap_err();
+    assert!(err_restore.contains("aborted cleanly"), "{err_restore}");
+    assert_eq!(
+        git(&f.repo, &["rev-parse", "--abbrev-ref", "HEAD"]),
+        "other-branch",
+        "failed merge left main repo on target_branch instead of original_branch"
+    );
+    assert!(!f.repo.join(".git/MERGE_HEAD").exists());
+    git(&f.repo, &["checkout", "-q", "main"]);
 }
 
 #[test]
@@ -704,6 +727,7 @@ fn remote_handoff_task_unifies_registries_stdin_hooks_and_offline_defer() {
         &f.stores,
     )
     .unwrap();
+    assert!(defer_out.deferred);
     assert!(defer_out.message.contains("Deferred"), "{}", defer_out.message);
     assert!(f.stores.tasks.get(&task.id).unwrap().pending_cleanup);
     assert!(
@@ -804,6 +828,7 @@ fn remote_handoff_teardown_defers_on_offline_and_fails_on_script_error() {
     )
     .unwrap();
     assert!(!defer_out.branch_deleted);
+    assert!(defer_out.deferred);
     assert!(defer_out.message.contains("Deferred"), "{}", defer_out.message);
     assert!(!td_marker.exists());
     assert!(f.stores.tasks.get(&task.id).unwrap().pending_cleanup);
@@ -936,8 +961,10 @@ exit 0
 
         let merged = merge_task(&task.id, &MergeTaskOptions::default(), None, &f.stores)?;
         assert!(merged.merged);
+        assert_eq!(merged.target_branch, "@");
+        assert!(merged.message.contains("into @."), "{}", merged.message);
 
-        cleanup_task(
+        let cl_out = cleanup_task(
             &task.id,
             &CleanupTaskOptions {
                 force: false,
@@ -947,9 +974,42 @@ exit 0
             None,
             &f.stores,
         )?;
+        assert!(!cl_out.deferred);
         let log_txt = std::fs::read_to_string(&log_file).unwrap();
         assert!(log_txt.contains("--revision main@origin"), "{log_txt}");
         assert!(log_txt.contains("workspace forget"), "{log_txt}");
+        assert!(
+            !log_txt.contains("bookmark set"),
+            "default jj merge must not set bookmark: {log_txt}"
+        );
+
+        // Explicit target_branch runs `jj bookmark set` and reports that bookmark name.
+        let t_bm = create_task(
+            &CreateTaskOptions {
+                path: f.repo.clone(),
+                backend: TaskBackend::JjWorkspace,
+                ..Default::default()
+            },
+            None,
+            &f.stores,
+        )?;
+        let merged_bm = merge_task(
+            &t_bm.id,
+            &MergeTaskOptions {
+                strategy: MergeStrategy::Squash,
+                target_branch: Some("feat-bm".into()),
+                force: false,
+            },
+            None,
+            &f.stores,
+        )?;
+        assert_eq!(merged_bm.target_branch, "feat-bm");
+        let log_txt_bm = std::fs::read_to_string(&log_file).unwrap();
+        assert!(
+            log_txt_bm.contains("bookmark set feat-bm -r @"),
+            "{log_txt_bm}"
+        );
+        cleanup_task(&t_bm.id, &CleanupTaskOptions::default(), None, &f.stores)?;
         Ok::<(), String>(())
     })();
     unsafe { std::env::remove_var("THURM_JJ") };
@@ -1073,6 +1133,7 @@ exit 0
             &f.stores,
         )?;
         assert!(merged.merged);
+        assert_eq!(merged.target_branch, "@");
         cleanup_task(
             &t_merge.id,
             &CleanupTaskOptions::default(),
@@ -1102,6 +1163,7 @@ exit 0
             &f.stores,
         )?;
         assert!(merged_ff.merged);
+        assert_eq!(merged_ff.target_branch, "@");
         cleanup_task(
             &t_ff.id,
             &CleanupTaskOptions::default(),

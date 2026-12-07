@@ -89,6 +89,7 @@ final class SessionManager: NSObject, CoreDelegate {
     var onRemoteLayoutSaveForTesting: ((HostId, String, Bool) -> Void)?
     var onUiWindowReportedForTesting: ((Bool) -> Void)?
     var askArenaTabCloseHandlerForTesting: ((String, [TaskRecord]) -> TerminalWindowController.ArenaCloseChoice)?
+    var askBusyCloseHandlerForTesting: (([PaneInfo]) -> Bool)?
     var exitedCompareGroups: Set<String> = []
     var periodicTimer: Timer?
     var reconnectAttempt = 0
@@ -2210,7 +2211,9 @@ extension SessionManager {
                 return (tab, g)
             }
         }
-        if let anyGroup = store.tasks.compactMap(\.compareGroup).last(where: { !$0.isEmpty }) {
+        if let anyGroup = store.tasks.compactMap(\.compareGroup).last(where: {
+            !$0.isEmpty && !exitedCompareGroups.contains($0)
+        }) {
             return (nil, anyGroup)
         }
         return nil

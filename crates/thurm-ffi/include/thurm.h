@@ -871,7 +871,7 @@ void thurm_remote_kick(const char *name, bool restart);
  *   {"op":"handoff_set_pane","id":"...","pane":7}          handoff
  *   {"op":"handoff_fetch","id":"..."}                     handoff (fetched, fetch_error)
  *   {"op":"handoff_check","id":"..."}                     {"uncommitted":bool,"unfetched":bool,...}
- *   {"op":"handoff_cleanup","id":"...","force":false}     {"branch_deleted":bool,"message":...}
+ *   {"op":"handoff_cleanup","id":"...","force":false}     {"branch_deleted":bool,"message":...,"deferred":bool}
  *   {"op":"handoff_defer","id":"..."}                     handoff (pending_cleanup)
  *   {"op":"handoff_list"}                                 [handoff, ...]
  *   {"op":"task_trust_project","path":"<dir>"}            {"has_config":bool,"trusted":bool,
