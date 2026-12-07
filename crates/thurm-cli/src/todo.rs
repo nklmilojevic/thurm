@@ -78,7 +78,7 @@ pub enum TodoCmd {
     },
 }
 
-fn parse_json_set(input: &str) -> Result<(Vec<TodoGroup>, Option<u64>), String> {
+pub(crate) fn parse_json_set(input: &str) -> Result<(Vec<TodoGroup>, Option<u64>), String> {
     let val: Value = serde_json::from_str(input).map_err(|e| format!("invalid JSON: {e}"))?;
     let next_id = val.get("next_id").and_then(Value::as_u64);
     let raw_groups = val

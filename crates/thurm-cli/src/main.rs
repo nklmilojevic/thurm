@@ -15,6 +15,7 @@ mod events;
 mod ext;
 mod hook_pgrp;
 mod layouts;
+mod mcp;
 mod migrate;
 mod open;
 mod pair;
@@ -61,9 +62,9 @@ struct Cli {
 static REMOTE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// How long `thurm send` waits between the text and its Enter.
-const SEND_ENTER_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
+pub(crate) const SEND_ENTER_DELAY: std::time::Duration = std::time::Duration::from_millis(150);
 
-fn remote_mode() -> bool {
+pub(crate) fn remote_mode() -> bool {
     REMOTE.load(std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -822,6 +823,8 @@ enum Cmd {
     /// Migrate settings, colors, fonts, and keybindings from Ghostty, Alacritty, Kitty,
     /// tmux, WezTerm, iTerm2, or Zellij into Thurm's config.toml.
     Migrate(migrate::MigrateArgs),
+    /// Run a workspace-scoped Model Context Protocol (MCP) server over stdio or loopback HTTP.
+    Mcp(mcp::McpArgs),
 }
 
 fn main() -> ExitCode {
@@ -850,7 +853,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn connect(spawn: bool) -> Result<std::sync::Arc<Client>, ClientError> {
+pub(crate) fn connect(spawn: bool) -> Result<std::sync::Arc<Client>, ClientError> {
     let daemon = if spawn { find_daemon() } else { None };
     Client::connect(
         ConnectOptions {
@@ -1450,6 +1453,7 @@ fn run(cli: Cli) -> R {
         Cmd::Hooks { action, agent } => hooks_cmd(&action, agent.as_deref(), json),
         Cmd::Skill { action } => skill::run(action, json),
         Cmd::Migrate(args) => migrate::run(args, json),
+        Cmd::Mcp(args) => mcp::run(args, remote.as_deref()),
         Cmd::Theme { spec: None } => {
             let cfg = thurm_config::Config::load()?;
             let current = cfg.theme_spec();
@@ -2811,6 +2815,7 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
         | Cmd::Clip { .. }
         | Cmd::Cp { .. }
         | Cmd::Migrate(_)
+        | Cmd::Mcp(_)
         | Cmd::Theme { spec: None } => unreachable!(),
     }
     Ok(ExitCode::SUCCESS)
@@ -2919,14 +2924,14 @@ fn ago(ms: u64) -> String {
     }
 }
 
-fn pane_info(c: &Client, pane: PaneId) -> Option<PaneInfo> {
+pub(crate) fn pane_info(c: &Client, pane: PaneId) -> Option<PaneInfo> {
     match c.request(Request::PaneInfo { pane }).ok()? {
         Response::PaneInfo(i) => Some(i),
         _ => None,
     }
 }
 
-fn create(
+pub(crate) fn create(
     c: &Client,
     command: Vec<String>,
     cwd: Option<String>,
@@ -2975,7 +2980,7 @@ fn list(c: &Client) -> Result<Vec<PaneInfo>, ClientError> {
     }
 }
 
-fn pane_json(p: &PaneInfo) -> serde_json::Value {
+pub(crate) fn pane_json(p: &PaneInfo) -> serde_json::Value {
     serde_json::json!({
         "id": p.id,
         "title": p.title,
@@ -3018,7 +3023,7 @@ fn validate_undoable_secs(secs: u32) -> Result<u32, String> {
     Ok(secs)
 }
 
-fn build_close_requests(
+pub(crate) fn build_close_requests(
     panes: &[PaneId],
     undoable_secs: Option<u32>,
     supports_undo: bool,
@@ -3064,7 +3069,7 @@ fn build_close_requests(
     }])
 }
 
-fn panes_json(panes: &[PaneInfo]) -> serde_json::Value {
+pub(crate) fn panes_json(panes: &[PaneInfo]) -> serde_json::Value {
     serde_json::Value::Array(panes.iter().map(pane_json).collect())
 }
 
@@ -3079,7 +3084,7 @@ fn truncate(s: &str, n: usize) -> String {
 }
 
 /// tmux-style key names to bytes.
-fn key_bytes(k: &str) -> Option<Vec<u8>> {
+pub(crate) fn key_bytes(k: &str) -> Option<Vec<u8>> {
     let named: &[(&str, &[u8])] = &[
         ("Enter", b"\r"),
         ("Return", b"\r"),
