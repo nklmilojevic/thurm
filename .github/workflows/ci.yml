@@ -59,7 +59,7 @@ jobs:
             fi >> "$GITHUB_OUTPUT"
           }
           # Everything the crates build, embed or test with, and this workflow.
-          rust='crates/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|shell-integration/|completions/|skills/|examples/plugins/leaf/init\.lua$|licenses/|config\.example\.toml$|macos/Resources/fonts/|scripts/third-party-licenses\.py$|\.github/workflows/ci\.yml$'
+          rust='crates/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|shell-integration/|completions/|skills/|examples/plugins/leaf/init\.lua$|licenses/|config\.example\.toml$|macos/Resources/fonts/|scripts/(third-party-licenses|flaky-tests)\.py$|\.config/nextest\.toml$|\.github/workflows/ci\.yml$'
           area rust "^($rust)"
           area macos '^(macos/(Sources/|Tests/|Resources/|Package\.(swift|resolved)$|release/extract-appintents\.sh$)|crates/thurm-ffi/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'
           area release-scripts '^(macos/build\.sh$|macos/compile-icon\.sh$|macos/package-dmg\.sh$|macos/release/|\.github/workflows/ci\.yml$)'
@@ -89,8 +89,20 @@ jobs:
       - name: Install mosh
         run: brew install mosh
       # --locked: a dependency change must come with its Cargo.lock.
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: cargo-nextest
+      # nextest runs each test in its own process, caps the daemon end-to-end tests and retries a
+      # failure (.config/nextest.toml): a test that only passes on a retry shows as FLAKY.
       - name: Test
-        run: cargo test --workspace --locked
+        run: cargo nextest run --workspace --locked --profile ci
+      # nextest does not run doctests.
+      - name: Doctests
+        run: cargo test --workspace --locked --doc
+      # Retries must not hide a flaky test: list them on the run's summary page.
+      - name: Flaky tests
+        if: ${{ !cancelled() }}
+        run: python3 scripts/flaky-tests.py target/nextest/ci/junit.xml
       # The iOS app's core: catches desktop-only code (process spawning, Linux-only libc) leaking in.
       - name: iOS core
         run: cargo clippy -p thurm-ffi --target aarch64-apple-ios --no-default-features --features mobile --locked -- -D warnings
