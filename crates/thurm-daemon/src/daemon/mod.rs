@@ -1263,6 +1263,11 @@ pub struct Client {
     /// Tailnet caller is the tailnet's own owner (only set true by authenticated
     /// `thurm-tailnet` helper ingress; fails closed to `false`).
     pub tailnet_owner: AtomicBool,
+    /// Desktop UI capable of Neovim layout sync commands ([`thurm_proto::CAP_NVIM_LAYOUT`]).
+    pub nvim_layout: AtomicBool,
+    /// Client supports `thurm-nvim` session registration / split & open routing
+    /// ([`thurm_proto::CAP_NVIM_OPEN`]).
+    pub nvim_open: AtomicBool,
     /// The plugin this client is the daemon's connection for.
     pub plugin: Mutex<Option<String>>,
     /// Removed from the daemon: nothing it asks takes effect any more.
@@ -1362,6 +1367,8 @@ impl Client {
             browser: AtomicBool::new(false),
             host_book_sync: AtomicBool::new(false),
             tailnet_owner: AtomicBool::new(false),
+            nvim_layout: AtomicBool::new(false),
+            nvim_open: AtomicBool::new(false),
             plugin: Mutex::new(None),
             gone: AtomicBool::new(false),
             exit: parking_lot::ReentrantMutex::new(()),
@@ -1838,6 +1845,7 @@ impl Client {
         let floating_minimize = cmd.needs_floating_minimize();
         let todo = cmd.needs_todo();
         let browser = cmd.needs_browser();
+        let nvim_layout = cmd.needs_nvim_layout();
         self.ui_layout.load(Ordering::Relaxed)
             && (!wall || self.agent_wall.load(Ordering::Relaxed))
             && (!floating || self.floating.load(Ordering::Relaxed))
@@ -1846,6 +1854,7 @@ impl Client {
             && (!floating_minimize || self.floating_minimize.load(Ordering::Relaxed))
             && (!todo || self.todo.load(Ordering::Relaxed))
             && (!browser || self.browser.load(Ordering::Relaxed))
+            && (!nvim_layout || self.nvim_layout.load(Ordering::Relaxed))
     }
 
     /// Whether this mobile client is a trusted remote/UI connection rather than an arbitrary local
@@ -2059,7 +2068,9 @@ fn is_droppable_event(msg: &ServerMessage) -> bool {
             | Event::SizeOwner { .. }
             | Event::ClipboardQuery { .. }
             | Event::ClipboardWrite { .. }
-            | Event::EventDropped { .. } => false,
+            | Event::EventDropped { .. }
+            | Event::NvimSplit { .. }
+            | Event::NvimOpen { .. } => false,
         },
     }
 }
@@ -2142,7 +2153,9 @@ fn classify_outbound(
             | Event::Ext { .. }
             | Event::PortsChanged { .. }
             | Event::TodoChanged { .. }
-            | Event::HostBookUpdated(_) => Lane::High,
+            | Event::HostBookUpdated(_)
+            | Event::NvimSplit { .. }
+            | Event::NvimOpen { .. } => Lane::High,
             Event::EventDropped { .. } => Lane::Normal,
             Event::ClipboardSpoolReady { .. } => Lane::Normal,
             Event::AgentStream(_)
@@ -2274,6 +2287,14 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                 (false, state.as_ref().map_or(256, todo_list_weight))
             }
             Event::HostBookUpdated(book) => (false, signed_host_book_weight(book)),
+            Event::NvimSplit { .. } => (false, 256),
+            Event::NvimOpen { path, cwd, .. } => (
+                false,
+                128usize
+                    .saturating_add(path.len())
+                    .saturating_add(cwd.as_ref().map_or(0, String::len))
+                    .max(256),
+            ),
             Event::Resized { .. }
             | Event::PaneExited { .. }
             | Event::PaneClosed { .. }
@@ -3250,6 +3271,8 @@ pub struct PaneState {
     pub(super) suspend_retry_after: Option<Instant>,
     /// Latest persistent encrypted scrollback handle saved for this pane (`<state_dir>/scrollback-sealed`).
     pub(super) persisted_scrollback: Option<PersistedScrollbackEntry>,
+    /// Client ID of the verified local `thurm-nvim` session currently owning this pane.
+    pub(super) nvim_owner: Option<u64>,
 }
 
 impl PaneState {
@@ -4714,6 +4737,9 @@ impl Daemon {
             if st.pending_osc52_read == Some(id) {
                 st.pending_osc52_read = None;
                 st.term.clear_clipboard_load();
+            }
+            if st.nvim_owner == Some(id) {
+                st.nvim_owner = None;
             }
             self.release_terminal(&mut st, id);
             self.forget_size(&mut st, id);

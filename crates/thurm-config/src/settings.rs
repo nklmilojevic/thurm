@@ -542,6 +542,11 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("ai.explain", "Explain last command", Kind::Bool),
     ("programs.detect", "Detect programs", Kind::Bool),
     ("programs.names", "Show program names", Kind::Bool),
+    (
+        "programs.nvim_split_delegation",
+        "Delegate splits to Neovim (thurm-nvim)",
+        Kind::Bool,
+    ),
     ("programs.define", "Custom programs", Kind::Table),
     ("push.relay", "Push relay", Kind::Text),
     ("push.code", "Push relay code", Kind::Text),

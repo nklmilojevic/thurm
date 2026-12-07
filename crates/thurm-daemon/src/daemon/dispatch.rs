@@ -603,6 +603,12 @@ impl Daemon {
                 if has(thurm_proto::CAP_HOST_BOOK_SYNC) {
                     client.host_book_sync.store(true, Ordering::Relaxed);
                 }
+                if has(thurm_proto::CAP_NVIM_LAYOUT) {
+                    client.nvim_layout.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_NVIM_OPEN) {
+                    client.nvim_open.store(true, Ordering::Relaxed);
+                }
                 if has(thurm_proto::CAP_IDEMPOTENCY) {
                     client.set_supports_event_dropped(true);
                 }
@@ -2596,6 +2602,126 @@ impl Daemon {
                 }
                 let writers = self.host_book.lock().list_writer_infos();
                 Ok(Response::HostBookWriters(writers))
+            }
+            Request::NvimRegister { panes } => {
+                if !client.is_verified_local_peer() || !client.nvim_open.load(Ordering::Relaxed) {
+                    return Err("not allowed".into());
+                }
+                if panes.len() > 256 {
+                    return Err("too many panes (max 256)".into());
+                }
+                let mut seen = HashSet::with_capacity(panes.len());
+                let unique: Vec<PaneId> = panes.into_iter().filter(|id| seen.insert(*id)).collect();
+                let mut handles = Vec::with_capacity(unique.len());
+                for pane_id in unique {
+                    let p = self
+                        .pane(pane_id)
+                        .ok_or_else(|| format!("no such pane: {pane_id}"))?;
+                    handles.push(p);
+                }
+                let check_claim = |st: &PaneState| -> Result<(), String> {
+                    if st.is_hidden() {
+                        return Err(format!("no such pane: {}", st.info.id));
+                    }
+                    if !st.info.alive {
+                        return Err(format!("pane {} is not alive", st.info.id));
+                    }
+                    if let Some(owner_id) = st.nvim_owner
+                        && owner_id != client.id
+                    {
+                        let active = self
+                            .clients
+                            .lock()
+                            .get(&owner_id)
+                            .is_some_and(|c| !c.gone.load(Ordering::Acquire));
+                        if active {
+                            return Err(format!(
+                                "pane {} is already owned by another active thurm-nvim session",
+                                st.info.id
+                            ));
+                        }
+                    }
+                    Ok(())
+                };
+                for p in &handles {
+                    let st = p.state.lock();
+                    check_claim(&st)?;
+                }
+                let mut claimed: Vec<(&Arc<Pane>, bool)> = Vec::with_capacity(handles.len());
+                for p in &handles {
+                    let mut st = p.state.lock();
+                    if let Err(err) = check_claim(&st) {
+                        drop(st);
+                        for (prev, was_owned) in claimed {
+                            if !was_owned {
+                                let mut prev_st = prev.state.lock();
+                                if prev_st.nvim_owner == Some(client.id) {
+                                    prev_st.nvim_owner = None;
+                                }
+                            }
+                        }
+                        return Err(err);
+                    }
+                    let was_owned = st.nvim_owner == Some(client.id);
+                    st.nvim_owner = Some(client.id);
+                    claimed.push((p, was_owned));
+                }
+                Ok(Response::Ok)
+            }
+            Request::NvimSplit { pane, dir } => {
+                let owner = self.with_pane(pane, |_, st| {
+                    if !st.info.alive {
+                        return None;
+                    }
+                    let clients = self.clients.lock();
+                    st.nvim_owner
+                        .and_then(|id| clients.get(&id).cloned())
+                        .filter(|c| {
+                            !c.gone.load(Ordering::Acquire) && c.nvim_open.load(Ordering::Relaxed)
+                        })
+                })?;
+                let Some(owner) = owner else {
+                    return Err("no active thurm-nvim session for pane".into());
+                };
+                owner.send(ServerMessage::Event(Event::NvimSplit { pane, dir }));
+                Ok(Response::Ok)
+            }
+            Request::NvimOpen {
+                pane,
+                path,
+                line,
+                dir,
+                cwd,
+            } => {
+                thurm_proto::validate_nvim_open_path(&path).map_err(str::to_owned)?;
+                if line == Some(0) {
+                    return Err("line must be >= 1".into());
+                }
+                if let Some(ref cwd) = cwd {
+                    thurm_proto::validate_nvim_open_cwd(cwd).map_err(str::to_owned)?;
+                }
+                let owner = self.with_pane(pane, |_, st| {
+                    if !st.info.alive {
+                        return None;
+                    }
+                    let clients = self.clients.lock();
+                    st.nvim_owner
+                        .and_then(|id| clients.get(&id).cloned())
+                        .filter(|c| {
+                            !c.gone.load(Ordering::Acquire) && c.nvim_open.load(Ordering::Relaxed)
+                        })
+                })?;
+                let Some(owner) = owner else {
+                    return Err("no active thurm-nvim session for pane".into());
+                };
+                owner.send(ServerMessage::Event(Event::NvimOpen {
+                    pane,
+                    path,
+                    line,
+                    dir,
+                    cwd,
+                }));
+                Ok(Response::Ok)
             }
         }
     }

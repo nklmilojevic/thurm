@@ -128,6 +128,8 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_AGENT_POLICY,
     CAP_TAILNET_DISCOVER,
     CAP_HOST_BOOK_SYNC,
+    CAP_NVIM_LAYOUT,
+    CAP_NVIM_OPEN,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -392,6 +394,80 @@ pub const CAP_PENDING_PROMPT: &str = "pending-prompt";
 /// [`Request::GetPendingPromptV2`], and pushes [`Event::NotifyPromptV2`] and
 /// [`Event::PolicyAuditAdded`].
 pub const CAP_AGENT_POLICY: &str = "agent-policy";
+
+/// The desktop UI carries out Neovim-driven layout synchronization commands
+/// ([`UiCommand::MoveToNewTab`], [`UiCommand::ResizeSplit`], and [`UiCommand::MovePaneToEdge`]).
+pub const CAP_NVIM_LAYOUT: &str = "nvim-layout";
+
+/// The daemon answers [`Request::NvimRegister`], [`Request::NvimSplit`], and
+/// [`Request::NvimOpen`], and pushes [`Event::NvimSplit`] and [`Event::NvimOpen`] to the
+/// registered `thurm-nvim` session owner.
+pub const CAP_NVIM_OPEN: &str = "nvim-open";
+
+/// Maximum UTF-8 byte length accepted for [`Request::NvimOpen::path`] and [`Request::NvimOpen::cwd`].
+pub const MAX_NVIM_OPEN_PATH_BYTES: usize = 4096;
+
+fn is_nvim_open_format_scalar(c: char) -> bool {
+    matches!(
+        c,
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{2066}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
+            | '\u{E0001}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+/// Validates a file path for [`Request::NvimOpen`].
+///
+/// Rejects empty strings, paths exceeding [`MAX_NVIM_OPEN_PATH_BYTES`] bytes, NUL bytes,
+/// Unicode control characters, Unicode line/paragraph separators (`\u{2028}`, `\u{2029}`),
+/// and Unicode Format scalars.
+pub fn validate_nvim_open_path(path: &str) -> Result<(), &'static str> {
+    if path.is_empty() {
+        return Err("path must not be empty");
+    }
+    if path.len() > MAX_NVIM_OPEN_PATH_BYTES {
+        return Err("path exceeds 4096 bytes");
+    }
+    if path.chars().any(|c| {
+        c == '\0'
+            || c.is_control()
+            || matches!(c, '\u{2028}' | '\u{2029}')
+            || is_nvim_open_format_scalar(c)
+    }) {
+        return Err("path contains forbidden control or format characters");
+    }
+    Ok(())
+}
+
+/// Validates an optional working directory for [`Request::NvimOpen`].
+///
+/// Enforces all [`validate_nvim_open_path`] checks and requires `cwd` to be absolute
+/// (`/…`) or home-relative (`~` or `~/…`).
+pub fn validate_nvim_open_cwd(cwd: &str) -> Result<(), &'static str> {
+    validate_nvim_open_path(cwd)?;
+    if !(cwd.starts_with('/') || cwd == "~" || cwd.starts_with("~/")) {
+        return Err("cwd must be absolute or start with ~/");
+    }
+    Ok(())
+}
 
 /// Sent only by remote clients (the iOS app over ssh or the tailnet, the web client): the daemon
 /// deflates the events it sends them, as [`Event::Compressed`] (see [`codec::encode_frame`]).
@@ -1323,6 +1399,27 @@ pub enum Request {
     /// List currently trusted paired device host-book writers (local peer only).
     /// Answers [`Response::HostBookWriters`]. Requires [`CAP_HOST_BOOK_SYNC`].
     HostBookListWriters,
+    /// Registers the caller connection as the active `thurm-nvim` session owner for `panes`.
+    /// Requires a verified local peer with [`CAP_NVIM_OPEN`]. Answers [`Response::Ok`].
+    NvimRegister {
+        panes: Vec<PaneId>,
+    },
+    /// Asks the `thurm-nvim` session owning `pane` to create a Neovim split in `dir`.
+    /// Answers [`Response::Ok`], or an error when no active session owns `pane`.
+    NvimSplit {
+        pane: PaneId,
+        dir: SplitDir,
+    },
+    /// Asks the `thurm-nvim` session owning `pane` to open `path` (at optional 1-based `line`)
+    /// in a new Neovim split in `dir`, optionally resolving relative paths against `cwd`.
+    /// Answers [`Response::Ok`], or an error when no active session owns `pane`.
+    NvimOpen {
+        pane: PaneId,
+        path: String,
+        line: Option<u32>,
+        dir: SplitDir,
+        cwd: Option<String>,
+    },
 }
 
 /// Extended action for [`Request::AnswerPermissionWith`].
@@ -2018,6 +2115,19 @@ pub enum Event {
     /// The daemon's signed host book was updated. Sent only to host-book-authorized clients with
     /// [`CAP_HOST_BOOK_SYNC`].
     HostBookUpdated(SignedHostBook),
+    /// Routed to the registered `thurm-nvim` owner of `pane` for [`Request::NvimSplit`].
+    NvimSplit {
+        pane: PaneId,
+        dir: SplitDir,
+    },
+    /// Routed to the registered `thurm-nvim` owner of `pane` for [`Request::NvimOpen`].
+    NvimOpen {
+        pane: PaneId,
+        path: String,
+        line: Option<u32>,
+        dir: SplitDir,
+        cwd: Option<String>,
+    },
 }
 
 /// An extended pane snapshot carrying the raw terminal/shell title separately from
@@ -3154,6 +3264,25 @@ pub enum UiCommand {
     BrowserClose {
         id: String,
     },
+    /// Move `pane` out of its current split tab into a new tab next to `target`'s tab (or the
+    /// current regular window), keeping the running process. Needs [`CAP_NVIM_LAYOUT`].
+    MoveToNewTab {
+        pane: PaneId,
+        target: Option<PaneId>,
+        background: bool,
+    },
+    /// Adjust `pane`'s enclosing split divider along `dir`'s axis. Needs [`CAP_NVIM_LAYOUT`].
+    ResizeSplit {
+        pane: PaneId,
+        dir: SplitDir,
+        delta_cells: i16,
+        target_cells: Option<u16>,
+    },
+    /// Move `pane` to the outer `dir` edge of its tab. Needs [`CAP_NVIM_LAYOUT`].
+    MovePaneToEdge {
+        pane: PaneId,
+        dir: SplitDir,
+    },
 }
 
 /// Where a floating pane goes.
@@ -3215,6 +3344,12 @@ impl UiCommand {
             UiCommand::BrowserOpen { target, pane, .. } => {
                 [target, pane].into_iter().flatten().copied().collect()
             }
+            UiCommand::MoveToNewTab { pane, target, .. } => {
+                std::iter::once(*pane).chain(*target).collect()
+            }
+            UiCommand::ResizeSplit { pane, .. } | UiCommand::MovePaneToEdge { pane, .. } => {
+                vec![*pane]
+            }
             _ => Vec::new(),
         }
     }
@@ -3238,6 +3373,19 @@ impl UiCommand {
                 | UiCommand::BrowserOpen { .. }
                 | UiCommand::BrowserNavigate { .. }
                 | UiCommand::BrowserClose { .. }
+                | UiCommand::MoveToNewTab { .. }
+                | UiCommand::ResizeSplit { .. }
+                | UiCommand::MovePaneToEdge { .. }
+        )
+    }
+
+    /// Only UIs with [`CAP_NVIM_LAYOUT`] carry it out.
+    pub fn needs_nvim_layout(&self) -> bool {
+        matches!(
+            self,
+            UiCommand::MoveToNewTab { .. }
+                | UiCommand::ResizeSplit { .. }
+                | UiCommand::MovePaneToEdge { .. }
         )
     }
 
@@ -4913,5 +5061,191 @@ mod tests {
             to_json(&postcard::from_bytes::<Response>(&who_bytes).unwrap()),
             to_json(&who)
         );
+    }
+
+    #[test]
+    fn nvim_layout_and_open_postcard_indices_and_validation() {
+        assert_eq!(CAP_NVIM_LAYOUT, "nvim-layout");
+        assert_eq!(CAP_NVIM_OPEN, "nvim-open");
+        assert!(CAPABILITIES.contains(&CAP_NVIM_LAYOUT));
+        assert!(CAPABILITIES.contains(&CAP_NVIM_OPEN));
+
+        // Existing boundary indices stay frozen:
+        // Request::GetPendingPromptV2 == 115
+        // Event::PolicyAuditAdded == 32
+        // UiCommand::BrowserClose == 22 (TodoInspector = 19, BrowserOpen..Close = 20..=22)
+        assert_eq!(
+            postcard::to_allocvec(&Request::GetPendingPromptV2 { pane: 1 }).unwrap()[0],
+            115
+        );
+        let policy_ev = Event::PolicyAuditAdded(PolicyAuditEntry {
+            id: 1,
+            timestamp_ms: 1,
+            pane: 1,
+            agent: "claude".into(),
+            workspace: None,
+            repo_root: None,
+            tool: None,
+            verbatim_request: None,
+            decision: PolicyDecisionKind::Allow,
+            rule_name: None,
+            safety_override: None,
+            escalated: false,
+        });
+        assert_eq!(postcard::to_allocvec(&policy_ev).unwrap()[0], 32);
+        let browser_close_idx =
+            postcard::to_allocvec(&UiCommand::BrowserClose { id: "b".into() }).unwrap()[0];
+
+        let ui_cmds = [
+            (
+                browser_close_idx + 1,
+                UiCommand::MoveToNewTab {
+                    pane: 7,
+                    target: Some(8),
+                    background: true,
+                },
+                vec![7, 8],
+            ),
+            (
+                browser_close_idx + 2,
+                UiCommand::ResizeSplit {
+                    pane: 7,
+                    dir: SplitDir::Right,
+                    delta_cells: -4,
+                    target_cells: Some(80),
+                },
+                vec![7],
+            ),
+            (
+                browser_close_idx + 3,
+                UiCommand::MovePaneToEdge {
+                    pane: 7,
+                    dir: SplitDir::Left,
+                },
+                vec![7],
+            ),
+        ];
+        for (idx, cmd, panes) in ui_cmds {
+            assert!(cmd.needs_ui_layout());
+            assert!(cmd.needs_nvim_layout());
+            assert_eq!(cmd.layout_panes(), panes);
+            let bytes = postcard::to_allocvec(&cmd).unwrap();
+            assert_eq!(bytes[0], idx);
+            let back: UiCommand = postcard::from_bytes(&bytes).unwrap();
+            assert_eq!(back, cmd);
+            let json = serde_json::to_string(&cmd).unwrap();
+            assert_eq!(serde_json::from_str::<UiCommand>(&json).unwrap(), cmd);
+        }
+
+        let reqs = [
+            (
+                122u8,
+                Request::NvimRegister { panes: vec![1, 2, 3] },
+                r#"{"NvimRegister":{"panes":[1,2,3]}}"#,
+            ),
+            (
+                123u8,
+                Request::NvimSplit {
+                    pane: 2,
+                    dir: SplitDir::Down,
+                },
+                r#"{"NvimSplit":{"pane":2,"dir":"down"}}"#,
+            ),
+            (
+                124u8,
+                Request::NvimOpen {
+                    pane: 2,
+                    path: "src/main.rs".into(),
+                    line: Some(42),
+                    dir: SplitDir::Right,
+                    cwd: Some("/tmp/work".into()),
+                },
+                r#"{"NvimOpen":{"pane":2,"path":"src/main.rs","line":42,"dir":"right","cwd":"/tmp/work"}}"#,
+            ),
+        ];
+        for (idx, req, expected_json) in reqs {
+            assert_eq!(to_json(&req), expected_json);
+            let parsed: Request = serde_json::from_str(expected_json).unwrap();
+            let env_bytes = postcard::to_allocvec(&Envelope {
+                id: 99,
+                request: parsed,
+            })
+            .unwrap();
+            assert_eq!(env_bytes[1], idx);
+            let back: Envelope = postcard::from_bytes(&env_bytes).unwrap();
+            assert_eq!(to_json(&back.request), expected_json);
+        }
+
+        let ev_split = Event::NvimSplit {
+            pane: 2,
+            dir: SplitDir::Left,
+        };
+        let split_bytes = postcard::to_allocvec(&ev_split).unwrap();
+        assert_eq!(split_bytes[0], 34);
+        assert_eq!(
+            to_json(&postcard::from_bytes::<Event>(&split_bytes).unwrap()),
+            to_json(&ev_split)
+        );
+
+        let ev_open = Event::NvimOpen {
+            pane: 2,
+            path: "-weird file.rs".into(),
+            line: Some(10),
+            dir: SplitDir::Right,
+            cwd: Some("~/dev".into()),
+        };
+        let open_bytes = postcard::to_allocvec(&ev_open).unwrap();
+        assert_eq!(open_bytes[0], 35);
+        assert_eq!(
+            to_json(&postcard::from_bytes::<Event>(&open_bytes).unwrap()),
+            to_json(&ev_open)
+        );
+
+        // validate_nvim_open_path
+        for ok in [
+            "src/main.rs",
+            "/tmp/my file (1).txt",
+            "-leading-dash.rs",
+            "~/notes/café.md",
+            &"a".repeat(MAX_NVIM_OPEN_PATH_BYTES),
+        ] {
+            assert!(validate_nvim_open_path(ok).is_ok(), "expected ok for {ok:?}");
+        }
+        let too_long = "a".repeat(MAX_NVIM_OPEN_PATH_BYTES + 1);
+        for bad in [
+            "",
+            too_long.as_str(),
+            "a\0b",
+            "a\nb",
+            "a\rb",
+            "a\x1bb",
+            "a\x7fb",
+            "a\u{0085}b",
+            "a\u{0600}b",
+            "a\u{200B}b",
+            "a\u{202E}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "a\u{FEFF}b",
+        ] {
+            assert!(
+                validate_nvim_open_path(bad).is_err(),
+                "expected err for {bad:?}"
+            );
+        }
+
+        // validate_nvim_open_cwd
+        for ok_cwd in ["/", "/tmp/work", "~", "~/dev"] {
+            assert!(
+                validate_nvim_open_cwd(ok_cwd).is_ok(),
+                "expected ok cwd for {ok_cwd:?}"
+            );
+        }
+        for bad_cwd in ["", "foo/bar", "./here", "~user/dir", "/tmp/\u{202E}evil"] {
+            assert!(
+                validate_nvim_open_cwd(bad_cwd).is_err(),
+                "expected err cwd for {bad_cwd:?}"
+            );
+        }
     }
 }

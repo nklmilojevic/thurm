@@ -3673,6 +3673,7 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
                 suspend_failures: 0,
                 suspend_retry_after: None,
                 persisted_scrollback: None,
+                nvim_owner: None,
             }),
         });
         (pane, read_end, write_end)
@@ -4164,6 +4165,7 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
             suspend_failures: 0,
             suspend_retry_after: None,
             persisted_scrollback: None,
+            nvim_owner: None,
         }),
     });
     daemon.panes.lock().insert(pane_id, pane.clone());
@@ -13618,6 +13620,510 @@ fn persistent_scrollback_apply_config_disable_racing_save_leaves_no_seal_files()
         );
 
         d.close_pane(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod nvim_tests {
+    use super::*;
+    use thurm_proto::{Principal, PrincipalKind, SplitDir, UiCommand};
+
+    fn local_principal() -> Principal {
+        Principal {
+            kind: PrincipalKind::Peer,
+            uid: Some(unsafe { libc::getuid() }),
+            display: "local".into(),
+            ..Default::default()
+        }
+    }
+
+    fn tailnet_principal() -> Principal {
+        Principal {
+            kind: PrincipalKind::Tailscale,
+            display: "remote@example.com".into(),
+            user_id: Some(7),
+            ..Default::default()
+        }
+    }
+
+    fn test_daemon(tag: &str) -> (Arc<Daemon>, PathBuf) {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("thurm-nvim-{tag}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        (daemon, dir)
+    }
+
+    #[test]
+    fn nvim_register_enforces_verified_local_peer_cap_bounds_and_anti_hijack() {
+        let (daemon, dir) = test_daemon("reg-auth");
+        let p1 = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let p2 = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+
+        // 1. Unauthenticated (principal == None), Tailscale, mobile, and missing CAP_NVIM_OPEN fail closed.
+        let (none_client, _) = daemon.add_client();
+        none_client.nvim_open.store(true, Ordering::Relaxed);
+        assert!(
+            daemon
+                .dispatch(&none_client, Request::NvimRegister { panes: vec![p1] })
+                .is_err()
+        );
+
+        let (tailnet_client, _) = daemon.add_client();
+        *tailnet_client.principal.lock() = Some(tailnet_principal());
+        tailnet_client.nvim_open.store(true, Ordering::Relaxed);
+        assert!(
+            daemon
+                .dispatch(&tailnet_client, Request::NvimRegister { panes: vec![p1] })
+                .is_err()
+        );
+
+        let (mobile_client, _) = daemon.add_client();
+        *mobile_client.principal.lock() = Some(tailnet_principal());
+        mobile_client.mobile.store(true, Ordering::Relaxed);
+        mobile_client.nvim_open.store(true, Ordering::Relaxed);
+        assert!(
+            daemon
+                .dispatch(&mobile_client, Request::NvimRegister { panes: vec![p1] })
+                .is_err()
+        );
+
+        let (no_cap_client, _) = daemon.add_client();
+        *no_cap_client.principal.lock() = Some(local_principal());
+        assert!(
+            daemon
+                .dispatch(&no_cap_client, Request::NvimRegister { panes: vec![p1] })
+                .is_err()
+        );
+
+        // 2. Verified local peer with CAP_NVIM_OPEN rejects > 256 panes.
+        let (owner_a, _) = daemon.add_client();
+        *owner_a.principal.lock() = Some(local_principal());
+        owner_a.nvim_open.store(true, Ordering::Relaxed);
+        let too_many: Vec<PaneId> = (0..257).map(|_| p1).collect();
+        assert!(
+            daemon
+                .dispatch(&owner_a, Request::NvimRegister { panes: too_many })
+                .is_err()
+        );
+
+        // 3. Owner A claims p1; Owner B cannot hijack p1 (nor partially claim p2 when [p2, p1] fails).
+        assert!(matches!(
+            daemon.dispatch(&owner_a, Request::NvimRegister { panes: vec![p1] }),
+            Ok(Response::Ok)
+        ));
+        let (owner_b, _) = daemon.add_client();
+        *owner_b.principal.lock() = Some(local_principal());
+        owner_b.nvim_open.store(true, Ordering::Relaxed);
+        assert!(
+            daemon
+                .dispatch(&owner_b, Request::NvimRegister { panes: vec![p2, p1] })
+                .is_err()
+        );
+        assert_eq!(daemon.pane(p1).unwrap().state.lock().nvim_owner, Some(owner_a.id));
+        assert_eq!(daemon.pane(p2).unwrap().state.lock().nvim_owner, None);
+
+        // 4. remove_client clears nvim_owner, allowing Owner B to register p1 cleanly.
+        daemon.remove_client(owner_a.id);
+        assert_eq!(daemon.pane(p1).unwrap().state.lock().nvim_owner, None);
+        assert!(matches!(
+            daemon.dispatch(&owner_b, Request::NvimRegister { panes: vec![p1] }),
+            Ok(Response::Ok)
+        ));
+        assert_eq!(daemon.pane(p1).unwrap().state.lock().nvim_owner, Some(owner_b.id));
+
+        // 5. finish_immediate_close clears nvim_owner.
+        let pane1_arc = daemon.pane(p1).unwrap();
+        assert!(daemon.close_pane(p1));
+        assert_eq!(pane1_arc.state.lock().nvim_owner, None);
+
+        // 6. finalize_quarantined_pane clears nvim_owner.
+        assert!(matches!(
+            daemon.dispatch(&owner_b, Request::NvimRegister { panes: vec![p2] }),
+            Ok(Response::Ok)
+        ));
+        let pane2_arc = daemon.pane(p2).unwrap();
+        assert!(matches!(
+            daemon.dispatch(
+                &owner_b,
+                Request::ClosePaneUndoable {
+                    pane: p2,
+                    undoable_for_secs: 60,
+                }
+            ),
+            Ok(Response::Ok)
+        ));
+        // Quarantined pane is hidden from NvimSplit/NvimOpen and NvimRegister.
+        assert!(
+            daemon
+                .dispatch(
+                    &owner_b,
+                    Request::NvimSplit {
+                        pane: p2,
+                        dir: SplitDir::Right,
+                    }
+                )
+                .is_err()
+        );
+        daemon.drain_undo_quarantine();
+        assert_eq!(pane2_arc.state.lock().nvim_owner, None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nvim_owner_cleared_on_pane_exited() {
+        let (daemon, dir) = test_daemon("exit-clear");
+        let pane = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "exit 0".into()]),
+                    hold: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let (owner, _) = daemon.add_client();
+        *owner.principal.lock() = Some(local_principal());
+        owner.nvim_open.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            daemon.dispatch(&owner, Request::NvimRegister { panes: vec![pane] }),
+            Ok(Response::Ok)
+        ));
+        let p_arc = daemon.pane(pane).unwrap();
+        // Wait for natural exit (hold: true keeps pane in self.panes so we can inspect nvim_owner).
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            let st = p_arc.state.lock();
+            if !st.info.alive && st.nvim_owner.is_none() {
+                break;
+            }
+            drop(st);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        {
+            let st = p_arc.state.lock();
+            assert!(!st.info.alive);
+            assert_eq!(st.nvim_owner, None);
+        }
+        assert!(
+            daemon
+                .dispatch(
+                    &owner,
+                    Request::NvimSplit {
+                        pane,
+                        dir: SplitDir::Right,
+                    }
+                )
+                .is_err()
+        );
+
+        daemon.close_pane(pane);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nvim_split_and_open_route_only_to_owner_and_validate_inputs() {
+        let (daemon, dir) = test_daemon("route-open");
+        let pane = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+
+        let (caller, caller_rx) = daemon.add_client();
+        caller.ui.store(true, Ordering::Relaxed);
+        *caller.principal.lock() = Some(local_principal());
+
+        // Fails cleanly when unregistered.
+        assert!(
+            daemon
+                .dispatch(
+                    &caller,
+                    Request::NvimSplit {
+                        pane,
+                        dir: SplitDir::Right,
+                    }
+                )
+                .is_err()
+        );
+        assert!(
+            daemon
+                .dispatch(
+                    &caller,
+                    Request::NvimOpen {
+                        pane,
+                        path: "src/lib.rs".into(),
+                        line: Some(12),
+                        dir: SplitDir::Down,
+                        cwd: Some("/tmp".into()),
+                    }
+                )
+                .is_err()
+        );
+
+        // Register owner via Hello + NvimRegister.
+        let (owner, owner_rx) = daemon.add_client();
+        *owner.principal.lock() = Some(local_principal());
+        assert!(matches!(
+            daemon.dispatch(
+                &owner,
+                Request::Hello {
+                    client: "thurm-nvim".into(),
+                    version: PROTOCOL_VERSION,
+                    ui: false,
+                    capabilities: vec![thurm_proto::CAP_NVIM_OPEN.into()],
+                }
+            ),
+            Ok(Response::Hello { .. })
+        ));
+        let _ = owner_rx.try_recv();
+        assert!(matches!(
+            daemon.dispatch(&owner, Request::NvimRegister { panes: vec![pane] }),
+            Ok(Response::Ok)
+        ));
+
+        // Validation rejects invalid path, line == 0, invalid cwd before routing.
+        for bad in [
+            Request::NvimOpen {
+                pane,
+                path: "".into(),
+                line: None,
+                dir: SplitDir::Right,
+                cwd: None,
+            },
+            Request::NvimOpen {
+                pane,
+                path: "bad\u{202E}name.rs".into(),
+                line: None,
+                dir: SplitDir::Right,
+                cwd: None,
+            },
+            Request::NvimOpen {
+                pane,
+                path: "ok.rs".into(),
+                line: Some(0),
+                dir: SplitDir::Right,
+                cwd: None,
+            },
+            Request::NvimOpen {
+                pane,
+                path: "ok.rs".into(),
+                line: Some(1),
+                dir: SplitDir::Right,
+                cwd: Some("relative/dir".into()),
+            },
+        ] {
+            assert!(daemon.dispatch(&caller, bad).is_err());
+        }
+        assert!(owner_rx.try_recv().is_err());
+
+        // Valid NvimSplit + NvimOpen deliver only to `owner` on Lane::High, non-droppable.
+        assert!(matches!(
+            daemon.dispatch(
+                &caller,
+                Request::NvimSplit {
+                    pane,
+                    dir: SplitDir::Down,
+                }
+            ),
+            Ok(Response::Ok)
+        ));
+        assert!(matches!(
+            daemon.dispatch(
+                &caller,
+                Request::NvimOpen {
+                    pane,
+                    path: "src/lib.rs".into(),
+                    line: Some(42),
+                    dir: SplitDir::Right,
+                    cwd: Some("~/dev".into()),
+                }
+            ),
+            Ok(Response::Ok)
+        ));
+
+        // Outbound lane & droppability contract.
+        let split_msg = ServerMessage::Event(Event::NvimSplit {
+            pane,
+            dir: SplitDir::Down,
+        });
+        assert!(!is_droppable_event(&split_msg));
+        assert_eq!(classify_outbound(&owner, &split_msg, false, 256), Lane::High);
+        assert_eq!(message_weights(&split_msg), (false, 256));
+
+        let open_msg = ServerMessage::Event(Event::NvimOpen {
+            pane,
+            path: "src/lib.rs".into(),
+            line: Some(42),
+            dir: SplitDir::Right,
+            cwd: Some("~/dev".into()),
+        });
+        assert!(!is_droppable_event(&open_msg));
+        assert_eq!(classify_outbound(&owner, &open_msg, false, 256), Lane::High);
+
+        assert!(matches!(
+            owner_rx.try_recv(),
+            Ok(ServerMessage::Event(Event::NvimSplit {
+                pane: p,
+                dir: SplitDir::Down,
+            })) if p == pane
+        ));
+        assert!(matches!(
+            owner_rx.try_recv(),
+            Ok(ServerMessage::Event(Event::NvimOpen {
+                pane: p,
+                ref path,
+                line: Some(42),
+                dir: SplitDir::Right,
+                cwd: Some(ref cwd),
+            })) if p == pane && path == "src/lib.rs" && cwd == "~/dev"
+        ));
+        // Caller (and other UI clients) do NOT receive NvimSplit/NvimOpen events.
+        while let Ok(msg) = caller_rx.try_recv() {
+            assert!(
+                !matches!(
+                    msg,
+                    ServerMessage::Event(Event::NvimSplit { .. } | Event::NvimOpen { .. })
+                ),
+                "unexpected nvim event delivered to non-owner: {msg:?}"
+            );
+        }
+
+        // After owning client disconnects, routing fails cleanly.
+        daemon.remove_client(owner.id);
+        assert!(
+            daemon
+                .dispatch(
+                    &caller,
+                    Request::NvimSplit {
+                        pane,
+                        dir: SplitDir::Right,
+                    }
+                )
+                .is_err()
+        );
+
+        daemon.close_pane(pane);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nvim_layout_ui_commands_require_cap_nvim_layout() {
+        let (daemon, dir) = test_daemon("layout-cap");
+        let pane = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+
+        let (legacy_ui, _) = daemon.add_client();
+        assert!(matches!(
+            daemon.dispatch(
+                &legacy_ui,
+                Request::Hello {
+                    client: "legacy-desktop".into(),
+                    version: PROTOCOL_VERSION,
+                    ui: true,
+                    capabilities: vec![
+                        thurm_proto::CAP_ACTIVE_SIZE.into(),
+                        thurm_proto::CAP_UI_LAYOUT.into(),
+                    ],
+                }
+            ),
+            Ok(Response::Hello { .. })
+        ));
+
+        let cmds = [
+            UiCommand::MoveToNewTab {
+                pane,
+                target: Some(pane),
+                background: false,
+            },
+            UiCommand::ResizeSplit {
+                pane,
+                dir: SplitDir::Right,
+                delta_cells: 5,
+                target_cells: None,
+            },
+            UiCommand::MovePaneToEdge {
+                pane,
+                dir: SplitDir::Left,
+            },
+        ];
+
+        for cmd in &cmds {
+            let err = daemon
+                .dispatch(&legacy_ui, Request::Ui(cmd.clone()))
+                .unwrap_err();
+            assert_eq!(err, thurm_proto::UI_TOO_OLD, "{cmd:?}");
+        }
+
+        // Replace with a modern desktop UI advertising CAP_NVIM_LAYOUT.
+        daemon.remove_client(legacy_ui.id);
+        let (modern_ui, modern_rx) = daemon.add_client();
+        assert!(matches!(
+            daemon.dispatch(
+                &modern_ui,
+                Request::Hello {
+                    client: "modern-desktop".into(),
+                    version: PROTOCOL_VERSION,
+                    ui: true,
+                    capabilities: vec![
+                        thurm_proto::CAP_ACTIVE_SIZE.into(),
+                        thurm_proto::CAP_UI_LAYOUT.into(),
+                        thurm_proto::CAP_NVIM_LAYOUT.into(),
+                    ],
+                }
+            ),
+            Ok(Response::Hello { .. })
+        ));
+
+        for cmd in &cmds {
+            assert!(matches!(
+                daemon.dispatch(&modern_ui, Request::Ui(cmd.clone())),
+                Ok(Response::Ok)
+            ));
+            let got = modern_rx.try_recv().expect("expected Event::Ui");
+            assert!(
+                matches!(got, ServerMessage::Event(Event::Ui(ref c)) if c == cmd),
+                "unexpected {got:?}"
+            );
+        }
+
+        daemon.close_pane(pane);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
