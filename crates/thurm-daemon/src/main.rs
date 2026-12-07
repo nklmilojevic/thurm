@@ -29,6 +29,7 @@ mod transcript;
 mod transfer;
 mod upgrade;
 mod user_exec;
+mod wireguard;
 mod worker_pool;
 
 use std::io::Write;
@@ -262,6 +263,12 @@ fn main() {
     }
     daemon.prune_orphan_pane_todos();
     daemon.start_tailnet(tailnet);
+    {
+        let wg_cfg = daemon.config.read().wireguard_listen.clone();
+        if let Err(e) = daemon.wireguard.configure(&wg_cfg) {
+            log::warn!("wireguard listener failed to start: {e}");
+        }
+    }
     daemon.start_plugins();
     transfer::raise_fd_limit();
     transfer::start_pruning(&daemon);

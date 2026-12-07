@@ -350,6 +350,7 @@ pub fn perform(
         return;
     }
     daemon.drain_and_reap_undo_quarantine_for_upgrade();
+    let _restore_wg = stop_wireguard_with_abort_guard(daemon);
     // From here to the exec no process may start: it would inherit the fds made inheritable
     // below, the key's among them.
     let _spawning = pty::SPAWN_LOCK.lock();
@@ -400,6 +401,22 @@ pub fn perform(
     restore_cloexec(&fds);
     close_key();
     let _ = std::fs::remove_file(&path);
+}
+
+struct RestoreWireGuardOnAbort<'a>(&'a Daemon);
+
+impl Drop for RestoreWireGuardOnAbort<'_> {
+    fn drop(&mut self) {
+        let cfg = self.0.config.read().wireguard_listen.clone();
+        if let Err(e) = self.0.wireguard.configure(&cfg) {
+            log::warn!("failed to restart wireguard listener after upgrade abort: {e}");
+        }
+    }
+}
+
+pub(crate) fn stop_wireguard_with_abort_guard(daemon: &Daemon) -> impl Drop + '_ {
+    daemon.wireguard.stop();
+    RestoreWireGuardOnAbort(daemon)
 }
 
 /// `N` random bytes from the system.

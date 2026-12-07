@@ -150,13 +150,14 @@ fn over_tailnet(client: &Client, method: &str) -> bool {
     }
 }
 
-/// A caller the Tailscale helper admitted, rather than a process of this machine.
-fn client_is_tailnet(client: &Client) -> bool {
-    client
-        .principal
-        .lock()
-        .as_ref()
-        .is_some_and(|p| p.kind == thurm_proto::PrincipalKind::Tailscale)
+/// A remote caller (Tailscale gateway or WireGuard listener), rather than a local machine process.
+fn client_is_remote(client: &Client) -> bool {
+    client.principal.lock().as_ref().is_some_and(|p| {
+        matches!(
+            p.kind,
+            thurm_proto::PrincipalKind::Tailscale | thurm_proto::PrincipalKind::WireGuard
+        )
+    })
 }
 
 /// `key` of `v` as an unsigned integer (an id): none when absent or null, refused when it is
@@ -253,9 +254,9 @@ impl Daemon {
         if client.gone.load(Ordering::SeqCst) {
             return Err("this client was disconnected".into());
         }
-        if client_is_tailnet(client) && !over_tailnet(client, method) {
+        if client_is_remote(client) && !over_tailnet(client, method) {
             return Err(format!(
-                "{method} is for this machine's own clients, not over the tailnet"
+                "{method} is for this machine's own clients, not over the tailnet or WireGuard"
             ));
         }
         match method {
@@ -1320,7 +1321,7 @@ impl Daemon {
                 // Remote and mobile apps must never invoke this host's local desktop GUI actions.
                 if (caller.remote_ext_ui.load(Ordering::Relaxed)
                     || caller.mobile_ext_ui.load(Ordering::Relaxed)
-                    || client_is_tailnet(caller))
+                    || client_is_remote(caller))
                     && client.ext_ui.load(Ordering::Relaxed)
                 {
                     return Err(format!(

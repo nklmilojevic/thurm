@@ -426,18 +426,32 @@ pub(crate) fn write_file(path: &Path, contents: &str, force_private: bool) -> io
 }
 
 fn has_inline_wireguard_secrets(text: &str) -> bool {
+    fn value_has_secrets(val: &Value) -> bool {
+        match val {
+            Value::Table(t) => t.iter().any(|(k, v)| {
+                matches!(k.as_str(), "private_key" | "preshared_key") || value_has_secrets(v)
+            }),
+            Value::Array(items) => items.iter().any(value_has_secrets),
+            _ => false,
+        }
+    }
     let Ok(table) = toml::from_str::<Table>(text) else {
         return false;
     };
-    let Some(Value::Table(wg)) = table.get("wireguard") else {
-        return false;
-    };
-    wg.values().any(|entry| {
-        matches!(
-            entry,
-            Value::Table(t) if t.contains_key("private_key") || t.contains_key("preshared_key")
-        )
-    })
+    table.get("wireguard").is_some_and(value_has_secrets)
+}
+
+fn seed_missing_toml_edit_keys(dst: &mut dyn TableLike, src: &dyn TableLike) {
+    for (k, v) in src.iter() {
+        if let (Some(src_tbl), Some(dst_tbl)) = (
+            v.as_table_like(),
+            dst.get_mut(k).and_then(Item::as_table_like_mut),
+        ) {
+            seed_missing_toml_edit_keys(dst_tbl, src_tbl);
+        } else if dst.get(k).is_none() {
+            dst.insert(k, v.clone());
+        }
+    }
 }
 
 /// Applies `edit`, a rewrite of the `[[remote]]` entries, to the overlay beside `config`. An
@@ -494,7 +508,16 @@ pub fn edit_remotes(
             doc.get_mut("wireguard").and_then(Item::as_table_like_mut),
         ) {
             for (k, v) in base_wg_table.iter() {
-                if overlay_wg_table.get(k).is_none() {
+                if k == "listen"
+                    && let (Some(base_listen), Some(overlay_listen)) = (
+                        v.as_table_like(),
+                        overlay_wg_table
+                            .get_mut("listen")
+                            .and_then(Item::as_table_like_mut),
+                    )
+                {
+                    seed_missing_toml_edit_keys(overlay_listen, base_listen);
+                } else if overlay_wg_table.get(k).is_none() {
                     overlay_wg_table.insert(k, v.clone());
                 }
             }
@@ -1224,6 +1247,7 @@ fn set_path(table: &mut Table, path: &[String], value: Value) {
             if let Value::Table(child) = child {
                 if first == "wireguard"
                     && let [profile_name] = rest
+                    && profile_name != "listen"
                 {
                     child.insert(profile_name.clone(), value);
                     return;
@@ -1268,8 +1292,15 @@ fn merge_tables(base: &mut Table, overlay: &Table) {
                 merge_keybindings_tables(b, o);
             }
             (Some(Value::Table(b)), Value::Table(o)) if key == "wireguard" => {
-                for (name, profile) in o {
-                    b.insert(name.clone(), profile.clone());
+                for (name, entry) in o {
+                    if name == "listen"
+                        && let (Some(Value::Table(bl)), Value::Table(ol)) =
+                            (b.get_mut("listen"), entry)
+                    {
+                        merge_tables(bl, ol);
+                    } else {
+                        b.insert(name.clone(), entry.clone());
+                    }
                 }
             }
             (Some(Value::Table(b)), Value::Table(o)) => merge_tables(b, o),
@@ -1288,7 +1319,10 @@ fn leaves(table: &Table) -> Vec<(Vec<String>, Value)> {
             prefix.push(key.clone());
             match value {
                 Value::Table(child)
-                    if !child.is_empty() && !(prefix.len() == 2 && prefix[0] == "wireguard") =>
+                    if !child.is_empty()
+                        && !(prefix.len() == 2
+                            && prefix[0] == "wireguard"
+                            && prefix[1] != "listen") =>
                 {
                     walk(child, prefix, out);
                 }

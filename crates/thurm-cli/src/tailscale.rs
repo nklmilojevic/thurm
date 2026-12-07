@@ -208,6 +208,14 @@ fn describe_principal(p: &Principal) -> String {
             out.push('\n');
             out
         }
+        PrincipalKind::WireGuard => {
+            let mut out = format!("{} over WireGuard", p.display);
+            if let Some(addr) = &p.remote_addr {
+                out.push_str(&format!(" ({addr})"));
+            }
+            out.push('\n');
+            out
+        }
     }
 }
 
@@ -343,6 +351,22 @@ mod tests {
         assert!(
             !text.contains("connect: "),
             "no wss address without HTTPS: {text}"
+        );
+    }
+
+    #[test]
+    fn describes_wireguard_principal() {
+        let p = Principal {
+            kind: PrincipalKind::WireGuard,
+            display: "iphone".into(),
+            node: Some("pk123".into()),
+            remote_addr: Some("10.77.0.2:54321".into()),
+            via: Some("wireguard".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            describe_principal(&p),
+            "iphone over WireGuard (10.77.0.2:54321)\n"
         );
     }
 

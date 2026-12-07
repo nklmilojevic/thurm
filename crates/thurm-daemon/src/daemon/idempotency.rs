@@ -33,7 +33,10 @@ pub(super) enum IdempotencyScope {
         tags: Vec<String>,
         node: String,
     },
-    /// Fallback when a connection lacks a verified OS uid or Tailscale identity.
+    WireGuardPeer {
+        pubkey: String,
+    },
+    /// Fallback when a connection lacks a verified OS uid, Tailscale, or WireGuard identity.
     Connection(u64),
 }
 
@@ -87,6 +90,17 @@ impl IdempotencyScope {
                     }
                 }
             }
+            PrincipalKind::WireGuard => match p
+                .node
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(pubkey) => Self::WireGuardPeer {
+                    pubkey: pubkey.to_owned(),
+                },
+                None => Self::Connection(client_id),
+            },
         }
     }
 }

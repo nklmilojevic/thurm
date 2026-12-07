@@ -2782,7 +2782,9 @@ dependencies = [
  "thurm-proto",
  "thurm-remote",
  "thurm-term",
+ "thurm-wg",
  "ureq",
+ "zeroize",
 ]
 
 [[package]]
@@ -2845,6 +2847,7 @@ dependencies = [
  "flate2",
  "log",
  "ocb3",
+ "thurm-wg",
  "tokio",
 ]
 

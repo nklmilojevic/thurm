@@ -8,7 +8,7 @@ use crate::policy::PolicyAction;
 use crate::resume::{ResumeProgramsMode, resume_rule_warnings};
 use crate::schema::{ConfigError, HookEvent};
 use crate::themes::ThemeSpec;
-use crate::wireguard::validate_wireguard_profile;
+use crate::wireguard::{validate_wireguard_listen, validate_wireguard_profile};
 
 /// The theme chosen in this process when the config file cannot record it (read-only, e.g.
 /// managed by Nix or Home Manager): [`Config::load`] puts it over the file's for this session.
@@ -310,6 +310,7 @@ impl Config {
         for (name, wg) in &self.wireguard {
             validate_wireguard_profile(name, wg)?;
         }
+        validate_wireguard_listen(&self.wireguard_listen)?;
         let mut seen = std::collections::HashSet::new();
         for r in &self.remote {
             r.validate()?;

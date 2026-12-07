@@ -495,6 +495,21 @@ animation_duration = 0.2
 # persistent_keepalive_secs = 25
 # allowed_ips = ["10.0.10.0/24"]
 # config_file = "~/.config/thurm/home.conf"          # optional wg-quick .conf
+#
+# Direct userspace WireGuard daemon listener (`[wireguard.listen]`): accept authenticated
+# WireGuard peers directly without Tailscale.
+# [wireguard.listen]
+# enabled = false
+# listen = "0.0.0.0:51820"
+# port = 7297
+# private_key_file = "~/.config/thurm/wg-listen.key"
+# address = "10.77.0.1/24"
+# mtu = 1280
+# [[wireguard.listen.peers]]
+# name = "phone"
+# public_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+# preshared_key_file = "~/.config/thurm/wg-phone.psk"   # optional
+# allowed_ips = ["10.77.0.2/32"]
 
 # Remote workspaces: thurmd on another machine (a Linux devbox, another Mac), reached with
 # the system ssh and shown next to local panes (`mode = "thurmd"`), or plain SSH/Mosh hosts

@@ -1189,6 +1189,8 @@ pub struct Client {
     pub push_device: Mutex<Option<String>>,
     /// The connection, to drop it from outside its reader (a revoked phone).
     pub socket: Mutex<Option<std::os::unix::net::UnixStream>>,
+    /// The WireGuard in-tunnel TCP stream, to drop it from outside its reader (slow reader or revoked phone).
+    pub wg_socket: Mutex<Option<thurm_wg::WgTcpStream>>,
     /// The connecting process, for a local peer (see [`Client::is_local_cli`]).
     pub peer_pid: Mutex<Option<u32>>,
     /// Dropped by `RevokePhone`: it may no longer register for push or follow an agent.
@@ -1322,6 +1324,7 @@ impl Client {
             mobile: AtomicBool::new(false),
             push_device: Mutex::new(None),
             socket: Mutex::new(None),
+            wg_socket: Mutex::new(None),
             revoked: AtomicBool::new(false),
             active_size: AtomicBool::new(false),
             pane_pager: AtomicBool::new(false),
@@ -1492,6 +1495,9 @@ impl Client {
         self.unflushed.store(0, Ordering::Release);
         self.clip_queued.store(0, Ordering::SeqCst);
         if let Some(s) = self.socket.lock().as_ref() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+        if let Some(s) = self.wg_socket.lock().as_ref() {
             let _ = s.shutdown(std::net::Shutdown::Both);
         }
     }
@@ -1735,6 +1741,8 @@ impl Client {
     /// Trusted when at least one of:
     /// - admitted over the Tailscale gateway (`PrincipalKind::Tailscale`) through this daemon's
     ///   `thurm-tailnet` helper (or `THURM_TRUST_UI_CLIENTS=1` outside an app bundle),
+    /// - admitted over the in-process WireGuard listener (`PrincipalKind::WireGuard`) with a
+    ///   Noise-authenticated peer public key (`node`),
     /// - a same-user local peer whose process is an OpenSSH daemon (`sshd` / `sshd-session`), or
     /// - `THURM_TRUST_UI_CLIENTS=1` is set for local same-user peers (e.g. test harnesses).
     pub(super) fn is_trusted_remote_desktop_ui_with(
@@ -1748,13 +1756,20 @@ impl Client {
         {
             return false;
         }
-        let kind = self.principal.lock().as_ref().map(|p| (p.kind, p.uid));
-        match kind {
-            Some((thurm_proto::PrincipalKind::Tailscale, _)) => (*self.peer_pid.lock())
+        let info = self.principal.lock().as_ref().map(|p| {
+            (
+                p.kind,
+                p.uid,
+                p.node.as_deref().is_some_and(|k| !k.is_empty()),
+            )
+        });
+        match info {
+            Some((thurm_proto::PrincipalKind::Tailscale, _, _)) => (*self.peer_pid.lock())
                 .is_some_and(|pid| {
                     is_tailnet_helper(pid) || (!ext::verifies_its_app() && unverified_allowed)
                 }),
-            Some((thurm_proto::PrincipalKind::Peer, uid))
+            Some((thurm_proto::PrincipalKind::WireGuard, _, has_node)) => has_node,
+            Some((thurm_proto::PrincipalKind::Peer, uid, _))
                 if uid == Some(unsafe { libc::getuid() }) =>
             {
                 is_ssh_daemon_peer(*self.peer_pid.lock()) || unverified_allowed
@@ -1786,6 +1801,8 @@ impl Client {
     ///
     /// Trusted when `mobile` is set and at least one of:
     /// - admitted over the Tailscale gateway (`PrincipalKind::Tailscale`),
+    /// - admitted over the in-process WireGuard listener (`PrincipalKind::WireGuard`) with a
+    ///   Noise-authenticated peer public key (`node`),
     /// - a same-user local peer whose process is an OpenSSH daemon (`sshd` / `sshd-session`), or
     /// - `THURM_TRUST_UI_CLIENTS=1` is set for local same-user peers (e.g. test harnesses).
     pub(super) fn is_trusted_mobile_ui_with(
@@ -1796,15 +1813,22 @@ impl Client {
         if !self.mobile.load(Ordering::Relaxed) {
             return false;
         }
-        let kind = self.principal.lock().as_ref().map(|p| (p.kind, p.uid));
-        match kind {
-            Some((thurm_proto::PrincipalKind::Tailscale, _)) => match *self.peer_pid.lock() {
+        let info = self.principal.lock().as_ref().map(|p| {
+            (
+                p.kind,
+                p.uid,
+                p.node.as_deref().is_some_and(|k| !k.is_empty()),
+            )
+        });
+        match info {
+            Some((thurm_proto::PrincipalKind::Tailscale, _, _)) => match *self.peer_pid.lock() {
                 Some(pid) => {
                     is_tailnet_helper(pid) || (!ext::verifies_its_app() && unverified_allowed)
                 }
                 None => true,
             },
-            Some((thurm_proto::PrincipalKind::Peer, uid))
+            Some((thurm_proto::PrincipalKind::WireGuard, _, has_node)) => has_node,
+            Some((thurm_proto::PrincipalKind::Peer, uid, _))
                 if uid == Some(unsafe { libc::getuid() }) =>
             {
                 is_ssh_daemon_peer(*self.peer_pid.lock()) || unverified_allowed
@@ -3370,6 +3394,10 @@ pub struct Daemon {
     pub(super) push: Arc<crate::push::Pusher>,
     /// Serving over Tailscale.
     pub tailnet: Arc<crate::tailnet::Tailnet>,
+    /// Shared count of connected Unix + WireGuard clients against `MAX_ACTIVE_CLIENTS`.
+    pub active_clients: Arc<AtomicUsize>,
+    /// Serving directly over userspace WireGuard (`[wireguard.listen]`).
+    pub wireguard: Arc<crate::wireguard::WireGuardServer>,
     /// Panes with a notification nobody has read yet (see `pane_read`).
     pub(super) unread: Mutex<HashSet<PaneId>>,
     pub(super) ai_rx: Receiver<AiJob>,
@@ -3488,6 +3516,10 @@ impl Daemon {
         ));
         push.set_configured_relay(&config.push.relay);
         let tailnet = crate::tailnet::Tailnet::new(socket.clone(), state_dir.join("tailscale"));
+        let active_clients = Arc::new(AtomicUsize::new(0));
+        let wireguard = Arc::new(crate::wireguard::WireGuardServer::new(Arc::clone(
+            &active_clients,
+        )));
         let policy_audit_max = config.agents.policy.audit_max_entries;
         let daemon = Arc::new(Daemon {
             engine: RwLock::new(EngineConfig::from_config(&config, true)),
@@ -3539,6 +3571,8 @@ impl Daemon {
             seal_store,
             push,
             tailnet,
+            active_clients,
+            wireguard,
             unread: Mutex::new(HashSet::new()),
             ai_rx: ai_channel.1,
             store,
@@ -3582,6 +3616,7 @@ impl Daemon {
                 undo::MAX_UNDO_PANES_GLOBAL,
             ),
         });
+        daemon.wireguard.bind_daemon(&daemon);
         daemon.ext_config_applied();
         daemon
     }
@@ -3599,6 +3634,7 @@ impl Daemon {
     pub fn notify_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.shutting_down.store(true, Ordering::Release);
+        self.wireguard.stop();
         self.drain_undo_quarantine();
         for pane in self.all_panes() {
             let stale = pane.state.lock().take_suspended_file();
@@ -4263,6 +4299,9 @@ impl Daemon {
         self.push.set_enabled(!cfg.push.relay.is_empty());
         self.push.set_configured_relay(&cfg.push.relay);
         self.tailnet.configure(&cfg.tailscale);
+        if let Err(e) = self.wireguard.configure(&cfg.wireguard_listen) {
+            log::warn!("wireguard listener configuration failed: {e}");
+        }
         let session_titles = cfg.agents.session_titles;
         let audit_max_entries = cfg.agents.policy.audit_max_entries;
         *self.config.write() = cfg;

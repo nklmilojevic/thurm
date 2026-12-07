@@ -12,19 +12,99 @@ use thurm_proto::{Envelope, Request, Response, ServerMessage};
 
 use crate::daemon::Daemon;
 
-const MAX_ACTIVE_CLIENTS: usize = 256;
+pub(crate) const MAX_ACTIVE_CLIENTS: usize = 256;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(15);
 const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 const DESKTOP_SILENCE: Duration = Duration::from_secs(60);
 const FRAME_PREALLOC_CAP: usize = 64 * 1024;
 const FRAME_SCRATCH_LEN: usize = 16 * 1024;
 
-struct ClientSlot {
+pub(crate) enum DaemonStream {
+    Unix(UnixStream),
+    Wg(thurm_wg::WgTcpStream),
+}
+
+impl From<UnixStream> for DaemonStream {
+    fn from(s: UnixStream) -> Self {
+        Self::Unix(s)
+    }
+}
+
+impl From<thurm_wg::WgTcpStream> for DaemonStream {
+    fn from(s: thurm_wg::WgTcpStream) -> Self {
+        Self::Wg(s)
+    }
+}
+
+impl DaemonStream {
+    pub fn try_clone(&self) -> std::io::Result<Self> {
+        match self {
+            Self::Unix(s) => s.try_clone().map(Self::Unix),
+            Self::Wg(s) => s.try_clone().map(Self::Wg),
+        }
+    }
+
+    pub fn set_read_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Unix(s) => s.set_read_timeout(dur),
+            Self::Wg(s) => s.set_read_timeout(dur),
+        }
+    }
+
+    pub fn set_write_timeout(&self, dur: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Self::Unix(s) => s.set_write_timeout(dur),
+            Self::Wg(s) => s.set_write_timeout(dur),
+        }
+    }
+
+    pub fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
+        match self {
+            Self::Unix(s) => s.shutdown(how),
+            Self::Wg(s) => s.shutdown(how),
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn as_unix(&self) -> Option<&UnixStream> {
+        match self {
+            Self::Unix(s) => Some(s),
+            Self::Wg(_) => None,
+        }
+    }
+}
+
+impl Read for DaemonStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.read(buf),
+            Self::Wg(s) => s.read(buf),
+        }
+    }
+}
+
+impl Write for DaemonStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Unix(s) => s.write(buf),
+            Self::Wg(s) => s.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Unix(s) => s.flush(),
+            Self::Wg(s) => s.flush(),
+        }
+    }
+}
+
+pub(crate) struct ClientSlot {
     active: Arc<AtomicUsize>,
 }
 
 impl ClientSlot {
-    fn try_acquire(active: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
+    pub(crate) fn try_acquire(active: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
         active
             .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
                 (n < limit).then_some(n + 1)
@@ -43,7 +123,7 @@ impl Drop for ClientSlot {
 }
 
 pub fn serve(daemon: Arc<Daemon>, listener: UnixListener) {
-    let active = Arc::new(AtomicUsize::new(0));
+    let active = Arc::clone(&daemon.active_clients);
     for stream in listener.incoming() {
         if daemon.shutdown.load(Ordering::Relaxed) {
             break;
@@ -283,6 +363,55 @@ fn handle_client_with_timeouts(daemon: Arc<Daemon>, stream: UnixStream, timeouts
     );
 }
 
+pub fn handle_wg_client(
+    daemon: Arc<Daemon>,
+    stream: thurm_wg::WgTcpStream,
+    principal: thurm_proto::Principal,
+) {
+    handle_wg_client_with_timeouts(
+        daemon,
+        stream,
+        principal,
+        ClientTimeouts {
+            handshake: handshake_timeout(),
+            write_stall: write_stall_timeout(),
+            desktop_silence: desktop_silence(),
+        },
+    );
+}
+
+fn handle_wg_client_with_timeouts(
+    daemon: Arc<Daemon>,
+    stream: thurm_wg::WgTcpStream,
+    principal: thurm_proto::Principal,
+    timeouts: ClientTimeouts,
+) {
+    crate::daemon::interactive_qos();
+    if principal.kind != thurm_proto::PrincipalKind::WireGuard
+        || principal.node.as_deref().is_none_or(str::is_empty)
+    {
+        log::warn!("rejecting wireguard client with invalid principal");
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        return;
+    }
+    if timeouts.handshake.is_zero() {
+        return;
+    }
+    let stream = DaemonStream::Wg(stream);
+    let reader = std::io::BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(e) => {
+            log::warn!("clone wg stream: {e}");
+            return;
+        }
+    });
+    let handshake_deadline = Instant::now() + timeouts.handshake;
+    let _ = reader.get_ref().set_read_timeout(Some(timeouts.handshake));
+    // Intentionally skips `read_start` / `INGRESS_MAGIC`: a WireGuard peer cannot inject a
+    // spoofed ingress preamble and goes straight into length-prefixed frame decoding.
+    handle_connected_client(daemon, stream, reader, principal, None, None, handshake_deadline, timeouts);
+}
+
 fn handle_client_with_timeouts_and_trust(
     daemon: Arc<Daemon>,
     stream: UnixStream,
@@ -298,6 +427,7 @@ fn handle_client_with_timeouts_and_trust(
     if timeout.is_zero() {
         return;
     }
+    let stream = DaemonStream::Unix(stream);
     let mut reader = std::io::BufReader::new(match stream.try_clone() {
         Ok(s) => s,
         Err(e) => {
@@ -316,7 +446,10 @@ fn handle_client_with_timeouts_and_trust(
             return;
         }
     };
-    let peer_pid = thurm_config::peer_pid(&stream);
+    let unix = stream
+        .as_unix()
+        .expect("unix client stream must be DaemonStream::Unix");
+    let peer_pid = thurm_config::peer_pid(unix);
     if principal
         .as_ref()
         .is_some_and(|p| p.kind == thurm_proto::PrincipalKind::Tailscale)
@@ -332,25 +465,62 @@ fn handle_client_with_timeouts_and_trust(
         }
     }
     let principal = principal.unwrap_or_else(|| {
-        let uid = thurm_config::peer_uid(&stream);
+        let uid = thurm_config::peer_uid(unix);
         thurm_proto::Principal {
             display: uid.map_or_else(|| "local".into(), |u| format!("uid {u}")),
             uid,
             ..Default::default()
         }
     });
+    handle_connected_client(
+        daemon,
+        stream,
+        reader,
+        principal,
+        peer_pid,
+        first_frame,
+        handshake_deadline,
+        timeouts,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_connected_client(
+    daemon: Arc<Daemon>,
+    mut stream: DaemonStream,
+    mut reader: std::io::BufReader<DaemonStream>,
+    principal: thurm_proto::Principal,
+    peer_pid: Option<u32>,
+    first_frame: Option<Vec<u8>>,
+    handshake_deadline: Instant,
+    timeouts: ClientTimeouts,
+) {
     let (client, rx) = daemon.add_client();
-    if principal.kind == thurm_proto::PrincipalKind::Tailscale {
-        log::info!(
+    match principal.kind {
+        thurm_proto::PrincipalKind::Tailscale => log::info!(
             "client {} is {} over the tailnet ({})",
             client.id,
             principal.display,
             principal.via.as_deref().unwrap_or("?")
-        );
+        ),
+        thurm_proto::PrincipalKind::WireGuard => log::info!(
+            "client {} is {} over WireGuard ({})",
+            client.id,
+            principal.display,
+            principal.remote_addr.as_deref().unwrap_or("?")
+        ),
+        thurm_proto::PrincipalKind::Peer => {}
     }
     *client.peer_pid.lock() = peer_pid;
     *client.principal.lock() = Some(principal);
-    *client.socket.lock() = stream.try_clone().ok();
+    match &stream {
+        DaemonStream::Unix(s) => {
+            *client.socket.lock() = s.try_clone().ok();
+        }
+        DaemonStream::Wg(s) => {
+            *client.wg_socket.lock() = s.try_clone().ok();
+        }
+    }
     let write_stream = match stream.try_clone() {
         Ok(s) => s,
         Err(e) => {
@@ -562,7 +732,7 @@ fn handle_client_with_timeouts_and_trust(
         id: request,
         result: Ok(Response::Ok),
     };
-    if codec::write_message(&mut &stream, &ok).is_err() {
+    if codec::write_message(&mut stream, &ok).is_err() {
         daemon
             .transfers
             .fail_claimed(&reservation.kind, "the connection was lost");

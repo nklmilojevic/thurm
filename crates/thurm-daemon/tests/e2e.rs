@@ -36,6 +36,9 @@ mod delta_attach;
 #[path = "e2e/tailnet.rs"]
 mod tailnet;
 
+#[path = "e2e/wireguard_listen.rs"]
+mod wireguard_listen;
+
 #[path = "e2e/user_commands.rs"]
 mod user_commands;
 
