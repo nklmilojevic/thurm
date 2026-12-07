@@ -1949,6 +1949,7 @@ pub fn handoff_cmd(o: HandoffOptions, json: bool) -> R {
             match out {
                 Ok(out) => {
                     reg.remove(&h.id)?;
+                    thurm_remote::task::TaskRegistry::default().remove_by_handoff_id(&h.id)?;
                     println!("{}", out.message);
                 }
                 Err(e) => {

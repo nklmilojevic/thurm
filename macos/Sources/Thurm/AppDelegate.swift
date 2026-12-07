@@ -407,6 +407,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         SessionManager.shared.newWorkspace()
     }
 
+    @objc func newAgentTask(_ sender: Any?) {
+        NewTaskSheetPresenter.shared.present(mode: .single)
+    }
+
+    @objc func compareAgentsInArena(_ sender: Any?) {
+        NewTaskSheetPresenter.shared.present(mode: .compare)
+    }
+
     @objc func switchWorkspace(_ sender: Any?) {
         SessionManager.shared.showWorkspaceSwitcher()
     }

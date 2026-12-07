@@ -37,6 +37,7 @@ final class PaneHeader: NSView {
     private let badgeStack = NSStackView()
     private let buttons = NSStackView()
     private var chatButton: HeaderButton?
+    private var moreButton: HeaderButton?
     private var splitButtons: [NSButton] = []
     private var floatButton: NSButton?
     private var minimizeButton: NSButton?
@@ -146,6 +147,7 @@ final class PaneHeader: NSView {
             ("minus", "Minimize Floating Pane", #selector(minimize)),
             ("pip.exit", "Float Pane", #selector(toggleFloat)),
             ("arrow.up.left.and.arrow.down.right", "Zoom", #selector(zoom)),
+            ("ellipsis", "More Actions", #selector(showMoreMenu)),
             ("xmark", "Close Pane", #selector(close)),
         ] {
             let b = HeaderButton(image: NSImage(systemSymbolName: symbol, accessibilityDescription: label)!,
@@ -161,6 +163,7 @@ final class PaneHeader: NSView {
                 b.isHidden = true
                 chatButton = b
             }
+            if action == #selector(showMoreMenu) { moreButton = b }
             if action == #selector(splitRight) || action == #selector(splitDown) { splitButtons.append(b) }
             if action == #selector(toggleFloat) { floatButton = b }
             if action == #selector(minimize) { minimizeButton = b }
@@ -268,7 +271,7 @@ final class PaneHeader: NSView {
             updateHeaderChromeSurface(cfg: cfg, prog: nil, floats: floats)
 
             for case let b as HeaderButton in buttons.arrangedSubviews {
-                if b === chatButton {
+                if b === chatButton || b === moreButton {
                     if !b.isHidden { b.isHidden = true }
                     continue
                 }
@@ -332,6 +335,9 @@ final class PaneHeader: NSView {
         let chatActive = content?.isChatActive(pane) ?? false
         let showChatToggle = chatActive || SessionManager.shared.supportsAgentChat(for: pane)
         for case let b as HeaderButton in buttons.arrangedSubviews {
+            if b === moreButton, b.isHidden {
+                b.isHidden = false
+            }
             if b === chatButton {
                 let symbol = chatActive ? "terminal" : "bubble.left.and.text.bubble.right"
                 let label = chatActive ? "Show Terminal (⇧⌘M)" : "Show Agent Chat (⇧⌘M)"
@@ -560,6 +566,34 @@ final class PaneHeader: NSView {
         action(controller)
     }
 
+    override func menu(for event: NSEvent) -> NSMenu? {
+        guard pane != nil else { return super.menu(for: event) }
+        return buildMoreMenu()
+    }
+
+    func buildMoreMenu() -> NSMenu {
+        let menu = NSMenu(title: "Pane Actions")
+        if pane != nil {
+            let review = NSMenuItem(title: "Review with Codex", action: #selector(reviewWithCodex), keyEquivalent: "")
+            review.target = self
+            menu.addItem(review)
+            let cont = NSMenuItem(title: "Continue in Claude", action: #selector(continueInClaude), keyEquivalent: "")
+            cont.target = self
+            menu.addItem(cont)
+            let handOff = NSMenuItem(title: "Hand Off to Agent…", action: #selector(handOffToAgent), keyEquivalent: "")
+            handOff.target = self
+            menu.addItem(handOff)
+            menu.addItem(.separator())
+        }
+        let newTask = NSMenuItem(title: "New Agent Task…", action: #selector(newAgentTaskFromHeader), keyEquivalent: "")
+        newTask.target = self
+        menu.addItem(newTask)
+        let compare = NSMenuItem(title: "Compare Agents in Arena…", action: #selector(compareArenaFromHeader), keyEquivalent: "")
+        compare.target = self
+        menu.addItem(compare)
+        return menu
+    }
+
     @objc private func toggleChat() { act { $0.togglePaneChat(nil) } }
     @objc private func splitRight() { act { $0.splitRight(nil) } }
     @objc private func splitDown() { act { $0.splitDown(nil) } }
@@ -569,6 +603,45 @@ final class PaneHeader: NSView {
     @objc private func close() { act { $0.closePane(nil) } }
     @objc private func toggleTodo() { act { $0.toggleTodoInspector(nil) } }
     @objc private func toggleDiff() { act { $0.toggleDiffInspector(nil) } }
+
+    @objc private func showMoreMenu() {
+        guard let moreButton else { return }
+        let menu = buildMoreMenu()
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: moreButton.bounds.height), in: moreButton)
+    }
+
+    @objc private func reviewWithCodex() {
+        guard let pane else { return }
+        CrossAgentHandoffCoordinator.shared.reviewWithCodex(from: pane)
+    }
+
+    @objc private func continueInClaude() {
+        guard let pane else { return }
+        CrossAgentHandoffCoordinator.shared.continueInClaude(from: pane)
+    }
+
+    @objc private func handOffToAgent() {
+        guard let pane else { return }
+        CrossAgentHandoffCoordinator.shared.showHandOffSheet(from: pane, over: window)
+    }
+
+    @objc private func newAgentTaskFromHeader() {
+        if let pane {
+            content?.focus(pane)
+        } else {
+            content?.focusSurface(surface)
+        }
+        NewTaskSheetPresenter.shared.present(mode: .single, over: window)
+    }
+
+    @objc private func compareArenaFromHeader() {
+        if let pane {
+            content?.focus(pane)
+        } else {
+            content?.focusSurface(surface)
+        }
+        NewTaskSheetPresenter.shared.present(mode: .compare, over: window)
+    }
 }
 
 /// A pane header button: brightens and shows a rounded backdrop while the pointer is over it, so

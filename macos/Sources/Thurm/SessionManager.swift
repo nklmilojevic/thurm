@@ -88,6 +88,9 @@ final class SessionManager: NSObject, CoreDelegate {
     var onLayoutSaveForTesting: ((String, Bool, Bool) -> Void)?
     var onRemoteLayoutSaveForTesting: ((HostId, String, Bool) -> Void)?
     var onUiWindowReportedForTesting: ((Bool) -> Void)?
+    var askArenaTabCloseHandlerForTesting: ((String, [TaskRecord]) -> TerminalWindowController.ArenaCloseChoice)?
+    var askBusyCloseHandlerForTesting: (([PaneInfo]) -> Bool)?
+    var exitedCompareGroups: Set<String> = []
     var periodicTimer: Timer?
     var reconnectAttempt = 0
     var appearanceObservation: NSKeyValueObservation?
@@ -146,6 +149,14 @@ final class SessionManager: NSObject, CoreDelegate {
     private override init() {
         super.init()
         wireBrowserManager()
+        NewTaskSheetPresenter.shared.launchHandler = { request in
+            switch request.mode {
+            case .single:
+                _ = try await SessionManager.shared.startAgentTask(request)
+            case .compare:
+                _ = try await SessionManager.shared.startCompareArena(request)
+            }
+        }
     }
 
     func withWorkspaceSwitchBatch<T>(_ body: @MainActor () -> T) -> T {
@@ -1095,11 +1106,18 @@ final class SessionManager: NSObject, CoreDelegate {
                 c.window?.performClose(nil)
                 return
             }
-            let (confirmed, handoffRemove) = c.confirmClose(tab: tab)
+            let (confirmed, handoffRemove, arenaRemoveGroup) = c.confirmClose(tab: tab)
             guard confirmed else { return }
-            closeTabPanes(tab, in: c, handoffRemove: handoffRemove)
-            if let handoffRemove {
-                DispatchQueue.main.async { self.removeHandoffWorktree(handoffRemove) }
+            if let arenaRemoveGroup {
+                for id in tab.content.paneIds { sendClosePane(id) }
+                Task { @MainActor in
+                    await self.cleanupCleanArenaCandidates(group: arenaRemoveGroup)
+                }
+            } else {
+                closeTabPanes(tab, in: c, handoffRemove: handoffRemove)
+                if let handoffRemove {
+                    DispatchQueue.main.async { self.removeHandoffWorktree(handoffRemove) }
+                }
             }
             _ = c.removeTab(tab, detach: true)
             return
@@ -1110,8 +1128,8 @@ final class SessionManager: NSObject, CoreDelegate {
     /// Cmd+W: close the focused pane (confirming when a program is running).
     func userClosePane(_ id: PaneKey) {
         cancelEarlyPaneExitWatch(id)
-        // A handoff tab's last pane: close the tab, which asks about the agent and its worktree.
-        if let t = tab(for: id), t.handoffID != nil, t.content.paneIds == [id] {
+        // A handoff or Compare Arena tab's last pane: close the tab, which asks about worktree cleanup.
+        if let t = tab(for: id), (t.handoffID != nil || t.compareGroup != nil), t.content.paneIds == [id] {
             closeTab(t)
             return
         }
@@ -1866,5 +1884,468 @@ final class RemotePrewarmGate {
         }
         staggered[host] = StaggerState(epoch: epoch, work: next)
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(batchIntervalMs), execute: next)
+    }
+}
+
+// MARK: - Tasks & Compare Arena
+
+extension SessionManager {
+    struct ArenaLaunchTransport: Sendable {
+        var setProjectTrusted: @MainActor @Sendable (_ path: String, _ sha256: String) async throws -> Void
+        var prepareTask: @MainActor @Sendable (
+            _ host: HostId,
+            _ path: String,
+            _ branch: String?,
+            _ base: String?,
+            _ backend: TaskBackendPreference?,
+            _ preset: String?,
+            _ prompt: String?,
+            _ compareGroup: String?,
+            _ trust: Bool,
+            _ noSetup: Bool
+        ) async throws -> TaskRecord
+        var cleanupTask: @MainActor @Sendable (_ id: String, _ force: Bool, _ runTeardown: Bool) async throws -> Void
+        var setTaskPane: @MainActor @Sendable (_ id: String, _ pane: UInt64?) async throws -> Void
+        var createPane: @MainActor @Sendable (
+            _ cols: Int,
+            _ rows: Int,
+            _ preset: String?,
+            _ host: HostId,
+            _ cwd: String
+        ) async throws -> PaneKey
+        var dispatchPrompt: @MainActor @Sendable (_ pane: PaneKey, _ prompt: String) async throws -> Void
+
+        init(
+            setProjectTrusted: @escaping @MainActor @Sendable (_ path: String, _ sha256: String) async throws -> Void = { path, sha256 in
+                try await TasksStore.shared.setTrusted(path: path, sha256: sha256)
+            },
+            prepareTask: @escaping @MainActor @Sendable (
+                _ host: HostId,
+                _ path: String,
+                _ branch: String?,
+                _ base: String?,
+                _ backend: TaskBackendPreference?,
+                _ preset: String?,
+                _ prompt: String?,
+                _ compareGroup: String?,
+                _ trust: Bool,
+                _ noSetup: Bool
+            ) async throws -> TaskRecord,
+            cleanupTask: @escaping @MainActor @Sendable (_ id: String, _ force: Bool, _ runTeardown: Bool) async throws -> Void,
+            setTaskPane: @escaping @MainActor @Sendable (_ id: String, _ pane: UInt64?) async throws -> Void,
+            createPane: @escaping @MainActor @Sendable (
+                _ cols: Int,
+                _ rows: Int,
+                _ preset: String?,
+                _ host: HostId,
+                _ cwd: String
+            ) async throws -> PaneKey,
+            dispatchPrompt: @escaping @MainActor @Sendable (_ pane: PaneKey, _ prompt: String) async throws -> Void
+        ) {
+            self.setProjectTrusted = setProjectTrusted
+            self.prepareTask = prepareTask
+            self.cleanupTask = cleanupTask
+            self.setTaskPane = setTaskPane
+            self.createPane = createPane
+            self.dispatchPrompt = dispatchPrompt
+        }
+
+        static let live = ArenaLaunchTransport(
+            setProjectTrusted: { path, sha256 in
+                try await TasksStore.shared.setTrusted(path: path, sha256: sha256)
+            },
+            prepareTask: { host, path, branch, base, backend, preset, prompt, compareGroup, trust, noSetup in
+                try await TasksStore.shared.prepare(
+                    host: host,
+                    path: path,
+                    branch: branch,
+                    base: base,
+                    backend: backend,
+                    preset: preset,
+                    prompt: prompt,
+                    compareGroup: compareGroup,
+                    trust: trust,
+                    noSetup: noSetup
+                )
+            },
+            cleanupTask: { id, force, runTeardown in
+                _ = try await TasksStore.shared.cleanup(id: id, force: force, runTeardown: runTeardown)
+            },
+            setTaskPane: { id, pane in
+                _ = try await TasksStore.shared.setPane(id: id, pane: pane)
+            },
+            createPane: { cols, rows, preset, host, cwd in
+                try await withCheckedThrowingContinuation { continuation in
+                    SessionManager.shared.createPaneAsync(
+                        cols: cols,
+                        rows: rows,
+                        inheritFrom: nil,
+                        preset: preset,
+                        host: host,
+                        cwd: cwd
+                    ) { result in
+                        continuation.resume(with: result)
+                    }
+                }
+            },
+            dispatchPrompt: { pane, prompt in
+                try await TaskPromptDispatcher.sendWhenReady(pane: pane, text: prompt)
+            }
+        )
+    }
+
+    static func buildCompareArenaGrid(panes: [PaneKey], area: CGSize) -> SplitNode? {
+        guard !panes.isEmpty else { return nil }
+        let rows = AgentWall.rows(count: panes.count, in: area)
+        return AgentWall.grid(panes, rows: rows)
+    }
+
+    private static func arenaTabTitle(presets: [String]) -> String {
+        let joined = presets.joined(separator: " vs ")
+        return joined.isEmpty ? "Compare Arena" : "Arena · \(joined)"
+    }
+
+    @discardableResult
+    func startAgentTask(
+        _ request: TaskLaunchRequest,
+        transport: ArenaLaunchTransport = .live
+    ) async throws -> TaskRecord {
+        let preset = request.presets.first
+        if request.trustProject,
+           !request.noSetup,
+           let sha = request.projectBootstrap.sha256?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sha.isEmpty {
+            try await transport.setProjectTrusted(request.repoPath, sha)
+        }
+        let record = try await transport.prepareTask(
+            request.host,
+            request.repoPath,
+            request.branch,
+            request.base,
+            request.isRemoteHost ? nil : request.backend,
+            preset,
+            request.prompt,
+            nil,
+            false,
+            request.noSetup
+        )
+
+        let hostWindowCtrl = currentRegularController ?? currentController
+        let size = gridSize(forPoints: hostWindowCtrl?.content.bounds.size ?? defaultContentSize())
+        let pane: PaneKey
+        do {
+            pane = try await transport.createPane(size.cols, size.rows, preset, request.host, record.worktree)
+        } catch {
+            throw TaskStoreError.remoteError(
+                "Task \(record.id) was prepared at \(record.worktree), but pane creation failed: \(error.localizedDescription)"
+            )
+        }
+
+        try? await transport.setTaskPane(record.id, pane.id)
+        _ = newTab(from: hostWindowCtrl, pane: pane, reveal: true)
+
+        if let prompt = request.prompt {
+            let dispatcher = transport.dispatchPrompt
+            Task { @MainActor in
+                do {
+                    try await dispatcher(pane, prompt)
+                } catch {
+                    self.view(for: pane)?.showToast(
+                        "Prompt dispatch failed: \(error.localizedDescription)",
+                        duration: 6
+                    )
+                }
+            }
+        }
+        return record
+    }
+
+    @discardableResult
+    func startCompareArena(
+        _ request: TaskLaunchRequest,
+        transport: ArenaLaunchTransport = .live
+    ) async throws -> [TaskRecord] {
+        guard (2...3).contains(request.presets.count) else {
+            throw TaskStoreError.remoteError("Compare Arena requires 2 or 3 presets.")
+        }
+
+        if request.trustProject,
+           !request.noSetup,
+           let sha = request.projectBootstrap.sha256?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !sha.isEmpty {
+            try await transport.setProjectTrusted(request.repoPath, sha)
+        }
+
+        let group = "arena-" + String(UUID().uuidString.prefix(8)).lowercased()
+        var createdRecords: [TaskRecord] = []
+        do {
+            for preset in request.presets {
+                let rec = try await transport.prepareTask(
+                    request.host,
+                    request.repoPath,
+                    nil,
+                    request.base,
+                    request.isRemoteHost ? nil : request.backend,
+                    preset,
+                    request.prompt,
+                    group,
+                    false,
+                    request.noSetup
+                )
+                createdRecords.append(rec)
+            }
+        } catch {
+            for rec in createdRecords {
+                try? await transport.cleanupTask(rec.id, true, false)
+            }
+            throw error
+        }
+
+        let hostWindowCtrl = currentRegularController ?? currentController
+        let area = hostWindowCtrl?.content.bounds.size ?? defaultContentSize()
+        let size = gridSize(forPoints: area)
+
+        var panes: [PaneKey] = []
+        do {
+            for rec in createdRecords {
+                let pane = try await transport.createPane(
+                    size.cols,
+                    size.rows,
+                    rec.preset,
+                    request.host,
+                    rec.worktree
+                )
+                try? await transport.setTaskPane(rec.id, pane.id)
+                panes.append(pane)
+            }
+        } catch {
+            for pane in panes {
+                sendClosePane(pane)
+            }
+            let ids = createdRecords.map(\.id).joined(separator: ", ")
+            throw TaskStoreError.remoteError(
+                "Prepared tasks [\(ids)], but failed to launch candidate pane: \(error.localizedDescription)"
+            )
+        }
+
+        guard let first = panes.first,
+              let root = Self.buildCompareArenaGrid(panes: panes, area: area) else {
+            return createdRecords
+        }
+
+        let arenaTitle = Self.arenaTabTitle(presets: request.presets)
+        let tab = TabItem(root: root, focused: first, zoomed: nil, title: arenaTitle)
+        tab.wall = nil
+        tab.compareGroup = group
+
+        if let host = hostWindowCtrl, host.window != nil {
+            if (workspace(host.workspaceID)?.host ?? host.host) == first.host {
+                if host.usesSingleWindowTabs && self.group(of: host).count == 1 {
+                    host.insertTab(tab, at: host.selectedTabIndex + 1, select: true)
+                    host.window?.makeKeyAndOrderFront(nil)
+                    host.syncArenaBar()
+                } else {
+                    let c = makeController(tabs: [tab], selectedIndex: 0, frame: nil)
+                    attachAsTab(c, to: host, ordered: .above)
+                    c.window?.makeKeyAndOrderFront(nil)
+                    c.syncArenaBar()
+                }
+            } else {
+                let ws = workspacesByRecency.first { $0.host == first.host && !isShown($0) }
+                    ?? makeWorkspace(host: first.host)
+                ws.hiddenTabs.append(tab.tabLayout())
+                ws.hiddenSelectedTab = ws.hiddenTabs.count - 1
+                switchWorkspace(in: host, to: ws)
+                reconcileCompareGroups()
+            }
+        } else {
+            let ws = workspacesByRecency.first { $0.host == first.host && !isShown($0) }
+                ?? makeWorkspace(host: first.host)
+            let c = makeController(tabs: [tab], selectedIndex: 0, frame: nil)
+            c.workspaceID = ws.id
+            showAsNewWindow(c, frame: nil)
+            c.syncArenaBar()
+        }
+        scheduleLayoutSave()
+
+        if let prompt = request.prompt {
+            let dispatcher = transport.dispatchPrompt
+            for pane in panes {
+                Task { @MainActor in
+                    do {
+                        try await dispatcher(pane, prompt)
+                    } catch {
+                        self.view(for: pane)?.showToast(
+                            "Prompt dispatch failed: \(error.localizedDescription)",
+                            duration: 6
+                        )
+                    }
+                }
+            }
+        }
+
+        return createdRecords
+    }
+
+    /// Reconciles `TabItem.compareGroup` from `TasksStore` after session restore or external layout sync
+    /// without altering the `TabLayout` postcard wire format.
+    func reconcileCompareGroups(using store: TasksStore = .shared) {
+        for tab in regularTabs {
+            if tab.compareGroup == nil,
+               let group = store.compareGroup(for: tab.content.paneIds),
+               !exitedCompareGroups.contains(group) {
+                tab.compareGroup = group
+            } else if tab.compareGroup != nil {
+                tab.windowController?.syncArenaBar()
+            }
+        }
+    }
+
+    func activeCompareGroupForCurrentTab(using store: TasksStore = .shared) -> (tab: TabItem?, group: String)? {
+        if let tab = currentController?.selectedTab {
+            if let g = tab.compareGroup, !g.isEmpty {
+                return (tab, g)
+            }
+            if let g = store.compareGroup(for: tab.content.paneIds),
+               !exitedCompareGroups.contains(g) {
+                return (tab, g)
+            }
+        }
+        if let anyGroup = store.tasks.compactMap(\.compareGroup).last(where: {
+            !$0.isEmpty && !exitedCompareGroups.contains($0)
+        }) {
+            return (nil, anyGroup)
+        }
+        return nil
+    }
+
+    func showCompareArena(for tab: TabItem? = nil, focusWinnerSelection: Bool = false) {
+        let resolved: (tab: TabItem?, group: String)?
+        if let tab, let g = tab.compareGroup, !g.isEmpty {
+            resolved = (tab, g)
+        } else {
+            resolved = activeCompareGroupForCurrentTab()
+        }
+        guard let target = resolved else {
+            currentController?.content.focusedView?.showToast("No active Compare Arena in this window", duration: 4)
+            return
+        }
+        let window = target.tab?.windowController?.window ?? currentController?.window
+        CompareArenaPresenter.shared.present(
+            group: target.group,
+            focusWinnerSelection: focusWinnerSelection,
+            over: window
+        )
+    }
+
+    func exitCompareArena(tab: TabItem) {
+        if let group = tab.compareGroup, !group.isEmpty {
+            exitedCompareGroups.insert(group)
+        }
+        tab.compareGroup = nil
+        tab.windowController?.syncArenaBar()
+    }
+
+    func askArenaTabClose(_ group: String, candidates: [TaskRecord]) -> TerminalWindowController.ArenaCloseChoice {
+        if let handler = askArenaTabCloseHandlerForTesting {
+            return handler(group, candidates)
+        }
+        let alert = NSAlert()
+        alert.messageText = "Close Compare Arena tab?"
+        alert.informativeText = "Closing this tab stops the \(candidates.count) candidate agent(s). "
+            + "You can keep their worktrees or remove clean/merged candidate worktrees."
+        alert.addButton(withTitle: "Keep Candidate Worktrees")
+        alert.addButton(withTitle: "Remove Clean Candidates")
+        alert.addButton(withTitle: "Cancel")
+        switch alert.runModal() {
+        case .alertFirstButtonReturn:
+            return .keepWorktrees
+        case .alertSecondButtonReturn:
+            return .removeCleanWorktrees
+        default:
+            return .cancel
+        }
+    }
+
+    func cleanupCleanArenaCandidates(group: String) async {
+        let candidates = TasksStore.shared.tasks(inCompareGroup: group)
+        guard !candidates.isEmpty else { return }
+        var removed = 0
+        var kept = 0
+        for rec in candidates {
+            do {
+                _ = try await TasksStore.shared.cleanup(
+                    id: rec.id,
+                    force: false,
+                    runTeardown: true,
+                    deferOnOffline: rec.host != localHost
+                )
+                removed += 1
+            } catch {
+                kept += 1
+            }
+        }
+        for c in liveControllers {
+            c.syncArenaBar()
+        }
+        if removed > 0 || kept > 0 {
+            let msg = kept == 0
+                ? "Removed \(removed) clean Compare Arena worktree(s)"
+                : "Removed \(removed) clean worktree(s); kept \(kept) with uncommitted/unmerged changes"
+            currentController?.content.focusedView?.showToast(msg, duration: 5)
+        }
+    }
+
+    func taskAndHandoffPaletteItems(
+        focusedPane explicitPane: PaneKey? = nil,
+        activeCompareGroup explicitGroup: String? = nil,
+        tasksStore: TasksStore? = nil
+    ) -> [CommandPalette.Item] {
+        var items: [CommandPalette.Item] = []
+        let store = tasksStore ?? TasksStore.shared
+        let resolvedGroup = explicitGroup ?? activeCompareGroupForCurrentTab(using: store)?.group
+        if let group = resolvedGroup, !group.isEmpty {
+            items.append(CommandPalette.Item(
+                title: "Compare Arena Diffs\u{2026}",
+                detail: "Compare Arena \u{00B7} \(group)",
+                searchText: "Compare Arena Diffs Side by Side \(group)"
+            ) { [weak self] in
+                self?.showCompareArena(focusWinnerSelection: false)
+            })
+            items.append(CommandPalette.Item(
+                title: "Select Winner & Merge\u{2026}",
+                detail: "Compare Arena \u{00B7} \(group)",
+                searchText: "Select Winner Merge Cleanup Compare Arena \(group)"
+            ) { [weak self] in
+                self?.showCompareArena(focusWinnerSelection: true)
+            })
+        }
+
+        if let pane = explicitPane ?? currentController?.focusedPane {
+            let hostWindow = controller(for: pane)?.window ?? currentController?.window
+            items.append(CommandPalette.Item(
+                title: "Review with Codex",
+                detail: "Cross-Agent Handoff",
+                searchText: "Review with Codex Handoff"
+            ) {
+                CrossAgentHandoffCoordinator.shared.reviewWithCodex(from: pane)
+            })
+            items.append(CommandPalette.Item(
+                title: "Continue in Claude",
+                detail: "Cross-Agent Handoff",
+                searchText: "Continue in Claude Handoff"
+            ) {
+                CrossAgentHandoffCoordinator.shared.continueInClaude(from: pane)
+            })
+            items.append(CommandPalette.Item(
+                title: "Hand Off to Agent\u{2026}",
+                detail: "Cross-Agent Handoff",
+                searchText: "Hand Off to Agent Handoff Bundle"
+            ) {
+                CrossAgentHandoffCoordinator.shared.showHandOffSheet(from: pane, over: hostWindow)
+            })
+        }
+
+        return items
     }
 }

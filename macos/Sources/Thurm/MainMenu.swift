@@ -565,6 +565,10 @@ enum MainMenu {
         alias.isHidden = true
         alias.allowsKeyEquivalentWhenHidden = true
         menu.addItem(alias)
+        menu.addItem(item("New Agent Task…", #selector(AppDelegate.newAgentTask(_:)), "k", [.command, .shift],
+                          name: "new_agent_task"))
+        menu.addItem(item("Compare Agents in Arena…", #selector(AppDelegate.compareAgentsInArena(_:)),
+                          name: "compare_arena"))
         menu.addItem(item("Switch Workspace…", #selector(AppDelegate.switchWorkspace(_:)), "o", [.command, .shift],
                           name: "switch_workspace"))
         menu.addItem(item("Switch to Agent…", #selector(AppDelegate.switchAgent(_:)), "a", [.command, .shift],

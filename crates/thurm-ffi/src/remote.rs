@@ -11,11 +11,17 @@ use parking_lot::{Mutex, RwLock};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use thurm_config::Config;
+use thurm_config::project::TaskBackend;
 use thurm_remote::add;
 use thurm_remote::doctor;
 use thurm_remote::forward::{self, Forwards};
 use thurm_remote::handoff::{self, Registry, SshHost};
+use thurm_remote::handoff_bundle::{self, HandoffBundleInput};
 use thurm_remote::install::{self, Method};
+use thurm_remote::task::{
+    self, CleanupTaskOptions, CreateTaskOptions, MergeStrategy, MergeTaskOptions, TaskBackendKind,
+    TaskRegistry, TaskStores,
+};
 use thurm_remote::tunnel::Supervisor;
 use thurm_remote::{RemoteExec, Ssh, SshError, pairing, policy};
 
@@ -928,6 +934,72 @@ enum Call {
         id: String,
     },
     HandoffList,
+    /// Inspect `<path>/.thurm.toml` and return trust + bootstrap configuration.
+    TaskTrustProject {
+        path: String,
+    },
+    /// Pin `<path>/.thurm.toml` trust to `sha256` in `trusted-projects.json`.
+    TaskSetTrusted {
+        path: String,
+        sha256: String,
+    },
+    /// Create a local or remote task worktree (`host = "local"` or a configured `[[remote]]`).
+    TaskPrepare {
+        host: String,
+        path: String,
+        #[serde(default)]
+        branch: Option<String>,
+        #[serde(default)]
+        base: Option<String>,
+        #[serde(default)]
+        backend: Option<TaskBackend>,
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default)]
+        prompt: Option<String>,
+        #[serde(default)]
+        compare_group: Option<String>,
+        #[serde(default)]
+        trust: bool,
+        #[serde(default)]
+        no_setup: bool,
+    },
+    /// Associate (or clear) the pane ID on an existing task record.
+    TaskSetPane {
+        id: String,
+        #[serde(default)]
+        pane: Option<u64>,
+    },
+    /// List all task records (reconciling stale remote handoff tasks).
+    TaskList,
+    /// Compute diff, commits, dirty status, and ahead count for task `id`.
+    TaskDiff {
+        id: String,
+    },
+    /// Merge task `id` back into its main repository.
+    TaskMerge {
+        id: String,
+        #[serde(default)]
+        strategy: MergeStrategy,
+        #[serde(default)]
+        target_branch: Option<String>,
+        #[serde(default)]
+        force: bool,
+    },
+    /// Clean up task `id` (verifying clean/merged state unless `force`, running trusted teardown).
+    TaskCleanup {
+        id: String,
+        #[serde(default)]
+        force: bool,
+        #[serde(default = "default_true")]
+        run_teardown: bool,
+        #[serde(default)]
+        defer_on_offline: bool,
+    },
+    /// Build a bounded, secret-free cross-agent handoff prompt bundle.
+    HandoffBundleBuild {
+        input: HandoffBundleInput,
+    },
     /// Every enabled `[[remote]]` as the iOS pairing code describes it, or why it can't be in it.
     PairingHosts,
     /// Puts the iOS device key line `key` (`ecdsa-sha2-nistp256 … thurm-ios:<device>`) in
@@ -1099,6 +1171,21 @@ fn host_for(name: &str) -> Result<HandoffEndpoint, String> {
         },
         _wg_bridge: ep._wg_bridge,
     })
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn task_remote_host(id: &str, stores: &TaskStores) -> Result<Option<HandoffEndpoint>, String> {
+    let Some(t) = stores.tasks.get(id) else {
+        return Ok(None);
+    };
+    if t.backend == TaskBackendKind::RemoteHandoff {
+        Ok(Some(host_for(&t.host)?))
+    } else {
+        Ok(None)
+    }
 }
 
 fn handoff(id: &str) -> Result<handoff::Handoff, String> {
@@ -1426,6 +1513,7 @@ fn call(c: Call) -> Result<Value, String> {
             match handoff::cleanup(&ep.ssh_host, &mut h, force) {
                 Ok(out) => {
                     reg.remove(&id)?;
+                    TaskRegistry::default().remove_by_handoff_id(&id)?;
                     json!(out)
                 }
                 Err(e) => {
@@ -1441,6 +1529,114 @@ fn call(c: Call) -> Result<Value, String> {
             json!(h)
         }
         Call::HandoffList => json!(reg.list()),
+        Call::TaskTrustProject { path } => {
+            let stores = TaskStores::default();
+            json!(task::trust_project(std::path::Path::new(&path), &stores)?)
+        }
+        Call::TaskSetTrusted { path, sha256 } => {
+            let stores = TaskStores::default();
+            task::set_project_trusted(std::path::Path::new(&path), &sha256, &stores)?;
+            json!("Ok")
+        }
+        Call::TaskPrepare {
+            host,
+            path,
+            branch,
+            base,
+            backend,
+            preset,
+            prompt,
+            compare_group,
+            trust,
+            no_setup,
+        } => {
+            let stores = TaskStores::default();
+            let ep = if host == "local" || host.trim().is_empty() {
+                None
+            } else {
+                Some(host_for(&host)?)
+            };
+            let opts = CreateTaskOptions {
+                path: PathBuf::from(&path),
+                host: Some(host),
+                branch,
+                base,
+                backend: backend.unwrap_or_default(),
+                preset,
+                prompt,
+                compare_group,
+                trust,
+                no_setup,
+            };
+            let record = task::create_task(
+                &opts,
+                ep.as_ref()
+                    .map(|e| &e.ssh_host as &dyn thurm_remote::handoff::Host),
+                &stores,
+            )?;
+            json!(record)
+        }
+        Call::TaskSetPane { id, pane } => {
+            let stores = TaskStores::default();
+            json!(task::set_task_pane(&id, pane, &stores)?)
+        }
+        Call::TaskList => {
+            let stores = TaskStores::default();
+            json!(task::list_tasks(&stores))
+        }
+        Call::TaskDiff { id } => {
+            let stores = TaskStores::default();
+            let ep = task_remote_host(&id, &stores)?;
+            json!(task::diff_task(
+                &id,
+                ep.as_ref()
+                    .map(|e| &e.ssh_host as &dyn thurm_remote::handoff::Host),
+                &stores,
+            )?)
+        }
+        Call::TaskMerge {
+            id,
+            strategy,
+            target_branch,
+            force,
+        } => {
+            let stores = TaskStores::default();
+            let ep = task_remote_host(&id, &stores)?;
+            let opts = MergeTaskOptions {
+                strategy,
+                target_branch,
+                force,
+            };
+            json!(task::merge_task(
+                &id,
+                &opts,
+                ep.as_ref()
+                    .map(|e| &e.ssh_host as &dyn thurm_remote::handoff::Host),
+                &stores,
+            )?)
+        }
+        Call::TaskCleanup {
+            id,
+            force,
+            run_teardown,
+            defer_on_offline,
+        } => {
+            let stores = TaskStores::default();
+            let ep = task_remote_host(&id, &stores)?;
+            let opts = CleanupTaskOptions {
+                force,
+                run_teardown,
+                defer_on_offline,
+            };
+            json!(task::cleanup_task(
+                &id,
+                &opts,
+                ep.as_ref()
+                    .map(|e| &e.ssh_host as &dyn thurm_remote::handoff::Host),
+                &stores,
+            )?)
+        }
+        Call::HandoffBundleBuild { input } => json!(handoff_bundle::build_handoff_bundle(&input)),
         Call::PairingHosts => {
             thurm_remote::ssh::prepare_dir().map_err(|e| e.to_string())?;
             let cfg = Config::load().map_err(|e| e.to_string())?;
@@ -3985,6 +4181,230 @@ mod tests {
         }
 
         thurm_remotes_stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_and_handoff_bundle_calls_parse_and_roundtrip_via_ffi() {
+        use std::ffi::{CStr, CString};
+
+        struct EnvGuard(&'static str, Option<std::ffi::OsString>);
+        impl EnvGuard {
+            fn set(key: &'static str, val: &std::path::Path) -> Self {
+                let prev = std::env::var_os(key);
+                unsafe { std::env::set_var(key, val) };
+                Self(key, prev)
+            }
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.1 {
+                        Some(v) => std::env::set_var(self.0, v),
+                        None => std::env::remove_var(self.0),
+                    }
+                }
+            }
+        }
+
+        // 1. Parse all 9 new Call variants directly (both minimal and full payloads).
+        for s in [
+            r#"{"op":"task_trust_project","path":"/repo"}"#,
+            r#"{"op":"task_set_trusted","path":"/repo","sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"}"#,
+            r#"{"op":"task_prepare","host":"local","path":"/repo"}"#,
+            r#"{"op":"task_prepare","host":"devbox","path":"/repo","branch":"agent/fix","base":"main","backend":"cow","preset":"codex","prompt":"Check auth","compare_group":"arena-1","trust":true,"no_setup":false}"#,
+            r#"{"op":"task_set_pane","id":"local/repo/slug","pane":7}"#,
+            r#"{"op":"task_set_pane","id":"local/repo/slug","pane":null}"#,
+            r#"{"op":"task_list"}"#,
+            r#"{"op":"task_diff","id":"local/repo/slug"}"#,
+            r#"{"op":"task_merge","id":"local/repo/slug"}"#,
+            r#"{"op":"task_merge","id":"local/repo/slug","strategy":"squash","target_branch":"main","force":true}"#,
+            r#"{"op":"task_cleanup","id":"local/repo/slug"}"#,
+            r#"{"op":"task_cleanup","id":"local/repo/slug","force":true,"run_teardown":false,"defer_on_offline":true}"#,
+            r#"{"op":"handoff_bundle_build","input":{"mode":"review","source_agent":"claude","target_agent":"codex","pane_title":"fix","cwd":"/repo","branch":"main","instruction":"Audit","transcript_items":[{"seq":1,"timestamp_ms":null,"kind":{"User":{"text":"Fix bug"}}}],"todo":{"list":{"pane":1},"groups":[{"title":"Work","progress":null,"items":[{"id":1,"text":"Test","status":"active"}]}],"next_id":2,"rev":1,"updated_at_ms":0},"diff":{"root":"/repo","branch":"main","files":[{"path":".env","old_path":null,"status":"untracked","added":1,"removed":0,"patch":"+SECRET=1","binary":false,"truncated":false},{"path":"src/lib.rs","old_path":null,"status":"modified","added":1,"removed":1,"patch":"@@ -1 +1 @@\n-a\n+b","binary":false,"truncated":false}],"truncated":false},"commits":[{"oid":"abcdef123456","short_oid":"abcdef1","summary":"init","author":"Dev","timestamp":1}]}}"#,
+        ] {
+            serde_json::from_str::<Call>(s).unwrap_or_else(|e| panic!("{s}: {e}"));
+        }
+
+        let _serial = REMOTE_CB_TEST_LOCK.lock();
+        let dir = std::env::temp_dir().join(format!("thurm-ffi-task-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let state_dir = dir.join("state");
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let _state_guard = EnvGuard::set("THURM_STATE_DIR", &state_dir);
+
+        let ffi_call = |payload: Value| -> Value {
+            let c_in = CString::new(payload.to_string()).unwrap();
+            let ptr = unsafe { thurm_remote_call(c_in.as_ptr()) };
+            assert!(!ptr.is_null());
+            let out = unsafe { CStr::from_ptr(ptr) }
+                .to_string_lossy()
+                .into_owned();
+            unsafe { crate::thurm_string_free(ptr) };
+            serde_json::from_str(&out).unwrap_or_else(|e| panic!("bad JSON {out}: {e}"))
+        };
+
+        // 2. handoff_bundle_build round-trip through thurm_remote_call.
+        let bundle = ffi_call(json!({
+            "op": "handoff_bundle_build",
+            "input": {
+                "mode": "continue",
+                "target_agent": "claude",
+                "instruction": "Finish tests",
+                "diff": {
+                    "root": "/repo",
+                    "branch": "main",
+                    "files": [
+                        {
+                            "path": ".env.local",
+                            "old_path": null,
+                            "status": "untracked",
+                            "added": 1,
+                            "removed": 0,
+                            "patch": "+TOKEN=secret",
+                            "binary": false,
+                            "truncated": false
+                        },
+                        {
+                            "path": "src/main.rs",
+                            "old_path": null,
+                            "status": "modified",
+                            "added": 1,
+                            "removed": 0,
+                            "patch": "+fn test() {}",
+                            "binary": false,
+                            "truncated": false
+                        }
+                    ],
+                    "truncated": false
+                }
+            }
+        }));
+        assert_eq!(bundle["omitted_secret_files"], 1, "{bundle}");
+        assert!(bundle["prompt"].as_str().unwrap().contains("src/main.rs"));
+        assert!(!bundle["prompt"].as_str().unwrap().contains("TOKEN=secret"));
+
+        // 3. Full local task lifecycle via thurm_remote_call on a temp git repo.
+        let git = |cwd: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(cwd)
+                .args(args)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.org")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.org")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        git(&repo, &["init", "-q", "-b", "main"]);
+        git(&repo, &["config", "user.name", "Tester"]);
+        git(&repo, &["config", "user.email", "tester@example.org"]);
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        std::fs::write(repo.join(".thurm.toml"), "[task]\nsetup = [\"touch .setup-ok\"]\n").unwrap();
+        git(&repo, &["add", "README.md", ".thurm.toml"]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+
+        let trust_info = ffi_call(json!({ "op": "task_trust_project", "path": repo }));
+        assert_eq!(trust_info["has_config"], true, "{trust_info}");
+        assert_eq!(trust_info["trusted"], false, "{trust_info}");
+        let sha = trust_info["sha256"].as_str().unwrap().to_owned();
+
+        let set_trust = ffi_call(json!({
+            "op": "task_set_trusted",
+            "path": repo,
+            "sha256": sha,
+        }));
+        assert_eq!(set_trust, json!("Ok"));
+        let trust_info2 = ffi_call(json!({ "op": "task_trust_project", "path": repo }));
+        assert_eq!(trust_info2["trusted"], true);
+
+        let prepared = ffi_call(json!({
+            "op": "task_prepare",
+            "host": "local",
+            "path": repo,
+            "branch": "agent/ffi-test",
+            "backend": "git-worktree",
+            "preset": "codex",
+            "prompt": "Solve it",
+            "compare_group": "arena-1",
+            "trust": false,
+            "no_setup": false,
+        }));
+        let task_id = prepared["id"].as_str().unwrap().to_owned();
+        let wt_path = PathBuf::from(prepared["worktree"].as_str().unwrap());
+        assert!(wt_path.join(".setup-ok").exists());
+
+        let updated = ffi_call(json!({
+            "op": "task_set_pane",
+            "id": task_id,
+            "pane": 42,
+        }));
+        assert_eq!(updated["pane"], 42);
+
+        let listed = ffi_call(json!({ "op": "task_list" }));
+        assert_eq!(listed.as_array().unwrap().len(), 1);
+
+        std::fs::remove_file(wt_path.join(".setup-ok")).unwrap();
+        std::fs::write(wt_path.join("README.md"), "hello\nffi\n").unwrap();
+        git(&wt_path, &["commit", "-qam", "ffi change"]);
+
+        let diffed = ffi_call(json!({ "op": "task_diff", "id": task_id }));
+        assert_eq!(diffed["ahead"], 1, "{diffed}");
+        assert_eq!(diffed["dirty"], false, "{diffed}");
+
+        let merged = ffi_call(json!({
+            "op": "task_merge",
+            "id": task_id,
+            "strategy": "squash",
+            "target_branch": null,
+            "force": false,
+        }));
+        assert_eq!(merged["merged"], true, "{merged}");
+
+        let cleaned = ffi_call(json!({
+            "op": "task_cleanup",
+            "id": task_id,
+            "force": true,
+            "run_teardown": true,
+        }));
+        assert!(cleaned.get("error").is_none(), "{cleaned}");
+        assert!(ffi_call(json!({ "op": "task_list" })).as_array().unwrap().is_empty());
+
+        // 4. TaskRegistry::remove_by_handoff_id removes linked RemoteHandoff tasks.
+        let linked = thurm_remote::task::TaskRecord {
+            id: "devbox/r1/s1".into(),
+            host: "devbox".into(),
+            repo: repo.display().to_string(),
+            repo_id: "r1".into(),
+            slug: "s1".into(),
+            branch: "agent/s1".into(),
+            worktree: "/tmp/wt".into(),
+            base: "abc".into(),
+            wip: false,
+            backend: TaskBackendKind::RemoteHandoff,
+            preset: None,
+            prompt: None,
+            pane: Some(9),
+            compare_group: None,
+            handoff_id: Some("devbox/r1/s1".into()),
+            created: 1,
+            status: thurm_remote::task::TaskStatus::Active,
+            pending_cleanup: false,
+        };
+        let reg = TaskRegistry::default();
+        reg.put(&linked).unwrap();
+        assert!(reg.remove_by_handoff_id("devbox/r1/s1").unwrap());
+        assert!(reg.list().is_empty());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

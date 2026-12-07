@@ -18,6 +18,7 @@ mod paths;
 pub mod plugins;
 mod policy;
 mod programs;
+pub mod project;
 mod remote;
 mod resume;
 mod schema;

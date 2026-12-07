@@ -21,6 +21,7 @@ mod pair;
 mod remote;
 mod skill;
 mod tailscale;
+mod task;
 mod todo;
 mod wireguard;
 
@@ -731,6 +732,11 @@ enum Cmd {
         #[command(subcommand)]
         action: wireguard::WireguardCmd,
     },
+    /// Manage local and remote agent task worktrees, parallel compare arenas, and cross-agent handoff.
+    Task {
+        #[command(subcommand)]
+        action: task::TaskCmd,
+    },
     /// Hand the repository here to an agent on a remote host: pushes a snapshot (uncommitted
     /// changes included) to a worktree there and opens a tab running PRESET in it. Committed
     /// results come back as refs/remotes/thurm-<host>/agent/<name>. Needs --remote.
@@ -1402,6 +1408,7 @@ fn run(cli: Cli) -> R {
             },
             json,
         ),
+        Cmd::Task { action } => task::run(action, json, remote.as_deref()),
         Cmd::PaneId => {
             println!("{}", current_pane(None)?);
             Ok(ExitCode::SUCCESS)
@@ -2793,6 +2800,7 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
         | Cmd::Remote { .. }
         | Cmd::Wireguard { .. }
         | Cmd::Handoff { .. }
+        | Cmd::Task { .. }
         | Cmd::Notify { .. }
         | Cmd::Daemon { .. }
         | Cmd::Events { .. }
