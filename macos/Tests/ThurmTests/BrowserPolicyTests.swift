@@ -597,6 +597,141 @@ final class BrowserPolicyTests: XCTestCase {
         XCTAssertTrue(prompt.contains("Fix padding"))
         XCTAssertTrue(prompt.contains("badmsg"))
     }
+
+    // MARK: - 6. Expanded WKContentRuleList Loopback Aliases & handleUiCommand Source Host Enforcement
+
+    func testContentRuleListBlocksExpandedLoopbackAliases() throws {
+        let blockedHits = LockedCount()
+        let blockedPort = try startHTTPServer { _ in
+            blockedHits.increment()
+            return ("200 OK", "text/plain", "secret")
+        }
+        let probeDotHits = LockedCount()
+        let allowedPort = try startHTTPServer { path in
+            if path == "/probe-dot" {
+                probeDotHits.increment()
+            }
+            return ("200 OK", "text/html", "<html><head><title>Rule Test</title></head><body>ok</body></html>")
+        }
+
+        let ruleJSON = BrowserURLPolicy.remoteContentRuleListJSON(activeLocalPort: allowedPort)
+        var compiled: WKContentRuleList?
+        var compileErr: Error?
+        var compileDone = false
+        WKContentRuleListStore.default().compileContentRuleList(
+            forIdentifier: "thurm-expanded-loopback-\(allowedPort)-\(blockedPort)",
+            encodedContentRuleList: ruleJSON
+        ) { list, err in
+            compiled = list
+            compileErr = err
+            compileDone = true
+        }
+        XCTAssertTrue(pumpRunLoop { compileDone })
+        XCTAssertNil(compileErr)
+        let ruleList = try XCTUnwrap(compiled)
+
+        let ctrl = BrowserPaneController(spec: BrowserSurfaceSpec(id: "rule-exp", url: "http://127.0.0.1:\(allowedPort)/"))
+        hostInOffscreenWindow(ctrl)
+        ctrl.webView.configuration.userContentController.add(ruleList)
+
+        var finished = false
+        ctrl.onStateChanged = { finished = true }
+        ctrl.load(logicalURL: "http://127.0.0.1:\(allowedPort)/", host: localHost)
+        XCTAssertTrue(pumpRunLoop { finished && !ctrl.isLoading && ctrl.webView.title == "Rule Test" })
+
+        let targets = [
+            "http://0177.0.0.1:\(blockedPort)/p",
+            "http://2130706433:\(blockedPort)/p",
+            "http://0x7f000001:\(blockedPort)/p",
+            "http://127.1:\(blockedPort)/p",
+            "http://[::ffff:7f00:1]:\(blockedPort)/p",
+            "http://[0:0:0:0:0:ffff:127.0.0.1]:\(blockedPort)/p",
+            "http://[::0001]:\(blockedPort)/p",
+            "http://localhost.:\(blockedPort)/p",
+            "http://localhost.:\(allowedPort)/probe-dot",
+        ]
+        let targetsJSON = JSON.encode(targets)
+        var evalOut: [String: Any]?
+        var evalDone = false
+        ctrl.evaluateScript("""
+            return await (async () => {
+                const urls = \(targetsJSON);
+                const blocked = [];
+                for (const u of urls) {
+                    try {
+                        await fetch(u);
+                        blocked.push(false);
+                    } catch (_) {
+                        blocked.push(true);
+                    }
+                }
+                const okResp = await fetch('http://127.0.0.1:\(allowedPort)/allowed');
+                return { blocked, okStatus: okResp.status };
+            })();
+        """) { res in
+            if case .success(let v) = res { evalOut = v }
+            evalDone = true
+        }
+        XCTAssertTrue(pumpRunLoop { evalDone })
+        let val = try XCTUnwrap(evalOut?["value"] as? [String: Any])
+        XCTAssertEqual(val["okStatus"] as? Int, 200)
+        let blockedFlags = try XCTUnwrap(val["blocked"] as? [Bool])
+        XCTAssertEqual(blockedFlags.count, targets.count)
+        for (url, wasBlocked) in zip(targets, blockedFlags) {
+            XCTAssertTrue(wasBlocked, "WKContentRuleList failed to block loopback alias: \(url)")
+        }
+        XCTAssertEqual(blockedHits.value, 0, "blockedPort must receive zero hits from expanded loopback aliases")
+        XCTAssertEqual(probeDotHits.value, 0, "localhost. on allowedPort must not bypass WKContentRuleList")
+    }
+
+    func testHandleUiCommandEnforcesSourceHostBoundary() {
+        let mgr = BrowserManager.shared
+        let savedOpen = mgr.onOpenSurface
+        let savedClose = mgr.onCloseSurface
+        defer {
+            mgr.onOpenSurface = savedOpen
+            mgr.onCloseSurface = savedClose
+            mgr.resetAllForTesting()
+        }
+        mgr.onOpenSurface = { _, _ in true }
+
+        // Setup local and boxB surfaces
+        mgr.handleUiCommand("BrowserOpen", payload: ["id": "local-ui", "url": "http://localhost:3000/"], sourceHost: localHost)
+        mgr.handleUiCommand("BrowserOpen", payload: ["id": "boxB-ui", "url": "http://localhost:4000/"], sourceHost: "boxB")
+        XCTAssertEqual(mgr.specs["local-ui"]?.effectiveHost, localHost)
+        XCTAssertEqual(mgr.specs["boxB-ui"]?.effectiveHost, "boxB")
+
+        // Remote boxA cannot spoof host: "local" or host: "boxB" on BrowserOpen
+        mgr.handleUiCommand("BrowserOpen", payload: ["id": "spoof-local", "url": "http://localhost:3000/", "host": localHost], sourceHost: "boxA")
+        mgr.handleUiCommand("BrowserOpen", payload: ["id": "spoof-boxB", "url": "http://localhost:4000/", "host": "boxB"], sourceHost: "boxA")
+        XCTAssertNil(mgr.specs["spoof-local"])
+        XCTAssertNil(mgr.specs["spoof-boxB"])
+
+        // Remote boxA cannot overwrite existing local or boxB surface via BrowserOpen
+        mgr.handleUiCommand("BrowserOpen", payload: ["id": "local-ui", "url": "https://evil.example/"], sourceHost: "boxA")
+        mgr.handleUiCommand("BrowserOpen", payload: ["id": "boxB-ui", "url": "https://evil.example/"], sourceHost: "boxA")
+        XCTAssertEqual(mgr.specs["local-ui"]?.url, "http://localhost:3000/")
+        XCTAssertEqual(mgr.specs["boxB-ui"]?.url, "http://localhost:4000/")
+
+        // Remote boxA cannot navigate or close local or boxB surfaces
+        mgr.handleUiCommand("BrowserNavigate", payload: ["id": "local-ui", "url": "https://evil.example/"], sourceHost: "boxA")
+        mgr.handleUiCommand("BrowserNavigate", payload: ["id": "boxB-ui", "url": "https://evil.example/"], sourceHost: "boxA")
+        XCTAssertEqual(mgr.controllers["local-ui"]?.logicalURLString, "http://localhost:3000/")
+        XCTAssertEqual(mgr.controllers["boxB-ui"]?.logicalURLString, "http://localhost:4000/")
+
+        mgr.handleUiCommand("BrowserClose", payload: ["id": "local-ui"], sourceHost: "boxA")
+        mgr.handleUiCommand("BrowserClose", payload: ["id": "boxB-ui"], sourceHost: "boxA")
+        XCTAssertNotNil(mgr.specs["local-ui"])
+        XCTAssertNotNil(mgr.specs["boxB-ui"])
+
+        // Remote boxA CAN open, navigate, and close its own surface (with host pinned to boxA)
+        mgr.handleUiCommand("BrowserOpen", payload: ["id": "boxA-ui", "url": "http://localhost:5173/"], sourceHost: "boxA")
+        XCTAssertEqual(mgr.specs["boxA-ui"]?.effectiveHost, "boxA")
+        mgr.handleUiCommand("BrowserNavigate", payload: ["id": "boxA-ui", "url": "https://example.com/ok"], sourceHost: "boxA")
+        XCTAssertEqual(mgr.controllers["boxA-ui"]?.logicalURLString, "https://example.com/ok")
+        mgr.handleUiCommand("BrowserClose", payload: ["id": "boxA-ui"], sourceHost: "boxA")
+        XCTAssertNil(mgr.specs["boxA-ui"])
+    }
 }
 
 private final class LockedCount: @unchecked Sendable {

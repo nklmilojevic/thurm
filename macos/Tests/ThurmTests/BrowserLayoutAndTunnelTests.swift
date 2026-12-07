@@ -405,4 +405,135 @@ final class BrowserLayoutAndTunnelTests: XCTestCase {
         XCTAssertTrue(ring.isEmpty)
         XCTAssertEqual(ring.snapshot(), [])
     }
+
+    // MARK: - 7. placedSurfaceChips Restack/Refresh/ApplyConfig, Workspace Browser Pruning & Mid-Flight Forward Cleanup
+
+    func testPlacedSurfaceChipsRestackRefreshHeadersAndApplyConfig() throws {
+        try requireMetal()
+
+        let bSpec = BrowserSurfaceSpec(id: "chip-b", url: "http://localhost:5173/", title: nil)
+        _ = BrowserManager.shared.ensureController(for: bSpec)
+        let floatingBrowser = FloatingBrowser(
+            id: bSpec.id,
+            url: bSpec.url,
+            title: bSpec.title,
+            frame: [0.2, 0.2, 0.5, 0.5],
+            minimized: true,
+            chip: [0.25, 0.5]
+        )
+
+        let content = TabContentView(
+            root: .leaf(pane(1)),
+            focused: pane(1),
+            zoomed: nil,
+            floating: [],
+            floatingBrowsers: [floatingBrowser]
+        )
+        defer { content.detachAll() }
+        content.frame = CGRect(x: 0, y: 0, width: 1000, height: 600)
+        content.layoutPanes()
+
+        let chip = try XCTUnwrap(content.placedSurfaceChips[.browser(bSpec.id)])
+        let barIdx = try XCTUnwrap(content.subviews.firstIndex(of: content.minimizedBar))
+        let chipIdx = try XCTUnwrap(content.subviews.firstIndex(of: chip))
+        XCTAssertGreaterThan(chipIdx, barIdx, "placedSurfaceChips must restack above minimizedBar")
+        XCTAssertEqual(chip.accessibilityLabel(), "Restore localhost")
+
+        BrowserManager.shared.updateSpec(id: bSpec.id) { $0.title = "Updated Chip" }
+        content.refreshHeaders()
+        XCTAssertEqual(chip.accessibilityLabel(), "Restore Updated Chip")
+
+        BrowserManager.shared.updateSpec(id: bSpec.id) { $0.title = "Config Chip" }
+        content.applyConfig()
+        XCTAssertEqual(chip.accessibilityLabel(), "Restore Config Chip")
+    }
+
+    func testWorkspaceInvalidateCachedTabsAndDeinitPruneClosedBrowsers() throws {
+        try requireMetal()
+
+        let mgr = BrowserManager.shared
+        let savedWorkspaces = SessionManager.shared.workspaces
+        let savedOnClose = mgr.onCloseSurface
+        defer {
+            SessionManager.shared.workspaces = savedWorkspaces
+            mgr.onCloseSurface = savedOnClose
+            mgr.resetAllForTesting()
+        }
+
+        var closedSurfaceIDs: [String] = []
+        mgr.onCloseSurface = { closedSurfaceIDs.append($0) }
+
+        // Case A: Workspace.invalidateCachedTabs() prunes orphaned browser controller & spec.
+        let specA = BrowserSurfaceSpec(id: "ws-b1", url: "http://localhost:5173/", host: "devbox")
+        let ctrlA = mgr.ensureController(for: specA)
+
+        let contentA = TabContentView(root: .browser(specA), focused: pane(0), zoomed: nil, focusedBrowser: specA.id)
+        let tabA = TabItem(content: contentA)
+        let wsA = Workspace(id: 901, name: "WS-A")
+        SessionManager.shared.workspaces = [wsA]
+        wsA.parkTabs([tabA], selected: 0)
+        XCTAssertNotNil(mgr.controllers[specA.id])
+        XCTAssertFalse(ctrlA.isClosed)
+
+        wsA.hiddenTabs = [] // triggers didSet -> invalidateCachedTabs()
+        XCTAssertNil(mgr.controllers[specA.id])
+        XCTAssertNil(mgr.specs[specA.id])
+        XCTAssertTrue(ctrlA.isClosed)
+        XCTAssertEqual(closedSurfaceIDs, [specA.id])
+        SessionManager.shared.workspaces = []
+
+        // Case B: Workspace.deinit prunes parked browser controllers when dropped.
+        let specB = BrowserSurfaceSpec(id: "ws-b2", url: "http://localhost:8080/", host: "devbox")
+        let ctrlB = mgr.ensureController(for: specB)
+
+        do {
+            let contentB = TabContentView(root: .browser(specB), focused: pane(0), zoomed: nil, focusedBrowser: specB.id)
+            let tabB = TabItem(content: contentB)
+            let wsB = Workspace(id: 902, name: "WS-B")
+            wsB.parkTabs([tabB], selected: 0)
+            XCTAssertNotNil(mgr.controllers[specB.id])
+        }
+        // Pump main queue for deinit's async pruneClosedBrowsers call.
+        let deadline = Date().addingTimeInterval(2)
+        while mgr.controllers[specB.id] != nil, Date() < deadline {
+            RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        }
+        XCTAssertNil(mgr.controllers[specB.id])
+        XCTAssertNil(mgr.specs[specB.id])
+        XCTAssertTrue(ctrlB.isClosed)
+        XCTAssertEqual(closedSurfaceIDs, [specA.id, specB.id])
+    }
+
+    func testSupersededOrClosedMidFlightForwardOpenDoesNotLeakOrOverwrite() {
+        let mgr = BrowserManager.shared
+        let savedClose = mgr.closeForward
+        defer { mgr.closeForward = savedClose }
+        var closedForwards: [UInt64] = []
+        mgr.closeForward = { closedForwards.append($0) }
+
+        let spec1 = BrowserSurfaceSpec(id: "flight-1", url: "http://localhost:5173/", host: "devbox")
+        let ctrl1 = mgr.ensureController(for: spec1)
+        let spec2 = BrowserSurfaceSpec(id: "flight-2", url: "http://localhost:5174/", host: "devbox")
+        let ctrl2 = mgr.ensureController(for: spec2)
+
+        // Hold forwardCloses so both forward_open tasks block mid-flight off main thread.
+        Extensions.shared.forwardCloses.begin("devbox")
+        ctrl1.load(logicalURL: "http://localhost:5173/", host: "devbox")
+        ctrl2.load(logicalURL: "http://localhost:5174/", host: "devbox")
+
+        // Supersede ctrl1 by navigating to a public URL, and close ctrl2 mid-flight.
+        ctrl1.load(logicalURL: "https://example.com/clean", host: localHost)
+        mgr.closeSurface(id: spec2.id)
+
+        // Release mid-flight forward_open tasks and drain main queue.
+        Extensions.shared.forwardCloses.end("devbox")
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
+
+        XCTAssertNil(ctrl1.tunnelErrorMessage, "superseded forward_open must not overwrite current navigation")
+        XCTAssertNil(ctrl1.activeForward)
+        XCTAssertEqual(ctrl1.logicalURLString, "https://example.com/clean")
+        XCTAssertTrue(ctrl2.isClosed)
+        XCTAssertNil(ctrl2.activeForward)
+        ctrl1.teardown()
+    }
 }

@@ -508,6 +508,63 @@ final class BrowserWebViewTests: XCTestCase {
         XCTAssertTrue(pastedText?.contains("Screenshot: /tmp/thurm\\ shots/element\\ 1.png") == true)
         XCTAssertTrue(pastedText?.contains("#buy-btn") == true)
     }
+
+    // MARK: - 5. Restored/Un-Parked Auto-Load & Live Title KVO
+
+    func testRestoredEnsureControllerAutoLoadsAndTitleKVOTracksSPAChanges() throws {
+        let port = try startHTTPServer { _, _ in
+            let html = """
+            <!doctype html>
+            <html>
+            <head><title>Restored Initial</title></head>
+            <body><div id="app">ready</div></body>
+            </html>
+            """
+            return ("200 OK", "text/html", html)
+        }
+
+        let mgr = BrowserManager.shared
+        let url = "http://127.0.0.1:\(port)/"
+        let spec = BrowserSurfaceSpec(id: "restored-1", url: url)
+
+        // 1. ensureController marks autoloadOnViewLoad; mounting view triggers loadView() -> loadInitialURLIfNeeded().
+        let ctrl = mgr.ensureController(for: spec)
+        XCTAssertTrue(ctrl.autoloadOnViewLoad)
+        XCTAssertFalse(ctrl.hasInitiatedLoad)
+
+        var observedTitles: [String] = []
+        var surfaceUpdates: [BrowserSurfaceSpec] = []
+        let savedSurfaceUpdated = mgr.onSurfaceUpdated
+        defer { mgr.onSurfaceUpdated = savedSurfaceUpdated }
+        mgr.onSurfaceUpdated = { surfaceUpdates.append($0) }
+        ctrl.onTitleChanged = { observedTitles.append($0) }
+
+        hostInWindow(ctrl)
+        XCTAssertTrue(ctrl.hasInitiatedLoad)
+        XCTAssertTrue(pumpRunLoop {
+            !ctrl.isLoading && ctrl.currentTitle == "Restored Initial"
+        })
+        XCTAssertTrue(observedTitles.contains("Restored Initial"))
+
+        // 2. SPA document.title mutation triggers KVO -> updates currentTitle, onTitleChanged, and sanitized spec.
+        ctrl.evaluateScript("document.title = 'SPA Updated\\u061C Title'") { _ in }
+        XCTAssertTrue(pumpRunLoop { ctrl.currentTitle == "SPA Updated Title" })
+        XCTAssertEqual(observedTitles.last, "SPA Updated Title")
+
+        // 3. Un-parked existing controller whose view loaded without autoload still auto-loads on ensureController.
+        let unparkedSpec = BrowserSurfaceSpec(id: "unparked-1", url: url)
+        let preloaded = BrowserPaneController(spec: unparkedSpec)
+        _ = preloaded.view // loadView() with autoloadOnViewLoad == false
+        XCTAssertFalse(preloaded.hasInitiatedLoad)
+        XCTAssertNil(preloaded.webView.url)
+        mgr.registerController(preloaded, spec: unparkedSpec, placement: BrowserPlacement())
+        controllers.append(preloaded)
+
+        let returned = mgr.ensureController(for: unparkedSpec)
+        XCTAssertTrue(returned === preloaded)
+        XCTAssertTrue(preloaded.hasInitiatedLoad)
+        XCTAssertTrue(pumpRunLoop { !preloaded.isLoading && preloaded.currentTitle == "Restored Initial" })
+    }
 }
 
 private final class LockedCounter: @unchecked Sendable {
