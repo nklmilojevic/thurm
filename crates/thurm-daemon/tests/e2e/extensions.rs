@@ -3640,22 +3640,21 @@ thurm.action{
     .unwrap();
     assert_eq!(cleared_one["removed"], 1);
 
-    // Rate limit: burst 32 succeeds, 33rd immediate mutation fails cleanly without dropping connection.
+    // Rate limit: the burst succeeds, then a mutation fails cleanly without dropping the
+    // connection. The bucket refills while the test sends, so on a slow machine the refusal can
+    // come a few calls after the burst, but never before it.
     let (flooder, _) = ext_client(&env, "flooder");
-    for i in 0..WIDGET_RATE_BURST {
+    let refused = (0..WIDGET_RATE_BURST * 8).find_map(|i| {
         call(
             &flooder,
             method::UI_BADGE_SET,
             json!({ "id": "rate-badge", "pane": 99, "text": format!("tick-{i}") }),
         )
-        .unwrap();
-    }
-    let rate_err = call(
-        &flooder,
-        method::UI_BADGE_SET,
-        json!({ "id": "rate-badge", "pane": 99, "text": "too-fast" }),
-    )
-    .unwrap_err();
+        .err()
+        .map(|err| (i, err))
+    });
+    let (sent, rate_err) = refused.expect("a flood of mutations is rate limited");
+    assert!(sent >= WIDGET_RATE_BURST, "refused after {sent} calls");
     assert!(rate_err.contains("rate limit"), "{rate_err}");
     // Connection remains healthy for read queries after rate limit error.
     assert!(call(&flooder, method::UI_WIDGETS_LIST, json!({})).is_ok());
