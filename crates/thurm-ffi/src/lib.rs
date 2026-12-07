@@ -3897,6 +3897,13 @@ fn parse_request_str(json: &str, caps: RequestCaps) -> Result<Request, String> {
                 Err("this daemon does not support host-book sync".into())
             }
         }
+        Request::HostBookListWriters => {
+            if caps.host_book_sync {
+                Ok(Request::HostBookListWriters)
+            } else {
+                Err("this daemon does not support host-book sync".into())
+            }
+        }
         other => Ok(other),
     }
 }
@@ -6953,7 +6960,6 @@ mod tests {
             git_diff: true,
             git_diff_scopes: true,
             agent_policy: true,
-<<<<<<< HEAD
             #[cfg(feature = "desktop")]
             program_resume_v2: true,
             tailnet_discover: true,
@@ -14014,9 +14020,17 @@ command_glob = "sudo *"
         let push_json = r#"{"HostBookSyncPush":{"book_id":"book-1","writer_pubkey":"pk","base_revision":1,"records":[],"signature":"sig"}}"#;
         let trust_json = r#"{"HostBookTrustWriter":{"writer":{"label":"iPhone","pubkey":"pk","added_at_ms":100}}}"#;
         let untrust_json = r#"{"HostBookUntrustWriter":{"pubkey":"pk"}}"#;
+        let list_writers_json = r#""HostBookListWriters""#;
 
         // Fail closed when daemon lacks capabilities.
-        for j in [discover_json, get_json, push_json, trust_json, untrust_json] {
+        for j in [
+            discover_json,
+            get_json,
+            push_json,
+            trust_json,
+            untrust_json,
+            list_writers_json,
+        ] {
             assert!(
                 parse_request_str(j, caps_none).is_err(),
                 "expected capability refusal for {j}"
@@ -14060,6 +14074,10 @@ command_glob = "sudo *"
         assert!(matches!(
             parse_request_str(untrust_json, caps_all),
             Ok(Request::HostBookUntrustWriter { .. })
+        ));
+        assert!(matches!(
+            parse_request_str(list_writers_json, caps_all),
+            Ok(Request::HostBookListWriters)
         ));
 
         // RequestCaps::from_client + Event::HostBookUpdated JSON emission over live client.
@@ -14116,6 +14134,21 @@ command_glob = "sudo *"
                             },
                         );
                     }
+                    Request::HostBookListWriters => {
+                        let _ = codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::HostBookWriters(vec![
+                                    thurm_proto::HostBookWriterInfo {
+                                        name: "iPhone 16".into(),
+                                        pubkey: "Btest==".into(),
+                                        added_at_ms: 4242,
+                                    },
+                                ])),
+                            },
+                        );
+                    }
                     _ => break,
                 }
             }
@@ -14146,6 +14179,15 @@ command_glob = "sudo *"
         let resp: serde_json::Value = serde_json::from_str(&resp_str).unwrap();
         assert_eq!(resp["HostBook"]["book_id"], "daemon-1");
         assert_eq!(resp["HostBook"]["revision"], 3);
+
+        let list_ptr = unsafe { thurm_request(client, c"\"HostBookListWriters\"".as_ptr()) };
+        assert!(!list_ptr.is_null());
+        let list_str = unsafe { CStr::from_ptr(list_ptr) }.to_str().unwrap().to_owned();
+        unsafe { thurm_string_free(list_ptr) };
+        let list_resp: serde_json::Value = serde_json::from_str(&list_str).unwrap();
+        assert_eq!(list_resp["HostBookWriters"][0]["name"], "iPhone 16");
+        assert_eq!(list_resp["HostBookWriters"][0]["pubkey"], "Btest==");
+        assert_eq!(list_resp["HostBookWriters"][0]["added_at_ms"], 4242);
 
         // Poll briefly for the pushed Event::HostBookUpdated event to be dispatched.
         for _ in 0..50 {

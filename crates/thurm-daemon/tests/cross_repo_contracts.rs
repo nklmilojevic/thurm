@@ -16,7 +16,7 @@ use thurm_proto::{
     CAP_MOBILE_EXT_UI, CAP_PANE_TITLES, CAP_PENDING_PROMPT, CAP_PERMISSION_ACTIONS,
     CAP_PUSH_RULES, CAP_PUSH_START, CAP_REMOTE_EXT_UI, CAP_TAILNET_DISCOVER, CAPABILITIES,
     DiscoveredPeer, Envelope, Event, GitCommitInfo, GitDiff, GitDiffFile, GitDiffScope,
-    GitFileStatus, GitInfo, HostBookPatch, MIN_COMPATIBLE_PROTOCOL,
+    GitFileStatus, GitInfo, HostBookPatch, HostBookWriterInfo, MIN_COMPATIBLE_PROTOCOL,
     PROTOCOL_VERSION, PaneActivity, PaneInfo, PaneSize, PaneTitles, PeerProbeStatus,
     PermissionAction, Principal, PrincipalKind, ProcessInfo, ProgramMatch, ProgramRecord,
     ProgramState, Progress, ProgressState, PushRules, Request, Response, ServerMessage,
@@ -2302,6 +2302,7 @@ fn tailnet_discovery_and_host_book_wire_contracts_and_p256_canonical_vectors() {
             },
             120u8,
         ),
+        (Request::HostBookListWriters, 121u8),
     ] {
         assert_eq!(codec::encode(&req).unwrap()[4], expected_idx);
         let back = postcard_roundtrip(&Envelope { id: 9, request: req.clone() });
@@ -2314,6 +2315,14 @@ fn tailnet_discovery_and_host_book_wire_contracts_and_p256_canonical_vectors() {
     for (resp, expected_idx) in [
         (Response::TailnetDiscovered(discovered), 47u8),
         (Response::HostBook(book.clone()), 48u8),
+        (
+            Response::HostBookWriters(vec![HostBookWriterInfo {
+                name: "iPhone 16".into(),
+                pubkey: "Btest==".into(),
+                added_at_ms: 4242,
+            }]),
+            49u8,
+        ),
     ] {
         assert_eq!(codec::encode(&resp).unwrap()[4], expected_idx);
         let back = postcard_roundtrip(&ServerMessage::Response {

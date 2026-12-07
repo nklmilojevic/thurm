@@ -21,8 +21,8 @@ use serde::{Deserialize, Serialize};
 pub use host_book::{
     DISCOVER_MAX_PEERS, DiscoveredPeer, HOST_BOOK_ID_MAX_BYTES, HOST_BOOK_MAX_HOST_KEYS,
     HOST_BOOK_MAX_RECORDS, HOST_BOOK_MAX_TAILNET_URLS, HOST_BOOK_NAME_MAX_BYTES,
-    HOST_BOOK_PATCH_SIGN_DOMAIN, HOST_BOOK_SIGN_DOMAIN, HostBookPatch, PeerProbeStatus,
-    SignedHostBook, SyncedHostRecord, TailnetDiscoverOptions, TrustedWriter,
+    HOST_BOOK_PATCH_SIGN_DOMAIN, HOST_BOOK_SIGN_DOMAIN, HostBookPatch, HostBookWriterInfo,
+    PeerProbeStatus, SignedHostBook, SyncedHostRecord, TailnetDiscoverOptions, TrustedWriter,
     canonical_host_book_bytes, canonical_host_book_patch_bytes, normalize_record,
     validate_host_book_patch, validate_signed_host_book, validate_synced_host_record,
     validate_trusted_writer,
@@ -1320,6 +1320,9 @@ pub enum Request {
     HostBookUntrustWriter {
         pubkey: String,
     },
+    /// List currently trusted paired device host-book writers (local peer only).
+    /// Answers [`Response::HostBookWriters`]. Requires [`CAP_HOST_BOOK_SYNC`].
+    HostBookListWriters,
 }
 
 /// Extended action for [`Request::AnswerPermissionWith`].
@@ -1623,6 +1626,8 @@ pub enum Response {
     TailnetDiscovered(Vec<DiscoveredPeer>),
     /// Signed host-book snapshot ([`Request::HostBookGet`], [`Request::HostBookSyncPush`]).
     HostBook(SignedHostBook),
+    /// Currently trusted host-book writer keys ([`Request::HostBookListWriters`]).
+    HostBookWriters(Vec<HostBookWriterInfo>),
 }
 
 /// An agent's untouched permission prompt in a pane, as returned by [`Request::GetPendingPrompt`].

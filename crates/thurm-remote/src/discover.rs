@@ -87,13 +87,24 @@ fn has_unsafe_scalar(s: &str) -> bool {
     })
 }
 
+fn is_numeric_ipv4_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if let Some(hex) = label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    label.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Validates a peer MagicDNS hostname from the netmap before building a `wss://` probe URL.
-/// Rejects IP literals, loopback/localhost/mDNS-local names, userinfo/query/fragment/port syntax,
-/// and unsafe scalars.
+/// Rejects IP literals, legacy integer/octal/hex IPv4 forms, single-label names,
+/// loopback/localhost/mDNS-local names, userinfo/query/fragment/port syntax, and unsafe scalars.
 pub(crate) fn validate_peer_dns_name(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_end_matches('.');
     if trimmed.is_empty()
         || trimmed.len() > 253
+        || !trimmed.contains('.')
         || trimmed.chars().any(char::is_whitespace)
         || has_unsafe_scalar(trimmed)
         || trimmed.contains(['@', '?', '#', '/', '\\', ':'])
@@ -112,9 +123,11 @@ pub(crate) fn validate_peer_dns_name(raw: &str) -> Option<String> {
     {
         return None;
     }
-    if !trimmed
-        .split('.')
-        .all(thurm_proto::tailnet::valid_hostname)
+    let labels: Vec<&str> = trimmed.split('.').collect();
+    if labels.len() < 2
+        || !labels.iter().all(|l| thurm_proto::tailnet::valid_hostname(l))
+        || is_numeric_ipv4_label(labels[labels.len() - 1])
+        || labels.iter().all(|l| is_numeric_ipv4_label(l))
     {
         return None;
     }
@@ -618,6 +631,11 @@ mod tests {
         for bad_dns in [
             "",
             "127.0.0.1",
+            "2130706433",
+            "0x7f000001",
+            "0177.0.0.1",
+            "127.1",
+            "singlelabel",
             "169.254.169.254",
             "10.0.0.1",
             "192.168.1.1",
@@ -646,6 +664,11 @@ mod tests {
 
         for bad_ip in [
             "127.0.0.1",
+            "2130706433",
+            "0x7f000001",
+            "0177.0.0.1",
+            "127.1",
+            "singlelabel",
             "169.254.169.254",
             "10.0.0.1",
             "172.16.0.1",

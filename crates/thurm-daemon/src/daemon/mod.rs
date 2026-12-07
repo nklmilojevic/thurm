@@ -2117,6 +2117,7 @@ fn classify_outbound(
                         | Response::UndoRestored { .. }
                         | Response::TailnetDiscovered(_)
                         | Response::HostBook(_)
+                        | Response::HostBookWriters(_)
                         | Response::Text(_)
                 )
             {
@@ -2474,6 +2475,11 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                     .sum::<usize>()
                     .max(256),
                 Response::HostBook(book) => signed_host_book_weight(book),
+                Response::HostBookWriters(writers) => writers
+                    .iter()
+                    .map(|w| 64usize.saturating_add(w.name.len()).saturating_add(w.pubkey.len()))
+                    .sum::<usize>()
+                    .max(256),
             };
             (false, w)
         }
@@ -5739,6 +5745,101 @@ mod host_book_tests {
             daemon
                 .dispatch(&owner_mobile, Request::HostBookSyncPush(patch2))
                 .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_book_list_writers_and_unavailable_signing_key_gates() {
+        let dir = test_temp_dir("list-writers");
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let helper_pid = std::process::id();
+        daemon.tailnet.set_test_helper_pid(helper_pid as i32);
+
+        let (anon, _) = daemon.add_client();
+        let (owner_mobile, _) = daemon.add_client();
+        *owner_mobile.principal.lock() = Some(tailscale_principal("me@tailnet"));
+        *owner_mobile.peer_pid.lock() = Some(helper_pid);
+        owner_mobile.mobile.store(true, Ordering::Relaxed);
+        owner_mobile.tailnet_owner.store(true, Ordering::Release);
+        let (local, _) = daemon.add_client();
+        *local.principal.lock() = Some(local_principal());
+
+        let mut seed = [0u8; 32];
+        seed[31] = 13;
+        let signing = SigningKey::from_slice(&seed).unwrap();
+        let sec1_b64 = base64::engine::general_purpose::STANDARD
+            .encode(signing.verifying_key().to_sec1_point(false).as_bytes());
+        daemon
+            .dispatch(
+                &local,
+                Request::HostBookTrustWriter {
+                    writer: TrustedWriter {
+                        label: "iPad Pro".into(),
+                        pubkey: sec1_b64.clone(),
+                        added_at_ms: 4242,
+                    },
+                },
+            )
+            .unwrap();
+
+        // Non-local callers (including tailnet owner mobile!) cannot list writers.
+        assert!(daemon.dispatch(&anon, Request::HostBookListWriters).is_err());
+        assert!(
+            daemon
+                .dispatch(&owner_mobile, Request::HostBookListWriters)
+                .is_err()
+        );
+
+        let Response::HostBookWriters(writers) =
+            daemon.dispatch(&local, Request::HostBookListWriters).unwrap()
+        else {
+            panic!("expected HostBookWriters");
+        };
+        assert_eq!(writers.len(), 1);
+        assert_eq!(writers[0].name, "iPad Pro");
+        assert_eq!(writers[0].pubkey, sec1_b64);
+        assert_eq!(writers[0].added_at_ms, 4242);
+
+        // If signing key is unavailable, both HostBookGet and HostBookSyncPush fail closed.
+        let book_id = daemon.host_book.lock().book_id().to_owned();
+        daemon.host_book.lock().clear_signing_key_for_test();
+        assert_eq!(
+            daemon.dispatch(&local, Request::HostBookGet).unwrap_err(),
+            "host-book signing key unavailable"
+        );
+        let rec = SyncedHostRecord {
+            id: "rec-nokey".into(),
+            name: "box".into(),
+            ssh_host: Some("box.ts.net".into()),
+            ssh_port: Some(22),
+            ssh_user: Some("alice".into()),
+            ssh_target: None,
+            ssh_socket: None,
+            ssh_host_keys: vec![],
+            tailnet_url: None,
+            plain_urls: vec![],
+            daemon_id: None,
+            icon: None,
+            forward_links: false,
+            enabled: true,
+            rev: 1,
+            updated_at_ms: 500,
+            writer_id: sec1_b64,
+            deleted: false,
+        };
+        let (patch, _) = sign_patch(&signing, &book_id, 0, vec![rec]);
+        assert_eq!(
+            daemon
+                .dispatch(&owner_mobile, Request::HostBookSyncPush(patch))
+                .unwrap_err(),
+            "host-book signing key unavailable"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

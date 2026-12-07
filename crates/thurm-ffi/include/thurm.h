@@ -912,10 +912,10 @@ void thurm_remote_kick(const char *name, bool restart);
  *   {"op":"pairing_hosts"}                                [{"name","host","port","user",
  *        "host_keys":["SHA256:..."],"socket"|null,"proxy"?,"error"?,"daemon_id"?,"sync_key"?}, ...]
  *        (enabled hosts; an entry with "error" can't go in the iOS pairing code)
- *   {"op":"discover_tailnet","include_non_thurm"?:bool,"include_plain"?:bool,"timeout_ms"?:u32}
- *        [{"name","dns_name","tailnet_ips":[...],"online":bool,"url"?,"plain_urls":[...],
- *          "status":{"kind":"ready"|"protocol_mismatch"|"not_thurm"|"unreachable",...},
- *          "saved_name"?,"via":"node"|"system"}]
+ *   {"op":"discover_tailnet","include_non_thurm"?:bool,"include_offline"?:bool,"include_plain"?:bool,"timeout_ms"?:u32}
+ *        [{"name","dns_name","addrs":[...],"online":bool,"status":"ready"|"protocol_mismatch"|"not_thurm"|"offline",
+ *          "url":string|null,"via":"node"|"system"|null,"protocol":u32|null,"build":string|null,
+ *          "daemon_id":string|null,"already_saved":bool,"detail":string|null}, ...]
  *   {"op":"host_book_get"}                                SignedHostBook JSON (local Mac daemon)
  *   {"op":"host_book_sync_from_config"}                   SignedHostBook JSON after ReloadConfig
  *   {"op":"host_book_adopt","record":<SyncedHostRecord>}  {"name","adopted":true,"daemon_id"?}

@@ -111,6 +111,7 @@ impl Daemon {
                 | Request::TailnetDiscover(_)
                 | Request::HostBookTrustWriter { .. }
                 | Request::HostBookUntrustWriter { .. }
+                | Request::HostBookListWriters
         );
         if strictly_verified_local && !client.is_verified_local_peer() {
             return Err("not allowed over the tailnet".into());
@@ -265,7 +266,8 @@ impl Daemon {
             | Request::HostBookGet
             | Request::HostBookSyncPush(_)
             | Request::HostBookTrustWriter { .. }
-            | Request::HostBookUntrustWriter { .. }) => {
+            | Request::HostBookUntrustWriter { .. }
+            | Request::HostBookListWriters) => {
                 let daemon = self.clone();
                 let c = client.clone();
                 match self.spawn_request(client, id, move || daemon.dispatch(&c, req)) {
@@ -2554,7 +2556,7 @@ impl Daemon {
                     return Err("unauthorized host-book access".into());
                 }
                 self.ensure_host_book_synced();
-                let book = self.host_book.lock().signed_book().clone();
+                let book = self.host_book.lock().signed_book()?.clone();
                 Ok(Response::HostBook(book))
             }
             Request::HostBookSyncPush(patch) => {
@@ -2587,6 +2589,13 @@ impl Daemon {
                     self.flush_host_book()?;
                 }
                 Ok(Response::Ok)
+            }
+            Request::HostBookListWriters => {
+                if !client.is_verified_local_peer() {
+                    return Err("not allowed over the tailnet".into());
+                }
+                let writers = self.host_book.lock().list_writer_infos();
+                Ok(Response::HostBookWriters(writers))
             }
         }
     }

@@ -1798,14 +1798,18 @@ fn call(c: Call) -> Result<Value, String> {
             }
             entry.validate()?;
             let cfg = Config::load().map_err(|e| e.to_string())?;
-            if let Some(existing) = cfg.remote(&entry.name) {
+            if let Some(existing) = cfg
+                .remote
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case(&entry.name))
+            {
                 return Err(if existing.mode == thurm_config::RemoteMode::Direct {
                     format!(
                         "a direct host named {:?} exists already; rename before adopting",
-                        entry.name
+                        existing.name
                     )
                 } else {
-                    format!("a remote named {:?} exists already", entry.name)
+                    format!("a remote named {:?} exists already", existing.name)
                 });
             }
             let candidate = add::Candidate {
@@ -4700,7 +4704,7 @@ host = "me@lab.example"
         .unwrap_err();
         assert!(err.contains("exists already"), "{err}");
 
-        // Colliding Direct host name must not be overwritten.
+        // Colliding Direct host name must not be overwritten (including case-insensitively).
         let err = call(Call::HostBookAdopt {
             record: mk_record(
                 "r2",
@@ -4711,6 +4715,18 @@ host = "me@lab.example"
         })
         .unwrap_err();
         assert!(err.contains("direct host"), "{err}");
+
+        let err = call(Call::HostBookAdopt {
+            record: mk_record(
+                "r2-case",
+                "Lab",
+                Some("wss://lab-upper.tail1234.ts.net/v1/connect"),
+                None,
+            ),
+        })
+        .unwrap_err();
+        assert!(err.contains("direct host"), "{err}");
+        assert!(err.contains("lab"), "{err}");
 
         // Colliding daemon_id under a different name must be rejected.
         let err = call(Call::HostBookAdopt {

@@ -1277,12 +1277,53 @@ fn is_forbidden_probe_hostname(host: &str) -> bool {
         || lower.ends_with(".local")
 }
 
+fn is_numeric_ipv4_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if let Some(hex) = label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    label.bytes().all(|b| b.is_ascii_digit())
+}
+
 fn is_valid_probe_dns_hostname(host: &str) -> bool {
-    !host.is_empty()
-        && host.len() <= 253
-        && host.parse::<std::net::IpAddr>().is_err()
-        && !is_forbidden_probe_hostname(host)
-        && host.split('.').all(thurm_proto::tailnet::valid_hostname)
+    if host.is_empty()
+        || host.len() > 253
+        || !host.contains('.')
+        || host.parse::<std::net::IpAddr>().is_ok()
+        || is_forbidden_probe_hostname(host)
+    {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 || !labels.iter().all(|l| thurm_proto::tailnet::valid_hostname(l)) {
+        return false;
+    }
+    let tld = labels[labels.len() - 1];
+    if is_numeric_ipv4_label(tld) {
+        return false;
+    }
+    if labels.iter().all(|l| is_numeric_ipv4_label(l)) {
+        return false;
+    }
+    if labels.iter().any(|l| {
+        l.starts_with("0x")
+            || l.starts_with("0X")
+            || (l.len() > 1 && l.starts_with('0') && l.bytes().all(|b| b.is_ascii_digit()))
+    }) {
+        // Reject octal/hex IPv4-like numeric labels alongside numeric siblings (e.g. 0177.0.0.1,
+        // 0x7f.1, 0177.example.invalid when purely octal/hex); allow ordinary labels like node-01.
+        if labels
+            .iter()
+            .filter(|l| is_numeric_ipv4_label(l))
+            .count()
+            >= 2
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn is_tailnet_v4_probe(ip: std::net::Ipv4Addr) -> bool {
@@ -4377,6 +4418,14 @@ mod tests {
             "wss://mac.tail1234.ts.net:8443/v1/connect",
             "wss://100.64.0.10/v1/connect",
             "wss://127.0.0.1/v1/connect",
+            "wss://2130706433/v1/connect",
+            "wss://0x7f000001/v1/connect",
+            "wss://0177.0.0.1/v1/connect",
+            "wss://0177.0000.0000.0001/v1/connect",
+            "wss://0x7f.0.0.1/v1/connect",
+            "wss://127.1/v1/connect",
+            "wss://0x7f.1/v1/connect",
+            "wss://singlelabel/v1/connect",
             "wss://[::1]/v1/connect",
             "wss://localhost/v1/connect",
             "wss://sub.localhost/v1/connect",

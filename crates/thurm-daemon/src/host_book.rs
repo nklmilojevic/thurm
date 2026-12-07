@@ -30,9 +30,10 @@ use serde::{Deserialize, Serialize};
 use thurm_config::{RemoteConfig, RemoteMode, TailnetTarget};
 use thurm_proto::{
     HOST_BOOK_ID_MAX_BYTES, HOST_BOOK_MAX_HOST_KEYS, HOST_BOOK_MAX_RECORDS,
-    HOST_BOOK_MAX_TAILNET_URLS, HostBookPatch, SignedHostBook, SyncedHostRecord, TrustedWriter,
-    canonical_host_book_bytes, canonical_host_book_patch_bytes, normalize_record,
-    validate_host_book_patch, validate_signed_host_book, validate_synced_host_record,
+    HOST_BOOK_MAX_TAILNET_URLS, HostBookPatch, HostBookWriterInfo, SignedHostBook,
+    SyncedHostRecord, TrustedWriter, canonical_host_book_bytes, canonical_host_book_patch_bytes,
+    normalize_record, validate_host_book_patch, validate_signed_host_book,
+    validate_synced_host_record,
     validate_trusted_writer,
 };
 
@@ -422,7 +423,7 @@ pub struct HostBookWriteBatch {
 /// In-memory signed host-book and trusted-writer store backed by `<state_dir>/host_book*.json`.
 pub struct HostBookStore {
     state_dir: PathBuf,
-    signing_key: SigningKey,
+    signing_key: Option<SigningKey>,
     public_sec1_b64: String,
     book: SignedHostBook,
     writers: BTreeMap<String, TrustedWriter>,
@@ -433,6 +434,8 @@ pub struct HostBookStore {
 impl HostBookStore {
     /// Loads (or initializes) the host-book store from `state_dir`.
     /// Logs and falls back to an in-memory store if `state_dir` is temporarily unusable.
+    /// If key generation also fails, leaves `signing_key` as `None` so all signing/serving
+    /// operations fail closed rather than ever falling back to a hardcoded scalar.
     pub fn load(state_dir: &Path) -> Self {
         match Self::try_load(state_dir) {
             Ok(store) => store,
@@ -441,13 +444,11 @@ impl HostBookStore {
                     "host_book: using ephemeral in-memory store for {}: {e}",
                     state_dir.display()
                 );
-                let sk = generate_signing_key().unwrap_or_else(|_| {
-                    let mut fallback = [1u8; 32];
-                    let k = SigningKey::from_slice(&fallback).expect("valid fallback scalar");
-                    zeroize_bytes(&mut fallback);
-                    k
-                });
-                let pub_b64 = signing_key_to_sec1_b64(&sk);
+                let sk = generate_signing_key().ok();
+                let pub_b64 = sk
+                    .as_ref()
+                    .map(signing_key_to_sec1_b64)
+                    .unwrap_or_default();
                 let book_id = fallback_book_id();
                 let mut store = Self {
                     state_dir: state_dir.to_path_buf(),
@@ -465,7 +466,9 @@ impl HostBookStore {
                     book_dirty: false,
                     writers_dirty: false,
                 };
-                let _ = store.sign_book();
+                if store.signing_key.is_some() {
+                    let _ = store.sign_book();
+                }
                 store
             }
         }
@@ -552,7 +555,7 @@ impl HostBookStore {
 
         let mut store = Self {
             state_dir: state_dir.to_path_buf(),
-            signing_key,
+            signing_key: Some(signing_key),
             public_sec1_b64,
             book,
             writers,
@@ -579,8 +582,11 @@ impl HostBookStore {
         &self.public_sec1_b64
     }
 
-    pub fn signed_book(&self) -> &SignedHostBook {
-        &self.book
+    pub fn signed_book(&self) -> Result<&SignedHostBook, String> {
+        if self.signing_key.is_none() || self.book.signature.is_empty() {
+            return Err("host-book signing key unavailable".into());
+        }
+        Ok(&self.book)
     }
 
     #[cfg(test)]
@@ -588,7 +594,32 @@ impl HostBookStore {
         self.writers.values().cloned().collect()
     }
 
+    pub fn list_writer_infos(&self) -> Vec<HostBookWriterInfo> {
+        let mut out: Vec<HostBookWriterInfo> = self
+            .writers
+            .values()
+            .map(|w| HostBookWriterInfo {
+                name: w.label.clone(),
+                pubkey: w.pubkey.clone(),
+                added_at_ms: w.added_at_ms,
+            })
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.pubkey.cmp(&b.pubkey)));
+        out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_signing_key_for_test(&mut self) {
+        self.signing_key = None;
+        self.public_sec1_b64.clear();
+        self.book.signing_pubkey.clear();
+        self.book.signature.clear();
+    }
+
     pub fn sign_book(&mut self) -> Result<(), String> {
+        let Some(signing_key) = self.signing_key.as_ref() else {
+            return Err("host-book signing key unavailable".into());
+        };
         for r in &mut self.book.records {
             normalize_record(r);
         }
@@ -598,7 +629,7 @@ impl HostBookStore {
         self.book.signing_pubkey = self.public_sec1_b64.clone();
         let bytes = canonical_host_book_bytes(&self.book)
             .map_err(|e| format!("canonicalize host book: {e}"))?;
-        let sig: Signature = self.signing_key.sign(&bytes);
+        let sig: Signature = signing_key.sign(&bytes);
         self.book.signature = STANDARD.encode(sig.to_bytes());
         Ok(())
     }
@@ -606,6 +637,7 @@ impl HostBookStore {
     /// Synchronizes resolved Mac `[[remote]]` entries into the host book, returning `Some(book)`
     /// when records changed and `book.revision` was incremented.
     pub fn sync_local_records(&mut self, resolved: Vec<ResolvedRemote>) -> Option<SignedHostBook> {
+        self.signing_key.as_ref()?;
         let now = now_ms();
         let mut by_id: BTreeMap<String, SyncedHostRecord> = self
             .book
@@ -715,6 +747,9 @@ impl HostBookStore {
         patch: HostBookPatch,
         is_local_peer: bool,
     ) -> Result<(SignedHostBook, bool), String> {
+        if self.signing_key.is_none() {
+            return Err("host-book signing key unavailable".into());
+        }
         validate_host_book_patch(&patch)?;
         if patch.book_id != self.book.book_id {
             return Err("host book id mismatch".into());
@@ -1328,7 +1363,7 @@ mod tests {
     fn keygen_persists_0600_signs_verifies_and_reloads() {
         let state_dir = temp_state_dir("keygen");
         let store = HostBookStore::try_load(&state_dir).unwrap();
-        verify_signed_host_book(store.signed_book()).unwrap();
+        verify_signed_host_book(store.signed_book().unwrap()).unwrap();
 
         for name in [KEY_FILE, BOOK_FILE] {
             let mode = std::fs::metadata(state_dir.join(name))
@@ -1344,7 +1379,7 @@ mod tests {
         let reloaded = HostBookStore::try_load(&state_dir).unwrap();
         assert_eq!(reloaded.book_id(), store.book_id());
         assert_eq!(reloaded.public_sec1_b64(), store.public_sec1_b64());
-        verify_signed_host_book(reloaded.signed_book()).unwrap();
+        verify_signed_host_book(reloaded.signed_book().unwrap()).unwrap();
 
         let _ = std::fs::remove_dir_all(&state_dir);
     }
@@ -1549,8 +1584,69 @@ mod tests {
         let batch = store.take_dirty_write_batch().unwrap().unwrap();
         write_batch(&batch).unwrap();
         let reloaded = HostBookStore::try_load(&state_dir).unwrap();
-        assert_eq!(reloaded.signed_book().revision, book2.revision);
-        assert!(reloaded.signed_book().records[0].deleted);
+        assert_eq!(reloaded.signed_book().unwrap().revision, book2.revision);
+        assert!(reloaded.signed_book().unwrap().records[0].deleted);
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn unavailable_signing_key_fails_closed_without_hardcoded_fallback() {
+        let state_dir = temp_state_dir("no-key");
+        let mut store = HostBookStore::try_load(&state_dir).unwrap();
+
+        // Confirm normal key never matches hardcoded scalar [1u8; 32].
+        let hardcoded_sk = SigningKey::from_slice(&[1u8; 32]).unwrap();
+        let hardcoded_pub = signing_key_to_sec1_b64(&hardcoded_sk);
+        assert_ne!(store.public_sec1_b64(), hardcoded_pub);
+
+        let mut seed = [0u8; 32];
+        seed[31] = 9;
+        let phone_sk = SigningKey::from_slice(&seed).unwrap();
+        let phone_pub = signing_key_to_sec1_b64(&phone_sk);
+        store
+            .trust_writer(TrustedWriter {
+                label: "iPhone".into(),
+                pubkey: phone_pub.clone(),
+                added_at_ms: 100,
+            })
+            .unwrap();
+
+        store.clear_signing_key_for_test();
+        assert_eq!(
+            store.sign_book().unwrap_err(),
+            "host-book signing key unavailable"
+        );
+        assert_eq!(
+            store.signed_book().unwrap_err(),
+            "host-book signing key unavailable"
+        );
+
+        let rec = SyncedHostRecord {
+            id: "id-1".into(),
+            name: "box1".into(),
+            ssh_host: Some("box1.ts.net".into()),
+            ssh_port: Some(22),
+            ssh_user: Some("alice".into()),
+            ssh_target: None,
+            ssh_socket: None,
+            ssh_host_keys: Vec::new(),
+            tailnet_url: Some("wss://box1.ts.net/v1/connect".into()),
+            plain_urls: Vec::new(),
+            daemon_id: None,
+            icon: None,
+            forward_links: false,
+            enabled: true,
+            rev: 1,
+            updated_at_ms: 200,
+            writer_id: phone_pub,
+            deleted: false,
+        };
+        let patch = sign_patch_with(&phone_sk, store.book_id(), 0, vec![rec]);
+        assert_eq!(
+            store.apply_patch(patch, false).unwrap_err(),
+            "host-book signing key unavailable"
+        );
 
         let _ = std::fs::remove_dir_all(&state_dir);
     }

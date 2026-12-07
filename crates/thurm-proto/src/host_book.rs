@@ -155,6 +155,13 @@ pub struct TrustedWriter {
     pub added_at_ms: u64,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct HostBookWriterInfo {
+    pub name: String,
+    pub pubkey: String,
+    pub added_at_ms: u64,
+}
+
 // Note: `serde_json` in this workspace enables `preserve_order`, so struct field order is
 // emitted verbatim. Keep every `Canonical*` struct's fields strictly in alphabetical order to
 // match Swift's `JSONEncoder` with `[.sortedKeys, .withoutEscapingSlashes]`.

@@ -2467,7 +2467,11 @@ fn add_discovered_peer(
     let name = RemoteConfig::suggest_name(&peer.name);
     thurm_config::validate_remote_name(&name)?;
     let cfg = Config::load()?;
-    if let Some(existing) = cfg.remote(&name) {
+    if let Some(existing) = cfg
+        .remote
+        .iter()
+        .find(|r| r.name.eq_ignore_ascii_case(&name))
+    {
         return Err(format!(
             "cannot add {:?}: a remote named {:?} already exists",
             peer.dns_name, existing.name
@@ -3488,8 +3492,13 @@ mod tests {
             }
             assert!(Config::load().unwrap().remote("mini").is_none());
 
-            // 3. Name collision (existing thurmd remote), direct-host collision, and daemon_id collision must refuse cleanly.
-            for colliding in [studio_collision, direct_collision, daemon_collision] {
+            // 3. Name collision (existing thurmd remote), case-insensitive collision, direct-host collision, and daemon_id collision must refuse cleanly.
+            let mut case_collision = mini_peer.clone();
+            case_collision.name = "Lab".into();
+            case_collision.dns_name = "lab-upper.tail1234.ts.net".into();
+            case_collision.url = Some("wss://lab-upper.tail1234.ts.net/v1/connect".into());
+            case_collision.daemon_id = Some("daemon-lab-upper".into());
+            for colliding in [studio_collision, direct_collision, case_collision, daemon_collision] {
                 let name = colliding.name.clone();
                 let err = discover_with(
                     DiscoverOptions {
