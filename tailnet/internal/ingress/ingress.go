@@ -30,6 +30,7 @@ type Principal struct {
 	Tags       []string `json:"tags"`
 	RemoteAddr string   `json:"remote_addr,omitempty"`
 	Via        string   `json:"via"`
+	IsOwner    bool     `json:"is_owner,omitempty"`
 }
 
 // FromCaller describes an admitted caller; via is the listener ("node", "host" or "serve").

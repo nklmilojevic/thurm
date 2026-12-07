@@ -191,8 +191,12 @@ pub fn write_ingress<W: Write>(w: &mut W, principal: &Principal) -> io::Result<(
     w.flush()
 }
 
-/// Reads the rest of an ingress preamble whose [`INGRESS_MAGIC`] was already read.
-pub fn read_ingress<R: Read>(r: &mut R) -> io::Result<Principal> {
+/// Reads the rest of an ingress preamble whose [`INGRESS_MAGIC`] was already read, returning
+/// both the sanitized [`Principal`] and whether the helper's admission policy verified the caller
+/// as the tailnet owner (`is_owner`).
+///
+/// Older helpers omitting `is_owner` fail closed to `false`.
+pub fn read_ingress_with_owner<R: Read>(r: &mut R) -> io::Result<(Principal, bool)> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len) as usize;
@@ -204,11 +208,23 @@ pub fn read_ingress<R: Read>(r: &mut R) -> io::Result<Principal> {
     }
     let mut buf = vec![0u8; len];
     r.read_exact(&mut buf)?;
-    let mut principal: Principal = serde_json::from_slice(&buf)?;
+    #[derive(Deserialize)]
+    struct IngressEnvelope {
+        #[serde(flatten)]
+        principal: Principal,
+        #[serde(default)]
+        is_owner: Option<bool>,
+    }
+    let mut env: IngressEnvelope = serde_json::from_slice(&buf)?;
     // Only tailnet callers come in this way; a preamble can't claim a local peer's uid.
-    principal.kind = PrincipalKind::Tailscale;
-    principal.uid = None;
-    Ok(principal)
+    env.principal.kind = PrincipalKind::Tailscale;
+    env.principal.uid = None;
+    Ok((env.principal, env.is_owner.unwrap_or(false)))
+}
+
+/// Reads the rest of an ingress preamble whose [`INGRESS_MAGIC`] was already read.
+pub fn read_ingress<R: Read>(r: &mut R) -> io::Result<Principal> {
+    read_ingress_with_owner(r).map(|(principal, _)| principal)
 }
 
 /// Whether `name` can be the node's name on the tailnet: one DNS label of 1 to 63 ASCII
@@ -290,6 +306,32 @@ mod tests {
         assert_eq!(postcard::from_bytes::<Principal>(&bytes).unwrap(), p);
         let json = serde_json::to_string(&p).unwrap();
         assert_eq!(serde_json::from_str::<Principal>(&json).unwrap(), p);
+    }
+
+    #[test]
+    fn ingress_with_owner_parses_flag_and_fails_closed_when_absent() {
+        let make_frame = |json: &[u8]| {
+            let mut buf = (json.len() as u32).to_le_bytes().to_vec();
+            buf.extend_from_slice(json);
+            buf
+        };
+
+        let yes = make_frame(br#"{"kind":"peer","uid":0,"display":"me@example.com","is_owner":true,"via":"node"}"#);
+        let (p_yes, is_owner_yes) = read_ingress_with_owner(&mut &yes[..]).unwrap();
+        assert!(is_owner_yes);
+        assert_eq!(p_yes.kind, PrincipalKind::Tailscale);
+        assert_eq!(p_yes.uid, None);
+        assert_eq!(p_yes.display, "me@example.com");
+
+        let no = make_frame(br#"{"kind":"tailscale","display":"other@example.com","is_owner":false}"#);
+        let (p_no, is_owner_no) = read_ingress_with_owner(&mut &no[..]).unwrap();
+        assert!(!is_owner_no);
+        assert_eq!(p_no.display, "other@example.com");
+
+        let omitted = make_frame(br#"{"kind":"tailscale","display":"legacy@example.com"}"#);
+        let (p_legacy, is_owner_legacy) = read_ingress_with_owner(&mut &omitted[..]).unwrap();
+        assert!(!is_owner_legacy);
+        assert_eq!(p_legacy.display, "legacy@example.com");
     }
 
     #[test]

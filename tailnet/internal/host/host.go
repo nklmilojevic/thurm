@@ -23,6 +23,7 @@ import (
 	"tailscale.com/util/cmpver"
 
 	"github.com/nklmilojevic/thurm/tailnet/internal/admit"
+	"github.com/nklmilojevic/thurm/tailnet/internal/dial"
 	"github.com/nklmilojevic/thurm/tailnet/internal/gateway"
 	"github.com/nklmilojevic/thurm/tailnet/internal/status"
 )
@@ -41,6 +42,26 @@ type Config struct {
 	Listen          string
 	AllowIdentified bool
 	Serve           bool
+}
+
+// SystemPeers queries this machine's own Tailscale daemon for active netmap peers
+// (excluding st.Self and peers with no tailnet IPs) with a 2s timeout.
+func SystemPeers(ctx context.Context) ([]dial.Peer, error) {
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	var lc local.Client
+	st, err := lc.Status(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("this machine's Tailscale is not reachable: %w", err)
+	}
+	if st == nil || st.BackendState != "Running" || st.Self == nil {
+		state := "unknown"
+		if st != nil {
+			state = st.BackendState
+		}
+		return nil, fmt.Errorf("%w: this machine's Tailscale is not running (%s)", dial.ErrNodeOff, state)
+	}
+	return dial.FromStatus(st), nil
 }
 
 // Host runs the listeners that go through this machine's Tailscale.

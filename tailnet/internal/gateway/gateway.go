@@ -142,7 +142,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		if _, _, ok := g.authorize(w, r); !ok {
+		if _, _, _, ok := g.authorize(w, r); !ok {
 			return
 		}
 		// The page's own origin decides where its WebSocket may connect: a page loaded as
@@ -154,7 +154,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		web.ServeHTTP(w, r)
 		return
 	}
-	caller, epoch, ok := g.authorize(w, r)
+	caller, isOwner, epoch, ok := g.authorize(w, r)
 	if !ok {
 		return
 	}
@@ -174,7 +174,9 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "the Thurm daemon is not reachable", http.StatusServiceUnavailable)
 		return
 	}
-	if err := ingress.Write(daemon, ingress.FromCaller(caller, g.Via)); err != nil {
+	p := ingress.FromCaller(caller, g.Via)
+	p.IsOwner = isOwner
+	if err := ingress.Write(daemon, p); err != nil {
 		daemon.Close()
 		http.Error(w, "the Thurm daemon is not reachable", http.StatusServiceUnavailable)
 		return
@@ -245,20 +247,21 @@ func sameHost(host, origin string) bool {
 }
 
 // authorize identifies the caller and checks it against the policy, answering 403 when either
-// refuses (or 503 if the gateway is closed). It returns the epoch the caller is admitted at.
-func (g *Gateway) authorize(w http.ResponseWriter, r *http.Request) (admit.Caller, uint64, bool) {
+// refuses (or 503 if the gateway is closed). It returns the caller, whether the same policy
+// snapshot verified the caller as the owner, the epoch the caller is admitted at, and ok.
+func (g *Gateway) authorize(w http.ResponseWriter, r *http.Request) (admit.Caller, bool, uint64, bool) {
 	g.mu.Lock()
 	closed := g.closed
 	g.mu.Unlock()
 	if closed {
 		http.Error(w, "tailscale serving is off", http.StatusServiceUnavailable)
-		return admit.Caller{}, 0, false
+		return admit.Caller{}, false, 0, false
 	}
 	caller, err := g.Identify(r)
 	if err != nil {
 		g.logf("%s: %s: not identified: %v", g.Via, r.RemoteAddr, err)
 		http.Error(w, "forbidden: the caller could not be identified", http.StatusForbidden)
-		return admit.Caller{}, 0, false
+		return admit.Caller{}, false, 0, false
 	}
 	g.mu.Lock()
 	closed = g.closed
@@ -266,14 +269,15 @@ func (g *Gateway) authorize(w http.ResponseWriter, r *http.Request) (admit.Calle
 	g.mu.Unlock()
 	if closed {
 		http.Error(w, "tailscale serving is off", http.StatusServiceUnavailable)
-		return admit.Caller{}, 0, false
+		return admit.Caller{}, false, 0, false
 	}
-	if err := g.Policy().Check(caller); err != nil {
+	pol := g.Policy()
+	if err := pol.Check(caller); err != nil {
 		g.logf("%s: refused %s (%s): %v", g.Via, caller.LoginName, caller.Node, err)
 		http.Error(w, err.Error(), http.StatusForbidden)
-		return admit.Caller{}, 0, false
+		return admit.Caller{}, false, 0, false
 	}
-	return caller, epoch, true
+	return caller, pol.IsOwner(caller), epoch, true
 }
 
 // Close marks the gateway closed permanently, closes all tracked HTTP servers (terminating

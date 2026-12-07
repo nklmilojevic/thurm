@@ -133,6 +133,186 @@ impl RemoteConfig {
         self.transport.unwrap_or_default()
     }
 
+    /// Parses [`Self::tailnet`] when present and valid.
+    pub fn tailnet_target(&self) -> Option<TailnetTarget> {
+        self.tailnet
+            .as_deref()
+            .and_then(|t| parse_remote_tailnet(t).ok())
+    }
+
+    /// Reports whether this `[[remote]]` entry already refers to the given tailnet peer
+    /// (by `daemon_id`, MagicDNS FQDN / first label, or tailnet IP address).
+    pub fn matches_tailnet_peer(
+        &self,
+        dns_name: &str,
+        addrs: &[String],
+        daemon_id: Option<&str>,
+    ) -> bool {
+        if let (Some(saved_id), Some(peer_id)) = (
+            self.daemon_id.as_deref().filter(|s| !s.is_empty()),
+            daemon_id.filter(|s| !s.is_empty()),
+        ) && saved_id == peer_id
+        {
+            return true;
+        }
+        let fqdn = dns_name.trim().trim_end_matches('.');
+        let first_label = fqdn.split('.').next().unwrap_or("");
+        match self.tailnet_target() {
+            Some(TailnetTarget::Url { host, .. }) => {
+                let h = host.trim().trim_end_matches('.');
+                let h_unbracketed = h.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(h);
+                (!fqdn.is_empty() && h.eq_ignore_ascii_case(fqdn))
+                    || addrs.iter().any(|a| a.eq_ignore_ascii_case(h_unbracketed))
+            }
+            Some(TailnetTarget::Name(name)) => {
+                let n = name.trim().trim_end_matches('.');
+                (!fqdn.is_empty() && n.eq_ignore_ascii_case(fqdn))
+                    || (!n.contains('.') && !first_label.is_empty() && n.eq_ignore_ascii_case(first_label))
+            }
+            None => false,
+        }
+    }
+
+    /// Suggests a valid `[[remote]]` name (1..=32 `[A-Za-z0-9_-]`, not `"local"`) from an
+    /// arbitrary display name (used when adopting an iOS-added host record onto Mac config).
+    pub fn suggest_name(raw: &str) -> String {
+        let mut out = String::with_capacity(raw.len().min(32));
+        let mut prev_dash = false;
+        for ch in raw.trim().chars() {
+            if out.len() >= 32 {
+                break;
+            }
+            if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' {
+                out.push(ch);
+                prev_dash = false;
+            } else if !out.is_empty() && !prev_dash {
+                out.push('-');
+                prev_dash = true;
+            }
+        }
+        while out.ends_with('-') || out.ends_with('_') {
+            out.pop();
+        }
+        if out.is_empty() || out.eq_ignore_ascii_case(LOCAL_HOST) {
+            "remote-host".to_owned()
+        } else {
+            out
+        }
+    }
+
+    /// Reconstructs a secret-free `mode = "thurmd"` [`RemoteConfig`] from a [`thurm_proto::SyncedHostRecord`].
+    ///
+    /// Always leaves `clipboard_read` at [`ClipboardRead::Ask`] and `wireguard` at `None`.
+    pub fn from_synced_record(record: &thurm_proto::SyncedHostRecord) -> Result<Self, String> {
+        thurm_proto::validate_synced_host_record(record)?;
+        validate_remote_name(&record.name)?;
+        if record.deleted {
+            return Err(format!("remote {:?} is deleted", record.name));
+        }
+        let ssh_target = record
+            .ssh_target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ssh_host = record
+            .ssh_host
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let ssh_user = record
+            .ssh_user
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(u) = ssh_user {
+            validate_remote_user(u)?;
+        }
+        let host = if let Some(target) = ssh_target {
+            if target.chars().any(|c| is_unsafe_unicode_scalar(c) || c.is_whitespace()) {
+                return Err("ssh_target contains invalid characters".into());
+            }
+            target.to_owned()
+        } else if let Some(h) = ssh_host {
+            if h.chars().any(|c| is_unsafe_unicode_scalar(c) || c.is_whitespace()) {
+                return Err("ssh_host contains invalid characters".into());
+            }
+            match (ssh_user, record.ssh_port) {
+                (Some(u), Some(port)) if port != 22 => {
+                    let hp = if h.contains(':') && !h.starts_with('[') {
+                        format!("[{h}]")
+                    } else {
+                        h.to_owned()
+                    };
+                    format!("ssh://{u}@{hp}:{port}")
+                }
+                (None, Some(port)) if port != 22 => {
+                    let hp = if h.contains(':') && !h.starts_with('[') {
+                        format!("[{h}]")
+                    } else {
+                        h.to_owned()
+                    };
+                    format!("ssh://{hp}:{port}")
+                }
+                (Some(u), _) => format!("{u}@{h}"),
+                (None, _) => h.to_owned(),
+            }
+        } else {
+            String::new()
+        };
+        let tailnet = record
+            .tailnet_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .or_else(|| {
+                record
+                    .plain_urls
+                    .first()
+                    .map(|s| s.trim().to_owned())
+                    .filter(|s| !s.is_empty())
+            });
+        if let Some(t) = &tailnet {
+            parse_remote_tailnet(t)?;
+        }
+        let remote = Self {
+            name: record.name.clone(),
+            host,
+            socket: record
+                .ssh_socket
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            enabled: record.enabled,
+            clipboard_read: ClipboardRead::Ask,
+            tailnet,
+            daemon_id: record
+                .daemon_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            forward_links: record.forward_links,
+            icon: record
+                .icon
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            wireguard: None,
+            mode: RemoteMode::Thurmd,
+            transport: None,
+            user: None,
+            identity_file: None,
+            host_keys: Vec::new(),
+            mosh_server: None,
+            mosh_ports: None,
+        };
+        remote.validate()?;
+        Ok(remote)
+    }
+
     /// Validates this `[[remote]]` entry's fields and cross-field invariants.
     pub fn validate(&self) -> Result<(), String> {
         validate_remote_name(&self.name)?;
@@ -366,7 +546,7 @@ pub fn validate_remote_name(name: &str) -> Result<(), String> {
             "remote name {name:?} may only contain letters, digits, '-' and '_'"
         ));
     }
-    if name == LOCAL_HOST {
+    if name.eq_ignore_ascii_case(LOCAL_HOST) {
         return Err(format!("{LOCAL_HOST:?} is reserved for this machine"));
     }
     Ok(())
@@ -1197,5 +1377,71 @@ mode = "direct"
         assert!(validate_remote_user("alice\u{202E}bob").is_err());
         assert!(validate_remote_user("alice\u{0600}bob").is_err());
         assert!(validate_remote_user("alice\u{200B}bob").is_err());
+    }
+
+    #[test]
+    fn synced_record_conversion_and_peer_matching() {
+        assert!(validate_remote_name("local").is_err());
+        assert!(validate_remote_name("LOCAL").is_err());
+        assert!(validate_remote_name("Local").is_err());
+
+        assert_eq!(RemoteConfig::suggest_name("My Mac Studio!"), "My-Mac-Studio");
+        assert_eq!(RemoteConfig::suggest_name("Local"), "remote-host");
+
+        let rec = thurm_proto::SyncedHostRecord {
+            id: "d-1".into(),
+            name: "studio".into(),
+            ssh_host: Some("studio.tail1234.ts.net".into()),
+            ssh_port: Some(2222),
+            ssh_user: Some("alice".into()),
+            ssh_target: None,
+            ssh_socket: Some("/run/thurm.sock".into()),
+            ssh_host_keys: vec!["SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU".into()],
+            tailnet_url: Some("wss://studio.tail1234.ts.net/v1/connect".into()),
+            plain_urls: vec!["ws://100.64.0.9:7297/v1/connect".into()],
+            daemon_id: Some("d-1".into()),
+            icon: Some("mac-studio".into()),
+            forward_links: true,
+            enabled: true,
+            rev: 1,
+            updated_at_ms: 100,
+            writer_id: "local".into(),
+            deleted: false,
+        };
+        let remote = RemoteConfig::from_synced_record(&rec).unwrap();
+        assert_eq!(remote.host, "ssh://alice@studio.tail1234.ts.net:2222");
+        assert_eq!(
+            remote.tailnet.as_deref(),
+            Some("wss://studio.tail1234.ts.net/v1/connect")
+        );
+        assert_eq!(remote.socket.as_deref(), Some("/run/thurm.sock"));
+        assert_eq!(remote.clipboard_read, ClipboardRead::Ask);
+        assert_eq!(remote.wireguard, None);
+
+        assert!(remote.matches_tailnet_peer(
+            "studio.tail1234.ts.net",
+            &["100.64.0.9".into()],
+            Some("d-1")
+        ));
+        assert!(remote.matches_tailnet_peer(
+            "studio.tail1234.ts.net",
+            &["100.64.0.9".into()],
+            None
+        ));
+        assert!(!remote.matches_tailnet_peer(
+            "other.tail1234.ts.net",
+            &["100.64.0.10".into()],
+            Some("d-2")
+        ));
+
+        // Invalid remote name (spaces) is rejected by from_synced_record.
+        let mut bad = rec.clone();
+        bad.name = "My Studio".into();
+        assert!(RemoteConfig::from_synced_record(&bad).is_err());
+
+        // Deleted tombstone cannot be adopted as an active remote.
+        let mut deleted = rec;
+        deleted.deleted = true;
+        assert!(RemoteConfig::from_synced_record(&deleted).is_err());
     }
 }

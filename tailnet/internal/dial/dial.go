@@ -25,6 +25,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -58,7 +59,19 @@ type Peer struct {
 	Online  bool         `json:"online"`
 }
 
-// FromStatus lists st's peers.
+var (
+	tailnetV4Prefix = netip.MustParsePrefix("100.64.0.0/10")
+	tailnetV6Prefix = netip.MustParsePrefix("fd7a:115c:a1e0::/48")
+)
+
+// IsTailnetIP reports whether ip (after unmapping IPv4-mapped IPv6) is a Tailscale CGNAT IPv4
+// (`100.64.0.0/10`) or Tailscale ULA IPv6 (`fd7a:115c:a1e0::/48`) address.
+func IsTailnetIP(ip netip.Addr) bool {
+	ip = ip.Unmap()
+	return ip.IsValid() && (tailnetV4Prefix.Contains(ip) || tailnetV6Prefix.Contains(ip))
+}
+
+// FromStatus lists st's active netmap peers (excluding st.Self and peers without tailnet IPs).
 func FromStatus(st *ipnstate.Status) []Peer {
 	if st == nil {
 		return nil
@@ -68,32 +81,70 @@ func FromStatus(st *ipnstate.Status) []Peer {
 		if p == nil {
 			continue
 		}
+		if st.Self != nil && (p == st.Self || (!p.PublicKey.IsZero() && p.PublicKey == st.Self.PublicKey) || (p.ID != "" && p.ID == st.Self.ID)) {
+			continue
+		}
+		addrs := make([]netip.Addr, 0, len(p.TailscaleIPs))
+		for _, a := range p.TailscaleIPs {
+			u := a.Unmap()
+			if IsTailnetIP(u) {
+				addrs = append(addrs, u)
+			}
+		}
+		if len(addrs) == 0 {
+			continue
+		}
 		peers = append(peers, Peer{
 			Name:    p.HostName,
 			DNSName: strings.TrimSuffix(p.DNSName, "."),
-			Addrs:   p.TailscaleIPs,
+			Addrs:   addrs,
 			Online:  p.Online,
 		})
 	}
+	sort.Slice(peers, func(i, j int) bool {
+		if peers[i].Online != peers[j].Online {
+			return peers[i].Online
+		}
+		if peers[i].DNSName != peers[j].DNSName {
+			return peers[i].DNSName < peers[j].DNSName
+		}
+		return peers[i].Name < peers[j].Name
+	})
 	return peers
 }
 
-// Resolve finds host among peers: a peer's MagicDNS name, its first label, its host name, or
-// one of its tailnet addresses.
+func (p Peer) hasTailnetAddr() bool {
+	for _, a := range p.Addrs {
+		if IsTailnetIP(a) {
+			return true
+		}
+	}
+	return false
+}
+
+// Resolve finds host among active netmap peers: a peer's MagicDNS name, its first label, its host
+// name, or one of its tailnet addresses. Rejects any non-tailnet IP or non-netmap host.
 func Resolve(peers []Peer, host string) (Peer, error) {
 	host = strings.TrimSuffix(strings.TrimSpace(host), ".")
 	if host == "" {
 		return Peer{}, errors.New("no host given")
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if !IsTailnetIP(ip) {
+			return Peer{}, fmt.Errorf("%s is not a tailnet address", host)
+		}
 		for _, p := range peers {
 			for _, a := range p.Addrs {
-				if a == ip.Unmap() {
+				if a.Unmap() == ip {
 					return p, nil
 				}
 			}
 		}
 		return Peer{}, fmt.Errorf("%s is not a peer's tailnet address", host)
+	}
+	if strings.ContainsAny(host, " \t\r\n@/:[]") {
+		return Peer{}, fmt.Errorf("invalid peer host %q", host)
 	}
 	// The full name first, then the first label, then the host name: a label is unique in
 	// the tailnet, a host name need not be.
@@ -101,14 +152,14 @@ func Resolve(peers []Peer, host string) (Peer, error) {
 		func(p Peer) bool { return strings.EqualFold(p.DNSName, host) },
 		func(p Peer) bool {
 			label, _, _ := strings.Cut(p.DNSName, ".")
-			return strings.EqualFold(label, host)
+			return label != "" && strings.EqualFold(label, host)
 		},
-		func(p Peer) bool { return strings.EqualFold(p.Name, host) },
+		func(p Peer) bool { return p.Name != "" && strings.EqualFold(p.Name, host) },
 	}
 	for _, match := range matchers {
 		var found []Peer
 		for _, p := range peers {
-			if match(p) {
+			if p.hasTailnetAddr() && match(p) {
 				found = append(found, p)
 			}
 		}
@@ -124,12 +175,19 @@ func Resolve(peers []Peer, host string) (Peer, error) {
 	return Peer{}, fmt.Errorf("no peer named %q on this tailnet", host)
 }
 
-// Addr is where to dial p: its IPv4 address when it has one.
+// Addr is where to dial p: its tailnet IPv4 address when it has one, else its tailnet IPv6.
 func (p Peer) Addr(port uint16) (string, error) {
+	if port == 0 {
+		return "", errors.New("port must be 1..=65535")
+	}
 	var pick netip.Addr
 	for _, a := range p.Addrs {
-		if !pick.IsValid() || (a.Is4() && !pick.Is4()) {
-			pick = a
+		u := a.Unmap()
+		if !IsTailnetIP(u) {
+			continue
+		}
+		if !pick.IsValid() || (u.Is4() && !pick.Is4()) {
+			pick = u
 		}
 	}
 	if !pick.IsValid() {
@@ -139,9 +197,10 @@ func (p Peer) Addr(port uint16) (string, error) {
 }
 
 type request struct {
-	Host  string `json:"host"`
-	Port  uint16 `json:"port"`
-	Peers bool   `json:"peers"`
+	Host   string `json:"host"`
+	Port   uint16 `json:"port"`
+	Peers  bool   `json:"peers"`
+	System bool   `json:"system,omitempty"`
 }
 
 type reply struct {
@@ -157,8 +216,10 @@ type reply struct {
 type Server struct {
 	// Path of the socket.
 	Path string
-	// Peers lists the netmap's peers, or ErrNodeOff.
+	// Peers lists the embedded node's netmap peers, or ErrNodeOff.
 	Peers func(ctx context.Context) ([]Peer, error)
+	// SystemPeers lists the system Tailscale's netmap peers when wired.
+	SystemPeers func(ctx context.Context) ([]Peer, error)
 	// Dial connects to addr ("ip:port") through the node.
 	Dial func(ctx context.Context, addr string) (net.Conn, error)
 	// PeerOK reports whether the process on the other end of c may use the socket.
@@ -241,6 +302,45 @@ func (s *Server) handle(c net.Conn) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), Timeout)
 	defer cancel()
+	if req.Peers {
+		listPeers := s.Peers
+		if req.System {
+			listPeers = s.SystemPeers
+		}
+		if listPeers == nil {
+			s.refuse(c, CodeNodeOff, ErrNodeOff)
+			return
+		}
+		peers, err := listPeers(ctx)
+		if err != nil {
+			code := CodeUnreachable
+			if errors.Is(err, ErrNodeOff) {
+				code = CodeNodeOff
+			} else if errors.Is(err, context.DeadlineExceeded) || ctx.Err() != nil {
+				code = CodeTimeout
+			}
+			s.refuse(c, code, err)
+			return
+		}
+		if peers == nil {
+			peers = []Peer{}
+		}
+		s.answer(c, reply{OK: true, Peers: peers})
+		c.Close()
+		return
+	}
+	if req.System {
+		s.refuse(c, CodeBadRequest, errors.New("system flag is only valid when listing peers"))
+		return
+	}
+	if req.Port == 0 {
+		s.refuse(c, CodeBadRequest, errors.New("no port given"))
+		return
+	}
+	if s.Peers == nil {
+		s.refuse(c, CodeNodeOff, ErrNodeOff)
+		return
+	}
 	peers, err := s.Peers(ctx)
 	if err != nil {
 		code := CodeUnreachable
@@ -248,15 +348,6 @@ func (s *Server) handle(c net.Conn) {
 			code = CodeNodeOff
 		}
 		s.refuse(c, code, err)
-		return
-	}
-	if req.Peers {
-		s.answer(c, reply{OK: true, Peers: peers})
-		c.Close()
-		return
-	}
-	if req.Port == 0 {
-		s.refuse(c, CodeBadRequest, errors.New("no port given"))
 		return
 	}
 	peer, err := Resolve(peers, req.Host)
