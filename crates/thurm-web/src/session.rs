@@ -900,7 +900,12 @@ impl Session {
         let Some(p) = self.panes.get_mut(&pane) else {
             return false;
         };
-        if p.term.is_copy_mode() {
+        if p.term.is_copy_mode()
+            || !p
+                .term
+                .mode()
+                .intersects(thurm_term::TermMode::KITTY_KEYBOARD_PROTOCOL)
+        {
             return false;
         }
         let bytes = p.term.key(&ev);
@@ -1370,12 +1375,45 @@ mod tests {
 
         attach(&mut s, 1, b"shell$ ");
         assert!(!s.key_if_encoded(1, "KeyC", "c", thurm_proto::mods::SUPER, KeyAction::Press));
+        assert!(!s.key_if_encoded(
+            1,
+            "ArrowLeft",
+            "ArrowLeft",
+            thurm_proto::mods::SUPER,
+            KeyAction::Press
+        ));
         assert!(sent(&mut s).is_empty());
+
+        assert!(matches!(
+            s.key(
+                1,
+                "ArrowLeft",
+                "ArrowLeft",
+                thurm_proto::mods::SUPER,
+                KeyAction::Press
+            ),
+            KeyResult::Sent
+        ));
+        match &sent(&mut s)[0].request {
+            Request::Input { pane: 1, data } => assert_eq!(data, b"\x1b[1;9D"),
+            other => panic!("{other:?}"),
+        }
 
         attach(&mut s, 2, b"\x1b[>5u");
         assert!(s.key_if_encoded(2, "KeyC", "c", thurm_proto::mods::SUPER, KeyAction::Press));
         match &sent(&mut s)[0].request {
             Request::Input { pane: 2, data } => assert_eq!(data, b"\x1b[99;9u"),
+            other => panic!("{other:?}"),
+        }
+        assert!(s.key_if_encoded(
+            2,
+            "ArrowLeft",
+            "ArrowLeft",
+            thurm_proto::mods::SUPER,
+            KeyAction::Press
+        ));
+        match &sent(&mut s)[0].request {
+            Request::Input { pane: 2, data } => assert_eq!(data, b"\x1b[1;9D"),
             other => panic!("{other:?}"),
         }
 

@@ -373,9 +373,6 @@ fn encode_with_key_encoder(
     lnm: bool,
     configure: impl FnOnce(ffi::KeyEncoder),
 ) -> Vec<u8> {
-    if flags == 0 && ev.mods & mods::SUPER != 0 {
-        return Vec::new();
-    }
     // libghostty-vt's keys stop at F25; the kitty protocol numbers F26-F35 on.
     if let Key::Named(NamedKey::F(n @ 26..=35)) = ev.key {
         return kitty_function_key(n, ev, flags);

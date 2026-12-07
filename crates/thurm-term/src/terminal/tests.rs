@@ -1964,7 +1964,7 @@ mod encoding {
         assert_eq!(kitty(&super_c, D), "\x1b[99;9u");
         assert_eq!(kitty(&super_c, D | ALTERNATES), "\x1b[99;9u");
         assert_eq!(kitty(&super_c, ALL | TEXT), "\x1b[99;9u");
-        assert_eq!(legacy(&named(NamedKey::Left, mods::SUPER)), b"");
+        assert_eq!(legacy(&named(NamedKey::Left, mods::SUPER)), b"\x1b[1;9D");
         assert_eq!(kitty(&named(NamedKey::Left, mods::SUPER), D), "\x1b[1;9D");
     }
 

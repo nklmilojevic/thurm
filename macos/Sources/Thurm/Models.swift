@@ -83,6 +83,7 @@ enum TermMode {
     static let altScreen: UInt32 = 1 << 12
     static let mouseDrag: UInt32 = 1 << 13
     static let mouseAny: UInt32 = (1 << 3) | (1 << 6) | (1 << 13)
+    static let kittyKeyboardProtocol: UInt32 = (1 << 18) | (1 << 19) | (1 << 20) | (1 << 21) | (1 << 22)
 }
 
 enum CursorShapeCode {

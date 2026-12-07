@@ -430,7 +430,8 @@ extension TerminalView {
     // MARK: Keyboard
 
     private func shouldForwardPerformableCopy(_ event: NSEvent) -> Bool {
-        guard !isOffline, !isDetached, !isInCopyMode, !hasNativeSelection() else { return false }
+        guard !isOffline, !isDetached, !isInCopyMode, !hasNativeSelection(),
+              (snapshotModes & TermMode.kittyKeyboardProtocol) != 0 else { return false }
         return MainMenu.matchesAction(
             #selector(copy(_:)),
             event: event,
