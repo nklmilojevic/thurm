@@ -62,6 +62,7 @@ type command struct {
 	Node     *nodeConfig `json:"node"`
 	Host     *hostConfig `json:"host"`
 	Hostname string      `json:"hostname"`
+	Shares   []string    `json:"shares"`
 }
 
 type reply struct {
@@ -167,6 +168,8 @@ func (h *helper) run(c command) {
 			h.hostname = c.Hostname
 			h.mu.Unlock()
 		}
+	case "shares":
+		h.node.SetShares(c.Shares)
 	case "status":
 	default:
 		err = fmt.Errorf("unknown command %q", c.Cmd)

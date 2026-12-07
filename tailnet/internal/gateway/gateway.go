@@ -13,6 +13,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"path"
 	"strings"
 	"sync"
 	"time"
@@ -25,6 +26,49 @@ import (
 
 // ConnectPath is thurm_proto::tailnet::CONNECT_PATH.
 const ConnectPath = "/v1/connect"
+
+const (
+	shareCookieName = "thurm_share"
+	shareIDLen      = 22
+)
+
+func validShareID(id string) bool {
+	if len(id) != shareIDLen {
+		return false
+	}
+	for i := 0; i < len(id); i++ {
+		b := id[i]
+		if !((b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b == '-') {
+			return false
+		}
+	}
+	return true
+}
+
+type noStoreWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func (w *noStoreWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.Header().Set("Cache-Control", "no-store")
+		w.wroteHeader = true
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *noStoreWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.Header().Set("Cache-Control", "no-store")
+		w.wroteHeader = true
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *noStoreWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
 
 // Identify tells who sent a request.
 type Identify func(r *http.Request) (admit.Caller, error)
@@ -50,6 +94,8 @@ type Gateway struct {
 	conns map[*websocket.Conn]*trackedConn
 	// servers tracks active HTTP servers by listener so Close / CloseListener tear down Keep-Alive connections.
 	servers map[net.Listener]*http.Server
+	// shares tracks active share IDs (22-char URL-safe base64) pushed by the daemon.
+	shares map[string]struct{}
 	// epoch counts CloseAll/Close calls: a caller admitted before one is not proxied after it.
 	epoch uint64
 	// browserEpoch counts browser teardown/disable transitions so mid-handshake browser upgrades fail track().
@@ -60,6 +106,7 @@ type Gateway struct {
 type trackedConn struct {
 	ws          *websocket.Conn
 	isBrowser   bool
+	shareID     string
 	cancel      context.CancelFunc
 	closeDaemon func()
 	closeOnce   sync.Once
@@ -119,6 +166,62 @@ func (g *Gateway) SetBrowser(origin string, web http.Handler) {
 	g.Origin, g.Web = origin, web
 }
 
+// ShareActive reports whether id is a syntactically valid, currently active share ID.
+func (g *Gateway) ShareActive(id string) bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.shareActiveLocked(id)
+}
+
+func (g *Gateway) shareActiveLocked(id string) bool {
+	if !validShareID(id) {
+		return false
+	}
+	_, ok := g.shares[id]
+	return ok
+}
+
+// SetShares replaces the active share ID set and closes WebSockets for any removed share IDs.
+func (g *Gateway) SetShares(ids []string) {
+	next := make(map[string]struct{}, len(ids))
+	for _, id := range ids {
+		if validShareID(id) {
+			next[id] = struct{}{}
+		}
+	}
+	g.mu.Lock()
+	var removed []string
+	for id := range g.shares {
+		if _, ok := next[id]; !ok {
+			removed = append(removed, id)
+		}
+	}
+	g.shares = next
+	g.mu.Unlock()
+	for _, id := range removed {
+		g.CloseShare(id, "share revoked")
+	}
+}
+
+// CloseShare closes every tracked WebSocket for shareID while leaving other connections untouched.
+func (g *Gateway) CloseShare(shareID, reason string) {
+	if shareID == "" {
+		return
+	}
+	g.mu.Lock()
+	var toClose []*trackedConn
+	for ws, tc := range g.conns {
+		if tc.shareID == shareID {
+			toClose = append(toClose, tc)
+			delete(g.conns, ws)
+		}
+	}
+	g.mu.Unlock()
+	for _, tc := range toClose {
+		tc.kick(reason)
+	}
+}
+
 // ServeHTTP answers /v1/connect, the browser client when Web is set, and 404 elsewhere so the
 // endpoint is easy to tell apart.
 func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -142,8 +245,57 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
-		if _, _, _, ok := g.authorize(w, r); !ok {
+		caller, _, _, polErr, ok := g.identifyCaller(w, r)
+		if !ok {
 			return
+		}
+		if shareID, isSharePath := strings.CutPrefix(r.URL.Path, "/s/"); isSharePath {
+			if !g.ShareActive(shareID) {
+				if polErr != nil {
+					g.logf("%s: refused %s (%s): inactive or invalid share %q", g.Via, caller.LoginName, caller.Node, shareID)
+					http.Error(w, "forbidden: invalid or expired share", http.StatusForbidden)
+					return
+				}
+				http.NotFound(w, r)
+				return
+			}
+			// The page's own origin decides where its WebSocket may connect: a page loaded as
+			// NAME., NAME:443 or in other letters goes to the canonical address first.
+			if u, err := url.Parse(origin); err == nil && origin != "" && r.Host != u.Host {
+				http.Redirect(w, r, origin+r.URL.RequestURI(), http.StatusPermanentRedirect)
+				return
+			}
+			r2 := r.Clone(r.Context())
+			u2 := *r.URL
+			u2.Path = "/"
+			u2.RawPath = ""
+			r2.URL = &u2
+			if r.Method == http.MethodGet || r.Method == http.MethodHead {
+				http.SetCookie(w, &http.Cookie{
+					Name:     shareCookieName,
+					Value:    shareID,
+					Path:     "/",
+					HttpOnly: true,
+					SameSite: http.SameSiteStrictMode,
+					Secure:   strings.HasPrefix(origin, "https://"),
+				})
+			}
+			web.ServeHTTP(&noStoreWriter{ResponseWriter: w}, r2)
+			return
+		}
+		if polErr != nil {
+			admitted := false
+			cleanPath := path.Clean("/" + r.URL.Path)
+			if strings.HasPrefix(cleanPath, "/assets/") {
+				if c, err := r.Cookie(shareCookieName); err == nil && g.ShareActive(c.Value) {
+					admitted = true
+				}
+			}
+			if !admitted {
+				g.logf("%s: refused %s (%s): %v", g.Via, caller.LoginName, caller.Node, polErr)
+				http.Error(w, polErr.Error(), http.StatusForbidden)
+				return
+			}
 		}
 		// The page's own origin decides where its WebSocket may connect: a page loaded as
 		// NAME., NAME:443 or in other letters goes to the canonical address first.
@@ -154,7 +306,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		web.ServeHTTP(w, r)
 		return
 	}
-	caller, isOwner, epoch, ok := g.authorize(w, r)
+	caller, pol, epoch, polErr, ok := g.identifyCaller(w, r)
 	if !ok {
 		return
 	}
@@ -168,6 +320,25 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "forbidden: this page may not connect", http.StatusForbidden)
 		return
 	}
+	q := r.URL.Query()
+	var shareID string
+	var isOwner bool
+	if q.Has("share_id") {
+		vals := q["share_id"]
+		if len(vals) != 1 || web == nil || !g.ShareActive(vals[0]) {
+			g.logf("%s: refused %s (%s): inactive or invalid share", g.Via, caller.LoginName, caller.Node)
+			http.Error(w, "forbidden: invalid or expired share", http.StatusForbidden)
+			return
+		}
+		shareID = vals[0]
+	} else {
+		if polErr != nil {
+			g.logf("%s: refused %s (%s): %v", g.Via, caller.LoginName, caller.Node, polErr)
+			http.Error(w, polErr.Error(), http.StatusForbidden)
+			return
+		}
+		isOwner = pol.IsOwner(caller)
+	}
 	daemon, err := g.Dial(r.Context())
 	if err != nil {
 		g.logf("%s: daemon unreachable: %v", g.Via, err)
@@ -176,6 +347,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	p := ingress.FromCaller(caller, g.Via)
 	p.IsOwner = isOwner
+	p.ShareID = shareID
 	if err := ingress.Write(daemon, p); err != nil {
 		daemon.Close()
 		http.Error(w, "the Thurm daemon is not reachable", http.StatusServiceUnavailable)
@@ -204,6 +376,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	tc := &trackedConn{
 		ws:          ws,
 		isBrowser:   isBrowser,
+		shareID:     shareID,
 		cancel:      cancel,
 		closeDaemon: closeDaemon,
 	}
@@ -246,22 +419,21 @@ func sameHost(host, origin string) bool {
 	return norm(host) == norm(u.Host)
 }
 
-// authorize identifies the caller and checks it against the policy, answering 403 when either
-// refuses (or 503 if the gateway is closed). It returns the caller, whether the same policy
-// snapshot verified the caller as the owner, the epoch the caller is admitted at, and ok.
-func (g *Gateway) authorize(w http.ResponseWriter, r *http.Request) (admit.Caller, bool, uint64, bool) {
+// identifyCaller identifies the caller and checks it against the policy without yet rejecting on
+// policy failure so share routes can decide whether an active share token admits the caller.
+func (g *Gateway) identifyCaller(w http.ResponseWriter, r *http.Request) (admit.Caller, admit.Policy, uint64, error, bool) {
 	g.mu.Lock()
 	closed := g.closed
 	g.mu.Unlock()
 	if closed {
 		http.Error(w, "tailscale serving is off", http.StatusServiceUnavailable)
-		return admit.Caller{}, false, 0, false
+		return admit.Caller{}, admit.Policy{}, 0, nil, false
 	}
 	caller, err := g.Identify(r)
 	if err != nil {
 		g.logf("%s: %s: not identified: %v", g.Via, r.RemoteAddr, err)
 		http.Error(w, "forbidden: the caller could not be identified", http.StatusForbidden)
-		return admit.Caller{}, false, 0, false
+		return admit.Caller{}, admit.Policy{}, 0, nil, false
 	}
 	g.mu.Lock()
 	closed = g.closed
@@ -269,10 +441,21 @@ func (g *Gateway) authorize(w http.ResponseWriter, r *http.Request) (admit.Calle
 	g.mu.Unlock()
 	if closed {
 		http.Error(w, "tailscale serving is off", http.StatusServiceUnavailable)
-		return admit.Caller{}, false, 0, false
+		return admit.Caller{}, admit.Policy{}, 0, nil, false
 	}
 	pol := g.Policy()
-	if err := pol.Check(caller); err != nil {
+	return caller, pol, epoch, pol.Check(caller), true
+}
+
+// authorize identifies the caller and checks it against the policy, answering 403 when either
+// refuses (or 503 if the gateway is closed). It returns the caller, whether the same policy
+// snapshot verified the caller as the owner, the epoch the caller is admitted at, and ok.
+func (g *Gateway) authorize(w http.ResponseWriter, r *http.Request) (admit.Caller, bool, uint64, bool) {
+	caller, pol, epoch, err, ok := g.identifyCaller(w, r)
+	if !ok {
+		return admit.Caller{}, false, 0, false
+	}
+	if err != nil {
 		g.logf("%s: refused %s (%s): %v", g.Via, caller.LoginName, caller.Node, err)
 		http.Error(w, err.Error(), http.StatusForbidden)
 		return admit.Caller{}, false, 0, false
@@ -330,14 +513,14 @@ func (g *Gateway) CloseListener(ln net.Listener) {
 	_ = ln.Close()
 }
 
-// CloseBrowsers increments browserEpoch and closes active browser WebSockets (non-empty
-// Origin) while leaving native app connections untouched.
+// CloseBrowsers increments browserEpoch and closes active browser and share WebSockets while
+// leaving native app connections untouched.
 func (g *Gateway) CloseBrowsers(reason string) {
 	g.mu.Lock()
 	g.browserEpoch++
 	var toClose []*trackedConn
 	for ws, tc := range g.conns {
-		if tc.isBrowser {
+		if tc.isBrowser || tc.shareID != "" {
 			toClose = append(toClose, tc)
 			delete(g.conns, ws)
 		}
@@ -357,6 +540,9 @@ func (g *Gateway) trackEntry(tc *trackedConn, epoch, browserEpoch uint64) bool {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if g.closed || epoch != g.epoch || (tc.isBrowser && (g.Web == nil || browserEpoch != g.browserEpoch)) {
+		return false
+	}
+	if tc.shareID != "" && (g.Web == nil || browserEpoch != g.browserEpoch || !g.shareActiveLocked(tc.shareID)) {
 		return false
 	}
 	if g.conns == nil {

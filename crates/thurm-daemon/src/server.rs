@@ -291,7 +291,7 @@ fn ended_mid_frame() -> std::io::Error {
 }
 
 enum StartFrame {
-    Ingress(thurm_proto::Principal, bool),
+    Ingress(thurm_proto::IngressPreamble, bool),
     Frame(Vec<u8>),
 }
 
@@ -302,8 +302,8 @@ fn read_start<R: Read>(r: &mut R) -> std::io::Result<StartFrame> {
     r.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len);
     if len == thurm_proto::tailnet::INGRESS_MAGIC {
-        let (principal, is_owner) = thurm_proto::tailnet::read_ingress_with_owner(r)?;
-        return Ok(StartFrame::Ingress(principal, is_owner));
+        let (preamble, is_owner) = thurm_proto::tailnet::read_ingress_with_share(r)?;
+        return Ok(StartFrame::Ingress(preamble, is_owner));
     }
     let frame = codec::read_payload(r, len as usize)?;
     Ok(StartFrame::Frame(frame))
@@ -413,7 +413,18 @@ fn handle_wg_client_with_timeouts(
     let _ = reader.get_ref().set_read_timeout(Some(timeouts.handshake));
     // Intentionally skips `read_start` / `INGRESS_MAGIC`: a WireGuard peer cannot inject a
     // spoofed ingress preamble and goes straight into length-prefixed frame decoding.
-    handle_connected_client(daemon, stream, reader, principal, None, None, false, handshake_deadline, timeouts);
+    handle_connected_client(
+        daemon,
+        stream,
+        reader,
+        principal,
+        None,
+        None,
+        None,
+        false,
+        handshake_deadline,
+        timeouts,
+    );
 }
 
 fn handle_client_with_timeouts_and_trust(
@@ -454,10 +465,10 @@ fn handle_client_with_timeouts_and_trust(
         .as_unix()
         .expect("unix client stream must be DaemonStream::Unix");
     let peer_pid = thurm_config::peer_pid(unix);
-    let (principal, first_frame, tailnet_owner) = match start {
-        StartFrame::Ingress(p, is_owner) => {
+    let (principal, share_id, first_frame, tailnet_owner) = match start {
+        StartFrame::Ingress(preamble, is_owner) => {
             let came_from_helper = peer_pid.is_some_and(|pid| daemon.tailnet.is_helper_pid(pid));
-            if p.kind == thurm_proto::PrincipalKind::Tailscale {
+            if preamble.principal.kind == thurm_proto::PrincipalKind::Tailscale {
                 let trusted_ingress = came_from_helper || allow_unverified_ingress;
                 if !trusted_ingress {
                     log::warn!(
@@ -468,10 +479,11 @@ fn handle_client_with_timeouts_and_trust(
                 }
             }
             // Only an authenticated `thurm-tailnet` helper process can vouch for `is_owner`.
-            // Unverified test harnesses or non-helper ingress fail closed to `false`.
-            (Some(p), None, came_from_helper && is_owner)
+            // Unverified test harnesses, non-helper ingress, and share sessions fail closed to `false`.
+            let owner = came_from_helper && is_owner && preamble.share_id.is_none();
+            (Some(preamble.principal), preamble.share_id, None, owner)
         }
-        StartFrame::Frame(frame) => (None, Some(frame), false),
+        StartFrame::Frame(frame) => (None, None, Some(frame), false),
     };
     let principal = principal.unwrap_or_else(|| {
         let uid = thurm_config::peer_uid(unix);
@@ -488,6 +500,7 @@ fn handle_client_with_timeouts_and_trust(
         principal,
         peer_pid,
         first_frame,
+        share_id,
         tailnet_owner,
         handshake_deadline,
         timeouts,
@@ -502,12 +515,19 @@ fn handle_connected_client(
     principal: thurm_proto::Principal,
     peer_pid: Option<u32>,
     first_frame: Option<Vec<u8>>,
+    expected_share_id: Option<String>,
     tailnet_owner: bool,
     handshake_deadline: Instant,
     timeouts: ClientTimeouts,
 ) {
     let (client, rx) = daemon.add_client();
-    client.tailnet_owner.store(tailnet_owner, Ordering::Release);
+    if let Some(share_id) = expected_share_id {
+        client.share_pending.store(true, Ordering::Release);
+        *client.expected_share_id.lock() = Some(share_id);
+        client.tailnet_owner.store(false, Ordering::Release);
+    } else {
+        client.tailnet_owner.store(tailnet_owner, Ordering::Release);
+    }
     match principal.kind {
         thurm_proto::PrincipalKind::Tailscale => log::info!(
             "client {} is {} over the tailnet ({})",
@@ -612,7 +632,7 @@ fn handle_connected_client(
     let mut hello_first = false;
     let mut opened = None;
     loop {
-        if first_frame.is_none() && !handshake_done {
+        if first_frame.is_none() && (!handshake_done || client.share_pending.load(Ordering::Acquire)) {
             let Some(remaining) = handshake_deadline
                 .checked_duration_since(Instant::now())
                 .filter(|d| !d.is_zero())
@@ -628,7 +648,7 @@ fn handle_connected_client(
             if client.mobile.load(Ordering::Relaxed) {
                 silence_limited = true;
                 let _ = reader.get_ref().set_read_timeout(Some(mobile_silence()));
-            } else if handshake_done && ping_seen {
+            } else if handshake_done && !client.share_pending.load(Ordering::Acquire) && ping_seen {
                 silence_limited = true;
                 let _ = reader
                     .get_ref()
@@ -646,6 +666,7 @@ fn handle_connected_client(
                 Ok(env) => {
                     requests += 1;
                     let is_hello = matches!(env.request, Request::Hello { .. });
+                    let is_auth_share = matches!(env.request, Request::AuthenticateShare { .. });
                     if matches!(env.request, Request::Ping) {
                         ping_seen = true;
                     }
@@ -655,6 +676,7 @@ fn handle_connected_client(
                     if let Request::StreamOpen { ticket } = &env.request
                         && requests == 2
                         && hello_first
+                        && !client.is_share_or_pending()
                     {
                         let principal = client.principal.lock().clone().unwrap_or_default();
                         match daemon.streams.claim(ticket, &principal) {
@@ -672,12 +694,26 @@ fn handle_connected_client(
                             }
                         }
                     }
+                    let was_auth = client.is_share_authenticated();
                     daemon.handle(&client, env.id, env.request);
+                    if is_auth_share
+                        && (!was_auth && !client.is_share_authenticated()
+                            || client.revoked.load(Ordering::Acquire))
+                    {
+                        break;
+                    }
                     if !handshake_done && is_hello {
                         handshake_done = true;
-                        if !silence_limited {
+                        if !silence_limited && !client.share_pending.load(Ordering::Acquire) {
                             let _ = reader.get_ref().set_read_timeout(None);
                         }
+                    }
+                    if is_auth_share
+                        && handshake_done
+                        && !silence_limited
+                        && !client.share_pending.load(Ordering::Acquire)
+                    {
+                        let _ = reader.get_ref().set_read_timeout(None);
                     }
                 }
                 // A request this daemon doesn't know (a newer client): answer it with an

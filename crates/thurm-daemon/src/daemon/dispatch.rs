@@ -116,6 +116,10 @@ impl Daemon {
                 | Request::NvimSplit { .. }
                 | Request::NvimOpen { .. }
                 | Request::ExportReplay { .. }
+                | Request::CreateShare { .. }
+                | Request::ListShares
+                | Request::RevokeShare { .. }
+                | Request::AnswerShareControl { .. }
         );
         if strictly_verified_local && !client.is_verified_local_peer() {
             return Err("not allowed over the tailnet".into());
@@ -205,6 +209,12 @@ impl Daemon {
 
     pub fn handle(self: &Arc<Self>, client: &Arc<Client>, id: u64, req: Request) {
         *self.last_activity.lock() = Instant::now();
+        if let Err(e) = self.authorize_share_request(client, &req) {
+            if id != 0 {
+                client.send(ServerMessage::Response { id, result: Err(e) });
+            }
+            return;
+        }
         if let Err(e) = self.require_local_peer(client, &req) {
             if id != 0 {
                 client.send(ServerMessage::Response { id, result: Err(e) });
@@ -511,6 +521,7 @@ impl Daemon {
         client: &Arc<Client>,
         req: Request,
     ) -> Result<Response, String> {
+        self.authorize_share_request(client, &req)?;
         self.require_local_peer(client, &req)?;
         match req {
             Request::AttachTerminal { pane, size } => self.attach_terminal(client, pane, size),
@@ -527,6 +538,63 @@ impl Daemon {
                     ));
                 }
                 let has = |cap: &str| capabilities.iter().any(|c| c == cap);
+                if client.is_share_or_pending() {
+                    client.sanitize_for_share();
+                    if has(thurm_proto::CAP_DEFLATE) {
+                        client.deflate.store(true, Ordering::Relaxed);
+                    }
+                    if has(thurm_proto::CAP_DEFLATE_V2) {
+                        client.deflate_v2.store(true, Ordering::Relaxed);
+                        client.deflate.store(true, Ordering::Relaxed);
+                    }
+                    if has(thurm_proto::CAP_DELTA_ATTACH) {
+                        client.delta_attach.store(true, Ordering::Relaxed);
+                    }
+                    if has(thurm_proto::CAP_AGENT_STREAM) {
+                        client.agent_stream.store(true, Ordering::Relaxed);
+                    }
+                    if has(thurm_proto::CAP_PENDING_PROMPT) {
+                        client.pending_prompt.store(true, Ordering::Relaxed);
+                    }
+                    if has(thurm_proto::CAP_AGENT_ACTIVITY) {
+                        client.agent_activity.store(true, Ordering::Relaxed);
+                    }
+                    if has(thurm_proto::CAP_PANE_TITLES) {
+                        client.pane_titles.store(true, Ordering::Relaxed);
+                    }
+                    if has(thurm_proto::CAP_SHARE) {
+                        client.share_cap.store(true, Ordering::Relaxed);
+                    }
+                    if has(thurm_proto::CAP_PRESENCE) {
+                        client.presence_cap.store(true, Ordering::Relaxed);
+                    }
+                    log::info!(
+                        "client {} hello (share): {name} (protocol {version})",
+                        client.id,
+                    );
+                    *client.name.lock() = name;
+                    return Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: std::process::id(),
+                        restored: self.restored.load(Ordering::Relaxed),
+                        build: thurm_proto::BUILD.to_owned(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .copied()
+                            .chain([
+                                thurm_proto::CAP_PENDING_PROMPT,
+                                thurm_proto::CAP_MOBILE_CLIPBOARD,
+                                thurm_proto::CAP_MOBILE_EXT_UI,
+                                thurm_proto::CAP_MOBILE_EXT_FORWARDS,
+                                thurm_proto::CAP_REMOTE_EXT_UI,
+                                thurm_proto::CAP_WIDGET_ACTIONS,
+                                thurm_proto::CAP_PANE_TITLES,
+                                thurm_proto::CAP_BROWSER,
+                            ])
+                            .map(str::to_owned)
+                            .collect(),
+                    });
+                }
                 client.ui.store(ui, Ordering::Relaxed);
                 // Capabilities belong to the client's build: a later Hello on the same connection
                 // (the Mac app asks again to read the daemon's version, without listing them)
@@ -613,6 +681,12 @@ impl Daemon {
                 }
                 if has(thurm_proto::CAP_NVIM_OPEN) {
                     client.nvim_open.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_SHARE) {
+                    client.share_cap.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_PRESENCE) {
+                    client.presence_cap.store(true, Ordering::Relaxed);
                 }
                 if has(thurm_proto::CAP_IDEMPOTENCY) {
                     client.set_supports_event_dropped(true);
@@ -870,6 +944,9 @@ impl Daemon {
                 ))
             }
             Request::ListPanes => {
+                if client.is_share_authenticated() {
+                    return Ok(self.filtered_list_panes_for_share(client));
+                }
                 if client.pane_titles.load(Ordering::Relaxed) {
                     let panes = self
                         .all_panes()
@@ -1165,6 +1242,7 @@ impl Daemon {
                     // Not shown here any more: its size goes to a client still showing it.
                     self.forget_size(st, client.id);
                 })?;
+                self.clear_presence_for_pane(pane, client.id);
                 Ok(Response::Ok)
             }
             Request::Selection { pane, op } => {
@@ -1201,34 +1279,52 @@ impl Daemon {
                 let layout = serde_json::from_str::<Layout>(&json)
                     .map_err(|e| format!("invalid layout: {e}"))?;
                 layout.validate_browsers()?;
-                {
+                let old_raw = {
                     let mut store = self.layout.lock();
-                    store.json = Some(json);
+                    let prev = store.json.clone();
+                    store.json = Some(json.clone());
                     store.rev = store.rev.saturating_add(1);
-                }
+                    prev
+                };
+                self.on_layout_committed(old_raw, &json);
                 self.broadcast_except(Event::LayoutChanged, false, client.id);
                 self.session_dirty.store(true, Ordering::Relaxed);
                 Ok(Response::Ok)
             }
-            Request::GetLayout => Ok(Response::Layout(self.sanitized_layout(&[]))),
+            Request::GetLayout => {
+                if client.is_share_authenticated() {
+                    Ok(Response::Layout(self.filtered_layout_for_share(client)))
+                } else {
+                    Ok(Response::Layout(self.sanitized_layout(&[])))
+                }
+            }
             Request::GetLayoutVersioned => {
-                let (json, rev) = self.sanitized_layout_versioned(&[]);
-                Ok(Response::LayoutVersioned { json, rev })
+                if client.is_share_authenticated() {
+                    let (json, rev) = self.filtered_layout_versioned_for_share(client);
+                    Ok(Response::LayoutVersioned { json, rev })
+                } else {
+                    let (json, rev) = self.sanitized_layout_versioned(&[]);
+                    Ok(Response::LayoutVersioned { json, rev })
+                }
             }
             Request::SetLayoutIfMatch { json, expected_rev } => {
                 let layout = serde_json::from_str::<Layout>(&json)
                     .map_err(|e| format!("invalid layout: {e}"))?;
                 layout.validate_browsers()?;
                 enum Outcome {
-                    Applied(u64),
+                    Applied { rev: u64, old_raw: Option<String> },
                     Conflict { rev: u64, raw: Option<String> },
                 }
                 let outcome = {
                     let mut store = self.layout.lock();
                     if store.rev == expected_rev {
-                        store.json = Some(json);
+                        let old_raw = store.json.clone();
+                        store.json = Some(json.clone());
                         store.rev = store.rev.saturating_add(1);
-                        Outcome::Applied(store.rev)
+                        Outcome::Applied {
+                            rev: store.rev,
+                            old_raw,
+                        }
                     } else {
                         Outcome::Conflict {
                             rev: store.rev,
@@ -1237,7 +1333,8 @@ impl Daemon {
                     }
                 };
                 match outcome {
-                    Outcome::Applied(rev) => {
+                    Outcome::Applied { rev, old_raw } => {
+                        self.on_layout_committed(old_raw, &json);
                         self.broadcast_except(Event::LayoutChanged, false, client.id);
                         self.session_dirty.store(true, Ordering::Relaxed);
                         Ok(Response::LayoutUpdate {
@@ -2767,6 +2864,25 @@ impl Daemon {
                     &secrets,
                 );
                 Ok(Response::ReplayCast(cast))
+            }
+            Request::CreateShare {
+                scope,
+                mode,
+                ttl_secs,
+                label,
+            } => self.create_share(client, scope, mode, ttl_secs, label),
+            Request::ListShares => self.list_shares(client),
+            Request::RevokeShare { share_id } => self.revoke_share(client, share_id),
+            Request::AuthenticateShare { share_id, secret } => {
+                self.authenticate_share(client, share_id, secret)
+            }
+            Request::RequestShareControl { reason } => self.request_share_control(client, reason),
+            Request::AnswerShareControl { request_id, allow } => {
+                self.answer_share_control(client, request_id, allow)
+            }
+            Request::ShareStatus => Ok(self.share_status(client)),
+            Request::UpdatePresence { pane, col, row } => {
+                self.update_presence(client, pane, col, row)
             }
         }
     }

@@ -241,6 +241,7 @@ struct Inner {
     build: Option<String>,
     generation: u64,
     failures: u32,
+    shares: Vec<String>,
 }
 
 pub struct Tailnet {
@@ -473,6 +474,7 @@ impl Tailnet {
             log::warn!("tailscale: failed to attach adopted helper {pid}: {e}");
             return;
         }
+        self.push_current_shares();
         // Its status before clients reconnect. A helper that fails to answer is replaced below
         // all the same: it said no build.
         if let Err(e) = self.request(serde_json::json!({"cmd": "status"})) {
@@ -563,11 +565,44 @@ impl Tailnet {
                 })
             })?;
         }
-        self.request(serde_json::json!({
+        let status = self.request(serde_json::json!({
             "cmd": "apply",
             "node": want.node,
             "host": want.host,
-        }))
+        }))?;
+        self.push_current_shares();
+        Ok(status)
+    }
+
+    pub fn sync_shares(&self, shares: Vec<String>) {
+        let mut inner = self.inner.lock();
+        if inner.shares == shares {
+            return;
+        }
+        inner.shares = shares;
+        self.write_shares_locked(&mut inner);
+    }
+
+    fn push_current_shares(&self) {
+        let mut inner = self.inner.lock();
+        self.write_shares_locked(&mut inner);
+    }
+
+    fn write_shares_locked(&self, inner: &mut Inner) {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let cmd = serde_json::json!({
+            "id": id,
+            "cmd": "shares",
+            "shares": inner.shares,
+        });
+        let Some(helper) = inner.helper.as_mut() else {
+            return;
+        };
+        let mut line = cmd.to_string();
+        line.push('\n');
+        if let Err(e) = helper.ctl.write_all(line.as_bytes()) {
+            log::debug!("tailscale: syncing shares to helper {}: {e}", helper.pid);
+        }
     }
 
     fn helper_path() -> Result<PathBuf, String> {
