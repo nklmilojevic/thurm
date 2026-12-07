@@ -1956,6 +1956,9 @@ mod tests {
                             pinned: false,
                             muted: false,
                             unread: false,
+                            floating_browsers: Vec::new(),
+                            focused_browser: None,
+                            zoomed_browser: None,
                         }],
                         workspace: 1,
                         ..Default::default()
@@ -1981,6 +1984,9 @@ mod tests {
                                 pinned: false,
                                 muted: false,
                                 unread: false,
+                                floating_browsers: Vec::new(),
+                                focused_browser: None,
+                                zoomed_browser: None,
                             }],
                             ..Default::default()
                         },

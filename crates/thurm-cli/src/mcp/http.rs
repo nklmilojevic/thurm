@@ -222,10 +222,8 @@ fn accept_loop(
 
                 if let Err(err) = spawn_res {
                     eprintln!("thurm mcp: failed to spawn HTTP worker thread: {err}");
-                    // ConnectionGuard drops here if moved or when thread never started; wait:
-                    // `guard` was moved into closure on spawn, and `spawn` returns Err without
-                    // calling closure, so `guard` drops inside `Err`! Wait: `TcpStream` was also
-                    // moved into closure so we can't send 503 after move, which is fine (socket closes).
+                    // Failed spawn drops the closure, releasing `ConnectionGuard` and closing the
+                    // socket without a response.
                 }
             }
             Err(e) if e.kind() == ErrorKind::WouldBlock => {
@@ -1333,6 +1331,9 @@ mod tests {
                     pinned: false,
                     muted: false,
                     unread: false,
+                    floating_browsers: Vec::new(),
+                    focused_browser: None,
+                    zoomed_browser: None,
                 }],
                 workspace: 1,
                 ..Default::default()

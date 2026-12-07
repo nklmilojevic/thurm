@@ -300,7 +300,7 @@ fn handle_initialize(
 
     let negotiated = match requested_version {
         Some(v) if SUPPORTED_PROTOCOL_VERSIONS.contains(&v) => v,
-        _ => DEFAULT_PROTOCOL_VERSION,
+        _ => SUPPORTED_PROTOCOL_VERSIONS[0],
     };
 
     session.initialized = true;
@@ -460,6 +460,9 @@ mod tests {
                     pinned: false,
                     muted: false,
                     unread: false,
+                    floating_browsers: Vec::new(),
+                    focused_browser: None,
+                    zoomed_browser: None,
                 }],
                 workspace: 1,
                 ..Default::default()
@@ -485,6 +488,9 @@ mod tests {
                         pinned: false,
                         muted: false,
                         unread: false,
+                        floating_browsers: Vec::new(),
+                        focused_browser: None,
+                        zoomed_browser: None,
                     }],
                     ..Default::default()
                 },
@@ -597,7 +603,7 @@ mod tests {
         .unwrap();
         assert_eq!(call_early["error"]["code"], SERVER_NOT_INITIALIZED);
 
-        // initialize negotiates supported version (2025-06-18) or defaults to 2025-03-26.
+        // initialize negotiates supported version or falls back to latest supported (2025-06-18).
         let init_old = handle_jsonrpc_message(
             r#"{"jsonrpc":"2.0","id":4,"method":"initialize","params":{"protocolVersion":"1999-01-01"}}"#,
             &mut session,
@@ -605,10 +611,19 @@ mod tests {
             &scope,
         )
         .unwrap();
-        assert_eq!(init_old["result"]["protocolVersion"], "2025-03-26");
+        assert_eq!(init_old["result"]["protocolVersion"], "2025-06-18");
         assert_eq!(init_old["result"]["serverInfo"]["name"], "thurm-mcp");
 
-        // Re-initialize with 2025-06-18 enables structuredContent.
+        // Negotiating 2025-03-26 omits structuredContent; re-initializing with 2025-06-18 enables it.
+        let init_prev = handle_jsonrpc_message(
+            r#"{"jsonrpc":"2.0","id":45,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+            &mut session,
+            &client,
+            &scope,
+        )
+        .unwrap();
+        assert_eq!(init_prev["result"]["protocolVersion"], "2025-03-26");
+
         let init_new = handle_jsonrpc_message(
             r#"{"jsonrpc":"2.0","id":5,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}"#,
             &mut session,
