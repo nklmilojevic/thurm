@@ -1958,6 +1958,11 @@ mod encoding {
             kitty(&ch('/', mods::CTRL | mods::SHIFT, ""), D),
             "\x1b[47;6u"
         );
+        let mut super_c = ch('c', mods::SUPER, "");
+        super_c.shifted = Some('C');
+        assert_eq!(legacy(&super_c), b"");
+        assert_eq!(kitty(&super_c, D), "\x1b[99;9u");
+        assert_eq!(kitty(&super_c, D | ALTERNATES), "\x1b[99;9u");
     }
 
     #[test]

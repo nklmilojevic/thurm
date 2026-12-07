@@ -166,6 +166,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     var fallbackTabSender: ((PaneKey, UInt8) -> Void)?
     var keySenderForTesting: ((PaneKey, UInt32, UInt32, UInt8, UInt8, String?) -> Void)?
     var plainInputSenderForTesting: ((PaneKey, String) -> Void)?
+    var hasSelectionForTesting: (() -> Bool)?
+    var mainMenuForTesting: (() -> NSMenu?)?
     var completionFocusOverrideForTesting: Bool?
     var copyModeEnterForTesting: ((PaneKey) -> CopyModeState?)?
     var copyModeExitForTesting: ((PaneKey) -> Bool)?

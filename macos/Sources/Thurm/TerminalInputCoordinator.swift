@@ -428,11 +428,28 @@ extension TerminalView {
 
     // MARK: Keyboard
 
+    private func shouldForwardPerformableCopy(_ event: NSEvent) -> Bool {
+        guard !isOffline, !isDetached, !isInCopyMode, !hasNativeSelection() else { return false }
+        return MainMenu.matchesAction(
+            #selector(copy(_:)),
+            event: event,
+            in: mainMenuForTesting?() ?? NSApp.mainMenu
+        )
+    }
+
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         guard event.type == .keyDown, window?.firstResponder === self else { return false }
         let flags = event.modifierFlags
-        // Command shortcuts belong to the menu.
-        if flags.contains(.command) { return false }
+        // Command shortcuts belong to the menu, except Copy when no native selection exists:
+        // AppKit consumes disabled menu key equivalents instead of passing them to keyDown,
+        // so forward here so Kitty-protocol TUIs (e.g. Codex) receive Super+c.
+        if flags.contains(.command) {
+            if shouldForwardPerformableCopy(event) {
+                keyDown(with: event)
+                return true
+            }
+            return false
+        }
         // Control combinations (Ctrl+Tab, Ctrl+Return, ...) would otherwise be eaten by AppKit.
         if flags.contains(.control) {
             keyDown(with: event)

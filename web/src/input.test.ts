@@ -487,32 +487,27 @@ test("Input forwards Cmd+C with SUPER when no terminal or DOM selection is activ
       return prevented;
     };
 
-    // 1. No terminal or DOM selection + Kitty protocol active (c.key returns true): forwards Super+c.
     expect(fireCmdC()).toBe(true);
     expect(keys).toEqual([{ pane: 7, code: "KeyC", key: "c", mods: 8, action: 0 }]);
     expect(activity).toBe(1);
 
-    // 2. Legacy shell (c.key returns false): does not preventDefault or count activity.
     keys.length = 0;
     keyReturn = false;
     expect(fireCmdC()).toBe(false);
     expect(keys).toEqual([{ pane: 7, code: "KeyC", key: "c", mods: 8, action: 0 }]);
     expect(activity).toBe(1);
 
-    // 3. Active browser DOM selection: leave Cmd+C to the browser.
     keys.length = 0;
     keyReturn = true;
     domSelection = "selected ui text";
     expect(fireCmdC()).toBe(false);
     expect(keys).toEqual([]);
 
-    // 4. Read-only mode: never forward key to PTY.
     domSelection = "";
     readOnly = true;
     expect(fireCmdC()).toBe(false);
     expect(keys).toEqual([]);
 
-    // 5. Active Thurm terminal selection: copies native selection instead of forwarding Super+c.
     readOnly = false;
     selectionText = "terminal text";
     expect(fireCmdC()).toBe(true);

@@ -218,6 +218,12 @@ export class Input {
       if (text) {
         e.preventDefault();
         void navigator.clipboard?.writeText(text).catch(() => document.execCommand("copy"));
+      } else if (isMac && t && !this.cb.readOnly?.() && !window.getSelection?.()?.toString()) {
+        const sent = this.conn.with((c) => c.key(t.pane, e.code, e.key, mods(e) | SUPER, e.repeat ? 1 : 0));
+        if (sent) {
+          e.preventDefault();
+          this.cb.onActivity();
+        }
       }
       return;
     }

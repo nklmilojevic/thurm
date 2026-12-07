@@ -495,8 +495,6 @@ final class MainMenuTests: XCTestCase {
             sentKeys.append((kind, code, mods, action, text))
         }
 
-        // Without a native terminal selection, Edit > Copy is disabled and Cmd+C forwards Super+c
-        // to the terminal (required by Codex and other TUIs relying on Ghostty 1.2+ performable Copy).
         XCTAssertFalse(view.validateMenuItem(copyItem))
 
         let cmdC = try XCTUnwrap(NSEvent.keyEvent(
@@ -519,7 +517,6 @@ final class MainMenuTests: XCTestCase {
         XCTAssertEqual(sentKeys.first?.action, KeyActionCode.press)
         XCTAssertNil(sentKeys.first?.text)
 
-        // CapsLock + Cmd+C still matches Copy and forwards Super+c when no native selection exists.
         sentKeys.removeAll()
         let capsCmdC = try XCTUnwrap(NSEvent.keyEvent(
             with: .keyDown,
@@ -538,10 +535,42 @@ final class MainMenuTests: XCTestCase {
         XCTAssertEqual(sentKeys.first?.code, UInt32(UnicodeScalar("c").value))
         XCTAssertEqual(sentKeys.first?.mods, KeyMods.superKey | KeyMods.capsLock)
 
-        // Rebinding Cmd+C to another action (e.g. new_tab) must NOT hijack Cmd+C in performKeyEquivalent.
         sentKeys.removeAll()
         _ = MainMenu.applyKeys(["cmd+c": "new_tab"], commands: [], in: main)
         XCTAssertFalse(view.performKeyEquivalent(with: cmdC))
         XCTAssertTrue(sentKeys.isEmpty)
+
+        _ = MainMenu.applyKeys([:], commands: [], in: main)
+        var hasSelection = true
+        view.hasSelectionForTesting = { hasSelection }
+        XCTAssertTrue(view.validateMenuItem(copyItem))
+        XCTAssertFalse(view.performKeyEquivalent(with: cmdC))
+        XCTAssertTrue(sentKeys.isEmpty)
+
+        hasSelection = false
+        view.copyModeEnterForTesting = { _ in CopyModeState(cursorRow: 0, cursorCol: 0, totalRows: 1) }
+        view.copyModeExitForTesting = { _ in true }
+        view.enterCopyMode(nil)
+        XCTAssertTrue(view.isInCopyMode)
+        XCTAssertFalse(view.performKeyEquivalent(with: cmdC))
+        XCTAssertTrue(sentKeys.isEmpty)
+        view.exitCopyModeSession()
+
+        let nonLatinCmdC = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: win.windowNumber,
+            context: nil,
+            characters: "с",
+            charactersIgnoringModifiers: "с",
+            isARepeat: false,
+            keyCode: 0x08
+        ))
+        XCTAssertFalse(view.performKeyEquivalent(with: nonLatinCmdC))
+        view.keyDown(with: nonLatinCmdC)
+        XCTAssertEqual(sentKeys.count, 1)
+        XCTAssertEqual(sentKeys.first?.mods, KeyMods.superKey)
     }
 }
