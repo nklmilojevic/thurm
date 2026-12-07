@@ -299,10 +299,25 @@ nvim_split_delegation = true
 # name on macOS. color and ink are optional.
 
 [ai]
-# Use the on-device Apple Intelligence model. Requires macOS 26 or later, Apple silicon,
-# and Apple Intelligence turned on in System Settings. Text never leaves the Mac.
-# The features below take effect only when enabled is true.
+# AI features for agent tab titles, waiting detection, notification summaries, and command
+# explanations. The features below take effect only when enabled is true.
 enabled = false
+# Backend provider: "apple" (on-device Apple Intelligence, macOS 26+), "ollama", "mlx", or
+# "openai_compatible".
+provider = "apple"
+# Base URL for HTTP providers (default: "http://127.0.0.1:11434" for ollama,
+# "http://127.0.0.1:8080" for mlx; required for openai_compatible).
+endpoint = ""
+# Model identifier for HTTP providers (e.g. "llama3.2", "gpt-4o-mini").
+model = ""
+# Optional inline API key for HTTP providers (prefer `api_key_env` instead; written 0600 when set).
+# api_key = ""
+# Environment variable holding the API key for HTTP providers (e.g. "OPENAI_API_KEY").
+api_key_env = ""
+# HTTP request timeout in seconds (1 to 120).
+timeout_secs = 30
+# Allow sending terminal and agent text to non-loopback endpoints (requires https://).
+allow_remote_send = false
 # Name agent tabs after the task when the agent does not provide a session title.
 titles = true
 # Detect agents waiting for an answer when no attention pattern matches.

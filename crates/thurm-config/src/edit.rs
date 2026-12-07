@@ -12,6 +12,12 @@ pub fn with_theme(text: &str, spec: &ThemeSpec) -> Result<String, String> {
     with_setting(text, "colors.theme", &format!("{:?}", spec.to_string()))
 }
 
+pub(crate) fn is_secret_key(key: &str) -> bool {
+    key == "ai.api_key"
+        || (key.starts_with("wireguard.")
+            && (key.ends_with(".private_key") || key.ends_with(".preshared_key")))
+}
+
 /// Returns `text` (a config file) with `key` ("section.name") set to `value`, a TOML value
 /// literal (`"sidebar"`, `240.0`, `true`), keeping comments and formatting. Fails if the
 /// result is not a valid config.
@@ -25,7 +31,14 @@ pub fn with_setting(text: &str, key: &str, value: &str) -> Result<String, String
             "expected a dotted key of 1 to 4 non-empty segments, got {key:?}"
         ));
     }
-    let value: toml_edit::Value = value.parse().map_err(|e| format!("{value:?}: {e}"))?;
+    let secret = is_secret_key(key);
+    let value: toml_edit::Value = value.parse().map_err(|e| {
+        if secret {
+            format!("{key}: invalid TOML value ({e})")
+        } else {
+            format!("{value:?}: {e}")
+        }
+    })?;
     let mut doc: toml_edit::DocumentMut = text
         .parse()
         .map_err(|e: toml_edit::TomlError| format_toml_error(text, e.message(), e.span()))?;
@@ -114,9 +127,20 @@ pub fn write_theme(spec: &ThemeSpec) -> Result<(), String> {
 }
 
 /// Persist one setting (see [`with_setting`]) in the config file, or in the settings overlay
-/// when the overlay already sets it (it would win over the file otherwise).
+/// when the overlay already sets it (it would win over the file otherwise) or when setting
+/// `ai.api_key` (written `0o600` via [`overlay::write`]).
 pub fn write_setting(key: &str, value: &str) -> Result<(), String> {
     let config = config_path();
+    if key == "ai.api_key" {
+        let parsed: toml_edit::Value = value
+            .parse()
+            .map_err(|e| format!("{key}: invalid TOML value ({e})"))?;
+        let literal = match parsed.as_str() {
+            Some(s) if s.trim().is_empty() => None,
+            _ => Some(value),
+        };
+        return overlay::write(&config, key, literal);
+    }
     if overlay_holds(&config, key) {
         return overlay::write(&config, key, Some(value));
     }
@@ -136,13 +160,24 @@ pub fn config_read_only(config: &Path) -> bool {
 }
 
 /// Rewrites the config file with `edit` applied to its text (created from the default if
-/// missing), atomically, serialized with `.settings.toml.lock`.
+/// missing), atomically, serialized with `.settings.toml.lock`. Enforces `0o600` private write
+/// (`replace_file_private`, refusing symlinks via `O_NOFOLLOW`) whenever inline secrets exist.
 pub fn edit_config(edit: impl FnOnce(&str) -> Result<String, String>) -> Result<(), String> {
     let path = ensure_default_config().map_err(|e| e.to_string())?;
     let _lock = overlay::lock_beside(&path)?;
     let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
-    let out = edit(&text)?;
-    replace_file(&path, out.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+    let mut out = edit(&text)?;
+    let has_secrets = overlay::has_inline_secrets(&out);
+    let res = if has_secrets {
+        replace_file_private(&path, out.as_bytes())
+    } else {
+        replace_file(&path, out.as_bytes())
+    }
+    .map_err(|e| format!("{}: {e}", path.display()));
+    if has_secrets {
+        crate::wireguard::zeroize_string(&mut out);
+    }
+    res
 }
 
 /// Replaces the contents of `path` atomically, keeping what the user set up around it: a
@@ -625,6 +660,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn write_theme_quotes_numeric_and_boolean_like_names() {
         struct ConfigDirGuard(Option<std::ffi::OsString>);
@@ -638,7 +675,6 @@ mod tests {
                 }
             }
         }
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _lock = ENV_LOCK.lock().unwrap();
         let dir = std::env::temp_dir().join(format!("thurm-write-theme-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -653,6 +689,69 @@ mod tests {
             write_theme(&spec).unwrap();
             let cfg = Config::load().unwrap();
             assert_eq!(cfg.colors.theme.as_deref(), Some(raw), "raw={raw}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_setting_and_edit_config_enforce_private_mode_for_ai_api_key() {
+        struct ConfigDirGuard(Option<std::ffi::OsString>);
+        impl Drop for ConfigDirGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.0 {
+                        Some(prev) => std::env::set_var("THURM_CONFIG_DIR", prev),
+                        None => std::env::remove_var("THURM_CONFIG_DIR"),
+                    }
+                }
+            }
+        }
+        let _lock = ENV_LOCK.lock().unwrap();
+        let dir = std::env::temp_dir().join(format!("thurm-write-ai-key-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let _guard = ConfigDirGuard(std::env::var_os("THURM_CONFIG_DIR"));
+        unsafe {
+            std::env::set_var("THURM_CONFIG_DIR", &dir);
+        }
+
+        let cfg_path = dir.join("config.toml");
+        std::fs::write(&cfg_path, DEFAULT_CONFIG_TOML).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        }
+
+        // Reject sentinel via write_setting.
+        assert!(write_setting("ai.api_key", "\"[REDACTED]\"").is_err());
+
+        // write_setting("ai.api_key", ...) writes settings.toml with 0600.
+        let secret = "sk-write-setting-1234567890abcdef";
+        write_setting("ai.api_key", &format!("\"{secret}\"")).unwrap();
+        let overlay_path = overlay::path_beside(&cfg_path);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&overlay_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert_eq!(
+            Config::load().unwrap().ai.api_key.as_ref().map(|s| s.expose().to_owned()),
+            Some(secret.to_owned())
+        );
+
+        // Clearing via empty string removes from overlay.
+        write_setting("ai.api_key", "\"\"").unwrap();
+        assert!(Config::load().unwrap().ai.api_key.is_none());
+
+        // edit_config with inline ai.api_key enforces 0600 on config.toml too.
+        edit_config(|text| with_setting(text, "ai.api_key", &format!("\"{secret}\""))).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&cfg_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

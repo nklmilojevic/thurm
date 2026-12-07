@@ -45,8 +45,9 @@ pub use keybindings::{
     normalize_key_sequence, parse_chord, parse_key_sequence,
 };
 pub use load::{
-    MAX_TRUSTED_URL_SCHEMES, is_blocked_url_scheme, normalize_trusted_url_schemes,
-    set_session_theme, validate_trusted_url_scheme,
+    AiEndpointInfo, MAX_TRUSTED_URL_SCHEMES, is_blocked_url_scheme, is_loopback_host,
+    normalize_trusted_url_schemes, set_session_theme, validate_ai_config, validate_ai_endpoint,
+    validate_trusted_url_scheme,
 };
 #[cfg(test)]
 use migrate::migrate_config;
@@ -81,13 +82,13 @@ pub use resume::{
     tokenize_flag_arg, validate_env_pattern,
 };
 pub use schema::{
-    AgentDefaultView, AgentsConfig, AiConfig, AnimationSpeed, AppIconVisibility, ColorConfig,
-    CommandConfig, ConfigError, CursorConfig, CursorShader, CursorStyle, CustomUrlSchemesMode,
-    EventHook, FontConfig, HookEvent, OptionAsAlt, Osc52Mode, PaddingExtend, PaneHeadersMode,
-    PluginsConfig, ProgramsConfig, PushConfig, QuickTerminalConfig, QuickTerminalPosition,
-    QuickTerminalScreen, QuitBehavior, SecurityConfig, SessionConfig, SshAgent, TabStyle,
-    TailscaleConfig, TerminalAnchor, TerminalConfig, ToolbarVisibility, UpdateChannel,
-    UpdatesConfig, WindowConfig, WindowMaterial,
+    AI_PROVIDERS, AgentDefaultView, AgentsConfig, AiConfig, AiProvider, AnimationSpeed,
+    AppIconVisibility, ColorConfig, CommandConfig, ConfigError, CursorConfig, CursorShader,
+    CursorStyle, CustomUrlSchemesMode, EventHook, FontConfig, HookEvent, OptionAsAlt, Osc52Mode,
+    PaddingExtend, PaneHeadersMode, PluginsConfig, ProgramsConfig, PushConfig,
+    QuickTerminalConfig, QuickTerminalPosition, QuickTerminalScreen, QuitBehavior, SecurityConfig,
+    SessionConfig, SshAgent, TabStyle, TailscaleConfig, TerminalAnchor, TerminalConfig,
+    ToolbarVisibility, UpdateChannel, UpdatesConfig, WindowConfig, WindowMaterial,
 };
 pub use socket::TAILNET_DIAL_SOCKET;
 #[cfg(unix)]
@@ -107,13 +108,13 @@ pub use themes::{
     parse_color, save_custom_theme, save_custom_theme_in, theme_list, validate_custom_theme_name,
 };
 pub use wireguard::{
-    RedactedSecret, WG_DEFAULT_KEEPALIVE_SECS, WG_DEFAULT_LISTEN_ADDR, WG_DEFAULT_LISTEN_PORT,
-    WG_DEFAULT_MTU, WG_MAX_ALLOWED_IPS, WG_MAX_CONF_BYTES, WG_MAX_INTERFACE_ADDRESSES,
-    WG_MAX_LISTEN_PEERS, WG_MAX_MTU, WG_MIN_MTU, WG_REDACTED_SENTINEL, WireGuardConfig,
-    WireGuardListenConfig, WireGuardListenPeerConfig, parse_wg_quick_conf,
-    remove_wireguard_profile, remove_wireguard_profile_force, upsert_wireguard_profile,
-    upsert_wireguard_profile_with_validator, validate_wireguard_listen, validate_wireguard_name,
-    validate_wireguard_profile,
+    REDACTED_SENTINEL, RedactedSecret, WG_DEFAULT_KEEPALIVE_SECS, WG_DEFAULT_LISTEN_ADDR,
+    WG_DEFAULT_LISTEN_PORT, WG_DEFAULT_MTU, WG_MAX_ALLOWED_IPS, WG_MAX_CONF_BYTES,
+    WG_MAX_INTERFACE_ADDRESSES, WG_MAX_LISTEN_PEERS, WG_MAX_MTU, WG_MIN_MTU,
+    WG_REDACTED_SENTINEL, WireGuardConfig, WireGuardListenConfig, WireGuardListenPeerConfig,
+    parse_wg_quick_conf, remove_wireguard_profile, remove_wireguard_profile_force,
+    upsert_wireguard_profile, upsert_wireguard_profile_with_validator, validate_wireguard_listen,
+    validate_wireguard_name, validate_wireguard_profile,
 };
 
 #[derive(Clone, Debug, Default, PartialEq)]

@@ -323,6 +323,19 @@ fn concealed_text_is_not_exported() {
     assert!(screen.starts_with("pw:            ok\nx\n"), "{screen:?}");
 }
 
+#[test]
+fn has_concealed_cells_detects_visible_sgr8_only() {
+    let mut t = term(30, 3);
+    assert!(!t.has_concealed_cells());
+    t.advance(b"\x1b[38;5;8mcolor8\x1b[m");
+    assert!(!t.has_concealed_cells());
+    t.advance(b"\x1b[8msecret\x1b[28m");
+    assert!(t.has_concealed_cells());
+    // Scroll concealed line off the visible screen into scrollback.
+    t.advance(b"\r\n1\r\n2\r\n3\r\n");
+    assert!(!t.has_concealed_cells());
+}
+
 /// Concealed text blanks as wide as its cells were laid out, whatever grapheme clustering
 /// is when copying.
 #[test]

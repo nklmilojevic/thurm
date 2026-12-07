@@ -396,49 +396,68 @@ pub fn write(config: &Path, key: &str, literal: Option<&str>) -> Result<(), Stri
     let _lock = lock_beside(config)?;
     let file = path_beside(config);
     let text = read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let is_secret = crate::edit::is_secret_key(key);
     let value = literal
         .map(|l| {
-            l.parse::<toml_edit::Value>()
-                .map_err(|e| format!("{l:?}: {e}"))
+            l.parse::<toml_edit::Value>().map_err(|e| {
+                if is_secret {
+                    format!("{key}: invalid TOML value ({e})")
+                } else {
+                    format!("{l:?}: {e}")
+                }
+            })
         })
         .transpose()?;
-    let out = edit(&text, key, value)?;
-    let base = read(config).map_err(|e| format!("{}: {e}", config.display()))?;
-    let warnings = merge(&base, &out)?.warnings;
-    let prefix = format!("settings.toml: {key} ");
-    if let Some(w) = warnings.iter().find(|w| w.starts_with(&prefix)) {
-        return Err(w.clone());
+    let mut out = edit(&text, key, value)?;
+    let has_secrets = has_inline_secrets(&out);
+    let result = (|| {
+        let base = read(config).map_err(|e| format!("{}: {e}", config.display()))?;
+        let warnings = merge(&base, &out)?.warnings;
+        let prefix = format!("settings.toml: {key} ");
+        if let Some(w) = warnings.iter().find(|w| w.starts_with(&prefix)) {
+            return Err(w.clone());
+        }
+        if let Some(dir) = file.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        }
+        write_file(&file, &out, has_secrets).map_err(|e| format!("{}: {e}", file.display()))
+    })();
+    if has_secrets {
+        crate::wireguard::zeroize_string(&mut out);
     }
-    if let Some(dir) = file.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    }
-    write_file(&file, &out, false).map_err(|e| format!("{}: {e}", file.display()))
+    result
 }
 
 /// Writes `contents` atomically to `path`, forcing `0o600` whenever `force_private` is true or
-/// `contents` contains inline WireGuard secrets (`private_key` / `preshared_key`).
+/// `contents` contains inline secrets (`[wireguard]` `private_key`/`preshared_key` or `[ai]`
+/// `api_key`).
 pub(crate) fn write_file(path: &Path, contents: &str, force_private: bool) -> io::Result<()> {
-    if force_private || has_inline_wireguard_secrets(contents) {
+    if force_private || has_inline_secrets(contents) {
         replace_file_private(path, contents.as_bytes())
     } else {
         replace_file(path, contents.as_bytes())
     }
 }
 
-fn has_inline_wireguard_secrets(text: &str) -> bool {
-    fn value_has_secrets(val: &Value) -> bool {
+pub(crate) fn has_inline_secrets(text: &str) -> bool {
+    fn value_has_wg_secrets(val: &Value) -> bool {
         match val {
             Value::Table(t) => t.iter().any(|(k, v)| {
-                matches!(k.as_str(), "private_key" | "preshared_key") || value_has_secrets(v)
+                matches!(k.as_str(), "private_key" | "preshared_key") || value_has_wg_secrets(v)
             }),
-            Value::Array(items) => items.iter().any(value_has_secrets),
+            Value::Array(items) => items.iter().any(value_has_wg_secrets),
             _ => false,
         }
     }
     let Ok(table) = toml::from_str::<Table>(text) else {
         return false;
     };
-    table.get("wireguard").is_some_and(value_has_secrets)
+    let has_wg = table.get("wireguard").is_some_and(value_has_wg_secrets);
+    let has_ai_key = table
+        .get("ai")
+        .and_then(Value::as_table)
+        .is_some_and(|t| t.contains_key("api_key"));
+    has_wg || has_ai_key
 }
 
 fn seed_missing_toml_edit_keys(dst: &mut dyn TableLike, src: &dyn TableLike) {
@@ -742,7 +761,7 @@ fn remove_wireguard_profile_impl(
         }
         remove_wireguard_entry(&mut overlay_doc, name);
         let mut new_overlay = overlay_doc.to_string();
-        let has_secrets = has_inline_wireguard_secrets(&new_overlay);
+        let has_secrets = has_inline_secrets(&new_overlay);
         let result = (|| {
             let remerged = merge(&base, &new_overlay)?;
             let (remerged_cfg, _) = Config::parse_with_warnings(&remerged.text)?;
@@ -818,9 +837,9 @@ fn remove_wireguard_profile_impl(
     } else {
         text.clone()
     };
-    let orig_base_has_secrets = has_inline_wireguard_secrets(&base);
-    let base_has_secrets = has_inline_wireguard_secrets(&new_base);
-    let overlay_has_secrets = has_inline_wireguard_secrets(&new_overlay);
+    let orig_base_has_secrets = has_inline_secrets(&base);
+    let base_has_secrets = has_inline_secrets(&new_base);
+    let overlay_has_secrets = has_inline_secrets(&new_overlay);
 
     let result = (|| {
         if write_base {

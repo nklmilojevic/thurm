@@ -2350,3 +2350,221 @@ fn nvim_split_delegation_and_thurm_nvim_program_def() {
     assert_eq!(plain_nvim.id, "neovim");
     assert_eq!(plain_nvim.icon, "neovim");
 }
+
+#[test]
+fn ai_providers_ssrf_and_secret_redaction() {
+    let def = Config::default().ai;
+    assert!(!def.enabled);
+    assert_eq!(def.provider, AiProvider::Apple);
+    assert_eq!(def.timeout_secs, 30);
+    assert!(!def.allow_remote_send);
+    assert!(def.api_key.is_none());
+
+    for (raw, expected) in [
+        ("apple", AiProvider::Apple),
+        ("ollama", AiProvider::Ollama),
+        ("mlx", AiProvider::Mlx),
+        ("openai_compatible", AiProvider::OpenaiCompatible),
+    ] {
+        let cfg = Config::parse(&format!("[ai]\nprovider = \"{raw}\"\n")).unwrap();
+        assert_eq!(cfg.ai.provider, expected);
+    }
+    assert!(Config::parse("[ai]\nprovider = \"bedrock\"\n").is_err());
+
+    // Loopback normalization and allowed endpoints.
+    for lb in [
+        "localhost",
+        "LOCALHOST.",
+        "api.localhost",
+        "127.0.0.1",
+        "127.1.2.3",
+        "[::1]",
+        "::1",
+        "[::ffff:127.0.0.1]",
+    ] {
+        assert!(is_loopback_host(lb), "expected loopback for {lb}");
+    }
+    for non_lb in [
+        "",
+        ".localhost",
+        "localhost.example.com",
+        "10.0.0.1",
+        "192.168.1.1",
+        "api.openai.com",
+    ] {
+        assert!(!is_loopback_host(non_lb), "unexpected loopback for {non_lb}");
+    }
+
+    for ok in [
+        "http://127.0.0.1:11434",
+        "http://localhost:8080/v1",
+        "http://ollama.localhost:11434",
+        "http://[::1]:8080",
+        "http://[::ffff:127.0.0.1]:11434",
+        "https://api.openai.com/v1",
+        "https://10.0.0.5:8443/v1/chat/completions",
+    ] {
+        assert!(validate_ai_endpoint(ok).is_ok(), "expected ok for {ok}");
+        let cfg = Config::parse(&format!("[ai]\nendpoint = \"{ok}\"\n")).unwrap();
+        assert_eq!(cfg.ai.endpoint, ok);
+    }
+
+    // Reject non-loopback http://, userinfo, query/fragment, link-local/unspecified/multicast,
+    // IPv4-mapped IPv6 link-local/unspecified, non-canonical IPv4, bad ports, and control chars.
+    for bad in [
+        "",
+        "ftp://127.0.0.1:11434",
+        "http://api.openai.com/v1",
+        "http://localhost.example.com/v1",
+        "https://user:pass@api.openai.com/v1",
+        "https://api.openai.com/v1?foo=bar",
+        "https://api.openai.com/v1#frag",
+        "https://0.0.0.0:8080",
+        "https://[::]:8080",
+        "https://169.254.169.254/latest",
+        "https://[fe80::1]:8080",
+        "https://[::ffff:169.254.169.254]:443",
+        "https://[::ffff:0.0.0.0]:443",
+        "https://255.255.255.255:443",
+        "https://224.0.0.1:443",
+        "http://0177.0.0.1:11434",
+        "http://2130706433:11434",
+        "http://127.0.0.1:0",
+        "http://127.0.0.1:70000",
+        "http://127.0.0.1:11434/a\\b",
+        "http://127.0.0.1:11434\n",
+    ] {
+        assert!(
+            validate_ai_endpoint(bad).is_err(),
+            "expected error for endpoint {bad:?}"
+        );
+    }
+
+    // Timeout bounds, api_key_env, and api_key sentinel/control validation.
+    for bad_cfg in [
+        "[ai]\ntimeout_secs = 0\n",
+        "[ai]\ntimeout_secs = 121\n",
+        "[ai]\napi_key_env = \"1BAD\"\n",
+        "[ai]\napi_key_env = \"BAD-VAR\"\n",
+        "[ai]\napi_key_env = \" \"\n",
+        "[ai]\napi_key = \"\"\n",
+        "[ai]\napi_key = \"   \"\n",
+        "[ai]\napi_key = \"[REDACTED]\"\n",
+        "[ai]\napi_key = \"secret\\nline\"\n",
+        "[ai]\nmodel = \"bad\\u0000model\"\n",
+        "[ai]\nendpoint = \"http://remote.example.com/v1\"\n",
+    ] {
+        assert!(
+            Config::parse(bad_cfg).is_err(),
+            "expected parse error for:\n{bad_cfg}"
+        );
+    }
+
+    let secret = "sk-test-secret-value-9999999999";
+    let cfg = Config::parse(&format!(
+        "[ai]\nenabled = true\nprovider = \"openai_compatible\"\n\
+         endpoint = \"https://api.example.com/v1\"\nmodel = \"gpt-4o-mini\"\n\
+         api_key = \"{secret}\"\napi_key_env = \"OPENAI_API_KEY\"\n\
+         timeout_secs = 45\nallow_remote_send = true\n"
+    ))
+    .unwrap();
+    assert_eq!(cfg.ai.api_key.as_ref().map(RedactedSecret::expose), Some(secret));
+    assert!(!format!("{cfg:?}").contains(secret));
+    assert!(!cfg.ui_json(true).contains(secret));
+    assert_eq!(
+        settings::value_of(&cfg, "ai.api_key").unwrap(),
+        serde_json::json!("[REDACTED]")
+    );
+    assert!(
+        settings::value_of(&Config::default(), "ai.api_key")
+            .unwrap()
+            .is_null()
+    );
+
+    // Overlay + settings view_at + 0600 permissions + symlink refusal + TOML error masking.
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!("thurm-ai-settings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = Cleanup(dir.clone());
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(&cfg_path, DEFAULT_CONFIG_TOML).unwrap();
+
+    // Reject [REDACTED] sentinel in set_at.
+    assert!(
+        settings::set_at(&cfg_path, "ai.api_key", &serde_json::json!("[REDACTED]")).is_err()
+    );
+
+    // Setting api_key writes settings.toml with 0600 permissions and redacts view_at.
+    settings::set_at(&cfg_path, "ai.api_key", &serde_json::json!(secret)).unwrap();
+    let overlay_path = overlay::path_beside(&cfg_path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&overlay_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+    let view_json = settings::view_at(&cfg_path);
+    assert!(!view_json.to_string().contains(secret));
+    let api_key_item = view_json["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["key"] == "ai.api_key")
+        .unwrap();
+    assert_eq!(api_key_item["value"], "[REDACTED]");
+    assert_eq!(api_key_item["source"], "overlay");
+
+    // Empty string clears api_key from overlay rather than storing "".
+    settings::set_at(&cfg_path, "ai.api_key", &serde_json::json!("")).unwrap();
+    let (reloaded, _) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(reloaded.ai.api_key.is_none());
+
+    // Invalid config in config.toml containing ai.api_key must still redact file_value and errors.
+    let bad_toml = format!("[ai]\napi_key = \"{secret}\"\ntimeout_secs = 999\n");
+    let err = Config::parse(&bad_toml).unwrap_err();
+    assert!(!err.contains(secret), "parse error leaked secret: {err}");
+    std::fs::write(&cfg_path, &bad_toml).unwrap();
+    let view_err = settings::view_at(&cfg_path);
+    assert!(view_err["error"].is_string());
+    assert!(!view_err.to_string().contains(secret));
+    let err_item = view_err["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["key"] == "ai.api_key")
+        .unwrap();
+    assert_eq!(err_item["file_value"], "[REDACTED]");
+
+    // TOML syntax error near api_key must not echo secret in error message.
+    let syntax_err = Config::parse(&format!("[ai]\napi_key = \"{secret}\"\nbroken = [1,\n"))
+        .unwrap_err();
+    assert!(!syntax_err.contains(secret));
+
+    // edit_config writes 0600 and refuses symlinked config.toml when inline ai.api_key exists.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let real_cfg = dir.join("real-config.toml");
+        std::fs::write(&real_cfg, "[ai]\n").unwrap();
+        let sym_cfg = dir.join("sym-config.toml");
+        std::os::unix::fs::symlink(&real_cfg, &sym_cfg).unwrap();
+        let out_with_secret = format!("[ai]\napi_key = \"{secret}\"\n");
+        assert!(replace_file_private(&sym_cfg, out_with_secret.as_bytes()).is_err());
+
+        let priv_cfg = dir.join("priv-config.toml");
+        std::fs::write(&priv_cfg, "[ai]\n").unwrap();
+        std::fs::set_permissions(&priv_cfg, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let _ = std::fs::remove_file(&overlay_path);
+        // Simulate edit_config via replace_file_private when overlay::has_inline_secrets is true.
+        assert!(overlay::has_inline_secrets(&out_with_secret));
+        replace_file_private(&priv_cfg, out_with_secret.as_bytes()).unwrap();
+        let mode = std::fs::metadata(&priv_cfg).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+}

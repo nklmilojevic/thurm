@@ -5148,6 +5148,17 @@ impl Terminal {
             .join("\n")
     }
 
+    /// Returns `true` when any cell on the visible screen has SGR 8 (`A_HIDDEN`) set.
+    pub fn has_concealed_cells(&self) -> bool {
+        for line in 0..self.rows as i32 {
+            let row = self.read_row(line);
+            if row.cells.iter().any(|c| c.pen.attrs & A_HIDDEN != 0) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Write text directly into the terminal as if the program printed it.
     pub fn print(&mut self, text: &str) {
         self.note_vt_bytes(text.as_bytes());
