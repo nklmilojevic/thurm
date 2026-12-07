@@ -49,12 +49,17 @@ enum PhonePairing {
         var tailnet: String?
         /// Its plain tailnet endpoints (`ws://…/v1/connect`), for a tailnet without HTTPS.
         var plain: [String] = []
+        /// Daemon identity (`daemon_id`) from `pairing_hosts` when known.
+        var daemonId: String? = nil
+        /// Host-book P-256 signing public key (`sync_key`) from `pairing_hosts` when known.
+        var syncKey: String? = nil
         /// Checked in the sheet.
         var included: Bool
         var id: String { name }
 
         init(name: String, address: String, port: Int = 22, user: String, hostKeys: [String],
-             socket: String? = nil, proxy: String? = nil, error: String? = nil, tailnet: String? = nil) {
+             socket: String? = nil, proxy: String? = nil, error: String? = nil, tailnet: String? = nil,
+             daemonId: String? = nil, syncKey: String? = nil) {
             self.name = name
             self.address = address
             self.port = port
@@ -64,6 +69,8 @@ enum PhonePairing {
             self.proxy = proxy
             self.error = error
             self.tailnet = tailnet
+            self.daemonId = daemonId
+            self.syncKey = syncKey
             included = (error == nil && !hostKeys.isEmpty) || !(tailnet ?? "").isEmpty
         }
 
@@ -85,10 +92,12 @@ enum PhonePairing {
 
         init?(json: Any?) {
             guard let d = json as? [String: Any], let name = jsonString(d["name"]) else { return nil }
+            let daemonId = jsonString(d["daemon_id"]).flatMap { $0.isEmpty ? nil : $0 }
+            let syncKey = jsonString(d["sync_key"]).flatMap { $0.isEmpty ? nil : $0 }
             self.init(name: name, address: jsonString(d["host"]) ?? "", port: jsonInt(d["port"]) ?? 22,
                       user: jsonString(d["user"]) ?? "", hostKeys: d["host_keys"] as? [String] ?? [],
                       socket: jsonString(d["socket"]), proxy: jsonString(d["proxy"]),
-                      error: jsonString(d["error"]))
+                      error: jsonString(d["error"]), daemonId: daemonId, syncKey: syncKey)
         }
 
         /// The phone can use ssh to it: host keys, and an address to connect to.
@@ -108,6 +117,7 @@ enum PhonePairing {
             if let socket { d["socket"] = socket }
             if let tailnet, !tailnet.isEmpty { d["tailnet"] = ["url": tailnet] }
             if !plain.isEmpty { d["tailnet_plain"] = plain }
+            if let daemonId, !daemonId.isEmpty { d["daemon_id"] = daemonId }
             return d
         }
     }
@@ -167,7 +177,7 @@ enum PhonePairing {
     /// apps read only the ssh fields.
     static func payload(name: String, host: String, port: Int, user: String, hostKeys: [String],
                         relay: String?, code: String?, remotes: [RemoteHost] = [], tailnet: String? = nil,
-                        plain: [String] = []) -> String {
+                        plain: [String] = [], syncKey: String? = nil, daemonID: String? = nil) -> String {
         let trimmedHost = host.trimmingCharacters(in: .whitespaces)
         let validPort = (1...65535).contains(port)
         let validSSH = !trimmedHost.isEmpty && validPort
@@ -178,6 +188,12 @@ enum PhonePairing {
         if !plain.isEmpty { d["tailnet_plain"] = plain }
         if let relay, !relay.isEmpty { d["relay"] = relay }
         if let code, !code.isEmpty { d["code"] = code }
+        if let syncKey = syncKey?.trimmingCharacters(in: .whitespacesAndNewlines), !syncKey.isEmpty {
+            d["sync_key"] = syncKey
+        }
+        if let daemonID = daemonID?.trimmingCharacters(in: .whitespacesAndNewlines), !daemonID.isEmpty {
+            d["daemon_id"] = daemonID
+        }
         let remotes = inCode(remotes)
         if !remotes.isEmpty { d["remotes"] = remotes.map(\.payload) }
         let json = (try? JSONSerialization.data(withJSONObject: d, options: [.sortedKeys])) ?? Data()
@@ -204,22 +220,47 @@ enum PhonePairing {
     /// A device key line from the iOS app, checked: only its P-256 keys with Thurm's comment, on
     /// one line (a line break would add a second, unrestricted key to authorized_keys).
     static func validDeviceKey(_ text: String) -> (key: String, device: String)? {
+        parseDeviceKey(text).map { ($0.key, $0.device) }
+    }
+
+    /// Parses an OpenSSH `ecdsa-sha2-nistp256 AAAA... thurm-ios:<device>` line and extracts its
+    /// normalized 65-byte uncompressed SEC1 P-256 public key (`sec1Base64`) for host-book sync.
+    static func parseDeviceKey(_ text: String) -> (key: String, device: String, sec1Base64: String)? {
         let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !line.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
             return nil
         }
         let parts = line.split(separator: " ")
         guard parts.count == 3, parts[0] == "ecdsa-sha2-nistp256",
-              let blob = Data(base64Encoded: String(parts[1])), isP256PublicKey(blob),
+              let blob = Data(base64Encoded: String(parts[1])),
+              let point = p256PointData(fromSSHBlob: blob),
               parts[2].hasPrefix(commentPrefix), parts[2].count > commentPrefix.count
         else { return nil }
         let device = String(parts[2].dropFirst(commentPrefix.count))
         guard isValidDeviceName(device) else { return nil }
-        return ("\(parts[0]) \(parts[1])", device)
+        return ("\(parts[0]) \(parts[1])", device, point.base64EncodedString())
+    }
+
+    /// Validates and normalizes a 65-byte uncompressed SEC1 P-256 public key (`0x04 || X || Y`) in standard base64.
+    static func normalizeSec1PublicKeyBase64(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              trimmed.utf8.count <= 128,
+              !trimmed.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) }),
+              let data = Data(base64Encoded: trimmed),
+              data.count == 65,
+              data.first == 0x04,
+              let key = try? P256.Signing.PublicKey(x963Representation: data)
+        else { return nil }
+        return key.x963Representation.base64EncodedString()
     }
 
     /// An ssh `ecdsa-sha2-nistp256` public key blob: the algorithm, the curve and a point on it.
     static func isP256PublicKey(_ blob: Data) -> Bool {
+        p256PointData(fromSSHBlob: blob) != nil
+    }
+
+    private static func p256PointData(fromSSHBlob blob: Data) -> Data? {
         var rest = blob[...]
         func string() -> Data? {
             guard rest.count >= 4 else { return nil }
@@ -230,9 +271,10 @@ enum PhonePairing {
             return Data(rest.prefix(length))
         }
         guard string() == Data("ecdsa-sha2-nistp256".utf8), string() == Data("nistp256".utf8),
-              let point = string(), rest.isEmpty
-        else { return false }
-        return (try? P256.Signing.PublicKey(x963Representation: point)) != nil
+              let point = string(), rest.isEmpty,
+              let key = try? P256.Signing.PublicKey(x963Representation: point)
+        else { return nil }
+        return key.x963Representation
     }
 
     static var authorizedKeys: URL {
@@ -719,6 +761,63 @@ enum PhonePairing {
         }
     }
 
+    /// Registers a phone's P-256 public key as a `TrustedWriter` on the local daemon via
+    /// `Request::HostBookTrustWriter` (`thurm_request_async`), failing closed when disconnected
+    /// or when the daemon lacks the `host-book-sync` capability.
+    @MainActor
+    static func requestTrustHostBookWriter(
+        label: String,
+        sec1Base64: String,
+        addedAtMs: UInt64? = nil,
+        on host: HostId = localHost,
+        timeout: TimeInterval = 15,
+        isConnected: (HostId) -> Bool = { Core.shared.isConnected($0) },
+        hasCapability: (HostId, String) -> Bool = { Core.shared.hasCapability($0, $1) },
+        sendRequest: @escaping (_ object: Any, _ host: HostId, _ timeout: TimeInterval, _ done: @escaping @MainActor @Sendable (Any?) -> Void) -> Void = { obj, host, timeout, done in
+            Core.shared.requestAsync(object: obj, host: host, timeout: timeout, completion: done)
+        },
+        done: @escaping @MainActor @Sendable (CleanupResult) -> Void
+    ) {
+        let trimmedLabel = label.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard isValidDeviceName(trimmedLabel) else {
+            done(.failure("invalid device name"))
+            return
+        }
+        guard let normalizedPubkey = normalizeSec1PublicKeyBase64(sec1Base64) else {
+            done(.failure("invalid P-256 device public key"))
+            return
+        }
+        guard isConnected(host) else {
+            let why = host == localHost
+                ? "this Mac's Thurm daemon is not connected"
+                : "\(host) is not connected"
+            done(.failure(why))
+            return
+        }
+        guard hasCapability(host, "host-book-sync") else {
+            done(.failure("this daemon does not support host-book sync"))
+            return
+        }
+        let timestampMs = addedAtMs ?? UInt64(max(0, Date().timeIntervalSince1970 * 1000))
+        let payload: [String: Any] = [
+            "HostBookTrustWriter": [
+                "writer": [
+                    "label": trimmedLabel,
+                    "pubkey": normalizedPubkey,
+                    "added_at_ms": NSNumber(value: timestampMs),
+                ],
+            ],
+        ]
+        sendRequest(payload, host, timeout) { resp in
+            if (resp as? String) == "Ok" {
+                done(.success)
+            } else {
+                let why = ((resp as? [String: Any])?["error"] as? String) ?? "the daemon did not answer"
+                done(.failure(why))
+            }
+        }
+    }
+
     static func devices(in file: URL = authorizedKeys) -> [Device] {
         guard let target = try? resolveAuthorizedKeysTarget(file, forWriting: false),
               let data = try? readRegularFileData(target),
@@ -1022,10 +1121,22 @@ struct PairPhoneSheet: View {
     @State private var remoteDevices: [String: [String]] = [:]
     /// What adding the device key did on each remote host.
     @State private var keyResults: [String: KeyResult] = [:]
+    /// Local daemon's host-book P-256 signing public key (`sync_key`) & `daemon_id` (`book_id`).
+    @State private var localSyncKey: String?
+    @State private var localDaemonID: String?
+    @State private var trustForHostBookSync = true
+    @State private var trustingWriter = false
+    @State private var trustedSyncWriters: [TrustedSyncWriterEntry] = []
     private let hostKeys = PhonePairing.hostKeyFingerprints()
     private let user = NSUserName()
     private let push = SessionManager.shared.config.push
     @ObservedObject private var tailscale = TailscaleService.shared
+
+    private struct TrustedSyncWriterEntry: Identifiable, Equatable, Sendable {
+        var name: String
+        var pubkey: String
+        var id: String { "\(name):\(pubkey)" }
+    }
 
     private enum KeyResult: Equatable, Sendable {
         case adding
@@ -1044,7 +1155,8 @@ struct PairPhoneSheet: View {
         PhonePairing.payload(name: Host.current().localizedName ?? host, host: host, port: port,
                              user: user, hostKeys: hostKeys, relay: push.relay, code: push.code,
                              remotes: remoteHosts, tailnet: tailscale.status?.pairingURL,
-                             plain: tailscale.status?.pairingPlain ?? [])
+                             plain: tailscale.status?.pairingPlain ?? [],
+                             syncKey: localSyncKey, daemonID: localDaemonID)
     }
 
     private var validPort: Bool {
@@ -1145,11 +1257,27 @@ struct PairPhoneSheet: View {
             }
             remoteHostRows
             Divider()
+            if Core.shared.hasCapability(localHost, "host-book-sync") {
+                Toggle("Trust paired device for Host-Book Sync", isOn: $trustForHostBookSync)
+                    .toggleStyle(.checkbox)
+            }
             if needsSSHKey {
                 Text("2. Paste the device key the app shows (Universal Clipboard or AirDrop).")
                 deviceKeyInputRow
             } else {
-                DisclosureGroup("2. Add device key (optional — not needed over Tailscale)",
+                if trustForHostBookSync && Core.shared.hasCapability(localHost, "host-book-sync") {
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("2. Paste the device key to trust this device for Host-Book Sync (no SSH key needed over Tailscale).")
+                            .fixedSize(horizontal: false, vertical: true)
+                        HStack {
+                            TextField("ecdsa-sha2-nistp256 AAAA… thurm-ios:iPhone", text: $deviceKey)
+                                .font(.system(.caption, design: .monospaced))
+                            Button("Trust for Sync") { trustDeviceForSyncOnly() }
+                                .disabled(trustingWriter || addingLocalKey || PhonePairing.parseDeviceKey(deviceKey) == nil)
+                        }
+                    }
+                }
+                DisclosureGroup("Add SSH device key (optional — not needed over Tailscale)",
                                 isExpanded: $showSSHKeyStep) {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Only needed if you later add an SSH fallback address.")
@@ -1188,6 +1316,7 @@ struct PairPhoneSheet: View {
             checkRemoteLogin()
             checkCLI()
             loadRemoteHosts()
+            loadLocalSyncIdentity()
             tailscale.refresh()
             PhonePairing.flushPendingPushRevokes(for: localHost)
             for remoteHost in Core.shared.connectedRemotes {
@@ -1346,10 +1475,15 @@ struct PairPhoneSheet: View {
         let onRemotes = remoteHosts.flatMap { h in
             (remoteDevices[h.name] ?? []).map { RemoteDevice(host: h.name, name: $0) }
         }
-        if !devices.isEmpty || !onRemotes.isEmpty {
+        let sshNames = Set(devices.map(\.name))
+        let syncOnlyWriters = trustedSyncWriters.filter { !sshNames.contains($0.name) }
+        if !devices.isEmpty || !onRemotes.isEmpty || !syncOnlyWriters.isEmpty {
             Text("Paired devices").font(.headline)
             ForEach(devices) { d in
                 deviceRow(d.name, on: "this Mac") { revoke(d) }
+            }
+            ForEach(syncOnlyWriters) { w in
+                deviceRow(w.name, on: "this Mac (sync)") { revokeSyncWriter(w) }
             }
             ForEach(onRemotes, id: \.self) { d in
                 deviceRow(d.name, on: d.host) { revoke(d) }
@@ -1369,8 +1503,71 @@ struct PairPhoneSheet: View {
 
     // MARK: Keys
 
+    private func loadLocalSyncIdentity() {
+        guard Core.shared.isConnected(localHost) else { return }
+        if Core.shared.hasCapability(localHost, "host-book-sync") {
+            Core.shared.requestAsync(object: "HostBookGet", host: localHost, timeout: 10) { resp in
+                guard let v = JSON.variant(resp), v.name == "HostBook",
+                      let book = v.payload as? [String: Any]
+                else { return }
+                if let key = jsonString(book["signing_pubkey"]), !key.isEmpty {
+                    localSyncKey = key
+                }
+                if let bookId = jsonString(book["book_id"]), !bookId.isEmpty {
+                    localDaemonID = bookId
+                }
+            }
+        } else if Core.shared.hasCapability(localHost, "daemon-id") {
+            Core.shared.requestAsync(object: "DaemonId", host: localHost, timeout: 10) { resp in
+                if let v = JSON.variant(resp), v.name == "Text",
+                   let id = jsonString(v.payload), !id.isEmpty {
+                    localDaemonID = id
+                }
+            }
+        }
+    }
+
+    private func trustDeviceForSyncOnly() {
+        guard !trustingWriter, let parsed = PhonePairing.parseDeviceKey(deviceKey) else { return }
+        trustingWriter = true
+        PhonePairing.requestTrustHostBookWriter(
+            label: parsed.device,
+            sec1Base64: parsed.sec1Base64,
+            on: localHost,
+            timeout: 15
+        ) { result in
+            trustingWriter = false
+            switch result {
+            case .success:
+                deviceKey = ""
+                if !trustedSyncWriters.contains(where: { $0.pubkey == parsed.sec1Base64 }) {
+                    trustedSyncWriters.append(TrustedSyncWriterEntry(name: parsed.device, pubkey: parsed.sec1Base64))
+                }
+                message = "Trusted \(parsed.device) for Host-Book Sync on this Mac."
+            case .failure(let why):
+                message = "Could not trust \(parsed.device) for Host-Book Sync: \(why)"
+            }
+        }
+    }
+
+    private func revokeSyncWriter(_ writer: TrustedSyncWriterEntry) {
+        PhonePairing.requestRevokePhone(writer.name, on: localHost, timeout: 15) { result in
+            switch result {
+            case .success:
+                trustedSyncWriters.removeAll { $0.name == writer.name }
+                message = "Revoked \(writer.name)."
+            case .failure(let why):
+                message = "Could not revoke \(writer.name): \(why)"
+            }
+        }
+    }
+
     private func addKey() {
-        guard !addingLocalKey, let (key, device) = PhonePairing.validDeviceKey(deviceKey) else { return }
+        guard !addingLocalKey, let parsed = PhonePairing.parseDeviceKey(deviceKey) else { return }
+        let key = parsed.key
+        let device = parsed.device
+        let sec1Base64 = parsed.sec1Base64
+        let shouldTrustSync = trustForHostBookSync && Core.shared.hasCapability(localHost, "host-book-sync")
         let line = deviceKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let remotesToAuthorize = PhonePairing.keyHosts(remoteHosts)
         addingLocalKey = true
@@ -1392,6 +1589,26 @@ struct PairPhoneSheet: View {
                         ? "Replaced \(device) on this Mac. The app can connect now."
                         : "Added \(device) on this Mac. The app can connect now."
                     deviceKey = ""
+                    if shouldTrustSync {
+                        PhonePairing.requestTrustHostBookWriter(
+                            label: device,
+                            sec1Base64: sec1Base64,
+                            on: localHost,
+                            timeout: 15
+                        ) { trustResult in
+                            switch trustResult {
+                            case .success:
+                                if !trustedSyncWriters.contains(where: { $0.pubkey == sec1Base64 }) {
+                                    trustedSyncWriters.append(TrustedSyncWriterEntry(name: device, pubkey: sec1Base64))
+                                }
+                                message = replaced
+                                    ? "Replaced \(device) on this Mac (host-book sync trusted). The app can connect now."
+                                    : "Added \(device) on this Mac (host-book sync trusted). The app can connect now."
+                            case .failure(let why):
+                                message = "Added \(device) on this Mac, but could not trust for host-book sync: \(why)"
+                            }
+                        }
+                    }
                     for h in remotesToAuthorize {
                         authorize(line, on: h.name)
                     }
