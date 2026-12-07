@@ -242,13 +242,7 @@ fn remote(name: &str, socket: Option<String>) -> RemoteConfig {
         name: name.into(),
         host: "127.0.0.1".into(),
         socket,
-        enabled: true,
-        clipboard_read: Default::default(),
-        tailnet: None,
-        forward_links: true,
-        daemon_id: None,
-        icon: None,
-        wireguard: None,
+        ..Default::default()
     }
 }
 

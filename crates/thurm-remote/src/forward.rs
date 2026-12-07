@@ -34,16 +34,21 @@ pub const CONNECTIONS_TICK: Duration = Duration::from_millis(500);
 /// The most connections one forward carries at once; more are closed as they arrive.
 pub const MAX_CONNECTIONS: usize = 64;
 
-/// Whether `r` may have forwards: a host that is turned off has none.
+/// Whether `r` may have forwards: a host that is turned off or uses `mode = "direct"` has none.
 pub fn forwardable(r: &thurm_config::RemoteConfig) -> Result<(), String> {
-    if r.enabled {
-        Ok(())
-    } else {
-        Err(format!(
+    if !r.enabled {
+        return Err(format!(
             "{} is turned off (enabled = false in its [[remote]])",
             r.name
-        ))
+        ));
     }
+    if r.mode == thurm_config::RemoteMode::Direct {
+        return Err(format!(
+            "{} uses mode = \"direct\" (no thurmd daemon for port forwarding)",
+            r.name
+        ));
+    }
+    Ok(())
 }
 
 /// An open forward.
@@ -3001,5 +3006,18 @@ mod tests {
         ] {
             assert!(crate::ssh::quote(script).is_ok(), "bad script: {script}");
         }
+    }
+
+    #[test]
+    fn forwardable_rejects_direct_hosts() {
+        let r = thurm_config::RemoteConfig {
+            name: "directbox".into(),
+            host: "me@directbox".into(),
+            mode: thurm_config::RemoteMode::Direct,
+            forward_links: false,
+            ..Default::default()
+        };
+        let err = forwardable(&r).unwrap_err();
+        assert!(err.contains("direct"), "{err}");
     }
 }

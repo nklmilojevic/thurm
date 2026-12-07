@@ -1273,14 +1273,9 @@ fn add_ssh(
     save_added(&thurm_config::RemoteConfig {
         name: name.to_owned(),
         host: target.to_owned(),
-        socket: None,
-        enabled: true,
-        clipboard_read: thurm_config::ClipboardRead::Ask,
-        tailnet: None,
-        forward_links: true,
         daemon_id: candidate.daemon_id,
-        icon: None,
         wireguard: wireguard.map(str::to_owned),
+        ..Default::default()
     })?;
     Ok(json!({ "name": name, "host": host }))
 }
@@ -1306,14 +1301,9 @@ fn add_tailnet(
     save_added(&thurm_config::RemoteConfig {
         name: name.to_owned(),
         host: String::new(),
-        socket: None,
-        enabled: true,
-        clipboard_read: thurm_config::ClipboardRead::Ask,
         tailnet: Some(checked.url.clone()),
-        forward_links: true,
         daemon_id: candidate.daemon_id.clone(),
-        icon: None,
-        wireguard: None,
+        ..Default::default()
     })?;
     Ok(json!({ "name": name, "tailnet": checked }))
 }
@@ -1680,15 +1670,9 @@ mod tests {
         let remote = |name: &str| thurm_config::RemoteConfig {
             name: name.into(),
             host: "me@nowhere".into(),
-            socket: None,
             // Turned off: its supervisor makes no connection.
             enabled: false,
-            clipboard_read: Default::default(),
-            tailnet: None,
-            forward_links: true,
-            daemon_id: None,
-            icon: None,
-            wireguard: None,
+            ..Default::default()
         };
         let sup = Supervisor::start(
             remote("devbox"),
@@ -1723,14 +1707,8 @@ mod tests {
         let remote = |host: &str| thurm_config::RemoteConfig {
             name: name.into(),
             host: host.into(),
-            socket: None,
             enabled: false,
-            clipboard_read: Default::default(),
-            tailnet: None,
-            forward_links: true,
-            daemon_id: None,
-            icon: None,
-            wireguard: None,
+            ..Default::default()
         };
         let cfg = |host: &str| {
             let mut c = Config::parse("").unwrap();

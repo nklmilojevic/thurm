@@ -614,6 +614,48 @@ fn keepalive_from_secs(secs: u16) -> Option<u16> {
     if secs == 0 { None } else { Some(secs) }
 }
 
+/// Converts a named `[wireguard.<name>]` [`WireGuardConfig`] (loading any secret files via
+/// [`read_secret_file`]) into an inline [`WireGuardSpec`] ready for `thurm-direct`.
+pub fn wireguard_spec_from_config(
+    name: &str,
+    cfg: &WireGuardConfig,
+) -> Result<WireGuardSpec, String> {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+
+    let resolved = resolve_wg_config(name, cfg)?;
+    let priv_b64 = Zeroizing::new(BASE64.encode(resolved.private_key.as_bytes()));
+    let psk_b64 = resolved
+        .peer
+        .preshared_key
+        .as_ref()
+        .map(|k| RedactedSecret::from(BASE64.encode(k.as_bytes()).as_str()));
+    let addresses = resolved
+        .addresses
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let allowed_ips = resolved
+        .peer
+        .allowed_ips
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    Ok(WireGuardSpec {
+        profile: Some(name.to_owned()),
+        conf: None,
+        endpoint: Some(resolved.peer.endpoint.to_string()),
+        server_public_key: Some(resolved.peer.public_key.to_base64()),
+        private_key: Some(RedactedSecret::from(priv_b64.as_str())),
+        preshared_key: psk_b64,
+        address: Some(addresses),
+        mtu: Some(resolved.mtu),
+        persistent_keepalive_secs: Some(resolved.peer.persistent_keepalive.unwrap_or(0)),
+        allowed_ips: Some(allowed_ips),
+    })
+}
+
 /// Resolve a `thurm-config` [`WireGuardConfig`] profile (loading any secret files securely) into
 /// a validated [`WgConfig`].
 pub fn resolve_wg_config(name: &str, cfg: &WireGuardConfig) -> Result<WgConfig, String> {
@@ -2164,5 +2206,34 @@ mod tests {
             let err = normalize_linked_conf_path(bad).unwrap_err();
             assert!(err.contains(".."), "{bad}: {err}");
         }
+    }
+
+    #[test]
+    fn wireguard_spec_from_config_preserves_fingerprint_and_profile() {
+        let priv_b64 = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let pub_b64 = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+        let psk_b64 = "AwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwM=";
+
+        let cfg = WireGuardConfig {
+            endpoint: Some("203.0.113.10:51820".into()),
+            server_public_key: Some(pub_b64.into()),
+            private_key: Some(RedactedSecret::from(priv_b64)),
+            private_key_file: None,
+            preshared_key: Some(RedactedSecret::from(psk_b64)),
+            preshared_key_file: None,
+            address: Some("10.0.10.2/24".into()),
+            mtu: Some(1380),
+            persistent_keepalive_secs: Some(25),
+            allowed_ips: Some(vec!["10.0.10.0/24".into()]),
+            config_file: None,
+        };
+        let wg_cfg = resolve_wg_config("home", &cfg).unwrap();
+        let spec = wireguard_spec_from_config("home", &cfg).unwrap();
+        assert_eq!(spec.profile.as_deref(), Some("home"));
+        let resolved_from_spec = spec.resolve().unwrap();
+        assert_eq!(
+            config_fingerprint(&wg_cfg),
+            config_fingerprint(&resolved_from_spec)
+        );
     }
 }

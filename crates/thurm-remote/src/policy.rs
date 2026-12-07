@@ -223,7 +223,7 @@ impl Links {
 /// `forward_links = false`.
 pub fn link(cfg: &Config, host: Option<&str>, url: &str) -> LinkAction {
     if let Some(h) = host
-        && cfg.remote(h).is_some_and(|r| r.forward_links)
+        && cfg.remote(h).is_some_and(|r| r.effective_forward_links())
         && let Some(local) = LocalUrl::parse(url)
     {
         return LinkAction::Forward { port: local.port };
@@ -393,6 +393,14 @@ clipboard_read = "never"
             "[[remote]]\nname = \"devbox\"\nhost = \"devbox\"\nforward_links = false\n",
         );
         assert_eq!(link(&off, r, "http://localhost:5173"), LinkAction::Open);
+        let direct = cfg(
+            "copy",
+            "[[remote]]\nname = \"directbox\"\nhost = \"directbox\"\nmode = \"direct\"\n",
+        );
+        assert_eq!(
+            link(&direct, Some("directbox"), "http://localhost:5173"),
+            LinkAction::Open
+        );
         assert_eq!(
             link(&c, Some("gone"), "http://localhost:5173"),
             LinkAction::Open

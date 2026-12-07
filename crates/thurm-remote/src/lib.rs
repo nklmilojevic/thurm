@@ -17,6 +17,7 @@
 //! - [`transfer`]: files up to a host and back, on streams through its daemon.
 
 pub mod add;
+pub mod direct;
 pub mod doctor;
 pub mod forward;
 pub mod handoff;

@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use thurm_client::{Client, ClientError, ConnectOptions};
-use thurm_config::{ClipboardRead, Config, RemoteConfig};
+use thurm_config::{Config, RemoteConfig};
 use thurm_proto::{CreatePane, PaneSize, Request, Response, UiCommand};
 use thurm_remote::add::{self, AddError, Address, Candidate};
 use thurm_remote::doctor::{self, Report, State};
@@ -317,13 +317,10 @@ fn add_tailnet_only(o: &AddOptions, address: &str, saved: &[RemoteConfig]) -> R 
         name: o.name.clone(),
         host: String::new(),
         socket: o.socket.clone(),
-        enabled: true,
-        clipboard_read: ClipboardRead::Ask,
         tailnet: Some(checked.url.clone()),
-        forward_links: true,
         daemon_id: candidate.daemon_id,
         icon: normalized_icon(o.icon.as_deref()),
-        wireguard: None,
+        ..Default::default()
     };
     let file = thurm_config::edit_remotes(|text| thurm_config::with_remote_added(text, &entry))?;
     println!("Added [[remote]] {} to {}", o.name, file.display());
@@ -359,13 +356,10 @@ fn add_tailnet(o: &AddOptions, tailnet: &str, saved: &[RemoteConfig]) -> R {
         name: o.name.clone(),
         host: target.to_owned(),
         socket: o.socket.clone(),
-        enabled: true,
-        clipboard_read: ClipboardRead::Ask,
         tailnet: Some(checked.url.clone()),
-        forward_links: true,
         daemon_id: candidate.daemon_id,
         icon: normalized_icon(o.icon.as_deref()),
-        wireguard: None,
+        ..Default::default()
     };
     let file = thurm_config::edit_remotes(|text| thurm_config::with_remote_added(text, &entry))?;
     println!("Added [[remote]] {} to {}", o.name, file.display());
@@ -393,13 +387,10 @@ fn build_ssh_remote_config(
         name: o.name.clone(),
         host: target.to_owned(),
         socket: o.socket.clone(),
-        enabled: true,
-        clipboard_read: ClipboardRead::Ask,
-        tailnet: None,
-        forward_links: true,
         daemon_id,
         icon: normalized_icon(o.icon.as_deref()),
         wireguard: wireguard.map(str::to_owned),
+        ..Default::default()
     }
 }
 

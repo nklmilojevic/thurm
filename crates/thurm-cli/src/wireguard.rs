@@ -579,14 +579,8 @@ mod tests {
             let remote = thurm_config::RemoteConfig {
                 name: "buildbox".into(),
                 host: "me@10.66.66.5".into(),
-                socket: None,
-                enabled: true,
-                clipboard_read: thurm_config::ClipboardRead::Ask,
-                tailnet: None,
-                forward_links: true,
-                daemon_id: None,
-                icon: None,
                 wireguard: Some("office".into()),
+                ..Default::default()
             };
             thurm_config::edit_remotes(|t| thurm_config::with_remote_added(t, &remote)).unwrap();
 

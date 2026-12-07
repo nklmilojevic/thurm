@@ -681,14 +681,9 @@ wireguard = "unifi"
     let r = RemoteConfig {
         name: "homelab".into(),
         host: "me@10.0.10.5".into(),
-        socket: None,
-        enabled: true,
-        clipboard_read: ClipboardRead::Ask,
-        tailnet: None,
         daemon_id: Some("id-1".into()),
-        forward_links: true,
-        icon: None,
         wireguard: Some("home".into()),
+        ..Default::default()
     };
     let added = with_remote_added(&base, &r).unwrap();
     assert!(added.contains("wireguard = \"home\""), "{added}");
@@ -1344,14 +1339,8 @@ fn upsert_and_remove_wireguard_profile_enforce_0600_secrets_and_guards() {
     let host = RemoteConfig {
         name: "homelab".into(),
         host: "me@10.0.10.5".into(),
-        socket: None,
-        enabled: true,
-        clipboard_read: ClipboardRead::Ask,
-        tailnet: None,
-        daemon_id: None,
-        forward_links: true,
-        icon: None,
         wireguard: Some("home".into()),
+        ..Default::default()
     };
     overlay::edit_remotes(&cfg_path, |t| with_remote_added(t, &host)).unwrap();
     let err = remove_wireguard_profile(&cfg_path, "home").unwrap_err();
