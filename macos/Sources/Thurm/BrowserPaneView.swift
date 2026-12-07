@@ -69,6 +69,8 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
     private(set) var canGoForward = false
     private(set) var tunnelErrorMessage: String?
     private(set) var isClosed = false
+    var autoloadOnViewLoad = false
+    private(set) var hasInitiatedLoad = false
 
     private(set) var consoleBuffer = BrowserRingBuffer<BrowserConsoleEntry>(capacity: 500)
     private(set) var networkBuffer = BrowserRingBuffer<BrowserNetworkEntry>(capacity: 500)
@@ -136,6 +138,18 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
         layoutSubviewsHierarchy()
         applyTheme()
         updateToolbarState()
+        if autoloadOnViewLoad {
+            loadInitialURLIfNeeded()
+        }
+    }
+
+    func loadInitialURLIfNeeded() {
+        guard !isClosed, !hasInitiatedLoad else { return }
+        if isViewLoaded, webView.url != nil {
+            hasInitiatedLoad = true
+            return
+        }
+        load(logicalURL: logicalURLString, host: host)
     }
 
     private func setupWebView() {
@@ -483,6 +497,7 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
 
     func load(logicalURL rawURL: String, host targetHost: HostId? = nil) {
         guard !isClosed else { return }
+        hasInitiatedLoad = true
         guard let validURL = BrowserURLPolicy.validateWebURL(rawURL),
               let parsed = BrowserURLPolicy.parseAuthority(from: validURL.absoluteString) else {
             tlog("browser \(surfaceID): rejected invalid URL")
@@ -556,9 +571,20 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
                     let v = responseJSON.flatMap(JSON.decode) as? [String: Any]
                     let forwardCheckJSON = forwardCheckRaw.flatMap(JSON.decode)
                     Extensions.shared.userOpenedForward(effectiveHost, result: v)
-                    guard let self, !self.isClosed, self.resolveGeneration == gen else { return }
+                    let closeIfAbandonedNewForward: () -> Void = {
+                        if jsonBool(v?["new"]) == true,
+                           let fwd = ForwardInfo(json: v),
+                           BrowserManager.shared.forwardLease.record(for: fwd.id) == nil {
+                            BrowserManager.shared.closeForward(fwd.id)
+                        }
+                    }
+                    guard let self, !self.isClosed, self.resolveGeneration == gen else {
+                        closeIfAbandonedNewForward()
+                        return
+                    }
 
                     if let err = jsonString(v?["error"]) {
+                        closeIfAbandonedNewForward()
                         self.tunnelErrorMessage = err
                         self.updateToolbarState()
                         return
@@ -568,6 +594,7 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
                           BrowserURLPolicy.validateWebURL(link) != nil,
                           let targetURL = BrowserForwardLease.logicalToForwardedURL(validURL, localPort: fwd.localPort)
                             ?? BrowserURLPolicy.validateWebURL(link) else {
+                        closeIfAbandonedNewForward()
                         self.tunnelErrorMessage = "the forward closed before it could be used"
                         self.updateToolbarState()
                         return

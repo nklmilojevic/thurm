@@ -63,9 +63,13 @@ final class BrowserManager {
 
     func ensureController(for spec: BrowserSurfaceSpec) -> BrowserPaneController {
         if let existing = controllers[spec.id], !existing.isClosed {
+            if existing.isViewLoaded && !existing.hasInitiatedLoad && existing.webView.url == nil {
+                existing.loadInitialURLIfNeeded()
+            }
             return existing
         }
         let ctrl = BrowserPaneController(spec: spec)
+        ctrl.autoloadOnViewLoad = true
         wireCallbacks(for: ctrl)
         controllers[spec.id] = ctrl
         specs[spec.id] = spec
@@ -236,7 +240,7 @@ final class BrowserManager {
     }
 
     /// Handles `UiCommand::BrowserOpen / BrowserNavigate / BrowserClose` dispatched via `SessionEventRouter`.
-    func handleUiCommand(_ commandName: String, payload: [String: Any]) {
+    func handleUiCommand(_ commandName: String, payload: [String: Any], sourceHost: HostId = localHost) {
         switch commandName {
         case "BrowserOpen":
             guard let id = jsonString(payload["id"]),
@@ -245,7 +249,18 @@ final class BrowserManager {
                   let validURL = BrowserURLPolicy.validateWebURLString(rawURL) else {
                 return
             }
-            let host = jsonString(payload["host"])
+            let requestedHost = jsonString(payload["host"])
+            if sourceHost != localHost {
+                if let requestedHost, requestedHost != sourceHost {
+                    tlog("browser \(id): rejected BrowserOpen from \(sourceHost) targeting host \(requestedHost)")
+                    return
+                }
+                if let existing = specs[id], existing.effectiveHost != sourceHost {
+                    tlog("browser \(id): rejected BrowserOpen from \(sourceHost) overwriting host \(existing.effectiveHost)")
+                    return
+                }
+            }
+            let host: HostId? = (sourceHost != localHost) ? sourceHost : requestedHost
             let pane = jsonUInt64(payload["pane"])
             let split = jsonString(payload["split"]).flatMap(SplitDirName.init(rawValue:))
             let float = jsonBool(payload["float"]) ?? false
@@ -274,15 +289,24 @@ final class BrowserManager {
                   BrowserURLPolicy.isValidBrowserID(id),
                   let rawURL = jsonString(payload["url"]),
                   let validURL = BrowserURLPolicy.validateWebURLString(rawURL),
-                  let ctrl = controllers[id],
                   let spec = specs[id] else {
                 return
             }
+            if sourceHost != localHost && spec.effectiveHost != sourceHost {
+                tlog("browser \(id): rejected BrowserNavigate from \(sourceHost) targeting host \(spec.effectiveHost)")
+                return
+            }
+            let ctrl = ensureController(for: spec)
             ctrl.load(logicalURL: validURL, host: spec.effectiveHost)
 
         case "BrowserClose":
             guard let id = jsonString(payload["id"]),
-                  BrowserURLPolicy.isValidBrowserID(id) else {
+                  BrowserURLPolicy.isValidBrowserID(id),
+                  let spec = specs[id] else {
+                return
+            }
+            if sourceHost != localHost && spec.effectiveHost != sourceHost {
+                tlog("browser \(id): rejected BrowserClose from \(sourceHost) targeting host \(spec.effectiveHost)")
                 return
             }
             closeSurface(id: id)
@@ -441,13 +465,16 @@ final class BrowserManager {
 
     private func openOrReuseSurface(spec: BrowserSurfaceSpec, placement: BrowserPlacement) {
         let ctrl = ensureController(for: spec)
+        let hadLoadedBefore = ctrl.hasInitiatedLoad
         specs[spec.id] = spec
         placements[spec.id] = placement
         _ = onOpenSurface?(spec, placement)
         if !placement.background {
             lastFocusedID = spec.id
         }
-        ctrl.load(logicalURL: spec.url, host: spec.effectiveHost)
+        if !ctrl.hasInitiatedLoad || (hadLoadedBefore && (ctrl.logicalURLString != spec.url || ctrl.host != spec.effectiveHost)) {
+            ctrl.load(logicalURL: spec.url, host: spec.effectiveHost)
+        }
     }
 
     @discardableResult
