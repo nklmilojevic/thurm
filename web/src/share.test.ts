@@ -90,8 +90,21 @@ describe("share URL parsing and fragment scrubbing", () => {
   });
 
   test("rejects malformed share IDs", () => {
-    const parsed = parseShareUrl({ pathname: "/s/too-short", hash: "#secret" });
+    const parsed = parseShareUrl({ pathname: "/s/too-short", hash: "#0123456789abcdefghijklmnopqrstuvwxyz_-ABCDE" });
     expect(parsed).toEqual({ isShare: false, shareId: null, secret: null });
+  });
+
+  test("rejects malformed share fragment secrets while still scrubbing the URL hash", () => {
+    const shareId = "AbCdEf0123456789_-abcd";
+    for (const badHash of ["", "#bad", "#too-short", `#${"a".repeat(44)}`, `#${"a".repeat(42)}!`]) {
+      const calls: Array<{ url?: string | URL | null }> = [];
+      const parsed = parseShareUrl(
+        { pathname: `/s/${shareId}`, hash: badHash },
+        { replaceState: (_data, _unused, url) => calls.push({ url }) },
+      );
+      expect(parsed).toEqual({ isShare: true, shareId, secret: null });
+      expect(calls).toEqual([{ url: `/s/${shareId}` }]);
+    }
   });
 
   test("buildWebSocketUrl appends share_id only and never secret", () => {

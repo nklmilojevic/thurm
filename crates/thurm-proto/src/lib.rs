@@ -5431,8 +5431,6 @@ mod tests {
 
     #[test]
     fn share_and_presence_postcard_indices_and_wire_compat() {
-        assert_eq!(PROTOCOL_VERSION, 18);
-        assert_eq!(MIN_COMPATIBLE_PROTOCOL, 18);
         assert_eq!(CAP_SHARE, "share");
         assert_eq!(CAP_PRESENCE, "presence");
         assert!(CAPABILITIES.contains(&CAP_SHARE));

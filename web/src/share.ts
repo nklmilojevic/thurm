@@ -86,7 +86,7 @@ export function parseShareUrl(
   return {
     isShare: true,
     shareId,
-    secret: rawHash || null,
+    secret: SHARE_SECRET_RE.test(rawHash) ? rawHash : null,
   };
 }
 

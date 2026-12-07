@@ -166,8 +166,8 @@ final class ShareApprovalCoordinator {
         else {
             return
         }
-        recordSeen(prompt.requestID)
         guard queuedPrompts.count < Self.maxQueuedRequests else { return }
+        recordSeen(prompt.requestID)
         queuedPrompts.append(prompt)
         presentNextIfNeeded()
     }

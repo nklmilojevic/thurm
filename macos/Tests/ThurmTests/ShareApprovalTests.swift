@@ -298,4 +298,51 @@ final class ShareApprovalTests: XCTestCase {
         harness.coordinator.handleControlRequested(makePayload(requestID: 1), host: localHost)
         XCTAssertEqual(harness.coordinator.activeRequestID, 1)
     }
+
+    func testQueueCapDropDoesNotPoisonSeenIDsAndAllowsRedeliveryAfterDrain() {
+        let harness = makeCoordinator()
+        let cap = ShareApprovalCoordinator.maxQueuedRequests
+
+        // Request 1 becomes active; requests 2...(cap + 1) fill queuedPrompts to capacity.
+        harness.coordinator.handleControlRequested(makePayload(requestID: 1, peerID: 1), host: localHost)
+        for offset in 1...cap {
+            let id = UInt64(1 + offset)
+            harness.coordinator.handleControlRequested(makePayload(requestID: id, peerID: id), host: localHost)
+        }
+        XCTAssertEqual(harness.coordinator.activeRequestID, 1)
+        XCTAssertEqual(harness.coordinator.queuedRequestIDs.count, cap)
+
+        // Overflow request is dropped at the queue cap and must NOT be recorded in seenRequestIDs.
+        let overflowID = UInt64(cap + 2)
+        harness.coordinator.handleControlRequested(
+            makePayload(requestID: overflowID, peerID: overflowID),
+            host: localHost
+        )
+        XCTAssertEqual(harness.coordinator.queuedRequestIDs.count, cap)
+        XCTAssertFalse(harness.coordinator.queuedRequestIDs.contains(overflowID))
+
+        // Complete the active request so space opens in queuedPrompts.
+        harness.completeCurrent(true)
+        XCTAssertEqual(harness.coordinator.activeRequestID, 2)
+        XCTAssertEqual(harness.coordinator.queuedRequestIDs.count, cap - 1)
+
+        // Re-delivering overflowID now succeeds and eventually gets presented when the queue drains.
+        harness.coordinator.handleControlRequested(
+            makePayload(requestID: overflowID, peerID: overflowID),
+            host: localHost
+        )
+        XCTAssertEqual(harness.coordinator.queuedRequestIDs.count, cap)
+        XCTAssertEqual(harness.coordinator.queuedRequestIDs.last, overflowID)
+
+        for _ in 0..<cap {
+            harness.completeCurrent(false)
+        }
+        XCTAssertEqual(harness.coordinator.activeRequestID, overflowID)
+        XCTAssertEqual(harness.presented().last?.requestID, overflowID)
+
+        harness.completeCurrent(true)
+        XCTAssertNil(harness.coordinator.activeRequestID)
+        XCTAssertEqual(harness.answers().last?.requestID, overflowID)
+        XCTAssertEqual(harness.answers().last?.allow, true)
+    }
 }

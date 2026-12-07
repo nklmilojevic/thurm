@@ -610,12 +610,42 @@ async function createPaneRequest(inheritFrom?: number | null): Promise<number> {
   return res.PaneCreated.pane;
 }
 
+async function cleanupOrphanPane(paneId: number) {
+  try {
+    await conn.request({ ClosePane: { pane: paneId } });
+  } catch {
+    try {
+      if (capUndoClose) {
+        await conn.request({ ClosePaneUndoable: { pane: paneId, undoable_for_secs: 0 } });
+      }
+    } catch {
+      // Best-effort orphan cleanup.
+    }
+  }
+  try {
+    await loadLayout();
+  } catch {
+    // Best-effort layout re-sync.
+  }
+}
+
 async function cockpitNewTab() {
   if (shareState.is_share || !shareState.can_edit_layout) return;
   try {
     const afterPane = focusedPane ?? undefined;
     const newPane = await createPaneRequest(null);
-    await commitLayout((base) => addTab(base, newPane, { afterPane }));
+    let committed = false;
+    try {
+      committed = await commitLayout((base) => addTab(base, newPane, { afterPane }));
+    } catch (err) {
+      await cleanupOrphanPane(newPane);
+      throw err;
+    }
+    if (!committed) {
+      await cleanupOrphanPane(newPane);
+      banner("Failed to add tab to layout; closed orphan pane.");
+      return;
+    }
     const idx = tabs.findIndex((t) => leaves(t.root).includes(newPane));
     if (idx >= 0) {
       selected = idx;
@@ -633,7 +663,18 @@ async function cockpitSplit(dir: SplitDir) {
   const target = focusedPane;
   try {
     const newPane = await createPaneRequest(target);
-    await commitLayout((base) => splitPane(base, target, newPane, dir, 0.5));
+    let committed = false;
+    try {
+      committed = await commitLayout((base) => splitPane(base, target, newPane, dir, 0.5));
+    } catch (err) {
+      await cleanupOrphanPane(newPane);
+      throw err;
+    }
+    if (!committed) {
+      await cleanupOrphanPane(newPane);
+      banner("Failed to apply split to layout; closed orphan pane.");
+      return;
+    }
     const idx = tabs.findIndex((t) => leaves(t.root).includes(newPane));
     if (idx >= 0) {
       selected = idx;
@@ -893,11 +934,17 @@ async function hello(h: Hello) {
       return;
     }
   } else {
-    const ownerState = await resolveOwnerShareState(
-      capShare,
-      () => conn.request("ShareStatus") as Promise<{ ShareSession?: ShareSessionState }>,
-    );
-    applyShareSessionState(ownerState);
+    applyShareSessionState(defaultOwnerShareState());
+    if (capShare) {
+      const epoch = connEpoch;
+      void resolveOwnerShareState(
+        true,
+        () => conn.request("ShareStatus") as Promise<{ ShareSession?: ShareSessionState }>,
+      ).then((ownerState) => {
+        if (connEpoch !== epoch || shareState.is_share) return;
+        applyShareSessionState(ownerState);
+      });
+    }
   }
 
   conn
@@ -2939,13 +2986,18 @@ function showTab() {
         });
       }
       handle.addEventListener("pointerdown", (e) => {
-        if (e.button !== 0 || shareState.is_share) return;
+        if (e.button !== 0 || shareState.is_share || dividerDragging) return;
         e.preventDefault();
         e.stopPropagation();
         dividerDragging = true;
         handle.classList.add("dragging");
-        handle.setPointerCapture(e.pointerId);
+        try {
+          handle.setPointerCapture(e.pointerId);
+        } catch {
+          // Synthetic or detached pointers may fail capture; window fallback listeners cover completion.
+        }
         let latestRatio = div.ratio;
+        let finished = false;
         const previewAt = (clientX: number, clientY: number) => {
           const curBox = panesEl.getBoundingClientRect();
           const lx = clientX - curBox.left;
@@ -2973,22 +3025,58 @@ function showTab() {
             }
           }
         };
-        const onMove = (ev: PointerEvent) => previewAt(ev.clientX, ev.clientY);
-        const onUp = (ev: PointerEvent) => {
-          previewAt(ev.clientX, ev.clientY);
+        const finishDrag = (commit: boolean) => {
+          if (finished) return;
+          finished = true;
           handle.classList.remove("dragging");
           dividerDragging = false;
           handle.removeEventListener("pointermove", onMove);
           handle.removeEventListener("pointerup", onUp);
-          handle.removeEventListener("pointercancel", onUp);
-          const finalRatio = latestRatio;
-          void commitLayout((base) => resizeDivider(base, div.anchorPane, div.path, finalRatio)).catch((err) => {
-            banner(err instanceof Error ? err.message : String(err));
-          });
+          handle.removeEventListener("pointercancel", onCancel);
+          handle.removeEventListener("lostpointercapture", onLostCapture);
+          removeEventListener("pointerup", onWinUp);
+          removeEventListener("pointercancel", onWinCancel);
+          removeEventListener("blur", onWinBlur);
+          try {
+            if (handle.hasPointerCapture?.(e.pointerId)) handle.releasePointerCapture(e.pointerId);
+          } catch {
+            // Capture already released.
+          }
+          if (commit) {
+            const finalRatio = latestRatio;
+            void commitLayout((base) => resizeDivider(base, div.anchorPane, div.path, finalRatio)).catch((err) => {
+              banner(err instanceof Error ? err.message : String(err));
+            });
+          } else if (compatible) {
+            showTab();
+          }
         };
+        const onMove = (ev: PointerEvent) => {
+          if (ev.pointerId === e.pointerId) previewAt(ev.clientX, ev.clientY);
+        };
+        const onUp = (ev: PointerEvent) => {
+          if (ev.pointerId !== e.pointerId) return;
+          previewAt(ev.clientX, ev.clientY);
+          finishDrag(true);
+        };
+        const onWinUp = (ev: PointerEvent) => {
+          if (ev.pointerId !== e.pointerId) return;
+          previewAt(ev.clientX, ev.clientY);
+          finishDrag(true);
+        };
+        const onCancel = () => finishDrag(false);
+        const onLostCapture = () => finishDrag(false);
+        const onWinCancel = (ev: PointerEvent) => {
+          if (ev.pointerId === e.pointerId) finishDrag(false);
+        };
+        const onWinBlur = () => finishDrag(false);
         handle.addEventListener("pointermove", onMove);
         handle.addEventListener("pointerup", onUp);
-        handle.addEventListener("pointercancel", onUp);
+        handle.addEventListener("pointercancel", onCancel);
+        handle.addEventListener("lostpointercapture", onLostCapture);
+        addEventListener("pointerup", onWinUp);
+        addEventListener("pointercancel", onWinCancel);
+        addEventListener("blur", onWinBlur);
       });
       panesEl.append(handle);
     }
@@ -3544,7 +3632,7 @@ function event(ev: Record<string, any> | string) {
       interactive: boolean;
       approved_by_host: boolean;
     };
-    if (shareState.is_share && (shareState.peer_id === upd.peer_id || shareState.peer_id === 0)) {
+    if (shareState.is_share && shareState.peer_id > 0 && shareState.peer_id === upd.peer_id) {
       applyShareSessionState({
         ...shareState,
         interactive: upd.interactive,
@@ -3861,6 +3949,7 @@ async function main() {
       gitDiffScopesSupported = false;
       rawLayout = null;
       layoutRev = 0;
+      dividerDragging = false;
       localZoomByTab.clear();
       panePresence.clear();
       paneDaemonSizes.clear();
