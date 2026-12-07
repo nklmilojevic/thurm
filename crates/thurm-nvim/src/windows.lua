@@ -535,10 +535,11 @@ local function restore_rescued()
   rescuing_tabs = true
   local focus_win = nil
   local bufs_to_restore = {}
+  local discard_candidates = {}
 
   -- Reopen rescued windows FIRST (with hidden=true & bufhidden='hide') before detaching
-  -- `sw.anchor` from `sw.buf`, so `bufhidden = 'delete'/'wipe'` buffers are never wiped before
-  -- their reopened window attaches them.
+  -- `sw.anchor` from `sw.buf` or deleting discarded buffers, so shared or `bufhidden =
+  -- 'delete'/'wipe'` buffers are never wiped before later rescued windows re-attach them.
   with_hidden(function()
     for _, item in ipairs(list) do
       rescued_closing[item.win] = nil
@@ -574,16 +575,7 @@ local function restore_rescued()
         vim.rpcnotify(chan, 'thurm_reopen_to', item.win, new_win, item.tab)
       else
         if item.discard_if_closed and item.buf and api.nvim_buf_is_valid(item.buf) then
-          local used = false
-          for _, w in ipairs(api.nvim_list_wins()) do
-            if api.nvim_win_get_buf(w) == item.buf then
-              used = true
-              break
-            end
-          end
-          if not used then
-            pcall(api.nvim_buf_delete, item.buf, { force = true })
-          end
+          table.insert(discard_candidates, item.buf)
         end
         vim.rpcnotify(chan, 'thurm_reopen_cancel', item.win)
       end
@@ -593,6 +585,20 @@ local function restore_rescued()
         local scratch = api.nvim_create_buf(false, true)
         vim.bo[scratch].bufhidden = 'wipe'
         pcall(api.nvim_win_set_buf, sw.anchor, scratch)
+      end
+    end
+    for _, buf in ipairs(discard_candidates) do
+      if api.nvim_buf_is_valid(buf) then
+        local used = false
+        for _, w in ipairs(api.nvim_list_wins()) do
+          if api.nvim_win_get_buf(w) == buf then
+            used = true
+            break
+          end
+        end
+        if not used then
+          pcall(api.nvim_buf_delete, buf, { force = true })
+        end
       end
     end
   end)
@@ -652,8 +658,18 @@ api.nvim_create_autocmd('TabClosedPre', {
     local cur_win = api.nvim_get_current_win()
     local closing_anchor = anchor_of(closing_tab)
     local moved_dirty_to_anchor = false
+    local surviving_bufs = {}
+    local wins = api.nvim_list_wins()
+    for _, w in ipairs(wins) do
+      if shown(w) then
+        local t = tab_of(w)
+        if t and t ~= closing_tab and api.nvim_tabpage_is_valid(t) then
+          surviving_bufs[api.nvim_win_get_buf(w)] = true
+        end
+      end
+    end
     local count = 0
-    for _, w in ipairs(api.nvim_list_wins()) do
+    for _, w in ipairs(wins) do
       if shown(w) then
         local c = api.nvim_win_get_config(w)
         if c.external then
@@ -687,15 +703,12 @@ api.nvim_create_autocmd('TabClosedPre', {
             })
             count = count + 1
           elseif t == closing_tab and closing_anchor and may_block_close(buf) then
-            -- Move the closing tab's dirty buffer into its ordinary anchor window (and swap any
-            -- additional dirty external windows to clean scratch buffers) so Neovim's
-            -- `tabpage_close` never loops infinitely on E37 for external windows, reports E37
-            -- cleanly once, and honors `:tabclose!` when forced.
             local scratch = api.nvim_create_buf(false, true)
             vim.bo[scratch].bufhidden = 'wipe'
+            local shared = surviving_bufs[buf] == true
             with_hidden(function()
               vim.bo[buf].bufhidden = 'hide'
-              if not moved_dirty_to_anchor then
+              if not shared and not moved_dirty_to_anchor then
                 moved_dirty_to_anchor = true
                 pcall(api.nvim_win_set_buf, closing_anchor, buf)
                 table.insert(anchor_swaps, {
@@ -719,7 +732,7 @@ api.nvim_create_autocmd('TabClosedPre', {
               height = height,
               view = view,
               was_cur = (w == cur_win or w == last),
-              discard_if_closed = true,
+              discard_if_closed = not shared,
             })
             count = count + 1
           end

@@ -5,7 +5,7 @@ use std::os::unix::net::UnixStream;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crossbeam_channel::{Receiver, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, unbounded};
 use rmpv::Value;
 
 use crate::grid::{Model, WinKind};
@@ -47,14 +47,17 @@ impl Live {
         let sock = dir.join("n.sock");
         let nvim_bin = std::env::var_os("THURM_NVIM").unwrap_or_else(|| "nvim".into());
         let child = Command::new(nvim_bin)
-            .args(["--clean", "--headless", "--listen"])
+            .args(["--clean", "-i", "NONE", "--headless", "--listen"])
             .arg(&sock)
+            .env("XDG_STATE_HOME", &dir)
+            .env("XDG_DATA_HOME", &dir)
+            .env("XDG_CACHE_HOME", &dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(12);
         let stream = loop {
             match UnixStream::connect(&sock) {
                 Ok(s) => break s,
@@ -87,17 +90,22 @@ impl Live {
     fn call(&mut self, method: &str, params: Vec<Value>) -> Result<Value, String> {
         let id = self.nvim.request(method, params).unwrap();
         self.nvim.flush().unwrap();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(12);
         while Instant::now() < deadline {
             match self.rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(Message::Response { id: got, result }) if got == id => {
                     return result.map_err(|e| nvim::error_text(&e));
                 }
                 Ok(m) => self.take(m),
-                Err(_) => {}
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => {
+                    let status = self.child.try_wait();
+                    panic!("nvim disconnected before answering {method} (child={status:?}, notes={:?})", self.notes);
+                }
             }
         }
-        panic!("no answer to {method}")
+        let status = self.child.try_wait();
+        panic!("no answer to {method} (child={status:?}, notes={:?})", self.notes)
     }
 
     fn take(&mut self, m: Message) {
@@ -393,7 +401,7 @@ fn ending_a_session_keeps_unsaved_changes_recoverable() {
             .stderr(Stdio::null())
             .spawn()
             .ok()?;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(12);
         let stream = loop {
             match UnixStream::connect(&sock) {
                 Ok(s) => break s,
@@ -1409,6 +1417,166 @@ fn tabclose_clean_tab_succeeds_while_other_tab_is_dirty_nohidden() {
     assert_eq!(rows.len(), 2, "both dirty Tab 1 splits survive: {rows:?}");
     assert!(rows.iter().any(|(l, m, t)| l == "tab1_dirty_a" && *m && *t == Some(t1)));
     assert!(rows.iter().any(|(l, m, t)| l == "tab1_dirty_b" && *m && *t == Some(t1)));
+}
+
+#[test]
+fn tabclose_and_bang_preserve_shared_dirty_buffer_in_surviving_tab() {
+    let Some(mut live) = Live::start() else {
+        eprintln!("no nvim on PATH: skipped");
+        return;
+    };
+    let (first, _) = setup(&mut live);
+    let t1 = nvim::handle(
+        &live
+            .lua("return thurm_nvim.tab_of(...)", vec![first.into()])
+            .unwrap(),
+    )
+    .unwrap();
+    live.call("nvim_command", vec!["set nohidden".into()])
+        .unwrap();
+    live.call(
+        "nvim_buf_set_lines",
+        vec![
+            0.into(),
+            0.into(),
+            (-1).into(),
+            false.into(),
+            Value::Array(vec!["shared_dirty".into()]),
+        ],
+    )
+    .unwrap();
+    let shared_buf = live
+        .lua("return vim.api.nvim_win_get_buf(...)", vec![first.into()])
+        .unwrap();
+
+    // Open Tab 2 (`w2`) sharing `shared_buf` (lower win ID than a later Tab 1 window!).
+    live.call("nvim_command", vec!["tabnew".into()]).unwrap();
+    live.settle();
+    let w2 = nvim::handle(&live.note("thurm_win_tab").unwrap()[0]).unwrap();
+    live.lua(
+        "thurm_nvim.adopt(...)",
+        vec![w2.into(), 40.into(), 10.into()],
+    )
+    .unwrap();
+    live.settle();
+    live.lua(
+        "vim.api.nvim_win_set_buf(...)",
+        vec![w2.into(), shared_buf.clone()],
+    )
+    .unwrap();
+
+    // Create a second window in Tab 1 (`w1_hi`) with a HIGHER win ID than `w2` sharing `shared_buf`,
+    // and close `first` so Tab 1's window ID > Tab 2's window ID (exact Challenger repro order!).
+    live.lua("thurm_nvim.focus_win(...)", vec![first.into()])
+        .unwrap();
+    live.settle();
+    live.call("nvim_command", vec!["vsplit".into()]).unwrap();
+    live.settle();
+    let w1_hi = nvim::handle(&live.note("thurm_split").unwrap()[0]).unwrap();
+    assert!(w1_hi > w2, "w1_hi ({w1_hi}) must have higher win ID than w2 ({w2})");
+    live.lua(
+        "thurm_nvim.adopt(...)",
+        vec![w1_hi.into(), 20.into(), 10.into()],
+    )
+    .unwrap();
+    live.settle();
+    live.lua("thurm_nvim.close(...)", vec![first.into()]).unwrap();
+    live.settle();
+
+    // First verify `:tabclose` (no `!`) on Tab 2 succeeds cleanly because `shared_buf` is still
+    // shown in Tab 1, and preserves `shared_buf` in Tab 1!
+    live.lua("thurm_nvim.focus_win(...)", vec![w2.into()])
+        .unwrap();
+    live.settle();
+    live.call("nvim_command", vec!["tabclose".into()]).unwrap();
+    live.settle();
+    assert_eq!(
+        live.lua("return #vim.api.nvim_list_tabpages()", vec![])
+            .unwrap()
+            .as_i64(),
+        Some(1)
+    );
+    let check_tab1 = |live: &mut Live| {
+        let info = live
+            .lua(
+                "local out = {}
+                 for _, w in ipairs(vim.api.nvim_list_wins()) do
+                   if vim.api.nvim_win_get_config(w).external then
+                     local b = vim.api.nvim_win_get_buf(w)
+                     table.insert(out, {
+                       b,
+                       vim.api.nvim_buf_get_lines(b, 0, 1, false)[1] or '',
+                       vim.bo[b].modified,
+                       thurm_nvim.tab_of(w),
+                     })
+                   end
+                 end
+                 return out",
+                vec![],
+            )
+            .unwrap();
+        let rows = info.as_array().unwrap();
+        assert_eq!(rows.len(), 1, "Tab 1 has 1 external window: {rows:?}");
+        let r = rows[0].as_array().unwrap();
+        assert_eq!(r[0], shared_buf);
+        assert_eq!(r[1].as_str(), Some("shared_dirty"));
+        assert_eq!(r[2].as_bool(), Some(true));
+        assert_eq!(nvim::handle(&r[3]), Some(t1));
+    };
+    check_tab1(&mut live);
+
+    // Now test `:tabclose!` with the exact lower-win-ID closing Tab 2 (`w2_b`) vs higher-win-ID
+    // surviving Tab 1 (`w1_hi2`): `:tabclose!` must NOT delete `shared_buf`!
+    let cur_tab1_win = nvim::handle(
+        &live
+            .lua("return vim.api.nvim_get_current_win()", vec![])
+            .unwrap(),
+    )
+    .unwrap();
+    live.call("nvim_command", vec!["tabnew".into()]).unwrap();
+    live.settle();
+    let w2_b = nvim::handle(&live.note("thurm_win_tab").unwrap()[0]).unwrap();
+    live.lua(
+        "thurm_nvim.adopt(...)",
+        vec![w2_b.into(), 40.into(), 10.into()],
+    )
+    .unwrap();
+    live.settle();
+    live.lua(
+        "vim.api.nvim_win_set_buf(...)",
+        vec![w2_b.into(), shared_buf.clone()],
+    )
+    .unwrap();
+
+    live.lua("thurm_nvim.focus_win(...)", vec![cur_tab1_win.into()])
+        .unwrap();
+    live.settle();
+    live.call("nvim_command", vec!["vsplit".into()]).unwrap();
+    live.settle();
+    let w1_hi2 = nvim::handle(&live.note("thurm_split").unwrap()[0]).unwrap();
+    assert!(w1_hi2 > w2_b);
+    live.lua(
+        "thurm_nvim.adopt(...)",
+        vec![w1_hi2.into(), 20.into(), 10.into()],
+    )
+    .unwrap();
+    live.settle();
+    live.lua("thurm_nvim.close(...)", vec![cur_tab1_win.into()])
+        .unwrap();
+    live.settle();
+
+    live.lua("thurm_nvim.focus_win(...)", vec![w2_b.into()])
+        .unwrap();
+    live.settle();
+    live.call("nvim_command", vec!["tabclose!".into()]).unwrap();
+    live.settle();
+    assert_eq!(
+        live.lua("return #vim.api.nvim_list_tabpages()", vec![])
+            .unwrap()
+            .as_i64(),
+        Some(1)
+    );
+    check_tab1(&mut live);
 }
 
 #[test]
