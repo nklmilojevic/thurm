@@ -146,6 +146,7 @@ final class ProgramResumePickerTests: XCTestCase {
         XCTAssertNil(ProgramResumeDisplay.safeShellCommand(argv: []))
         XCTAssertNil(ProgramResumeDisplay.safeShellCommand(argv: [""]))
         XCTAssertNil(ProgramResumeDisplay.safeShellCommand(argv: ["-rf", "/"]))
+        XCTAssertNil(ProgramResumeDisplay.safeShellCommand(argv: ["-\u{0301}rf", "/"]))
         XCTAssertNil(ProgramResumeDisplay.safeShellCommand(argv: ["--resume"]))
         XCTAssertNil(ProgramResumeDisplay.safeShellCommand(argv: ["."]))
         XCTAssertNil(ProgramResumeDisplay.safeShellCommand(argv: [".."]))

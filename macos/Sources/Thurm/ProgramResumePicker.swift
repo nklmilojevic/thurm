@@ -180,7 +180,7 @@ enum ProgramResumeDisplay {
     /// POSIX shells and `fish`; never POSIX single-quoting).
     static func safeShellCommand(argv: [String], shellPath: String? = nil) -> String? {
         guard let program = argv.first, !program.isEmpty else { return nil }
-        guard !program.hasPrefix("-"), program != ".", program != ".." else { return nil }
+        guard program.unicodeScalars.first != "-", program != ".", program != ".." else { return nil }
         for arg in argv {
             if arg.unicodeScalars.contains(where: isRejectedScalar) {
                 return nil
