@@ -1,7 +1,9 @@
 //! Built-in typed Model Context Protocol (MCP) server (`thurm mcp`) with fail-closed
 //! workspace and pane authorization.
 
+pub mod protocol;
 pub mod scope;
+pub mod tools;
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -102,13 +104,8 @@ pub fn run(args: McpArgs, remote: Option<&str>) -> crate::R {
     if let Some(addr) = args.http {
         serve_http(client, scope, addr, args.token_file.as_deref())
     } else {
-        serve_stdio(client, scope)
+        protocol::serve_stdio(client, scope)
     }
-}
-
-/// Entrypoint hook for stdio JSON-RPC 2.0 transport (wired in Milestone 2).
-fn serve_stdio(_client: Arc<Client>, _scope: Arc<AuthorizedScope>) -> crate::R {
-    Err("MCP stdio transport is not yet wired (Milestone 2)".into())
 }
 
 /// Entrypoint hook for loopback Streamable-HTTP transport (wired in Milestone 3).

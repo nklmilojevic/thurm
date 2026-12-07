@@ -1,8 +1,5 @@
 //! Fail-closed workspace, pane, todo-list, and URL authorization for `thurm mcp`.
 
-// M1 defines the full scope engine API consumed by M2 (`protocol`/`tools`) and M3 (`http`).
-#![allow(dead_code)]
-
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::Mutex;
