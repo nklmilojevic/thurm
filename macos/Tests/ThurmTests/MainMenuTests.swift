@@ -467,4 +467,81 @@ final class MainMenuTests: XCTestCase {
         XCTAssertEqual(todoItem.title, "Show Todo Inspector")
         XCTAssertEqual(diffItem.title, "Show Diff Inspector")
     }
+
+    func testPerformableCopyForwardsCmdCWhenNoNativeSelection() throws {
+        let app = NSApplication.shared
+        let savedMenu = app.mainMenu
+        defer { app.mainMenu = savedMenu }
+
+        let main = MainMenu.build()
+        _ = MainMenu.applyKeys([:], commands: [], in: main)
+        app.mainMenu = main
+
+        let copyItem = try XCTUnwrap(MainMenu.item(forAction: "copy", in: main))
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 180),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let view = TerminalView(pane: .local(9042))
+        view.frame = NSRect(x: 0, y: 0, width: 320, height: 180)
+        win.contentView = view
+        win.makeFirstResponder(view)
+        defer { view.detach() }
+
+        var sentKeys: [(kind: UInt32, code: UInt32, mods: UInt8, action: UInt8, text: String?)] = []
+        view.keySenderForTesting = { _, kind, code, mods, action, text in
+            sentKeys.append((kind, code, mods, action, text))
+        }
+
+        // Without a native terminal selection, Edit > Copy is disabled and Cmd+C forwards Super+c
+        // to the terminal (required by Codex and other TUIs relying on Ghostty 1.2+ performable Copy).
+        XCTAssertFalse(view.validateMenuItem(copyItem))
+
+        let cmdC = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: win.windowNumber,
+            context: nil,
+            characters: "c",
+            charactersIgnoringModifiers: "c",
+            isARepeat: false,
+            keyCode: 0x08
+        ))
+        XCTAssertTrue(view.performKeyEquivalent(with: cmdC))
+        XCTAssertEqual(sentKeys.count, 1)
+        XCTAssertEqual(sentKeys.first?.kind, KeyKind.text)
+        XCTAssertEqual(sentKeys.first?.code, UInt32(UnicodeScalar("c").value))
+        XCTAssertEqual(sentKeys.first?.mods, KeyMods.superKey)
+        XCTAssertEqual(sentKeys.first?.action, KeyActionCode.press)
+        XCTAssertNil(sentKeys.first?.text)
+
+        // CapsLock + Cmd+C still matches Copy and forwards Super+c when no native selection exists.
+        sentKeys.removeAll()
+        let capsCmdC = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .capsLock],
+            timestamp: 0,
+            windowNumber: win.windowNumber,
+            context: nil,
+            characters: "C",
+            charactersIgnoringModifiers: "C",
+            isARepeat: false,
+            keyCode: 0x08
+        ))
+        XCTAssertTrue(view.performKeyEquivalent(with: capsCmdC))
+        XCTAssertEqual(sentKeys.count, 1)
+        XCTAssertEqual(sentKeys.first?.code, UInt32(UnicodeScalar("c").value))
+        XCTAssertEqual(sentKeys.first?.mods, KeyMods.superKey | KeyMods.capsLock)
+
+        // Rebinding Cmd+C to another action (e.g. new_tab) must NOT hijack Cmd+C in performKeyEquivalent.
+        sentKeys.removeAll()
+        _ = MainMenu.applyKeys(["cmd+c": "new_tab"], commands: [], in: main)
+        XCTAssertFalse(view.performKeyEquivalent(with: cmdC))
+        XCTAssertTrue(sentKeys.isEmpty)
+    }
 }

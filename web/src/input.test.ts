@@ -421,3 +421,106 @@ test("Input gates key/text/paste when readOnly is true while preserving Find, Co
     else (globalThis as { window?: unknown }).window = prevWin;
   }
 });
+
+test("Input forwards Cmd+C with SUPER when no terminal or DOM selection is active on macOS", () => {
+  if (!isMac) return;
+  const area = makeTarget();
+  const doc = makeTarget();
+  const win = makeTarget();
+
+  const prevDoc = (globalThis as { document?: unknown }).document;
+  const prevWin = (globalThis as { window?: unknown }).window;
+  let domSelection = "";
+  (globalThis as { document?: unknown }).document = {
+    getElementById: () => area,
+    addEventListener: doc.addEventListener,
+  };
+  (globalThis as { window?: unknown }).window = {
+    addEventListener: win.addEventListener,
+    getSelection: () => ({ toString: () => domSelection }),
+  };
+
+  try {
+    let selectionText = "";
+    let keyReturn = true;
+    let readOnly = false;
+    let activity = 0;
+    const keys: Array<{ pane: number; code: string; key: string; mods: number; action: number }> = [];
+    const client = {
+      selection_text: () => selectionText,
+      key: (pane: number, code: string, key: string, mods: number, action: number) => {
+        keys.push({ pane, code, key, mods, action });
+        return keyReturn;
+      },
+    };
+    const conn = {
+      client,
+      with: <T>(f: (c: typeof client) => T) => f(client),
+    } as unknown as Conn;
+
+    const view = { canvas: makeTarget() } as unknown as PaneView;
+    new Input(conn, {
+      target: () => ({ pane: 7, view }),
+      onActivity: () => {
+        activity += 1;
+      },
+      preedit: () => {},
+      readOnly: () => readOnly,
+    });
+
+    const fireCmdC = () => {
+      let prevented = false;
+      area.emit("keydown", {
+        code: "KeyC",
+        key: "c",
+        keyCode: 67,
+        repeat: false,
+        ctrlKey: false,
+        altKey: false,
+        metaKey: true,
+        shiftKey: false,
+        isComposing: false,
+        preventDefault: () => {
+          prevented = true;
+        },
+      });
+      return prevented;
+    };
+
+    // 1. No terminal or DOM selection + Kitty protocol active (c.key returns true): forwards Super+c.
+    expect(fireCmdC()).toBe(true);
+    expect(keys).toEqual([{ pane: 7, code: "KeyC", key: "c", mods: 8, action: 0 }]);
+    expect(activity).toBe(1);
+
+    // 2. Legacy shell (c.key returns false): does not preventDefault or count activity.
+    keys.length = 0;
+    keyReturn = false;
+    expect(fireCmdC()).toBe(false);
+    expect(keys).toEqual([{ pane: 7, code: "KeyC", key: "c", mods: 8, action: 0 }]);
+    expect(activity).toBe(1);
+
+    // 3. Active browser DOM selection: leave Cmd+C to the browser.
+    keys.length = 0;
+    keyReturn = true;
+    domSelection = "selected ui text";
+    expect(fireCmdC()).toBe(false);
+    expect(keys).toEqual([]);
+
+    // 4. Read-only mode: never forward key to PTY.
+    domSelection = "";
+    readOnly = true;
+    expect(fireCmdC()).toBe(false);
+    expect(keys).toEqual([]);
+
+    // 5. Active Thurm terminal selection: copies native selection instead of forwarding Super+c.
+    readOnly = false;
+    selectionText = "terminal text";
+    expect(fireCmdC()).toBe(true);
+    expect(keys).toEqual([]);
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = prevDoc;
+    if (prevWin === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWin;
+  }
+});
