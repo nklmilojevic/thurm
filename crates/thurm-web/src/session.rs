@@ -883,6 +883,35 @@ impl Session {
         KeyResult::Sent
     }
 
+    pub fn key_if_encoded(
+        &mut self,
+        pane: PaneId,
+        code: &str,
+        key: &str,
+        mods: u8,
+        action: KeyAction,
+    ) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let Some(ev) = keys::key_event(code, key, mods, action) else {
+            return false;
+        };
+        let Some(p) = self.panes.get_mut(&pane) else {
+            return false;
+        };
+        if p.term.is_copy_mode() {
+            return false;
+        }
+        let bytes = p.term.key(&ev);
+        if bytes.is_empty() {
+            return false;
+        }
+        self.notify(Request::Input { pane, data: bytes });
+        self.frame_event(pane);
+        true
+    }
+
     /// Text the browser's input produced (IME commits, dead keys, a layout's composed
     /// characters).
     pub fn text(&mut self, pane: PaneId, text: &str) {
@@ -1328,6 +1357,30 @@ mod tests {
             s.key(1, "KeyE", "Dead", 0, KeyAction::Press),
             KeyResult::Ignored
         ));
+        assert!(sent(&mut s).is_empty());
+    }
+
+    #[test]
+    fn key_if_encoded_distinguishes_legacy_and_kitty_super_c() {
+        let mut s = Session::new(true);
+        sent(&mut s);
+
+        assert!(!s.key_if_encoded(1, "KeyC", "c", thurm_proto::mods::SUPER, KeyAction::Press));
+        assert!(sent(&mut s).is_empty());
+
+        attach(&mut s, 1, b"shell$ ");
+        assert!(!s.key_if_encoded(1, "KeyC", "c", thurm_proto::mods::SUPER, KeyAction::Press));
+        assert!(sent(&mut s).is_empty());
+
+        attach(&mut s, 2, b"\x1b[>5u");
+        assert!(s.key_if_encoded(2, "KeyC", "c", thurm_proto::mods::SUPER, KeyAction::Press));
+        match &sent(&mut s)[0].request {
+            Request::Input { pane: 2, data } => assert_eq!(data, b"\x1b[99;9u"),
+            other => panic!("{other:?}"),
+        }
+
+        s.set_read_only(true);
+        assert!(!s.key_if_encoded(2, "KeyC", "c", thurm_proto::mods::SUPER, KeyAction::Press));
         assert!(sent(&mut s).is_empty());
     }
 

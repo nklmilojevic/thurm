@@ -572,5 +572,71 @@ final class MainMenuTests: XCTestCase {
         view.keyDown(with: nonLatinCmdC)
         XCTAssertEqual(sentKeys.count, 1)
         XCTAssertEqual(sentKeys.first?.mods, KeyMods.superKey)
+
+        sentKeys.removeAll()
+        var plainInputs: [String] = []
+        view.plainInputSenderForTesting = { _, text in plainInputs.append(text) }
+        _ = MainMenu.applyKeys(["cmd+left": "copy"], commands: [], in: main)
+        let cmdLeft = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown,
+            location: .zero,
+            modifierFlags: [.command, .numericPad, .function],
+            timestamp: 0,
+            windowNumber: win.windowNumber,
+            context: nil,
+            characters: String(UnicodeScalar(NSLeftArrowFunctionKey)!),
+            charactersIgnoringModifiers: String(UnicodeScalar(NSLeftArrowFunctionKey)!),
+            isARepeat: false,
+            keyCode: 0x7B
+        ))
+        XCTAssertTrue(view.performKeyEquivalent(with: cmdLeft))
+        XCTAssertEqual(sentKeys.count, 1)
+        XCTAssertEqual(sentKeys.first?.kind, KeyKind.named)
+        XCTAssertEqual(sentKeys.first?.code, KeyMapping.named[0x7B])
+        XCTAssertEqual(sentKeys.first?.mods, KeyMods.superKey)
+        XCTAssertTrue(plainInputs.isEmpty)
+
+        sentKeys.removeAll()
+        _ = MainMenu.applyKeys([:], commands: [], in: main)
+        view.accessibilitySnapshot.show(lines: ["prompt"], cols: 20)
+        var modeInfo = view.accessibilitySnapshot.info
+        modeInfo.modes = 1 << 19
+        view.accessibilitySnapshot.applyTestFrame(info: modeInfo, cells: view.accessibilitySnapshot.cells)
+        XCTAssertTrue(view.performKeyEquivalent(with: cmdC))
+        let cmdCUp = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyUp,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: win.windowNumber,
+            context: nil,
+            characters: "c",
+            charactersIgnoringModifiers: "c",
+            isARepeat: false,
+            keyCode: 0x08
+        ))
+        view.keyUp(with: cmdCUp)
+        XCTAssertEqual(sentKeys.count, 2)
+        XCTAssertEqual(sentKeys[0].action, KeyActionCode.press)
+        XCTAssertEqual(sentKeys[0].mods, KeyMods.superKey)
+        XCTAssertEqual(sentKeys[1].action, KeyActionCode.release)
+        XCTAssertEqual(sentKeys[1].code, UInt32(UnicodeScalar("c").value))
+        XCTAssertEqual(sentKeys[1].mods, KeyMods.superKey)
+
+        sentKeys.removeAll()
+        let cmdKUp = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyUp,
+            location: .zero,
+            modifierFlags: [.command],
+            timestamp: 0,
+            windowNumber: win.windowNumber,
+            context: nil,
+            characters: "k",
+            charactersIgnoringModifiers: "k",
+            isARepeat: false,
+            keyCode: 0x28
+        ))
+        view.keyUp(with: cmdKUp)
+        XCTAssertTrue(sentKeys.isEmpty)
     }
 }

@@ -236,6 +236,16 @@ impl Client {
         )
     }
 
+    pub fn key_if_encoded(&mut self, id: f64, code: &str, key: &str, mods: u8, action: u8) -> bool {
+        let action = match action {
+            1 => KeyAction::Repeat,
+            2 => KeyAction::Release,
+            _ => KeyAction::Press,
+        };
+        self.session
+            .key_if_encoded(pane(id), code, key, mods, action)
+    }
+
     pub fn text(&mut self, id: f64, text: &str) {
         self.session.text(pane(id), text);
     }

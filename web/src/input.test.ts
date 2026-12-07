@@ -423,7 +423,6 @@ test("Input gates key/text/paste when readOnly is true while preserving Find, Co
 });
 
 test("Input forwards Cmd+C with SUPER when no terminal or DOM selection is active on macOS", () => {
-  if (!isMac) return;
   const area = makeTarget();
   const doc = makeTarget();
   const win = makeTarget();
@@ -445,11 +444,15 @@ test("Input forwards Cmd+C with SUPER when no terminal or DOM selection is activ
     let keyReturn = true;
     let readOnly = false;
     let activity = 0;
-    const keys: Array<{ pane: number; code: string; key: string; mods: number; action: number }> = [];
+    const keys: Array<{ method: string; pane: number; code: string; key: string; mods: number; action: number }> = [];
     const client = {
       selection_text: () => selectionText,
+      key_if_encoded: (pane: number, code: string, key: string, mods: number, action: number) => {
+        keys.push({ method: "key_if_encoded", pane, code, key, mods, action });
+        return keyReturn;
+      },
       key: (pane: number, code: string, key: string, mods: number, action: number) => {
-        keys.push({ pane, code, key, mods, action });
+        keys.push({ method: "key", pane, code, key, mods, action });
         return keyReturn;
       },
     };
@@ -466,6 +469,7 @@ test("Input forwards Cmd+C with SUPER when no terminal or DOM selection is activ
       },
       preedit: () => {},
       readOnly: () => readOnly,
+      isMac: true,
     });
 
     const fireCmdC = () => {
@@ -488,13 +492,45 @@ test("Input forwards Cmd+C with SUPER when no terminal or DOM selection is activ
     };
 
     expect(fireCmdC()).toBe(true);
-    expect(keys).toEqual([{ pane: 7, code: "KeyC", key: "c", mods: 8, action: 0 }]);
+    expect(keys).toEqual([{ method: "key_if_encoded", pane: 7, code: "KeyC", key: "c", mods: 8, action: 0 }]);
     expect(activity).toBe(1);
+
+    area.emit("keyup", {
+      code: "KeyC",
+      key: "c",
+      keyCode: 67,
+      repeat: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: true,
+      shiftKey: false,
+      isComposing: false,
+      preventDefault: () => {},
+    });
+    expect(keys).toEqual([
+      { method: "key_if_encoded", pane: 7, code: "KeyC", key: "c", mods: 8, action: 0 },
+      { method: "key", pane: 7, code: "KeyC", key: "c", mods: 8, action: 2 },
+    ]);
+
+    keys.length = 0;
+    area.emit("keyup", {
+      code: "KeyK",
+      key: "k",
+      keyCode: 75,
+      repeat: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: true,
+      shiftKey: false,
+      isComposing: false,
+      preventDefault: () => {},
+    });
+    expect(keys).toEqual([{ method: "key", pane: 7, code: "KeyK", key: "k", mods: 0, action: 2 }]);
 
     keys.length = 0;
     keyReturn = false;
     expect(fireCmdC()).toBe(false);
-    expect(keys).toEqual([{ pane: 7, code: "KeyC", key: "c", mods: 8, action: 0 }]);
+    expect(keys).toEqual([{ method: "key_if_encoded", pane: 7, code: "KeyC", key: "c", mods: 8, action: 0 }]);
     expect(activity).toBe(1);
 
     keys.length = 0;

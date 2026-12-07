@@ -499,7 +499,7 @@ void thurm_mouse(thurm_client *client, thurm_pane_id pane, const thurm_mouse_eve
 void thurm_wheel(thurm_client *client, thurm_pane_id pane, int32_t lines, uint16_t col,
                  uint16_t row, uint8_t mods);
 
-/* Whether the pane's local terminal copy currently has an active selection (lock-free). */
+/* Whether the pane's local terminal copy has an active selection. Does not lock the pane or perform RPC. */
 bool thurm_has_selection(thurm_client *client, thurm_pane_id pane);
 
 /* ---------------------------------------------------------------------------------------

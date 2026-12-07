@@ -160,6 +160,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         let query: Int
     }
     var pendingFallbackTab: PendingFallbackTab?
+    var forwardedCopyKeyCodes: Set<UInt16> = []
     var isDetached = false
     /// Test hooks for exercising async tab completion without a live daemon or key window.
     var completionRequester: ((PaneKey, @escaping @MainActor @Sendable (Any?) -> Void) -> Void)?
@@ -637,6 +638,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         smoothResizeStart = 0
         renderer.clearResizeTransition()
         pendingFallbackTab = nil
+        forwardedCopyKeyCodes.removeAll()
         if isInCopyMode {
             exitCopyModeSession()
         } else {
@@ -932,6 +934,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     override func resignFirstResponder() -> Bool {
         let ok = super.resignFirstResponder()
         if ok {
+            forwardedCopyKeyCodes.removeAll()
             reportFocus(hasResponder: false)
             needsRender = true
         }

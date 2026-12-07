@@ -16,12 +16,12 @@ const SUPER = 8;
 const CAPS_LOCK = 64;
 const NUM_LOCK = 128;
 
-export function mods(e: KeyboardEvent | MouseEvent): number {
+export function mods(e: KeyboardEvent | MouseEvent, mac = isMac): number {
   let m = 0;
   if (e.shiftKey) m |= SHIFT;
   if (e.altKey) m |= ALT;
   if (e.ctrlKey) m |= CTRL;
-  if (e.metaKey && !isMac) m |= SUPER;
+  if (e.metaKey && !mac) m |= SUPER;
   if (e.getModifierState?.("CapsLock")) m |= CAPS_LOCK;
   if (e.getModifierState?.("NumLock")) m |= NUM_LOCK;
   return m;
@@ -34,6 +34,7 @@ export type InputCallbacks = {
   onActivity: () => void;
   preedit: (text: string) => void;
   readOnly?: () => boolean;
+  isMac?: boolean;
   isCopyMode?: (pane: number) => boolean;
   onToggleCopyMode?: (pane: number) => void;
   onCopyModeResult?: (pane: number, result: CopyModeKeyResult) => void;
@@ -65,22 +66,29 @@ export function heldButton(buttons: number): number {
 
 export class Input {
   readonly area = document.getElementById("input") as HTMLTextAreaElement;
+  private readonly mac: boolean;
   private composing = false;
   private wheelPx = 0;
   private hovered: { pane: number; view: PaneView; clientX: number; clientY: number } | null = null;
   private pendingLinkClick: { pane: number; url: string } | null = null;
+  private forwardedCopyKeys = new Set<string>();
 
   constructor(
     private conn: Conn,
     private cb: InputCallbacks,
   ) {
+    this.mac = cb.isMac ?? isMac;
     const a = this.area;
     a.addEventListener("keydown", (e) => this.keydown(e));
     a.addEventListener("keyup", (e) => {
-      if (this.cb.readOnly?.()) return;
+      if (e.key === "Meta") {
+        this.forwardedCopyKeys.clear();
+      }
       const t = this.cb.target();
-      if (t && this.cb.isCopyMode?.(t.pane)) return;
-      this.key(e, 2);
+      const wasForwardedCopy = t ? this.forwardedCopyKeys.delete(`${t.pane}:${e.code}`) : false;
+      if (this.cb.readOnly?.()) return;
+      if (!t || this.cb.isCopyMode?.(t.pane)) return;
+      this.key(e, 2, wasForwardedCopy && e.metaKey ? SUPER : 0);
     });
     a.addEventListener("compositionstart", () => {
       this.composing = true;
@@ -133,7 +141,10 @@ export class Input {
     window.addEventListener("pointerup", () => {
       this.pendingLinkClick = null;
     });
-    window.addEventListener("blur", () => this.clearHover());
+    window.addEventListener("blur", () => {
+      this.forwardedCopyKeys.clear();
+      this.clearHover();
+    });
   }
 
   focus() {
@@ -158,7 +169,7 @@ export class Input {
   private syncModifierHover(e: KeyboardEvent) {
     if (!this.hovered) return;
     const { view, clientX, clientY } = this.hovered;
-    this.updateViewHover(view, clientX, clientY, isLinkModifier(e, isMac));
+    this.updateViewHover(view, clientX, clientY, isLinkModifier(e, this.mac));
   }
 
   private updateViewHover(view: PaneView, clientX: number, clientY: number, modHeld: boolean) {
@@ -177,7 +188,7 @@ export class Input {
     const k = e.key.toLowerCase();
 
     // Find bar: Cmd+F on Mac, Ctrl+Shift+F elsewhere.
-    const findCombo = isMac
+    const findCombo = this.mac
       ? e.metaKey && !e.ctrlKey && !e.altKey && !e.shiftKey
       : e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey;
     if (findCombo && k === "f" && t) {
@@ -187,11 +198,11 @@ export class Input {
     }
 
     // Copy Mode toggle: Cmd+Shift+C on Mac, Ctrl+Shift+C elsewhere (when no mouse selection is waiting to copy).
-    const copyModeCombo = isMac
+    const copyModeCombo = this.mac
       ? e.metaKey && e.shiftKey && !e.ctrlKey && !e.altKey
       : e.ctrlKey && e.shiftKey && !e.metaKey && !e.altKey;
     if (copyModeCombo && k === "c" && t) {
-      if (!isMac && !this.cb.isCopyMode?.(t.pane)) {
+      if (!this.mac && !this.cb.isCopyMode?.(t.pane)) {
         const text = this.conn.client?.selection_text(t.pane) ?? "";
         if (text) {
           e.preventDefault();
@@ -204,7 +215,7 @@ export class Input {
       return;
     }
 
-    const copyCombo = isMac ? e.metaKey && !e.shiftKey && !e.ctrlKey && !e.altKey : e.ctrlKey && e.shiftKey;
+    const copyCombo = this.mac ? e.metaKey && !e.shiftKey && !e.ctrlKey && !e.altKey : e.ctrlKey && e.shiftKey;
     if (copyCombo && k === "c") {
       if (t && this.cb.isCopyMode?.(t.pane)) {
         const raw = this.conn.with((c) => c.copy_mode_key(t.pane, "KeyY", "y", 0, 0));
@@ -218,9 +229,10 @@ export class Input {
       if (text) {
         e.preventDefault();
         void navigator.clipboard?.writeText(text).catch(() => document.execCommand("copy"));
-      } else if (isMac && t && !this.cb.readOnly?.() && !window.getSelection?.()?.toString()) {
-        const sent = this.conn.with((c) => c.key(t.pane, e.code, e.key, mods(e) | SUPER, e.repeat ? 1 : 0));
+      } else if (this.mac && t && !this.cb.readOnly?.() && !window.getSelection?.()?.toString()) {
+        const sent = this.conn.with((c) => c.key_if_encoded(t.pane, e.code, e.key, mods(e, this.mac) | SUPER, e.repeat ? 1 : 0));
         if (sent) {
+          if (!e.repeat) this.forwardedCopyKeys.add(`${t.pane}:${e.code}`);
           e.preventDefault();
           this.cb.onActivity();
         }
@@ -229,7 +241,7 @@ export class Input {
     }
     // Paste comes as a paste event; Cmd shortcuts belong to the browser on a Mac.
     if (copyCombo && k === "v") return;
-    if (isMac && e.metaKey) return;
+    if (this.mac && e.metaKey) return;
 
     if (t && this.cb.isCopyMode?.(t.pane)) {
       const m = this.keyMods(e);
@@ -254,18 +266,18 @@ export class Input {
     this.key(e, e.repeat ? 1 : 0);
   }
 
-  private keyMods(e: KeyboardEvent): number {
-    let m = mods(e);
+  private keyMods(e: KeyboardEvent, extraMods = 0): number {
+    let m = mods(e, this.mac) | extraMods;
     // Option composes characters on a Mac (é, ∑): the character is the key, without Alt.
-    if (isMac && e.altKey && [...e.key].length === 1 && !e.ctrlKey) m &= ~ALT;
+    if (this.mac && e.altKey && [...e.key].length === 1 && !e.ctrlKey) m &= ~ALT;
     return m;
   }
 
-  private key(e: KeyboardEvent, action: number) {
+  private key(e: KeyboardEvent, action: number, extraMods = 0) {
     if (this.cb.readOnly?.()) return;
     const t = this.cb.target();
     if (!t || this.composing) return;
-    const m = this.keyMods(e);
+    const m = this.keyMods(e, extraMods);
     const sent = this.conn.with((c) => c.key(t.pane, e.code, e.key, m, action));
     if (sent) {
       e.preventDefault();
@@ -303,12 +315,12 @@ export class Input {
       const cell = view.cellAt(x, y);
       const button = kind === 2 ? heldButton(e.buttons) : pressedButton(e.button);
       this.conn.with((cl) =>
-        cl.mouse(pane, kind, button, mods(e), Math.min(Math.max(e.detail, 1), 3), cell.col, cell.row, cell.rightHalf, Math.round(x), Math.round(y)),
+        cl.mouse(pane, kind, button, mods(e, this.mac), Math.min(Math.max(e.detail, 1), 3), cell.col, cell.row, cell.rightHalf, Math.round(x), Math.round(y)),
       );
     };
     c.addEventListener("pointerdown", (e) => {
       this.hovered = { pane, view, clientX: e.clientX, clientY: e.clientY };
-      if (e.button === 0 && isLinkModifier(e, isMac)) {
+      if (e.button === 0 && isLinkModifier(e, this.mac)) {
         const r = c.getBoundingClientRect();
         const cell = view.cellAt(e.clientX - r.left, e.clientY - r.top);
         const hit = view.linkAt(cell.col, cell.row);
@@ -329,7 +341,7 @@ export class Input {
     });
     c.addEventListener("pointermove", (e) => {
       this.hovered = { pane, view, clientX: e.clientX, clientY: e.clientY };
-      this.updateViewHover(view, e.clientX, e.clientY, isLinkModifier(e, isMac));
+      this.updateViewHover(view, e.clientX, e.clientY, isLinkModifier(e, this.mac));
       const r = c.getBoundingClientRect();
       const cell = view.cellAt(e.clientX - r.left, e.clientY - r.top);
       this.cb.onPointerMoveCell?.(pane, cell.col, cell.row);
@@ -340,7 +352,7 @@ export class Input {
       const pending = this.pendingLinkClick;
       if (pending?.pane === pane) {
         this.pendingLinkClick = null;
-        if (isLinkModifier(e, isMac)) {
+        if (isLinkModifier(e, this.mac)) {
           const r = c.getBoundingClientRect();
           const cell = view.cellAt(e.clientX - r.left, e.clientY - r.top);
           const hit = view.linkAt(cell.col, cell.row);
@@ -373,7 +385,7 @@ export class Input {
         const r = c.getBoundingClientRect();
         const cell = view.cellAt(e.clientX - r.left, e.clientY - r.top);
         // Positive is up, toward history.
-        this.conn.with((cl) => cl.wheel(pane, -lines, cell.col, cell.row, mods(e)));
+        this.conn.with((cl) => cl.wheel(pane, -lines, cell.col, cell.row, mods(e, this.mac)));
       },
       { passive: false },
     );
