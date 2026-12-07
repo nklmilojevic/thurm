@@ -1,5 +1,42 @@
 # Changelog
 
+## v0.38.0 - 2026-12-07
+
+This release adds Agent Chat, a permission dock, a policy engine, and direct SSH and Mosh hosts. It also fixes clipboard, PATH, and Git safety problems.
+
+### New features
+
+- Agent Chat is a new, opt-in view for agent panes, with inline image previews. Set `[agents] default_view` to `chat`, or press `⇧⌘M`, to use it.
+- The permission dock shows the exact command or path an agent asks to run. You can allow, deny, or interrupt the agent there. Press `⌘⇧I` to open the Agent Attention Inbox for all hosts.
+- `[agents.policy]` sets rules that allow, deny, escalate, or ask for agent tool calls. Use `thurm agent audit` to read the log of policy decisions.
+- The Diff tab in the right inspector shows git changes and draws only visible rows, so large diffs stay fast. Select a file, hunk, or line range to send it to the agent as a review comment.
+- Use `thurm task` to run an agent in its own git worktree or jj workspace. Use `thurm task compare` to view several agents side by side and merge the best result.
+- Direct SSH and Mosh hosts connect without Tailscale. Add one with `thurm remote add --direct` or in the Remote Hosts settings.
+- Use `thurm wireguard` to manage profiles. Mosh works over WireGuard, `thurm remote doctor` checks OpenCode, and the `[wireguard.listen]` listener restarts cleanly on the same port.
+- Thurm finds hosts on your tailnet with `thurm remote discover`. Hosts can also share a signed host book between your devices.
+- A browser pane shows a web page beside your terminal, and remote dev servers open through an automatic tunnel. Control it with `thurm browser` or the `thurm.browser` Lua functions.
+- Each semantic command block has a sticky header, fold, pin, and Send Failure to Agent actions. Settings in `[terminal]`, such as `command_blocks_gutter`, change how blocks look.
+- Set `[ai]` to use Apple Intelligence, Ollama, MLX, or an OpenAI-compatible server. `thurm replay export` saves a pane as a redacted `.cast` file that starts at the first output.
+- Set `enabled` in `[daemon.persistent_scrollback]` to keep scrollback across a reboot, encrypted with a Keychain key. After a reboot, a picker lets you choose which programs to resume.
+- `thurm mcp` runs a Model Context Protocol server for agents, over stdio or a loopback HTTP port. It lets agents use panes, todo lists, diffs, ports, and browser pages in one workspace by default.
+- Plugins can show badges in the pane header and sidebar, and inspector panels. The `thurm.ui` Lua helpers build them.
+- `thurm share create` makes a guest link for one pane or a workspace. Guests can view the pane in a browser, and you approve any request to control it.
+- The web client adds clickable links, Copy Mode, scrollback search, a font popover, and light and dark theme sync. It also adds layout controls for splits and tabs.
+- thurm-nvim syncs Neovim tabs, splits, and window moves with Thurm. Neovim splits open as native Thurm panes.
+- The sidebar is compact and lists all hosts by default. Set `window.sidebar_compact` and `window.sidebar_by_host` to `false` to change it.
+
+### Fixes
+
+- Git safety checks no longer fail on clean repos when Thurm starts from the Dock.
+- Thurm finds `git` and `jj` from your login shell PATH, including Nix and Homebrew, when it starts from the Dock.
+- Copies from SSH sessions reach the desktop clipboard when the remote host runs macOS. `pbcopy` and `pbpaste` work on macOS hosts.
+- Pi copies reach attached Thurm clients. Thurm sets `PI_CLIPBOARD_OSC52=1` when `terminal.osc52` allows copy.
+
+### Other changes
+
+- The documentation covers the features in this release.
+- The documentation site uses the new thurm.rs theme and plain language.
+
 ## v0.37.0 - 2026-12-06
 
 This release adds userspace WireGuard tunnels, Vim-style Copy Mode, `thurm migrate`, and a Diagnostics window. It also improves Settings and fixes macOS shortcuts, Program Resume, and concurrency races.
