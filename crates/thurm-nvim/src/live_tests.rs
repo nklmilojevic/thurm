@@ -1109,6 +1109,309 @@ fn tabclose_and_tabonly_preserve_other_tabs_external_splits() {
 }
 
 #[test]
+fn tabclose_dirty_tab_returns_e37_without_hanging_and_bang_closes() {
+    let Some(mut live) = Live::start() else {
+        eprintln!("no nvim on PATH: skipped");
+        return;
+    };
+    let (first, _) = setup(&mut live);
+    let t1 = nvim::handle(
+        &live
+            .lua("return thurm_nvim.tab_of(...)", vec![first.into()])
+            .unwrap(),
+    )
+    .unwrap();
+    live.call(
+        "nvim_buf_set_lines",
+        vec![
+            0.into(),
+            0.into(),
+            (-1).into(),
+            false.into(),
+            Value::Array(vec!["tab1_a".into()]),
+        ],
+    )
+    .unwrap();
+    live.call("nvim_command", vec!["vnew".into()]).unwrap();
+    live.settle();
+    let w1b = nvim::handle(&live.note("thurm_split").unwrap()[0]).unwrap();
+    live.lua(
+        "thurm_nvim.adopt(...)",
+        vec![w1b.into(), 20.into(), 10.into()],
+    )
+    .unwrap();
+    live.settle();
+    live.call(
+        "nvim_buf_set_lines",
+        vec![
+            0.into(),
+            0.into(),
+            (-1).into(),
+            false.into(),
+            Value::Array(vec!["tab1_b".into()]),
+        ],
+    )
+    .unwrap();
+
+    // Open Tab 2 with a dirty buffer under `set nohidden`.
+    live.call("nvim_command", vec!["tabnew".into()]).unwrap();
+    live.settle();
+    let w2 = nvim::handle(&live.note("thurm_win_tab").unwrap()[0]).unwrap();
+    let t2 = nvim::handle(
+        &live
+            .lua("return thurm_nvim.tab_of(...)", vec![w2.into()])
+            .unwrap(),
+    )
+    .unwrap();
+    live.lua(
+        "thurm_nvim.adopt(...)",
+        vec![w2.into(), 40.into(), 10.into()],
+    )
+    .unwrap();
+    live.settle();
+    live.call("nvim_command", vec!["set nohidden".into()])
+        .unwrap();
+    live.call(
+        "nvim_buf_set_lines",
+        vec![
+            0.into(),
+            0.into(),
+            (-1).into(),
+            false.into(),
+            Value::Array(vec!["dirty_nohidden".into()]),
+        ],
+    )
+    .unwrap();
+
+    let call_bounded = |live: &mut Live, cmd: &str| -> Result<Value, String> {
+        let id = live.nvim.request("nvim_command", vec![cmd.into()]).unwrap();
+        live.nvim.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match live.rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(Message::Response { id: got, result }) if got == id => {
+                    return result.map_err(|e| nvim::error_text(&e));
+                }
+                Ok(m) => live.take(m),
+                Err(_) => {}
+            }
+        }
+        panic!("{cmd} hung / wedged Neovim");
+    };
+
+    let external_snapshot = |live: &mut Live| -> Vec<(String, bool, Option<i64>)> {
+        let res = live
+            .lua(
+                "local out = {}
+                 for _, w in ipairs(vim.api.nvim_list_wins()) do
+                   if vim.api.nvim_win_get_config(w).external then
+                     local b = vim.api.nvim_win_get_buf(w)
+                     local l = vim.api.nvim_buf_get_lines(b, 0, 1, false)[1] or ''
+                     table.insert(out, {l, vim.bo[b].modified, thurm_nvim.tab_of(w)})
+                   end
+                 end
+                 return out",
+                vec![],
+            )
+            .unwrap();
+        res.as_array()
+            .unwrap()
+            .iter()
+            .map(|row| {
+                let a = row.as_array().unwrap();
+                (
+                    a[0].as_str().unwrap().to_owned(),
+                    a[1].as_bool().unwrap(),
+                    nvim::handle(&a[2]),
+                )
+            })
+            .collect()
+    };
+
+    // `:tabclose` on dirty Tab 2 fails cleanly with E37 without wedging Neovim.
+    let err = call_bounded(&mut live, "tabclose").unwrap_err();
+    assert!(err.contains("E37"), "expected E37, got: {err}");
+    live.settle();
+    assert_eq!(
+        live.lua("return vim.api.nvim_get_mode().mode", vec![])
+            .unwrap()
+            .as_str(),
+        Some("n")
+    );
+    assert_eq!(
+        live.lua("return #vim.api.nvim_list_tabpages()", vec![])
+            .unwrap()
+            .as_i64(),
+        Some(2)
+    );
+    let snap = external_snapshot(&mut live);
+    assert_eq!(snap.len(), 3, "all 3 windows survive aborted :tabclose: {snap:?}");
+    assert!(snap.iter().any(|(l, _, t)| l == "tab1_a" && *t == Some(t1)));
+    assert!(snap.iter().any(|(l, _, t)| l == "tab1_b" && *t == Some(t1)));
+    assert!(snap.iter().any(|(l, m, t)| l == "dirty_nohidden" && *m && *t == Some(t2)));
+
+    // `:tabclose!` succeeds cleanly and preserves Tab 1.
+    call_bounded(&mut live, "tabclose!").unwrap();
+    live.settle();
+    assert_eq!(
+        live.lua("return #vim.api.nvim_list_tabpages()", vec![])
+            .unwrap()
+            .as_i64(),
+        Some(1)
+    );
+    let snap_after = external_snapshot(&mut live);
+    assert_eq!(snap_after.len(), 2);
+
+    // Same under `set hidden` + `bufhidden=delete` in Tab 3.
+    live.call("nvim_command", vec!["set hidden".into()]).unwrap();
+    live.call("nvim_command", vec!["tabnew".into()]).unwrap();
+    live.settle();
+    let w3 = nvim::handle(&live.note("thurm_win_tab").unwrap()[0]).unwrap();
+    let t3 = nvim::handle(
+        &live
+            .lua("return thurm_nvim.tab_of(...)", vec![w3.into()])
+            .unwrap(),
+    )
+    .unwrap();
+    live.lua(
+        "thurm_nvim.adopt(...)",
+        vec![w3.into(), 40.into(), 10.into()],
+    )
+    .unwrap();
+    live.settle();
+    live.lua("vim.bo[0].bufhidden = 'delete'", vec![]).unwrap();
+    live.call(
+        "nvim_buf_set_lines",
+        vec![
+            0.into(),
+            0.into(),
+            (-1).into(),
+            false.into(),
+            Value::Array(vec!["dirty_bh_delete".into()]),
+        ],
+    )
+    .unwrap();
+    let err2 = call_bounded(&mut live, "tabclose").unwrap_err();
+    assert!(err2.contains("E37"), "expected E37, got: {err2}");
+    live.settle();
+    assert_eq!(
+        live.lua("return #vim.api.nvim_list_tabpages()", vec![])
+            .unwrap()
+            .as_i64(),
+        Some(2)
+    );
+    let snap2 = external_snapshot(&mut live);
+    assert!(snap2.iter().any(|(l, m, t)| l == "dirty_bh_delete" && *m && *t == Some(t3)));
+
+    call_bounded(&mut live, "tabclose!").unwrap();
+    live.settle();
+    assert_eq!(
+        live.lua("return #vim.api.nvim_list_tabpages()", vec![])
+            .unwrap()
+            .as_i64(),
+        Some(1)
+    );
+    assert_eq!(external_snapshot(&mut live).len(), 2);
+}
+
+#[test]
+fn tabclose_clean_tab_succeeds_while_other_tab_is_dirty_nohidden() {
+    let Some(mut live) = Live::start() else {
+        eprintln!("no nvim on PATH: skipped");
+        return;
+    };
+    let (first, _) = setup(&mut live);
+    let t1 = nvim::handle(
+        &live
+            .lua("return thurm_nvim.tab_of(...)", vec![first.into()])
+            .unwrap(),
+    )
+    .unwrap();
+    live.call("nvim_command", vec!["set nohidden".into()])
+        .unwrap();
+    live.call(
+        "nvim_buf_set_lines",
+        vec![
+            0.into(),
+            0.into(),
+            (-1).into(),
+            false.into(),
+            Value::Array(vec!["tab1_dirty_a".into()]),
+        ],
+    )
+    .unwrap();
+    live.call("nvim_command", vec!["vnew".into()]).unwrap();
+    live.settle();
+    let w1b = nvim::handle(&live.note("thurm_split").unwrap()[0]).unwrap();
+    live.lua(
+        "thurm_nvim.adopt(...)",
+        vec![w1b.into(), 20.into(), 10.into()],
+    )
+    .unwrap();
+    live.settle();
+    live.call(
+        "nvim_buf_set_lines",
+        vec![
+            0.into(),
+            0.into(),
+            (-1).into(),
+            false.into(),
+            Value::Array(vec!["tab1_dirty_b".into()]),
+        ],
+    )
+    .unwrap();
+
+    // Clean Tab 2 must close cleanly without spurious E445 from Tab 1's dirty buffers.
+    live.call("nvim_command", vec!["tabnew".into()]).unwrap();
+    live.settle();
+    let w2 = nvim::handle(&live.note("thurm_win_tab").unwrap()[0]).unwrap();
+    live.lua(
+        "thurm_nvim.adopt(...)",
+        vec![w2.into(), 40.into(), 10.into()],
+    )
+    .unwrap();
+    live.settle();
+    live.call("nvim_command", vec!["tabclose".into()]).unwrap();
+    live.settle();
+    assert_eq!(
+        live.lua("return #vim.api.nvim_list_tabpages()", vec![])
+            .unwrap()
+            .as_i64(),
+        Some(1)
+    );
+    let res = live
+        .lua(
+            "local out = {}
+             for _, w in ipairs(vim.api.nvim_list_wins()) do
+               if vim.api.nvim_win_get_config(w).external then
+                 local b = vim.api.nvim_win_get_buf(w)
+                 local l = vim.api.nvim_buf_get_lines(b, 0, 1, false)[1] or ''
+                 table.insert(out, {l, vim.bo[b].modified, thurm_nvim.tab_of(w)})
+               end
+             end
+             return out",
+            vec![],
+        )
+        .unwrap();
+    let rows: Vec<_> = res
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            let a = row.as_array().unwrap();
+            (
+                a[0].as_str().unwrap().to_owned(),
+                a[1].as_bool().unwrap(),
+                nvim::handle(&a[2]),
+            )
+        })
+        .collect();
+    assert_eq!(rows.len(), 2, "both dirty Tab 1 splits survive: {rows:?}");
+    assert!(rows.iter().any(|(l, m, t)| l == "tab1_dirty_a" && *m && *t == Some(t1)));
+    assert!(rows.iter().any(|(l, m, t)| l == "tab1_dirty_b" && *m && *t == Some(t1)));
+}
+
+#[test]
 fn background_tab_close_does_not_steal_focus_in_active_tab() {
     let Some(mut live) = Live::start() else {
         eprintln!("no nvim on PATH: skipped");

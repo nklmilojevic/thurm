@@ -515,39 +515,101 @@ api.nvim_create_autocmd('WinClosed', {
 -- pane rebinds deterministically 1-to-1 to its exact `PaneId`.
 local rescued_windows = {}
 local rescue_scheduled = false
+local anchor_swaps = {}
+
+local function with_hidden(fn)
+  local prev = vim.o.hidden
+  vim.o.hidden = true
+  local ok, err = pcall(fn)
+  vim.o.hidden = prev
+  if not ok then error(err) end
+end
 
 local function restore_rescued()
   rescue_scheduled = false
-  if #rescued_windows == 0 then return end
+  if #rescued_windows == 0 and #anchor_swaps == 0 then return end
+  local swaps = anchor_swaps
+  anchor_swaps = {}
   local list = rescued_windows
   rescued_windows = {}
   rescuing_tabs = true
-  for _, item in ipairs(list) do
-    rescued_closing[item.win] = nil
-    if api.nvim_win_is_valid(item.win) then
-      -- Tab close was aborted (e.g. E37) before this window closed.
-      vim.rpcnotify(chan, 'thurm_reopen_cancel', item.win)
-    elseif item.tab and api.nvim_tabpage_is_valid(item.tab) then
-      local buf = item.buf
-      if not buf or not api.nvim_buf_is_valid(buf) then
-        buf = api.nvim_create_buf(true, false)
+  local focus_win = nil
+  local bufs_to_restore = {}
+
+  -- Reopen rescued windows FIRST (with hidden=true & bufhidden='hide') before detaching
+  -- `sw.anchor` from `sw.buf`, so `bufhidden = 'delete'/'wipe'` buffers are never wiped before
+  -- their reopened window attaches them.
+  with_hidden(function()
+    for _, item in ipairs(list) do
+      rescued_closing[item.win] = nil
+      if item.buf and api.nvim_buf_is_valid(item.buf) and item.bufhidden ~= nil then
+        vim.bo[item.buf].bufhidden = 'hide'
+        table.insert(bufs_to_restore, { buf = item.buf, bufhidden = item.bufhidden })
       end
-      local enter = item.was_cur
-      local new_win = api.nvim_open_win(buf, enter, {
-        external = true,
-        width = math.max(item.width, 1),
-        height = math.max(item.height, 1),
-      })
-      win_tabs[new_win] = item.tab
-      if item.view then
-        pcall(api.nvim_win_call, new_win, function() vim.fn.winrestview(item.view) end)
+      if api.nvim_win_is_valid(item.win) then
+        if item.buf and api.nvim_buf_is_valid(item.buf) and api.nvim_win_get_buf(item.win) ~= item.buf then
+          pcall(api.nvim_win_set_buf, item.win, item.buf)
+          if item.view then
+            pcall(api.nvim_win_call, item.win, function() vim.fn.winrestview(item.view) end)
+          end
+        end
+        if item.was_cur then focus_win = item.win end
+        vim.rpcnotify(chan, 'thurm_reopen_cancel', item.win)
+      elseif item.tab and api.nvim_tabpage_is_valid(item.tab) then
+        local buf = item.buf
+        if not buf or not api.nvim_buf_is_valid(buf) then
+          buf = api.nvim_create_buf(true, false)
+        end
+        local enter = item.was_cur
+        local new_win = api.nvim_open_win(buf, enter, {
+          external = true,
+          width = math.max(item.width, 1),
+          height = math.max(item.height, 1),
+        })
+        win_tabs[new_win] = item.tab
+        if item.view then
+          pcall(api.nvim_win_call, new_win, function() vim.fn.winrestview(item.view) end)
+        end
+        if item.was_cur then focus_win = new_win end
+        vim.rpcnotify(chan, 'thurm_reopen_to', item.win, new_win, item.tab)
+      else
+        if item.discard_if_closed and item.buf and api.nvim_buf_is_valid(item.buf) then
+          local used = false
+          for _, w in ipairs(api.nvim_list_wins()) do
+            if api.nvim_win_get_buf(w) == item.buf then
+              used = true
+              break
+            end
+          end
+          if not used then
+            pcall(api.nvim_buf_delete, item.buf, { force = true })
+          end
+        end
+        vim.rpcnotify(chan, 'thurm_reopen_cancel', item.win)
       end
-      vim.rpcnotify(chan, 'thurm_reopen_to', item.win, new_win, item.tab)
-    else
-      vim.rpcnotify(chan, 'thurm_reopen_cancel', item.win)
+    end
+    for _, sw in ipairs(swaps) do
+      if api.nvim_win_is_valid(sw.anchor) and api.nvim_tabpage_is_valid(sw.tab) then
+        local scratch = api.nvim_create_buf(false, true)
+        vim.bo[scratch].bufhidden = 'wipe'
+        pcall(api.nvim_win_set_buf, sw.anchor, scratch)
+      end
+    end
+  end)
+
+  for _, entry in ipairs(bufs_to_restore) do
+    if api.nvim_buf_is_valid(entry.buf) then
+      vim.bo[entry.buf].bufhidden = entry.bufhidden
     end
   end
-  if last and shown(last) then
+
+  if focus_win and shown(focus_win) then
+    local ft = tab_of(focus_win)
+    if ft and api.nvim_tabpage_is_valid(ft) then
+      pcall(api.nvim_set_current_tabpage, ft)
+      pcall(api.nvim_set_current_win, focus_win)
+    end
+  elseif last and shown(last) then
     local lt = tab_of(last)
     if lt and api.nvim_tabpage_is_valid(lt) then
       pcall(api.nvim_set_current_tabpage, lt)
@@ -576,29 +638,88 @@ local function restore_rescued()
   schedule_report()
 end
 
+local function may_block_close(buf)
+  if not vim.bo[buf].modified then return false end
+  local bh = vim.bo[buf].bufhidden
+  return not vim.o.hidden or bh == 'delete' or bh == 'wipe' or bh == 'unload'
+end
+
 api.nvim_create_autocmd('TabClosedPre', {
   group = group,
   callback = function()
     local closing_tab = api.nvim_get_current_tabpage()
     if closing_anchor_tabs[closing_tab] then return end
     local cur_win = api.nvim_get_current_win()
+    local closing_anchor = anchor_of(closing_tab)
+    local moved_dirty_to_anchor = false
     local count = 0
     for _, w in ipairs(api.nvim_list_wins()) do
       if shown(w) then
         local c = api.nvim_win_get_config(w)
         if c.external then
           local t = tab_of(w)
+          local buf = api.nvim_win_get_buf(w)
+          local bh = vim.bo[buf].bufhidden
+          local view = api.nvim_win_call(w, vim.fn.winsaveview)
+          local width = c.width or api.nvim_win_get_width(w)
+          local height = c.height or api.nvim_win_get_height(w)
           if t and t ~= closing_tab and api.nvim_tabpage_is_valid(t) then
+            -- Swap out other tabs' buffers so `tabpage_close` never sees their dirty buffers
+            -- (preventing spurious E445) and reopen them cleanly in TabClosed.
+            local scratch = api.nvim_create_buf(false, true)
+            vim.bo[scratch].bufhidden = 'wipe'
+            with_hidden(function()
+              vim.bo[buf].bufhidden = 'hide'
+              pcall(api.nvim_win_set_buf, w, scratch)
+              vim.bo[buf].bufhidden = bh
+            end)
             rescued_closing[w] = true
             vim.rpcnotify(chan, 'thurm_reopen', w)
             table.insert(rescued_windows, {
               win = w,
               tab = t,
-              buf = api.nvim_win_get_buf(w),
-              width = c.width or api.nvim_win_get_width(w),
-              height = c.height or api.nvim_win_get_height(w),
-              view = api.nvim_win_call(w, vim.fn.winsaveview),
+              buf = buf,
+              bufhidden = bh,
+              width = width,
+              height = height,
+              view = view,
               was_cur = (w == cur_win or w == last),
+            })
+            count = count + 1
+          elseif t == closing_tab and closing_anchor and may_block_close(buf) then
+            -- Move the closing tab's dirty buffer into its ordinary anchor window (and swap any
+            -- additional dirty external windows to clean scratch buffers) so Neovim's
+            -- `tabpage_close` never loops infinitely on E37 for external windows, reports E37
+            -- cleanly once, and honors `:tabclose!` when forced.
+            local scratch = api.nvim_create_buf(false, true)
+            vim.bo[scratch].bufhidden = 'wipe'
+            with_hidden(function()
+              vim.bo[buf].bufhidden = 'hide'
+              if not moved_dirty_to_anchor then
+                moved_dirty_to_anchor = true
+                pcall(api.nvim_win_set_buf, closing_anchor, buf)
+                table.insert(anchor_swaps, {
+                  anchor = closing_anchor,
+                  tab = closing_tab,
+                  buf = buf,
+                  bufhidden = bh,
+                })
+              end
+              pcall(api.nvim_win_set_buf, w, scratch)
+              vim.bo[buf].bufhidden = bh
+            end)
+            rescued_closing[w] = true
+            vim.rpcnotify(chan, 'thurm_reopen', w)
+            table.insert(rescued_windows, {
+              win = w,
+              tab = closing_tab,
+              buf = buf,
+              bufhidden = bh,
+              width = width,
+              height = height,
+              view = view,
+              was_cur = (w == cur_win or w == last),
+              discard_if_closed = true,
             })
             count = count + 1
           end
