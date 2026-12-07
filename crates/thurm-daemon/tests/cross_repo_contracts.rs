@@ -2009,3 +2009,139 @@ fn agent_media_v2_wire_contract_and_frozen_indices() {
         serde_json::to_value(&ev).unwrap()
     );
 }
+
+#[test]
+fn plugin_widget_capabilities_and_ext_wire_contract() {
+    use thurm_proto::CAP_WIDGET_ACTIONS;
+    use thurm_proto::ext::{
+        BadgeInfo, BadgeTarget, BadgeTone, ButtonStyle, ListItem, PanelActionInvoke,
+        PanelActionNotice, PanelInfo, ProgressStyle, TextStyle, WidgetClear, WidgetNode,
+        WidgetsChangedKind, WidgetsChangedNotice, WidgetsListParams, WidgetsSnapshot, method,
+        notice,
+    };
+
+    assert_eq!(CAP_WIDGET_ACTIONS, "widget-actions");
+    assert!(!CAPABILITIES.contains(&CAP_WIDGET_ACTIONS));
+
+    assert_eq!(method::UI_BADGE_SET, "ui.badge.set");
+    assert_eq!(method::UI_BADGE_CLEAR, "ui.badge.clear");
+    assert_eq!(method::UI_PANEL_SET, "ui.panel.set");
+    assert_eq!(method::UI_PANEL_CLEAR, "ui.panel.clear");
+    assert_eq!(method::UI_WIDGETS_LIST, "ui.widgets.list");
+    assert_eq!(method::UI_PANEL_ACTION, "ui.panel.action");
+    assert_eq!(notice::UI_WIDGETS_CHANGED, "ui.widgets_changed");
+    assert_eq!(notice::UI_PANEL_ACTION, "ui.panel.action");
+
+    assert!(!ext::method_blocks(method::UI_BADGE_SET));
+    assert!(!ext::method_blocks(method::UI_BADGE_CLEAR));
+    assert!(!ext::method_blocks(method::UI_PANEL_SET));
+    assert!(!ext::method_blocks(method::UI_PANEL_CLEAR));
+    assert!(!ext::method_blocks(method::UI_WIDGETS_LIST));
+    assert!(ext::method_blocks(method::UI_PANEL_ACTION));
+
+    let snap = WidgetsSnapshot {
+        badges: vec![BadgeInfo {
+            plugin: "plugin:demo".into(),
+            id: "b1".into(),
+            pane: Some(4),
+            text: "ok".into(),
+            icon: Some("checkmark".into()),
+            tone: BadgeTone::Success,
+            tooltip: Some("passing".into()),
+            target: BadgeTarget::Both,
+            order: 1,
+            updated_seq: 10,
+        }],
+        panels: vec![PanelInfo {
+            plugin: "plugin:demo".into(),
+            id: "p1".into(),
+            pane: None,
+            title: "Demo".into(),
+            icon: None,
+            order: 0,
+            nodes: vec![
+                WidgetNode::Progress {
+                    value: 1.0,
+                    max: 2.0,
+                    label: Some("Step".into()),
+                    sublabel: None,
+                    style: ProgressStyle::Bar,
+                    tone: BadgeTone::Accent,
+                },
+                WidgetNode::List {
+                    title: Some("Items".into()),
+                    items: vec![ListItem {
+                        id: Some("i1".into()),
+                        title: "One".into(),
+                        subtitle: None,
+                        badge: Some("new".into()),
+                        icon: None,
+                        tone: BadgeTone::Warning,
+                    }],
+                    empty_text: None,
+                },
+                WidgetNode::Text {
+                    text: "body".into(),
+                    tone: BadgeTone::Neutral,
+                    style: TextStyle::Body,
+                    multiline: false,
+                },
+                WidgetNode::Button {
+                    id: "btn".into(),
+                    label: "Click".into(),
+                    icon: None,
+                    style: ButtonStyle::Primary,
+                    disabled: false,
+                    action: Some("demo.go".into()),
+                    args: Some(serde_json::json!({"x": 1})),
+                },
+            ],
+            updated_seq: 10,
+        }],
+        seq: 10,
+    };
+    let snap_val = serde_json::to_value(&snap).unwrap();
+    assert_keys(&snap_val, &["badges", "panels", "seq"], "WidgetsSnapshot");
+    assert_eq!(json_roundtrip(&snap), snap);
+
+    let invoke = PanelActionInvoke {
+        plugin: "plugin:demo".into(),
+        panel_id: "p1".into(),
+        button_id: "btn".into(),
+        pane: Some(4),
+    };
+    let invoke_val = serde_json::to_value(&invoke).unwrap();
+    assert_keys(
+        &invoke_val,
+        &["plugin", "panel_id", "button_id", "pane"],
+        "PanelActionInvoke",
+    );
+    assert_eq!(json_roundtrip(&invoke), invoke);
+
+    let changed = WidgetsChangedNotice {
+        kind: WidgetsChangedKind::All,
+        seq: 11,
+        pane: Some(4),
+        plugin: Some("plugin:demo".into()),
+    };
+    assert_eq!(json_roundtrip(&changed), changed);
+
+    let action_notice = PanelActionNotice {
+        plugin: "plugin:demo".into(),
+        panel_id: "p1".into(),
+        button_id: "btn".into(),
+        pane: None,
+        source: "thurm-web".into(),
+    };
+    assert_eq!(json_roundtrip(&action_notice), action_notice);
+
+    let clear = WidgetClear {
+        id: None,
+        pane: Some(4),
+        all: true,
+    };
+    assert_eq!(json_roundtrip(&clear), clear);
+
+    let list_params = WidgetsListParams { pane: Some(4) };
+    assert_eq!(json_roundtrip(&list_params), list_params);
+}

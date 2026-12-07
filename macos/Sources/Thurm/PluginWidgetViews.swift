@@ -1,0 +1,864 @@
+import AppKit
+import SwiftUI
+
+// MARK: - Tone Palette Mapping
+
+@MainActor
+extension PluginBadgeTone {
+    func nsColor(in chrome: ChromePalette) -> NSColor {
+        switch self {
+        case .neutral: return chrome.contentSecondary
+        case .accent: return chrome.accent
+        case .success: return chrome.success
+        case .warning: return chrome.warning
+        case .danger: return chrome.danger
+        }
+    }
+
+    func color(in chrome: ChromePalette) -> Color {
+        Color(nsColor: nsColor(in: chrome))
+    }
+
+    func textColor(in chrome: ChromePalette, defaultPrimary: Bool = false) -> Color {
+        switch self {
+        case .neutral:
+            return Color(nsColor: defaultPrimary ? chrome.contentPrimary : chrome.contentSecondary)
+        default:
+            return Color(nsColor: nsColor(in: chrome))
+        }
+    }
+
+    func pillFillNSColor(in chrome: ChromePalette) -> NSColor {
+        switch self {
+        case .neutral:
+            return chrome.control
+        default:
+            return nsColor(in: chrome).withAlphaComponent(chrome.isDark ? 0.16 : 0.12)
+        }
+    }
+
+    func pillStrokeNSColor(in chrome: ChromePalette) -> NSColor {
+        switch self {
+        case .neutral:
+            return chrome.stroke
+        default:
+            return nsColor(in: chrome).withAlphaComponent(chrome.isDark ? 0.34 : 0.28)
+        }
+    }
+}
+
+// MARK: - Safe Markdown Parser & Renderer
+
+enum PluginWidgetMarkdown {
+    enum InlineSpan: Equatable, Sendable {
+        case text(String)
+        case bold(String)
+        case italic(String)
+        case code(String)
+        case link(label: String, url: URL)
+    }
+
+    enum Block: Equatable, Sendable {
+        case heading(level: Int, spans: [InlineSpan])
+        case bullet(spans: [InlineSpan])
+        case paragraph(spans: [InlineSpan])
+    }
+
+    static func parse(_ raw: String) -> [Block] {
+        let sanitized = PluginWidgetSanitizer.sanitizeText(
+            raw,
+            allowMultiline: true,
+            maxBytes: PluginWidgetBounds.maxMarkdownBytes
+        )
+        guard !sanitized.isEmpty else { return [] }
+
+        let lines = sanitized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+        var blocks: [Block] = []
+        var paragraphBuffer: [String] = []
+
+        func flushParagraph() {
+            guard !paragraphBuffer.isEmpty else { return }
+            let joined = paragraphBuffer.joined(separator: " ")
+            let spans = parseInline(joined)
+            if !spans.isEmpty {
+                blocks.append(.paragraph(spans: spans))
+            }
+            paragraphBuffer.removeAll(keepingCapacity: true)
+        }
+
+        for line in lines {
+            let trimmed = line.trimmingCharacters(in: CharacterSet(charactersIn: " \t"))
+            if trimmed.isEmpty {
+                flushParagraph()
+                continue
+            }
+            if trimmed.hasPrefix("### ") {
+                flushParagraph()
+                blocks.append(.heading(level: 3, spans: parseInline(String(trimmed.dropFirst(4)))))
+            } else if trimmed.hasPrefix("## ") {
+                flushParagraph()
+                blocks.append(.heading(level: 2, spans: parseInline(String(trimmed.dropFirst(3)))))
+            } else if trimmed.hasPrefix("# ") {
+                flushParagraph()
+                blocks.append(.heading(level: 1, spans: parseInline(String(trimmed.dropFirst(2)))))
+            } else if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                flushParagraph()
+                blocks.append(.bullet(spans: parseInline(String(trimmed.dropFirst(2)))))
+            } else {
+                paragraphBuffer.append(trimmed)
+            }
+        }
+        flushParagraph()
+        return blocks
+    }
+
+    static func parseInline(_ raw: String) -> [InlineSpan] {
+        var spans: [InlineSpan] = []
+        var buffer = ""
+        var index = raw.startIndex
+
+        func flushBuffer() {
+            if !buffer.isEmpty {
+                spans.append(.text(buffer))
+                buffer.removeAll(keepingCapacity: true)
+            }
+        }
+
+        while index < raw.endIndex {
+            // Link: [label](url)
+            if raw[index] == "[",
+               let closeBracket = raw[raw.index(after: index)...].firstIndex(of: "]"),
+               raw.index(after: closeBracket) < raw.endIndex,
+               raw[raw.index(after: closeBracket)] == "(",
+               let closeParen = raw[raw.index(after: raw.index(after: closeBracket))...].firstIndex(of: ")")
+            {
+                let label = String(raw[raw.index(after: index)..<closeBracket])
+                let urlStart = raw.index(after: raw.index(after: closeBracket))
+                let href = String(raw[urlStart..<closeParen])
+                flushBuffer()
+                if let safeURL = PluginWidgetSanitizer.sanitizeURL(href), !label.isEmpty {
+                    spans.append(.link(label: label, url: safeURL))
+                } else {
+                    // Invalid/unsafe URL scheme renders strictly as inert plain text.
+                    spans.append(.text("[\(label)](\(href))"))
+                }
+                index = raw.index(after: closeParen)
+                continue
+            }
+
+            // Bold: **text**
+            if raw[index...].hasPrefix("**") {
+                let contentStart = raw.index(index, offsetBy: 2)
+                if let endRange = raw.range(of: "**", range: contentStart..<raw.endIndex),
+                   endRange.lowerBound > contentStart
+                {
+                    flushBuffer()
+                    spans.append(.bold(String(raw[contentStart..<endRange.lowerBound])))
+                    index = endRange.upperBound
+                    continue
+                }
+            }
+
+            // Inline code: `text`
+            if raw[index] == "`" {
+                let contentStart = raw.index(after: index)
+                if let end = raw[contentStart...].firstIndex(of: "`"), end > contentStart {
+                    flushBuffer()
+                    spans.append(.code(String(raw[contentStart..<end])))
+                    index = raw.index(after: end)
+                    continue
+                }
+            }
+
+            // Italic: *text*
+            if raw[index] == "*" {
+                let contentStart = raw.index(after: index)
+                if let end = raw[contentStart...].firstIndex(of: "*"), end > contentStart {
+                    flushBuffer()
+                    spans.append(.italic(String(raw[contentStart..<end])))
+                    index = raw.index(after: end)
+                    continue
+                }
+            }
+
+            buffer.append(raw[index])
+            index = raw.index(after: index)
+        }
+        flushBuffer()
+        return spans
+    }
+}
+
+@MainActor
+private struct PluginWidgetMarkdownView: View {
+    let text: String
+    let chrome: ChromePalette
+    let onOpenURL: (URL) -> Void
+
+    private var blocks: [PluginWidgetMarkdown.Block] {
+        PluginWidgetMarkdown.parse(text)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
+                switch block {
+                case .heading(let level, let spans):
+                    let size: CGFloat = level == 1 ? 13.5 : (level == 2 ? 12.5 : 12)
+                    Text(attributed(spans, baseSize: size, boldDefault: true))
+                        .fixedSize(horizontal: false, vertical: true)
+                case .bullet(let spans):
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        Text("•")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                        Text(attributed(spans, baseSize: 11.5, boldDefault: false))
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                case .paragraph(let spans):
+                    Text(attributed(spans, baseSize: 11.5, boldDefault: false))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+        }
+        .environment(\.openURL, OpenURLAction { url in
+            guard let safeURL = PluginWidgetSanitizer.sanitizeURL(url.absoluteString) else {
+                return .discarded
+            }
+            onOpenURL(safeURL)
+            return .handled
+        })
+    }
+
+    private func attributed(_ spans: [PluginWidgetMarkdown.InlineSpan], baseSize: CGFloat, boldDefault: Bool) -> AttributedString {
+        var result = AttributedString()
+        for span in spans {
+            switch span {
+            case .text(let s):
+                var part = AttributedString(s)
+                part[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = .system(size: baseSize, weight: boldDefault ? .semibold : .regular)
+                part[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color(nsColor: chrome.contentPrimary)
+                result.append(part)
+            case .bold(let s):
+                var part = AttributedString(s)
+                part[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = .system(size: baseSize, weight: .semibold)
+                part[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color(nsColor: chrome.contentPrimary)
+                result.append(part)
+            case .italic(let s):
+                var part = AttributedString(s)
+                part[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = .system(size: baseSize, weight: boldDefault ? .semibold : .regular).italic()
+                part[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color(nsColor: chrome.contentPrimary)
+                result.append(part)
+            case .code(let s):
+                var part = AttributedString(s)
+                part[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = .system(size: max(10.5, baseSize - 0.5), design: .monospaced)
+                part[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color(nsColor: chrome.accent)
+                part[AttributeScopes.SwiftUIAttributes.BackgroundColorAttribute.self] = Color(nsColor: chrome.control)
+                result.append(part)
+            case .link(let label, let url):
+                var part = AttributedString(label)
+                part[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = .system(size: baseSize, weight: .medium)
+                part[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = Color(nsColor: chrome.accent)
+                part[AttributeScopes.SwiftUIAttributes.UnderlineStyleAttribute.self] = .single
+                part[AttributeScopes.FoundationAttributes.LinkAttribute.self] = url
+                result.append(part)
+            }
+        }
+        return result
+    }
+}
+
+// MARK: - Recursive Widget Node & Inspector Panel Views
+
+@MainActor
+struct PluginPanelView: View {
+    let panel: PluginPanelInfo
+    let pane: PaneKey
+    let chrome: ChromePalette
+    let onTriggerButton: (_ panel: PluginPanelInfo, _ buttonId: String) -> Void
+    var onOpenURL: (URL) -> Void = { NSWorkspace.shared.open($0) }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 10) {
+                headerCard
+                if panel.nodes.isEmpty {
+                    emptyState
+                } else {
+                    let bounded = Array(panel.nodes.prefix(PluginWidgetBounds.maxNodesPerPanel))
+                    ForEach(Array(bounded.enumerated()), id: \.offset) { _, node in
+                        WidgetNodeView(
+                            node: node,
+                            depth: 1,
+                            chrome: chrome,
+                            onButtonAction: { buttonId in
+                                onTriggerButton(panel, buttonId)
+                            },
+                            onOpenURL: onOpenURL
+                        )
+                    }
+                }
+            }
+            .padding(12)
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .background(Color(nsColor: chrome.surface))
+    }
+
+    private var headerCard: some View {
+        HStack(spacing: 8) {
+            Image(systemName: PluginWidgetIcons.resolveSFSymbol(panel.icon))
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(Color(nsColor: chrome.accent))
+                .frame(width: 22, height: 22)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color(nsColor: chrome.accent.withAlphaComponent(chrome.isDark ? 0.16 : 0.12)))
+                )
+            VStack(alignment: .leading, spacing: 1) {
+                Text(PluginWidgetSanitizer.sanitizeText(panel.title, maxBytes: PluginWidgetBounds.maxTitleBytes))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                    .lineLimit(1)
+                Text(panelMetaSubtitle)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                    .lineLimit(1)
+            }
+            Spacer(minLength: 4)
+        }
+    }
+
+    private var panelMetaSubtitle: String {
+        let scope = panel.pane.map { "Pane \($0)" } ?? "Global"
+        return "\(panel.plugin) · \(scope)"
+    }
+
+    private var emptyState: some View {
+        Text("No content in this panel.")
+            .font(.system(size: 11.5))
+            .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(12)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color(nsColor: chrome.control))
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.75)
+            )
+    }
+}
+
+@MainActor
+struct WidgetNodeView: View {
+    let node: PluginWidgetNode
+    let depth: Int
+    let chrome: ChromePalette
+    let onButtonAction: (String) -> Void
+    let onOpenURL: (URL) -> Void
+
+    var body: some View {
+        AnyView(content)
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        if depth > PluginWidgetBounds.maxDepth {
+            EmptyView()
+        } else {
+            switch node {
+            case .unknown:
+                EmptyView()
+
+            case .section(let title, let children):
+                VStack(alignment: .leading, spacing: 8) {
+                    if let title, !title.isEmpty {
+                        Text(PluginWidgetSanitizer.sanitizeText(title, maxBytes: PluginWidgetBounds.maxTitleBytes))
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                            .lineLimit(1)
+                    }
+                    ForEach(Array(children.enumerated()), id: \.offset) { _, child in
+                        WidgetNodeView(
+                            node: child,
+                            depth: depth + 1,
+                            chrome: chrome,
+                            onButtonAction: onButtonAction,
+                            onOpenURL: onOpenURL
+                        )
+                    }
+                }
+                .padding(10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color(nsColor: chrome.control))
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.75)
+                )
+
+            case .row(let children):
+                HStack(alignment: .center, spacing: 8) {
+                    ForEach(Array(children.enumerated()), id: \.offset) { _, child in
+                        WidgetNodeView(
+                            node: child,
+                            depth: depth + 1,
+                            chrome: chrome,
+                            onButtonAction: onButtonAction,
+                            onOpenURL: onOpenURL
+                        )
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+            case .text(let text, let tone, let style, let multiline):
+                let clean = PluginWidgetSanitizer.sanitizeText(
+                    text,
+                    allowMultiline: multiline,
+                    maxBytes: multiline ? PluginWidgetBounds.maxMarkdownBytes : PluginWidgetBounds.maxShortTextBytes
+                )
+                Text(clean)
+                    .font(font(for: style))
+                    .foregroundStyle(tone.textColor(in: chrome, defaultPrimary: style != .caption))
+                    .lineLimit(multiline ? nil : 1)
+                    .fixedSize(horizontal: false, vertical: multiline)
+                    .textSelection(.enabled)
+
+            case .markdown(let text):
+                PluginWidgetMarkdownView(text: text, chrome: chrome, onOpenURL: onOpenURL)
+
+            case .keyValue(let key, let value, let tone, let monospace):
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(PluginWidgetSanitizer.sanitizeText(key, maxBytes: PluginWidgetBounds.maxTitleBytes))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                        .lineLimit(1)
+                    Spacer(minLength: 8)
+                    Text(PluginWidgetSanitizer.sanitizeText(value, maxBytes: PluginWidgetBounds.maxShortTextBytes))
+                        .font(monospace ? .system(size: 11.5, design: .monospaced) : .system(size: 11.5))
+                        .foregroundStyle(tone.textColor(in: chrome, defaultPrimary: true))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .textSelection(.enabled)
+                }
+
+            case .progress(let value, let maxValue, let label, let sublabel, let style, let tone):
+                progressView(
+                    value: value,
+                    maxValue: maxValue,
+                    label: label,
+                    sublabel: sublabel,
+                    style: style,
+                    tone: tone
+                )
+
+            case .list(let title, let items, let emptyText):
+                listView(title: title, items: items, emptyText: emptyText)
+
+            case .button(let id, let label, let icon, let style, let disabled, _):
+                buttonView(id: id, label: label, icon: icon, style: style, disabled: disabled)
+            }
+        }
+    }
+
+    private func font(for style: PluginTextStyle) -> Font {
+        switch style {
+        case .body: return .system(size: 12)
+        case .caption: return .system(size: 11)
+        case .mono: return .system(size: 11.5, design: .monospaced)
+        }
+    }
+
+    @ViewBuilder
+    private func progressView(
+        value: Double,
+        maxValue: Double,
+        label: String?,
+        sublabel: String?,
+        style: PluginProgressStyle,
+        tone: PluginBadgeTone
+    ) -> some View {
+        let safeMax = (maxValue.isFinite && maxValue > 0) ? maxValue : 1.0
+        let safeVal = (value.isFinite && value >= 0) ? value : 0
+        let fraction = min(1.0, max(0.0, safeVal / safeMax))
+        let tint = tone == .neutral ? Color(nsColor: chrome.accent) : tone.color(in: chrome)
+        let track = Color(nsColor: chrome.control)
+
+        switch style {
+        case .ring:
+            HStack(spacing: 8) {
+                TodoProgressRing(progress: fraction, tint: tint, track: track, size: 22, lineWidth: 2.5)
+                if label != nil || sublabel != nil {
+                    VStack(alignment: .leading, spacing: 1) {
+                        if let label, !label.isEmpty {
+                            Text(PluginWidgetSanitizer.sanitizeText(label, maxBytes: PluginWidgetBounds.maxShortTextBytes))
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                                .lineLimit(1)
+                        }
+                        if let sublabel, !sublabel.isEmpty {
+                            Text(PluginWidgetSanitizer.sanitizeText(sublabel, maxBytes: PluginWidgetBounds.maxShortTextBytes))
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                                .lineLimit(1)
+                        }
+                    }
+                }
+            }
+        case .bar:
+            VStack(alignment: .leading, spacing: 4) {
+                if label != nil || sublabel != nil {
+                    HStack(spacing: 6) {
+                        if let label, !label.isEmpty {
+                            Text(PluginWidgetSanitizer.sanitizeText(label, maxBytes: PluginWidgetBounds.maxShortTextBytes))
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                                .lineLimit(1)
+                        }
+                        Spacer(minLength: 4)
+                        if let sublabel, !sublabel.isEmpty {
+                            Text(PluginWidgetSanitizer.sanitizeText(sublabel, maxBytes: PluginWidgetBounds.maxShortTextBytes))
+                                .font(.system(size: 10.5).monospacedDigit())
+                                .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                GeometryReader { geo in
+                    ZStack(alignment: .leading) {
+                        Capsule()
+                            .fill(track)
+                        Capsule()
+                            .fill(tint)
+                            .frame(width: max(0, geo.size.width * fraction))
+                    }
+                }
+                .frame(height: 5)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func listView(title: String?, items: [PluginListItem], emptyText: String?) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            if let title, !title.isEmpty {
+                Text(PluginWidgetSanitizer.sanitizeText(title, maxBytes: PluginWidgetBounds.maxShortTextBytes))
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                    .lineLimit(1)
+            }
+            if items.isEmpty {
+                let fallback = emptyText.flatMap { $0.isEmpty ? nil : $0 } ?? "No items"
+                Text(PluginWidgetSanitizer.sanitizeText(fallback, maxBytes: PluginWidgetBounds.maxShortTextBytes))
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+            } else {
+                let capped = Array(items.prefix(PluginWidgetBounds.maxListItems))
+                VStack(alignment: .leading, spacing: 5) {
+                    ForEach(Array(capped.enumerated()), id: \.offset) { _, item in
+                        HStack(alignment: .center, spacing: 7) {
+                            if let symbol = PluginWidgetIcons.resolveOptionalSFSymbol(item.icon) {
+                                Image(systemName: symbol)
+                                    .font(.system(size: 11, weight: .medium))
+                                    .foregroundStyle(item.tone.textColor(in: chrome, defaultPrimary: false))
+                                    .frame(width: 14)
+                            }
+                            VStack(alignment: .leading, spacing: 1) {
+                                Text(PluginWidgetSanitizer.sanitizeText(item.title, maxBytes: PluginWidgetBounds.maxShortTextBytes))
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                                    .lineLimit(1)
+                                if let subtitle = item.subtitle, !subtitle.isEmpty {
+                                    Text(PluginWidgetSanitizer.sanitizeText(subtitle, maxBytes: PluginWidgetBounds.maxShortTextBytes))
+                                        .font(.system(size: 10.5))
+                                        .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer(minLength: 4)
+                            if let badge = item.badge, !badge.isEmpty {
+                                Text(PluginWidgetSanitizer.sanitizeText(badge, maxBytes: PluginWidgetBounds.maxShortTextBytes))
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(item.tone.textColor(in: chrome, defaultPrimary: false))
+                                    .lineLimit(1)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(
+                                        Capsule()
+                                            .fill(Color(nsColor: item.tone.pillFillNSColor(in: chrome)))
+                                    )
+                                    .overlay(
+                                        Capsule()
+                                            .strokeBorder(Color(nsColor: item.tone.pillStrokeNSColor(in: chrome)), lineWidth: 0.5)
+                                    )
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func buttonView(
+        id: String,
+        label: String,
+        icon: String?,
+        style: PluginButtonStyle,
+        disabled: Bool
+    ) -> some View {
+        let cleanLabel = PluginWidgetSanitizer.sanitizeText(label, maxBytes: PluginWidgetBounds.maxTitleBytes)
+        let symbol = PluginWidgetIcons.resolveOptionalSFSymbol(icon)
+
+        let fg: Color = {
+            switch style {
+            case .primary: return Color(nsColor: chrome.isDark ? chrome.canvas : .white)
+            case .secondary: return Color(nsColor: chrome.contentPrimary)
+            case .destructive: return Color(nsColor: chrome.danger)
+            }
+        }()
+        let bg: Color = {
+            switch style {
+            case .primary: return Color(nsColor: chrome.accent)
+            case .secondary: return Color(nsColor: chrome.controlHover)
+            case .destructive: return Color(nsColor: chrome.danger.withAlphaComponent(chrome.isDark ? 0.18 : 0.12))
+            }
+        }()
+        let border: Color = {
+            switch style {
+            case .primary: return Color(nsColor: chrome.accent)
+            case .secondary: return Color(nsColor: chrome.strokeStrong)
+            case .destructive: return Color(nsColor: chrome.danger.withAlphaComponent(0.35))
+            }
+        }()
+
+        Button {
+            onButtonAction(id)
+        } label: {
+            HStack(spacing: 5) {
+                if let symbol {
+                    Image(systemName: symbol)
+                        .font(.system(size: 11, weight: .semibold))
+                }
+                Text(cleanLabel)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .lineLimit(1)
+            }
+            .foregroundStyle(fg)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(bg)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(border, lineWidth: 0.75)
+            )
+            .opacity(disabled ? 0.45 : 1.0)
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled || id.isEmpty)
+    }
+}
+
+// MARK: - AppKit Compact Badge Pill Strip (PaneHeader & Sidebar)
+
+@MainActor
+final class PluginBadgePillView: NSView {
+    private let iconView = NSImageView()
+    private let label = NSTextField(labelWithString: "")
+    private var iconWidthConstraint: NSLayoutConstraint!
+    private var labelLeadingToIcon: NSLayoutConstraint!
+    private var labelLeadingToEdge: NSLayoutConstraint!
+    private var heightConstraint: NSLayoutConstraint!
+    private var maxWidthConstraint: NSLayoutConstraint!
+
+    private let pillHeight: CGFloat
+    private let fontSize: CGFloat
+
+    init(height: CGFloat = 19, fontSize: CGFloat = 10.5, maxWidth: CGFloat = 112) {
+        self.pillHeight = height
+        self.fontSize = fontSize
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = height / 2
+        layer?.borderWidth = 0.5
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.setContentHuggingPriority(.required, for: .horizontal)
+        iconView.setContentCompressionResistancePriority(.required, for: .horizontal)
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+
+        label.font = .systemFont(ofSize: fontSize, weight: .semibold)
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+        label.cell?.wraps = false
+        label.cell?.usesSingleLineMode = true
+        label.setContentHuggingPriority(.required, for: .horizontal)
+        label.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        label.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(iconView)
+        addSubview(label)
+
+        iconWidthConstraint = iconView.widthAnchor.constraint(equalToConstant: 0)
+        labelLeadingToIcon = label.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 4)
+        labelLeadingToEdge = label.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 7)
+        heightConstraint = heightAnchor.constraint(equalToConstant: height)
+        maxWidthConstraint = widthAnchor.constraint(lessThanOrEqualToConstant: maxWidth)
+
+        NSLayoutConstraint.activate([
+            heightConstraint,
+            maxWidthConstraint,
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            iconWidthConstraint,
+            iconView.heightAnchor.constraint(equalToConstant: max(10, fontSize)),
+            label.centerYAnchor.constraint(equalTo: centerYAnchor),
+            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -7),
+            labelLeadingToEdge,
+        ])
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    var badgeText: String { label.stringValue }
+
+    func configure(_ badge: PluginBadgeInfo, chrome: ChromePalette) {
+        let cleanText = PluginWidgetSanitizer.sanitizeText(badge.text, maxBytes: PluginWidgetBounds.maxTitleBytes)
+        label.stringValue = cleanText
+        let toneNS = badge.tone.nsColor(in: chrome)
+        label.textColor = badge.tone == .neutral ? chrome.contentPrimary : toneNS
+        layer?.backgroundColor = badge.tone.pillFillNSColor(in: chrome).cgColor
+        layer?.borderColor = badge.tone.pillStrokeNSColor(in: chrome).cgColor
+
+        if let img = PluginWidgetIcons.nsImage(
+            for: badge.icon,
+            pointSize: max(9, fontSize - 1),
+            weight: .semibold,
+            defaultFallback: nil
+        ) {
+            iconView.image = img
+            iconView.contentTintColor = toneNS
+            iconView.isHidden = false
+            iconWidthConstraint.constant = max(10, fontSize)
+            labelLeadingToEdge.isActive = false
+            labelLeadingToIcon.isActive = true
+        } else {
+            iconView.image = nil
+            iconView.isHidden = true
+            iconWidthConstraint.constant = 0
+            labelLeadingToIcon.isActive = false
+            labelLeadingToEdge.isActive = true
+        }
+
+        let tipRaw = badge.tooltip.flatMap { $0.isEmpty ? nil : $0 } ?? cleanText
+        let cleanTip = PluginWidgetSanitizer.sanitizeText(tipRaw, maxBytes: PluginWidgetBounds.maxShortTextBytes)
+        toolTip = cleanTip.isEmpty ? nil : cleanTip
+
+        setAccessibilityElement(true)
+        setAccessibilityRole(.staticText)
+        setAccessibilityLabel(cleanTip.isEmpty ? cleanText : "\(cleanText), \(cleanTip)")
+    }
+}
+
+@MainActor
+final class PluginBadgeStripView: NSStackView {
+    private let pillHeight: CGFloat
+    private let fontSize: CGFloat
+    private let maxPillWidth: CGFloat
+    private var renderedBadges: [PluginBadgeInfo] = []
+    private var renderedIsDark: Bool?
+
+    var badgeTexts: [String] {
+        arrangedSubviews.compactMap { ($0 as? PluginBadgePillView)?.badgeText }
+    }
+
+    init(pillHeight: CGFloat = 19, fontSize: CGFloat = 10.5, maxPillWidth: CGFloat = 112, spacing: CGFloat = 4) {
+        self.pillHeight = pillHeight
+        self.fontSize = fontSize
+        self.maxPillWidth = maxPillWidth
+        super.init(frame: .zero)
+        orientation = .horizontal
+        self.spacing = spacing
+        alignment = .centerY
+        setHuggingPriority(.required, for: .horizontal)
+        setClippingResistancePriority(.defaultLow, for: .horizontal)
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        isHidden = true
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override var intrinsicContentSize: NSSize {
+        if isHidden || arrangedSubviews.isEmpty {
+            return NSSize(width: 0, height: pillHeight)
+        }
+        return super.intrinsicContentSize
+    }
+
+    func update(badges: [PluginBadgeInfo], chrome: ChromePalette) {
+        if badges == renderedBadges && renderedIsDark == chrome.isDark {
+            isHidden = badges.isEmpty
+            invalidateIntrinsicContentSize()
+            return
+        }
+        renderedBadges = badges
+        renderedIsDark = chrome.isDark
+
+        while arrangedSubviews.count > badges.count {
+            let v = arrangedSubviews.last!
+            removeArrangedSubview(v)
+            v.removeFromSuperview()
+        }
+        while arrangedSubviews.count < badges.count {
+            addArrangedSubview(PluginBadgePillView(height: pillHeight, fontSize: fontSize, maxWidth: maxPillWidth))
+        }
+        for (idx, badge) in badges.enumerated() {
+            let pill = arrangedSubviews[idx] as? PluginBadgePillView
+            pill?.isHidden = false
+            pill?.configure(badge, chrome: chrome)
+        }
+        isHidden = badges.isEmpty
+        invalidateIntrinsicContentSize()
+    }
+
+    /// Hides trailing pills that exceed `maxWidth` so `NSStackView` never triggers unsatisfiable
+    /// Auto Layout constraints when laid out inside a constrained frame.
+    @discardableResult
+    func fitWithin(maxWidth: CGFloat) -> NSSize {
+        let pills = arrangedSubviews.compactMap { $0 as? PluginBadgePillView }
+        guard !pills.isEmpty else { return .zero }
+        var usedWidth: CGFloat = 0
+        var maxHeight: CGFloat = 0
+        var visibleCount = 0
+        for (idx, pill) in pills.enumerated() {
+            let pillSize = pill.fittingSize
+            let added = (visibleCount > 0 ? spacing : 0) + pillSize.width
+            if usedWidth + added <= maxWidth {
+                pill.isHidden = false
+                usedWidth += added
+                maxHeight = max(maxHeight, pillSize.height)
+                visibleCount += 1
+            } else {
+                for j in idx..<pills.count {
+                    pills[j].isHidden = true
+                }
+                break
+            }
+        }
+        return visibleCount > 0 ? NSSize(width: usedWidth, height: maxHeight) : .zero
+    }
+}

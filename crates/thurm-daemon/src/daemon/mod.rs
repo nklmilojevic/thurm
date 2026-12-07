@@ -63,7 +63,7 @@
 //!
 //! - `ext.forward_events -> ext.forwards`
 //! - `ext.registry -> ext.ports_joining`
-//! - `ext.remote_ports` and `ext.pending` are acquired independently (never held across `pane.state`).
+//! - `ext.remote_ports`, `ext.widgets`, and `ext.pending` are acquired independently (never held across `pane.state`, `clients`, or `send_ext`).
 //! - `plugins.config_edits`, `plugins.records`, `plugins.instances`, `plugins.processes`,
 //!   `plugins.broken`, `plugins.stop_wake`, `Process::outbox`, and `Process::life` never acquire
 //!   `pane.state` or `clients`.
@@ -1242,6 +1242,9 @@ pub struct Client {
     /// Trusted remote desktop UI opted into remote extension actions and UI prompts
     /// ([`thurm_proto::CAP_REMOTE_EXT_UI`]).
     pub remote_ext_ui: AtomicBool,
+    /// Trusted client opted into declarative widget action invocations and live widget notices
+    /// ([`thurm_proto::CAP_WIDGET_ACTIONS`]).
+    pub widget_actions: AtomicBool,
     /// Trusted mobile client opted into UI prompts and replies
     /// ([`thurm_proto::CAP_MOBILE_EXT_UI`]).
     pub mobile_ext_ui: AtomicBool,
@@ -1346,6 +1349,7 @@ impl Client {
             ext_ui: AtomicBool::new(false),
             ext_forwards: AtomicBool::new(false),
             remote_ext_ui: AtomicBool::new(false),
+            widget_actions: AtomicBool::new(false),
             mobile_ext_ui: AtomicBool::new(false),
             mobile_ext_forwards: AtomicBool::new(false),
             port_events: AtomicBool::new(false),

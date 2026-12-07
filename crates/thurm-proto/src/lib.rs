@@ -282,6 +282,12 @@ pub const CAP_MOBILE_EXT_FORWARDS: &str = "mobile-ext-forwards";
 /// actions it invoked. Intentionally omitted from [`CAPABILITIES`].
 pub const CAP_REMOTE_EXT_UI: &str = "remote-ext-ui";
 
+/// Sent by a client (such as the web UI) that receives [`ext::notice::UI_WIDGETS_CHANGED`] and
+/// invokes declarative plugin panel buttons via [`ext::method::UI_PANEL_ACTION`] without
+/// claiming [`CAP_MOBILE_EXT_UI`] modal prompt routing. Intentionally omitted from
+/// [`CAPABILITIES`].
+pub const CAP_WIDGET_ACTIONS: &str = "widget-actions";
+
 /// The pane takes the size of the client that used it last (see the daemon's `active_size`)
 /// instead of the last `Resize`.
 pub const CAP_ACTIVE_SIZE: &str = "active-size";

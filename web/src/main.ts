@@ -79,6 +79,17 @@ import {
   type TodoList,
   type TodoListKey,
 } from "./todos";
+import {
+  WidgetClientStore,
+  buildPanelActionRequest,
+  decodeWidgetsSnapshot,
+  panelSelectionKey,
+  reconcilePluginInspectorTabs,
+  renderBadgePill,
+  renderPluginPanel,
+  type PanelActionInvoke,
+  type PanelInfo,
+} from "./widgets";
 
 declare const __CLOCK_URL__: string;
 
@@ -298,10 +309,18 @@ let todoSupported = false;
 let gitDiffSupported = false;
 let gitDiffScopesSupported = false;
 let todoDrawerOpen = false;
-let inspectorTab: "tasks" | "diff" = "tasks";
+let inspectorTab: "tasks" | "diff" | "plugin" = "tasks";
+let activePluginPanelKey: string | null = null;
 let todoPinnedList: TodoListKey | null = null;
 let todoFilter = "";
 const todoStore = new TodoClientStore();
+const widgetStore = new WidgetClientStore();
+let widgetFetchGen = 0;
+let widgetRefreshInFlight = false;
+let widgetRefreshPending = false;
+const widgetBusyButtons = new Set<string>();
+const widgetPanelErrors = new Map<string, string>();
+const pluginTabButtons = new Map<string, HTMLButtonElement>();
 
 let diffScope: GitDiffScope = "working";
 let diffData: GitDiff | null = null;
@@ -394,7 +413,14 @@ async function hello(h: Hello) {
   } else {
     todoStore.clear();
   }
-  if (!todoSupported && !gitDiffSupported) {
+  if (caps.includes("ext")) {
+    void loadWidgets();
+  } else {
+    widgetStore.clear();
+    syncWidgetUI();
+  }
+  const hasPlugins = widgetStore.panelsForPane(focusedPane).length > 0;
+  if (!todoSupported && !gitDiffSupported && !hasPlugins) {
     setInspectorDrawer(false);
   } else if (todoDrawerOpen) {
     if (inspectorTab === "tasks" && !todoSupported && gitDiffSupported) {
@@ -403,8 +429,246 @@ async function hello(h: Hello) {
       setInspectorDrawer(true, "tasks");
     } else if (inspectorTab === "diff" && gitDiffSupported) {
       scheduleDiffRefresh(0, true);
+    } else if (inspectorTab === "plugin") {
+      renderPluginInspectorPanel();
     }
   }
+}
+
+async function loadWidgets() {
+  if (widgetRefreshInFlight) {
+    widgetRefreshPending = true;
+    return;
+  }
+  widgetRefreshInFlight = true;
+  const epoch = connEpoch;
+  const gen = ++widgetFetchGen;
+  try {
+    const res = (await conn.request({ Ext: { method: "ui.widgets.list", params: "{}" } })) as {
+      Text?: string;
+    };
+    if (connEpoch !== epoch || gen !== widgetFetchGen) return;
+    const rawText = res?.Text;
+    if (typeof rawText === "string") {
+      widgetStore.applySnapshot(decodeWidgetsSnapshot(JSON.parse(rawText)));
+    }
+  } catch {
+    // Host does not support plugin widgets or disconnected: ignore without surfacing error banners.
+  } finally {
+    widgetRefreshInFlight = false;
+    if (connEpoch === epoch) {
+      syncWidgetUI();
+      if (widgetRefreshPending) {
+        widgetRefreshPending = false;
+        void loadWidgets();
+      }
+    } else {
+      widgetRefreshPending = false;
+    }
+  }
+}
+
+function resolveActivePluginPanel(): PanelInfo | null {
+  const panels = widgetStore.panelsForPane(focusedPane);
+  if (panels.length === 0) {
+    activePluginPanelKey = null;
+    return null;
+  }
+  if (activePluginPanelKey) {
+    const matched = panels.find((p) => panelSelectionKey(p) === activePluginPanelKey);
+    if (matched) return matched;
+  }
+  activePluginPanelKey = panelSelectionKey(panels[0]);
+  return panels[0];
+}
+
+function reconcileActivePluginPanel(resizeLayout = true) {
+  const panels = widgetStore.panelsForPane(focusedPane);
+  const wasOpen = todoDrawerOpen;
+  if (activePluginPanelKey && !panels.some((p) => panelSelectionKey(p) === activePluginPanelKey)) {
+    activePluginPanelKey = null;
+    if (inspectorTab === "plugin") {
+      if (todoSupported) {
+        inspectorTab = "tasks";
+      } else if (gitDiffSupported) {
+        inspectorTab = "diff";
+      } else if (panels.length > 0) {
+        activePluginPanelKey = panelSelectionKey(panels[0]);
+      } else {
+        todoDrawerOpen = false;
+      }
+    }
+  } else if (inspectorTab === "plugin" && panels.length === 0) {
+    if (todoSupported) inspectorTab = "tasks";
+    else if (gitDiffSupported) inspectorTab = "diff";
+    else todoDrawerOpen = false;
+  }
+  if (resizeLayout && wasOpen !== todoDrawerOpen && compatible) {
+    showTab();
+  }
+}
+
+function renderGlobalBadges() {
+  const sidebar = document.getElementById("sidebar");
+  const tabsEl = document.getElementById("tabs");
+  if (!sidebar || !tabsEl) return;
+  let strip = document.getElementById("global-badges");
+  const globals = widgetStore.globalBadges();
+  if (globals.length === 0) {
+    if (strip) {
+      strip.replaceChildren();
+      strip.hidden = true;
+    }
+    return;
+  }
+  if (!strip) {
+    strip = document.createElement("div");
+    strip.id = "global-badges";
+    strip.className = "widget-global-badges";
+    strip.setAttribute("aria-label", "Plugin badges");
+    sidebar.insertBefore(strip, tabsEl);
+  }
+  strip.hidden = false;
+  strip.replaceChildren(...globals.map(renderBadgePill));
+}
+
+function syncPaneHeaderBadges(pane: number, paneEl: HTMLElement) {
+  const badges = widgetStore.badgesForPane(pane, "header");
+  const chatBar = paneEl.querySelector<HTMLElement>(".chat-pane-bar");
+  const existingOverlay = paneEl.querySelector<HTMLElement>(":scope > .pane-widget-badges");
+  const existingChat = chatBar?.querySelector<HTMLElement>(".pane-widget-badges") ?? null;
+
+  if (badges.length === 0) {
+    existingOverlay?.remove();
+    existingChat?.remove();
+    return;
+  }
+
+  if (chatBar) {
+    existingOverlay?.remove();
+    let strip = existingChat;
+    if (!strip) {
+      strip = document.createElement("div");
+      strip.className = "pane-widget-badges in-chat-bar";
+      const toggle = chatBar.querySelector(".pane-bar-toggle");
+      if (toggle) chatBar.insertBefore(strip, toggle);
+      else chatBar.append(strip);
+    }
+    strip.replaceChildren(...badges.map(renderBadgePill));
+    return;
+  }
+
+  existingChat?.remove();
+  let strip = existingOverlay;
+  if (!strip) {
+    strip = document.createElement("div");
+    strip.className = "pane-widget-badges overlay";
+    paneEl.append(strip);
+  }
+  strip.classList.toggle("has-chat-pill", Boolean(paneEl.querySelector(".pane-chat-pill")));
+  strip.replaceChildren(...badges.map(renderBadgePill));
+}
+
+function syncAllPaneHeaderBadges() {
+  for (const [pane, v] of views) {
+    if (!v.hidden) syncPaneHeaderBadges(pane, v.el);
+  }
+  for (const [pane, entry] of chatControllers) {
+    syncPaneHeaderBadges(pane, entry.host);
+  }
+}
+
+function syncWidgetsToggle() {
+  const sidebarHeader = document.querySelector<HTMLElement>("#sidebar > header");
+  if (!sidebarHeader) return;
+  let btn = document.getElementById("widgets-toggle") as HTMLButtonElement | null;
+  const panels = widgetStore.panelsForPane(focusedPane);
+  if (panels.length === 0 && !btn) return;
+  if (!btn) {
+    btn = document.createElement("button");
+    btn.id = "widgets-toggle";
+    btn.type = "button";
+    btn.setAttribute("aria-controls", "todo-drawer");
+    btn.onclick = () => toggleInspectorTab("plugin");
+    const diffToggle = document.getElementById("diff-toggle");
+    if (diffToggle?.nextSibling) sidebarHeader.insertBefore(btn, diffToggle.nextSibling);
+    else sidebarHeader.append(btn);
+  }
+  btn.hidden = panels.length === 0;
+  btn.setAttribute("aria-expanded", String(todoDrawerOpen && inspectorTab === "plugin"));
+  btn.classList.toggle("has-items", panels.length > 0);
+  btn.textContent = panels.length > 1 ? `Plugins (${panels.length})` : "Plugins";
+  btn.title = panels.length > 0 ? panels.map((p) => p.title).join(", ") : "Toggle plugin inspector";
+}
+
+function syncWidgetUI() {
+  reconcileActivePluginPanel(true);
+  renderGlobalBadges();
+  renderTabs();
+  syncAllPaneHeaderBadges();
+  syncInspectorChrome();
+  if (todoDrawerOpen) {
+    if (inspectorTab === "plugin") renderPluginInspectorPanel();
+    else if (inspectorTab === "tasks") renderTodoDrawer();
+    else if (inspectorTab === "diff") renderDiffPanel();
+  }
+}
+
+async function invokePanelAction(panel: PanelInfo, invoke: PanelActionInvoke) {
+  const pKey = panelSelectionKey(panel);
+  const bKey = `${pKey}\0${invoke.button_id}`;
+  if (widgetBusyButtons.has(bKey)) return;
+  const epoch = connEpoch;
+  widgetBusyButtons.add(bKey);
+  widgetPanelErrors.delete(pKey);
+  renderPluginInspectorPanel();
+  try {
+    await conn.request(buildPanelActionRequest(invoke));
+  } catch (err) {
+    if (connEpoch !== epoch) return;
+    widgetPanelErrors.set(pKey, err instanceof Error ? err.message : String(err));
+  } finally {
+    if (connEpoch === epoch) {
+      widgetBusyButtons.delete(bKey);
+      renderPluginInspectorPanel();
+    }
+  }
+}
+
+function renderPluginInspectorPanel() {
+  const drawer = document.getElementById("todo-drawer");
+  if (!drawer) return;
+  let panelEl = document.getElementById("plugin-panel");
+  if (!panelEl) {
+    panelEl = document.createElement("div");
+    panelEl.id = "plugin-panel";
+    panelEl.className = "inspector-panel widget-panel";
+    panelEl.setAttribute("role", "tabpanel");
+    drawer.append(panelEl);
+  }
+  panelEl.hidden = inspectorTab !== "plugin";
+  if (!todoDrawerOpen || inspectorTab !== "plugin") return;
+
+  const panel = resolveActivePluginPanel();
+  if (!panel) {
+    const empty = document.createElement("div");
+    empty.className = "todo-empty";
+    empty.textContent = "No plugin panels active for this pane.";
+    panelEl.replaceChildren(empty);
+    return;
+  }
+
+  const pKey = panelSelectionKey(panel);
+  const busyIds = new Set<string>();
+  const prefix = `${pKey}\0`;
+  for (const key of widgetBusyButtons) {
+    if (key.startsWith(prefix)) busyIds.add(key.slice(prefix.length));
+  }
+  renderPluginPanel(panelEl, panel, {
+    busyButtonIds: busyIds,
+    errorMessage: widgetPanelErrors.get(pKey) ?? null,
+    onAction: (invoke) => void invokePanelAction(panel, invoke),
+  });
 }
 
 async function loadTodos() {
@@ -471,37 +735,86 @@ function syncInspectorChrome() {
     diffTab.hidden = !gitDiffSupported;
     diffTab.setAttribute("aria-selected", String(inspectorTab === "diff"));
   }
+
+  const tabsStrip = drawer?.querySelector<HTMLElement>(".inspector-tabs");
+  const closeBtn = document.getElementById("inspector-close");
+  const panels = widgetStore.panelsForPane(focusedPane);
+  const activePanel = inspectorTab === "plugin" ? resolveActivePluginPanel() : null;
+  const activeKey = activePanel ? panelSelectionKey(activePanel) : null;
+  if (tabsStrip) {
+    const { activeTabId } = reconcilePluginInspectorTabs({
+      tabsStrip,
+      closeBtn,
+      tabButtons: pluginTabButtons,
+      panels,
+      inspectorTab,
+      activeKey,
+      onSelectPanel: (key) => {
+        activePluginPanelKey = key;
+        setInspectorDrawer(true, "plugin");
+      },
+    });
+    if (drawer) {
+      let pluginPanel = document.getElementById("plugin-panel");
+      if (!pluginPanel && panels.length > 0) {
+        pluginPanel = document.createElement("div");
+        pluginPanel.id = "plugin-panel";
+        pluginPanel.className = "inspector-panel widget-panel";
+        pluginPanel.setAttribute("role", "tabpanel");
+        drawer.append(pluginPanel);
+      }
+      if (pluginPanel) {
+        pluginPanel.hidden = inspectorTab !== "plugin";
+        if (activeTabId) pluginPanel.setAttribute("aria-labelledby", activeTabId);
+        else pluginPanel.removeAttribute("aria-labelledby");
+      }
+    }
+  }
+
   const todoPanel = document.getElementById("todo-panel");
   if (todoPanel) todoPanel.hidden = inspectorTab !== "tasks";
   const diffPanel = document.getElementById("diff-panel");
   if (diffPanel) diffPanel.hidden = inspectorTab !== "diff";
   syncTodoToggle();
   syncDiffToggle();
+  syncWidgetsToggle();
 }
 
-function setInspectorDrawer(open: boolean, tab?: "tasks" | "diff") {
+function setInspectorDrawer(open: boolean, tab?: "tasks" | "diff" | "plugin") {
   if (tab) inspectorTab = tab;
-  if (inspectorTab === "tasks" && !todoSupported && gitDiffSupported) {
-    inspectorTab = "diff";
-  } else if (inspectorTab === "diff" && !gitDiffSupported && todoSupported) {
-    inspectorTab = "tasks";
+  const panels = widgetStore.panelsForPane(focusedPane);
+  if (inspectorTab === "tasks" && !todoSupported) {
+    if (gitDiffSupported) inspectorTab = "diff";
+    else if (panels.length > 0) inspectorTab = "plugin";
+  } else if (inspectorTab === "diff" && !gitDiffSupported) {
+    if (todoSupported) inspectorTab = "tasks";
+    else if (panels.length > 0) inspectorTab = "plugin";
+  } else if (inspectorTab === "plugin" && panels.length === 0) {
+    if (todoSupported) inspectorTab = "tasks";
+    else if (gitDiffSupported) inspectorTab = "diff";
   }
-  todoDrawerOpen = open && (todoSupported || gitDiffSupported);
+  if (inspectorTab === "plugin") {
+    resolveActivePluginPanel();
+  }
+  todoDrawerOpen = open && (todoSupported || gitDiffSupported || panels.length > 0);
   syncInspectorChrome();
   if (todoDrawerOpen) {
     if (inspectorTab === "tasks") {
       renderTodoDrawer();
-    } else {
+    } else if (inspectorTab === "diff") {
       renderDiffPanel();
       scheduleDiffRefresh(0);
+    } else {
+      renderPluginInspectorPanel();
     }
   }
   if (compatible) showTab();
 }
 
-function toggleInspectorTab(tab: "tasks" | "diff") {
+function toggleInspectorTab(tab: "tasks" | "diff" | "plugin") {
   if (tab === "tasks" && !todoSupported) return;
   if (tab === "diff" && !gitDiffSupported) return;
+  if (tab === "plugin" && widgetStore.panelsForPane(focusedPane).length === 0) return;
   if (todoDrawerOpen && inspectorTab === tab) {
     setInspectorDrawer(false);
   } else {
@@ -1779,6 +2092,13 @@ function renderTabs() {
       }
     }
     if (state.tooltip) b.title = state.tooltip;
+    const paneBadges = widgetStore.badgesForTab(leaves(t.root), "sidebar");
+    if (paneBadges.length > 0) {
+      const badgeRow = document.createElement("span");
+      badgeRow.className = "tab-widget-badges";
+      badgeRow.append(...paneBadges.map(renderBadgePill));
+      b.append(badgeRow);
+    }
     b.onclick = () => {
       selected = i;
       renderTabs();
@@ -1848,6 +2168,7 @@ function syncPaneChatToggle(pane: number, paneEl: HTMLElement) {
   let pill = paneEl.querySelector<HTMLButtonElement>(".pane-chat-pill");
   if (!supported) {
     pill?.remove();
+    syncPaneHeaderBadges(pane, paneEl);
     return;
   }
   if (!pill) {
@@ -1864,6 +2185,7 @@ function syncPaneChatToggle(pane: number, paneEl: HTMLElement) {
     };
     paneEl.append(pill);
   }
+  syncPaneHeaderBadges(pane, paneEl);
 }
 
 function togglePaneChat(pane: number) {
@@ -1973,6 +2295,7 @@ function showTab() {
       }
       entry.host.classList.toggle("focused", pane === focusedPane);
       Object.assign(entry.host.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
+      syncPaneHeaderBadges(pane, entry.host);
       continue;
     }
     const cols = Math.max(2, Math.floor((r.w * dpr) / cw));
@@ -2003,6 +2326,7 @@ function showTab() {
     v.cols = cols;
     v.rows = rows;
     syncPaneChatToggle(pane, v.el);
+    syncPaneHeaderBadges(pane, v.el);
     Object.assign(v.el.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
   }
   const want = tab && rects.has(tab.focused) ? tab.focused : [...rects.keys()][0];
@@ -2012,7 +2336,10 @@ function showTab() {
     syncCopyModeUi(null);
     renderProgramStatus();
     syncDiffToggle();
+    reconcileActivePluginPanel(false);
+    syncInspectorChrome();
     if (todoDrawerOpen && inspectorTab === "diff") renderDiffPanel();
+    else if (todoDrawerOpen && inspectorTab === "plugin") renderPluginInspectorPanel();
   }
 }
 
@@ -2058,8 +2385,11 @@ function focusPane(pane: number) {
   renderProgramStatus();
   syncTodoToggle();
   syncDiffToggle();
+  reconcileActivePluginPanel(true);
+  syncInspectorChrome();
   if (todoDrawerOpen) {
     if (inspectorTab === "tasks") renderTodoDrawer();
+    else if (inspectorTab === "plugin") renderPluginInspectorPanel();
     else {
       diffCommitsOpen = false;
       diffSelection = null;
@@ -2447,6 +2777,10 @@ function event(ev: Record<string, any> | string) {
   } else if (ev.ClipboardRequest) {
     // A page never hands the clipboard to a program unasked.
     void conn.request({ ClipboardReply: { pane: ev.ClipboardRequest.pane, text: "" } }).catch(() => {});
+  } else if (ev.Ext && typeof ev.Ext === "object") {
+    if (ev.Ext.name === "ui.widgets_changed") {
+      void loadWidgets();
+    }
   }
 }
 
@@ -2736,11 +3070,21 @@ async function main() {
       focusedPane = null;
       syncCopyModeUi(null);
       todoStore.clear();
+      widgetStore.clear();
+      widgetFetchGen++;
+      widgetRefreshInFlight = false;
+      widgetRefreshPending = false;
+      activePluginPanelKey = null;
+      widgetBusyButtons.clear();
+      widgetPanelErrors.clear();
       todoDrawerOpen = false;
+      renderGlobalBadges();
+      renderTabs();
       syncInspectorChrome();
       renderProgramStatus();
       renderTodoDrawer();
       renderDiffPanel();
+      renderPluginInspectorPanel();
     }
   });
   input = new Input(conn, {

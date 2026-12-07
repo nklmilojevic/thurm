@@ -143,6 +143,18 @@ pub mod method {
     pub const BROWSER_CLICK: &str = "browser.click";
     /// [`super::BrowserWait`]: wait for a selector/text/load/URL condition in a browser surface.
     pub const BROWSER_WAIT: &str = "browser.wait";
+    /// [`super::BadgeSpec`]: register or update a declarative plugin badge.
+    pub const UI_BADGE_SET: &str = "ui.badge.set";
+    /// `{id?, pane?, all?}`: clear matching plugin badges owned by the caller.
+    pub const UI_BADGE_CLEAR: &str = "ui.badge.clear";
+    /// [`super::PanelSpec`]: register or update a declarative plugin inspector panel.
+    pub const UI_PANEL_SET: &str = "ui.panel.set";
+    /// `{id?, pane?, all?}`: clear matching plugin panels owned by the caller.
+    pub const UI_PANEL_CLEAR: &str = "ui.panel.clear";
+    /// `{pane?}`: snapshot of active plugin badges and inspector panels.
+    pub const UI_WIDGETS_LIST: &str = "ui.widgets.list";
+    /// [`super::PanelActionInvoke`]: invoke a button inside a registered plugin inspector panel.
+    pub const UI_PANEL_ACTION: &str = "ui.panel.action";
 }
 
 /// What the daemon sends on its own: the `name` of an [`crate::Event::Ext`], or the method of
@@ -165,6 +177,10 @@ pub mod notice {
     pub const PLUGINS_CHANGED: &str = "plugins.changed";
     /// `{mode: string | null}`: asks the app to enter or exit a modal keymap.
     pub const MODE_CHANGE: &str = "keys.mode";
+    /// [`super::WidgetsChangedNotice`]: active plugin badges or inspector panels changed.
+    pub const UI_WIDGETS_CHANGED: &str = "ui.widgets_changed";
+    /// [`super::PanelActionNotice`]: an inspector panel button without a named action was clicked.
+    pub const UI_PANEL_ACTION: &str = "ui.panel.action";
 }
 
 /// Events of the daemon's own that [`method::EVENTS_SUBSCRIBE`] takes. Each payload has
@@ -887,6 +903,7 @@ pub fn method_blocks(method: &str) -> bool {
             | method::BROWSER_EVAL
             | method::BROWSER_CLICK
             | method::BROWSER_WAIT
+            | method::UI_PANEL_ACTION
     )
 }
 
@@ -916,6 +933,618 @@ pub fn valid_plugin_name(name: &str) -> bool {
 /// with a letter or digit, and not the reserved `"exit"` keyword (`"mode:exit"`).
 pub fn valid_mode_name(name: &str) -> bool {
     !name.eq_ignore_ascii_case("exit") && valid_plugin_name(name)
+}
+
+/// Maximum byte length of a widget, panel, or button identifier (`[a-zA-Z0-9._-]`).
+pub const WIDGET_MAX_ID_BYTES: usize = 64;
+/// Maximum byte length of short widget titles/labels (`badge.text`, `panel.title`, `key_value.key`, `button.label`, `section.title`).
+pub const WIDGET_MAX_TITLE_BYTES: usize = 64;
+/// Maximum byte length of short single-line widget strings (`tooltip`, `key_value.value`, `progress` labels, `list` fields, single-line `Text`).
+pub const WIDGET_MAX_SHORT_TEXT_BYTES: usize = 256;
+/// Maximum byte length of `Markdown.text` and multiline `Text`.
+pub const WIDGET_MAX_MARKDOWN_BYTES: usize = 2048;
+/// Maximum byte length of an icon identifier (`[a-zA-Z0-9._-]`).
+pub const WIDGET_MAX_ICON_BYTES: usize = 64;
+/// Maximum raw UTF-8 JSON bytes accepted for `ui.panel.set` parameters.
+pub const WIDGET_MAX_PANEL_JSON_BYTES: usize = 65_536;
+/// Maximum serialized JSON bytes accepted for a button's `args`.
+pub const WIDGET_MAX_ACTION_ARGS_BYTES: usize = 4096;
+/// Maximum active badges owned by a single client/plugin.
+pub const WIDGET_MAX_BADGES_PER_PLUGIN: usize = 32;
+/// Maximum active badges displayed on a single `PaneId` across all plugins.
+pub const WIDGET_MAX_BADGES_PER_PANE: usize = 4;
+/// Maximum active global badges (`pane == None`) across all plugins.
+pub const WIDGET_MAX_GLOBAL_BADGES: usize = 8;
+/// Maximum active badges across the entire registry.
+pub const WIDGET_MAX_BADGES_TOTAL: usize = 128;
+/// Maximum active inspector panels owned by a single client/plugin.
+pub const WIDGET_MAX_PANELS_PER_PLUGIN: usize = 8;
+/// Maximum active inspector panels registered for a single `PaneId` across all plugins.
+pub const WIDGET_MAX_PANELS_PER_PANE: usize = 4;
+/// Maximum active global inspector panels (`pane == None`) across all plugins.
+pub const WIDGET_MAX_GLOBAL_PANELS: usize = 8;
+/// Maximum active inspector panels across the entire registry.
+pub const WIDGET_MAX_PANELS_TOTAL: usize = 64;
+/// Maximum recursive AST nodes in one panel (including list items).
+pub const WIDGET_MAX_NODES_PER_PANEL: usize = 128;
+/// Maximum tree nesting depth (`Section`/`Row`/`List`).
+pub const WIDGET_MAX_DEPTH: usize = 6;
+/// Maximum items in a `WidgetNode::List`.
+pub const WIDGET_MAX_LIST_ITEMS: usize = 64;
+/// Per-plugin widget mutation token-bucket burst capacity.
+pub const WIDGET_RATE_BURST: u32 = 32;
+/// Per-plugin sustained widget mutations per second.
+pub const WIDGET_RATE_PER_SEC: u32 = 10;
+
+/// Semantic tone for declarative plugin badges and widget elements.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BadgeTone {
+    #[default]
+    Neutral,
+    Accent,
+    Success,
+    Warning,
+    Danger,
+}
+
+/// Where a declarative plugin badge should appear.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum BadgeTarget {
+    #[default]
+    Both,
+    Sidebar,
+    Header,
+}
+
+/// Parameters of [`method::UI_BADGE_SET`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct BadgeSpec {
+    pub id: String,
+    pub pane: Option<crate::PaneId>,
+    pub text: String,
+    pub icon: Option<String>,
+    pub tone: BadgeTone,
+    pub tooltip: Option<String>,
+    pub target: BadgeTarget,
+    pub order: i32,
+}
+
+/// A registered plugin badge in [`WidgetsSnapshot`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct BadgeInfo {
+    pub plugin: String,
+    pub id: String,
+    pub pane: Option<crate::PaneId>,
+    pub text: String,
+    pub icon: Option<String>,
+    pub tone: BadgeTone,
+    pub tooltip: Option<String>,
+    pub target: BadgeTarget,
+    pub order: i32,
+    pub updated_seq: u64,
+}
+
+/// Typography style for [`WidgetNode::Text`].
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TextStyle {
+    #[default]
+    Body,
+    Caption,
+    Mono,
+}
+
+/// Visual style for [`WidgetNode::Progress`].
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProgressStyle {
+    #[default]
+    Ring,
+    Bar,
+}
+
+/// Visual style for [`WidgetNode::Button`].
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ButtonStyle {
+    #[default]
+    Secondary,
+    Primary,
+    Destructive,
+}
+
+/// One row item inside [`WidgetNode::List`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct ListItem {
+    pub id: Option<String>,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub badge: Option<String>,
+    pub icon: Option<String>,
+    pub tone: BadgeTone,
+}
+
+fn default_progress_max() -> f64 {
+    1.0
+}
+
+/// Declarative AST node inside a plugin inspector panel.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WidgetNode {
+    Section {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        children: Vec<WidgetNode>,
+    },
+    Row {
+        #[serde(default)]
+        children: Vec<WidgetNode>,
+    },
+    Text {
+        text: String,
+        #[serde(default)]
+        tone: BadgeTone,
+        #[serde(default)]
+        style: TextStyle,
+        #[serde(default)]
+        multiline: bool,
+    },
+    Markdown {
+        text: String,
+    },
+    KeyValue {
+        key: String,
+        value: String,
+        #[serde(default)]
+        tone: BadgeTone,
+        #[serde(default)]
+        monospace: bool,
+    },
+    Progress {
+        value: f64,
+        #[serde(default = "default_progress_max")]
+        max: f64,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        sublabel: Option<String>,
+        #[serde(default)]
+        style: ProgressStyle,
+        #[serde(default)]
+        tone: BadgeTone,
+    },
+    List {
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        items: Vec<ListItem>,
+        #[serde(default)]
+        empty_text: Option<String>,
+    },
+    Button {
+        id: String,
+        label: String,
+        #[serde(default)]
+        icon: Option<String>,
+        #[serde(default)]
+        style: ButtonStyle,
+        #[serde(default)]
+        disabled: bool,
+        #[serde(default)]
+        action: Option<String>,
+        #[serde(default)]
+        args: Option<Value>,
+    },
+    /// Forward-compatibility fallback when decoding unrecognized node kinds from newer daemons.
+    #[serde(other)]
+    Unknown,
+}
+
+/// Parameters of [`method::UI_PANEL_SET`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct PanelSpec {
+    pub id: String,
+    pub pane: Option<crate::PaneId>,
+    pub title: String,
+    pub icon: Option<String>,
+    pub order: i32,
+    pub nodes: Vec<WidgetNode>,
+}
+
+/// A registered plugin inspector panel in [`WidgetsSnapshot`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct PanelInfo {
+    pub plugin: String,
+    pub id: String,
+    pub pane: Option<crate::PaneId>,
+    pub title: String,
+    pub icon: Option<String>,
+    pub order: i32,
+    pub nodes: Vec<WidgetNode>,
+    pub updated_seq: u64,
+}
+
+/// Response payload of [`method::UI_WIDGETS_LIST`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct WidgetsSnapshot {
+    pub badges: Vec<BadgeInfo>,
+    pub panels: Vec<PanelInfo>,
+    pub seq: u64,
+}
+
+/// Parameters of [`method::UI_PANEL_ACTION`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct PanelActionInvoke {
+    pub plugin: String,
+    pub panel_id: String,
+    pub button_id: String,
+    pub pane: Option<crate::PaneId>,
+}
+
+/// Parameters of [`method::UI_BADGE_CLEAR`] and [`method::UI_PANEL_CLEAR`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct WidgetClear {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane: Option<crate::PaneId>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub all: bool,
+}
+
+/// Parameters of [`method::UI_WIDGETS_LIST`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct WidgetsListParams {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane: Option<crate::PaneId>,
+}
+
+/// Change category in [`WidgetsChangedNotice`].
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum WidgetsChangedKind {
+    Badges,
+    Panels,
+    #[default]
+    All,
+}
+
+/// Payload of [`notice::UI_WIDGETS_CHANGED`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct WidgetsChangedNotice {
+    pub kind: WidgetsChangedKind,
+    pub seq: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane: Option<crate::PaneId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin: Option<String>,
+}
+
+/// Payload of [`notice::UI_PANEL_ACTION`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct PanelActionNotice {
+    pub plugin: String,
+    pub panel_id: String,
+    pub button_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane: Option<crate::PaneId>,
+    pub source: String,
+}
+
+/// Whether `c` is a forbidden control, line-separator, or bidi scalar in widget text.
+///
+/// Multiline text (`allow_multiline == true`) permits `\n` and `\t` while rejecting all other
+/// C0 (`\0`, `\u{0001}..=\u{001F}`), DEL (`\u{007F}`), C1 (`\u{0080}..=\u{009F}`), Unicode
+/// line/paragraph separators (`\u{2028}`, `\u{2029}`), and bidirectional override/isolate
+/// controls (`\u{202A}..=\u{202E}`, `\u{2066}..=\u{2069}`, `\u{061C}`, `\u{200E}`, `\u{200F}`).
+pub fn is_forbidden_widget_scalar(c: char, allow_multiline: bool) -> bool {
+    if allow_multiline && matches!(c, '\n' | '\t') {
+        return false;
+    }
+    c.is_control()
+        || matches!(
+            c,
+            '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+        )
+}
+
+/// Validates a widget, panel, or button identifier: `1..=WIDGET_MAX_ID_BYTES` ASCII bytes in
+/// `[a-zA-Z0-9._-]`.
+pub fn validate_widget_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > WIDGET_MAX_ID_BYTES {
+        return Err(format!("widget id must be 1..={WIDGET_MAX_ID_BYTES} bytes"));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("widget id must contain only ASCII [a-zA-Z0-9._-]".into());
+    }
+    Ok(())
+}
+
+/// Validates a widget icon identifier: `1..=WIDGET_MAX_ICON_BYTES` ASCII bytes in `[a-zA-Z0-9._-]`.
+pub fn validate_widget_icon(icon: &str) -> Result<(), String> {
+    if icon.is_empty() || icon.len() > WIDGET_MAX_ICON_BYTES {
+        return Err(format!(
+            "widget icon must be 1..={WIDGET_MAX_ICON_BYTES} bytes"
+        ));
+    }
+    if !icon
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+    {
+        return Err("widget icon must contain only ASCII [a-zA-Z0-9._-]".into());
+    }
+    Ok(())
+}
+
+/// Validates UTF-8 byte length and scalar safety of a widget display string.
+pub fn validate_widget_text(
+    text: &str,
+    max_bytes: usize,
+    allow_multiline: bool,
+    field: &str,
+) -> Result<(), String> {
+    if text.len() > max_bytes {
+        return Err(format!("{field} must not exceed {max_bytes} bytes"));
+    }
+    if text
+        .chars()
+        .any(|c| is_forbidden_widget_scalar(c, allow_multiline))
+    {
+        return Err(format!(
+            "{field} contains forbidden control or bidi characters"
+        ));
+    }
+    Ok(())
+}
+
+/// Validates a URL referenced in a declarative widget (e.g. Markdown link): allows `http://` and
+/// `https://` only and rejects whitespace, control/bidi scalars, and unsafe authority forms.
+pub fn validate_widget_url(raw: &str) -> Result<String, String> {
+    crate::validate_browser_url(raw)
+}
+
+/// Validates a [`BadgeSpec`] for bounds, ID/icon grammar, and scalar sanitization.
+pub fn validate_badge_spec(spec: &BadgeSpec) -> Result<(), String> {
+    validate_widget_id(&spec.id)?;
+    validate_widget_text(&spec.text, WIDGET_MAX_TITLE_BYTES, false, "badge.text")?;
+    if let Some(ref icon) = spec.icon {
+        validate_widget_icon(icon)?;
+    }
+    if let Some(ref tooltip) = spec.tooltip {
+        validate_widget_text(tooltip, WIDGET_MAX_SHORT_TEXT_BYTES, false, "badge.tooltip")?;
+    }
+    Ok(())
+}
+
+fn validate_widget_node<'a>(
+    node: &'a WidgetNode,
+    depth: usize,
+    node_count: &mut usize,
+    button_ids: &mut std::collections::HashSet<&'a str>,
+) -> Result<(), String> {
+    if depth > WIDGET_MAX_DEPTH {
+        return Err(format!(
+            "widget tree exceeds maximum nesting depth of {WIDGET_MAX_DEPTH}"
+        ));
+    }
+    *node_count += 1;
+    if *node_count > WIDGET_MAX_NODES_PER_PANEL {
+        return Err(format!(
+            "panel exceeds maximum of {WIDGET_MAX_NODES_PER_PANEL} nodes"
+        ));
+    }
+    match node {
+        WidgetNode::Section { title, children } => {
+            if let Some(title) = title {
+                validate_widget_text(title, WIDGET_MAX_TITLE_BYTES, false, "section.title")?;
+            }
+            for child in children {
+                validate_widget_node(child, depth + 1, node_count, button_ids)?;
+            }
+        }
+        WidgetNode::Row { children } => {
+            for child in children {
+                validate_widget_node(child, depth + 1, node_count, button_ids)?;
+            }
+        }
+        WidgetNode::Text {
+            text,
+            tone: _,
+            style: _,
+            multiline,
+        } => {
+            let max_bytes = if *multiline {
+                WIDGET_MAX_MARKDOWN_BYTES
+            } else {
+                WIDGET_MAX_SHORT_TEXT_BYTES
+            };
+            validate_widget_text(text, max_bytes, *multiline, "text.text")?;
+        }
+        WidgetNode::Markdown { text } => {
+            validate_widget_text(text, WIDGET_MAX_MARKDOWN_BYTES, true, "markdown.text")?;
+        }
+        WidgetNode::KeyValue {
+            key,
+            value,
+            tone: _,
+            monospace: _,
+        } => {
+            validate_widget_text(key, WIDGET_MAX_TITLE_BYTES, false, "key_value.key")?;
+            validate_widget_text(value, WIDGET_MAX_SHORT_TEXT_BYTES, false, "key_value.value")?;
+        }
+        WidgetNode::Progress {
+            value,
+            max,
+            label,
+            sublabel,
+            style: _,
+            tone: _,
+        } => {
+            if !value.is_finite() || *value < 0.0 {
+                return Err("progress.value must be finite and non-negative".into());
+            }
+            if !max.is_finite() || *max <= 0.0 {
+                return Err("progress.max must be finite and greater than 0".into());
+            }
+            if let Some(label) = label {
+                validate_widget_text(label, WIDGET_MAX_SHORT_TEXT_BYTES, false, "progress.label")?;
+            }
+            if let Some(sublabel) = sublabel {
+                validate_widget_text(
+                    sublabel,
+                    WIDGET_MAX_SHORT_TEXT_BYTES,
+                    false,
+                    "progress.sublabel",
+                )?;
+            }
+        }
+        WidgetNode::List {
+            title,
+            items,
+            empty_text,
+        } => {
+            if let Some(title) = title {
+                validate_widget_text(title, WIDGET_MAX_SHORT_TEXT_BYTES, false, "list.title")?;
+            }
+            if let Some(empty_text) = empty_text {
+                validate_widget_text(
+                    empty_text,
+                    WIDGET_MAX_SHORT_TEXT_BYTES,
+                    false,
+                    "list.empty_text",
+                )?;
+            }
+            if items.len() > WIDGET_MAX_LIST_ITEMS {
+                return Err(format!(
+                    "list exceeds maximum of {WIDGET_MAX_LIST_ITEMS} items"
+                ));
+            }
+            for item in items {
+                *node_count += 1;
+                if *node_count > WIDGET_MAX_NODES_PER_PANEL {
+                    return Err(format!(
+                        "panel exceeds maximum of {WIDGET_MAX_NODES_PER_PANEL} nodes"
+                    ));
+                }
+                if let Some(ref id) = item.id {
+                    validate_widget_id(id)?;
+                }
+                validate_widget_text(
+                    &item.title,
+                    WIDGET_MAX_SHORT_TEXT_BYTES,
+                    false,
+                    "list.item.title",
+                )?;
+                if let Some(ref subtitle) = item.subtitle {
+                    validate_widget_text(
+                        subtitle,
+                        WIDGET_MAX_SHORT_TEXT_BYTES,
+                        false,
+                        "list.item.subtitle",
+                    )?;
+                }
+                if let Some(ref badge) = item.badge {
+                    validate_widget_text(
+                        badge,
+                        WIDGET_MAX_SHORT_TEXT_BYTES,
+                        false,
+                        "list.item.badge",
+                    )?;
+                }
+                if let Some(ref icon) = item.icon {
+                    validate_widget_icon(icon)?;
+                }
+            }
+        }
+        WidgetNode::Button {
+            id,
+            label,
+            icon,
+            style: _,
+            disabled: _,
+            action,
+            args,
+        } => {
+            validate_widget_id(id)?;
+            if !button_ids.insert(id.as_str()) {
+                return Err(format!("duplicate button id {id:?} in panel"));
+            }
+            validate_widget_text(label, WIDGET_MAX_TITLE_BYTES, false, "button.label")?;
+            if let Some(icon) = icon {
+                validate_widget_icon(icon)?;
+            }
+            if let Some(action) = action
+                && !valid_action_name(action)
+            {
+                return Err(format!("invalid button action {action:?}"));
+            }
+            if let Some(args) = args {
+                let encoded_len = serde_json::to_vec(args)
+                    .map_err(|e| format!("invalid button.args: {e}"))?
+                    .len();
+                if encoded_len > WIDGET_MAX_ACTION_ARGS_BYTES {
+                    return Err(format!(
+                        "button.args exceeds maximum of {WIDGET_MAX_ACTION_ARGS_BYTES} bytes"
+                    ));
+                }
+            }
+        }
+        WidgetNode::Unknown => {
+            return Err("unknown widget node kind".into());
+        }
+    }
+    Ok(())
+}
+
+/// Validates a [`PanelSpec`] for bounds, nesting depth, node count, unique button IDs,
+/// ID/icon/action grammar, finite progress values, and scalar sanitization.
+pub fn validate_panel_spec(spec: &PanelSpec) -> Result<(), String> {
+    validate_widget_id(&spec.id)?;
+    validate_widget_text(&spec.title, WIDGET_MAX_TITLE_BYTES, false, "panel.title")?;
+    if let Some(ref icon) = spec.icon {
+        validate_widget_icon(icon)?;
+    }
+    let mut node_count = 0usize;
+    let mut button_ids = std::collections::HashSet::new();
+    for node in &spec.nodes {
+        validate_widget_node(node, 1, &mut node_count, &mut button_ids)?;
+    }
+    Ok(())
+}
+
+/// Validates a [`PanelActionInvoke`] request payload.
+pub fn validate_panel_action_invoke(invoke: &PanelActionInvoke) -> Result<(), String> {
+    if invoke.plugin.is_empty() {
+        return Err("plugin must not be empty".into());
+    }
+    validate_widget_text(&invoke.plugin, 128, false, "plugin")?;
+    validate_widget_id(&invoke.panel_id)?;
+    validate_widget_id(&invoke.button_id)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1130,5 +1759,387 @@ mod tests {
             let v = serde_json::to_value(&r).unwrap();
             assert_eq!(serde_json::from_value::<UiRequest>(v).unwrap(), r);
         }
+    }
+
+    #[test]
+    fn widget_methods_notices_and_capability_contract() {
+        assert_eq!(crate::CAP_WIDGET_ACTIONS, "widget-actions");
+        assert!(!crate::CAPABILITIES.contains(&crate::CAP_WIDGET_ACTIONS));
+
+        assert!(!method_blocks(method::UI_BADGE_SET));
+        assert!(!method_blocks(method::UI_BADGE_CLEAR));
+        assert!(!method_blocks(method::UI_PANEL_SET));
+        assert!(!method_blocks(method::UI_PANEL_CLEAR));
+        assert!(!method_blocks(method::UI_WIDGETS_LIST));
+        assert!(method_blocks(method::UI_PANEL_ACTION));
+
+        assert_eq!(notice::UI_WIDGETS_CHANGED, "ui.widgets_changed");
+        assert_eq!(notice::UI_PANEL_ACTION, "ui.panel.action");
+    }
+
+    #[test]
+    fn widget_forward_compat_and_defaults() {
+        let snap: WidgetsSnapshot = serde_json::from_str(
+            r#"{
+                "seq": 7,
+                "future_top": true,
+                "badges": [
+                    { "plugin": "plugin:demo", "id": "b1", "text": "Ready", "extra": 123 }
+                ],
+                "panels": [
+                    {
+                        "plugin": "plugin:demo",
+                        "id": "p1",
+                        "title": "Demo",
+                        "nodes": [
+                            { "kind": "future_chart", "points": [1, 2, 3] },
+                            { "kind": "progress", "value": 0.5 },
+                            { "kind": "text", "text": "hello" }
+                        ]
+                    }
+                ]
+            }"#,
+        )
+        .unwrap();
+
+        assert_eq!(snap.seq, 7);
+        assert_eq!(snap.badges.len(), 1);
+        assert_eq!(snap.badges[0].tone, BadgeTone::Neutral);
+        assert_eq!(snap.badges[0].target, BadgeTarget::Both);
+        assert_eq!(snap.panels.len(), 1);
+        assert_eq!(snap.panels[0].nodes[0], WidgetNode::Unknown);
+        assert_eq!(
+            snap.panels[0].nodes[1],
+            WidgetNode::Progress {
+                value: 0.5,
+                max: 1.0,
+                label: None,
+                sublabel: None,
+                style: ProgressStyle::Ring,
+                tone: BadgeTone::Neutral,
+            }
+        );
+        assert_eq!(
+            snap.panels[0].nodes[2],
+            WidgetNode::Text {
+                text: "hello".into(),
+                tone: BadgeTone::Neutral,
+                style: TextStyle::Body,
+                multiline: false,
+            }
+        );
+    }
+
+    #[test]
+    fn widget_validation_accepts_valid_and_rejects_invalid_specs() {
+        let valid_badge = BadgeSpec {
+            id: "git.status_1-ok".into(),
+            pane: Some(4),
+            text: "main (+2)".into(),
+            icon: Some("git-branch".into()),
+            tone: BadgeTone::Accent,
+            tooltip: Some("2 modified files".into()),
+            target: BadgeTarget::Both,
+            order: -1,
+        };
+        assert!(validate_badge_spec(&valid_badge).is_ok());
+
+        for bad_id in ["", "bad space", "bad/slash", "bad:colon", &"a".repeat(65)] {
+            let mut b = valid_badge.clone();
+            b.id = bad_id.into();
+            assert!(validate_badge_spec(&b).is_err(), "id {bad_id:?}");
+        }
+        for bad_icon in ["", "bad icon", "a/b", &"x".repeat(65)] {
+            let mut b = valid_badge.clone();
+            b.icon = Some(bad_icon.into());
+            assert!(validate_badge_spec(&b).is_err(), "icon {bad_icon:?}");
+        }
+        let mut long_badge = valid_badge.clone();
+        long_badge.text = "x".repeat(WIDGET_MAX_TITLE_BYTES + 1);
+        assert!(validate_badge_spec(&long_badge).is_err());
+
+        let mut bad_tooltip = valid_badge.clone();
+        bad_tooltip.tooltip = Some("a".repeat(WIDGET_MAX_SHORT_TEXT_BYTES + 1));
+        assert!(validate_badge_spec(&bad_tooltip).is_err());
+
+        // Combining acute accent (valid scalar) is accepted, while bidi/control/line-sep are rejected.
+        let mut accented = valid_badge.clone();
+        accented.text = "Cafe\u{0301}".into();
+        assert!(validate_badge_spec(&accented).is_ok());
+
+        for bad_scalar in [
+            "a\nb",
+            "a\tb",
+            "a\rb",
+            "a\0b",
+            "a\u{0007}b",
+            "a\u{007F}b",
+            "a\u{0085}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "a\u{202E}b",
+            "a\u{2066}b",
+            "a\u{061C}b",
+            "a\u{200E}b",
+            "a\u{200F}b",
+        ] {
+            let mut b = valid_badge.clone();
+            b.text = bad_scalar.into();
+            assert!(
+                validate_badge_spec(&b).is_err(),
+                "single-line should reject {bad_scalar:?}"
+            );
+        }
+
+        // Valid panel with multiline \n and \t, depth 6, and button args within bounds.
+        let mut deep_leaf = WidgetNode::Text {
+            text: "leaf".into(),
+            tone: BadgeTone::Neutral,
+            style: TextStyle::Body,
+            multiline: false,
+        };
+        for _ in 0..(WIDGET_MAX_DEPTH - 1) {
+            deep_leaf = WidgetNode::Section {
+                title: None,
+                children: vec![deep_leaf],
+            };
+        }
+        let ok_panel = PanelSpec {
+            id: "pulse".into(),
+            pane: Some(1),
+            title: "Workspace Pulse".into(),
+            icon: Some("waveform.path.ecg".into()),
+            order: 0,
+            nodes: vec![
+                deep_leaf.clone(),
+                WidgetNode::Markdown {
+                    text: "Line 1\n\tIndented line 2".into(),
+                },
+                WidgetNode::Text {
+                    text: "Multi\n\tline".into(),
+                    tone: BadgeTone::Neutral,
+                    style: TextStyle::Mono,
+                    multiline: true,
+                },
+                WidgetNode::Button {
+                    id: "btn-1".into(),
+                    label: "Run".into(),
+                    icon: Some("play.fill".into()),
+                    style: ButtonStyle::Primary,
+                    disabled: false,
+                    action: Some("todo.add".into()),
+                    args: Some(serde_json::json!({ "text": "x" })),
+                },
+            ],
+        };
+        assert!(validate_panel_spec(&ok_panel).is_ok());
+
+        // Depth 7 rejected.
+        let too_deep = PanelSpec {
+            id: "deep".into(),
+            title: "Too Deep".into(),
+            nodes: vec![WidgetNode::Row {
+                children: vec![deep_leaf],
+            }],
+            ..Default::default()
+        };
+        assert!(validate_panel_spec(&too_deep).is_err());
+
+        // Multiline rejects \r, \0, bidi, U+2028.
+        for bad_multi in ["a\rb", "a\0b", "a\u{2028}b", "a\u{202E}b", "a\u{061C}b"] {
+            let p = PanelSpec {
+                id: "bad-md".into(),
+                title: "MD".into(),
+                nodes: vec![WidgetNode::Markdown {
+                    text: bad_multi.into(),
+                }],
+                ..Default::default()
+            };
+            assert!(
+                validate_panel_spec(&p).is_err(),
+                "multiline should reject {bad_multi:?}"
+            );
+        }
+
+        // Duplicate button id rejected.
+        let dup_btn = PanelSpec {
+            id: "dup".into(),
+            title: "Dup".into(),
+            nodes: vec![
+                WidgetNode::Button {
+                    id: "same".into(),
+                    label: "One".into(),
+                    icon: None,
+                    style: ButtonStyle::Secondary,
+                    disabled: false,
+                    action: None,
+                    args: None,
+                },
+                WidgetNode::Section {
+                    title: None,
+                    children: vec![WidgetNode::Button {
+                        id: "same".into(),
+                        label: "Two".into(),
+                        icon: None,
+                        style: ButtonStyle::Secondary,
+                        disabled: false,
+                        action: None,
+                        args: None,
+                    }],
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(validate_panel_spec(&dup_btn).is_err());
+
+        // Progress invalid values rejected.
+        for (value, max) in [
+            (-0.1, 1.0),
+            (f64::NAN, 1.0),
+            (f64::INFINITY, 1.0),
+            (0.5, 0.0),
+            (0.5, -1.0),
+            (0.5, f64::NAN),
+            (0.5, f64::INFINITY),
+        ] {
+            let p = PanelSpec {
+                id: "prog".into(),
+                title: "Prog".into(),
+                nodes: vec![WidgetNode::Progress {
+                    value,
+                    max,
+                    label: None,
+                    sublabel: None,
+                    style: ProgressStyle::Bar,
+                    tone: BadgeTone::Neutral,
+                }],
+                ..Default::default()
+            };
+            assert!(
+                validate_panel_spec(&p).is_err(),
+                "progress ({value}, {max}) should fail"
+            );
+        }
+
+        // Node count bound (including list items): 1 List + 64 items + 63 Text = 128 ok; +1 fails.
+        let items: Vec<ListItem> = (0..WIDGET_MAX_LIST_ITEMS)
+            .map(|i| ListItem {
+                title: format!("item-{i}"),
+                ..Default::default()
+            })
+            .collect();
+        let mut nodes = vec![WidgetNode::List {
+            title: None,
+            items: items.clone(),
+            empty_text: None,
+        }];
+        for i in 0..63 {
+            nodes.push(WidgetNode::Text {
+                text: format!("t{i}"),
+                tone: BadgeTone::Neutral,
+                style: TextStyle::Body,
+                multiline: false,
+            });
+        }
+        let exact_128 = PanelSpec {
+            id: "n128".into(),
+            title: "128".into(),
+            nodes: nodes.clone(),
+            ..Default::default()
+        };
+        assert!(validate_panel_spec(&exact_128).is_ok());
+        nodes.push(WidgetNode::Text {
+            text: "over".into(),
+            tone: BadgeTone::Neutral,
+            style: TextStyle::Body,
+            multiline: false,
+        });
+        let over_128 = PanelSpec {
+            id: "n129".into(),
+            title: "129".into(),
+            nodes,
+            ..Default::default()
+        };
+        assert!(validate_panel_spec(&over_128).is_err());
+
+        // List > 64 items rejected.
+        let mut items_65 = items;
+        items_65.push(ListItem {
+            title: "extra".into(),
+            ..Default::default()
+        });
+        let over_list = PanelSpec {
+            id: "list65".into(),
+            title: "65".into(),
+            nodes: vec![WidgetNode::List {
+                title: None,
+                items: items_65,
+                empty_text: None,
+            }],
+            ..Default::default()
+        };
+        assert!(validate_panel_spec(&over_list).is_err());
+
+        // Unknown node kind rejected on validate_panel_spec.
+        let unknown_panel = PanelSpec {
+            id: "unk".into(),
+            title: "Unk".into(),
+            nodes: vec![WidgetNode::Unknown],
+            ..Default::default()
+        };
+        assert!(validate_panel_spec(&unknown_panel).is_err());
+
+        // Button args > 4096 bytes rejected.
+        let big_args = PanelSpec {
+            id: "args".into(),
+            title: "Args".into(),
+            nodes: vec![WidgetNode::Button {
+                id: "b".into(),
+                label: "Go".into(),
+                icon: None,
+                style: ButtonStyle::Primary,
+                disabled: false,
+                action: None,
+                args: Some(serde_json::json!({ "blob": "a".repeat(WIDGET_MAX_ACTION_ARGS_BYTES) })),
+            }],
+            ..Default::default()
+        };
+        assert!(validate_panel_spec(&big_args).is_err());
+
+        // URL validator.
+        assert_eq!(
+            validate_widget_url("HTTPS://example.com/docs").unwrap(),
+            "https://example.com/docs"
+        );
+        for bad_url in [
+            "javascript:alert(1)",
+            "data:text/html,<script>alert(1)</script>",
+            "vbscript:msgbox(1)",
+            "file:///etc/passwd",
+            "https://user:pass@example.com/",
+            "https://example.com/%E2%80%AE",
+        ] {
+            assert!(validate_widget_url(bad_url).is_err(), "{bad_url}");
+        }
+
+        // PanelActionInvoke validation.
+        assert!(
+            validate_panel_action_invoke(&PanelActionInvoke {
+                plugin: "plugin:workspace-pulse".into(),
+                panel_id: "pulse".into(),
+                button_id: "btn-1".into(),
+                pane: Some(4),
+            })
+            .is_ok()
+        );
+        assert!(
+            validate_panel_action_invoke(&PanelActionInvoke {
+                plugin: "".into(),
+                panel_id: "pulse".into(),
+                button_id: "btn-1".into(),
+                pane: None,
+            })
+            .is_err()
+        );
     }
 }

@@ -216,7 +216,8 @@ extension TabSidebarViewController {
     func outlineView(_ outlineView: NSOutlineView, viewFor tableColumn: NSTableColumn?, item: Any) -> NSView? {
         if let g = item as? SidebarGroup {
             guard let host = g.host else { return SidebarHeadingView(g.name) }
-            return SidebarHeadingView(g.name, symbol: SessionManager.shared.config.hostSymbol(for: host), detail: g.state)
+            return SidebarHeadingView(g.name, symbol: SessionManager.shared.config.hostSymbol(for: host),
+                                      detail: g.state, host: host)
         }
         if let box = item as? NewWorkspaceBox {
             let view = NewWorkspaceRowView(box.title)

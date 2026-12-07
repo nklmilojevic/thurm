@@ -662,6 +662,14 @@ impl Daemon {
                 {
                     client.remote_ext_ui.store(true, Ordering::Relaxed);
                 }
+                if has(thurm_proto::CAP_WIDGET_ACTIONS)
+                    && (self.is_trusted_mobile_ui(client)
+                        || self.is_trusted_remote_desktop_ui(client)
+                        || (client.is_verified_local_peer()
+                            && client.ext_ui.load(Ordering::Relaxed)))
+                {
+                    client.widget_actions.store(true, Ordering::Relaxed);
+                }
                 log::info!(
                     "client {} hello: {name} (protocol {version}{}{}{}{}{})",
                     client.id,
@@ -706,6 +714,7 @@ impl Daemon {
                             thurm_proto::CAP_MOBILE_EXT_UI,
                             thurm_proto::CAP_MOBILE_EXT_FORWARDS,
                             thurm_proto::CAP_REMOTE_EXT_UI,
+                            thurm_proto::CAP_WIDGET_ACTIONS,
                             thurm_proto::CAP_PANE_TITLES,
                             thurm_proto::CAP_BROWSER,
                         ])

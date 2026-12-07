@@ -3,6 +3,7 @@
 //! CLI on the socket, or a plugin the daemon runs, through a client of its own.
 
 pub mod registry;
+pub mod widgets;
 
 use std::collections::HashMap;
 use std::os::unix::ffi::OsStrExt;
@@ -66,6 +67,7 @@ fn pick_forwarding_app(forwards: &HashMap<u64, ForwardHolder>) -> Option<u64> {
 #[derive(Default)]
 pub struct Ext {
     registry: Mutex<Registry>,
+    widgets: Mutex<widgets::WidgetRegistry>,
     /// Questions sent to clients (an action to carry out, a picker to show), by id: the asked
     /// client and where its answer goes.
     pending: Mutex<HashMap<u64, Pending>>,
@@ -138,10 +140,15 @@ pub use thurm_proto::ext::method_blocks as blocks;
 /// clients and its plugins.
 fn over_tailnet(client: &Client, method: &str) -> bool {
     match method {
-        method::ACTIONS_LIST | method::PLUGINS_LIST => true,
+        method::ACTIONS_LIST | method::PLUGINS_LIST | method::UI_WIDGETS_LIST => true,
         method::ACTIONS_RUN | method::UI_REPLY => {
             client.remote_ext_ui.load(Ordering::Relaxed)
                 || client.mobile_ext_ui.load(Ordering::Relaxed)
+        }
+        method::UI_PANEL_ACTION => {
+            client.remote_ext_ui.load(Ordering::Relaxed)
+                || client.mobile_ext_ui.load(Ordering::Relaxed)
+                || client.widget_actions.load(Ordering::Relaxed)
         }
         method::FORWARDS_REPORT | method::PORTS_REPORT => {
             client.mobile_ext_forwards.load(Ordering::Relaxed)
@@ -158,6 +165,31 @@ fn client_is_remote(client: &Client) -> bool {
             thurm_proto::PrincipalKind::Tailscale | thurm_proto::PrincipalKind::WireGuard
         )
     })
+}
+
+fn client_can_invoke_panel_action(client: &Client) -> bool {
+    client.ext_ui.load(Ordering::Relaxed)
+        || client.remote_ext_ui.load(Ordering::Relaxed)
+        || client.mobile_ext_ui.load(Ordering::Relaxed)
+        || client.widget_actions.load(Ordering::Relaxed)
+        || (!client.mobile.load(Ordering::Relaxed)
+            && !client.passive_ui.load(Ordering::Relaxed)
+            && client.is_verified_local_peer())
+}
+
+fn is_isolated_web_or_mobile(c: &Client) -> bool {
+    !c.ext_ui.load(Ordering::Relaxed)
+        && !c.remote_ext_ui.load(Ordering::Relaxed)
+        && (c.mobile_ext_ui.load(Ordering::Relaxed)
+            || c.mobile.load(Ordering::Relaxed)
+            || c.widget_actions.load(Ordering::Relaxed))
+}
+
+fn is_non_promptable_web_or_mobile(c: &Client) -> bool {
+    (c.mobile.load(Ordering::Relaxed) || c.widget_actions.load(Ordering::Relaxed))
+        && !c.ext_ui.load(Ordering::Relaxed)
+        && !c.remote_ext_ui.load(Ordering::Relaxed)
+        && !c.mobile_ext_ui.load(Ordering::Relaxed)
 }
 
 /// `key` of `v` as an unsigned integer (an id): none when absent or null, refused when it is
@@ -228,7 +260,39 @@ fn str_param<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing {key:?}"))
 }
 
+enum OriginUi {
+    Target(Arc<Client>),
+    Unsupported,
+    None,
+}
+
 impl Daemon {
+    /// Non-spoofable, collision-free plugin identifier for declarative widgets:
+    /// named daemon plugins use `plugin:<name>`; non-plugin callers get `#<client.id>` appended.
+    fn widget_plugin_id(&self, client: &Client) -> String {
+        if let Some(p) = client.plugin.lock().as_ref() {
+            return format!("plugin:{p}");
+        }
+        let raw = self.ext_source(client);
+        let sanitized: String = raw
+            .chars()
+            .map(|c| {
+                if ext::is_forbidden_widget_scalar(c, false) {
+                    '?'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        let suffix = format!("#{}", client.id);
+        let max_prefix = 128usize.saturating_sub(suffix.len());
+        let mut prefix_end = sanitized.len().min(max_prefix);
+        while prefix_end > 0 && !sanitized.is_char_boundary(prefix_end) {
+            prefix_end -= 1;
+        }
+        format!("{}{}", &sanitized[..prefix_end], suffix)
+    }
+
     /// What `client` is called as the source of its actions and in logs: `plugin:<name>` for a
     /// plugin, else the name it gave (`app`, `cli`).
     pub(super) fn ext_source(&self, client: &Client) -> String {
@@ -305,10 +369,7 @@ impl Daemon {
                             remote_app.send(ServerMessage::Event(Event::Ui(cmd)));
                             Response::Ok
                         }
-                    } else if origin.as_ref().is_some_and(|c| {
-                        c.mobile_ext_ui.load(Ordering::Relaxed)
-                            && !c.ext_ui.load(Ordering::Relaxed)
-                    }) {
+                    } else if is_isolated_web_or_mobile(origin.as_deref().unwrap_or(client)) {
                         // Mobile callers manage their own viewport instead of mutating a desktop
                         // window on this host.
                         Response::Ok
@@ -435,8 +496,13 @@ impl Daemon {
                 let text = str_param(&p, "text")?.to_owned();
                 let pane = p.get("pane").and_then(Value::as_u64);
                 let invocation = opt_u64(&p, "invocation")?;
-                let origin = self.ext_origin_ui_client(client, invocation);
-                self.toast_for(text, pane, origin);
+                match self.resolve_origin_ui(client, invocation) {
+                    OriginUi::Target(origin) => self.toast_for(text, pane, Some(origin)),
+                    OriginUi::Unsupported => {
+                        log::info!("toast: {text}");
+                    }
+                    OriginUi::None => self.toast_for(text, pane, None),
+                }
                 Ok(Value::Null)
             }
             method::UI_PICK => {
@@ -465,9 +531,17 @@ impl Daemon {
                 let pane = open.pane.or_else(|| self.focused_pane());
                 open.pane = pane;
                 open.target = self.normalize_open_target(&open.target, pane)?;
-                let app = self
-                    .open_ui_client(client, invocation, pane)
-                    .ok_or("no Thurm window is open to open it in (or the app is too old)")?;
+                let app = match self.resolve_origin_ui(client, invocation) {
+                    OriginUi::Target(app) => app,
+                    OriginUi::Unsupported => {
+                        return Err(
+                            "this interactive prompt is not supported from the web client".into(),
+                        );
+                    }
+                    OriginUi::None => self
+                        .open_ui_client(client, invocation, pane)
+                        .ok_or("no Thurm window is open to open it in (or the app is too old)")?,
+                };
                 let answer = self.ask(&app, client, false, |id| ext::UiRequest::Open {
                     id,
                     open: open.clone(),
@@ -878,6 +952,129 @@ impl Daemon {
                 self.ask_browser(client, invocation, pane, wait_dur, |id| {
                     ext::UiRequest::BrowserWait { id, params: wait }
                 })
+            }
+            method::UI_BADGE_SET => {
+                if widgets::json_exceeds_bytes(&p, ext::WIDGET_MAX_PANEL_JSON_BYTES) {
+                    return Err(format!(
+                        "badge payload exceeds maximum of {} bytes",
+                        ext::WIDGET_MAX_PANEL_JSON_BYTES
+                    ));
+                }
+                let spec: ext::BadgeSpec = params(p)?;
+                ext::validate_badge_spec(&spec)?;
+                let plugin = self.widget_plugin_id(client);
+                let (seq, notice) = {
+                    let mut widgets = self.ext.widgets.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    widgets.set_badge(client.id, plugin, spec, std::time::Instant::now())?
+                };
+                self.broadcast_widgets_changed(&notice);
+                Ok(json!({ "seq": seq }))
+            }
+            method::UI_BADGE_CLEAR => {
+                let clear: ext::WidgetClear = params(p)?;
+                let plugin = self.widget_plugin_id(client);
+                let (removed, notice) = {
+                    let mut widgets = self.ext.widgets.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    widgets.clear_badges(client.id, plugin, clear, std::time::Instant::now())?
+                };
+                if let Some(notice) = notice {
+                    self.broadcast_widgets_changed(&notice);
+                }
+                Ok(json!({ "removed": removed }))
+            }
+            method::UI_PANEL_SET => {
+                if widgets::json_exceeds_bytes(&p, ext::WIDGET_MAX_PANEL_JSON_BYTES) {
+                    return Err(format!(
+                        "panel payload exceeds maximum of {} bytes",
+                        ext::WIDGET_MAX_PANEL_JSON_BYTES
+                    ));
+                }
+                let spec: ext::PanelSpec = params(p)?;
+                ext::validate_panel_spec(&spec)?;
+                let plugin = self.widget_plugin_id(client);
+                let (seq, notice) = {
+                    let mut widgets = self.ext.widgets.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    widgets.set_panel(client.id, plugin, spec, std::time::Instant::now())?
+                };
+                self.broadcast_widgets_changed(&notice);
+                Ok(json!({ "seq": seq }))
+            }
+            method::UI_PANEL_CLEAR => {
+                let clear: ext::WidgetClear = params(p)?;
+                let plugin = self.widget_plugin_id(client);
+                let (removed, notice) = {
+                    let mut widgets = self.ext.widgets.lock();
+                    if client.gone.load(Ordering::SeqCst) {
+                        return Err("this client was disconnected".into());
+                    }
+                    widgets.clear_panels(client.id, plugin, clear, std::time::Instant::now())?
+                };
+                if let Some(notice) = notice {
+                    self.broadcast_widgets_changed(&notice);
+                }
+                Ok(json!({ "removed": removed }))
+            }
+            method::UI_WIDGETS_LIST => {
+                let list: ext::WidgetsListParams = params(p)?;
+                let snapshot = self.ext.widgets.lock().snapshot(list.pane);
+                serde_json::to_value(snapshot).map_err(|e| e.to_string())
+            }
+            method::UI_PANEL_ACTION => {
+                if !client_can_invoke_panel_action(client) {
+                    return Err("not allowed to invoke panel actions".into());
+                }
+                let invoke: ext::PanelActionInvoke = params(p)?;
+                ext::validate_panel_action_invoke(&invoke)?;
+                let resolved = self.ext.widgets.lock().resolve_action(
+                    &invoke.plugin,
+                    &invoke.panel_id,
+                    &invoke.button_id,
+                    invoke.pane,
+                )?;
+                let target_pane = invoke.pane.or(resolved.panel_pane);
+                if let Some(action_name) = resolved.action {
+                    let origin = self.ext_source(client);
+                    let result = self.run_action(
+                        client,
+                        &origin,
+                        ext::RunAction {
+                            name: action_name,
+                            pane: target_pane,
+                            no_pane: target_pane.is_none(),
+                            args: resolved.args.unwrap_or(Value::Null),
+                            depth: 0,
+                            invocation: None,
+                            ..Default::default()
+                        },
+                    )?;
+                    Ok(json!({ "ok": true, "result": result }))
+                } else {
+                    let owner = self
+                        .clients
+                        .lock()
+                        .get(&resolved.owner_client_id)
+                        .cloned()
+                        .filter(|c| !c.gone.load(Ordering::Relaxed))
+                        .ok_or("panel owner disconnected")?;
+                    let notice = ext::PanelActionNotice {
+                        plugin: invoke.plugin,
+                        panel_id: invoke.panel_id,
+                        button_id: invoke.button_id,
+                        pane: target_pane,
+                        source: self.ext_source(client),
+                    };
+                    send_ext(&owner, notice::UI_PANEL_ACTION, &json!(notice));
+                    Ok(json!({ "ok": true, "dispatched": "notice" }))
+                }
             }
             other => self.plugin_method(client, other, p),
         }
@@ -1309,12 +1506,29 @@ impl Daemon {
         } else {
             run.pane.or_else(|| self.focused_pane())
         };
+        let origin_client = self
+            .ext_origin_of(caller, run.invocation)
+            .or(Some(caller.id));
+        let origin_is_isolated = origin_client
+            .and_then(|oid| self.clients.lock().get(&oid).cloned())
+            .is_some_and(|orig| {
+                !orig.ext_ui.load(Ordering::Relaxed)
+                    && (orig.remote_ext_ui.load(Ordering::Relaxed)
+                        || orig.mobile_ext_ui.load(Ordering::Relaxed)
+                        || orig.mobile.load(Ordering::Relaxed)
+                        || orig.widget_actions.load(Ordering::Relaxed)
+                        || client_is_remote(&orig))
+            });
         match entry.provider {
             Provider::Config => {
                 if caller.remote_ext_ui.load(Ordering::Relaxed)
                     || caller.mobile_ext_ui.load(Ordering::Relaxed)
+                    || ((caller.mobile.load(Ordering::Relaxed)
+                        || caller.widget_actions.load(Ordering::Relaxed))
+                        && !caller.ext_ui.load(Ordering::Relaxed))
                     || client_is_remote(caller)
                     || !caller.is_local_peer()
+                    || origin_is_isolated
                 {
                     return Err(format!(
                         "{:?} is a configured host command and cannot be run remotely",
@@ -1330,10 +1544,14 @@ impl Daemon {
                     .get(&id)
                     .cloned()
                     .ok_or_else(|| format!("{} is gone", entry.info.source))?;
-                // Remote and mobile apps must never invoke this host's local desktop GUI actions.
+                // Remote, mobile, and web callers must never invoke this host's local desktop GUI actions.
                 if (caller.remote_ext_ui.load(Ordering::Relaxed)
                     || caller.mobile_ext_ui.load(Ordering::Relaxed)
-                    || client_is_remote(caller))
+                    || ((caller.mobile.load(Ordering::Relaxed)
+                        || caller.widget_actions.load(Ordering::Relaxed))
+                        && !caller.ext_ui.load(Ordering::Relaxed))
+                    || client_is_remote(caller)
+                    || origin_is_isolated)
                     && client.ext_ui.load(Ordering::Relaxed)
                 {
                     return Err(format!(
@@ -1341,9 +1559,6 @@ impl Daemon {
                         run.name
                     ));
                 }
-                let origin_client = self
-                    .ext_origin_of(caller, run.invocation)
-                    .or(Some(caller.id));
                 let (qid, rx) = self.ext_question(id, depth + 1, false, origin_client);
                 // A provider that left before the question was there to be dropped with it.
                 if client.gone.load(Ordering::SeqCst) {
@@ -1504,6 +1719,27 @@ impl Daemon {
         })
     }
 
+    fn resolve_origin_ui(&self, caller: &Client, from: Option<u64>) -> OriginUi {
+        if let Some(origin) = self
+            .ext_origin_client(caller, from)
+            .filter(|c| !c.gone.load(Ordering::Relaxed))
+        {
+            if origin.ext_ui.load(Ordering::Relaxed)
+                || origin.remote_ext_ui.load(Ordering::Relaxed)
+                || origin.mobile_ext_ui.load(Ordering::Relaxed)
+            {
+                return OriginUi::Target(origin);
+            }
+            if is_non_promptable_web_or_mobile(&origin) {
+                return OriginUi::Unsupported;
+            }
+        }
+        if is_non_promptable_web_or_mobile(caller) {
+            return OriginUi::Unsupported;
+        }
+        OriginUi::None
+    }
+
     /// An answer from client `from` to one of its questions; answers to someone else's are
     /// dropped.
     pub(super) fn ext_reply(&self, from: u64, reply: ext::Reply) {
@@ -1607,6 +1843,35 @@ impl Daemon {
         // After the registry's cleanup: a subscription under way holds the registry's lock while
         // it marks the client as joining, so it is done by now, and its mark goes too.
         self.ext.ports_joining.lock().remove(&client);
+        let removed_widgets = self.ext.widgets.lock().client_gone(client);
+        if let Some(notice) = removed_widgets {
+            self.broadcast_widgets_changed(&notice);
+        }
+    }
+
+    fn broadcast_widgets_changed(&self, notice: &ext::WidgetsChangedNotice) {
+        let clients: Vec<Arc<Client>> = {
+            self.clients
+                .lock()
+                .values()
+                .filter(|c| {
+                    !c.gone.load(Ordering::Relaxed)
+                        && (c.ext.load(Ordering::Relaxed)
+                            || c.ext_ui.load(Ordering::Relaxed)
+                            || c.remote_ext_ui.load(Ordering::Relaxed)
+                            || c.mobile_ext_ui.load(Ordering::Relaxed)
+                            || c.widget_actions.load(Ordering::Relaxed))
+                })
+                .cloned()
+                .collect()
+        };
+        if clients.is_empty() {
+            return;
+        }
+        let payload = serde_json::to_value(notice).unwrap_or_default();
+        for c in clients {
+            send_ext(&c, notice::UI_WIDGETS_CHANGED, &payload);
+        }
     }
 
     /// The config's `[[commands]]` as actions; called whenever the config is applied.
@@ -1770,11 +2035,7 @@ impl Daemon {
             .as_ref()
             .filter(|c| c.remote_ext_ui.load(Ordering::Relaxed))
             .cloned();
-        let origin_mobile_ui = origin.as_ref().is_some_and(|c| {
-            c.mobile_ext_ui.load(Ordering::Relaxed)
-                && !c.ext_ui.load(Ordering::Relaxed)
-                && !c.remote_ext_ui.load(Ordering::Relaxed)
-        });
+        let origin_isolated_ui = is_isolated_web_or_mobile(origin.as_deref().unwrap_or(caller));
         let pane = self
             .create_pane(
                 CreatePane {
@@ -1789,7 +2050,7 @@ impl Daemon {
                 None,
             )
             .map_err(|e| e.to_string())?;
-        if open.detached || origin_mobile_ui {
+        if open.detached || origin_isolated_ui {
             return Ok(json!({ "pane": pane, "shown": false }));
         }
         let send_ui = |cmd: UiCommand| match &origin_remote_ui {
@@ -1936,10 +2197,15 @@ impl Daemon {
         invocation: Option<u64>,
         make: impl FnOnce(u64) -> ext::UiRequest,
     ) -> Result<Value, String> {
-        let app = self
-            .ext_origin_ui_client(caller, invocation)
-            .or_else(|| self.ui_client())
-            .ok_or("no Thurm window is open to ask in (or the app is too old)")?;
+        let app = match self.resolve_origin_ui(caller, invocation) {
+            OriginUi::Target(app) => app,
+            OriginUi::Unsupported => {
+                return Err("this interactive prompt is not supported from the web client".into());
+            }
+            OriginUi::None => self
+                .ui_client()
+                .ok_or("no Thurm window is open to ask in (or the app is too old)")?,
+        };
         self.ask(&app, caller, false, make)
     }
 
@@ -1992,11 +2258,10 @@ impl Daemon {
         invocation: Option<u64>,
         pane: Option<PaneId>,
     ) -> Option<Arc<Client>> {
-        if let Some(origin) = self
-            .ext_origin_ui_client(caller, invocation)
-            .filter(|c| Self::is_browser_ui_client(c))
-        {
-            return Some(origin);
+        match self.resolve_origin_ui(caller, invocation) {
+            OriginUi::Target(origin) if Self::is_browser_ui_client(&origin) => return Some(origin),
+            OriginUi::Unsupported => return None,
+            _ => {}
         }
         let clients: Vec<Arc<Client>> = self
             .clients

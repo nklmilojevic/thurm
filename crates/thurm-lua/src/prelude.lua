@@ -392,8 +392,55 @@ function thurm.capture(pane, opts)
   } } }).Text
 end
 
-function thurm.close(pane)
-  request({ ClosePane = { pane = pane } })
+function thurm.close(pane, opts)
+  local usage = "usage: thurm.close(pane, { undoable_for_secs? })"
+  check(type(pane) == "number" and math.type(pane) == "integer" and pane >= 0
+    and (opts == nil or type(opts) == "table"), usage)
+  if opts and opts.undoable_for_secs ~= nil then
+    local secs = opts.undoable_for_secs
+    check(type(secs) == "number" and math.type(secs) == "integer" and secs >= 0 and secs <= 600,
+      "usage: undoable_for_secs must be an integer in 0..=600")
+    request({ ClosePaneUndoable = { pane = pane, undoable_for_secs = secs } })
+  else
+    request({ ClosePane = { pane = pane } })
+  end
+end
+
+function thurm.close_many(panes, opts)
+  local usage = "usage: thurm.close_many(panes, { undoable_for_secs? })"
+  check(type(panes) == "table" and (opts == nil or type(opts) == "table"), usage)
+  local list = {}
+  local seen = {}
+  local n = #panes
+  for k, _ in pairs(panes) do
+    check(math.type(k) == "integer" and k >= 1 and k <= n, usage)
+  end
+  check(n >= 1, "usage: thurm.close_many requires at least one pane")
+  for i = 1, n do
+    local p = panes[i]
+    check(type(p) == "number" and math.type(p) == "integer" and p >= 0 and not seen[p], usage)
+    seen[p] = true
+    list[i] = p
+  end
+  if opts and opts.undoable_for_secs ~= nil then
+    local secs = opts.undoable_for_secs
+    check(type(secs) == "number" and math.type(secs) == "integer" and secs >= 0 and secs <= 600,
+      "usage: undoable_for_secs must be an integer in 0..=600")
+    check(n <= 32, "usage: undoable close_many accepts at most 32 panes")
+    request({ ClosePanesUndoable = { panes = P.array(list), undoable_for_secs = secs } })
+  else
+    for _, p in ipairs(list) do
+      request({ ClosePane = { pane = p } })
+    end
+  end
+end
+
+function thurm.undo_close()
+  local resp = request("UndoClose")
+  if type(resp) == "table" and type(resp.UndoRestored) == "table" and type(resp.UndoRestored.panes) == "table" then
+    return resp.UndoRestored.panes
+  end
+  return P.array({})
 end
 
 function thurm.focus(pane)
@@ -495,6 +542,139 @@ function thurm.interrupt(pane)
   return true
 end
 
+-- Agent helpers -------------------------------------------------------------------------------
+
+thurm.agent = {}
+
+function thurm.agent.pending(pane)
+  return thurm.pending(pane)
+end
+
+function thurm.agent.interrupt(pane)
+  return thurm.interrupt(pane)
+end
+
+function thurm.agent.answer(pane_or_opts, decision, opts)
+  if type(pane_or_opts) == "table" and decision == nil and opts == nil then
+    return thurm.answer(pane_or_opts)
+  end
+  local usage = "usage: thurm.agent.answer(pane?, \"allow_once\"|\"allow_for_session\"|\"deny\"|\"deny_with_reason\", { prompt?, reason? }?)"
+  local pane = pane_or_opts
+  if type(pane_or_opts) == "string" and opts == nil then
+    if type(decision) == "table" then
+      opts = decision
+    elseif type(decision) == "string" then
+      opts = { reason = decision }
+    else
+      check(decision == nil, usage)
+    end
+    decision = pane_or_opts
+    pane = opts and opts.pane or nil
+  end
+  check(type(decision) == "string", usage)
+  check(opts == nil or type(opts) == "table" or type(opts) == "string", usage)
+  if type(opts) == "string" then
+    opts = { reason = opts }
+  end
+  opts = opts or {}
+  return thurm.answer({
+    pane = pane ~= nil and pane or opts.pane,
+    prompt = opts.prompt,
+    action = decision,
+    reason = opts.reason,
+  })
+end
+
+local function is_finite_num(v)
+  return type(v) == "number" and v == v and v ~= math.huge and v ~= -math.huge
+end
+
+local function is_nonneg_int(v)
+  return type(v) == "number" and math.type(v) == "integer" and v >= 0
+end
+
+local function has_only_allowed_prompt_controls(s)
+  if utf8.len(s) == nil then
+    return false
+  end
+  for _, cp in utf8.codes(s) do
+    local is_ctrl = (cp >= 0x00 and cp <= 0x1F) or cp == 0x7F or (cp >= 0x80 and cp <= 0x9F)
+    if is_ctrl and cp ~= 0x0A and cp ~= 0x09 then
+      return false
+    end
+  end
+  return true
+end
+
+function thurm.agent.prompt(pane_or_opts, text, opts)
+  local usage = "usage: thurm.agent.prompt(pane?, text, { wait?, timeout?, timeout_ms? })"
+  local pane, prompt_text, o
+  if type(pane_or_opts) == "table" and text == nil and opts == nil then
+    o = pane_or_opts
+    pane = o.pane
+    prompt_text = o.text
+  elseif type(pane_or_opts) == "string" and (text == nil or type(text) == "table") and opts == nil then
+    pane = nil
+    prompt_text = pane_or_opts
+    o = text or {}
+  else
+    check(opts == nil or type(opts) == "table", usage)
+    pane = pane_or_opts
+    prompt_text = text
+    o = opts or {}
+  end
+  pane = resolve_pane(pane, usage)
+  check(type(prompt_text) == "string" and prompt_text:match("%S") ~= nil and has_only_allowed_prompt_controls(prompt_text),
+    "usage: prompt must contain text and no control characters other than newline or tab")
+  check(o.wait == nil or type(o.wait) == "boolean", usage)
+  check(not (o.timeout ~= nil and o.timeout_ms ~= nil), usage)
+  local timeout_ms = 30000
+  if o.timeout ~= nil then
+    check(is_finite_num(o.timeout) and o.timeout > 0, usage)
+    timeout_ms = math.floor(o.timeout * 1000 + 0.5)
+  elseif o.timeout_ms ~= nil then
+    check(is_nonneg_int(o.timeout_ms), usage)
+    timeout_ms = o.timeout_ms
+  end
+  check(timeout_ms >= 1 and timeout_ms <= 86400000,
+    "usage: prompt timeout_ms must be between 1 and 86400000")
+  local resp = request({ AgentPrompt = {
+    pane = pane,
+    text = prompt_text,
+    wait = o.wait == true,
+    timeout_ms = timeout_ms,
+  } })
+  return type(resp) == "table" and resp.AgentPrompt or resp
+end
+
+function thurm.agent.explain(pane)
+  pane = resolve_pane(pane, "usage: thurm.agent.explain(pane?)")
+  local resp = request({ AgentExplain = { pane = pane } })
+  return type(resp) == "table" and resp.AgentExplanation or nil
+end
+
+function thurm.agent.page(pane_or_opts, opts)
+  local usage = "usage: thurm.agent.page(pane?, { before_seq?, limit? })"
+  local pane = pane_or_opts
+  if type(pane_or_opts) == "table" and opts == nil then
+    opts = pane_or_opts
+    pane = opts.pane
+  end
+  check(opts == nil or type(opts) == "table", usage)
+  opts = opts or {}
+  pane = resolve_pane(pane, usage)
+  check(opts.before_seq == nil or is_nonneg_int(opts.before_seq), usage)
+  check(opts.limit == nil or (is_nonneg_int(opts.limit) and opts.limit >= 1), usage)
+  local resp = request({ AgentStreamPageV2 = {
+    pane = pane,
+    before_seq = opts.before_seq,
+    limit = opts.limit,
+  } })
+  return type(resp) == "table" and resp.AgentStreamV2 or nil
+end
+
+thurm.agent.history = thurm.agent.page
+
 -- Git diff & commits --------------------------------------------------------------------------
 
 thurm.git = {}
@@ -595,6 +775,241 @@ function thurm.git.commits(opts)
   end
 
   return request({ GitCommits = { pane = pane, limit = limit } }).GitCommits
+end
+
+function thurm.git.status(pane)
+  pane = resolve_pane(pane, "usage: thurm.git.status(pane?)")
+  local info = thurm.info(pane)
+  if type(info) == "table" then
+    return info.git
+  end
+  return nil
+end
+
+-- Todo checklists -----------------------------------------------------------------------------
+
+thurm.todo = {}
+
+local VALID_TODO_STATUS = { pending = true, active = true, done = true }
+
+local function validate_todo_name(name, usage)
+  check(type(name) == "string" and utf8.len(name) ~= nil, usage)
+  local trimmed = name:match("^%s*(.-)%s*$")
+  check(trimmed ~= "" and trimmed == name,
+    "usage: todo list name cannot be empty or have leading/trailing whitespace")
+  check(#name <= 128, "usage: todo list name exceeds 128 bytes")
+  check(not name:find("[/\\]"), "usage: todo list name contains disallowed characters")
+  for _, cp in utf8.codes(name) do
+    check(not is_control_cp(cp), "usage: todo list name contains disallowed characters")
+  end
+  return name
+end
+
+local function resolve_todo_target(target, usage)
+  if target == nil then
+    local pane = thurm.pane or thurm.focused()
+    check(is_nonneg_int(pane), usage)
+    return { pane = pane }
+  elseif type(target) == "number" then
+    check(is_nonneg_int(target), usage)
+    return { pane = target }
+  elseif type(target) == "string" then
+    return { named = validate_todo_name(target, usage) }
+  elseif type(target) == "table" then
+    if target.pane ~= nil and target.named == nil then
+      check(is_nonneg_int(target.pane), usage)
+      return { pane = target.pane }
+    elseif target.named ~= nil and target.pane == nil then
+      return { named = validate_todo_name(target.named, usage) }
+    end
+  end
+  check(false, usage)
+end
+
+local function normalize_todo_ids(ids_or_id, allow_empty, usage)
+  local ids = {}
+  if type(ids_or_id) == "number" then
+    check(is_nonneg_int(ids_or_id) and ids_or_id >= 1, usage)
+    ids[1] = ids_or_id
+  elseif type(ids_or_id) == "table" then
+    local n = #ids_or_id
+    for k, _ in pairs(ids_or_id) do
+      check(math.type(k) == "integer" and k >= 1 and k <= n, usage)
+    end
+    check(allow_empty or n >= 1, usage)
+    for i = 1, n do
+      local id = ids_or_id[i]
+      check(is_nonneg_int(id) and id >= 1, usage)
+      ids[i] = id
+    end
+  else
+    check(false, usage)
+  end
+  return P.array(ids)
+end
+
+local function resolve_todo_group(group, usage)
+  if is_nonneg_int(group) and group >= 1 then
+    return tostring(group)
+  end
+  check(type(group) == "string" and group:match("%S") ~= nil, usage)
+  return group
+end
+
+function thurm.todo.list_all()
+  local resp = request("TodoListAll")
+  if type(resp) == "table" and type(resp.TodoLists) == "table" then
+    return resp.TodoLists
+  end
+  return P.array({})
+end
+
+function thurm.todo.get(target)
+  local key = resolve_todo_target(target, "usage: thurm.todo.get(target)")
+  local resp = request({ TodoGet = { list = key } })
+  return type(resp) == "table" and resp.TodoList or nil
+end
+
+function thurm.todo.set(target, spec)
+  local usage = "usage: thurm.todo.set(target, markdown | { title?, groups = { ... }, next_id? })"
+  local key = resolve_todo_target(target, usage)
+  local groups, next_id
+  if type(spec) == "string" then
+    groups = P.parse_todo_markdown(nil, spec)
+  elseif type(spec) == "table" then
+    check(spec.title == nil or type(spec.title) == "string", usage)
+    check(type(spec.groups) == "table", usage)
+    check(spec.next_id == nil or is_nonneg_int(spec.next_id), usage)
+    next_id = spec.next_id
+    local out_groups = {}
+    local gn = #spec.groups
+    for k, _ in pairs(spec.groups) do
+      check(math.type(k) == "integer" and k >= 1 and k <= gn, usage)
+    end
+    for gi = 1, gn do
+      local g = spec.groups[gi]
+      check(type(g) == "table", usage)
+      local title = g.title
+      if title == nil and gi == 1 and gn == 1 and spec.title ~= nil then
+        title = spec.title
+      end
+      check(title == nil or type(title) == "string", usage)
+      check(g.progress == nil or (is_finite_num(g.progress) and g.progress >= 0 and g.progress <= 1), usage)
+      local out_items = {}
+      if g.items ~= nil then
+        check(type(g.items) == "table", usage)
+        local in_n = #g.items
+        for k, _ in pairs(g.items) do
+          check(math.type(k) == "integer" and k >= 1 and k <= in_n, usage)
+        end
+        for ii = 1, in_n do
+          local it = g.items[ii]
+          check(type(it) == "table" and type(it.text) == "string" and it.text:match("%S") ~= nil, usage)
+          check(it.id == nil or is_nonneg_int(it.id), usage)
+          check(it.status == nil or VALID_TODO_STATUS[it.status], usage)
+          out_items[ii] = {
+            id = it.id or 0,
+            text = it.text,
+            status = it.status or "pending",
+          }
+        end
+      end
+      out_groups[gi] = {
+        title = title or "",
+        progress = g.progress,
+        items = P.array(out_items),
+      }
+    end
+    groups = P.array(out_groups)
+  else
+    check(false, usage)
+  end
+  local resp = request({ TodoSet = { list = key, groups = groups, next_id = next_id } })
+  return type(resp) == "table" and resp.TodoList or nil
+end
+
+function thurm.todo.clear(target)
+  local key = resolve_todo_target(target, "usage: thurm.todo.clear(target)")
+  request({ TodoClear = { list = key } })
+  return nil
+end
+
+function thurm.todo.mutate(target, op)
+  local usage = "usage: thurm.todo.mutate(target, op)"
+  local key = resolve_todo_target(target, usage)
+  check(op == "next" or type(op) == "table", usage)
+  local resp = request({ TodoMutate = { list = key, op = op } })
+  return type(resp) == "table" and resp.TodoMutated or nil
+end
+
+function thurm.todo.add_group(target, title)
+  local usage = "usage: thurm.todo.add_group(target, title)"
+  check(type(title) == "string", usage)
+  return thurm.todo.mutate(target, { add_group = { title = title } })
+end
+
+function thurm.todo.add_item(target, text, opts)
+  local usage = "usage: thurm.todo.add_item(target, text, opts?)"
+  check(type(text) == "string" and text:match("%S") ~= nil, usage)
+  local group = nil
+  if type(opts) == "string" then
+    group = opts
+  elseif type(opts) == "table" then
+    check(opts.group == nil or type(opts.group) == "string", usage)
+    group = opts.group
+  elseif opts ~= nil then
+    check(false, usage)
+  end
+  return thurm.todo.mutate(target, { add_item = { group = group, text = text } })
+end
+
+function thurm.todo.set_status(target, ids_or_id, status)
+  local usage = "usage: thurm.todo.set_status(target, ids_or_id, \"pending\"|\"active\"|\"done\")"
+  check(VALID_TODO_STATUS[status], usage)
+  local ids = normalize_todo_ids(ids_or_id, status == "done", usage)
+  return thurm.todo.mutate(target, { set_status = { ids = ids, status = status } })
+end
+
+function thurm.todo.toggle(target, id)
+  local usage = "usage: thurm.todo.toggle(target, id)"
+  check(is_nonneg_int(id) and id >= 1, usage)
+  return thurm.todo.mutate(target, { toggle_item = { id = id } })
+end
+
+function thurm.todo.next(target)
+  return thurm.todo.mutate(target, "next")
+end
+
+function thurm.todo.edit(target, id, text)
+  local usage = "usage: thurm.todo.edit(target, id, text)"
+  check(is_nonneg_int(id) and id >= 1 and type(text) == "string" and text:match("%S") ~= nil, usage)
+  return thurm.todo.mutate(target, { edit_item = { id = id, text = text } })
+end
+
+function thurm.todo.remove(target, ids_or_id)
+  local usage = "usage: thurm.todo.remove(target, ids_or_id)"
+  local ids = normalize_todo_ids(ids_or_id, false, usage)
+  return thurm.todo.mutate(target, { remove_items = { ids = ids } })
+end
+
+function thurm.todo.set_group_progress(target, group, progress)
+  local usage = "usage: thurm.todo.set_group_progress(target, group, progress?)"
+  group = resolve_todo_group(group, usage)
+  check(progress == nil or (is_finite_num(progress) and progress >= 0 and progress <= 1), usage)
+  return thurm.todo.mutate(target, { set_group_progress = { group = group, progress = progress } })
+end
+
+function thurm.todo.rename_group(target, group, title)
+  local usage = "usage: thurm.todo.rename_group(target, group, title)"
+  group = resolve_todo_group(group, usage)
+  check(type(title) == "string", usage)
+  return thurm.todo.mutate(target, { rename_group = { group = group, title = title } })
+end
+
+function thurm.todo.remove_group(target, group)
+  local usage = "usage: thurm.todo.remove_group(target, group)"
+  group = resolve_todo_group(group, usage)
+  return thurm.todo.mutate(target, { remove_group = { group = group } })
 end
 
 function thurm.wait(pane, opts)
@@ -742,6 +1157,235 @@ function thurm.ui.open(target, opts)
     return r.opened == true
   end
   return r == true
+end
+
+-- Declarative plugin badges and inspector panels ----------------------------------------------
+
+local VALID_BADGE_TONES = { neutral = true, accent = true, success = true, warning = true, danger = true }
+local VALID_BADGE_TARGETS = { both = true, sidebar = true, header = true }
+
+thurm.ui.badge = {}
+
+function thurm.ui.badge.set(spec)
+  local usage = "usage: thurm.ui.badge.set{ id, text, pane?, icon?, tone?, tooltip?, target?, order? }"
+  check(type(spec) == "table" and type(spec.id) == "string" and spec.id ~= "" and type(spec.text) == "string", usage)
+  check(spec.pane == nil or is_nonneg_int(spec.pane), usage)
+  check(spec.icon == nil or (type(spec.icon) == "string" and spec.icon ~= ""), usage)
+  check(spec.tone == nil or VALID_BADGE_TONES[spec.tone], usage)
+  check(spec.tooltip == nil or type(spec.tooltip) == "string", usage)
+  check(spec.target == nil or VALID_BADGE_TARGETS[spec.target], usage)
+  check(spec.order == nil or (type(spec.order) == "number" and math.type(spec.order) == "integer"), usage)
+  return call("ui.badge.set", {
+    id = spec.id,
+    pane = spec.pane,
+    text = spec.text,
+    icon = spec.icon,
+    tone = spec.tone,
+    tooltip = spec.tooltip,
+    target = spec.target,
+    order = spec.order,
+  })
+end
+
+function thurm.ui.badge.clear(id, pane)
+  local usage = "usage: thurm.ui.badge.clear(id, pane?)"
+  if type(id) == "table" and pane == nil then
+    local opts = id
+    check(opts.id == nil or (type(opts.id) == "string" and opts.id ~= ""), usage)
+    check(opts.pane == nil or is_nonneg_int(opts.pane), usage)
+    check(opts.all == nil or type(opts.all) == "boolean", usage)
+    check(opts.all == true or opts.id ~= nil or opts.pane ~= nil, usage)
+    return call("ui.badge.clear", {
+      id = opts.id,
+      pane = opts.pane,
+      all = opts.all == true or nil,
+    })
+  end
+  check((id == nil or (type(id) == "string" and id ~= ""))
+    and (pane == nil or is_nonneg_int(pane))
+    and (id ~= nil or pane ~= nil), usage)
+  return call("ui.badge.clear", { id = id, pane = pane })
+end
+
+function thurm.ui.badge.clear_all()
+  return call("ui.badge.clear", { all = true })
+end
+
+setmetatable(thurm.ui.badge, {
+  __call = function(_, spec)
+    return thurm.ui.badge.set(spec)
+  end,
+})
+
+local panel_callbacks = {}
+
+local function panel_key(panel_id, pane)
+  if pane ~= nil then
+    return panel_id .. "\0" .. tostring(pane)
+  end
+  return panel_id .. "\0"
+end
+
+local function walk_widget_nodes(nodes, seen_buttons, callbacks, usage)
+  check(type(nodes) == "table", usage)
+  local n = #nodes
+  for k, _ in pairs(nodes) do
+    check(math.type(k) == "integer" and k >= 1 and k <= n, usage)
+  end
+  local out = {}
+  for i = 1, n do
+    local node = nodes[i]
+    check(type(node) == "table" and type(node.kind) == "string", usage)
+    local copy = {}
+    for k, v in pairs(node) do
+      if k ~= "on_click" then
+        copy[k] = v
+      end
+    end
+    if node.kind == "section" or node.kind == "row" then
+      copy.children = walk_widget_nodes(node.children or {}, seen_buttons, callbacks, usage)
+    elseif node.kind == "list" then
+      local items = {}
+      if node.items ~= nil then
+        check(type(node.items) == "table", "usage: list.items must be an array")
+        local in_n = #node.items
+        for k, _ in pairs(node.items) do
+          check(math.type(k) == "integer" and k >= 1 and k <= in_n, "usage: list.items must be an array")
+        end
+        for j = 1, in_n do
+          items[j] = node.items[j]
+        end
+      end
+      copy.items = P.array(items)
+    elseif node.kind == "button" then
+      check(type(node.id) == "string" and node.id ~= "", "usage: panel button requires non-empty id")
+      check(not seen_buttons[node.id], "usage: duplicate button id in panel: " .. node.id)
+      seen_buttons[node.id] = true
+      check(not (node.action ~= nil and node.on_click ~= nil),
+        "usage: panel button cannot set both action and on_click")
+      if node.on_click ~= nil then
+        check(type(node.on_click) == "function", "usage: button.on_click must be a function")
+        callbacks[node.id] = node.on_click
+      end
+    end
+    out[i] = copy
+  end
+  return P.array(out)
+end
+
+thurm.ui.panel = {}
+
+function thurm.ui.panel.set(spec)
+  local usage = "usage: thurm.ui.panel.set{ id, title, pane?, icon?, order?, nodes }"
+  check(type(spec) == "table" and type(spec.id) == "string" and spec.id ~= "" and type(spec.title) == "string", usage)
+  check(spec.pane == nil or is_nonneg_int(spec.pane), usage)
+  check(spec.icon == nil or (type(spec.icon) == "string" and spec.icon ~= ""), usage)
+  check(spec.order == nil or (type(spec.order) == "number" and math.type(spec.order) == "integer"), usage)
+  local seen_buttons = {}
+  local callbacks = {}
+  local wire_nodes = walk_widget_nodes(spec.nodes or {}, seen_buttons, callbacks, usage)
+  local res = call("ui.panel.set", {
+    id = spec.id,
+    pane = spec.pane,
+    title = spec.title,
+    icon = spec.icon,
+    order = spec.order,
+    nodes = wire_nodes,
+  })
+  local key = panel_key(spec.id, spec.pane)
+  panel_callbacks[key] = next(callbacks) and callbacks or nil
+  return res
+end
+
+local function clear_panel_callbacks_for_pane(pane)
+  local suffix = "\0" .. tostring(pane)
+  for k in pairs(panel_callbacks) do
+    if k:sub(-#suffix) == suffix then
+      panel_callbacks[k] = nil
+    end
+  end
+end
+
+function thurm.ui.panel.clear(id, pane)
+  local usage = "usage: thurm.ui.panel.clear(id, pane?)"
+  local params
+  local clear_all_flag = false
+  if type(id) == "table" and pane == nil then
+    local opts = id
+    check(opts.id == nil or (type(opts.id) == "string" and opts.id ~= ""), usage)
+    check(opts.pane == nil or is_nonneg_int(opts.pane), usage)
+    check(opts.all == nil or type(opts.all) == "boolean", usage)
+    check(opts.all == true or opts.id ~= nil or opts.pane ~= nil, usage)
+    clear_all_flag = opts.all == true
+    id = opts.id
+    pane = opts.pane
+    params = {
+      id = id,
+      pane = pane,
+      all = clear_all_flag or nil,
+    }
+  else
+    check((id == nil or (type(id) == "string" and id ~= ""))
+      and (pane == nil or is_nonneg_int(pane))
+      and (id ~= nil or pane ~= nil), usage)
+    params = { id = id, pane = pane }
+  end
+  local res = call("ui.panel.clear", params)
+  if clear_all_flag and pane == nil then
+    panel_callbacks = {}
+  elseif clear_all_flag and pane ~= nil then
+    clear_panel_callbacks_for_pane(pane)
+  elseif id ~= nil then
+    panel_callbacks[panel_key(id, pane)] = nil
+  elseif pane ~= nil then
+    clear_panel_callbacks_for_pane(pane)
+  end
+  return res
+end
+
+function thurm.ui.panel.clear_all()
+  local res = call("ui.panel.clear", { all = true })
+  panel_callbacks = {}
+  return res
+end
+
+setmetatable(thurm.ui.panel, {
+  __call = function(_, spec)
+    return thurm.ui.panel.set(spec)
+  end,
+})
+
+P.set_panel_action_hook(function(ev)
+  if type(ev) ~= "table" then
+    return
+  end
+  local panel_id = ev.panel_id
+  local button_id = ev.button_id
+  if type(panel_id) ~= "string" or type(button_id) ~= "string" then
+    return
+  end
+  local fn = nil
+  if ev.pane ~= nil then
+    local cbs = panel_callbacks[panel_key(panel_id, ev.pane)]
+    fn = cbs and cbs[button_id]
+  end
+  if fn == nil then
+    local cbs = panel_callbacks[panel_key(panel_id, nil)]
+    fn = cbs and cbs[button_id]
+  end
+  if type(fn) ~= "function" then
+    return
+  end
+  local ok, err = pcall(fn, ev)
+  if not ok then
+    P.log("error", "panel action " .. panel_id .. "/" .. button_id .. ": " .. tostring(err))
+  end
+end)
+
+function thurm.ui.widgets(pane)
+  local usage = "usage: thurm.ui.widgets(pane?)"
+  check(pane == nil or is_nonneg_int(pane), usage)
+  return call("ui.widgets.list", { pane = pane })
 end
 
 -- Browser -------------------------------------------------------------------------------------

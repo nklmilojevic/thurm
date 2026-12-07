@@ -217,6 +217,7 @@ struct Timer {
 struct Shared {
     actions: HashMap<String, Function>,
     handlers: HashMap<String, Vec<Function>>,
+    panel_action_hook: Option<Function>,
     /// Coroutines the runtime runs: only these may wait.
     managed: HashSet<usize>,
     /// The action depth of each running action coroutine, and the invocation it carries out.
@@ -538,6 +539,42 @@ impl Engine {
             "handlers",
             lua.create_function(move |_, event: String| {
                 Ok(sh.borrow().handlers.get(&event).map_or(0, Vec::len))
+            })?,
+        )?;
+
+        let sh = shared.clone();
+        p.set(
+            "set_panel_action_hook",
+            lua.create_function(move |_, f: Function| {
+                sh.borrow_mut().panel_action_hook = Some(f);
+                Ok(())
+            })?,
+        )?;
+
+        p.set(
+            "array",
+            lua.create_function(|lua, t: Table| {
+                t.set_metatable(Some(lua.array_metatable()))?;
+                Ok(t)
+            })?,
+        )?;
+
+        p.set(
+            "parse_todo_markdown",
+            lua.create_function(|lua, (title, md): (Option<String>, String)| {
+                let mut groups =
+                    thurm_proto::todo::parse_markdown(&md).map_err(mlua::Error::external)?;
+                if let Some(title) = title {
+                    let trimmed = title.trim();
+                    if !trimmed.is_empty()
+                        && let Some(first) = groups.first_mut()
+                        && first.title.is_empty()
+                    {
+                        first.title = trimmed.to_owned();
+                    }
+                }
+                let val = serde_json::to_value(&groups).map_err(mlua::Error::external)?;
+                to_lua(lua, &val)
             })?,
         )?;
 
@@ -865,6 +902,22 @@ impl Engine {
                         ),
                         Err(e) => self.host.report(instance, &describe(&e)),
                     }
+                }
+            }
+            notice::UI_PANEL_ACTION => {
+                let hook = plugin.shared.borrow().panel_action_hook.clone();
+                let Some(f) = hook else {
+                    return;
+                };
+                match to_lua(&plugin.lua, &payload) {
+                    Ok(ev) => self.start(
+                        instance,
+                        f,
+                        MultiValue::from_vec(vec![ev]),
+                        TaskKind::Handler,
+                        None,
+                    ),
+                    Err(e) => self.host.report(instance, &describe(&e)),
                 }
             }
             _ => {}

@@ -134,13 +134,17 @@ prints it and exits with 1.
 | `thurm.split(dir, opts)` | `thurm.open` with `split = dir` |
 | `thurm.send(pane, text, {enter})`, `thurm.capture(pane, {lines, scrollback, ansi})` | Types into a pane; reads its screen |
 | `thurm.wait(pane, {match, idle, exit, agent, timeout})` | Waits for the prompt, a regex, quiet, exit or a free agent; `true`, or `false` and why; waiting for `exit`, the exit code is the third value (`true, nil, code`) |
-| `thurm.close(pane)`, `thurm.focus(pane)` | Closes or focuses a pane |
+| `thurm.close(pane, {undoable_for_secs})`, `thurm.close_many(panes, {undoable_for_secs})`, `thurm.undo_close()`, `thurm.focus(pane)` | Closes one or more panes (optionally keeping them in daemon quarantine for `undoable_for_secs` up to 600 s), restores the caller's latest undoable close (`PaneInfo[]`), or focuses a pane |
+| `thurm.todo.*` | Reads and mutates pane (`pane`) or shared named (`"name"`) checklists: `list_all()`, `get(target)`, `set(target, markdown\|spec)`, `clear(target)`, `mutate(target, op)`, `add_group`, `add_item`, `set_status`, `toggle`, `next`, `edit`, `remove`, `set_group_progress`, `rename_group`, `remove_group` |
+| `thurm.agent.*` | Controls and inspects coding agents: `prompt(pane?, text, {wait, timeout, timeout_ms})`, `explain(pane?)`, `page(pane?, {before_seq, limit})` (alias `history`), `pending(pane?)`, `answer(pane?, decision, opts?)`, `interrupt(pane?)` |
+| `thurm.git.diff(opts)`, `thurm.git.commits(opts)`, `thurm.git.status(pane?)` | Fetches scoped git diffs, recent commits, or cached working-tree status (`info.git`) |
 | `thurm.ports(pane)` | The ports the pane's programs listen on (`port`, `address`, `pid`, `command`), and whether all its processes could be read; without a pane, every pane's as `{pane, ports, complete}`. This Mac's panes only: a remote host's pane is known by its `ports_changed` (its `id` is that host's, with `host`) |
 | `thurm.forward.open(host, port, {browse})`, `thurm.forward.close(id)`, `thurm.forward.list()` | Opens a remote host's port on this Mac through the app (or finds the forward that has it), closes one, lists them; a forward has `id`, `host`, `remote_port`, `local_port` and `url` (the link it was last opened for, on its local port), and `browse` opens the URL too. A listed forward also has `connections`, the number it carries now, when the app counts them. A forward that closed (its port went away), or moved to another local port, before the app could use it is an error, and nothing is opened |
 | `thurm.ui.toast(text, pane)` | A short message over a pane |
 | `thurm.ui.pick{title, placeholder, items, allow_other}` | The user picks an item (a string, or a table with `title`, `detail` and optional `search_text`); returns it and its index, or `(text, nil)` when `allow_other` is true and the user submitted typed text, or `nil` |
 | `thurm.ui.input{title, placeholder, value}`, `thurm.ui.confirm{title, body, ok, cancel}` | A line of text, or yes or no |
 | `thurm.ui.open(target, {pane, leaf})` | Opens a URL (`https://...`, `http://...`, `file://...`) or host file path in the calling Thurm app (including remote clients, with automatic `localhost` port forwarding); returns `true` when opened or `false` if cancelled |
+| `thurm.ui.badge(spec)`, `thurm.ui.panel(spec)`, `thurm.ui.widgets(pane?)` | Registers declarative sidebar/header badges and inspector panels rendered across macOS, iOS/iPadOS, and Web (`badge.clear`, `badge.clear_all`, `panel.clear`, `panel.clear_all`); `widgets()` returns active badges and panels |
 | `thurm.exec(argv, {cwd, env, stdin, timeout})` | Runs a program to its end through your login shell; `ok`, `code`, `stdout`, `stderr`, `timed_out`. A string runs with `sh -c` |
 | `thurm.after(s, fn)`, `thurm.every(s, fn)`, `thurm.sleep(s)` | Timers; the first two return a handle with `cancel()` (a plugin may have 4096 set at a time) |
 | `thurm.fail(message)` | Stops with a message for the user, without the file and line an error adds |
@@ -281,6 +285,11 @@ HTTP(S) links (with GitHub PR/issue URLs routed to `leaf.pr`, while remote
 the default system browser still available in the context menu). Configure it
 under `[plugins.settings.leaf]`, disable it with `thurm plugin disable leaf`,
 or override it with your own copy in `~/.config/thurm/plugins/leaf`.
+[`examples/plugins/workspace-pulse`](https://github.com/nklmilojevic/thurm/tree/main/examples/plugins/workspace-pulse)
+combines `thurm.git.status`, `thurm.todo`, `thurm.agent.explain`, and
+`thurm.undo_close` with declarative `thurm.ui.badge` and `thurm.ui.panel`
+widgets to surface branch, checklist progress, and agent status in the sidebar
+and inspector.
 
 `install` clones the repository into the plugins directory (the name drops a
 `thurm-` prefix; `--name` picks another). `disable` and `enable` change
@@ -302,6 +311,51 @@ restarts those whose settings changed and the Lua ones. A Lua plugin (or
 `init.lua`) whose new code doesn't compile keeps running as it was, and one
 whose new code fails as it starts runs its code that worked again; the error
 shows either way.
+
+## Declarative badges and inspector panels
+
+Plugins can publish bounded, declarative UI elements that render natively on
+macOS, iOS/iPadOS, and the Web client and automatically disappear when the
+plugin stops, reloads, or disconnects:
+
+```lua
+thurm.ui.badge({
+  id = "git-dirty",
+  pane = pane,
+  text = "main (+2)",
+  icon = "point.topleft.down.curvedto.point.bottomright.up",
+  tone = "accent", -- "neutral" | "accent" | "success" | "warning" | "danger"
+  target = "both", -- "both" | "sidebar" | "header"
+})
+
+thurm.ui.panel({
+  id = "pulse",
+  pane = pane,
+  title = "Workspace Pulse",
+  icon = "waveform.path.ecg",
+  nodes = {
+    { kind = "progress", value = 0.75, max = 1.0, label = "Todos", style = "ring", tone = "success" },
+    { kind = "key_value", key = "Branch", value = "main", monospace = true },
+    { kind = "markdown", text = "### Notes\n- Check **CI**" },
+    {
+      kind = "button",
+      id = "add-todo",
+      label = "Add Follow-up",
+      style = "primary",
+      on_click = function(ev)
+        thurm.todo.add_item(ev.pane, "Follow up")
+      end,
+    },
+  },
+})
+```
+
+Supported `WidgetNode` kinds are `section`, `row`, `text`, `markdown`,
+`key_value`, `progress` (`ring` or `bar`), `list`, and `button` (either a named
+`action` with optional `args`, or a Lua `on_click(ev)` closure dispatched
+asynchronously when clicked). Display strings are validated against control and
+bidi characters, trees are bounded (`depth <= 6`, `<= 128` nodes, `<= 64` list
+items), and each pane caps visible badges at 4.
 
 ## Program plugins
 
@@ -354,6 +408,10 @@ JSON.
 | `ui.pick` | `{title, placeholder, items: [{id, title, detail, search_text}], allow_other}` | `{index, id}`, `{text}` (with `allow_other`), or null |
 | `ui.input`, `ui.confirm` | `{title, placeholder, value}`, `{title, body, ok, cancel}` | The text or null; true or false |
 | `ui.open` | `{target, pane?, leaf?}` | `{opened: true\|false}` |
+| `ui.badge.set`, `ui.badge.clear` | `{id, pane?, text, icon?, tone?, tooltip?, target?, order?}`, `{id?, pane?, all?}` | `{seq}`, `{removed}` |
+| `ui.panel.set`, `ui.panel.clear` | `{id, pane?, title, icon?, order?, nodes}`, `{id?, pane?, all?}` | `{seq}`, `{removed}` |
+| `ui.widgets.list` | `{pane?}` | `{badges, panels, seq}` |
+| `ui.panel.action` | `{plugin, panel_id, button_id, pane?}` | `{ok: true, result\|dispatched}` |
 | `exec` | `{argv, cwd, env, stdin, timeout_ms}` | `{ok, code, signal, stdout, stderr, timed_out}` |
 | `log` | `{level, message}` | |
 | `plugins.list` | | `[{name, kind, state, version, path, error, actions}]` |
@@ -378,11 +436,15 @@ once it has started opens no browser, and the app closes again the forward it
 opened for it, unless someone else got that forward meanwhile (a plugin that
 waited, or you opening its link).
 
-A plugin's actions, keys and subscriptions go away when it stops. Over the
-tailnet, plain callers may only read `actions.list` and `plugins.list`; a
-trusted remote Thurm desktop app (`CAP_REMOTE_EXT_UI`) may also run installed
-actions (`actions.run`, excluding the remote host's local desktop GUI actions)
-and answer `ui.reply`, while plugin mutations (`exec`, `script.run`,
-`actions.register`, `plugins.*`, `events.subscribe`, `panes.open`) remain
-restricted to this machine's own clients and plugins. The app's Secure Keyboard
-Entry switch is never offered as an action.
+A plugin's actions, keys, subscriptions, and declarative badges/panels go away
+when it stops. Over the tailnet, plain callers may only read `actions.list`,
+`plugins.list`, and `ui.widgets.list`; a trusted remote Thurm desktop app
+(`CAP_REMOTE_EXT_UI`) may also run installed actions (`actions.run`, excluding
+the remote host's local desktop GUI actions), answer `ui.reply`, and invoke
+panel buttons (`ui.panel.action`), while authorized mobile/web UI clients
+(`CAP_MOBILE_EXT_UI` / `CAP_WIDGET_ACTIONS`) can invoke panel buttons without
+mutating host desktop layout. Plugin and widget mutations (`exec`, `script.run`,
+`actions.register`, `plugins.*`, `events.subscribe`, `panes.open`,
+`ui.badge.*`, `ui.panel.set/clear`) remain restricted to this machine's own
+clients and plugins. The app's Secure Keyboard Entry switch is never offered as
+an action.

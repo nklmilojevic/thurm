@@ -57,6 +57,8 @@ final class Extensions {
         var refreshQueued = false
         /// Reads of the actions that failed in a row, for a bounded retry.
         var refreshFailures = 0
+        var widgetsFetchInFlight = false
+        var widgetsRefreshNeeded = false
     }
 
     private var hosts: [HostId: HostState] = [:]
@@ -116,6 +118,11 @@ final class Extensions {
     let forwardCloses = ForwardCloses()
     /// Remote hosts' port lists, passed on to plugins.
     private var remotePorts = RemotePorts()
+    /// Declarative plugin badges and inspector panels indexed per host.
+    let widgets = PluginWidgetStore()
+    /// Optional `Ext` RPC override for isolated unit tests.
+    var performExtCall: ((_ method: String, _ params: Any?, _ host: HostId, _ timeout: TimeInterval,
+                          _ completion: ((Any?, String?) -> Void)?) -> Void)?
     /// The Rust core's `thurm_remote_call` taking encoded JSON and returning encoded JSON (a stand-in in tests).
     var remoteCall: @Sendable (_ json: String) -> String? = { Core.shared.remoteCallRaw($0) }
 
@@ -176,6 +183,10 @@ final class Extensions {
     /// Calls `method` with `params` on `host`; `completion` gets the result, or the error.
     func call(_ method: String, _ params: Any? = nil, host: HostId = localHost,
               timeout: TimeInterval = 10, completion: ((Any?, String?) -> Void)? = nil) {
+        if let performExtCall {
+            performExtCall(method, params, host, timeout, completion)
+            return
+        }
         let text = params.map { JSON.encode($0) } ?? ""
         Core.shared.requestAsync(object: ["Ext": ["method": method, "params": text]],
                                  host: host, timeout: timeout) { resp in
@@ -201,6 +212,7 @@ final class Extensions {
             registering = false
             registerAppActions()
             refresh(host: localHost)
+            refreshWidgets(host: localHost)
             // Only a list read: one that failed would say this app has no forwards.
             if let list = Extensions.forwardList(Core.shared.remoteCall(["op": "forward_list"])) {
                 reportForwards(list, change: nil)
@@ -208,6 +220,7 @@ final class Extensions {
             sendRemotePortsAgain()
         } else {
             refresh(host: host)
+            refreshWidgets(host: host)
         }
     }
 
@@ -233,17 +246,25 @@ final class Extensions {
         state.modes = []
         state.refreshQueued = false
         state.refreshFailures = 0
+        state.widgetsFetchInFlight = false
+        state.widgetsRefreshNeeded = false
         hosts[host] = state
+        let hadWidgets = widgets.clearHost(host)
         if host == localHost {
             appActions = []
         }
         if had && (host == localHost || host == activeHost) && self === Extensions.shared {
             SessionManager.shared.applyKeys()
         }
+        if hadWidgets {
+            notifyWidgetChrome()
+        }
     }
 
     private func invalidateQuestions(for host: HostId) {
         hosts[host, default: HostState()].connection += 1
+        hosts[host]?.widgetsFetchInFlight = false
+        hosts[host]?.widgetsRefreshNeeded = false
         if pending?.host == host {
             pending = nil
         }
@@ -362,6 +383,70 @@ final class Extensions {
         state.modes = modes
         hosts[host] = state
         if host == localHost, let appActions { self.appActions = appActions }
+    }
+
+    /// Fetches `host`'s declarative plugin badges and inspector panels via `ui.widgets.list`,
+    /// coalescing burst updates while a fetch is already in flight.
+    func refreshWidgets(host: HostId = localHost) {
+        if hosts[host]?.widgetsFetchInFlight == true {
+            hosts[host, default: HostState()].widgetsRefreshNeeded = true
+            return
+        }
+        hosts[host, default: HostState()].widgetsFetchInFlight = true
+        hosts[host, default: HostState()].widgetsRefreshNeeded = false
+        let asked = hostConnection(host)
+        call("ui.widgets.list", host: host) { [weak self] value, error in
+            guard let self, self.hostConnection(host) == asked else { return }
+            self.hosts[host, default: HostState()].widgetsFetchInFlight = false
+            if error == nil, let snapshot = PluginWidgetStore.decodeSnapshot(from: value) {
+                self.widgets.applySnapshot(snapshot, for: host)
+                self.notifyWidgetChrome()
+            } else if let error,
+                      error.contains("unknown") || error.contains("not supported") || error.contains("no actions or plugins")
+            {
+                // Older daemons without plugin widget support: stay quiet without error banners.
+                if self.widgets.clearHost(host) {
+                    self.notifyWidgetChrome()
+                }
+            }
+            if self.hosts[host]?.widgetsRefreshNeeded == true {
+                self.hosts[host]?.widgetsRefreshNeeded = false
+                self.refreshWidgets(host: host)
+            }
+        }
+    }
+
+    /// Invokes a declarative plugin inspector button (`ui.panel.action`) on `host`.
+    func triggerPanelButton(
+        host: HostId,
+        plugin: String,
+        panelId: String,
+        buttonId: String,
+        pane: UInt64?,
+        completion: ((String?) -> Void)? = nil
+    ) {
+        var params: [String: Any] = [
+            "plugin": plugin,
+            "panel_id": panelId,
+            "button_id": buttonId,
+        ]
+        if let pane {
+            params["pane"] = NSNumber(value: pane)
+        }
+        call("ui.panel.action", params, host: host, timeout: 30 * 60) { _, error in
+            if let error {
+                tlog("plugin panel action \(plugin)/\(panelId)#\(buttonId) failed: \(error)")
+            }
+            completion?(error)
+        }
+    }
+
+    private func notifyWidgetChrome() {
+        guard self === Extensions.shared else { return }
+        for controller in SessionManager.shared.controllers {
+            controller.content.refreshHeaders()
+        }
+        SessionManager.shared.refreshSidebars()
     }
 
     /// Offers the main menu's named items to this Mac's daemon, so plugins, scripts and
@@ -600,6 +685,8 @@ final class Extensions {
             // Only this Mac's daemon holds the app's own menu actions.
             guard host == localHost else { return }
             invoke(payload)
+        case "ui.widgets_changed":
+            refreshWidgets(host: host)
         case "keys.mode":
             guard host == localHost else { return }
             onModeChange?(jsonString(payload["mode"]))
