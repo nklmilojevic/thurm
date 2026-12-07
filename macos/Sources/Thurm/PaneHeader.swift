@@ -32,8 +32,8 @@ final class PaneHeader: NSView {
     private let statusLabel = NSTextField(labelWithString: "")
     private let copyBadgeContainer = NSView()
     private let copyBadgeLabel = NSTextField(labelWithString: "")
-    private let todoButton = NSButton(title: "", target: nil, action: nil)
-    private let diffButton = NSButton(title: "", target: nil, action: nil)
+    private let todoButton = HeaderBadgeButton(labelCompressionResistance: .defaultLow + 2)
+    private let diffButton = HeaderBadgeButton(labelCompressionResistance: .defaultLow)
     private let pluginBadgeStack = PluginBadgeStripView(pillHeight: 19, fontSize: 10.5, maxPillWidth: 112, spacing: 4)
     private let badgeStack = NSStackView()
     var widgetStore: PluginWidgetStore = Extensions.shared.widgets
@@ -88,27 +88,11 @@ final class PaneHeader: NSView {
         statusLabel.setContentCompressionResistancePriority(.fittingSizeCompression, for: .horizontal)
         statusLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
         statusLabel.isHidden = true
-        todoButton.isBordered = false
         todoButton.target = self
         todoButton.action = #selector(toggleTodo)
-        todoButton.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
-        todoButton.imagePosition = .imageLeading
-        todoButton.wantsLayer = true
-        todoButton.layer?.cornerRadius = 9
-        todoButton.contentTintColor = .secondaryLabelColor
-        todoButton.setContentHuggingPriority(.required, for: .horizontal)
-        todoButton.setContentCompressionResistancePriority(.defaultLow + 2, for: .horizontal)
         todoButton.isHidden = true
-        diffButton.isBordered = false
         diffButton.target = self
         diffButton.action = #selector(toggleDiff)
-        diffButton.font = .monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
-        diffButton.imagePosition = .imageLeading
-        diffButton.wantsLayer = true
-        diffButton.layer?.cornerRadius = 9
-        diffButton.contentTintColor = .secondaryLabelColor
-        diffButton.setContentHuggingPriority(.required, for: .horizontal)
-        diffButton.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         diffButton.isHidden = true
         copyBadgeContainer.wantsLayer = true
         copyBadgeContainer.layer?.cornerRadius = 9
@@ -138,8 +122,6 @@ final class PaneHeader: NSView {
         badgeStack.addArrangedSubview(copyBadgeContainer)
         badgeStack.addArrangedSubview(diffButton)
         badgeStack.addArrangedSubview(todoButton)
-        diffButton.heightAnchor.constraint(equalToConstant: 19).isActive = true
-        todoButton.heightAnchor.constraint(equalToConstant: 19).isActive = true
         buttons.orientation = .horizontal
         buttons.spacing = 0
         buttons.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -221,6 +203,101 @@ final class PaneHeader: NSView {
 
     func clickDiffBadgeForTesting() {
         toggleDiff()
+    }
+
+    var isTodoBadgeVisibleForTesting: Bool {
+        !todoButton.isHidden
+    }
+
+    func clickTodoBadgeForTesting() {
+        toggleTodo()
+    }
+
+    var todoBadgeTextForTesting: String? {
+        todoButton.isHidden ? nil : todoButton.textForTesting
+    }
+
+    var diffBadgeTextForTesting: String? {
+        diffButton.isHidden ? nil : diffButton.textForTesting
+    }
+
+    var todoBadgeAttributedTextForTesting: NSAttributedString? {
+        todoButton.isHidden ? nil : todoButton.attributedTextForTesting
+    }
+
+    var diffBadgeAttributedTextForTesting: NSAttributedString? {
+        diffButton.isHidden ? nil : diffButton.attributedTextForTesting
+    }
+
+    var todoBadgeToolTipForTesting: String? {
+        todoButton.toolTip
+    }
+
+    var diffBadgeToolTipForTesting: String? {
+        diffButton.toolTip
+    }
+
+    var todoBadgeAccessibilityLabelForTesting: String? {
+        todoButton.accessibilityLabel()
+    }
+
+    var diffBadgeAccessibilityLabelForTesting: String? {
+        diffButton.accessibilityLabel()
+    }
+
+    func setTodoBadgeHoveringForTesting(_ hovering: Bool) {
+        todoButton.setHoveringForTesting(hovering)
+    }
+
+    func setDiffBadgeHoveringForTesting(_ hovering: Bool) {
+        diffButton.setHoveringForTesting(hovering)
+    }
+
+    var todoBadgeBackdropLayerForTesting: CALayer {
+        todoButton.backdropLayerForTesting
+    }
+
+    var diffBadgeBackdropLayerForTesting: CALayer {
+        diffButton.backdropLayerForTesting
+    }
+
+    var todoBadgeViewForTesting: NSView {
+        todoButton
+    }
+
+    var diffBadgeViewForTesting: NSView {
+        diffButton
+    }
+
+    var todoBadgeInsetsForTesting: (leading: CGFloat, iconLabelGap: CGFloat, trailing: CGFloat)? {
+        todoButton.isHidden ? nil : todoButton.insetsForTesting
+    }
+
+    var diffBadgeInsetsForTesting: (leading: CGFloat, iconLabelGap: CGFloat, trailing: CGFloat)? {
+        diffButton.isHidden ? nil : diffButton.insetsForTesting
+    }
+
+    var todoBadgeLabelFontForTesting: NSFont? {
+        todoButton.fontForTesting
+    }
+
+    var diffBadgeLabelFontForTesting: NSFont? {
+        diffButton.fontForTesting
+    }
+
+    var todoBadgeSymbolNameForTesting: String? {
+        todoButton.symbolNameForTesting
+    }
+
+    var todoBadgeIconTintForTesting: NSColor? {
+        todoButton.iconTintForTesting
+    }
+
+    var visibleHeaderButtonBackdropFrameInHeaderForTesting: NSRect? {
+        for case let b as HeaderButton in buttons.arrangedSubviews where !b.isHidden {
+            return convert(b.backdropLayerForTesting.frame, from: b)
+        }
+        return nil
     }
 
     var copyBadgeTextForTesting: String? {
@@ -389,36 +466,52 @@ final class PaneHeader: NSView {
         } else if !copyBadgeContainer.isHidden {
             copyBadgeContainer.isHidden = true
         }
+        let labelFont = NSFont.monospacedDigitSystemFont(ofSize: HeaderBadgeButton.labelFontSize, weight: .medium)
         if let git = info?.git, git.added > 0 || git.removed > 0 {
             hasDiffStats = true
-            let font = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold)
-            let attr = NSMutableAttributedString(string: " ")
-            if git.added > 0 {
-                attr.append(NSAttributedString(
-                    string: "+\(git.added)",
-                    attributes: [.font: font, .foregroundColor: cfg.chrome.success]
-                ))
+            let restAlpha: CGFloat = focused ? 0.88 : 0.68
+            let hoverAlpha: CGFloat = 1.0
+            let restSlashAlpha: CGFloat = focused ? 0.42 : 0.28
+            let hoverSlashAlpha: CGFloat = 0.65
+
+            func makeDiffText(alpha: CGFloat, slashAlpha: CGFloat) -> NSAttributedString {
+                let attr = NSMutableAttributedString()
+                if git.added > 0 {
+                    attr.append(NSAttributedString(
+                        string: "+\(git.added)",
+                        attributes: [.font: labelFont, .foregroundColor: cfg.chrome.success.withAlphaComponent(alpha)]
+                    ))
+                }
+                if git.added > 0 && git.removed > 0 {
+                    attr.append(NSAttributedString(
+                        string: "/",
+                        attributes: [.font: labelFont, .foregroundColor: fg.withAlphaComponent(slashAlpha)]
+                    ))
+                }
+                if git.removed > 0 {
+                    attr.append(NSAttributedString(
+                        string: "-\(git.removed)",
+                        attributes: [.font: labelFont, .foregroundColor: cfg.chrome.danger.withAlphaComponent(alpha)]
+                    ))
+                }
+                return attr
             }
-            if git.added > 0 && git.removed > 0 {
-                attr.append(NSAttributedString(
-                    string: "/",
-                    attributes: [.font: font, .foregroundColor: cfg.chrome.contentTertiary]
-                ))
-            }
-            if git.removed > 0 {
-                attr.append(NSAttributedString(
-                    string: "-\(git.removed)",
-                    attributes: [.font: font, .foregroundColor: cfg.chrome.danger]
-                ))
-            }
-            attr.append(NSAttributedString(string: " "))
-            diffButton.image = NSImage(systemSymbolName: "doc.text.magnifyingglass", accessibilityDescription: "Git diff")?
-                .withSymbolConfiguration(.init(pointSize: 9.5, weight: .semibold))
-            diffButton.attributedTitle = attr
-            diffButton.contentTintColor = cfg.chrome.contentSecondary
-            diffButton.layer?.backgroundColor = cfg.chrome.control.cgColor
+
+            diffButton.configure(HeaderBadgeButton.Style(
+                symbolName: "doc.text.magnifyingglass",
+                accessibilityDescription: "Git diff",
+                normalIconTint: fg.withAlphaComponent(focused ? 0.55 : 0.38),
+                hoverIconTint: fg.withAlphaComponent(0.92),
+                normalText: makeDiffText(alpha: restAlpha, slashAlpha: restSlashAlpha),
+                hoverText: makeDiffText(alpha: hoverAlpha, slashAlpha: hoverSlashAlpha),
+                hoverFill: fg.withAlphaComponent(0.1)
+            ))
             let branchLabel = git.branch.isEmpty ? "HEAD" : git.branch
             diffButton.toolTip = "Git diff on \(branchLabel): +\(git.added) -\(git.removed) (⌥⌘G)"
+            var parts: [String] = []
+            if git.added > 0 { parts.append("+\(git.added)") }
+            if git.removed > 0 { parts.append("-\(git.removed)") }
+            diffButton.setAccessibilityLabel("Git diff: \(parts.joined(separator: ", "))")
             let shouldHideDiff = bounds.width < Self.minDiffBadgeHeaderWidth
             if diffButton.isHidden != shouldHideDiff {
                 diffButton.isHidden = shouldHideDiff
@@ -430,22 +523,47 @@ final class PaneHeader: NSView {
             }
         }
         if let todo = TodoStore.shared.summary(for: pane), todo.total > 0 {
-            let pillTint = todo.isAllDone ? cfg.chrome.success : (todo.active > 0 ? cfg.chrome.info : cfg.chrome.contentSecondary)
             let symbol = todo.isAllDone ? "checkmark.circle.fill" : "checklist"
-            todoButton.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Todo checklist")?
-                .withSymbolConfiguration(.init(pointSize: 10, weight: .semibold))
-            todoButton.attributedTitle = NSAttributedString(
-                string: " \(todo.done)/\(todo.total) ",
-                attributes: [
-                    .font: NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .semibold),
-                    .foregroundColor: pillTint,
-                ]
-            )
-            todoButton.contentTintColor = pillTint
-            todoButton.layer?.backgroundColor = pillTint.withAlphaComponent(cfg.chrome.isDark ? 0.16 : 0.12).cgColor
+            let baseTint: NSColor
+            if todo.isAllDone {
+                baseTint = cfg.chrome.success
+            } else if todo.active > 0 {
+                baseTint = cfg.chrome.info
+            } else {
+                baseTint = fg
+            }
+            let hasSemantic = todo.isAllDone || todo.active > 0
+            let restTint = hasSemantic
+                ? baseTint.withAlphaComponent(focused ? 0.88 : 0.68)
+                : fg.withAlphaComponent(focused ? 0.60 : 0.42)
+            let hoverTint = hasSemantic
+                ? baseTint.withAlphaComponent(1.0)
+                : fg.withAlphaComponent(0.95)
+            let todoText = "\(todo.done)/\(todo.total)"
+            todoButton.configure(HeaderBadgeButton.Style(
+                symbolName: symbol,
+                accessibilityDescription: "Todo checklist",
+                normalIconTint: restTint,
+                hoverIconTint: hoverTint,
+                normalText: NSAttributedString(
+                    string: todoText,
+                    attributes: [.font: labelFont, .foregroundColor: restTint]
+                ),
+                hoverText: NSAttributedString(
+                    string: todoText,
+                    attributes: [.font: labelFont, .foregroundColor: hoverTint]
+                ),
+                hoverFill: fg.withAlphaComponent(0.1)
+            ))
             todoButton.toolTip = todo.activeText.map { "Active: \($0) (\(todo.done)/\(todo.total))" }
                 ?? "Todo checklist (\(todo.done)/\(todo.total))"
-            todoButton.isHidden = false
+            todoButton.setAccessibilityLabel(
+                todo.activeText.map { "Tasks: \(todo.done) of \(todo.total), active: \($0)" }
+                    ?? "Tasks: \(todo.done) of \(todo.total)"
+            )
+            if todoButton.isHidden {
+                todoButton.isHidden = false
+            }
         } else if !todoButton.isHidden {
             todoButton.isHidden = true
         }
@@ -702,11 +820,182 @@ private final class HeaderButton: NSButton {
         return l
     }()
 
+    var backdropLayerForTesting: CALayer { backdrop }
+
     private func refresh() {
         contentTintColor = hovering ? hoverTint : tint
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         backdrop.backgroundColor = hovering ? hoverFill.cgColor : nil
         CATransaction.commit()
+    }
+}
+
+/// A frameless compact badge button in the pane header (e.g. git diff stats or task count):
+/// stays transparent at rest and reveals a 22pt rounded hover backdrop matching `HeaderButton`.
+@MainActor
+private final class HeaderBadgeButton: NSButton {
+    static let backdropHeight: CGFloat = 22
+    static let backdropCornerRadius: CGFloat = 5
+    static let horizontalInset: CGFloat = 6
+    static let iconLabelSpacing: CGFloat = 4
+    static let symbolPointSize: CGFloat = 11
+    static let labelFontSize: CGFloat = 11
+
+    struct Style {
+        var symbolName: String
+        var accessibilityDescription: String
+        var normalIconTint: NSColor
+        var hoverIconTint: NSColor
+        var normalText: NSAttributedString
+        var hoverText: NSAttributedString
+        var hoverFill: NSColor
+    }
+
+    private let iconView = NSImageView()
+    private let badgeLabel = NSTextField(labelWithString: "")
+    private var style: Style?
+    private var currentSymbolName: String?
+    private var currentAccessibilityDescription: String?
+    private var hovering = false {
+        didSet { if hovering != oldValue { refresh() } }
+    }
+
+    private lazy var backdrop: CALayer = {
+        let l = CALayer()
+        l.cornerRadius = Self.backdropCornerRadius
+        layer?.insertSublayer(l, at: 0)
+        return l
+    }()
+
+    init(labelCompressionResistance: NSLayoutConstraint.Priority) {
+        super.init(frame: .zero)
+        wantsLayer = true
+        isBordered = false
+        title = ""
+        image = nil
+        (cell as? NSButtonCell)?.highlightsBy = []
+        setContentHuggingPriority(.required, for: .horizontal)
+        setContentCompressionResistancePriority(labelCompressionResistance, for: .horizontal)
+
+        iconView.translatesAutoresizingMaskIntoConstraints = false
+        iconView.imageScaling = .scaleProportionallyDown
+        iconView.symbolConfiguration = .init(pointSize: Self.symbolPointSize, weight: .medium)
+        iconView.setContentHuggingPriority(.required, for: .horizontal)
+        iconView.setContentCompressionResistancePriority(.required, for: .horizontal)
+        iconView.setAccessibilityElement(false)
+
+        badgeLabel.translatesAutoresizingMaskIntoConstraints = false
+        badgeLabel.font = .monospacedDigitSystemFont(ofSize: Self.labelFontSize, weight: .medium)
+        badgeLabel.lineBreakMode = .byTruncatingTail
+        badgeLabel.maximumNumberOfLines = 1
+        badgeLabel.cell?.wraps = false
+        badgeLabel.cell?.usesSingleLineMode = true
+        badgeLabel.setContentHuggingPriority(.required, for: .horizontal)
+        badgeLabel.setContentCompressionResistancePriority(labelCompressionResistance, for: .horizontal)
+        badgeLabel.setAccessibilityElement(false)
+
+        addSubview(iconView)
+        addSubview(badgeLabel)
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: PaneHeader.height),
+            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.horizontalInset),
+            iconView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            badgeLabel.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: Self.iconLabelSpacing),
+            badgeLabel.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -Self.horizontalInset),
+            badgeLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
+        ])
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+                                       owner: self))
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override var intrinsicContentSize: NSSize {
+        NSSize(width: NSView.noIntrinsicMetric, height: PaneHeader.height)
+    }
+
+    override func draw(_ dirtyRect: NSRect) {}
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        guard !isHidden, isEnabled, alphaValue > 0 else { return nil }
+        let local = convert(point, from: superview)
+        return bounds.contains(local) ? self : nil
+    }
+
+    override func mouseEntered(with event: NSEvent) { hovering = true }
+    override func mouseExited(with event: NSEvent) { hovering = false }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil { hovering = false }
+    }
+
+    override var isHidden: Bool {
+        didSet {
+            if isHidden && hovering { hovering = false }
+        }
+    }
+
+    override func layout() {
+        super.layout()
+        let pillHeight = min(bounds.height, Self.backdropHeight)
+        backdrop.frame = NSRect(
+            x: 0,
+            y: (bounds.height - pillHeight) / 2,
+            width: bounds.width,
+            height: pillHeight
+        )
+    }
+
+    func configure(_ style: Style) {
+        self.style = style
+        if style.symbolName != currentSymbolName || style.accessibilityDescription != currentAccessibilityDescription {
+            currentSymbolName = style.symbolName
+            currentAccessibilityDescription = style.accessibilityDescription
+            iconView.image = NSImage(
+                systemSymbolName: style.symbolName,
+                accessibilityDescription: style.accessibilityDescription
+            )?.withSymbolConfiguration(.init(pointSize: Self.symbolPointSize, weight: .medium))
+        }
+        refresh()
+    }
+
+    private func refresh() {
+        if let style {
+            iconView.contentTintColor = hovering ? style.hoverIconTint : style.normalIconTint
+            badgeLabel.attributedStringValue = hovering ? style.hoverText : style.normalText
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if let style {
+            backdrop.backgroundColor = hovering ? style.hoverFill.cgColor : nil
+        } else if !hovering {
+            backdrop.backgroundColor = nil
+        }
+        CATransaction.commit()
+    }
+
+    var textForTesting: String { badgeLabel.stringValue }
+    var attributedTextForTesting: NSAttributedString { badgeLabel.attributedStringValue }
+    var fontForTesting: NSFont? { badgeLabel.font }
+    var backdropLayerForTesting: CALayer { backdrop }
+    var symbolNameForTesting: String? { currentSymbolName }
+    var iconTintForTesting: NSColor? { iconView.contentTintColor }
+
+    var insetsForTesting: (leading: CGFloat, iconLabelGap: CGFloat, trailing: CGFloat) {
+        let iconRect = iconView.alignmentRect(forFrame: iconView.frame)
+        let labelRect = badgeLabel.alignmentRect(forFrame: badgeLabel.frame)
+        return (
+            leading: iconRect.minX,
+            iconLabelGap: labelRect.minX - iconRect.maxX,
+            trailing: bounds.width - labelRect.maxX
+        )
+    }
+
+    func setHoveringForTesting(_ hovering: Bool) {
+        self.hovering = hovering
     }
 }
