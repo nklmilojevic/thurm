@@ -871,7 +871,11 @@ function incoming(msg: Incoming) {
   }
 }
 
+let loadingPanesEpoch: number | null = null;
+let panesReceivedDuringLoad = new Map<number, PaneInfo>();
+
 async function hello(h: Hello) {
+  const epoch = connEpoch;
   compatible = !!h.compatible && !h.error;
   if (!compatible) {
     if (shareBootstrap.isShare) {
@@ -890,9 +894,11 @@ async function hello(h: Hello) {
   }
   banner(null);
   if (connectedOnce && !shareBootstrap.isShare && (await newBundle())) {
+    if (connEpoch !== epoch) return;
     location.reload();
     return;
   }
+  if (connEpoch !== epoch) return;
   connectedOnce = true;
   const caps = Array.isArray(h.capabilities) ? h.capabilities : [];
   daemonCapabilities = [...caps];
@@ -908,6 +914,7 @@ async function hello(h: Hello) {
 
   if (shareBootstrap.isShare) {
     if (!capShare) {
+      compatible = false;
       shareTerminalError = true;
       banner("Share authentication failed: host daemon does not support sharing.");
       conn.stopReconnect();
@@ -921,11 +928,14 @@ async function hello(h: Hello) {
           secret: shareBootstrap.secret ?? "",
         },
       })) as { ShareSession?: ShareSessionState };
+      if (connEpoch !== epoch) return;
       if (!authRes?.ShareSession?.is_share) {
         throw new Error("invalid or expired share token");
       }
       applyShareSessionState(authRes.ShareSession);
     } catch (err) {
+      if (connEpoch !== epoch) return;
+      compatible = false;
       shareTerminalError = true;
       const msg = err instanceof Error ? err.message : String(err);
       banner(`Share authentication failed: ${msg}`);
@@ -955,7 +965,9 @@ async function hello(h: Hello) {
     })
     .catch(() => {});
   await loadPanes();
+  if (connEpoch !== epoch) return;
   await loadLayout();
+  if (connEpoch !== epoch) return;
   todoSupported = !shareState.is_share && Array.isArray(h.capabilities) && h.capabilities.includes("todo");
   gitDiffSupported = Array.isArray(h.capabilities) && h.capabilities.includes("git-diff");
   gitDiffScopesSupported = Array.isArray(h.capabilities) && h.capabilities.includes("git-diff-scopes");
@@ -2646,9 +2658,13 @@ async function newBundle(): Promise<boolean> {
 }
 
 async function loadPanes() {
+  const epoch = connEpoch;
+  loadingPanesEpoch = epoch;
+  panesReceivedDuringLoad = new Map();
   try {
     const prevInfos = new Map(infos);
     const r = (await conn.request("ListPanes")) as { Panes?: PaneInfo[] };
+    if (connEpoch !== epoch) return;
     infos.clear();
     for (const p of r.Panes ?? []) {
       infos.set(p.id, p);
@@ -2656,6 +2672,14 @@ async function loadPanes() {
         paneDaemonSizes.set(p.id, { cols: p.size.cols, rows: p.size.rows });
       }
     }
+    for (const [id, p] of panesReceivedDuringLoad) {
+      infos.set(id, p);
+      if (p.size) {
+        paneDaemonSizes.set(id, { cols: p.size.cols, rows: p.size.rows });
+      }
+    }
+    loadingPanesEpoch = null;
+    panesReceivedDuringLoad = new Map();
     for (const pane of [...chatPanes]) {
       const info = infos.get(pane);
       if (!isAgentChatSupported(info, daemonCapabilities)) {
@@ -2698,6 +2722,11 @@ async function loadPanes() {
     else if (todoDrawerOpen && inspectorTab === "permissions") renderPermissionsPanel();
   } catch {
     // Shown as a closed connection.
+  } finally {
+    if (loadingPanesEpoch === epoch) {
+      loadingPanesEpoch = null;
+      panesReceivedDuringLoad = new Map();
+    }
   }
 }
 
@@ -2717,6 +2746,7 @@ function applyLoadedLayout(parsed: RawLayout | null) {
 
 async function loadLayout() {
   if (dividerDragging) return;
+  const epoch = connEpoch;
   let parsed: RawLayout | null = null;
   try {
     if (capLayoutSync) {
@@ -2734,6 +2764,7 @@ async function loadLayout() {
   } catch {
     // No saved layout: one tab per pane.
   }
+  if (connEpoch !== epoch || !conn.open || !compatible) return;
   rawLayout = parsed;
   applyLoadedLayout(parsed);
 }
@@ -2947,6 +2978,7 @@ function makeChatEntry(pane: number): { host: HTMLElement; ctrl: ChatPaneControl
 
 /** Lays the selected tab out, subscribing its panes and dropping the others' after a grace delay. */
 function showTab() {
+  if (!compatible || !conn.open) return;
   const tab = tabs[selected];
   const rects = new Map<number, Rect>();
   const remote: Rect[] = [];
@@ -3468,6 +3500,9 @@ function event(ev: Record<string, any> | string) {
     const prevStatus = infos.get(p.id)?.agent?.status;
     const known = infos.has(p.id);
     infos.set(p.id, p);
+    if (loadingPanesEpoch === connEpoch) {
+      panesReceivedDuringLoad.set(p.id, p);
+    }
     if (p.size) {
       paneDaemonSizes.set(p.id, { cols: p.size.cols, rows: p.size.rows });
     }
@@ -3929,6 +3964,7 @@ async function main() {
         entry.host.remove();
         chatControllers.delete(pane);
       }
+      panesEl.querySelectorAll(".remote, .split-divider").forEach((e) => e.remove());
       mediaBlobCache.revokeAll();
       connEpoch++;
       promptHydrations.clearAll();
@@ -3949,6 +3985,13 @@ async function main() {
       gitDiffScopesSupported = false;
       rawLayout = null;
       layoutRev = 0;
+      compatible = false;
+      dirty.clear();
+      infos.clear();
+      tabs = [];
+      selected = 0;
+      loadingPanesEpoch = null;
+      panesReceivedDuringLoad = new Map();
       dividerDragging = false;
       localZoomByTab.clear();
       panePresence.clear();
