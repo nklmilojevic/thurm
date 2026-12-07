@@ -152,74 +152,26 @@ enum GitDiffQuickActions {
             onError("Deleted files cannot be opened in Neovim.")
             return
         }
-        guard Core.shared.isConnected(pane.host) else {
-            onError("\(pane.host) is not connected.")
-            return
-        }
-        let lines = DiffLineCache.shared.lines(for: file.patch)
-        let firstLine = DiffLine.firstChangedLine(in: lines)
-        let command: [String]
+        let safeRelPath: String
         do {
-            command = try nvimSplitCommand(relativePath: file.path, line: firstLine)
+            safeRelPath = try DiffPathSecurity.validateRelativePath(file.path)
         } catch {
             onError(error.localizedDescription)
             return
         }
-
+        let lines = DiffLineCache.shared.lines(for: file.patch)
+        let firstLine = DiffLine.firstChangedLine(in: lines)
         let cwd = diff.root.isEmpty ? (paneInfo?.cwd ?? "") : diff.root
         let session = SessionManager.shared
-        let owningTab = session.tab(for: pane)
-        let owningContent = owningTab?.content
-        let mode = neovimOpenMode(for: pane, in: owningContent)
-
-        let basePoints: NSSize
-        switch mode {
-        case .split:
-            basePoints = session.view(for: pane)?.frame.size ?? owningContent?.bounds.size ?? session.defaultContentSize()
-        case .tab:
-            basePoints = owningContent?.bounds.size ?? session.currentController?.content.bounds.size ?? session.defaultContentSize()
-        }
-        let baseGrid = session.gridSize(forPoints: basePoints)
-        let targetGrid = mode == .split
-            ? SessionReconnectPolicy.splitChildGridSize(cols: baseGrid.cols, rows: baseGrid.rows, direction: .right)
-            : baseGrid
-
-        session.createPaneAsync(
-            cols: targetGrid.cols,
-            rows: targetGrid.rows,
-            inheritFrom: pane,
-            cwd: cwd.isEmpty ? nil : cwd,
-            command: command,
-            hold: false
-        ) { result in
-            switch result {
-            case .failure(let error):
-                onError(error.localizedDescription)
-            case .success(let newId):
-                let currentTab = session.tab(for: pane)
-                let currentContent = currentTab?.content
-                if mode == .split,
-                   let content = currentContent,
-                   !content.isFloating(pane),
-                   content.root.contains(pane) {
-                    content.split(target: pane, newPane: newId, direction: .right)
-                    session.scheduleLayoutSave()
-                } else {
-                    let hostController = currentTab?.windowController ?? session.currentController
-                    session.newTab(from: hostController, pane: newId, reveal: true)
-                }
-
-                let watchTargetPane = pane
-                session.watchEarlyPaneExit(newId, timeout: 1.5) {
-                    let message = "Could not launch nvim on \(watchTargetPane.host) — verify nvim is installed"
-                    if let toastTarget = session.view(for: watchTargetPane) ?? session.currentController?.content.focusedView {
-                        toastTarget.showToast(message, duration: 5)
-                    } else {
-                        onError(message)
-                    }
-                }
-            }
-        }
+        let mode = neovimOpenMode(for: pane, in: session.tab(for: pane)?.content)
+        session.openInNeovimSplit(
+            path: safeRelPath,
+            line: firstLine,
+            relativeTo: cwd.isEmpty ? nil : cwd,
+            pane: pane,
+            mode: mode,
+            onError: onError
+        )
     }
 
     static func openInLeaf(

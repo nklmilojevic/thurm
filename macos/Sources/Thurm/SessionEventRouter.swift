@@ -612,8 +612,154 @@ extension SessionManager {
             controller.setTodoInspector(open: open, list: list, host: list != nil ? daemon : nil)
         case "BrowserOpen", "BrowserNavigate", "BrowserClose":
             BrowserManager.shared.handleUiCommand(v.name, payload: d, sourceHost: daemon)
+        case "MoveToNewTab":
+            guard let pane = key("pane") else { return }
+            let target = key("target")
+            let background = jsonBool(d["background"]) ?? false
+            if let from = tab(for: pane) {
+                guard !from.isQuick else { return }
+                if from.content.paneIds.count <= 1 {
+                    if !background { focusPane(pane, activate: true) }
+                    saveLayoutNow()
+                    return
+                }
+                // Resolve destination controller before mutating `from` (target commonly equals pane).
+                let hostController = target.flatMap { tab(for: $0)?.windowController } ?? from.windowController
+                _ = from.content.remove(pane: pane)
+                if from.isSelected { from.windowController?.updateTitle() }
+                newTab(from: hostController ?? currentRegularController, pane: pane, background: background)
+                saveLayoutNow()
+            } else if let (ws, idx) = hiddenTabLocation(for: pane) {
+                moveHiddenTabPaneToNewTab(in: ws, at: idx, pane: pane, background: background)
+                saveLayoutNow()
+            }
+        case "ResizeSplit":
+            guard let pane = key("pane"),
+                  let dir = jsonString(d["dir"]).flatMap(SplitDirName.init(rawValue:)) else { return }
+            let deltaCells = jsonInt(d["delta_cells"]) ?? 0
+            let targetCells = jsonInt(d["target_cells"])
+            if let t = tab(for: pane) {
+                t.content.resizePane(pane, dir: dir, deltaCells: deltaCells, targetCells: targetCells)
+                saveLayoutNow()
+            } else if let (ws, idx) = hiddenTabLocation(for: pane) {
+                resizeSplitHiddenTab(in: ws, at: idx, pane: pane, dir: dir, deltaCells: deltaCells, targetCells: targetCells)
+                saveLayoutNow()
+            }
+        case "MovePaneToEdge":
+            guard let pane = key("pane"),
+                  let dir = jsonString(d["dir"]).flatMap(SplitDirName.init(rawValue:)) else { return }
+            if let t = tab(for: pane), !t.isQuick {
+                t.content.moveToEdge(pane, dir)
+                saveLayoutNow()
+            } else if let (ws, idx) = hiddenTabLocation(for: pane) {
+                movePaneToEdgeHiddenTab(in: ws, at: idx, pane: pane, dir: dir)
+                saveLayoutNow()
+            }
         default:
             tlog("unknown UI command \(v.name)")
         }
+    }
+
+    private func moveHiddenTabPaneToNewTab(in ws: Workspace, at index: Int, pane: PaneKey, background: Bool) {
+        let tabPaneCount: Int
+        if let cached = ws.cachedTabs, cached.indices.contains(index) {
+            tabPaneCount = cached[index].content.paneIds.count
+        } else if ws.hiddenTabs.indices.contains(index) {
+            tabPaneCount = ws.hiddenTabs[index].panes.count
+        } else {
+            return
+        }
+        guard tabPaneCount > 1 else {
+            if !background { focusPane(pane, activate: true) }
+            return
+        }
+        mutateHiddenTab(in: ws, at: index, cachedAction: { tab in
+            _ = tab.content.remove(pane: pane)
+        }, layoutAction: { tab in
+            var floating = tab.floating ?? []
+            var removedFromFloating = false
+            if let fi = floating.firstIndex(where: { $0.pane == pane }) {
+                floating.remove(at: fi)
+                removedFromFloating = true
+            }
+            if !removedFromFloating {
+                let promoted = (tab.root.panes == [pane]) ? floating.popLast().map { LayoutNode.pane($0.pane) } : nil
+                var nextRoot = SplitNode(layout: tab.root).removing(pane) ?? promoted.map { SplitNode(layout: $0) }
+                if config.autoBalance, let r = nextRoot {
+                    nextRoot = r.equalized()
+                }
+                if let nextRoot {
+                    tab.root = nextRoot.layoutNode
+                }
+            }
+            tab.floating = floating.isEmpty ? nil : floating
+            if floating.isEmpty { tab.floatingHidden = nil }
+            if tab.zoomed == pane.id { tab.zoomed = nil }
+            if tab.focused == pane.id {
+                tab.focused = tab.root.panes.first?.id ?? floating.first?.pane.id ?? 0
+            }
+        })
+        ws.appendParkedTab(TabItem(root: .leaf(pane), focused: pane, zoomed: nil))
+        if !background {
+            ws.hiddenSelectedTab = max(0, ws.hiddenTabs.count - 1)
+            focusPane(pane, activate: true)
+        }
+        refreshSidebars()
+    }
+
+    private func resizeSplitHiddenTab(in ws: Workspace, at index: Int, pane: PaneKey, dir: SplitDirName,
+                                      deltaCells: Int, targetCells: Int?) {
+        mutateHiddenTab(in: ws, at: index, cachedAction: { tab in
+            tab.content.resizePane(pane, dir: dir, deltaCells: deltaCells, targetCells: targetCells)
+        }, layoutAction: { tab in
+            let axis: SplitAxis = (dir == .left || dir == .right) ? .horizontal : .vertical
+            let node = SplitNode(layout: tab.root)
+            if let targetCells {
+                if targetCells == 0 || targetCells >= Int(UInt16.max) {
+                    let (updated, changed) = node.settingPaneShare(pane, axis: axis, targetFraction: 0.95, maximizeAncestors: true)
+                    if changed { tab.root = updated.layoutNode }
+                } else {
+                    let bounds = CGRect(origin: .zero, size: currentRegularController?.content.bounds.size ?? defaultContentSize())
+                    guard let container = node.enclosingSplitContainer(for: pane, axis: axis, in: bounds, gap: TabContentView.gap) else {
+                        return
+                    }
+                    let metrics = TerminalView.gridMetrics(scale: NSScreen.main?.backingScaleFactor ?? 2)
+                    let cellDim = max(1, axis == .horizontal ? (metrics?.cell.width ?? 8) : (metrics?.cell.height ?? 16))
+                    let avail = max(1, (axis == .horizontal ? container.width : container.height) - TabContentView.gap)
+                    let targetFraction = min(0.95, max(0.05, (CGFloat(targetCells) * cellDim) / avail))
+                    let (updated, changed) = node.settingPaneShare(pane, axis: axis, targetFraction: targetFraction, maximizeAncestors: false)
+                    if changed { tab.root = updated.layoutNode }
+                }
+            } else if deltaCells != 0 {
+                let bounds = CGRect(origin: .zero, size: currentRegularController?.content.bounds.size ?? defaultContentSize())
+                guard let container = node.enclosingSplitContainer(for: pane, axis: axis, in: bounds, gap: TabContentView.gap) else {
+                    return
+                }
+                let metrics = TerminalView.gridMetrics(scale: NSScreen.main?.backingScaleFactor ?? 2)
+                let cellDim = max(1, axis == .horizontal ? (metrics?.cell.width ?? 8) : (metrics?.cell.height ?? 16))
+                let avail = max(1, (axis == .horizontal ? container.width : container.height) - TabContentView.gap)
+                let deltaFraction = (CGFloat(deltaCells) * cellDim) / avail
+                let (updated, changed) = node.resizingPane(pane, axis: axis, deltaFraction: deltaFraction)
+                if changed { tab.root = updated.layoutNode }
+            }
+        })
+    }
+
+    private func movePaneToEdgeHiddenTab(in ws: Workspace, at index: Int, pane: PaneKey, dir: SplitDirName) {
+        mutateHiddenTab(in: ws, at: index, cachedAction: { tab in
+            tab.content.moveToEdge(pane, dir)
+        }, layoutAction: { tab in
+            var floating = tab.floating ?? []
+            if let fi = floating.firstIndex(where: { $0.pane == pane }) {
+                floating.remove(at: fi)
+                tab.floating = floating.isEmpty ? nil : floating
+                if floating.isEmpty { tab.floatingHidden = nil }
+                tab.root = SplitNode(layout: tab.root).wrapping(pane, edge: dir).layoutNode
+                tab.zoomed = nil
+            } else if let rest = SplitNode(layout: tab.root).removing(pane) {
+                tab.root = rest.wrapping(pane, edge: dir).layoutNode
+                tab.zoomed = nil
+            }
+        })
     }
 }

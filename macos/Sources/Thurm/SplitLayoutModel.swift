@@ -353,6 +353,92 @@ indirect enum SplitNode {
         resizingSurface(.pane(pane), axis: axis, delta: delta)
     }
 
+    /// Adjusts the nearest enclosing split of `axis` containing `pane` by `deltaFraction`,
+    /// inverting sign when `pane` is in `second` so positive `deltaFraction` always grows `pane`.
+    func resizingPane(_ pane: PaneKey, axis: SplitAxis, deltaFraction: CGFloat) -> (SplitNode, Bool) {
+        guard case .split(let a, let ratio, let first, let second) = self else { return (self, false) }
+        let inFirst = first.contains(pane)
+        let inSecond = !inFirst && second.contains(pane)
+        guard inFirst || inSecond else { return (self, false) }
+        if inFirst {
+            let (node, done) = first.resizingPane(pane, axis: axis, deltaFraction: deltaFraction)
+            if done { return (.split(axis: a, ratio: ratio, first: node, second: second), true) }
+        } else {
+            let (node, done) = second.resizingPane(pane, axis: axis, deltaFraction: deltaFraction)
+            if done { return (.split(axis: a, ratio: ratio, first: first, second: node), true) }
+        }
+        if a == axis {
+            let signedDelta = inFirst ? deltaFraction : -deltaFraction
+            let nextRatio = min(0.95, max(0.05, ratio + signedDelta))
+            return (.split(axis: a, ratio: nextRatio, first: first, second: second), true)
+        }
+        return (self, false)
+    }
+
+    /// Sets the share of `pane` along `axis`. When `maximizeAncestors` is true, every enclosing
+    /// split along `axis` on the path to `pane` gives `pane`'s branch 0.95 (or 0.05 to the sibling).
+    /// Otherwise only the nearest enclosing split along `axis` is adjusted to `targetFraction`
+    /// (clamped to `[0.05, 0.95]`).
+    func settingPaneShare(_ pane: PaneKey, axis: SplitAxis, targetFraction: CGFloat,
+                          maximizeAncestors: Bool) -> (SplitNode, Bool) {
+        guard case .split(let a, let ratio, let first, let second) = self else { return (self, false) }
+        let inFirst = first.contains(pane)
+        let inSecond = !inFirst && second.contains(pane)
+        guard inFirst || inSecond else { return (self, false) }
+
+        let (nextFirst, nextSecond, childDone): (SplitNode, SplitNode, Bool)
+        if inFirst {
+            let (node, done) = first.settingPaneShare(pane, axis: axis, targetFraction: targetFraction,
+                                                      maximizeAncestors: maximizeAncestors)
+            nextFirst = node
+            nextSecond = second
+            childDone = done
+        } else {
+            let (node, done) = second.settingPaneShare(pane, axis: axis, targetFraction: targetFraction,
+                                                       maximizeAncestors: maximizeAncestors)
+            nextFirst = first
+            nextSecond = node
+            childDone = done
+        }
+
+        if maximizeAncestors {
+            if a == axis {
+                let nextRatio: CGFloat = inFirst ? 0.95 : 0.05
+                return (.split(axis: a, ratio: nextRatio, first: nextFirst, second: nextSecond), true)
+            }
+            return (.split(axis: a, ratio: ratio, first: nextFirst, second: nextSecond), childDone)
+        }
+
+        if childDone {
+            return (.split(axis: a, ratio: ratio, first: nextFirst, second: nextSecond), true)
+        }
+        if a == axis {
+            let clamped = min(0.95, max(0.05, targetFraction))
+            let nextRatio = inFirst ? clamped : (1.0 - clamped)
+            return (.split(axis: a, ratio: nextRatio, first: nextFirst, second: nextSecond), true)
+        }
+        return (self, false)
+    }
+
+    /// Bounding rectangle in `rect` of the nearest enclosing split of `axis` containing `pane`.
+    func enclosingSplitContainer(for pane: PaneKey, axis: SplitAxis, in rect: CGRect, gap: CGFloat) -> CGRect? {
+        guard case .split(let a, let ratio, let first, let second) = self else { return nil }
+        let (aRect, bRect, _) = SplitNode.divide(rect, axis: a, ratio: ratio, gap: gap)
+        if first.contains(pane) {
+            if let inner = first.enclosingSplitContainer(for: pane, axis: axis, in: aRect, gap: gap) {
+                return inner
+            }
+            return a == axis ? rect : nil
+        }
+        if second.contains(pane) {
+            if let inner = second.enclosingSplitContainer(for: pane, axis: axis, in: bRect, gap: gap) {
+                return inner
+            }
+            return a == axis ? rect : nil
+        }
+        return nil
+    }
+
     // MARK: Layout conversion
 
     init(layout: LayoutNode) {

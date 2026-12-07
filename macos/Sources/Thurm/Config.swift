@@ -337,6 +337,9 @@ final class AppConfig {
     // [agents]
     var agentDefaultView: AgentDefaultView = .terminal
 
+    // [programs]
+    var nvimSplitDelegation = true
+
     // [push]
     struct Push: Sendable {
         var relay: String?
@@ -603,6 +606,9 @@ final class AppConfig {
             if let view = jsonString(agents["default_view"]).flatMap(AgentDefaultView.init(rawValue:)) {
                 agentDefaultView = view
             }
+        }
+        if let programs = c["programs"] as? [String: Any] {
+            nvimSplitDelegation = jsonBool(programs["nvim_split_delegation"]) ?? nvimSplitDelegation
         }
         if let p = c["push"] as? [String: Any] {
             push = Push(relay: jsonString(p["relay"]).flatMap { $0.isEmpty ? nil : $0 },

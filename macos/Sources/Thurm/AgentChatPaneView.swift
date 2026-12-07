@@ -2122,13 +2122,44 @@ enum AgentMacFileMenuBuilder {
             revealItem.representedObject = revealTarget
         }
 
-        if let editorTarget = findEditorPane(for: pane) {
+        let validPath = NvimOpenPathValidator.isValidPath(cleanPath)
+        if validPath, SessionManager.shared.activeThurmNvimPane(inTabOf: pane) != nil {
+            let nvimItem = menu.addItem(withTitle: "Open in Neovim Split", action: #selector(FileMenuTarget.performAction(_:)), keyEquivalent: "")
+            let nvimTarget = FileMenuTarget {
+                SessionManager.shared.openInNeovimSplit(
+                    path: cleanPath,
+                    line: line,
+                    relativeTo: cwd,
+                    pane: pane,
+                    mode: .split
+                ) { message in
+                    SessionManager.shared.view(for: pane)?.showToast(message, duration: 5)
+                }
+            }
+            nvimItem.target = nvimTarget
+            nvimItem.representedObject = nvimTarget
+        } else if let editorTarget = findEditorPane(for: pane) {
             let edItem = menu.addItem(withTitle: "Open in Editor Split", action: #selector(FileMenuTarget.performAction(_:)), keyEquivalent: "")
             let edTarget = FileMenuTarget {
                 openInEditorSplit(editorPane: editorTarget, path: cleanPath, line: line)
             }
             edItem.target = edTarget
             edItem.representedObject = edTarget
+        } else if validPath,
+                  !pane.isRemote || (SessionManager.shared.isHostConnectedForTesting?(pane.host) ?? Core.shared.isConnected(pane.host)) {
+            let nvimItem = menu.addItem(withTitle: "Open in Neovim Split", action: #selector(FileMenuTarget.performAction(_:)), keyEquivalent: "")
+            let nvimTarget = FileMenuTarget {
+                SessionManager.shared.openInNeovimSplit(
+                    path: cleanPath,
+                    line: line,
+                    relativeTo: cwd,
+                    pane: pane
+                ) { message in
+                    SessionManager.shared.view(for: pane)?.showToast(message, duration: 5)
+                }
+            }
+            nvimItem.target = nvimTarget
+            nvimItem.representedObject = nvimTarget
         }
 
         if let onOpenDiff {
@@ -2164,8 +2195,35 @@ enum AgentMacFileMenuBuilder {
         Core.shared.paste(pane, text: command)
     }
 
+    static func vimExEscape(_ path: String) -> String? {
+        guard NvimOpenPathValidator.isValidPath(path) else { return nil }
+        var out = ""
+        out.reserveCapacity(path.count)
+        for scalar in path.unicodeScalars {
+            if scalar.properties.isDefaultIgnorableCodePoint {
+                return nil
+            }
+            let v = scalar.value
+            if (0x30...0x39).contains(v)
+                || (0x41...0x5A).contains(v)
+                || (0x61...0x7A).contains(v)
+                || v == 0x2F // '/'
+                || v == 0x2E // '.'
+                || v == 0x5F // '_'
+                || v == 0x2D // '-'
+            {
+                out.unicodeScalars.append(scalar)
+            } else {
+                out.append("\\")
+                out.unicodeScalars.append(scalar)
+            }
+        }
+        return out
+    }
+
     static func openInEditorSplit(editorPane: PaneKey, path: String, line: Int?) {
-        guard let escaped = TerminalTextInputLogic.shellEscape(path) else { return }
+        if let line, line <= 0 { return }
+        guard let escaped = vimExEscape(path) else { return }
         let cmd = line.map { ":e +\($0) \(escaped)\r" } ?? ":e \(escaped)\r"
         editorInputDispatcher(editorPane, "\u{1b}", cmd)
     }
@@ -2209,6 +2267,21 @@ private struct AgentMacFileActionRow: View {
                     }
                 }
                 Button("Quick Look", action: onQuickLook)
+                let (cleanPath, parsedLine, _) = AgentSmartFileScanner.splitLocation(path)
+                if NvimOpenPathValidator.isValidPath(cleanPath),
+                   !pane.isRemote || (SessionManager.shared.isHostConnectedForTesting?(pane.host) ?? Core.shared.isConnected(pane.host)) {
+                    Button("Open in Neovim Split") {
+                        let cwd = SessionManager.shared.panes[pane]?.cwd
+                        SessionManager.shared.openInNeovimSplit(
+                            path: cleanPath,
+                            line: parsedLine,
+                            relativeTo: cwd,
+                            pane: pane
+                        ) { message in
+                            SessionManager.shared.view(for: pane)?.showToast(message, duration: 5)
+                        }
+                    }
+                }
                 if !pane.isRemote,
                    let url = try? TerminalFileReference.path(path).localFile(
                        cwd: SessionManager.shared.panes[pane]?.cwd, isRemote: false

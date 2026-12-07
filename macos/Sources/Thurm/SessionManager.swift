@@ -1,6 +1,42 @@
 import AppKit
 import QuartzCore
 
+/// Validates paths and working directories passed to `Request::NvimOpen` and Neovim spawn fallbacks,
+/// matching `thurm_proto::validate_nvim_open_path` / `validate_nvim_open_cwd`.
+enum NvimOpenPathValidator: Sendable {
+    static let maxBytes = 4096
+
+    static func isValidPath(_ path: String) -> Bool {
+        guard !path.isEmpty, path.utf8.count <= maxBytes else { return false }
+        for scalar in path.unicodeScalars {
+            let v = scalar.value
+            if v == 0 || v <= 0x1F || v == 0x7F || (0x80...0x9F).contains(v) {
+                return false
+            }
+            if (0x0600...0x0605).contains(v)
+                || v == 0x061C
+                || (0x200B...0x200F).contains(v)
+                || (0x2028...0x202E).contains(v)
+                || (0x2060...0x206F).contains(v)
+                || v == 0xFEFF {
+                return false
+            }
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator:
+                return false
+            default:
+                break
+            }
+        }
+        return true
+    }
+
+    static func isValidCwd(_ cwd: String) -> Bool {
+        guard isValidPath(cwd) else { return false }
+        return cwd.hasPrefix("/") || cwd == "~" || cwd.hasPrefix("~/")
+    }
+}
+
 /// Owns the connection lifecycle, every window/tab/split, pane metadata and layout
 /// persistence. All methods run on the main thread.
 @MainActor
@@ -90,6 +126,14 @@ final class SessionManager: NSObject, CoreDelegate {
     var onUiWindowReportedForTesting: ((Bool) -> Void)?
     var askArenaTabCloseHandlerForTesting: ((String, [TaskRecord]) -> TerminalWindowController.ArenaCloseChoice)?
     var askBusyCloseHandlerForTesting: (([PaneInfo]) -> Bool)?
+    typealias NvimSplitRequester = @MainActor (_ pane: PaneKey, _ dir: SplitDirName, _ completion: @escaping @MainActor @Sendable (Any?) -> Void) -> Void
+    typealias NvimOpenRequester = @MainActor (_ pane: PaneKey, _ path: String, _ line: Int?, _ dir: SplitDirName, _ cwd: String?, _ completion: @escaping @MainActor @Sendable (Any?) -> Void) -> Void
+    var nvimSplitRequesterForTesting: NvimSplitRequester?
+    var nativeSplitFallbackForTesting: (@MainActor (_ controller: TerminalWindowController, _ target: PaneKey, _ direction: SplitDirName) -> Void)?
+    var nvimOpenRequesterForTesting: NvimOpenRequester?
+    var nvimSpawnHandlerForTesting: (@MainActor (_ pane: PaneKey, _ command: [String], _ cwd: String?, _ mode: NeovimOpenMode) -> Void)?
+    var isHostConnectedForTesting: (@MainActor (HostId) -> Bool)?
+    var bundledThurmNvimPathForTesting: (@MainActor () -> String?)?
     var exitedCompareGroups: Set<String> = []
     var periodicTimer: Timer?
     var reconnectAttempt = 0
@@ -1014,18 +1058,72 @@ final class SessionManager: NSObject, CoreDelegate {
     func splitFocused(in c: TerminalWindowController, direction: SplitDirName, preset: String? = nil,
                       fork: Bool = false, cwd: String? = nil) {
         let target = c.focusedPane
-        let base = gridSize(forPoints: c.content.focusedView?.frame.size ?? c.content.bounds.size)
+        if preset == nil,
+           !fork,
+           cwd == nil,
+           config.nvimSplitDelegation,
+           !c.content.isFloating(target),
+           !c.content.isChatActive(target),
+           c.content.views[target]?.isInCopyMode != true,
+           isThurmNvimPane(target) {
+            let sendNvimSplit: (@escaping @MainActor @Sendable (Any?) -> Void) -> Void = { completion in
+                if let hook = self.nvimSplitRequesterForTesting {
+                    hook(target, direction, completion)
+                } else {
+                    Core.shared.requestAsync(
+                        object: ["NvimSplit": ["pane": target.number, "dir": direction.rawValue]],
+                        host: target.host,
+                        timeout: 1.5,
+                        completion: completion
+                    )
+                }
+            }
+            sendNvimSplit { [weak self, weak c] resp in
+                guard let self else { return }
+                if JSON.variant(resp)?.name == "Ok" {
+                    return
+                }
+                guard !self.isTerminating,
+                      let c, !c.isClosed,
+                      let currentTab = self.tab(for: target),
+                      currentTab.windowController === c,
+                      currentTab.content.contains(target) else {
+                    return
+                }
+                self.performNativeSplit(in: c, tab: currentTab, target: target, direction: direction,
+                                        preset: nil, fork: false, cwd: nil)
+            }
+            return
+        }
+        performNativeSplit(in: c, tab: c.selectedTab, target: target, direction: direction,
+                           preset: preset, fork: fork, cwd: cwd)
+    }
+
+    private func performNativeSplit(
+        in c: TerminalWindowController,
+        tab: TabItem,
+        target: PaneKey,
+        direction: SplitDirName,
+        preset: String?,
+        fork: Bool,
+        cwd: String?
+    ) {
+        if let hook = nativeSplitFallbackForTesting {
+            hook(c, target, direction)
+            return
+        }
+        let base = gridSize(forPoints: tab.content.views[target]?.frame.size ?? tab.content.bounds.size)
         let size = SessionReconnectPolicy.splitChildGridSize(cols: base.cols, rows: base.rows, direction: direction)
         if Core.shared.isDirectHost(target.host) {
             let host = target.host
             guard Core.shared.isConnected(host) else {
-                c.content.focusedView?.showToast(
+                tab.content.focusedView?.showToast(
                     "\(host) is not connected (\(Remotes.shared.phaseLabel(host)))", duration: 4)
                 return
             }
             let epoch = Core.shared.connectionEpoch(for: host)
             let workspaceID = c.workspaceID
-            c.content.focusedView?.showToast("Opening split on \(host)…", duration: 4)
+            tab.content.focusedView?.showToast("Opening split on \(host)…", duration: 4)
             createPaneAsync(cols: size.cols, rows: size.rows, inheritFrom: target, preset: preset,
                             forkFrom: fork ? target : nil, cwd: cwd,
                             timeout: SessionManager.directCreatePaneTimeout) { [weak self, weak c] result in
@@ -1043,8 +1141,10 @@ final class SessionManager: NSObject, CoreDelegate {
                               expectedWorkspaceID: workspaceID,
                               requiredTargetPane: target
                           ),
-                          let c else { return }
-                    c.content.split(target: target, newPane: id, direction: direction)
+                          let c,
+                          let currentTab = self.tab(for: target),
+                          currentTab.windowController === c else { return }
+                    currentTab.content.split(target: target, newPane: id, direction: direction)
                     self.scheduleLayoutSave()
                 }
             }
@@ -1052,8 +1152,210 @@ final class SessionManager: NSObject, CoreDelegate {
         }
         guard let id = createPane(cols: size.cols, rows: size.rows, inheritFrom: target, preset: preset,
                                   forkFrom: fork ? target : nil, cwd: cwd) else { return }
-        c.content.split(target: target, newPane: id, direction: direction)
+        tab.content.split(target: target, newPane: id, direction: direction)
         scheduleLayoutSave()
+    }
+
+    // MARK: - thurm-nvim Integration
+
+    func isThurmNvimPane(_ pane: PaneKey) -> Bool {
+        guard let info = panes[pane], info.alive else { return false }
+        if info.program?.id == "thurm-nvim" { return true }
+        return PaneInfo.normalizedExecutableName(info.foregroundName) == "thurm-nvim"
+    }
+
+    func activeThurmNvimPane(inTabOf pane: PaneKey) -> PaneKey? {
+        guard let tab = tab(for: pane) else { return nil }
+        if !tab.content.isFloating(pane),
+           tab.content.root.contains(pane),
+           isThurmNvimPane(pane) {
+            return pane
+        }
+        return tab.content.root.panes.first { candidate in
+            candidate.host == pane.host && isThurmNvimPane(candidate)
+        }
+    }
+
+    private func bundledThurmNvimPath() -> String? {
+        if let hook = bundledThurmNvimPathForTesting {
+            return hook()
+        }
+        let path = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/thurm-nvim").path
+        return FileManager.default.isExecutableFile(atPath: path) ? path : nil
+    }
+
+    func resolvedNeovimSpawnCommand(path: String, line: Int?, isRemote: Bool) -> [String]? {
+        guard NvimOpenPathValidator.isValidPath(path) else { return nil }
+        let executable: String
+        if isRemote {
+            executable = "nvim"
+        } else if let bundled = bundledThurmNvimPath() {
+            executable = bundled
+        } else {
+            executable = "nvim"
+        }
+        if let line, line > 0 {
+            return [executable, "+\(line)", "--", path]
+        }
+        return [executable, "--", path]
+    }
+
+    func openInNeovimSplit(
+        path: String,
+        line: Int?,
+        relativeTo cwd: String?,
+        pane: PaneKey,
+        mode: NeovimOpenMode? = nil,
+        onError: @escaping @MainActor (String) -> Void
+    ) {
+        guard NvimOpenPathValidator.isValidPath(path) else {
+            onError("File path contains forbidden control or invisible characters.")
+            return
+        }
+        let connected = isHostConnectedForTesting?(pane.host) ?? Core.shared.isConnected(pane.host)
+        guard connected else {
+            onError("\(pane.host) is not connected.")
+            return
+        }
+        let validLine: Int? = line.flatMap { ($0 > 0 && $0 <= Int(UInt32.max)) ? $0 : nil }
+        let rawCwd = cwd.flatMap { $0.isEmpty ? nil : $0 }
+        if let rawCwd, !NvimOpenPathValidator.isValidPath(rawCwd) {
+            onError("Working directory contains forbidden control or invisible characters.")
+            return
+        }
+        let validNvimCwd = rawCwd.flatMap { NvimOpenPathValidator.isValidCwd($0) ? $0 : nil }
+
+        let spawnFallback: @MainActor () -> Void = { [weak self] in
+            guard let self else { return }
+            let stillConnected = self.isHostConnectedForTesting?(pane.host) ?? Core.shared.isConnected(pane.host)
+            guard stillConnected else {
+                onError("\(pane.host) is not connected.")
+                return
+            }
+            guard let command = self.resolvedNeovimSpawnCommand(path: path, line: validLine, isRemote: pane.isRemote) else {
+                onError("File path contains forbidden control or invisible characters.")
+                return
+            }
+            let owningTab = self.tab(for: pane)
+            let owningContent = owningTab?.content
+            let resolvedMode = mode ?? GitDiffQuickActions.neovimOpenMode(for: pane, in: owningContent)
+            if resolvedMode == .split {
+                guard let content = owningContent, !content.isFloating(pane), content.root.contains(pane) else {
+                    if mode == .split {
+                        onError("Target pane is no longer available for split.")
+                        return
+                    }
+                    if let spawnHook = self.nvimSpawnHandlerForTesting {
+                        spawnHook(pane, command, validNvimCwd ?? rawCwd, .tab)
+                    } else {
+                        self.spawnNeovimPane(pane: pane, command: command, cwd: validNvimCwd ?? rawCwd, mode: .tab, onError: onError)
+                    }
+                    return
+                }
+            }
+            if let spawnHook = self.nvimSpawnHandlerForTesting {
+                spawnHook(pane, command, validNvimCwd ?? rawCwd, resolvedMode)
+                return
+            }
+            self.spawnNeovimPane(pane: pane, command: command, cwd: validNvimCwd ?? rawCwd, mode: resolvedMode, onError: onError)
+        }
+
+        if let targetNvim = activeThurmNvimPane(inTabOf: pane) {
+            let sendNvimOpen: (@escaping @MainActor @Sendable (Any?) -> Void) -> Void = { completion in
+                if let hook = self.nvimOpenRequesterForTesting {
+                    hook(targetNvim, path, validLine, .right, validNvimCwd, completion)
+                } else {
+                    var payload: [String: Any] = [
+                        "pane": targetNvim.number,
+                        "path": path,
+                        "dir": SplitDirName.right.rawValue,
+                    ]
+                    payload["line"] = validLine.map { NSNumber(value: $0) } ?? NSNull()
+                    payload["cwd"] = validNvimCwd ?? NSNull()
+                    Core.shared.requestAsync(
+                        object: ["NvimOpen": payload],
+                        host: targetNvim.host,
+                        timeout: 1.5,
+                        completion: completion
+                    )
+                }
+            }
+            sendNvimOpen { resp in
+                if JSON.variant(resp)?.name == "Ok" {
+                    return
+                }
+                spawnFallback()
+            }
+            return
+        }
+
+        spawnFallback()
+    }
+
+    private func spawnNeovimPane(
+        pane: PaneKey,
+        command: [String],
+        cwd: String?,
+        mode: NeovimOpenMode,
+        onError: @escaping @MainActor (String) -> Void
+    ) {
+        let owningTab = tab(for: pane)
+        let owningContent = owningTab?.content
+        let basePoints: NSSize
+        switch mode {
+        case .split:
+            basePoints = view(for: pane)?.frame.size ?? owningContent?.bounds.size ?? defaultContentSize()
+        case .tab:
+            basePoints = owningContent?.bounds.size ?? currentController?.content.bounds.size ?? defaultContentSize()
+        }
+        let baseGrid = gridSize(forPoints: basePoints)
+        let targetGrid = mode == .split
+            ? SessionReconnectPolicy.splitChildGridSize(cols: baseGrid.cols, rows: baseGrid.rows, direction: .right)
+            : baseGrid
+
+        let expectedEpoch = Core.shared.connectionEpoch(for: pane.host)
+        createPaneAsync(
+            cols: targetGrid.cols,
+            rows: targetGrid.rows,
+            inheritFrom: pane,
+            cwd: cwd,
+            command: command,
+            hold: false
+        ) { [weak self] result in
+            guard let self else { return }
+            switch result {
+            case .failure(let error):
+                onError(error.localizedDescription)
+            case .success(let newId):
+                guard Core.shared.isConnected(pane.host),
+                      Core.shared.connectionEpoch(for: pane.host) == expectedEpoch else {
+                    self.sendClosePane(newId)
+                    onError("\(pane.host) disconnected.")
+                    return
+                }
+                let currentTab = self.tab(for: pane)
+                let currentContent = currentTab?.content
+                if mode == .split,
+                   let content = currentContent,
+                   !content.isFloating(pane),
+                   content.root.contains(pane) {
+                    content.split(target: pane, newPane: newId, direction: .right)
+                    self.scheduleLayoutSave()
+                } else {
+                    let hostController = currentTab?.windowController ?? self.currentController
+                    self.newTab(from: hostController, pane: newId, reveal: true)
+                }
+
+                self.watchEarlyPaneExit(newId, timeout: 1.5) {
+                    let message = "Could not launch nvim on \(pane.host) — verify nvim is installed"
+                    if let toastTarget = self.view(for: pane) ?? self.currentController?.content.focusedView {
+                        toastTarget.showToast(message, duration: 5)
+                    } else {
+                        onError(message)
+                    }
+                }
+            }
+        }
     }
 
     /// A new shell floating above the splits of `c`'s tab, where its focused pane is.

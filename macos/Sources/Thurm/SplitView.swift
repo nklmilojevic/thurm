@@ -1624,6 +1624,46 @@ final class TabContentView: NSView {
         SessionManager.shared.scheduleLayoutSave()
     }
 
+    func resizePane(_ pane: PaneKey, dir: SplitDirName, deltaCells: Int, targetCells: Int?) {
+        let axis: SplitAxis = (dir == .left || dir == .right) ? .horizontal : .vertical
+        let cell = gridMetrics?.cell ?? CGSize(width: 8, height: 16)
+        let cellDim = max(1, axis == .horizontal ? cell.width : cell.height)
+
+        let updated: SplitNode
+        let changed: Bool
+        if let targetCells {
+            if targetCells == 0 || targetCells >= Int(UInt16.max) {
+                (updated, changed) = root.settingPaneShare(pane, axis: axis, targetFraction: 0.95, maximizeAncestors: true)
+            } else {
+                guard let container = root.enclosingSplitContainer(for: pane, axis: axis, in: splitArea, gap: splitGap) else {
+                    return
+                }
+                let fallbackSize = SessionManager.shared.defaultContentSize()
+                let rawDim = axis == .horizontal ? container.width : container.height
+                let effectiveDim = rawDim > splitGap + 1 ? rawDim : (axis == .horizontal ? fallbackSize.width : fallbackSize.height)
+                let avail = max(1, effectiveDim - splitGap)
+                let targetFraction = min(0.95, max(0.05, (CGFloat(targetCells) * cellDim) / avail))
+                (updated, changed) = root.settingPaneShare(pane, axis: axis, targetFraction: targetFraction, maximizeAncestors: false)
+            }
+        } else {
+            guard deltaCells != 0,
+                  let container = root.enclosingSplitContainer(for: pane, axis: axis, in: splitArea, gap: splitGap) else {
+                return
+            }
+            let fallbackSize = SessionManager.shared.defaultContentSize()
+            let rawDim = axis == .horizontal ? container.width : container.height
+            let effectiveDim = rawDim > splitGap + 1 ? rawDim : (axis == .horizontal ? fallbackSize.width : fallbackSize.height)
+            let avail = max(1, effectiveDim - splitGap)
+            let deltaFraction = (CGFloat(deltaCells) * cellDim) / avail
+            (updated, changed) = root.resizingPane(pane, axis: axis, deltaFraction: deltaFraction)
+        }
+        guard changed else { return }
+        root = updated
+        layoutPanes()
+        window?.invalidateCursorRects(for: self)
+        SessionManager.shared.scheduleLayoutSave()
+    }
+
     /// Detaches every view (tab closing or un-caching).
     func detachAll() {
         for pane in Array(chatControllers.keys) {
