@@ -20,6 +20,8 @@ thurm list
 Outside a Thurm pane, specify `--pane ID` for commands that need a target.
 Use `thurm close ID` and `thurm focus ID` with a positional ID.
 Check that the app and CLI use the same `THURM_SOCKET` and `XDG_RUNTIME_DIR`.
+`thurm daemon status` exits with `3` when the daemon is not running and `4`
+when a running daemon is incompatible.
 If the installed app and daemon have different versions, try
 `thurm daemon upgrade`. See [Sessions](/sessions/) before stopping a daemon.
 
@@ -48,6 +50,39 @@ thurm capture --pane 1 -n 100
 ```
 
 Replace `1` with the target ID from `thurm list`.
+
+## Direct SSH/Mosh or WireGuard host fails to connect
+
+For `mode = "direct"` hosts, run `thurm remote status --probe` to test live SSH
+reachability and host key verification without needing `thurmd`.
+
+- Check `ssh_agent` in `config.toml` (`system`, `1password`, `secretive`,
+  `bitwarden`, `yubikey_agent`, `gpg_agent`, or `custom`) and verify your
+  `identity_file` or `host_keys` (`SHA256:...` pins or `known_hosts`).
+- If Mosh fails to start or UDP is blocked, verify `mosh-server` on the remote
+  host (`mosh_server`), check UDP reachability for `mosh_ports`, or switch to
+  `transport = "ssh"` with `thurm remote edit NAME --transport ssh`.
+- For hosts using `[wireguard.<name>]`, run `thurm wireguard show NAME` to
+  confirm the endpoint, addresses, and `0600`/`0400` key file permissions.
+
+## Web Cockpit or share links do not load
+
+- Ensure both `[tailscale] enabled = true` and `tailscale.web = true` are set
+  (`thurm set tailscale.web true`).
+- Run `thurm tailscale status` to verify the Tailscale node is running and its
+  HTTPS certificate is ready.
+- Ephemeral share URLs carry the secret in the URL fragment
+  (`/s/<share_id>#<secret>`). Make sure the full URL (including `#...`) was
+  copied and check `thurm share list` to confirm the share has not expired or
+  been revoked.
+
+## `thurm mcp` fails to start or denies access
+
+- `thurm mcp` is fail-closed: outside a Thurm pane (or with `--remote`), pass
+  `--workspace ID_OR_NAME`, `--pane ID`, or `--allow-all-workspaces`.
+- `--http [ADDR]` accepts only loopback addresses (`127.0.0.0/8` or `::1`).
+- Under `--workspace` or `--pane` scope, shared named todo lists require
+  explicit `--todo-list NAME` flags.
 
 ## Build fails
 

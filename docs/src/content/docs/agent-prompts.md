@@ -26,4 +26,4 @@ If a submitted prompt does not start a turn, it stays pending after a timeout. T
 | 3 | Agent needs input |
 | 124 | Wait timed out |
 
-Use `--json` for a result with `pane` and `outcome` fields.
+Use `--json` for a result with `pane` and `outcome` fields. When an agent exits with `3` (needs input), inspect and answer its permission prompt with `thurm agent pending` and `thurm agent answer`, or stop a working turn with `thurm agent interrupt` (see [Attention inbox](/agents/#attention-inbox)).

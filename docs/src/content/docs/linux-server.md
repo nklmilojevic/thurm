@@ -96,6 +96,46 @@ way carries the `restrict` option, which blocks terminals, so the phone can
 reach the host but cannot open a shell there. For a host the phone should open
 shells on, add the key yourself without `restrict`, or use the Tailscale route.
 
+## WireGuard listener
+
+`thurmd` can accept inbound userspace WireGuard peers directly without root or a
+kernel WireGuard interface using `[wireguard.listen]`:
+
+```toml
+[wireguard.listen]
+enabled = true
+listen = "0.0.0.0:51820"
+port = 7297
+private_key_file = "/etc/thurm/wg-server.key" # mode 0600 or 0400
+address = "10.0.10.1/24"
+mtu = 1280
+
+[[wireguard.listen.peers]]
+name = "macbook"
+public_key = "BASE64_PEER_PUBLIC_KEY"
+allowed_ips = ["10.0.10.2/32"]
+```
+
+Only allowlisted `[[wireguard.listen.peers]]` (up to 64 peers) with verified
+Noise peer identity are admitted to the in-tunnel TCP listener on `port`. Client
+profiles can connect to it from macOS or iOS using
+[`[wireguard.<name>]`](/remote/#wireguard).
+
+## Web Cockpit and share links
+
+Enable the embedded Tailscale node and the browser cockpit on a Linux server
+with:
+
+```sh
+thurm tailscale on
+thurm set tailscale.enabled true
+thurm set tailscale.web true
+```
+
+Once HTTPS is ready, any device on your tailnet authorized by Tailscale can open
+the full [Web Cockpit](/remote/#in-a-browser), and you can create scoped
+[ephemeral share links](/remote/#ephemeral-share-links) with `thurm share`.
+
 ## Troubleshooting
 
 - **The phone says the host did not accept the device's key.** Add the key on
