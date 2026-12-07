@@ -897,7 +897,7 @@ async function fetchDiffNow(force = false) {
     const next = r?.GitDiff ?? null;
     diffLoading = false;
     diffData = next;
-    diffLastKey = diffRefreshKey(pane, infos.get(pane), scope, caps);
+    diffLastKey = key;
     const scopeId = `${pane}|${scopeKey(scope)}|${next?.root ?? ""}`;
     if (next) {
       if (diffKnownFilesKey !== scopeId) {

@@ -891,10 +891,7 @@ final class SessionManager: NSObject, CoreDelegate {
 
     /// Removes a pane's view; closes the tab when it was the last pane.
     func removePaneFromUI(_ id: PaneKey) {
-        if let watcher = earlyExitWatchers.removeValue(forKey: id) {
-            watcher.task.cancel()
-            watcher.onEarlyExit()
-        }
+        cancelEarlyPaneExitWatch(id)
         guard let t = tab(for: id), let c = t.windowController else {
             removePaneFromBackgroundWorkspaces(id)
             return

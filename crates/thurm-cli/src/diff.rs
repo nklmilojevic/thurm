@@ -54,20 +54,6 @@ pub struct CommitsArgs {
     pub limit: u32,
 }
 
-pub fn validate_commit_ref(rev: Option<&str>) -> Result<Option<String>, String> {
-    let Some(target) = rev.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    if target.len() > 256
-        || target.starts_with('-')
-        || target.contains("..")
-        || target.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err("Invalid commit reference.".into());
-    }
-    Ok(Some(target.to_owned()))
-}
-
 impl DiffArgs {
     pub fn scope(&self) -> Result<GitDiffScope, String> {
         if self.staged {
@@ -76,7 +62,7 @@ impl DiffArgs {
             Ok(GitDiffScope::Unstaged)
         } else if let Some(ref rev) = self.commit {
             Ok(GitDiffScope::Commit {
-                rev: validate_commit_ref(Some(rev.as_str()))?,
+                rev: thurm_proto::validate_commit_ref(rev.as_str()).map_err(str::to_owned)?,
             })
         } else {
             Ok(GitDiffScope::Working)
@@ -443,12 +429,20 @@ mod tests {
 
     #[test]
     fn commit_ref_validation_and_capability_gating() {
-        assert_eq!(validate_commit_ref(Some("  HEAD~1  ")).unwrap(), Some("HEAD~1".into()));
-        assert_eq!(validate_commit_ref(Some("   ")).unwrap(), None);
-        assert!(validate_commit_ref(Some("--output=/tmp/pwn")).is_err());
-        assert!(validate_commit_ref(Some("main..feat")).is_err());
-        assert!(validate_commit_ref(Some("HEAD\nfoo")).is_err());
-        assert!(validate_commit_ref(Some(&"a".repeat(257))).is_err());
+        assert_eq!(
+            thurm_proto::validate_commit_ref("  HEAD~1  ").unwrap(),
+            Some("HEAD~1".into())
+        );
+        assert_eq!(thurm_proto::validate_commit_ref("   ").unwrap(), None);
+        assert!(thurm_proto::validate_commit_ref("--output=/tmp/pwn").is_err());
+        assert!(thurm_proto::validate_commit_ref("main..feat").is_err());
+        assert!(thurm_proto::validate_commit_ref("HEAD\nfoo").is_err());
+        assert!(thurm_proto::validate_commit_ref(&"a".repeat(257)).is_err());
+        let bad_cli = Cli::try_parse_from(["thurm", "diff", "--commit=--output=/tmp/pwn"]).unwrap();
+        match bad_cli.cmd {
+            Cmd::Diff(d) => assert!(d.scope().is_err()),
+            _ => panic!("expected Diff"),
+        }
 
         // Legacy daemon with only CAP_GIT_DIFF: Working -> Request::GitDiff, scoped/commits fail.
         assert!(matches!(

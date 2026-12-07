@@ -1922,6 +1922,29 @@ pub enum GitDiffScope {
     },
 }
 
+/// Maximum UTF-8 byte length accepted for a git commit reference in [`GitDiffScope::Commit`].
+pub const MAX_COMMIT_REF_BYTES: usize = 256;
+
+/// Validates and normalizes a git commit reference across CLI, FFI, and daemon.
+///
+/// Trims leading and trailing whitespace, returning `Ok(None)` when empty. Rejects references
+/// exceeding [`MAX_COMMIT_REF_BYTES`], starting with `-`, containing `..`, or containing any
+/// control or whitespace character.
+pub fn validate_commit_ref(rev: &str) -> Result<Option<String>, &'static str> {
+    let target = rev.trim();
+    if target.is_empty() {
+        return Ok(None);
+    }
+    if target.len() > MAX_COMMIT_REF_BYTES
+        || target.starts_with('-')
+        || target.contains("..")
+        || target.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("Invalid commit reference.");
+    }
+    Ok(Some(target.to_owned()))
+}
+
 /// Summary of a single git commit returned by [`Request::GitCommits`].
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct GitCommitInfo {
@@ -3509,6 +3532,20 @@ mod tests {
         assert_eq!(
             sanitize_denial_reason(&"a".repeat(MAX_DENIAL_REASON_BYTES + 1)),
             Err("denial reason is too long")
+        );
+        assert_eq!(validate_commit_ref("  HEAD~1  "), Ok(Some("HEAD~1".into())));
+        assert_eq!(validate_commit_ref("  \u{00A0}  "), Ok(None));
+        assert_eq!(validate_commit_ref("--flag"), Err("Invalid commit reference."));
+        assert_eq!(validate_commit_ref("main..feat"), Err("Invalid commit reference."));
+        assert_eq!(validate_commit_ref("HEAD\u{0080}"), Err("Invalid commit reference."));
+        assert_eq!(validate_commit_ref("HEAD\u{00A0}1"), Err("Invalid commit reference."));
+        assert_eq!(
+            validate_commit_ref(&"é".repeat(129)),
+            Err("Invalid commit reference.")
+        );
+        assert_eq!(
+            validate_commit_ref(&"a".repeat(MAX_COMMIT_REF_BYTES)),
+            Ok(Some("a".repeat(MAX_COMMIT_REF_BYTES)))
         );
 
         let reqs = [

@@ -871,7 +871,19 @@ enum DiffReviewFormatter: Sendable {
     }
 
     private static func wrapDiffFence(_ body: String) -> String {
-        let fence = body.contains("```") ? "````" : "```"
+        var longestRun = 0
+        var currentRun = 0
+        for ch in body {
+            if ch == "`" {
+                currentRun += 1
+                if currentRun > longestRun {
+                    longestRun = currentRun
+                }
+            } else {
+                currentRun = 0
+            }
+        }
+        let fence = String(repeating: "`", count: max(3, longestRun + 1))
         return "\(fence)diff\n\(body)\n\(fence)"
     }
 

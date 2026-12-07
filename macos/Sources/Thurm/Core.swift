@@ -854,10 +854,6 @@ final class Core {
                 defer { core.dispatchingEventSequence = prev }
                 core.delegate?.coreDidReceiveEvent(v.name, payload: v.payload, host: host)
                 switch v.name {
-                case "PaneInfo", "PaneActivity":
-                    if let info = PaneInfo(json: v.payload, host: host) {
-                        AgentPromptQueue.shared.handlePaneInfoUpdated(info)
-                    }
                 case "PaneClosed":
                     if let d = v.payload as? [String: Any], let id = jsonUInt64(d["pane"]) {
                         AgentPromptQueue.shared.clearPane(PaneKey(host, id))

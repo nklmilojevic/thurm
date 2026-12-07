@@ -550,7 +550,17 @@ export function sanitizeAgentPrompt(text: string): string {
 }
 
 function wrapDiffFence(body: string): string {
-  const fence = body.includes("```") ? "````" : "```";
+  let maxRun = 0;
+  let cur = 0;
+  for (let i = 0; i < body.length; i++) {
+    if (body.charCodeAt(i) === 96) {
+      cur++;
+      if (cur > maxRun) maxRun = cur;
+    } else {
+      cur = 0;
+    }
+  }
+  const fence = "`".repeat(Math.max(3, maxRun + 1));
   return `${fence}diff\n${body}\n${fence}`;
 }
 
@@ -796,9 +806,19 @@ export class PromptQueueManager {
       cur.isSending = false;
       const cls = classifyPromptError(msg);
       if (cls === "busy") {
-        if (cur.queued.length < MAX_QUEUED_PROMPTS) {
-          if (fromQueue) cur.queued.unshift(item);
-          else cur.queued.push(item);
+        if (fromQueue) {
+          cur.queued.unshift(item);
+        } else if (cur.queued.length >= MAX_QUEUED_PROMPTS) {
+          cur.failedPrompt = {
+            item,
+            errorMessage: "Review queue is full",
+            kind: "other",
+          };
+          cur.lastStatusMessage = null;
+          this.notify();
+          return { outcome: "failed", error: "Review queue is full", kind: "other" };
+        } else {
+          cur.queued.push(item);
         }
         cur.lastStatusMessage = `Queued (#${cur.queued.length}) for ${agentName}`;
         this.notify();

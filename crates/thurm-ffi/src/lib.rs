@@ -3430,19 +3430,6 @@ impl RequestCaps {
     }
 }
 
-fn validate_commit_ref(rev: Option<&str>) -> Result<Option<String>, String> {
-    let Some(target) = rev.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok(None);
-    };
-    if target.len() > 256
-        || target.starts_with('-')
-        || target.contains("..")
-        || target.chars().any(|c| c.is_control() || c.is_whitespace())
-    {
-        return Err("Invalid commit reference.".into());
-    }
-    Ok(Some(target.to_owned()))
-}
 fn parse_request_str(json: &str, caps: RequestCaps) -> Result<Request, String> {
     let req: Request = serde_json::from_str(json).map_err(|e| format!("bad request: {e}"))?;
     match req {
@@ -3571,7 +3558,12 @@ fn parse_request_str(json: &str, caps: RequestCaps) -> Result<Request, String> {
             }
             let scope = match scope {
                 GitDiffScope::Commit { rev } => GitDiffScope::Commit {
-                    rev: validate_commit_ref(rev.as_deref())?,
+                    rev: rev
+                        .as_deref()
+                        .map(thurm_proto::validate_commit_ref)
+                        .transpose()
+                        .map_err(str::to_owned)?
+                        .flatten(),
                 },
                 other => other,
             };
@@ -4026,8 +4018,14 @@ pub unsafe extern "C" fn thurm_git_diff_scoped_async(
             Err(e) => return reply(ctx, error_json(format!("invalid git diff scope: {e}"))),
         };
         match parsed {
-            GitDiffScope::Commit { rev } => match validate_commit_ref(rev.as_deref()) {
-                Ok(normalized) => GitDiffScope::Commit { rev: normalized },
+            GitDiffScope::Commit { rev } => match rev
+                .as_deref()
+                .map(thurm_proto::validate_commit_ref)
+                .transpose()
+            {
+                Ok(normalized) => GitDiffScope::Commit {
+                    rev: normalized.flatten(),
+                },
                 Err(e) => return reply(ctx, error_json(e)),
             },
             other => other,

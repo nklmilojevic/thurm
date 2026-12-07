@@ -95,7 +95,14 @@ final class GitDiffInspectorState: ObservableObject {
     func setFocusedPane(_ pane: PaneKey, paneInfo: PaneInfo?, reloadIfActive: Bool) {
         guard focusedPane != pane else { return }
         focusedPane = pane
-        // Reset per-repo expansion & commit cache when switching panes so the new pane gets clean defaults.
+        // Reset per-pane scope, in-flight state, expansion, and commit cache so the new pane gets clean defaults.
+        scope = .working
+        loadedScope = .working
+        lastLoadedScopeKey = ""
+        loading = false
+        commitsLoading = false
+        loadGeneration &+= 1
+        commitsGeneration &+= 1
         diff = nil
         error = nil
         commits = []

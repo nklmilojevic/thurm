@@ -165,6 +165,19 @@ describe("prompt formatting and sanitization", () => {
     const huge = formatDiffReviewSingleLine({ kind: "file", path: "a.ts" }, "x".repeat(700));
     expect([...huge].length).toBeLessThanOrEqual(MAX_SINGLE_LINE_CHARS);
     expect(huge.includes("\n")).toBe(false);
+
+    const fourTicks = formatDiffReviewPrompt(
+      {
+        kind: "lineRange",
+        path: "README.md",
+        startLine: 1,
+        endLine: 2,
+        side: "new",
+        snippet: "+````ts\n+const x = 1;\n+````",
+      },
+      "Check fence",
+    );
+    expect(fourTicks).toContain("`````diff\n+````ts\n+const x = 1;\n+````\n`````");
   });
 });
 
@@ -475,5 +488,52 @@ describe("PromptQueueManager", () => {
     resolveRpc();
     const r3 = await p3;
     expect(r3).toMatchObject({ skipped: false, stale: true });
+  });
+
+  test("busy-race requeues fromQueue even when queue is full, and fails non-fromQueue when queue is full", async () => {
+    const q = new PromptQueueManager();
+    const busyPane = { agent: { name: "Claude Code", status: "Working" } };
+    const idlePane = { agent: { name: "Claude Code", status: "Idle" } };
+
+    // Case 1: fromQueue === true — fill to MAX_QUEUED_PROMPTS, pop head via sendNow (leaving 15),
+    // enqueue a 16th item while sendNow is in flight, then reject sendNow as busy:
+    // fromQueue MUST still unshift back to index 0 without dropping!
+    let rejectInFlight!: (err: Error) => void;
+    for (let i = 0; i < MAX_QUEUED_PROMPTS; i++) {
+      const r = await q.enqueueOrSend(20, `q:${i}`, `p${i}`, `p${i}`, busyPane, async () => {});
+      expect(r.outcome).toBe("queued");
+    }
+    const headId = q.getState(20).queued[0].id;
+    const sendNowPromise = q.sendNow(20, headId, idlePane, () => new Promise<void>((_res, rej) => {
+      rejectInFlight = rej;
+    }));
+    // Queue now has MAX_QUEUED_PROMPTS - 1; add one more while isSending so queue is at MAX_QUEUED_PROMPTS again.
+    const extra = await q.enqueueOrSend(20, "q:extra", "pExtra", "pExtra", idlePane, async () => {});
+    expect(extra.outcome).toBe("queued");
+    expect(q.getState(20).queued.length).toBe(MAX_QUEUED_PROMPTS);
+
+    rejectInFlight(new Error("the agent is working"));
+    const sendNowRes = await sendNowPromise;
+    expect(sendNowRes?.outcome).toBe("queued");
+    expect(q.getState(20).queued[0].locationLabel).toBe("q:0");
+    expect(q.getState(20).queued.length).toBe(MAX_QUEUED_PROMPTS + 1);
+
+    // Case 2: non-fromQueue dispatch hitting busy when queue is already full (>= MAX_QUEUED_PROMPTS)
+    // must NOT silently drop or report "queued" — it sets failedPrompt and returns "failed".
+    const q3 = new PromptQueueManager();
+    let rejectFirst!: (err: Error) => void;
+    const pFirst = q3.enqueueOrSend(22, "first:L1", "first", "first", idlePane, () => new Promise<void>((_res, rej) => {
+      rejectFirst = rej;
+    }));
+    for (let i = 0; i < MAX_QUEUED_PROMPTS; i++) {
+      const r = await q3.enqueueOrSend(22, `q:${i}`, `p${i}`, `p${i}`, idlePane, async () => {});
+      expect(r.outcome).toBe("queued");
+    }
+    rejectFirst(new Error("the agent is working"));
+    const firstRes = await pFirst;
+    expect(firstRes).toEqual({ outcome: "failed", error: "Review queue is full", kind: "other" });
+    expect(q3.getState(22).failedPrompt?.item.locationLabel).toBe("first:L1");
+    expect(q3.getState(22).failedPrompt?.errorMessage).toBe("Review queue is full");
+    expect(q3.getState(22).queued.length).toBe(MAX_QUEUED_PROMPTS);
   });
 });

@@ -58,10 +58,16 @@ final class AgentPromptQueue: ObservableObject {
 
     @Published private(set) var queues: [PaneKey: PaneQueueState] = [:]
 
+    private struct InFlightDispatch {
+        let item: QueuedReviewPrompt
+        let completion: (@MainActor @Sendable (EnqueueResult) -> Void)?
+    }
+
     private var lastObservedStatus: [PaneKey: AgentStatus] = [:]
     private var lastObservedPermission: [PaneKey: UInt64?] = [:]
     private var lastRefreshRequestAt: [PaneKey: Date] = [:]
     private var dispatchGenerations: [PaneKey: UInt64] = [:]
+    private var inFlightDispatches: [PaneKey: InFlightDispatch] = [:]
 
     // MARK: Transport & State Hooks (overridable in tests)
 
@@ -269,31 +275,51 @@ final class AgentPromptQueue: ObservableObject {
     func handleDisconnect(host: HostId) {
         let affectedPanes = Set(queues.keys.filter { $0.host == host })
             .union(dispatchGenerations.keys.filter { $0.host == host })
+            .union(inFlightDispatches.keys.filter { $0.host == host })
         for pane in affectedPanes {
             dispatchGenerations[pane] = (dispatchGenerations[pane] ?? 0) &+ 1
         }
-        for (pane, var state) in queues where pane.host == host {
-            if state.isSending {
+        var disconnectedCompletions: [@MainActor () -> Void] = []
+        for pane in affectedPanes {
+            let inFlight = inFlightDispatches.removeValue(forKey: pane)
+            var state = queues[pane] ?? PaneQueueState()
+            if state.isSending || inFlight != nil {
                 state.isSending = false
+                if let item = inFlight?.item {
+                    state.failedPrompt = FailedReviewPrompt(
+                        item: item,
+                        errorMessage: "Disconnected",
+                        kind: .other
+                    )
+                }
                 queues[pane] = state
+                if let completion = inFlight?.completion {
+                    disconnectedCompletions.append { completion(.rejected("Disconnected")) }
+                }
             }
         }
         lastObservedStatus = lastObservedStatus.filter { $0.key.host != host }
         lastObservedPermission = lastObservedPermission.filter { $0.key.host != host }
         lastRefreshRequestAt = lastRefreshRequestAt.filter { $0.key.host != host }
+        for notify in disconnectedCompletions {
+            notify()
+        }
     }
 
     func clearPane(_ pane: PaneKey) {
         dispatchGenerations[pane] = (dispatchGenerations[pane] ?? 0) &+ 1
+        let inFlight = inFlightDispatches.removeValue(forKey: pane)
         queues.removeValue(forKey: pane)
         lastObservedStatus.removeValue(forKey: pane)
         lastObservedPermission.removeValue(forKey: pane)
         lastRefreshRequestAt.removeValue(forKey: pane)
+        inFlight?.completion?(.rejected("Pane closed"))
     }
 
     func resetAllForTesting() {
         queues.removeAll()
         dispatchGenerations.removeAll()
+        inFlightDispatches.removeAll()
         lastObservedStatus.removeAll()
         lastObservedPermission.removeAll()
         lastRefreshRequestAt.removeAll()
@@ -316,10 +342,12 @@ final class AgentPromptQueue: ObservableObject {
             current.failedPrompt = nil
         }
         queues[pane] = current
+        inFlightDispatches[pane] = InFlightDispatch(item: item, completion: completion)
 
         let text = useSingleLine ? item.singleLineFallback : item.promptText
         submitPrompt(pane, text, AgentStreamStore.defaultPromptTimeoutMs) { [weak self] result in
             guard let self, (self.dispatchGenerations[pane] ?? 0) == gen else { return }
+            self.inFlightDispatches.removeValue(forKey: pane)
             var state = self.queues[pane] ?? PaneQueueState()
             state.isSending = false
 
@@ -335,12 +363,19 @@ final class AgentPromptQueue: ObservableObject {
                 let message = error.localizedDescription
                 let classification = Self.classifyDaemonError(message)
                 if classification.isBusy {
-                    if state.queued.count < Self.maxQueuedPerPane {
-                        if insertAtFrontOnBusy {
-                            state.queued.insert(item, at: 0)
-                        } else {
-                            state.queued.append(item)
-                        }
+                    if insertAtFrontOnBusy {
+                        state.queued.insert(item, at: 0)
+                    } else if state.queued.count < Self.maxQueuedPerPane {
+                        state.queued.append(item)
+                    } else {
+                        state.failedPrompt = FailedReviewPrompt(
+                            item: item,
+                            errorMessage: "Review queue is full",
+                            kind: .other
+                        )
+                        self.queues[pane] = state
+                        completion?(.rejected("Review queue is full"))
+                        return
                     }
                     self.queues[pane] = state
                     let knownStatus = self.agentForPane(pane)?.status

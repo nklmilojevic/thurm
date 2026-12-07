@@ -522,24 +522,40 @@ final class GitDiffInspectorTests: XCTestCase {
 
     func testAgentPromptQueueDisconnectResetsIsSendingAndPaneClosedClearsState() {
         let queue = AgentPromptQueue.shared
-        let pane = PaneKey.local(104)
+        let pane1 = PaneKey.local(104)
+        let pane2 = PaneKey.local(114)
         queue.agentForPane = { _ in self.makeAgent(status: .idle) }
         // Hold completion so isSending remains true
         queue.submitPrompt = { _, _, _, _ in }
 
+        var disconnectResult: AgentPromptQueue.EnqueueResult?
         queue.enqueueOrSend(
-            pane: pane,
+            pane: pane1,
             locationLabel: "a.swift:L1",
             promptText: "Hold me",
             singleLineFallback: "Hold me"
-        )
-        XCTAssertTrue(queue.state(for: pane).isSending)
+        ) { disconnectResult = $0 }
+        XCTAssertTrue(queue.state(for: pane1).isSending)
 
         queue.handleDisconnect(host: localHost)
-        XCTAssertFalse(queue.state(for: pane).isSending)
+        XCTAssertFalse(queue.state(for: pane1).isSending)
+        XCTAssertEqual(disconnectResult, .rejected("Disconnected"))
+        XCTAssertEqual(queue.state(for: pane1).failedPrompt?.errorMessage, "Disconnected")
+        XCTAssertEqual(queue.state(for: pane1).failedPrompt?.item.promptText, "Hold me")
 
-        queue.clearPane(pane)
-        XCTAssertEqual(queue.state(for: pane), AgentPromptQueue.PaneQueueState())
+        queue.clearPane(pane1)
+        XCTAssertEqual(queue.state(for: pane1), AgentPromptQueue.PaneQueueState())
+
+        var closedResult: AgentPromptQueue.EnqueueResult?
+        queue.enqueueOrSend(
+            pane: pane2,
+            locationLabel: "b.swift:L2",
+            promptText: "Close me",
+            singleLineFallback: "Close me"
+        ) { closedResult = $0 }
+        queue.clearPane(pane2)
+        XCTAssertEqual(closedResult, .rejected("Pane closed"))
+        XCTAssertEqual(queue.state(for: pane2), AgentPromptQueue.PaneQueueState())
     }
 
     // MARK: - GitDiffInspectorState & Review Coordinator
@@ -771,20 +787,31 @@ final class GitDiffInspectorTests: XCTestCase {
         }
 
         // Pane 1: disconnect + reconnect + second send before stale callback #1 fires
-        queue.enqueueOrSend(pane: pane1, locationLabel: "a.swift:L1", promptText: "first", singleLineFallback: "first")
+        var firstCompletionResult: AgentPromptQueue.EnqueueResult?
+        queue.enqueueOrSend(pane: pane1, locationLabel: "a.swift:L1", promptText: "first", singleLineFallback: "first") {
+            firstCompletionResult = $0
+        }
         queue.handleDisconnect(host: localHost)
+        XCTAssertEqual(firstCompletionResult, .rejected("Disconnected"))
+        XCTAssertEqual(queue.state(for: pane1).failedPrompt?.errorMessage, "Disconnected")
+
         queue.enqueueOrSend(pane: pane1, locationLabel: "a.swift:L2", promptText: "second", singleLineFallback: "second")
         XCTAssertTrue(queue.state(for: pane1).isSending)
         XCTAssertEqual(completions.count, 2)
 
-        completions[0](.failure(MockErr.msg("disconnected")))
+        completions[0](.failure(MockErr.msg("stale late error")))
         XCTAssertTrue(queue.state(for: pane1).isSending, "Stale completion must not clear active send")
-        XCTAssertNil(queue.state(for: pane1).failedPrompt, "Stale completion must not set failedPrompt")
+        XCTAssertEqual(queue.state(for: pane1).failedPrompt?.errorMessage, "Disconnected",
+                       "Stale completion must not overwrite failedPrompt")
 
         // Pane 2: PaneClosed before in-flight completion fires must not resurrect queue state
-        queue.enqueueOrSend(pane: pane2, locationLabel: "b.swift:L1", promptText: "first", singleLineFallback: "first")
+        var pane2Result: AgentPromptQueue.EnqueueResult?
+        queue.enqueueOrSend(pane: pane2, locationLabel: "b.swift:L1", promptText: "first", singleLineFallback: "first") {
+            pane2Result = $0
+        }
         XCTAssertEqual(completions.count, 3)
         queue.clearPane(pane2)
+        XCTAssertEqual(pane2Result, .rejected("Pane closed"))
         completions[2](.failure(MockErr.msg("disconnected")))
         XCTAssertEqual(queue.state(for: pane2), AgentPromptQueue.PaneQueueState())
     }
@@ -1026,5 +1053,184 @@ final class GitDiffInspectorTests: XCTestCase {
         }
         session.notePaneExited(failingPane, code: 127)
         XCTAssertTrue(failingFired, "Non-zero exit (code == 127) must trigger early-exit callback")
+    }
+
+    // MARK: - Kritika PR #627 Regression Tests
+
+    func testAgentPromptQueueBusyRejectionWhenQueueFullSetsFailedPromptAndPreservesFrontInsert() {
+        let queue = AgentPromptQueue.shared
+        let pane = PaneKey.local(120)
+        var status: AgentStatus = .idle
+
+        enum MockErr: LocalizedError {
+            case msg(String)
+            var errorDescription: String? {
+                if case .msg(let s) = self { return s }
+                return nil
+            }
+        }
+
+        queue.agentForPane = { _ in self.makeAgent(status: status) }
+        queue.refreshPaneInfo = { _ in }
+
+        var pendingCompletion: (@MainActor @Sendable (Result<Void, Error>) -> Void)?
+        queue.submitPrompt = { _, _, _, completion in
+            pendingCompletion = completion
+        }
+
+        // Start an in-flight prompt (insertAtFrontOnBusy == false)
+        var inFlightResult: AgentPromptQueue.EnqueueResult?
+        queue.enqueueOrSend(
+            pane: pane,
+            locationLabel: "a.swift:L1",
+            promptText: "overflow-candidate",
+            singleLineFallback: "overflow-candidate"
+        ) { inFlightResult = $0 }
+        XCTAssertTrue(queue.state(for: pane).isSending)
+
+        // Fill queue to maxQueuedPerPane while in flight
+        status = .working
+        for i in 1...AgentPromptQueue.maxQueuedPerPane {
+            queue.enqueueOrSend(
+                pane: pane,
+                locationLabel: "a.swift:L\(i + 1)",
+                promptText: "queued-\(i)",
+                singleLineFallback: "queued-\(i)"
+            )
+        }
+        XCTAssertEqual(queue.state(for: pane).queued.count, AgentPromptQueue.maxQueuedPerPane)
+
+        // Busy-race failure on the non-front item when queue is full must NOT silently drop or report .queued
+        pendingCompletion?(.failure(MockErr.msg("the agent is working")))
+        XCTAssertEqual(inFlightResult, .rejected("Review queue is full"))
+        XCTAssertEqual(queue.state(for: pane).failedPrompt?.item.promptText, "overflow-candidate")
+        XCTAssertEqual(queue.state(for: pane).failedPrompt?.errorMessage, "Review queue is full")
+        XCTAssertEqual(queue.state(for: pane).queued.count, AgentPromptQueue.maxQueuedPerPane)
+
+        // Now test insertAtFrontOnBusy == true when queue is at maxQueuedPerPane (popped 1, another arrived to 16)
+        queue.discardFailedPrompt(for: pane)
+        status = .idle
+        queue.submitPrompt = { _, _, _, completion in
+            pendingCompletion = completion
+        }
+        queue.sendNextNow(for: pane)
+        XCTAssertEqual(queue.state(for: pane).queued.count, AgentPromptQueue.maxQueuedPerPane - 1)
+        status = .working
+        queue.enqueueOrSend(
+            pane: pane,
+            locationLabel: "a.swift:L99",
+            promptText: "tail-item",
+            singleLineFallback: "tail-item"
+        )
+        XCTAssertEqual(queue.state(for: pane).queued.count, AgentPromptQueue.maxQueuedPerPane)
+
+        pendingCompletion?(.failure(MockErr.msg("the agent is working")))
+        XCTAssertEqual(queue.state(for: pane).queued.first?.promptText, "queued-1",
+                       "insertAtFrontOnBusy must re-insert at index 0 even when queue hit maxQueuedPerPane")
+        XCTAssertEqual(queue.state(for: pane).queued.count, AgentPromptQueue.maxQueuedPerPane + 1)
+    }
+
+    func testGitDiffInspectorStateSetFocusedPaneResetsScopeAndDiscardsStaleReplies() {
+        let paneA = PaneKey.local(210)
+        let paneB = PaneKey.local(211)
+        let state = GitDiffInspectorState(focusedPane: paneA)
+        state.isConnected = { _ in true }
+        state.supportsGitDiff = { _ in true }
+        state.supportsGitDiffScopes = { _ in true }
+
+        var diffCallbacks: [@MainActor @Sendable (Result<GitDiff, Error>) -> Void] = []
+        var commitsCallbacks: [@MainActor @Sendable (Result<[GitCommitInfo], Error>) -> Void] = []
+        state.fetchDiff = { _, _, cb in diffCallbacks.append(cb) }
+        state.fetchCommits = { _, _, cb in commitsCallbacks.append(cb) }
+
+        let infoA = makePaneInfo(id: 210, git: GitInfo(root: "/repoA", branch: "main", added: 1, removed: 0))
+        let infoB = makePaneInfo(id: 211, git: GitInfo(root: "/repoB", branch: "feat", added: 2, removed: 0))
+
+        state.selectScope(.commit(rev: "abc1234"), paneInfo: infoA)
+        state.loadCommits(paneInfo: infoA, force: true)
+        XCTAssertTrue(state.loading)
+        XCTAssertTrue(state.commitsLoading)
+        XCTAssertEqual(state.scope, .commit(rev: "abc1234"))
+
+        // Switch pane while inactive (reloadIfActive: false): scope & loading flags must reset cleanly
+        state.setFocusedPane(paneB, paneInfo: infoB, reloadIfActive: false)
+        XCTAssertEqual(state.focusedPane, paneB)
+        XCTAssertEqual(state.scope, .working)
+        XCTAssertEqual(state.loadedScope, .working)
+        XCTAssertFalse(state.loading)
+        XCTAssertFalse(state.commitsLoading)
+
+        // Switching back to paneA before paneA's old callbacks resolve must STILL discard paneA's stale callbacks
+        state.setFocusedPane(paneA, paneInfo: infoA, reloadIfActive: false)
+        let staleDiff = GitDiff(root: "/repoA", branch: "main", files: [GitDiffFile(path: "stale.swift", status: .modified)])
+        diffCallbacks[0](.success(staleDiff))
+        commitsCallbacks[0](.success([GitCommitInfo(oid: "111", shortOid: "111", summary: "stale", author: "a", timestamp: 1)]))
+        XCTAssertNil(state.diff)
+        XCTAssertTrue(state.commits.isEmpty)
+    }
+
+    func testDiffReviewFormatterWrapDiffFenceUsesLongestBacktickRun() {
+        let snippet4 = "+````swift\n+let x = 1\n+````"
+        let target4 = DiffReviewTarget.lineRange(path: "README.md", startLine: 1, endLine: 3, side: .new, snippet: snippet4)
+        let formatted4 = DiffReviewFormatter.format(target: target4, comment: "Check fence")
+        XCTAssertTrue(formatted4.contains("`````diff\n"), "4 backticks in body must produce 5-backtick outer fence")
+        XCTAssertTrue(formatted4.hasSuffix("\n`````"))
+
+        let snippet5 = "+`````md\n+hello\n+`````"
+        let target5 = DiffReviewTarget.lineRange(path: "README.md", startLine: 1, endLine: 3, side: .new, snippet: snippet5)
+        let formatted5 = DiffReviewFormatter.format(target: target5, comment: "Check 5")
+        XCTAssertTrue(formatted5.contains("``````diff\n"), "5 backticks in body must produce 6-backtick outer fence")
+        XCTAssertTrue(formatted5.hasSuffix("\n``````"))
+    }
+
+    func testPaneInfoEventInvokesAgentPromptQueueDrainOnceViaSessionManager() {
+        let queue = AgentPromptQueue.shared
+        let pane = PaneKey.local(125)
+        let savedPane = SessionManager.shared.panes[pane]
+        defer {
+            if let savedPane {
+                SessionManager.shared.panes[pane] = savedPane
+            } else {
+                SessionManager.shared.panes.removeValue(forKey: pane)
+            }
+        }
+
+        let workingPayload: [String: Any] = [
+            "id": 125,
+            "title": "Pane 125",
+            "alive": true,
+            "agent": ["name": "Claude", "kind": "claude", "status": "Working", "turns": 1, "hooked": true],
+        ]
+        let idlePayload: [String: Any] = [
+            "id": 125,
+            "title": "Pane 125",
+            "alive": true,
+            "agent": ["name": "Claude", "kind": "claude", "status": "Idle", "turns": 1, "hooked": true],
+        ]
+
+        SessionManager.shared.coreDidReceiveEvent("PaneInfo", payload: workingPayload, host: localHost)
+        var submitCount = 0
+        queue.submitPrompt = { _, _, _, _ in
+            // Hold completion so a duplicate dispatch (if any) would be detectable, and count submissions
+            submitCount += 1
+        }
+        queue.enqueueOrSend(pane: pane, locationLabel: "a.swift:L1", promptText: "first", singleLineFallback: "first")
+        queue.enqueueOrSend(pane: pane, locationLabel: "a.swift:L2", promptText: "second", singleLineFallback: "second")
+        XCTAssertEqual(submitCount, 0)
+
+        SessionManager.shared.coreDidReceiveEvent("PaneInfo", payload: idlePayload, host: localHost)
+        XCTAssertEqual(submitCount, 1, "Single PaneInfo event must invoke queue drain strictly once")
+        XCTAssertEqual(queue.state(for: pane).queued.map(\.promptText), ["second"])
+    }
+
+    func testSessionManagerRemovePaneFromUICancelsEarlyExitWithoutFiringToast() {
+        let session = SessionManager.shared
+        let pane = PaneKey.local(9803)
+        var fired = false
+        session.watchEarlyPaneExit(pane, timeout: 1.5) {
+            fired = true
+        }
+        session.removePaneFromUI(pane)
+        XCTAssertFalse(fired, "removePaneFromUI must cancel early-exit watch without firing failure toast")
     }
 }
