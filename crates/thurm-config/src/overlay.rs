@@ -399,13 +399,14 @@ pub fn write(config: &Path, key: &str, literal: Option<&str>) -> Result<(), Stri
     let is_secret = crate::edit::is_secret_key(key);
     let value = literal
         .map(|l| {
-            l.parse::<toml_edit::Value>().map_err(|e| {
-                if is_secret {
-                    format!("{key}: invalid TOML value ({e})")
-                } else {
-                    format!("{l:?}: {e}")
-                }
-            })
+            l.parse::<toml_edit::Value>()
+                .map_err(|e: toml_edit::TomlError| {
+                    if is_secret {
+                        format!("{key}: invalid TOML value ({})", e.message())
+                    } else {
+                        format!("{l:?}: {e}")
+                    }
+                })
         })
         .transpose()?;
     let mut out = edit(&text, key, value)?;

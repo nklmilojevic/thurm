@@ -32,9 +32,9 @@ pub fn with_setting(text: &str, key: &str, value: &str) -> Result<String, String
         ));
     }
     let secret = is_secret_key(key);
-    let value: toml_edit::Value = value.parse().map_err(|e| {
+    let value: toml_edit::Value = value.parse().map_err(|e: toml_edit::TomlError| {
         if secret {
-            format!("{key}: invalid TOML value ({e})")
+            format!("{key}: invalid TOML value ({})", e.message())
         } else {
             format!("{value:?}: {e}")
         }
@@ -132,9 +132,9 @@ pub fn write_theme(spec: &ThemeSpec) -> Result<(), String> {
 pub fn write_setting(key: &str, value: &str) -> Result<(), String> {
     let config = config_path();
     if key == "ai.api_key" {
-        let parsed: toml_edit::Value = value
-            .parse()
-            .map_err(|e| format!("{key}: invalid TOML value ({e})"))?;
+        let parsed: toml_edit::Value = value.parse().map_err(|e: toml_edit::TomlError| {
+            format!("{key}: invalid TOML value ({})", e.message())
+        })?;
         let literal = match parsed.as_str() {
             Some(s) if s.trim().is_empty() => None,
             _ => Some(value),
@@ -740,6 +740,19 @@ mod tests {
             Config::load().unwrap().ai.api_key.as_ref().map(|s| s.expose().to_owned()),
             Some(secret.to_owned())
         );
+
+        // Reject malformed TOML literals via write_setting without leaking secret value.
+        for bad_lit in [
+            &format!("\"{secret}"),
+            secret,
+            &format!("\"{secret}\" trailing"),
+        ] {
+            let err = write_setting("ai.api_key", bad_lit).unwrap_err();
+            assert!(
+                !err.contains(secret),
+                "write_setting leaked secret on malformed literal {bad_lit:?}: {err}"
+            );
+        }
 
         // Clearing via empty string removes from overlay.
         write_setting("ai.api_key", "\"\"").unwrap();

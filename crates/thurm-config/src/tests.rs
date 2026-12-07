@@ -2546,6 +2546,26 @@ fn ai_providers_ssrf_and_secret_redaction() {
         .unwrap_err();
     assert!(!syntax_err.contains(secret));
 
+    // Malformed literal passed to with_setting / overlay::write must not leak secret in errors.
+    for key in ["ai.api_key", "wireguard.home.private_key", "wireguard.home.preshared_key"] {
+        for bad_lit in [
+            format!("\"{secret}"),
+            secret.to_owned(),
+            format!("\"{secret}\" extra"),
+        ] {
+            let err = with_setting("", key, &bad_lit).unwrap_err();
+            assert!(
+                !err.contains(secret),
+                "with_setting({key}) leaked secret for {bad_lit:?}: {err}"
+            );
+            let ov_err = overlay::write(&cfg_path, key, Some(&bad_lit)).unwrap_err();
+            assert!(
+                !ov_err.contains(secret),
+                "overlay::write({key}) leaked secret for {bad_lit:?}: {ov_err}"
+            );
+        }
+    }
+
     // edit_config writes 0600 and refuses symlinked config.toml when inline ai.api_key exists.
     #[cfg(unix)]
     {
