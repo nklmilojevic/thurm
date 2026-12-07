@@ -34,7 +34,9 @@ final class PaneHeader: NSView {
     private let copyBadgeLabel = NSTextField(labelWithString: "")
     private let todoButton = NSButton(title: "", target: nil, action: nil)
     private let diffButton = NSButton(title: "", target: nil, action: nil)
+    private let pluginBadgeStack = PluginBadgeStripView(pillHeight: 19, fontSize: 10.5, maxPillWidth: 112, spacing: 4)
     private let badgeStack = NSStackView()
+    var widgetStore: PluginWidgetStore = Extensions.shared.widgets
     private let buttons = NSStackView()
     private var chatButton: HeaderButton?
     private var moreButton: HeaderButton?
@@ -132,6 +134,7 @@ final class PaneHeader: NSView {
         badgeStack.alignment = .centerY
         badgeStack.setContentHuggingPriority(.required, for: .horizontal)
         badgeStack.setContentCompressionResistancePriority(.defaultLow + 1, for: .horizontal)
+        badgeStack.addArrangedSubview(pluginBadgeStack)
         badgeStack.addArrangedSubview(copyBadgeContainer)
         badgeStack.addArrangedSubview(diffButton)
         badgeStack.addArrangedSubview(todoButton)
@@ -236,6 +239,14 @@ final class PaneHeader: NSView {
         toggleChat()
     }
 
+    var pluginBadgeTextsForTesting: [String] {
+        pluginBadgeStack.badgeTexts
+    }
+
+    var isPluginBadgesHiddenForTesting: Bool {
+        pluginBadgeStack.isHidden
+    }
+
     /// Refreshes the icon, title and colors from the surface's info and the theme.
     func update(focused: Bool, copyMode: CopyModeState? = nil) {
         self.focused = focused
@@ -280,6 +291,7 @@ final class PaneHeader: NSView {
                 b.hoverFill = fg.withAlphaComponent(0.1)
             }
             dot.isHidden = true
+            pluginBadgeStack.update(badges: [], chrome: cfg.chrome)
             if !copyBadgeContainer.isHidden { copyBadgeContainer.isHidden = true }
             hasDiffStats = false
             if !diffButton.isHidden { diffButton.isHidden = true }
@@ -437,6 +449,8 @@ final class PaneHeader: NSView {
         } else if !todoButton.isHidden {
             todoButton.isHidden = true
         }
+        let pluginBadges = widgetStore.paneBadges(for: pane, target: .header)
+        pluginBadgeStack.update(badges: pluginBadges, chrome: cfg.chrome)
         // A floating pane docks rather than splits; the splits' only pane cannot float.
         for b in splitButtons where b.isHidden != floats { b.isHidden = floats }
         if let b = minimizeButton, b.isHidden == floats { b.isHidden = !floats }

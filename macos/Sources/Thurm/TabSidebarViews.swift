@@ -370,9 +370,27 @@ final class SidebarHeadingView: NSView {
     private var icon: NSImageView?
     /// A host's state while it is not connected.
     private var detail: NSTextField?
+    private let globalBadgeStack = PluginBadgeStripView(pillHeight: 15, fontSize: 9.5, maxPillWidth: 80, spacing: 3)
+    private let resolvedHost: HostId?
+    var widgetStore: PluginWidgetStore {
+        didSet {
+            observeWidgetStore()
+            refreshGlobalBadges()
+        }
+    }
+    private nonisolated(unsafe) var widgetObserver: NSObjectProtocol?
 
-    init(_ title: String, symbol: String? = nil, detail state: String? = nil) {
+    init(_ title: String, symbol: String? = nil, detail state: String? = nil,
+         host: HostId? = nil, widgetStore: PluginWidgetStore = Extensions.shared.widgets) {
         label = NSTextField(labelWithString: title)
+        self.widgetStore = widgetStore
+        if let host {
+            self.resolvedHost = host
+        } else if symbol != nil {
+            self.resolvedHost = title == SidebarHosts.title(localHost) ? localHost : title
+        } else {
+            self.resolvedHost = nil
+        }
         super.init(frame: .zero)
         let chrome = SessionManager.shared.config.chrome
         label.lineBreakMode = .byTruncatingTail
@@ -397,9 +415,57 @@ final class SidebarHeadingView: NSView {
             addSubview(d)
             detail = d
         }
+        if resolvedHost != nil {
+            addSubview(globalBadgeStack)
+            observeWidgetStore()
+            refreshGlobalBadges()
+        }
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
         setAccessibilityLabel([title, state].compactMap { $0 }.joined(separator: ", "))
+    }
+
+    deinit {
+        if let widgetObserver {
+            NotificationCenter.default.removeObserver(widgetObserver)
+        }
+    }
+
+    private func observeWidgetStore() {
+        if let widgetObserver {
+            NotificationCenter.default.removeObserver(widgetObserver)
+            self.widgetObserver = nil
+        }
+        guard resolvedHost != nil else { return }
+        widgetObserver = NotificationCenter.default.addObserver(
+            forName: PluginWidgetStore.didChangeNotification,
+            object: widgetStore,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshGlobalBadges()
+            }
+        }
+    }
+
+    var globalBadgeTextsForTesting: [String] {
+        globalBadgeStack.badgeTexts
+    }
+
+    func refreshGlobalBadges() {
+        guard let host = resolvedHost else {
+            globalBadgeStack.update(badges: [], chrome: SessionManager.shared.config.chrome)
+            globalBadgeStack.frame = .zero
+            return
+        }
+        let badges = widgetStore.globalBadges(for: host, target: .sidebar)
+        globalBadgeStack.update(badges: badges, chrome: SessionManager.shared.config.chrome)
+        if !globalBadgeStack.isHidden {
+            globalBadgeStack.frame.size = globalBadgeStack.fittingSize
+        } else {
+            globalBadgeStack.frame = .zero
+        }
+        needsLayout = true
     }
 
     required init?(coder: NSCoder) {
@@ -423,7 +489,6 @@ final class SidebarHeadingView: NSView {
     }
 
     override func layout() {
-        super.layout()
         var table = superview
         while let v = table, !(v is NSTableView) { table = v.superview }
         let x = table.map { convert(NSPoint.zero, to: $0).x } ?? 0
@@ -445,8 +510,26 @@ final class SidebarHeadingView: NSView {
             detail.frame = NSRect(x: right - w, y: ((bounds.height - d.height) / 2).rounded(), width: w, height: d.height)
             right -= w + 8
         }
+        if resolvedHost != nil && !globalBadgeStack.isHidden {
+            let maxBadgeRoom = max(0, right - left - 44)
+            let fitSize = globalBadgeStack.fitWithin(maxWidth: maxBadgeRoom)
+            if fitSize.width >= 14 {
+                globalBadgeStack.frame = NSRect(
+                    x: right - fitSize.width,
+                    y: ((bounds.height - fitSize.height) / 2).rounded(),
+                    width: fitSize.width,
+                    height: fitSize.height
+                )
+                right -= fitSize.width + 6
+            } else {
+                globalBadgeStack.frame = .zero
+            }
+        } else {
+            globalBadgeStack.frame = .zero
+        }
         label.frame = NSRect(x: left, y: ((bounds.height - size.height) / 2).rounded(),
                              width: max(0, right - left), height: size.height)
+        super.layout()
     }
 }
 
@@ -683,10 +766,19 @@ final class TabRowView: NSTableCellView {
     let titleBox = FadingLabelView()
     private var title: NSTextField { titleBox.label }
     private let subtitle = NSTextField(labelWithString: "")
+    private let pluginBadgeStack = PluginBadgeStripView(pillHeight: 15, fontSize: 9.5, maxPillWidth: 72, spacing: 3)
     private let shortcut = NSTextField(labelWithString: "")
     private var trailingDetail: String?
     private var shortcutHint = ""
     private let hold: CommandHold
+    var widgetStore: PluginWidgetStore = Extensions.shared.widgets {
+        didSet {
+            observeWidgetStore()
+            refreshPluginBadges()
+        }
+    }
+    private var currentPaneKeys: [PaneKey] = []
+    private nonisolated(unsafe) var widgetObserver: NSObjectProtocol?
     private var iconLeading: NSLayoutConstraint!
     private var iconWidth: NSLayoutConstraint!
     private var iconHeight: NSLayoutConstraint!
@@ -699,6 +791,7 @@ final class TabRowView: NSTableCellView {
     private var titleLeading: NSLayoutConstraint!
     private var titleEnd: NSLayoutConstraint!
     private var subtitleEnd: NSLayoutConstraint!
+    private var pluginBadgeEnd: NSLayoutConstraint!
     private var compactWorkingTrailing: NSLayoutConstraint!
     private var normalConstraints: [NSLayoutConstraint] = []
     private var compactConstraints: [NSLayoutConstraint] = []
@@ -735,11 +828,12 @@ final class TabRowView: NSTableCellView {
         shortcut.font = .systemFont(ofSize: 11)
         shortcut.textColor = SessionManager.shared.config.chrome.contentTertiary
         progress.isHidden = true
-        for v in [icon, dot, titleBox, subtitle, unreadDot, muteIcon, working, shortcut, progress] {
+        for v in [icon, dot, titleBox, subtitle, pluginBadgeStack, unreadDot, muteIcon, working, shortcut, progress] {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
         }
         subtitle.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        pluginBadgeStack.setContentCompressionResistancePriority(.defaultLow + 1, for: .horizontal)
         shortcut.setContentHuggingPriority(.required, for: .horizontal)
         // An empty hint has no width, and the gap goes with it: the branch gets the row back.
         iconLeading = icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.normalIconLeading)
@@ -753,7 +847,8 @@ final class TabRowView: NSTableCellView {
         unreadTrailing = unreadDot.trailingAnchor.constraint(equalTo: muteIcon.leadingAnchor, constant: 0)
         titleLeading = titleBox.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: Self.normalTitleSpacing)
         titleEnd = titleBox.trailingAnchor.constraint(lessThanOrEqualTo: unreadDot.leadingAnchor, constant: -6)
-        subtitleEnd = subtitle.trailingAnchor.constraint(lessThanOrEqualTo: shortcut.leadingAnchor)
+        subtitleEnd = subtitle.trailingAnchor.constraint(lessThanOrEqualTo: pluginBadgeStack.leadingAnchor)
+        pluginBadgeEnd = pluginBadgeStack.trailingAnchor.constraint(lessThanOrEqualTo: shortcut.leadingAnchor)
         normalConstraints = [
             titleBox.topAnchor.constraint(equalTo: topAnchor, constant: 4),
             working.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
@@ -761,6 +856,8 @@ final class TabRowView: NSTableCellView {
             subtitle.leadingAnchor.constraint(equalTo: titleBox.leadingAnchor),
             subtitle.topAnchor.constraint(equalTo: titleBox.bottomAnchor, constant: 1),
             subtitleEnd,
+            pluginBadgeStack.centerYAnchor.constraint(equalTo: subtitle.centerYAnchor),
+            pluginBadgeEnd,
             shortcut.firstBaselineAnchor.constraint(equalTo: subtitle.firstBaselineAnchor),
         ]
         compactWorkingTrailing = working.trailingAnchor.constraint(equalTo: shortcut.leadingAnchor)
@@ -801,6 +898,29 @@ final class TabRowView: NSTableCellView {
         ] + normalConstraints)
         NotificationCenter.default.addObserver(self, selector: #selector(commandHeldChanged),
                                                name: CommandHold.changed, object: hold)
+        observeWidgetStore()
+    }
+
+    private func observeWidgetStore() {
+        if let widgetObserver {
+            NotificationCenter.default.removeObserver(widgetObserver)
+            self.widgetObserver = nil
+        }
+        widgetObserver = NotificationCenter.default.addObserver(
+            forName: PluginWidgetStore.didChangeNotification,
+            object: widgetStore,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.refreshPluginBadges()
+            }
+        }
+    }
+
+    deinit {
+        if let widgetObserver {
+            NotificationCenter.default.removeObserver(widgetObserver)
+        }
     }
 
     private func setCompact(_ compact: Bool) {
@@ -834,7 +954,8 @@ final class TabRowView: NSTableCellView {
             titleEnd.constant = (hasBadge || !shortcut.stringValue.isEmpty) ? -6 : 0
         } else {
             titleEnd.constant = -6
-            subtitleEnd.constant = shortcut.stringValue.isEmpty ? 0 : -4
+            subtitleEnd.constant = pluginBadgeStack.isHidden ? 0 : -4
+            pluginBadgeEnd.constant = shortcut.stringValue.isEmpty ? 0 : -4
         }
     }
 
@@ -849,6 +970,9 @@ final class TabRowView: NSTableCellView {
     /// Whether the subtitle line is currently hidden (compact mode).
     var isSubtitleHidden: Bool { subtitle.isHidden }
 
+    var pluginBadgeTextsForTesting: [String] { pluginBadgeStack.badgeTexts }
+    var isPluginBadgesHiddenForTesting: Bool { pluginBadgeStack.isHidden }
+
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
     }
@@ -857,6 +981,7 @@ final class TabRowView: NSTableCellView {
         setCompact(compact)
         controller = tab.controller
         self.tab = tab.tab ?? tab.controller?.selectedTab
+        currentPaneKeys = Self.paneKeys(for: tab)
         let chrome = SessionManager.shared.config.chrome
         title.stringValue = tab.title
         // Keep a steady regular weight across selection changes so the raised pill carries the
@@ -932,6 +1057,7 @@ final class TabRowView: NSTableCellView {
         dot.layer?.borderColor = SessionManager.shared.config.sidebarColor.cgColor
         progress.track = chrome.control
         setProgress(tab.progress)
+        refreshPluginBadges()
         titleBox.updateMask()
         // The other tabs have their hover card instead.
         if showsHoverCard && !tab.selected {
@@ -952,6 +1078,42 @@ final class TabRowView: NSTableCellView {
     func setProgress(_ report: ProgressReport?) {
         progress.report = report
         if progress.isHidden != (report == nil) { progress.isHidden = report == nil }
+    }
+
+    func refreshPluginBadges() {
+        let chrome = SessionManager.shared.config.chrome
+        let badges = isCompact ? [] : widgetStore.sidebarBadges(for: currentPaneKeys)
+        pluginBadgeStack.update(badges: badges, chrome: chrome)
+        updateTrailingSpacing()
+    }
+
+    private static func paneKeys(for tab: SidebarTab) -> [PaneKey] {
+        if let pane = tab.pane {
+            return [pane]
+        }
+        if let item = tab.tab ?? tab.controller?.selectedTab {
+            var ids = item.content.paneIds
+            let focused = item.focusedPane
+            if let idx = ids.firstIndex(of: focused), idx != 0 {
+                ids.remove(at: idx)
+                ids.insert(focused, at: 0)
+            }
+            return ids
+        }
+        if let hidden = tab.hidden,
+           let ws = SessionManager.shared.workspace(hidden.workspace),
+           ws.hiddenTabs.indices.contains(hidden.index)
+        {
+            let layout = ws.hiddenTabs[hidden.index]
+            var ids = layout.panes
+            let focused = layout.focusedKey
+            if let idx = ids.firstIndex(of: focused), idx != 0 {
+                ids.remove(at: idx)
+                ids.insert(focused, at: 0)
+            }
+            return ids
+        }
+        return []
     }
 
     override func mouseEntered(with event: NSEvent) {

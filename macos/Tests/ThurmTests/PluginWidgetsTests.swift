@@ -1,0 +1,665 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import Thurm
+
+@MainActor
+final class PluginWidgetsTests: XCTestCase {
+    private func repoRootURL() -> URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+    }
+
+    private func loadWidgetContract() throws -> [String: Any] {
+        let url = repoRootURL().appendingPathComponent("crates/thurm-proto/tests/widget_contract.json")
+        let data = try Data(contentsOf: url)
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    // MARK: - Contract & Forward Compatibility
+
+    func testWidgetContractSnapshotForwardCompatAndActionParity() throws {
+        let contract = try loadWidgetContract()
+
+        // 1. Canonical snapshot
+        let snapshotData = try JSONSerialization.data(withJSONObject: try XCTUnwrap(contract["snapshot"]))
+        let snapshot = try JSONDecoder().decode(PluginWidgetsSnapshot.self, from: snapshotData)
+        XCTAssertEqual(snapshot.seq, 42)
+        XCTAssertEqual(snapshot.badges.count, 3)
+        XCTAssertEqual(snapshot.panels.count, 2)
+
+        let gitBadge = snapshot.badges[0]
+        XCTAssertEqual(gitBadge.plugin, "plugin:workspace-pulse")
+        XCTAssertEqual(gitBadge.id, "git-dirty")
+        XCTAssertEqual(gitBadge.pane, 4)
+        XCTAssertEqual(gitBadge.text, "main (+2)")
+        XCTAssertEqual(gitBadge.icon, "git-branch")
+        XCTAssertEqual(gitBadge.tone, .accent)
+        XCTAssertEqual(gitBadge.tooltip, "2 uncommitted changes")
+        XCTAssertEqual(gitBadge.target, .both)
+        XCTAssertEqual(gitBadge.order, 10)
+        XCTAssertEqual(gitBadge.updatedSeq, 40)
+
+        let pulsePanel = snapshot.panels[0]
+        XCTAssertEqual(pulsePanel.id, "pulse")
+        XCTAssertEqual(pulsePanel.pane, 4)
+        XCTAssertEqual(pulsePanel.title, "Workspace Pulse")
+        XCTAssertEqual(pulsePanel.icon, "waveform.path.ecg")
+        XCTAssertEqual(pulsePanel.nodes.count, 7)
+
+        // 2. Forward-compatibility: unknown node kind + extra fields
+        let fcData = try JSONSerialization.data(withJSONObject: try XCTUnwrap(contract["forward_compat"]))
+        let fc = try JSONDecoder().decode(PluginWidgetsSnapshot.self, from: fcData)
+        XCTAssertEqual(fc.seq, 99)
+        XCTAssertEqual(fc.badges.count, 1)
+        XCTAssertEqual(fc.badges[0].tone, .neutral)
+        XCTAssertEqual(fc.badges[0].target, .both)
+        XCTAssertEqual(fc.panels.count, 1)
+        XCTAssertEqual(fc.panels[0].nodes.count, 2)
+        XCTAssertEqual(fc.panels[0].nodes[0], .unknown)
+        XCTAssertEqual(
+            fc.panels[0].nodes[1],
+            .text(text: "known sibling", tone: .neutral, style: .body, multiline: false)
+        )
+
+        // 3. Forward-compatibility: unknown enum variants map to safe defaults
+        let enumsData = try JSONSerialization.data(
+            withJSONObject: try XCTUnwrap(contract["forward_compat_unknown_enums"])
+        )
+        let enumsSnap = try JSONDecoder().decode(PluginWidgetsSnapshot.self, from: enumsData)
+        XCTAssertEqual(enumsSnap.seq, 100)
+        XCTAssertEqual(enumsSnap.badges[0].tone, .neutral)
+        XCTAssertEqual(enumsSnap.badges[0].target, .both)
+        let panelNodes = enumsSnap.panels[0].nodes
+        XCTAssertEqual(panelNodes[0], .text(text: "hi", tone: .neutral, style: .body, multiline: false))
+        XCTAssertEqual(
+            panelNodes[1],
+            .progress(value: 0.5, max: 1.0, label: nil, sublabel: nil, style: .ring, tone: .neutral)
+        )
+        XCTAssertEqual(
+            panelNodes[2],
+            .button(id: "b1", label: "Click", icon: nil, style: .secondary, disabled: false, action: nil)
+        )
+
+        // 4. Notice & action invoke parity
+        let noticeData = try JSONSerialization.data(
+            withJSONObject: try XCTUnwrap(contract["notice_widgets_changed"])
+        )
+        let notice = try JSONDecoder().decode(PluginWidgetsChangedNotice.self, from: noticeData)
+        XCTAssertEqual(notice.kind, .all)
+        XCTAssertEqual(notice.seq, 42)
+        XCTAssertEqual(notice.pane, 4)
+        XCTAssertEqual(notice.plugin, "plugin:workspace-pulse")
+
+        let expectedInvoke = try XCTUnwrap(contract["action_invoke"] as? NSDictionary)
+        let encodedInvoke = try JSONEncoder().encode(
+            PluginPanelActionInvoke(
+                plugin: "plugin:workspace-pulse",
+                panelId: "pulse",
+                buttonId: "add-todo",
+                pane: 4
+            )
+        )
+        let decodedInvoke = try XCTUnwrap(JSONSerialization.jsonObject(with: encodedInvoke) as? NSDictionary)
+        XCTAssertEqual(decodedInvoke, expectedInvoke)
+    }
+
+    func testUiContractRemainsUntouchedAndCompatible() throws {
+        let url = repoRootURL().appendingPathComponent("crates/thurm-proto/tests/ui_contract.json")
+        let contract = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let requests = try XCTUnwrap(contract["requests"] as? [[String: Any]])
+        let replies = try XCTUnwrap(contract["replies"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(requests.count, 6)
+        XCTAssertEqual(requests.count, replies.count)
+        XCTAssertEqual(requests.compactMap { UIQuestion($0) }.count, requests.count)
+    }
+
+    // MARK: - Sanitization, Clamping, Icons & URL Safety
+
+    func testUnicodeScalarSanitizationBlocksGraphemeClusterTricksAndControls() {
+        // U+0600 (Prepend/format) + U+202E (RLO) + U+0301 (Extend/combining)
+        let prependTrick = "\u{0600}\u{202E}safe\u{202E}evil"
+        XCTAssertEqual(PluginWidgetSanitizer.sanitizeText(prependTrick), "safeevil")
+
+        let extendTrick = "a\u{0301}\u{202E}b\u{2066}c\u{200F}d\u{061C}e"
+        XCTAssertEqual(PluginWidgetSanitizer.sanitizeText(extendTrick), "a\u{0301}bcde")
+
+        // Controls, DEL, C1, U+2028/U+2029
+        let controls = "hi\u{0000}\u{0007}\u{007F}\u{0085}\u{2028}\u{2029}there"
+        XCTAssertEqual(PluginWidgetSanitizer.sanitizeText(controls), "hithere")
+
+        // Single-line strips \n and \t; multiline keeps \n and \t while stripping \u{2028}/\u{202E}
+        XCTAssertEqual(PluginWidgetSanitizer.sanitizeText("a\nb\tc", allowMultiline: false), "abc")
+        XCTAssertEqual(PluginWidgetSanitizer.sanitizeText("a\nb\tc\u{2028}\u{202E}d", allowMultiline: true), "a\nb\tcd")
+
+        // Identifier and icon validation reject grapheme-prefix tricks & whitespace
+        XCTAssertNil(PluginWidgetSanitizer.sanitizeId(""))
+        XCTAssertNil(PluginWidgetSanitizer.sanitizeId("\u{0301}plus"))
+        XCTAssertNil(PluginWidgetSanitizer.sanitizeId("\u{0600}plus"))
+        XCTAssertNil(PluginWidgetSanitizer.sanitizeId("bad/id"))
+        XCTAssertNil(PluginWidgetSanitizer.sanitizeIcon("bad icon!"))
+        XCTAssertEqual(PluginWidgetSanitizer.sanitizeIcon("waveform.path.ecg"), "waveform.path.ecg")
+
+        // UTF-8 byte boundary truncation never splits multi-byte scalars
+        let emoji = String(repeating: "🚀", count: 20) // 80 bytes
+        let clamped = PluginWidgetSanitizer.sanitizeText(emoji, maxBytes: 10)
+        XCTAssertEqual(clamped.utf8.count, 8)
+    }
+
+    func testClampingConversionsAndProgressSanitization() throws {
+        let json = """
+        {
+          "seq": 999999999999999999999,
+          "badges": [
+            {
+              "plugin": "p",
+              "id": "b1",
+              "text": "ok",
+              "order": 999999999999,
+              "updated_seq": -5
+            },
+            {
+              "plugin": "p",
+              "id": "b2",
+              "text": "ok2",
+              "order": -999999999999
+            }
+          ],
+          "panels": [
+            {
+              "plugin": "p",
+              "id": "p1",
+              "title": "T",
+              "order": 999999999999,
+              "nodes": [
+                { "kind": "progress", "value": -5.0, "max": 0.0 }
+              ]
+            }
+          ]
+        }
+        """
+        let snap = try JSONDecoder().decode(PluginWidgetsSnapshot.self, from: Data(json.utf8))
+        XCTAssertEqual(snap.badges[0].order, Int32.max)
+        XCTAssertEqual(snap.badges[0].updatedSeq, 0)
+        XCTAssertEqual(snap.badges[1].order, Int32.min)
+        XCTAssertEqual(snap.panels[0].order, Int32.max)
+        XCTAssertEqual(
+            snap.panels[0].nodes[0],
+            .progress(value: 0, max: 1.0, label: nil, sublabel: nil, style: .ring, tone: .neutral)
+        )
+    }
+
+    func testSFSymbolWhitelistAndFallback() {
+        XCTAssertEqual(PluginWidgetIcons.resolveSFSymbol("git-branch"), "arrow.triangle.branch")
+        XCTAssertEqual(PluginWidgetIcons.resolveSFSymbol("waveform.path.ecg"), "waveform.path.ecg")
+        XCTAssertEqual(PluginWidgetIcons.resolveSFSymbol("bad icon!"), "puzzlepiece.extension")
+        XCTAssertEqual(PluginWidgetIcons.resolveSFSymbol("\u{0301}plus"), "puzzlepiece.extension")
+        XCTAssertEqual(PluginWidgetIcons.resolveSFSymbol("untrusted.custom.symbol"), "puzzlepiece.extension")
+        XCTAssertEqual(PluginWidgetIcons.resolveSFSymbol(nil), "puzzlepiece.extension")
+        XCTAssertNil(PluginWidgetIcons.resolveOptionalSFSymbol(nil))
+        XCTAssertEqual(PluginWidgetIcons.resolveOptionalSFSymbol("untrusted.symbol"), "puzzlepiece.extension")
+    }
+
+    func testMarkdownLinkValidationBlocksUnsafeSchemes() {
+        XCTAssertNotNil(PluginWidgetSanitizer.sanitizeURL("https://example.com/docs"))
+        XCTAssertNotNil(PluginWidgetSanitizer.sanitizeURL("http://localhost:8080/health"))
+        XCTAssertNil(PluginWidgetSanitizer.sanitizeURL("javascript:alert(1)"))
+        XCTAssertNil(PluginWidgetSanitizer.sanitizeURL("data:text/html,<script>alert(1)</script>"))
+        XCTAssertNil(PluginWidgetSanitizer.sanitizeURL("file:///etc/passwd"))
+        XCTAssertNil(PluginWidgetSanitizer.sanitizeURL("vbscript:msgbox(1)"))
+        XCTAssertNil(PluginWidgetSanitizer.sanitizeURL("https://\u{202E}evil.com"))
+
+        let blocks = PluginWidgetMarkdown.parse(
+            "### Title\n- Safe [docs](https://example.com/docs)\n- Evil [xss](javascript:alert(1)) and [local](file:///etc/passwd)"
+        )
+        XCTAssertEqual(blocks.count, 3)
+        guard case .bullet(let safeSpans) = blocks[1] else {
+            return XCTFail("expected bullet block")
+        }
+        XCTAssertTrue(safeSpans.contains {
+            if case .link(let label, let url) = $0 {
+                return label == "docs" && url.absoluteString == "https://example.com/docs"
+            }
+            return false
+        })
+
+        guard case .bullet(let unsafeSpans) = blocks[2] else {
+            return XCTFail("expected bullet block")
+        }
+        XCTAssertFalse(unsafeSpans.contains {
+            if case .link = $0 { return true }
+            return false
+        })
+    }
+
+    // MARK: - Store Caps, Depth Bounds & Extensions Lifecycle
+
+    func testStoreEnforcesScopePartitioningTargetsAndCaps() {
+        let store = PluginWidgetStore()
+        var badges: [PluginBadgeInfo] = []
+        for i in 0..<6 {
+            badges.append(PluginBadgeInfo(
+                plugin: "p",
+                id: "pane-\(i)",
+                pane: 4,
+                text: "P\(i)",
+                icon: nil,
+                tone: .neutral,
+                tooltip: nil,
+                target: .both,
+                order: Int32(i),
+                updatedSeq: 1
+            ))
+        }
+        badges.append(PluginBadgeInfo(
+            plugin: "p",
+            id: "sidebar-only",
+            pane: 4,
+            text: "SO",
+            icon: nil,
+            tone: .accent,
+            tooltip: nil,
+            target: .sidebar,
+            order: -1,
+            updatedSeq: 1
+        ))
+        badges.append(PluginBadgeInfo(
+            plugin: "p",
+            id: "header-only",
+            pane: 4,
+            text: "HO",
+            icon: nil,
+            tone: .warning,
+            tooltip: nil,
+            target: .header,
+            order: -2,
+            updatedSeq: 1
+        ))
+        for i in 0..<10 {
+            badges.append(PluginBadgeInfo(
+                plugin: "p",
+                id: "global-\(i)",
+                pane: nil,
+                text: "G\(i)",
+                icon: nil,
+                tone: .neutral,
+                tooltip: nil,
+                target: .both,
+                order: Int32(i),
+                updatedSeq: 1
+            ))
+        }
+
+        store.applySnapshot(PluginWidgetsSnapshot(badges: badges, panels: [], seq: 1), for: localHost)
+
+        let paneHeader = store.paneBadges(for: .local(4), target: .header)
+        XCTAssertEqual(paneHeader.count, PluginWidgetBounds.maxBadgesPerPane)
+        XCTAssertEqual(paneHeader.map(\.id), ["header-only", "pane-0", "pane-1", "pane-2"])
+        XCTAssertFalse(paneHeader.contains { $0.id == "sidebar-only" })
+
+        let paneSidebar = store.paneBadges(for: .local(4), target: .sidebar)
+        XCTAssertEqual(paneSidebar.count, PluginWidgetBounds.maxBadgesPerPane)
+        XCTAssertEqual(paneSidebar.map(\.id), ["sidebar-only", "pane-0", "pane-1", "pane-2"])
+        XCTAssertFalse(paneSidebar.contains { $0.id == "header-only" })
+
+        let global = store.globalBadges(for: localHost)
+        XCTAssertEqual(global.count, PluginWidgetBounds.maxGlobalBadges)
+    }
+
+    func testPanelDepthAndNodeClamping() {
+        var node: PluginWidgetNode = .text(text: "depth-7", tone: .neutral, style: .body, multiline: false)
+        for idx in (1...6).reversed() {
+            node = .section(title: "L\(idx)", children: [node])
+        }
+        let panel = PluginPanelInfo(
+            plugin: "p",
+            id: "deep",
+            pane: 1,
+            title: "Deep",
+            icon: nil,
+            order: 0,
+            nodes: [node],
+            updatedSeq: 1
+        )
+        // Walk down to depth 6: depth-7 child was pruned cleanly.
+        var cur = panel.nodes[0]
+        for level in 1...5 {
+            guard case .section(_, let children) = cur else {
+                return XCTFail("expected section at level \(level)")
+            }
+            XCTAssertEqual(children.count, 1)
+            cur = children[0]
+        }
+        guard case .section(_, let leafChildren) = cur else {
+            return XCTFail("expected level 6 section")
+        }
+        XCTAssertTrue(leafChildren.isEmpty)
+    }
+
+    func testExtensionsLifecycleFetchWidgetsChangedButtonActionAndDisconnect() {
+        let ext = Extensions()
+        var calls: [(method: String, host: HostId, params: [String: Any]?)] = []
+        var snapshotReply: [String: Any] = [
+            "seq": 1,
+            "badges": [
+                ["plugin": "plugin:demo", "id": "b1", "pane": 7, "text": "ok", "tone": "success"],
+            ],
+            "panels": [
+                [
+                    "plugin": "plugin:demo",
+                    "id": "p1",
+                    "pane": 7,
+                    "title": "Demo",
+                    "nodes": [
+                        ["kind": "button", "id": "go", "label": "Go"],
+                    ],
+                ],
+                [
+                    "plugin": "plugin:demo",
+                    "id": "g1",
+                    "title": "Global",
+                    "nodes": [
+                        ["kind": "button", "id": "run", "label": "Run"],
+                    ],
+                ],
+            ],
+        ]
+
+        ext.performExtCall = { method, params, host, _, completion in
+            calls.append((method, host, params as? [String: Any]))
+            if method == "actions.list" {
+                completion?(["actions": [], "bindings": [], "modes": []], nil)
+            } else if method == "ui.widgets.list" {
+                completion?(snapshotReply, nil)
+            } else if method == "ui.panel.action" {
+                completion?(["ok": true], nil)
+            }
+        }
+
+        // Connect fetches widgets
+        ext.connected(host: "devbox")
+        XCTAssertEqual(ext.widgets.paneBadges(for: PaneKey("devbox", 7), target: .both).map(\.text), ["ok"])
+        XCTAssertEqual(ext.widgets.panels(for: PaneKey("devbox", 7)).map(\.id), ["g1", "p1"])
+
+        // Live ui.widgets_changed refreshes snapshot
+        snapshotReply = [
+            "seq": 2,
+            "badges": [
+                ["plugin": "plugin:demo", "id": "b1", "pane": 7, "text": "updated", "tone": "warning"],
+            ],
+            "panels": [],
+        ]
+        ext.handle([
+            "name": "ui.widgets_changed",
+            "payload": JSON.encode(["kind": "all", "seq": 2, "pane": 7]),
+        ], host: "devbox")
+        XCTAssertEqual(ext.widgets.paneBadges(for: PaneKey("devbox", 7), target: .both).map(\.text), ["updated"])
+        XCTAssertTrue(ext.widgets.panels(for: PaneKey("devbox", 7)).isEmpty)
+
+        // Button action preserves pane vs nil for global panels
+        ext.triggerPanelButton(host: "devbox", plugin: "plugin:demo", panelId: "p1", buttonId: "go", pane: 7)
+        ext.triggerPanelButton(host: "devbox", plugin: "plugin:demo", panelId: "g1", buttonId: "run", pane: nil)
+
+        let actionCalls = calls.filter { $0.method == "ui.panel.action" }
+        XCTAssertEqual(actionCalls.count, 2)
+        XCTAssertEqual(actionCalls[0].host, "devbox")
+        XCTAssertEqual(actionCalls[0].params?["pane"] as? NSNumber, 7)
+        XCTAssertNil(actionCalls[1].params?["pane"])
+
+        // Older daemon unknown error stays silent and clears safely
+        ext.performExtCall = { method, _, _, _, completion in
+            if method == "ui.widgets.list" {
+                completion?(nil, "unknown method ui.widgets.list")
+            }
+        }
+        ext.refreshWidgets(host: "devbox")
+        XCTAssertTrue(ext.widgets.paneBadges(for: PaneKey("devbox", 7), target: .both).isEmpty)
+
+        // Disconnect clears host widgets
+        ext.performExtCall = { method, _, _, _, completion in
+            if method == "ui.widgets.list" {
+                completion?([
+                    "seq": 3,
+                    "badges": [["plugin": "p", "id": "b", "text": "g"]],
+                    "panels": [],
+                ], nil)
+            }
+        }
+        ext.refreshWidgets(host: "devbox")
+        XCTAssertEqual(ext.widgets.globalBadges(for: "devbox").count, 1)
+        ext.disconnected(host: "devbox")
+        XCTAssertTrue(ext.widgets.globalBadges(for: "devbox").isEmpty)
+    }
+
+    func testSessionEventRouterRoutesWidgetsChangedToExtensionsShared() {
+        let saved = Extensions.shared.performExtCall
+        defer {
+            Extensions.shared.performExtCall = saved
+            Extensions.shared.disconnected(host: "router-test-host")
+        }
+
+        var widgetListCalls = 0
+        Extensions.shared.performExtCall = { method, _, host, _, completion in
+            if method == "ui.widgets.list", host == "router-test-host" {
+                widgetListCalls += 1
+                completion?([
+                    "seq": 10,
+                    "badges": [["plugin": "plugin:r", "id": "rb", "pane": 2, "text": "routed"]],
+                    "panels": [],
+                ], nil)
+            }
+        }
+
+        SessionManager.shared.coreDidReceiveEvent(
+            "Ext",
+            payload: [
+                "name": "ui.widgets_changed",
+                "payload": JSON.encode(["kind": "badges", "seq": 10, "pane": 2]),
+            ],
+            host: "router-test-host"
+        )
+
+        XCTAssertEqual(widgetListCalls, 1)
+        XCTAssertEqual(
+            Extensions.shared.widgets.paneBadges(for: PaneKey("router-test-host", 2), target: .both).map(\.text),
+            ["routed"]
+        )
+    }
+
+    // MARK: - InspectorMode, PaneHeader, Sidebar & Deep View Rendering
+
+    func testInspectorModeDynamicTabsAndFallbackToTasksOnPanelRemoval() {
+        let store = PluginWidgetStore()
+        let pane1 = PaneKey.local(1)
+        let pane2 = PaneKey.local(2)
+        store.applySnapshot(
+            PluginWidgetsSnapshot(
+                badges: [],
+                panels: [
+                    PluginPanelInfo(
+                        plugin: "plugin:pulse",
+                        id: "pulse",
+                        pane: 1,
+                        title: "Pulse",
+                        icon: "waveform.path.ecg",
+                        order: 1,
+                        nodes: [],
+                        updatedSeq: 1
+                    ),
+                ],
+                seq: 1
+            ),
+            for: localHost
+        )
+
+        let controller = InspectorController(focusedPane: pane1, mode: .tasks, widgetStore: store)
+        XCTAssertEqual(
+            controller.state.availableModes(),
+            [.tasks, .diff, .plugin(plugin: "plugin:pulse", panelId: "pulse")]
+        )
+
+        controller.mode = .plugin(plugin: "plugin:pulse", panelId: "pulse")
+        XCTAssertEqual(controller.mode, .plugin(plugin: "plugin:pulse", panelId: "pulse"))
+
+        // Switching focus to pane2 (where pane-1 panel is absent) falls back to .tasks
+        controller.updateFocus(pane2)
+        XCTAssertEqual(controller.mode, .tasks)
+
+        // Reselect on pane1, then unregister panel -> falls back to .tasks
+        controller.updateFocus(pane1)
+        controller.mode = .plugin(plugin: "plugin:pulse", panelId: "pulse")
+        store.applySnapshot(PluginWidgetsSnapshot(badges: [], panels: [], seq: 2), for: localHost)
+        XCTAssertEqual(controller.mode, .tasks)
+    }
+
+    func testPaneHeaderShowsCappedHeaderBadgesAndHidesOnBrowserSurface() {
+        let store = PluginWidgetStore()
+        var badges: [PluginBadgeInfo] = (0..<5).map { i in
+            PluginBadgeInfo(
+                plugin: "p",
+                id: "h-\(i)",
+                pane: 12,
+                text: "H\(i)",
+                icon: "checkmark.circle",
+                tone: .success,
+                tooltip: "Tip \(i)",
+                target: .header,
+                order: Int32(i),
+                updatedSeq: 1
+            )
+        }
+        badges.append(PluginBadgeInfo(
+            plugin: "p",
+            id: "s-only",
+            pane: 12,
+            text: "SidebarOnly",
+            icon: nil,
+            tone: .neutral,
+            tooltip: nil,
+            target: .sidebar,
+            order: -1,
+            updatedSeq: 1
+        ))
+        store.applySnapshot(PluginWidgetsSnapshot(badges: badges, panels: [], seq: 1), for: localHost)
+
+        let paneHeader = PaneHeader(pane: .local(12))
+        paneHeader.widgetStore = store
+        paneHeader.update(focused: true)
+        XCTAssertFalse(paneHeader.isPluginBadgesHiddenForTesting)
+        XCTAssertEqual(paneHeader.pluginBadgeTextsForTesting, ["H0", "H1", "H2", "H3"])
+
+        let browserHeader = PaneHeader(surface: .browser("b-1"))
+        browserHeader.widgetStore = store
+        browserHeader.update(focused: true)
+        XCTAssertTrue(browserHeader.isPluginBadgesHiddenForTesting)
+        XCTAssertTrue(browserHeader.pluginBadgeTextsForTesting.isEmpty)
+    }
+
+    func testSidebarRowAndHostHeadingBadgeRenderingAndLayoutSafety() {
+        let store = PluginWidgetStore()
+        var badges: [PluginBadgeInfo] = (0..<5).map { i in
+            PluginBadgeInfo(
+                plugin: "p",
+                id: "s-\(i)",
+                pane: 33,
+                text: "S\(i)",
+                icon: "git-branch",
+                tone: .accent,
+                tooltip: nil,
+                target: .sidebar,
+                order: Int32(i),
+                updatedSeq: 1
+            )
+        }
+        badges.append(PluginBadgeInfo(
+            plugin: "p",
+            id: "h-only",
+            pane: 33,
+            text: "HeaderOnly",
+            icon: nil,
+            tone: .neutral,
+            tooltip: nil,
+            target: .header,
+            order: -1,
+            updatedSeq: 1
+        ))
+        for i in 0..<10 {
+            badges.append(PluginBadgeInfo(
+                plugin: "p",
+                id: "g-\(i)",
+                pane: nil,
+                text: "G\(i)",
+                icon: nil,
+                tone: .warning,
+                tooltip: nil,
+                target: .both,
+                order: Int32(i),
+                updatedSeq: 1
+            ))
+        }
+        store.applySnapshot(PluginWidgetsSnapshot(badges: badges, panels: [], seq: 1), for: "devbox")
+
+        let row = TabRowView()
+        row.widgetStore = store
+        var tab = SidebarTab(controller: nil, title: "agent", subtitle: "~/src", status: .working, selected: false)
+        tab.pane = PaneKey("devbox", 33)
+        row.configure(tab, compact: false)
+        row.frame = NSRect(x: 0, y: 0, width: 220, height: TabRowView.normalHeight)
+        row.layoutSubtreeIfNeeded()
+        XCTAssertFalse(row.isPluginBadgesHiddenForTesting)
+        XCTAssertEqual(row.pluginBadgeTextsForTesting, ["S0", "S1", "S2", "S3"])
+
+        // Compact mode hides subtitle-row badges cleanly
+        row.configure(tab, compact: true)
+        XCTAssertTrue(row.isPluginBadgesHiddenForTesting)
+
+        // Host heading renders up to 8 global badges without overlapping label or detail
+        let heading = SidebarHeadingView(
+            "devbox",
+            symbol: "globe",
+            detail: "reconnecting",
+            host: "devbox",
+            widgetStore: store
+        )
+        heading.frame = NSRect(x: 0, y: 0, width: 260, height: SidebarHeadingView.hostHeight)
+        heading.layoutSubtreeIfNeeded()
+        XCTAssertEqual(heading.globalBadgeTextsForTesting.count, PluginWidgetBounds.maxGlobalBadges)
+        let detail = heading.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue == "reconnecting" }!
+        XCTAssertLessThanOrEqual(heading.label.frame.maxX, detail.frame.minX)
+    }
+
+    func testDeepPluginPanelViewHostsCleanly() {
+        var deep: PluginWidgetNode = .text(text: "leaf", tone: .accent, style: .caption, multiline: false)
+        for i in (1...5).reversed() {
+            deep = .section(title: "Depth \(i)", children: [deep])
+        }
+        let panel = PluginPanelInfo(
+            plugin: "plugin:deep",
+            id: "deep",
+            pane: 1,
+            title: "Deep Panel",
+            icon: "sparkles",
+            order: 0,
+            nodes: [
+                deep,
+                .markdown(text: "### Hi\n- [link](https://example.com)"),
+                .progress(value: 2, max: 4, label: "Steps", sublabel: "2/4", style: .bar, tone: .success),
+                .list(title: "Items", items: [PluginListItem(title: "First", badge: "ok")], emptyText: nil),
+            ],
+            updatedSeq: 1
+        )
+        let view = PluginPanelView(
+            panel: panel,
+            pane: .local(1),
+            chrome: SessionManager.shared.config.chrome,
+            onTriggerButton: { _, _ in }
+        )
+        let host = NSHostingView(rootView: view)
+        host.frame = NSRect(x: 0, y: 0, width: 320, height: 480)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertGreaterThan(host.fittingSize.height, 0)
+    }
+}
