@@ -1005,6 +1005,77 @@ extension TerminalView {
         }
     }
 
+    /// Exports this pane's bounded, secret-redacted session replay as an asciicast v2 `.cast` file.
+    @objc func exportSessionReplay(_ sender: Any?) {
+        guard !isDetached, !isOffline else { return }
+        let targetPane = pane
+        Core.shared.requestAsync(
+            object: ["ExportReplay": ["pane": targetPane.number]],
+            host: targetPane.host,
+            timeout: 15
+        ) { [weak self] response in
+            guard let self else { return }
+            switch ReplayExportHelper.decode(response: response) {
+            case .failure(let error):
+                self.presentReplayExportError(error.localizedDescription)
+            case .success(let payload):
+                self.promptAndSaveReplay(payload, defaultName: ReplayExportHelper.defaultFilename(paneNumber: targetPane.id))
+            }
+        }
+    }
+
+    private func presentReplayExportError(_ message: String) {
+        if let window {
+            let alert = NSAlert()
+            alert.alertStyle = .warning
+            alert.messageText = "Could Not Export Session Replay"
+            alert.informativeText = message
+            alert.beginSheetModal(for: window)
+        } else {
+            showToast(message, duration: 5)
+        }
+    }
+
+    private func promptAndSaveReplay(_ payload: ReplayCastPayload, defaultName: String) {
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = defaultName
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        if let castType = UTType(filenameExtension: "cast") {
+            panel.allowedContentTypes = [castType]
+        }
+        panel.allowsOtherFileTypes = true
+
+        let handleURL: @MainActor (URL) -> Void = { [weak self] destURL in
+            Task.detached(priority: .userInitiated) {
+                let result: Result<Void, Error> = Result {
+                    try ReplayExportHelper.writeSafely(cast: payload.cast, to: destURL)
+                }
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    switch result {
+                    case .success:
+                        let msg = payload.truncated
+                            ? "Exported truncated replay to \(destURL.lastPathComponent)"
+                            : "Exported replay to \(destURL.lastPathComponent)"
+                        self.showToast(msg, duration: 4)
+                    case .failure(let error):
+                        self.presentReplayExportError(error.localizedDescription)
+                    }
+                }
+            }
+        }
+
+        if let window {
+            panel.beginSheetModal(for: window) { response in
+                guard response == .OK, let destURL = panel.url else { return }
+                MainActor.assumeIsolated { handleURL(destURL) }
+            }
+        } else if panel.runModal() == .OK, let destURL = panel.url {
+            handleURL(destURL)
+        }
+    }
+
     // MARK: Command Block Actions
 
     func targetedCommandBlock(preferFailure: Bool = false) -> CommandBlockInfo? {
@@ -1492,10 +1563,185 @@ extension TerminalView: NSMenuItemValidation {
         if menuItem.action == #selector(explainLastCommand(_:)) {
             return SessionManager.shared.config.aiExplain
         }
+        if menuItem.action == #selector(exportSessionReplay(_:)) {
+            return !isDetached && !isOffline
+        }
         if menuItem.action == #selector(insertFiles(_:)) || menuItem.action == #selector(insertPhotos(_:)) {
             return !isDetached && !isOffline && (!pane.isRemote || hostTakesFiles)
                 && SessionManager.shared.panes[pane]?.alive != false
         }
         return true
+    }
+}
+
+struct ReplayCastPayload: Equatable, Sendable {
+    let pane: UInt64
+    let cast: String
+    let truncated: Bool
+}
+
+enum ReplayExportError: Error, Equatable, LocalizedError, Sendable {
+    case notConnected
+    case daemonError(String)
+    case unexpectedResponse
+    case invalidDestination(String)
+    case symlinkOrNonRegularFile(String)
+    case ioError(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .notConnected:
+            return "The session daemon is not connected."
+        case .daemonError(let message):
+            return message
+        case .unexpectedResponse:
+            return "Unexpected response from daemon when exporting replay."
+        case .invalidDestination(let message):
+            return message
+        case .symlinkOrNonRegularFile(let message):
+            return message
+        case .ioError(let message):
+            return message
+        }
+    }
+}
+
+enum ReplayExportHelper {
+    nonisolated static func defaultFilename(paneNumber: UInt64) -> String {
+        "pane-\(paneNumber).cast"
+    }
+
+    nonisolated static func decode(response: Any?) -> Result<ReplayCastPayload, ReplayExportError> {
+        guard let response else {
+            return .failure(.notConnected)
+        }
+        guard let dict = response as? [String: Any] else {
+            return .failure(.unexpectedResponse)
+        }
+        if let errorMessage = dict["error"] as? String {
+            return .failure(.daemonError(errorMessage))
+        }
+        guard let rc = dict["ReplayCast"] as? [String: Any],
+              let paneRaw = rc["pane"], !(paneRaw is Bool),
+              let paneNum = (paneRaw as? NSNumber)?.uint64Value,
+              let cast = rc["cast"] as? String
+        else {
+            return .failure(.unexpectedResponse)
+        }
+        let truncated = (rc["truncated"] as? NSNumber)?.boolValue ?? false
+        return .success(ReplayCastPayload(pane: paneNum, cast: cast, truncated: truncated))
+    }
+
+    /// Atomically writes `cast` as UTF-8 to `destination` with `0o600` permissions,
+    /// using `O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`, `fchmod(0o600)`,
+    /// `fsync`, and `renameat`, strictly refusing symlinks and non-regular files.
+    nonisolated static func writeSafely(cast: String, to destination: URL) throws {
+        guard destination.isFileURL else {
+            throw ReplayExportError.invalidDestination("Destination must be a local file URL.")
+        }
+        let path = destination.path
+        let fileName = destination.lastPathComponent
+        guard !path.isEmpty, !fileName.isEmpty, fileName != "/", fileName != ".", fileName != ".." else {
+            throw ReplayExportError.invalidDestination("Invalid destination file path.")
+        }
+        let parentPath = destination.deletingLastPathComponent().path
+        let dirPath = parentPath.isEmpty ? "." : parentPath
+
+        let dirFD = Darwin.open(dirPath, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        guard dirFD >= 0 else {
+            throw ReplayExportError.ioError("Failed to open directory \(dirPath): \(String(cString: strerror(errno)))")
+        }
+        defer { _ = Darwin.close(dirFD) }
+
+        var dstStat = stat()
+        if Darwin.fstatat(dirFD, fileName, &dstStat, AT_SYMLINK_NOFOLLOW) == 0 {
+            if (dstStat.st_mode & S_IFMT) != S_IFREG {
+                throw ReplayExportError.symlinkOrNonRegularFile(
+                    "Refusing to overwrite symlink or non-regular file at \(path)."
+                )
+            }
+        } else if errno != ENOENT {
+            throw ReplayExportError.ioError("Failed to inspect \(path): \(String(cString: strerror(errno)))")
+        }
+
+        var tmpName: String?
+        var tmpFD: Int32 = -1
+        for attempt in 0..<64 {
+            let candidate = ".\(fileName).replay.tmp.\(getpid())-\(attempt)-\(UUID().uuidString.prefix(8))"
+            let fd = Darwin.openat(
+                dirFD,
+                candidate,
+                O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC,
+                0o600
+            )
+            if fd >= 0 {
+                tmpName = candidate
+                tmpFD = fd
+                break
+            }
+            if errno == EEXIST { continue }
+            throw ReplayExportError.ioError("Failed to create temporary replay file: \(String(cString: strerror(errno)))")
+        }
+
+        guard let tmpFile = tmpName, tmpFD >= 0 else {
+            throw ReplayExportError.ioError("Could not allocate a unique temporary replay file.")
+        }
+
+        var committed = false
+        defer {
+            if tmpFD >= 0 {
+                _ = Darwin.close(tmpFD)
+            }
+            if !committed {
+                _ = Darwin.unlinkat(dirFD, tmpFile, 0)
+            }
+        }
+
+        guard Darwin.fchmod(tmpFD, 0o600) == 0 else {
+            throw ReplayExportError.ioError("Failed to set permissions on temporary replay file: \(String(cString: strerror(errno)))")
+        }
+
+        let bytes = Array(cast.utf8)
+        let writeOK = bytes.withUnsafeBytes { raw -> Bool in
+            guard let base = raw.baseAddress else { return true }
+            var written = 0
+            while written < raw.count {
+                let n = Darwin.write(tmpFD, base.advanced(by: written), raw.count - written)
+                if n > 0 {
+                    written += n
+                } else if n < 0 && errno == EINTR {
+                    continue
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+        guard writeOK else {
+            throw ReplayExportError.ioError("Failed writing replay data: \(String(cString: strerror(errno)))")
+        }
+
+        guard Darwin.fsync(tmpFD) == 0 else {
+            throw ReplayExportError.ioError("Failed syncing replay file: \(String(cString: strerror(errno)))")
+        }
+        guard Darwin.close(tmpFD) == 0 else {
+            tmpFD = -1
+            throw ReplayExportError.ioError("Failed closing temporary replay file: \(String(cString: strerror(errno)))")
+        }
+        tmpFD = -1
+
+        var preStat = stat()
+        if Darwin.fstatat(dirFD, fileName, &preStat, AT_SYMLINK_NOFOLLOW) == 0,
+           (preStat.st_mode & S_IFMT) != S_IFREG {
+            throw ReplayExportError.symlinkOrNonRegularFile(
+                "Refusing to overwrite symlink or non-regular file at \(path)."
+            )
+        }
+
+        guard Darwin.renameat(dirFD, tmpFile, dirFD, fileName) == 0 else {
+            throw ReplayExportError.ioError("Failed replacing \(path): \(String(cString: strerror(errno)))")
+        }
+        committed = true
+        _ = Darwin.fsync(dirFD)
     }
 }

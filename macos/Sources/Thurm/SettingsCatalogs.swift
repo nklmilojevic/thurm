@@ -455,9 +455,14 @@ extension SettingsSectionIcons {
             return hit
         }
         let candidate = symbol(for: section)
-        let resolved = NSImage(systemSymbolName: candidate, accessibilityDescription: nil) == nil
-            ? "gearshape"
-            : candidate
+        let resolved: String
+        if NSImage(systemSymbolName: candidate, accessibilityDescription: nil) != nil {
+            resolved = candidate
+        } else if section == "ai", NSImage(systemSymbolName: "sparkles", accessibilityDescription: nil) != nil {
+            resolved = "sparkles"
+        } else {
+            resolved = "gearshape"
+        }
         resolvedSymbolCache[section] = resolved
         return resolved
     }

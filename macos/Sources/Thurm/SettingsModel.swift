@@ -500,6 +500,80 @@ enum SettingList {
     }
 }
 
+enum AiApiKeyValidationError: Error, Equatable, LocalizedError, Sendable {
+    case empty
+    case redactedSentinel
+    case controlCharacters
+
+    var errorDescription: String? {
+        switch self {
+        case .empty:
+            return "Enter an API key before saving."
+        case .redactedSentinel:
+            return "API key cannot be set to [REDACTED]."
+        case .controlCharacters:
+            return "API key must not contain control characters."
+        }
+    }
+}
+
+/// Pure rules for `[ai]` settings in `SettingsView` (`ai.api_key` redaction & `ai.provider` labels).
+enum AiSettingsRules {
+    static let redactedSentinel = "[REDACTED]"
+
+    /// Never pre-fills `"[REDACTED]"` or stored secrets into the `SecureField`.
+    static func initialDraft(for _: SettingItem?) -> String {
+        ""
+    }
+
+    static func hasConfiguredKey(_ item: SettingItem?) -> Bool {
+        guard let raw = item?.value as? String else { return false }
+        return !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    static func placeholder(for item: SettingItem?) -> String {
+        hasConfiguredKey(item) ? "Configured (hidden)" : "Enter API key"
+    }
+
+    static func validatedKeyForSave(_ draft: String) -> Result<String, AiApiKeyValidationError> {
+        let trimmed = draft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return .failure(.empty)
+        }
+        if trimmed == redactedSentinel {
+            return .failure(.redactedSentinel)
+        }
+        let hasControl = draft.unicodeScalars.contains { scalar in
+            let v = scalar.value
+            return v <= 0x1F || v == 0x7F || (v >= 0x80 && v <= 0x9F) || v == 0x2028 || v == 0x2029
+        }
+        if hasControl {
+            return .failure(.controlCharacters)
+        }
+        return .success(draft)
+    }
+
+    static func canSave(draft: String) -> Bool {
+        if case .success = validatedKeyForSave(draft) { return true }
+        return false
+    }
+
+    static func canClear(item: SettingItem?) -> Bool {
+        guard let item else { return false }
+        return item.isOverridden
+    }
+
+    static func providerLabel(_ raw: String) -> String {
+        switch raw {
+        case "apple": return "Apple Intelligence"
+        case "ollama": return "Ollama"
+        case "mlx": return "MLX"
+        case "openai_compatible": return "OpenAI Compatible"
+        default: return raw.isEmpty ? "Default" : SettingText.optionTitle(raw)
+        }
+    }
+}
+
 /// Pure validation & normalization helpers for `terminal.trusted_url_schemes` in Settings.
 enum TrustedURLSchemeList {
     static let maxCount = 256

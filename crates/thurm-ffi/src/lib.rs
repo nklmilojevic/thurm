@@ -3663,6 +3663,7 @@ struct RequestCaps {
     program_resume_v2: bool,
     tailnet_discover: bool,
     host_book_sync: bool,
+    replay: bool,
 }
 
 impl RequestCaps {
@@ -3681,6 +3682,7 @@ impl RequestCaps {
             program_resume_v2: client.has_capability(thurm_proto::CAP_PROGRAM_RESUME_V2),
             tailnet_discover: client.has_capability(thurm_proto::CAP_TAILNET_DISCOVER),
             host_book_sync: client.has_capability(thurm_proto::CAP_HOST_BOOK_SYNC),
+            replay: client.has_capability(thurm_proto::CAP_REPLAY),
         }
     }
 }
@@ -3937,6 +3939,13 @@ fn parse_request_str(json: &str, caps: RequestCaps) -> Result<Request, String> {
                 Ok(Request::HostBookListWriters)
             } else {
                 Err("this daemon does not support host-book sync".into())
+            }
+        }
+        Request::ExportReplay { pane } => {
+            if caps.replay {
+                Ok(Request::ExportReplay { pane })
+            } else {
+                Err("this daemon does not support session replay export".into())
             }
         }
         other => Ok(other),
@@ -7000,6 +7009,7 @@ mod tests {
             program_resume_v2: true,
             tailnet_discover: true,
             host_book_sync: true,
+            replay: true,
         };
         let caps_none = RequestCaps::default();
         assert!(matches!(
@@ -12655,6 +12665,7 @@ mod tests {
             program_resume_v2: true,
             tailnet_discover: true,
             host_book_sync: true,
+            replay: true,
         };
         let caps_none = RequestCaps::default();
 
@@ -13077,6 +13088,7 @@ mod tests {
             program_resume_v2: true,
             tailnet_discover: true,
             host_book_sync: true,
+            replay: true,
         };
         let caps_legacy_diff = RequestCaps {
             git_diff_scopes: false,
@@ -13870,6 +13882,7 @@ command_glob = "sudo *"
             program_resume_v2: true,
             tailnet_discover: true,
             host_book_sync: true,
+            replay: true,
         };
         let caps_none = RequestCaps::default();
 
@@ -14307,5 +14320,93 @@ command_glob = "sudo *"
                 "expected err for {bad}"
             );
         }
+    }
+
+    #[test]
+    fn export_replay_request_caps_and_roundtrip() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, ReplayCast, ServerMessage, codec};
+
+        let export_json = r#"{"ExportReplay":{"pane":7}}"#;
+        let caps_none = RequestCaps::default();
+        let err = parse_request_str(export_json, caps_none).unwrap_err();
+        assert_eq!(err, "this daemon does not support session replay export");
+
+        let caps_replay = RequestCaps {
+            replay: true,
+            ..RequestCaps::default()
+        };
+        assert!(matches!(
+            parse_request_str(export_json, caps_replay),
+            Ok(Request::ExportReplay { pane: 7 })
+        ));
+
+        let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_stream) {
+                match env.request {
+                    Request::Hello { .. } => {
+                        let _ = codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::Hello {
+                                    version: thurm_proto::PROTOCOL_VERSION,
+                                    daemon_pid: 1,
+                                    restored: false,
+                                    build: "test".into(),
+                                    capabilities: vec![
+                                        thurm_proto::CAP_ACTIVE_SIZE.to_owned(),
+                                        thurm_proto::CAP_REPLAY.to_owned(),
+                                    ],
+                                }),
+                            },
+                        );
+                    }
+                    Request::ExportReplay { pane } => {
+                        let _ = codec::write_message(
+                            &mut s_stream,
+                            &ServerMessage::Response {
+                                id: env.id,
+                                result: Ok(Response::ReplayCast(ReplayCast {
+                                    pane,
+                                    cast: "{\"version\":2,\"width\":80,\"height\":24}\n[0.1,\"o\",\"hi\"]\n".into(),
+                                    truncated: true,
+                                })),
+                            },
+                        );
+                    }
+                    _ => break,
+                }
+            }
+        });
+
+        let client = new_connection(
+            None,
+            None,
+            std::ptr::null_mut(),
+            |on_ev, on_disc| {
+                let cl = Client::from_stream(c_stream, "ffi-replay", false, &[], on_ev, on_disc)
+                    .map_err(|e| e.to_string())?;
+                Ok((cl, None))
+            },
+        )
+        .unwrap();
+
+        let caps = unsafe { RequestCaps::from_client(&(*client).client) };
+        assert!(caps.replay);
+        assert!(unsafe { thurm_has_capability(client, c"replay".as_ptr()) });
+
+        let ptr = unsafe { thurm_request(client, c"{\"ExportReplay\":{\"pane\":7}}".as_ptr()) };
+        assert!(!ptr.is_null());
+        let resp_str = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+        unsafe { thurm_string_free(ptr) };
+        let resp: serde_json::Value = serde_json::from_str(&resp_str).unwrap();
+        assert_eq!(resp["ReplayCast"]["pane"], 7);
+        assert_eq!(resp["ReplayCast"]["truncated"], true);
+        assert!(resp["ReplayCast"]["cast"].as_str().unwrap().contains("\"version\":2"));
+
+        unsafe { thurm_disconnect(client) };
+        server.join().unwrap();
     }
 }

@@ -590,6 +590,7 @@ enum MainMenu {
         menu.addItem(item("Pick Browser Element", #selector(TerminalWindowController.pickBrowserElement(_:)),
                           name: "browser_pick_element"))
         menu.addItem(item("Copy Pane ID", #selector(TerminalWindowController.copyPaneID(_:)), name: "copy_pane_id"))
+        menu.addItem(item("Export Session Replay…", #selector(TerminalView.exportSessionReplay(_:)), name: "export_replay"))
         menu.addItem(.separator())
         menu.addItem(item("Command Palette…", #selector(AppDelegate.showCommandPalette(_:)), "p", [.command, .shift],
                           name: "command_palette"))

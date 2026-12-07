@@ -651,6 +651,12 @@ private struct DetailPane: View {
                 .padding(.vertical, 10)
                 .id(item.key)
                 .settingSpotlight(isSpotlit: store.spotlightKey == item.key, theme: theme)
+        } else if item.key == "ai.api_key" {
+            AiApiKeyRow(item: item, store: store)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .id(item.key)
+                .settingSpotlight(isSpotlit: store.spotlightKey == item.key, theme: theme)
         } else {
             SettingRow(item: item, store: store)
                 .padding(.horizontal, 14)
@@ -1123,13 +1129,17 @@ private struct SettingControl: View {
                     onSelect: { store.commit(item.key, $0) }
                 )
             } else {
-                ThemedPopupPicker(title: item.text.isEmpty ? "Default" : SettingText.optionTitle(item.text)) {
+                let labelForOption: (String) -> String = item.key == "ai.provider"
+                    ? AiSettingsRules.providerLabel
+                    : SettingText.optionTitle
+                let pickerTitle = item.text.isEmpty ? "Default" : labelForOption(item.text)
+                ThemedPopupPicker(title: pickerTitle) {
                     Picker("", selection: Binding(
                         get: { item.text },
                         set: { store.commit(item.key, $0) }
                     )) {
                         ForEach(item.options, id: \.self) { option in
-                            Text(SettingText.optionTitle(option)).tag(option)
+                            Text(labelForOption(option)).tag(option)
                         }
                     }
                     .pickerStyle(.inline)
@@ -1902,6 +1912,109 @@ private struct TrustedURLSchemesRow: View {
         draft = ""
         guard next != schemes else { return }
         store.commit(item.key, next)
+    }
+}
+
+/// Secure API key editor for `ai.api_key` that never pre-fills `"[REDACTED]"`.
+private struct AiApiKeyRow: View {
+    let item: SettingItem
+    let store: SettingsStore
+    @State private var draft = ""
+    @State private var validationMessage: String?
+    @FocusState private var focused: Bool
+    @Environment(\.settingsTheme) private var theme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 16) {
+                RowLabel(item: item)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .contentShape(Rectangle())
+                    .onTapGesture {
+                        if !store.query.isEmpty {
+                            store.selectSearchResult(item)
+                        }
+                    }
+
+                HStack(spacing: 8) {
+                    if !store.query.isEmpty {
+                        Button {
+                            store.selectSearchResult(item)
+                        } label: {
+                            Image(systemName: "arrow.right.circle")
+                                .foregroundStyle(theme.accent)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Show in \(store.doc?.label(ofSection: item.section) ?? item.section)")
+                    }
+
+                    SecureField(
+                        "",
+                        text: $draft,
+                        prompt: Text(AiSettingsRules.placeholder(for: item)).foregroundColor(theme.tertiaryText)
+                    )
+                    .textFieldStyle(.plain)
+                    .foregroundStyle(theme.primaryText)
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .frame(width: 170)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(theme.inputBackground)
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(focused ? theme.accent : theme.inputBorder, lineWidth: focused ? 1.5 : 1)
+                    )
+                    .focused($focused)
+                    .onSubmit { saveDraft() }
+                    .onChange(of: draft) { _, _ in validationMessage = nil }
+
+                    Button("Save") { saveDraft() }
+                        .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                        .disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+
+                    Button("Clear") { clearKey() }
+                        .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                        .disabled(!AiSettingsRules.canClear(item: item))
+                        .help(item.source == .file && !item.isOverridden
+                              ? "Set in config.toml"
+                              : "Remove saved API key from settings.toml")
+
+                    ResetSlot(item: item, store: store)
+                }
+            }
+
+            if let validationMessage {
+                Text(validationMessage)
+                    .font(.caption)
+                    .foregroundStyle(theme.danger)
+            }
+        }
+        .onAppear {
+            draft = AiSettingsRules.initialDraft(for: item)
+        }
+        .onChange(of: item.text) { _, _ in
+            draft = AiSettingsRules.initialDraft(for: item)
+        }
+    }
+
+    private func saveDraft() {
+        switch AiSettingsRules.validatedKeyForSave(draft) {
+        case .success(let key):
+            validationMessage = nil
+            draft = ""
+            store.commit(item.key, key)
+        case .failure(let err):
+            NSSound.beep()
+            validationMessage = err.localizedDescription
+        }
+    }
+
+    private func clearKey() {
+        validationMessage = nil
+        draft = ""
+        store.commit(item.key, NSNull())
     }
 }
 
