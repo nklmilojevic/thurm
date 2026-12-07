@@ -2621,7 +2621,12 @@ mod tests {
 
         let cfg = AgentPolicyConfig {
             default: PolicyDefault::Ask,
-            rules: vec![deny_env, deny_etc, deny_tmp, allow_bash],
+            rules: vec![deny_env, deny_etc, allow_bash],
+            ..Default::default()
+        };
+        let cfg_tmp = AgentPolicyConfig {
+            default: PolicyDefault::Ask,
+            rules: vec![deny_tmp],
             ..Default::default()
         };
         let cfg_ops = AgentPolicyConfig {
@@ -2821,11 +2826,11 @@ mod tests {
             Some("deny-etc")
         );
         assert_eq!(
-            eval(&cfg, "Read: /tmp/leak.txt").decision,
+            eval(&cfg_tmp, "Read: /tmp/leak.txt").decision,
             PolicyDecisionKind::Deny
         );
         assert_eq!(
-            eval(&cfg, "Read: /tmp/leak.txt").rule_name.as_deref(),
+            eval(&cfg_tmp, "Read: /tmp/leak.txt").rule_name.as_deref(),
             Some("deny-tmp")
         );
 
