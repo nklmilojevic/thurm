@@ -13,6 +13,8 @@ mod daemon;
 mod git;
 mod path_search;
 mod persist;
+mod policy;
+mod policy_audit;
 mod ports;
 mod procinfo;
 mod program_resume;

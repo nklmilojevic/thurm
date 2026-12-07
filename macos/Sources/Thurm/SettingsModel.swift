@@ -312,11 +312,13 @@ enum SettingGroups {
     ]
     private static let headingOrder = [
         "Theme", "Colors", "Cursor",
+        "Permission Policy",
         "Remote Hosts", "Push Relay", "WireGuard", "SSH Agent", "Tailscale",
     ]
 
     static func heading(for item: SettingItem) -> String? {
         if item.key == "colors.theme" { return "Theme" }
+        if item.key.hasPrefix("agents.policy.") { return "Permission Policy" }
         let table = item.key.split(separator: ".").first.map(String.init) ?? ""
         return tables[table]
     }
@@ -1235,5 +1237,600 @@ enum SettingsPaletteActions {
             }
         }
         return out
+    }
+}
+
+// MARK: - Declarative Agent Permission Policy & Audit Models
+
+/// Fallback action when no rule in `[[agents.policy.rules]]` matches (`ask < escalate < deny`).
+enum AgentPolicyDefault: String, CaseIterable, Codable, Comparable, Sendable {
+    case ask
+    case escalate
+    case deny
+
+    private var severity: Int {
+        switch self {
+        case .ask: return 0
+        case .escalate: return 1
+        case .deny: return 2
+        }
+    }
+
+    static func < (lhs: AgentPolicyDefault, rhs: AgentPolicyDefault) -> Bool {
+        lhs.severity < rhs.severity
+    }
+
+    var title: String {
+        switch self {
+        case .ask: return "Ask"
+        case .escalate: return "Escalate"
+        case .deny: return "Deny"
+        }
+    }
+
+    var summary: String {
+        switch self {
+        case .ask: return "Prompt normally when no rule matches."
+        case .escalate: return "Escalate unmatched prompts with time-sensitive alerts."
+        case .deny: return "Automatically deny unmatched permission requests."
+        }
+    }
+}
+
+/// Action taken when a declarative `AgentPolicyRule` matches a permission request.
+enum AgentPolicyAction: String, CaseIterable, Codable, Sendable {
+    case allow
+    case deny
+    case escalate
+    case ask
+
+    var title: String {
+        switch self {
+        case .allow: return "Allow"
+        case .deny: return "Deny"
+        case .escalate: return "Escalate"
+        case .ask: return "Ask"
+        }
+    }
+}
+
+/// One ordered first-match permission policy rule (`[[agents.policy.rules]]`).
+struct AgentPolicyRule: Equatable, Codable, Sendable {
+    var name: String
+    var action: AgentPolicyAction
+    var agents: [String]
+    var tools: [String]
+    var commandGlob: String?
+    var commandRegex: String?
+    var pathGlob: String?
+    var workspace: String?
+    var repo: String?
+    var withinRepo: Bool?
+    var allowOutsideRepo: Bool
+    var allowShellOperators: Bool
+    var allowDestructive: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case action
+        case agents
+        case tools
+        case commandGlob = "command_glob"
+        case commandRegex = "command_regex"
+        case pathGlob = "path_glob"
+        case workspace
+        case repo
+        case withinRepo = "within_repo"
+        case allowOutsideRepo = "allow_outside_repo"
+        case allowShellOperators = "allow_shell_operators"
+        case allowDestructive = "allow_destructive"
+    }
+
+    init(
+        name: String = "",
+        action: AgentPolicyAction = .ask,
+        agents: [String] = [],
+        tools: [String] = [],
+        commandGlob: String? = nil,
+        commandRegex: String? = nil,
+        pathGlob: String? = nil,
+        workspace: String? = nil,
+        repo: String? = nil,
+        withinRepo: Bool? = nil,
+        allowOutsideRepo: Bool = false,
+        allowShellOperators: Bool = false,
+        allowDestructive: Bool = false
+    ) {
+        self.name = name
+        self.action = action
+        self.agents = agents
+        self.tools = tools
+        self.commandGlob = commandGlob
+        self.commandRegex = commandRegex
+        self.pathGlob = pathGlob
+        self.workspace = workspace
+        self.repo = repo
+        self.withinRepo = withinRepo
+        self.allowOutsideRepo = allowOutsideRepo
+        self.allowShellOperators = allowShellOperators
+        self.allowDestructive = allowDestructive
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        action = try c.decodeIfPresent(AgentPolicyAction.self, forKey: .action) ?? .ask
+        agents = try c.decodeIfPresent([String].self, forKey: .agents) ?? []
+        tools = try c.decodeIfPresent([String].self, forKey: .tools) ?? []
+        commandGlob = try c.decodeIfPresent(String.self, forKey: .commandGlob)
+        commandRegex = try c.decodeIfPresent(String.self, forKey: .commandRegex)
+        pathGlob = try c.decodeIfPresent(String.self, forKey: .pathGlob)
+        workspace = try c.decodeIfPresent(String.self, forKey: .workspace)
+        repo = try c.decodeIfPresent(String.self, forKey: .repo)
+        withinRepo = try c.decodeIfPresent(Bool.self, forKey: .withinRepo)
+        allowOutsideRepo = try c.decodeIfPresent(Bool.self, forKey: .allowOutsideRepo) ?? false
+        allowShellOperators = try c.decodeIfPresent(Bool.self, forKey: .allowShellOperators) ?? false
+        allowDestructive = try c.decodeIfPresent(Bool.self, forKey: .allowDestructive) ?? false
+    }
+
+    /// Compact selector summary shown in the rule list row.
+    var selectorSummary: String {
+        var parts: [String] = []
+        if !agents.isEmpty { parts.append("agents: \(agents.joined(separator: ", "))") }
+        if !tools.isEmpty { parts.append("tools: \(tools.joined(separator: ", "))") }
+        if let commandGlob, !commandGlob.isEmpty { parts.append("cmd: \(commandGlob)") }
+        if let commandRegex, !commandRegex.isEmpty { parts.append("regex: /\(commandRegex)/") }
+        if let pathGlob, !pathGlob.isEmpty { parts.append("path: \(pathGlob)") }
+        if let workspace, !workspace.isEmpty { parts.append("workspace: \(workspace)") }
+        if let repo, !repo.isEmpty { parts.append("repo: \(repo)") }
+        return parts.isEmpty ? "No selectors" : parts.joined(separator: " \u{00B7} ")
+    }
+
+    var hasDangerousAllowOptIn: Bool {
+        action == .allow && (allowOutsideRepo || allowShellOperators || allowDestructive)
+    }
+
+    var optInBadges: [String] {
+        var badges: [String] = []
+        if allowOutsideRepo { badges.append("Outside Repo") }
+        if allowShellOperators { badges.append("Shell Ops") }
+        if allowDestructive { badges.append("Destructive") }
+        if withinRepo == false && !allowOutsideRepo { badges.append("Within Repo Off") }
+        return badges
+    }
+}
+
+/// Decoded payload from `thurm_agent_policy_json()`.
+struct AgentPolicySnapshot: Equatable, Codable, Sendable {
+    var defaultAction: AgentPolicyDefault
+    var auditEnabled: Bool
+    var auditMaxEntries: Int
+    var source: String
+    var lockedDefault: AgentPolicyDefault?
+    var fileDenyRules: [AgentPolicyRule]
+    var rules: [AgentPolicyRule]
+    var error: String?
+
+    enum CodingKeys: String, CodingKey {
+        case defaultAction = "default"
+        case auditEnabled = "audit_enabled"
+        case auditMaxEntries = "audit_max_entries"
+        case source
+        case lockedDefault = "locked_default"
+        case fileDenyRules = "file_deny_rules"
+        case rules
+        case error
+    }
+
+    init(
+        defaultAction: AgentPolicyDefault = .ask,
+        auditEnabled: Bool = true,
+        auditMaxEntries: Int = 1000,
+        source: String = "default",
+        lockedDefault: AgentPolicyDefault? = nil,
+        fileDenyRules: [AgentPolicyRule] = [],
+        rules: [AgentPolicyRule] = [],
+        error: String? = nil
+    ) {
+        self.defaultAction = defaultAction
+        self.auditEnabled = auditEnabled
+        self.auditMaxEntries = auditMaxEntries
+        self.source = source
+        self.lockedDefault = lockedDefault
+        self.fileDenyRules = fileDenyRules
+        self.rules = rules
+        self.error = error
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        defaultAction = try c.decodeIfPresent(AgentPolicyDefault.self, forKey: .defaultAction) ?? .ask
+        auditEnabled = try c.decodeIfPresent(Bool.self, forKey: .auditEnabled) ?? true
+        auditMaxEntries = try c.decodeIfPresent(Int.self, forKey: .auditMaxEntries) ?? 1000
+        source = try c.decodeIfPresent(String.self, forKey: .source) ?? "default"
+        lockedDefault = try c.decodeIfPresent(AgentPolicyDefault.self, forKey: .lockedDefault)
+        fileDenyRules = try c.decodeIfPresent([AgentPolicyRule].self, forKey: .fileDenyRules) ?? []
+        rules = try c.decodeIfPresent([AgentPolicyRule].self, forKey: .rules) ?? []
+        error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+
+    init?(jsonString: String) {
+        guard let data = jsonString.data(using: .utf8) else { return nil }
+        guard let decoded = try? JSONDecoder().decode(AgentPolicySnapshot.self, from: data) else {
+            return nil
+        }
+        self = decoded
+    }
+
+    /// Valid choices for `default` respecting `config.toml`'s non-relaxable floor.
+    var allowedDefaults: [AgentPolicyDefault] {
+        AgentPolicyDefault.allCases.filter { isDefaultAllowed($0) }
+    }
+
+    func isDefaultAllowed(_ candidate: AgentPolicyDefault) -> Bool {
+        guard let floor = lockedDefault else { return true }
+        return candidate >= floor
+    }
+}
+
+/// JSON payload passed to `thurm_agent_policy_save`.
+struct AgentPolicySavePayload: Equatable, Codable, Sendable {
+    var defaultAction: AgentPolicyDefault
+    var auditEnabled: Bool
+    var auditMaxEntries: Int
+    var rules: [AgentPolicyRule]
+
+    enum CodingKeys: String, CodingKey {
+        case defaultAction = "default"
+        case auditEnabled = "audit_enabled"
+        case auditMaxEntries = "audit_max_entries"
+        case rules
+    }
+
+    func encodeJSON() -> String? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        guard let data = try? encoder.encode(self) else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+}
+
+/// Pure Swift validation rules mirroring `thurm-config/src/policy.rs` and `overlay::save_agent_policy`.
+enum AgentPolicyValidation {
+    static let maxRules = 256
+    static let minAuditEntries = 10
+    static let maxAuditEntries = 10_000
+    static let maxNameBytes = 128
+    static let maxSelectorListLen = 128
+    static let maxPatternBytes = 512
+    private static let maxGlobBraceDepth = 8
+
+    static func containsControlScalar(_ text: String) -> Bool {
+        text.unicodeScalars.contains { scalar in
+            let v = scalar.value
+            return v <= 0x1F || v == 0x7F || (v >= 0x80 && v <= 0x9F)
+        }
+    }
+
+    static func containsNul(_ text: String) -> Bool {
+        text.unicodeScalars.contains { $0.value == 0 }
+    }
+
+    static func normalizeOptionalPattern(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    static func validateGlobSyntax(_ pattern: String) -> String? {
+        if pattern.isEmpty { return "Glob pattern must not be empty." }
+        if pattern.utf8.count > maxPatternBytes {
+            return "Glob pattern exceeds \(maxPatternBytes) bytes."
+        }
+        if containsNul(pattern) {
+            return "Glob pattern must not contain NUL bytes."
+        }
+        var depth = 0
+        var escaped = false
+        for scalar in pattern.unicodeScalars {
+            if escaped {
+                escaped = false
+                continue
+            }
+            switch scalar {
+            case "\\":
+                escaped = true
+            case "{":
+                depth += 1
+                if depth > maxGlobBraceDepth {
+                    return "Glob brace nesting exceeds \(maxGlobBraceDepth) levels."
+                }
+            case "}":
+                guard depth > 0 else {
+                    return "Unmatched '}' in glob pattern."
+                }
+                depth -= 1
+            default:
+                break
+            }
+        }
+        if escaped {
+            return "Trailing '\\' in glob pattern."
+        }
+        if depth != 0 {
+            return "Unclosed '{' in glob pattern."
+        }
+        return nil
+    }
+
+    static func validateRule(_ rule: AgentPolicyRule, index: Int) -> String? {
+        let label = rule.name.isEmpty
+            ? "Rule #\(index + 1)"
+            : "Rule \"\(rule.name)\""
+
+        if rule.name.utf8.count > maxNameBytes {
+            return "\(label): name exceeds \(maxNameBytes) bytes."
+        }
+        if containsControlScalar(rule.name) {
+            return "\(label): name must not contain control characters."
+        }
+        if rule.withinRepo == true && rule.allowOutsideRepo {
+            return "\(label): cannot combine Within Repo with Allow Outside Repo."
+        }
+
+        let hasSelector = !rule.agents.isEmpty
+            || !rule.tools.isEmpty
+            || rule.commandGlob != nil
+            || rule.commandRegex != nil
+            || rule.pathGlob != nil
+            || rule.workspace != nil
+            || rule.repo != nil
+        if !hasSelector {
+            return "\(label): specify at least one selector (agents, tools, command glob, command regex, path glob, workspace, or repo)."
+        }
+
+        if rule.agents.count > maxSelectorListLen {
+            return "\(label): agents list exceeds \(maxSelectorListLen) entries."
+        }
+        for agent in rule.agents {
+            if agent.isEmpty {
+                return "\(label): agent entries must not be empty."
+            }
+            if agent.utf8.count > maxNameBytes {
+                return "\(label): agent entry exceeds \(maxNameBytes) bytes."
+            }
+            if containsControlScalar(agent) {
+                return "\(label): agent entry must not contain control characters."
+            }
+        }
+
+        if rule.tools.count > maxSelectorListLen {
+            return "\(label): tools list exceeds \(maxSelectorListLen) entries."
+        }
+        for tool in rule.tools {
+            if tool.isEmpty {
+                return "\(label): tool entries must not be empty."
+            }
+            if tool.utf8.count > maxNameBytes {
+                return "\(label): tool entry exceeds \(maxNameBytes) bytes."
+            }
+            if containsControlScalar(tool) {
+                return "\(label): tool entry must not contain control characters."
+            }
+            if let err = validateGlobSyntax(tool) {
+                return "\(label): tool glob \"\(tool)\": \(err)"
+            }
+        }
+
+        if let commandGlob = rule.commandGlob {
+            if let err = validateGlobSyntax(commandGlob) {
+                return "\(label): command glob: \(err)"
+            }
+        }
+
+        if let commandRegex = rule.commandRegex {
+            if commandRegex.isEmpty {
+                return "\(label): command regex must not be empty."
+            }
+            if commandRegex.utf8.count > maxPatternBytes {
+                return "\(label): command regex exceeds \(maxPatternBytes) bytes."
+            }
+            if containsNul(commandRegex) {
+                return "\(label): command regex must not contain NUL bytes."
+            }
+            // Exact Rust `regex` syntax/DFA bounds are validated authoritatively on save by
+            // `thurm_agent_policy_save` (avoids ICU `NSRegularExpression` dialect mismatches).
+        }
+
+        if let pathGlob = rule.pathGlob {
+            if let err = validateGlobSyntax(pathGlob) {
+                return "\(label): path glob: \(err)"
+            }
+        }
+
+        if let workspace = rule.workspace {
+            if containsControlScalar(workspace) {
+                return "\(label): workspace pattern must not contain control characters."
+            }
+            if let err = validateGlobSyntax(workspace) {
+                return "\(label): workspace: \(err)"
+            }
+        }
+
+        if let repo = rule.repo {
+            if containsControlScalar(repo) {
+                return "\(label): repo pattern must not contain control characters."
+            }
+            if let err = validateGlobSyntax(repo) {
+                return "\(label): repo: \(err)"
+            }
+        }
+
+        return nil
+    }
+
+    static func validateSave(
+        defaultAction: AgentPolicyDefault,
+        auditEnabled _: Bool,
+        auditMaxEntries: Int,
+        rules: [AgentPolicyRule],
+        lockedDefault: AgentPolicyDefault?,
+        fileDenyRuleCount: Int
+    ) -> String? {
+        if let floor = lockedDefault, defaultAction < floor {
+            return "Cannot relax config.toml policy default (\(floor.rawValue)) to \(defaultAction.rawValue)."
+        }
+        guard (minAuditEntries...maxAuditEntries).contains(auditMaxEntries) else {
+            return "Audit retention limit must be between \(minAuditEntries) and \(maxAuditEntries)."
+        }
+        let total = fileDenyRuleCount + rules.count
+        guard total <= maxRules else {
+            return "Total rules (\(total), including \(fileDenyRuleCount) locked in config.toml) exceeds maximum \(maxRules)."
+        }
+        for (idx, rule) in rules.enumerated() {
+            if let err = validateRule(rule, index: idx) {
+                return err
+            }
+        }
+        return nil
+    }
+}
+
+/// Typed error returned by `GetPolicyAudit` / `ClearPolicyAudit`.
+struct PolicyAuditError: Error, Equatable, LocalizedError, Sendable {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+/// Decision outcome recorded in `PolicyAuditEntry`.
+enum PolicyDecisionKind: String, CaseIterable, Codable, Sendable {
+    case allow
+    case deny
+    case escalate
+    case ask
+
+    var title: String {
+        switch self {
+        case .allow: return "Allow"
+        case .deny: return "Deny"
+        case .escalate: return "Escalate"
+        case .ask: return "Ask"
+        }
+    }
+}
+
+/// Strips control characters before rendering untrusted audit fields in UI.
+enum PolicyAuditTextSanitizer {
+    static func sanitize(_ text: String) -> String {
+        var out = String.UnicodeScalarView()
+        out.reserveCapacity(text.unicodeScalars.count)
+        for scalar in text.unicodeScalars {
+            let v = scalar.value
+            if scalar == "\n" || scalar == "\r" || scalar == "\t" {
+                out.append(" ")
+            } else if v <= 0x1F || v == 0x7F || (v >= 0x80 && v <= 0x9F) {
+                continue
+            } else {
+                out.append(scalar)
+            }
+        }
+        return String(out).trimmingCharacters(in: .whitespaces)
+    }
+}
+
+/// One recorded `[agents.policy]` decision from `Response::PolicyAudit` or `Event::PolicyAuditAdded`.
+struct PolicyAuditEntry: Identifiable, Equatable, Codable, Sendable {
+    let id: UInt64
+    let timestampMs: UInt64
+    let pane: UInt64
+    let agent: String
+    let workspace: String?
+    let repoRoot: String?
+    let tool: String?
+    let verbatimRequest: String?
+    let decision: PolicyDecisionKind
+    let ruleName: String?
+    let safetyOverride: String?
+    let escalated: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case timestampMs = "timestamp_ms"
+        case pane
+        case agent
+        case workspace
+        case repoRoot = "repo_root"
+        case tool
+        case verbatimRequest = "verbatim_request"
+        case decision
+        case ruleName = "rule_name"
+        case safetyOverride = "safety_override"
+        case escalated
+    }
+
+    init(
+        id: UInt64,
+        timestampMs: UInt64,
+        pane: UInt64,
+        agent: String,
+        workspace: String? = nil,
+        repoRoot: String? = nil,
+        tool: String? = nil,
+        verbatimRequest: String? = nil,
+        decision: PolicyDecisionKind,
+        ruleName: String? = nil,
+        safetyOverride: String? = nil,
+        escalated: Bool = false
+    ) {
+        self.id = id
+        self.timestampMs = timestampMs
+        self.pane = pane
+        self.agent = agent
+        self.workspace = workspace
+        self.repoRoot = repoRoot
+        self.tool = tool
+        self.verbatimRequest = verbatimRequest
+        self.decision = decision
+        self.ruleName = ruleName
+        self.safetyOverride = safetyOverride
+        self.escalated = escalated
+    }
+
+    init?(json: Any?) {
+        guard let d = json as? [String: Any],
+              let id = jsonUInt64(d["id"]),
+              let timestampMs = jsonUInt64(d["timestamp_ms"]),
+              let pane = jsonUInt64(d["pane"]),
+              let agent = jsonString(d["agent"]),
+              let decisionRaw = jsonString(d["decision"]),
+              let decision = PolicyDecisionKind(rawValue: decisionRaw)
+        else { return nil }
+        self.id = id
+        self.timestampMs = timestampMs
+        self.pane = pane
+        self.agent = agent
+        self.workspace = jsonString(d["workspace"])
+        self.repoRoot = jsonString(d["repo_root"])
+        self.tool = jsonString(d["tool"])
+        self.verbatimRequest = jsonString(d["verbatim_request"])
+        self.decision = decision
+        self.ruleName = jsonString(d["rule_name"])
+        self.safetyOverride = jsonString(d["safety_override"])
+        self.escalated = jsonBool(d["escalated"]) ?? false
+    }
+
+    var sanitizedAgent: String { PolicyAuditTextSanitizer.sanitize(agent) }
+    var sanitizedTool: String? { tool.map(PolicyAuditTextSanitizer.sanitize).flatMap { $0.isEmpty ? nil : $0 } }
+    var sanitizedVerbatimRequest: String? {
+        verbatimRequest.map(PolicyAuditTextSanitizer.sanitize).flatMap { $0.isEmpty ? nil : $0 }
+    }
+    var sanitizedRuleName: String? {
+        ruleName.map(PolicyAuditTextSanitizer.sanitize).flatMap { $0.isEmpty ? nil : $0 }
+    }
+    var sanitizedSafetyOverride: String? {
+        safetyOverride.map(PolicyAuditTextSanitizer.sanitize).flatMap { $0.isEmpty ? nil : $0 }
+    }
+    var sanitizedWorkspace: String? {
+        workspace.map(PolicyAuditTextSanitizer.sanitize).flatMap { $0.isEmpty ? nil : $0 }
     }
 }

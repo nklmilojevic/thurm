@@ -126,6 +126,7 @@ const APP_ICON_VISIBILITY: &[&str] = &["dock_only", "dock_and_menu_bar", "menu_b
 const CUSTOM_URL_SCHEMES: &[&str] = &["ask", "always", "never"];
 const RESUME_PROGRAMS: &[&str] = &["off", "rules", "all"];
 const AGENT_DEFAULT_VIEW: &[&str] = &["terminal", "chat"];
+const POLICY_DEFAULT: &[&str] = &["ask", "escalate", "deny"];
 const UPDATE_CHANNEL: &[&str] = &["auto", "release", "tip"];
 const QUICK_POSITION: &[&str] = &["top", "bottom", "left", "right", "center"];
 const QUICK_SCREEN: &[&str] = &["mouse", "main"];
@@ -498,6 +499,22 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ("agents.define", "Custom agents", Kind::Table),
     ("agents.presets", "Launch presets", Kind::Table),
     ("agents.install_hooks", "Install status hooks", Kind::Bool),
+    (
+        "agents.policy.default",
+        "Permission policy default",
+        Kind::Enum(POLICY_DEFAULT),
+    ),
+    (
+        "agents.policy.audit_enabled",
+        "Record permission audit log",
+        Kind::Bool,
+    ),
+    (
+        "agents.policy.audit_max_entries",
+        "Audit log retention limit",
+        Kind::Int(Some((10.0, 10_000.0))),
+    ),
+    ("agents.policy.rules", "Permission policy rules", Kind::Table),
     ("plugins.enabled", "Run plugins", Kind::Bool),
     ("plugins.disabled", "Disabled plugins", Kind::List),
     ("plugins.settings", "Plugin settings", Kind::Table),

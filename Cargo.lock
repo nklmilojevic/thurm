@@ -2744,6 +2744,7 @@ version = "0.37.0"
 dependencies = [
  "dirs",
  "libc",
+ "regex",
  "serde",
  "serde_ignored",
  "serde_json",

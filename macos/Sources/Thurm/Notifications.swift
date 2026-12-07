@@ -56,9 +56,11 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     nonisolated static let hostKey = "host"
     nonisolated static let permissionKey = "permission"
     nonisolated static let urlKey = "url"
+    nonisolated static let escalatedKey = "escalated"
+    nonisolated static let policyRuleKey = "policy_rule"
 
     /// A coding agent's permission prompt, answerable from the notification.
-    private static let permissionCategory = "agent-permission"
+    private nonisolated static let permissionCategory = "agent-permission"
     private static let approveAction = "approve"
     private static let denyAction = "deny"
 
@@ -69,6 +71,8 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     private var waitingForAuthorization: [UNNotificationRequest]? = []
     /// Test hook invoked when a pane notification passes gating (before `isAvailable` check).
     var onPostForTesting: ((PaneKey, String, String, String, UInt64?) -> Void)?
+    /// Additive test hook receiving the policy `escalated` flag alongside `onPostForTesting`.
+    var onPostEscalatedForTesting: ((PaneKey, String, String, String, UInt64?, Bool) -> Void)?
 
     var isAvailable: Bool {
         Bundle.main.bundleIdentifier != nil && Bundle.main.bundleURL.pathExtension == "app"
@@ -115,28 +119,68 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
         }
     }
 
-    /// Posts a notification for `pane`. Clicking it focuses the pane. With `permission` (the
-    /// agent's permission prompt) it also offers to approve or deny it.
-    func post(pane: PaneKey, title: String, body: String, sound: String = "default", permission: UInt64? = nil) {
-        guard !SessionManager.shared.isPaneMuted(pane) else { return }
-        onPostForTesting?(pane, title, body, sound, permission)
-        guard isAvailable else { return }
-        requestAuthorizationIfNeeded()
+    /// Builds a `UNMutableNotificationContent` and identifier for a pane notification.
+    /// Escalated notifications use `.timeSensitive` (never `.critical`) and record `escalated: true`
+    /// in `userInfo`, keeping sound audible unless explicitly `"none"`.
+    nonisolated static func makeNotificationContent(
+        pane: PaneKey,
+        title: String,
+        body: String,
+        sound: String = "default",
+        permission: UInt64? = nil,
+        escalated: Bool = false,
+        policyRule: String? = nil
+    ) -> (identifier: String, content: UNMutableNotificationContent) {
         let content = UNMutableNotificationContent()
         content.title = title.isEmpty ? "Thurm" : title
         content.body = body
         switch sound {
-        case "none": content.sound = nil
-        case "default": content.sound = .default
-        default: content.sound = UNNotificationSound(named: UNNotificationSoundName(sound))
+        case "none":
+            content.sound = nil
+        case "default", "":
+            content.sound = .default
+        default:
+            content.sound = UNNotificationSound(named: UNNotificationSoundName(sound))
         }
-        content.userInfo = [Notifications.paneKey: pane.number, Notifications.hostKey: pane.host]
+        var userInfo: [AnyHashable: Any] = [
+            Notifications.paneKey: pane.number,
+            Notifications.hostKey: pane.host,
+        ]
         var identifier = "pane-\(pane.host)-\(pane.id)-\(UUID().uuidString)"
-        if let permission = permission {
+        if let permission {
             content.categoryIdentifier = Notifications.permissionCategory
-            content.userInfo[Notifications.permissionKey] = NSNumber(value: permission)
+            userInfo[Notifications.permissionKey] = NSNumber(value: permission)
             identifier = Notifications.permissionIdentifier(pane: pane)
         }
+        if escalated {
+            content.interruptionLevel = .timeSensitive
+            userInfo[Notifications.escalatedKey] = true
+        }
+        if let policyRule, !policyRule.isEmpty {
+            userInfo[Notifications.policyRuleKey] = policyRule
+        }
+        content.userInfo = userInfo
+        return (identifier, content)
+    }
+
+    /// Posts a notification for `pane`. Clicking it focuses the pane. With `permission` (the
+    /// agent's permission prompt) it also offers to approve or deny it.
+    func post(pane: PaneKey, title: String, body: String, sound: String = "default",
+              permission: UInt64? = nil, escalated: Bool = false, policyRule: String? = nil) {
+        guard !SessionManager.shared.isPaneMuted(pane) else { return }
+        onPostForTesting?(pane, title, body, sound, permission)
+        onPostEscalatedForTesting?(pane, title, body, sound, permission, escalated)
+        guard isAvailable else { return }
+        requestAuthorizationIfNeeded()
+        let (identifier, content) = Self.makeNotificationContent(
+            pane: pane,
+            title: title,
+            body: body,
+            sound: sound,
+            permission: permission,
+            escalated: escalated,
+            policyRule: policyRule
+        )
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
         if waitingForAuthorization != nil {
             waitingForAuthorization?.append(request)
@@ -172,7 +216,7 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     }
 
     /// One per pane: a new prompt replaces the last one's notification.
-    private static func permissionIdentifier(pane: PaneKey) -> String { "permission-\(pane.host)-\(pane.id)" }
+    private nonisolated static func permissionIdentifier(pane: PaneKey) -> String { "permission-\(pane.host)-\(pane.id)" }
 
     /// The pane's permission prompt was answered (or went away): its buttons would do nothing.
     func withdrawPermission(pane: PaneKey) {
@@ -269,7 +313,10 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
                                             willPresent notification: UNNotification,
                                             withCompletionHandler completionHandler: @escaping @Sendable (UNNotificationPresentationOptions) -> Void) {
-        completionHandler([.banner, .sound])
+        let info = notification.request.content.userInfo
+        let escalated = (info[Notifications.escalatedKey] as? Bool)
+            ?? ((info[Notifications.escalatedKey] as? NSNumber)?.boolValue ?? false)
+        completionHandler(escalated ? [.banner, .list, .sound] : [.banner, .sound])
     }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,

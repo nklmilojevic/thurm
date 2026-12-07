@@ -75,6 +75,8 @@ impl Daemon {
                     notify,
                     sound,
                     push_kind,
+                    escalated,
+                    policy_rule,
                 } => {
                     let ask = if done {
                         ai::summary(&agent, &screen)
@@ -83,11 +85,16 @@ impl Daemon {
                     };
                     let detail = self.ai.ask(&ask).ok().and_then(|t| ai::clean_detail(&t));
                     self.update_agent(pane, |st| {
-                        let current = st.agent.episode() == episode;
+                        let current =
+                            st.agent.episode() == episode && !st.agent.is_policy_pending();
                         let permission = st.agent.permission_prompt().filter(|_| !done);
                         // Verbatim permission request comes strictly from the agent hook, never
                         // from the model's paraphrase (`detail`).
                         let request = permission.and_then(|_| st.agent.permission_request());
+                        let escalated = permission.is_some()
+                            && (escalated || st.agent.is_permission_escalated());
+                        let policy_rule = permission
+                            .and_then(|_| policy_rule.or_else(|| st.agent.permission_policy_rule()));
                         if let Some(d) = &detail {
                             st.agent.set_ai_detail(episode, d.clone());
                         }
@@ -101,17 +108,32 @@ impl Daemon {
                             (Some(d), false) => d.clone(),
                             (None, _) => body,
                         };
-                        vec![Outgoing {
-                            event: Event::NotifyPrompt {
+                        let event = if escalated || policy_rule.is_some() {
+                            Event::NotifyPromptV2 {
                                 pane,
                                 title,
                                 body,
                                 permission,
                                 sound: Some(sound.clone()),
                                 request,
-                            },
+                                escalated,
+                                policy_rule,
+                            }
+                        } else {
+                            Event::NotifyPrompt {
+                                pane,
+                                title,
+                                body,
+                                permission,
+                                sound: Some(sound.clone()),
+                                request,
+                            }
+                        };
+                        vec![Outgoing {
+                            event,
                             push_kind,
                             shell_title: None,
+                            escalated,
                         }]
                     });
                 }
@@ -148,7 +170,12 @@ impl Daemon {
         st.program_alerts
             .retain(|t| now.duration_since(*t) < PROGRAM_ALERT_WINDOW);
         events.retain(|ev| {
-            if !matches!(ev.event, Event::Notify { .. } | Event::NotifyPrompt { .. }) {
+            if !matches!(
+                ev.event,
+                Event::Notify { .. }
+                    | Event::NotifyPrompt { .. }
+                    | Event::NotifyPromptV2 { .. }
+            ) {
                 return true;
             }
             if st.program_alerts.len() >= PROGRAM_ALERTS {
@@ -362,8 +389,11 @@ impl Daemon {
                 let before = st.info.agent.clone();
                 st.agent.apply_polled_transcript(generation, reader, false);
                 if let Some(new) = st.agent.refresh() {
-                    let events =
-                        d.agent_notifications(pane_ref.id, &st, before.as_ref(), new.as_ref());
+                    let events = if st.agent.is_policy_pending() {
+                        Vec::new()
+                    } else {
+                        d.agent_notifications(pane_ref.id, &st, before.as_ref(), new.as_ref())
+                    };
                     st.info.agent = new;
                     st.info.title = pane_title(&st, st.info.foreground.as_ref());
                     d.broadcast_pane_info(&mut st, false);
@@ -459,6 +489,9 @@ impl Daemon {
         after: Option<&AgentState>,
         after_notice: Option<NoticeState>,
     ) -> Vec<Outgoing> {
+        if st.agent.is_policy_pending() {
+            return Vec::new();
+        }
         let (n, ai_cfg) = {
             let c = self.config.read();
             (c.notifications.clone(), c.ai.clone())
@@ -505,6 +538,11 @@ impl Daemon {
             NoticeState::Idle => "is idle".into(),
         };
         let notify = (a.name.clone(), body);
+        let escalated = a.permission.is_some() && !done && st.agent.is_permission_escalated();
+        let policy_rule = a
+            .permission
+            .filter(|_| !done)
+            .and_then(|_| st.agent.permission_policy_rule());
         // A program that reports its status says itself what it wants or did.
         if ai_cfg.notifications()
             && (done || matches!(state, NoticeState::Waiting | NoticeState::Blocked))
@@ -522,6 +560,8 @@ impl Daemon {
                 notify: notify.clone(),
                 sound: notice.sound.clone(),
                 push_kind,
+                escalated,
+                policy_rule: policy_rule.clone(),
             };
             if self.ai_tx.try_send(job).is_ok() {
                 return Vec::new();
@@ -530,17 +570,32 @@ impl Daemon {
         let permission = a.permission.filter(|_| !done);
         let request = permission.and_then(|_| st.agent.permission_request());
         let (title, body) = notify;
-        vec![Outgoing {
-            event: Event::NotifyPrompt {
+        let event = if escalated || policy_rule.is_some() {
+            Event::NotifyPromptV2 {
                 pane,
                 title,
                 body,
                 permission,
                 sound: Some(notice.sound.clone()),
                 request,
-            },
+                escalated,
+                policy_rule,
+            }
+        } else {
+            Event::NotifyPrompt {
+                pane,
+                title,
+                body,
+                permission,
+                sound: Some(notice.sound.clone()),
+                request,
+            }
+        };
+        vec![Outgoing {
+            event,
             push_kind,
             shell_title: None,
+            escalated,
         }]
     }
 

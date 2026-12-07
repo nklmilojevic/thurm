@@ -11,7 +11,10 @@ use std::path::{Path, PathBuf};
 use toml::{Table, Value};
 use toml_edit::{DocumentMut, Item, TableLike};
 
-use crate::{Config, replace_file, replace_file_private};
+use crate::{
+    AgentPolicyConfig, AgentPolicyRule, Config, MAX_POLICY_RULES, PolicyAction, PolicyDefault,
+    replace_file, replace_file_private,
+};
 
 const FILE: &str = "settings.toml";
 
@@ -214,7 +217,14 @@ pub struct Merged {
 pub fn merge(base: &str, overlay: &str) -> Result<Merged, String> {
     let base_table: Table = toml::from_str(base)
         .map_err(|e| crate::edit::format_toml_error(base, e.message(), e.span()))?;
-    let base_warnings = Config::parse_with_warnings(base)?.1;
+    let (base_cfg, base_warnings) = Config::parse_with_warnings(base)?;
+    let base_policy = &base_cfg.agents.policy;
+    let file_deny_rules: Vec<AgentPolicyRule> = base_policy
+        .rules
+        .iter()
+        .filter(|r| r.action == PolicyAction::Deny)
+        .cloned()
+        .collect();
     let mut warnings = Vec::new();
     let mut overlay_table: Table = match toml::from_str(overlay) {
         Ok(table) => table,
@@ -240,10 +250,24 @@ pub fn merge(base: &str, overlay: &str) -> Result<Merged, String> {
             rejected: vec![],
         });
     }
+    let default_relaxed = overlay_relaxes_policy_default(&overlay_table, base_policy.default);
+    let overlay_has_policy_rules = get_path(
+        &overlay_table,
+        &[
+            "agents".to_owned(),
+            "policy".to_owned(),
+            "rules".to_owned(),
+        ],
+    )
+    .is_some();
     let mut merged = base_table.clone();
     merge_tables(&mut merged, &overlay_table);
+    if overlay_has_policy_rules {
+        prepend_file_deny_rules(&mut merged, &file_deny_rules)?;
+    }
     let whole = toml::to_string(&merged).map_err(|e| e.to_string())?;
-    if names_options(&overlay_table)
+    if !default_relaxed
+        && names_options(&overlay_table)
         && let Ok((_, new)) = Config::parse_with_warnings(&whole)
         && new.iter().all(|w| base_warnings.contains(w))
     {
@@ -261,10 +285,31 @@ pub fn merge(base: &str, overlay: &str) -> Result<Merged, String> {
     let mut rejected = Vec::new();
     for (path, value) in settings {
         let key = path.join(".");
+        if path.len() == 3
+            && path[0] == "agents"
+            && path[1] == "policy"
+            && path[2] == "default"
+            && let Some(overlay_default) = parse_policy_default_value(&value)
+            && overlay_default < base_policy.default
+        {
+            warnings.push(format!(
+                "settings.toml: agents.policy.default ignored: cannot relax config.toml floor ({})",
+                base_policy.default.as_str()
+            ));
+            rejected.push(key);
+            continue;
+        }
         let mut alone = Table::new();
         set_path(&mut alone, &path, value.clone());
         let mut candidate = current.clone();
         set_path(&mut candidate, &path, value);
+        if path.len() == 3
+            && path[0] == "agents"
+            && path[1] == "policy"
+            && path[2] == "rules"
+        {
+            prepend_file_deny_rules(&mut candidate, &file_deny_rules)?;
+        }
         let text = toml::to_string(&candidate).map_err(|e| e.to_string())?;
         match Config::parse_with_warnings(&text) {
             Ok((_, new))
@@ -290,6 +335,48 @@ pub fn merge(base: &str, overlay: &str) -> Result<Merged, String> {
         applied,
         rejected,
     })
+}
+
+fn parse_policy_default_value(value: &Value) -> Option<PolicyDefault> {
+    value.clone().try_into::<PolicyDefault>().ok()
+}
+
+fn overlay_relaxes_policy_default(overlay: &Table, base_default: PolicyDefault) -> bool {
+    get_path(
+        overlay,
+        &[
+            "agents".to_owned(),
+            "policy".to_owned(),
+            "default".to_owned(),
+        ],
+    )
+    .and_then(parse_policy_default_value)
+    .is_some_and(|d| d < base_default)
+}
+
+fn prepend_file_deny_rules(
+    table: &mut Table,
+    file_deny_rules: &[AgentPolicyRule],
+) -> Result<(), String> {
+    if file_deny_rules.is_empty() {
+        return Ok(());
+    }
+    let Some(Value::Array(overlay_arr)) = table
+        .get_mut("agents")
+        .and_then(Value::as_table_mut)
+        .and_then(|a| a.get_mut("policy"))
+        .and_then(Value::as_table_mut)
+        .and_then(|p| p.get_mut("rules"))
+    else {
+        return Ok(());
+    };
+    let mut combined = Vec::with_capacity(file_deny_rules.len() + overlay_arr.len());
+    for rule in file_deny_rules {
+        combined.push(Value::try_from(rule).map_err(|e| e.to_string())?);
+    }
+    combined.append(overlay_arr);
+    *overlay_arr = combined;
+    Ok(())
 }
 
 /// Whether every setting in `table` names an option. Checked on its own: comparing with the
@@ -840,6 +927,177 @@ fn wireguard_config_to_table(cfg: &crate::WireGuardConfig) -> toml_edit::Table {
             arr.push(ip.trim());
         }
         t["allowed_ips"] = toml_edit::value(arr);
+    }
+    t
+}
+
+/// Atomically saves `[agents.policy]` into `settings.toml` beside `config`, enforcing `config.toml`
+/// non-relaxation (`default` floor and immutable `deny` rules), acquiring `.settings.toml.lock`,
+/// and writing with `0o600` + `O_NOFOLLOW` via [`crate::replace_file_private`].
+///
+/// Never hold `.settings.toml.lock` while acquiring `thurm-ffi`'s `MANAGER` lock.
+pub fn save_agent_policy(config: &Path, policy: &AgentPolicyConfig) -> Result<(), String> {
+    policy.validate()?;
+    let _lock = lock_beside(config)?;
+    let file = path_beside(config);
+    let base = read(config).map_err(|e| format!("{}: {e}", config.display()))?;
+    let base_cfg = Config::parse(&base)?;
+    let file_policy = &base_cfg.agents.policy;
+
+    if policy.default < file_policy.default {
+        return Err(format!(
+            "cannot relax config.toml policy default ({}) to {}",
+            file_policy.default.as_str(),
+            policy.default.as_str()
+        ));
+    }
+
+    let file_deny_rules: Vec<AgentPolicyRule> = file_policy
+        .rules
+        .iter()
+        .filter(|r| r.action == PolicyAction::Deny)
+        .cloned()
+        .collect();
+
+    // If the caller supplied `file_deny_rules` as the leading prefix of `policy.rules`, strip
+    // them so `settings.toml` stores only the editable overlay rules (`merge` always prepends
+    // `file_deny_rules` on load).
+    let overlay_rules: &[AgentPolicyRule] = if !file_deny_rules.is_empty()
+        && policy.rules.len() >= file_deny_rules.len()
+        && policy.rules[..file_deny_rules.len()] == file_deny_rules[..]
+    {
+        &policy.rules[file_deny_rules.len()..]
+    } else {
+        &policy.rules
+    };
+
+    if file_deny_rules.len() + overlay_rules.len() > MAX_POLICY_RULES {
+        return Err(format!(
+            "agents.policy.rules has {} effective entries including config.toml deny floor (at most {MAX_POLICY_RULES})",
+            file_deny_rules.len() + overlay_rules.len()
+        ));
+    }
+
+    let text = read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    let mut doc: DocumentMut = text.parse().map_err(|e: toml_edit::TomlError| {
+        crate::edit::format_toml_error(&text, e.message(), e.span())
+    })?;
+    let mut lead = String::new();
+    if doc.is_empty() {
+        lead = if text.trim().is_empty() {
+            HEADER
+        } else {
+            text.trim_end()
+        }
+        .to_owned();
+        doc = DocumentMut::new();
+    }
+
+    let policy_table = agent_policy_to_table(
+        policy.default,
+        policy.audit_enabled,
+        policy.audit_max_entries,
+        overlay_rules,
+    );
+    let agents_table = doc
+        .entry("agents")
+        .or_insert_with(|| {
+            let mut tbl = toml_edit::Table::new();
+            tbl.set_implicit(true);
+            Item::Table(tbl)
+        })
+        .as_table_like_mut()
+        .ok_or_else(|| "[agents] is not a table".to_owned())?;
+    agents_table.insert("policy", Item::Table(policy_table));
+
+    let out = match lead.trim_end() {
+        "" => doc.to_string(),
+        lead => format!("{lead}\n\n{doc}"),
+    };
+
+    let merged = merge(&base, &out)?;
+    if merged.rejected.iter().any(|k| {
+        k == "*" || k == "agents" || k == "agents.policy" || k.starts_with("agents.policy.")
+    }) {
+        let msg = merged
+            .warnings
+            .into_iter()
+            .find(|w| w.contains("agents.policy") || w.contains("settings.toml"))
+            .unwrap_or_else(|| "agents.policy could not be saved".to_owned());
+        return Err(msg);
+    }
+    Config::parse_with_warnings(&merged.text)?;
+
+    if let Some(dir) = file.parent() {
+        std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    }
+    replace_file_private(&file, out.as_bytes()).map_err(|e| format!("{}: {e}", file.display()))
+}
+
+fn agent_policy_to_table(
+    default: PolicyDefault,
+    audit_enabled: bool,
+    audit_max_entries: usize,
+    rules: &[AgentPolicyRule],
+) -> toml_edit::Table {
+    let mut t = toml_edit::Table::new();
+    t["default"] = toml_edit::value(default.as_str());
+    t["audit_enabled"] = toml_edit::value(audit_enabled);
+    t["audit_max_entries"] = toml_edit::value(audit_max_entries as i64);
+    if rules.is_empty() {
+        t["rules"] = toml_edit::value(toml_edit::Array::new());
+    } else {
+        let mut aot = toml_edit::ArrayOfTables::new();
+        for rule in rules {
+            let mut rt = toml_edit::Table::new();
+            if !rule.name.is_empty() {
+                rt["name"] = toml_edit::value(&rule.name);
+            }
+            rt["action"] = toml_edit::value(rule.action.as_str());
+            if !rule.agents.is_empty() {
+                let mut arr = toml_edit::Array::new();
+                for a in &rule.agents {
+                    arr.push(a.as_str());
+                }
+                rt["agents"] = toml_edit::value(arr);
+            }
+            if !rule.tools.is_empty() {
+                let mut arr = toml_edit::Array::new();
+                for tool in &rule.tools {
+                    arr.push(tool.as_str());
+                }
+                rt["tools"] = toml_edit::value(arr);
+            }
+            if let Some(v) = &rule.command_glob {
+                rt["command_glob"] = toml_edit::value(v.as_str());
+            }
+            if let Some(v) = &rule.command_regex {
+                rt["command_regex"] = toml_edit::value(v.as_str());
+            }
+            if let Some(v) = &rule.path_glob {
+                rt["path_glob"] = toml_edit::value(v.as_str());
+            }
+            if let Some(v) = &rule.workspace {
+                rt["workspace"] = toml_edit::value(v.as_str());
+            }
+            if let Some(v) = &rule.repo {
+                rt["repo"] = toml_edit::value(v.as_str());
+            }
+            if let Some(v) = rule.within_repo {
+                rt["within_repo"] = toml_edit::value(v);
+            }
+            if rule.allow_outside_repo {
+                rt["allow_outside_repo"] = toml_edit::value(true);
+            }
+            if rule.allow_shell_operators {
+                rt["allow_shell_operators"] = toml_edit::value(true);
+            }
+            if rule.allow_destructive {
+                rt["allow_destructive"] = toml_edit::value(true);
+            }
+            aot.push(rt);
+        }
+        t.insert("rules", Item::ArrayOfTables(aot));
     }
     t
 }

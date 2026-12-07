@@ -3,8 +3,9 @@
 use clap::{ArgGroup, Args, Subcommand, ValueEnum};
 use thurm_client::Client;
 use thurm_proto::{
-    sanitize_denial_reason, AgentReport, AgentStatus, CAP_AGENT_INTERRUPT, CAP_PENDING_PROMPT,
-    CAP_PERMISSION_ACTIONS, PaneId, PermissionAction, Request, Response,
+    AgentReport, AgentStatus, CAP_AGENT_INTERRUPT, CAP_AGENT_POLICY, CAP_PENDING_PROMPT,
+    CAP_PERMISSION_ACTIONS, PaneId, PermissionAction, PolicyAuditEntry, PolicyAuditQuery,
+    PolicyDecisionKind, Request, Response, sanitize_denial_reason,
 };
 
 #[derive(Subcommand)]
@@ -39,6 +40,40 @@ pub enum AgentCmd {
         #[arg(short, long)]
         pane: Option<PaneId>,
     },
+    /// Inspect or clear the `[agents.policy]` permission audit log.
+    Audit {
+        /// Filter entries to this pane ID.
+        #[arg(short, long)]
+        pane: Option<PaneId>,
+        /// Filter entries by policy decision.
+        #[arg(long, value_enum)]
+        action: Option<PolicyDecisionArg>,
+        /// Maximum number of entries to return (1..=1000).
+        #[arg(short = 'n', long, default_value_t = 50)]
+        limit: usize,
+        /// Clear all recorded policy audit entries.
+        #[arg(long, conflicts_with_all = ["pane", "action"])]
+        clear: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum PolicyDecisionArg {
+    Allow,
+    Deny,
+    Escalate,
+    Ask,
+}
+
+impl From<PolicyDecisionArg> for PolicyDecisionKind {
+    fn from(arg: PolicyDecisionArg) -> Self {
+        match arg {
+            PolicyDecisionArg::Allow => Self::Allow,
+            PolicyDecisionArg::Deny => Self::Deny,
+            PolicyDecisionArg::Escalate => Self::Escalate,
+            PolicyDecisionArg::Ask => Self::Ask,
+        }
+    }
 }
 
 #[derive(Args)]
@@ -125,6 +160,105 @@ fn action_label(action: &PermissionAction) -> &'static str {
         PermissionAction::Deny => "deny",
         PermissionAction::DenyWithReason { .. } => "deny_with_reason",
     }
+}
+
+fn decision_label(decision: PolicyDecisionKind) -> &'static str {
+    match decision {
+        PolicyDecisionKind::Allow => "allow",
+        PolicyDecisionKind::Deny => "deny",
+        PolicyDecisionKind::Escalate => "escalate",
+        PolicyDecisionKind::Ask => "ask",
+    }
+}
+
+fn sanitize_audit_text(s: &str) -> String {
+    s.chars()
+        .filter_map(|c| match c {
+            '\r' | '\n' | '\t' | '\u{0085}' | '\u{2028}' | '\u{2029}' => Some(' '),
+            c if c.is_control() => None,
+            c => Some(c),
+        })
+        .collect()
+}
+
+fn format_utc_ms(timestamp_ms: u64) -> String {
+    if timestamp_ms == 0 {
+        return "-".to_owned();
+    }
+    let total_secs = timestamp_ms / 1000;
+    let secs_of_day = (total_secs % 86_400) as u32;
+    let days = (total_secs / 86_400) as i64;
+    // Howard Hinnant's civil-from-days algorithm (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+    format!("{year:04}-{m:02}-{d:02} {hour:02}:{minute:02}:{second:02}Z")
+}
+
+fn format_audit_table(entries: &[PolicyAuditEntry]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "{:<5} {:<20} {:<5} {:<10} {:<10} {:<10} {:<18} {:<16} REQUEST",
+        "ID", "TIME", "PANE", "ACTION", "AGENT", "TOOL", "RULE", "OVERRIDE"
+    );
+    for e in entries {
+        let action = if e.escalated && e.decision != PolicyDecisionKind::Escalate {
+            format!("{}!", decision_label(e.decision))
+        } else {
+            decision_label(e.decision).to_owned()
+        };
+        let agent = sanitize_audit_text(&e.agent);
+        let tool = e
+            .tool
+            .as_deref()
+            .map(sanitize_audit_text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".to_owned());
+        let rule = e
+            .rule_name
+            .as_deref()
+            .map(sanitize_audit_text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".to_owned());
+        let override_note = e
+            .safety_override
+            .as_deref()
+            .map(sanitize_audit_text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".to_owned());
+        let req = e
+            .verbatim_request
+            .as_deref()
+            .map(sanitize_audit_text)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "-".to_owned());
+        let _ = writeln!(
+            out,
+            "{:<5} {:<20} {:<5} {:<10} {:<10} {:<10} {:<18} {:<16} {}",
+            e.id,
+            format_utc_ms(e.timestamp_ms),
+            e.pane,
+            action,
+            agent,
+            tool,
+            rule,
+            override_note,
+            req
+        );
+    }
+    out
 }
 
 pub fn run(c: &Client, action: AgentCmd, json: bool) -> crate::R {
@@ -268,6 +402,50 @@ pub fn run(c: &Client, action: AgentCmd, json: bool) -> crate::R {
                         println!("{}", serde_json::json!({ "ok": true, "pane": pane }));
                     } else {
                         println!("Interrupted working agent in pane {pane}.");
+                    }
+                    return Ok(std::process::ExitCode::SUCCESS);
+                }
+                other => return Err(format!("unexpected agent response: {other:?}").into()),
+            }
+        }
+        AgentCmd::Audit {
+            pane,
+            action,
+            limit,
+            clear,
+        } => {
+            if !c.has_capability(CAP_AGENT_POLICY) {
+                return Err(
+                    "this daemon does not support agent policy auditing (`agent-policy`); restart or upgrade `thurmd`"
+                        .into(),
+                );
+            }
+            if clear {
+                match c.request(Request::ClearPolicyAudit)? {
+                    Response::Ok => {
+                        if json {
+                            println!("{}", serde_json::json!({ "cleared": true }));
+                        } else {
+                            println!("Cleared agent policy audit log.");
+                        }
+                        return Ok(std::process::ExitCode::SUCCESS);
+                    }
+                    other => return Err(format!("unexpected agent response: {other:?}").into()),
+                }
+            }
+            let query = PolicyAuditQuery {
+                pane,
+                decision: action.map(Into::into),
+                limit: Some(limit.clamp(1, 1000) as u32),
+            };
+            match c.request(Request::GetPolicyAudit(query))? {
+                Response::PolicyAudit(entries) => {
+                    if json {
+                        println!("{}", serde_json::to_string(&entries)?);
+                    } else if entries.is_empty() {
+                        println!("No policy audit entries.");
+                    } else {
+                        print!("{}", format_audit_table(&entries));
                     }
                     return Ok(std::process::ExitCode::SUCCESS);
                 }
@@ -824,5 +1002,211 @@ mod tests {
         );
         drop(modern);
         modern_srv.join().unwrap();
+    }
+
+    #[test]
+    fn audit_cli_parsing_and_conflicts() {
+        assert!(crate::Cli::try_parse_from(["thurm", "agent", "audit"]).is_ok());
+
+        let cli = crate::Cli::try_parse_from([
+            "thurm", "--json", "agent", "audit", "--pane", "7", "--action", "deny", "-n", "10",
+        ])
+        .unwrap();
+        assert!(cli.json);
+        assert!(matches!(
+            cli.cmd,
+            crate::Cmd::Agent {
+                action: AgentCmd::Audit {
+                    pane: Some(7),
+                    action: Some(PolicyDecisionArg::Deny),
+                    limit: 10,
+                    clear: false,
+                }
+            }
+        ));
+
+        let clear_cli =
+            crate::Cli::try_parse_from(["thurm", "agent", "audit", "--clear", "--json"]).unwrap();
+        assert!(clear_cli.json);
+        assert!(matches!(
+            clear_cli.cmd,
+            crate::Cmd::Agent {
+                action: AgentCmd::Audit {
+                    pane: None,
+                    action: None,
+                    limit: 50,
+                    clear: true,
+                }
+            }
+        ));
+
+        // --clear conflicts with --pane and --action
+        assert!(
+            crate::Cli::try_parse_from(["thurm", "agent", "audit", "--clear", "--pane", "7"])
+                .is_err()
+        );
+        assert!(
+            crate::Cli::try_parse_from(["thurm", "agent", "audit", "--clear", "--action", "allow"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn audit_capability_check_query_clamping_clear_and_sanitization() {
+        // Legacy daemon without CAP_AGENT_POLICY refuses listing and --clear cleanly without wire traffic.
+        let (legacy, legacy_log, legacy_srv) = mock_client(
+            vec![
+                thurm_proto::CAP_ACTIVE_SIZE.to_owned(),
+                thurm_proto::CAP_PENDING_PROMPT.to_owned(),
+            ],
+            |_| Ok(Response::Ok),
+        );
+        let err_list = run(
+            &legacy,
+            AgentCmd::Audit {
+                pane: None,
+                action: None,
+                limit: 50,
+                clear: false,
+            },
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_list.contains("agent-policy"), "{err_list}");
+
+        let err_clear = run(
+            &legacy,
+            AgentCmd::Audit {
+                pane: None,
+                action: None,
+                limit: 50,
+                clear: true,
+            },
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err_clear.contains("agent-policy"), "{err_clear}");
+        assert!(legacy_log.lock().unwrap().is_empty());
+        drop(legacy);
+        legacy_srv.join().unwrap();
+
+        // Modern daemon with CAP_AGENT_POLICY handles query clamping, filters, and --clear.
+        let caps: Vec<String> = thurm_proto::CAPABILITIES
+            .iter()
+            .copied()
+            .map(str::to_owned)
+            .collect();
+        let (modern, modern_log, modern_srv) = mock_client(caps, |req| match req {
+            Request::GetPolicyAudit(_) => Ok(Response::PolicyAudit(vec![PolicyAuditEntry {
+                id: 1,
+                timestamp_ms: 1_700_000_000_000,
+                pane: 7,
+                agent: "claude".into(),
+                workspace: Some("core".into()),
+                repo_root: Some("/tmp/repo".into()),
+                tool: Some("Bash".into()),
+                verbatim_request: Some("Bash: git status".into()),
+                decision: PolicyDecisionKind::Allow,
+                rule_name: Some("allow-git-status".into()),
+                safety_override: None,
+                escalated: false,
+            }])),
+            Request::ClearPolicyAudit => Ok(Response::Ok),
+            other => Err(format!("unexpected {other:?}")),
+        });
+
+        assert_eq!(
+            run(
+                &modern,
+                AgentCmd::Audit {
+                    pane: Some(7),
+                    action: Some(PolicyDecisionArg::Escalate),
+                    limit: 5000,
+                    clear: false,
+                },
+                true,
+            )
+            .unwrap(),
+            std::process::ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run(
+                &modern,
+                AgentCmd::Audit {
+                    pane: None,
+                    action: None,
+                    limit: 0,
+                    clear: false,
+                },
+                false,
+            )
+            .unwrap(),
+            std::process::ExitCode::SUCCESS
+        );
+        assert_eq!(
+            run(
+                &modern,
+                AgentCmd::Audit {
+                    pane: None,
+                    action: None,
+                    limit: 50,
+                    clear: true,
+                },
+                true,
+            )
+            .unwrap(),
+            std::process::ExitCode::SUCCESS
+        );
+
+        assert_eq!(
+            *modern_log.lock().unwrap(),
+            vec![
+                serde_json::json!({
+                    "GetPolicyAudit": {
+                        "pane": 7,
+                        "decision": "escalate",
+                        "limit": 1000
+                    }
+                }),
+                serde_json::json!({
+                    "GetPolicyAudit": {
+                        "pane": null,
+                        "decision": null,
+                        "limit": 1
+                    }
+                }),
+                serde_json::json!("ClearPolicyAudit"),
+            ]
+        );
+        drop(modern);
+        modern_srv.join().unwrap();
+
+        // Table output strips all C0/C1/DEL control characters and normalizes newlines/tabs.
+        let dirty = vec![PolicyAuditEntry {
+            id: 42,
+            timestamp_ms: 1_700_000_000_000,
+            pane: 9,
+            agent: "claude\x1b[31m".into(),
+            workspace: Some("ws\x07".into()),
+            repo_root: None,
+            tool: Some("Bash\x00".into()),
+            verbatim_request: Some("Bash:\x1b]0;pwn\x07\r\nrm\t-rf\u{009b}31m /".into()),
+            decision: PolicyDecisionKind::Deny,
+            rule_name: Some("deny-rm\x7f".into()),
+            safety_override: Some("destructive\u{0085}guard".into()),
+            escalated: true,
+        }];
+        let table = format_audit_table(&dirty);
+        assert!(table.contains("42"), "{table}");
+        assert!(table.contains("2023-11-14 22:13:20Z"), "{table}");
+        assert!(table.contains("deny!"), "{table}");
+        assert!(table.contains("Bash:]0;pwn  rm -rf31m /"), "{table}");
+        assert!(table.contains("destructive guard"), "{table}");
+        assert!(
+            table.lines().skip(1).all(|line| !line.chars().any(char::is_control)),
+            "control characters leaked into table: {table:?}"
+        );
     }
 }

@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::agents::AgentDef;
 use crate::notifications::NoticeState;
+use crate::policy::AgentPolicyConfig;
 use crate::programs::ProgramDef;
 use crate::resume::{ResumeProgramsMode, ResumeRule};
 
@@ -699,6 +700,9 @@ pub struct AgentsConfig {
     /// Add Thurm's status hooks to an agent's settings when it is launched without them
     /// (`thurm hooks install` does the same by hand).
     pub install_hooks: bool,
+    /// Declarative permission policy for coding agents (`[agents.policy]`).
+    #[serde(default)]
+    pub policy: AgentPolicyConfig,
 }
 
 impl Default for AgentsConfig {
@@ -711,6 +715,7 @@ impl Default for AgentsConfig {
             define: Vec::new(),
             presets: Vec::new(),
             install_hooks: true,
+            policy: AgentPolicyConfig::default(),
         }
     }
 }

@@ -1460,3 +1460,413 @@ fn agents_default_view_defaults_validates_and_roundtrips() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn sample_rule(name: &str, action: PolicyAction, tool: &str) -> AgentPolicyRule {
+    AgentPolicyRule {
+        name: name.to_owned(),
+        action,
+        agents: Vec::new(),
+        tools: vec![tool.to_owned()],
+        command_glob: None,
+        command_regex: None,
+        path_glob: None,
+        workspace: None,
+        repo: None,
+        within_repo: None,
+        allow_outside_repo: false,
+        allow_shell_operators: false,
+        allow_destructive: false,
+    }
+}
+
+#[test]
+fn agent_policy_defaults_validation_and_bounds() {
+    let def = AgentPolicyConfig::default();
+    assert_eq!(def.default, PolicyDefault::Ask);
+    assert!(def.audit_enabled);
+    assert_eq!(def.audit_max_entries, DEFAULT_POLICY_AUDIT_ENTRIES);
+    assert!(def.rules.is_empty());
+    assert!(def.validate().is_ok());
+    assert_eq!(Config::default().agents.policy, def);
+
+    // Reject global `default = "allow"`.
+    assert!(Config::parse("[agents.policy]\ndefault = \"allow\"\n").is_err());
+
+    // Reject unknown fields (`deny_unknown_fields`).
+    assert!(Config::parse("[agents.policy]\nbogus = true\n").is_err());
+    assert!(
+        Config::parse(
+            "[[agents.policy.rules]]\nactions = \"allow\"\ntools = [\"Read\"]\n"
+        )
+        .is_err()
+    );
+
+    // `audit_max_entries` bounds: 10..=10_000.
+    assert!(Config::parse("[agents.policy]\naudit_max_entries = 0\n").is_err());
+    assert!(Config::parse("[agents.policy]\naudit_max_entries = 9\n").is_err());
+    assert!(Config::parse("[agents.policy]\naudit_max_entries = 10001\n").is_err());
+    assert!(Config::parse("[agents.policy]\naudit_max_entries = 10\n").is_ok());
+    assert!(Config::parse("[agents.policy]\naudit_max_entries = 10000\n").is_ok());
+
+    // Rule count cap: <= 256.
+    let mut cfg_max = AgentPolicyConfig::default();
+    for i in 0..MAX_POLICY_RULES {
+        cfg_max
+            .rules
+            .push(sample_rule(&format!("r-{i}"), PolicyAction::Allow, "Read"));
+    }
+    assert!(cfg_max.validate().is_ok());
+    cfg_max
+        .rules
+        .push(sample_rule("r-overflow", PolicyAction::Allow, "Read"));
+    assert!(cfg_max.validate().is_err());
+
+    // Selectorless rule forbidden.
+    let selectorless = AgentPolicyConfig {
+        rules: vec![AgentPolicyRule {
+            name: "catch-all".into(),
+            action: PolicyAction::Allow,
+            agents: vec![],
+            tools: vec![],
+            command_glob: None,
+            command_regex: None,
+            path_glob: None,
+            workspace: None,
+            repo: None,
+            within_repo: None,
+            allow_outside_repo: false,
+            allow_shell_operators: false,
+            allow_destructive: false,
+        }],
+        ..Default::default()
+    };
+    assert!(selectorless.validate().is_err());
+
+    // Contradictory `within_repo = true` + `allow_outside_repo = true` rejected.
+    let mut contradictory = sample_rule("bad", PolicyAction::Allow, "Write");
+    contradictory.within_repo = Some(true);
+    contradictory.allow_outside_repo = true;
+    assert!(
+        AgentPolicyConfig {
+            rules: vec![contradictory],
+            ..Default::default()
+        }
+        .validate()
+        .is_err()
+    );
+
+    // Length caps and control character checks.
+    let mut long_name = sample_rule("ok", PolicyAction::Allow, "Read");
+    long_name.name = "x".repeat(MAX_POLICY_NAME_LEN + 1);
+    assert!(long_name.validate(0).is_err());
+
+    let mut ctrl_name = sample_rule("bad\nname", PolicyAction::Allow, "Read");
+    assert!(ctrl_name.validate(0).is_err());
+    ctrl_name.name = "bad\0name".into();
+    assert!(ctrl_name.validate(0).is_err());
+
+    let mut long_tool = sample_rule("ok", PolicyAction::Allow, "Read");
+    long_tool.tools = vec!["x".repeat(MAX_POLICY_NAME_LEN + 1)];
+    assert!(long_tool.validate(0).is_err());
+
+    let mut ctrl_agent = sample_rule("ok", PolicyAction::Allow, "Read");
+    ctrl_agent.agents = vec!["claude\ncode".into()];
+    assert!(ctrl_agent.validate(0).is_err());
+
+    let mut empty_tool = sample_rule("ok", PolicyAction::Allow, "Read");
+    empty_tool.tools = vec![String::new()];
+    assert!(empty_tool.validate(0).is_err());
+
+    let mut long_glob = sample_rule("ok", PolicyAction::Allow, "Bash");
+    long_glob.command_glob = Some("a".repeat(MAX_POLICY_PATTERN_LEN + 1));
+    assert!(long_glob.validate(0).is_err());
+
+    let mut nul_regex = sample_rule("ok", PolicyAction::Allow, "Bash");
+    nul_regex.command_regex = Some("foo\0bar".into());
+    assert!(nul_regex.validate(0).is_err());
+
+    // ReDoS / size-limit regex rejection.
+    let mut huge_regex = sample_rule("redos", PolicyAction::Allow, "Bash");
+    huge_regex.command_regex = Some("(a|b){100}{100}".into());
+    assert!(huge_regex.validate(0).is_err());
+
+    let mut huge_class = sample_rule("redos2", PolicyAction::Allow, "Bash");
+    huge_class.command_regex = Some("[a-z]{5000}".into());
+    assert!(huge_class.validate(0).is_err());
+
+    // Invalid globs rejected.
+    for bad_glob in ["[unclosed", "[]", "{a,b", "a}b", "trailing\\"] {
+        let mut r = sample_rule("bad-glob", PolicyAction::Allow, "Bash");
+        r.command_glob = Some(bad_glob.into());
+        assert!(r.validate(0).is_err(), "expected error for {bad_glob:?}");
+    }
+}
+
+#[test]
+fn policy_glob_compiler_semantics() {
+    let cmd = compile_glob_regex("cargo {test,check}*").unwrap();
+    assert!(cmd.is_match("cargo test"));
+    assert!(cmd.is_match("cargo check --workspace"));
+    assert!(cmd.is_match("cargo test src/lib.rs"));
+    assert!(!cmd.is_match("cargo build"));
+
+    let path = compile_path_glob_regex("src/**/*.rs").unwrap();
+    assert!(path.is_match("src/lib.rs"));
+    assert!(path.is_match("src/a/b/c.rs"));
+    assert!(!path.is_match("tests/lib.rs"));
+
+    let single_seg = compile_path_glob_regex("src/*.rs").unwrap();
+    assert!(single_seg.is_match("src/lib.rs"));
+    assert!(!single_seg.is_match("src/sub/lib.rs"));
+
+    let literal_braces = compile_glob_regex("echo {}").unwrap();
+    assert!(literal_braces.is_match("echo {}"));
+    assert!(!literal_braces.is_match("echo x"));
+
+    let char_class = compile_path_glob_regex("file[!0-9].txt").unwrap();
+    assert!(char_class.is_match("filea.txt"));
+    assert!(!char_class.is_match("file5.txt"));
+    assert!(!char_class.is_match("file/.txt"));
+}
+
+#[test]
+fn agent_policy_overlay_enforces_config_toml_floor_and_preserves_on_error() {
+    let dir = std::env::temp_dir().join(format!("thurm-policy-floor-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    let overlay_path = overlay::path_beside(&cfg_path);
+
+    let base_toml = r#"
+[agents.policy]
+default = "escalate"
+audit_max_entries = 500
+
+[[agents.policy.rules]]
+name = "deny-rm"
+action = "deny"
+tools = ["Bash"]
+command_glob = "rm *"
+
+[[agents.policy.rules]]
+name = "file-allow-read"
+action = "allow"
+tools = ["Read"]
+"#;
+    std::fs::write(&cfg_path, base_toml).unwrap();
+
+    // 1. Overlay attempting to relax `default` to "ask" and erase rules via `rules = []`
+    //    must keep `default = escalate` (with warning) and retain `deny-rm`.
+    std::fs::write(
+        &overlay_path,
+        "[agents.policy]\ndefault = \"ask\"\naudit_enabled = false\nrules = []\n",
+    )
+    .unwrap();
+    let (loaded, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert_eq!(loaded.agents.policy.default, PolicyDefault::Escalate);
+    assert!(!loaded.agents.policy.audit_enabled);
+    assert_eq!(loaded.agents.policy.rules.len(), 1);
+    assert_eq!(loaded.agents.policy.rules[0].name, "deny-rm");
+    assert!(
+        warnings.iter().any(|w| w.contains("agents.policy.default")),
+        "{warnings:?}"
+    );
+
+    // 2. Overlay can tighten `default` to "deny" and add its own rules AFTER `deny-rm`.
+    std::fs::write(
+        &overlay_path,
+        r#"
+[agents.policy]
+default = "deny"
+
+[[agents.policy.rules]]
+name = "overlay-allow-test"
+action = "allow"
+tools = ["Bash"]
+command_glob = "cargo test*"
+"#,
+    )
+    .unwrap();
+    let (tight, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(tight.agents.policy.default, PolicyDefault::Deny);
+    assert_eq!(tight.agents.policy.rules.len(), 2);
+    assert_eq!(tight.agents.policy.rules[0].name, "deny-rm");
+    assert_eq!(tight.agents.policy.rules[1].name, "overlay-allow-test");
+
+    // 3. Invalid overlay (`default = "allow"` or bad regex or malformed TOML) preserves
+    //    config.toml's `[agents.policy]` floor & rules and emits warnings.
+    for bad_overlay in [
+        "[agents.policy]\ndefault = \"allow\"\n",
+        "[[agents.policy.rules]]\naction = \"allow\"\ncommand_regex = \"[unclosed\"\n",
+        "[agents.policy\ndefault = \"ask\"\n",
+    ] {
+        std::fs::write(&overlay_path, bad_overlay).unwrap();
+        let (safe, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+        assert_eq!(safe.agents.policy.default, PolicyDefault::Escalate);
+        assert_eq!(safe.agents.policy.rules.len(), 2);
+        assert_eq!(safe.agents.policy.rules[0].name, "deny-rm");
+        assert_eq!(safe.agents.policy.rules[1].name, "file-allow-read");
+        assert!(!warnings.is_empty(), "expected warning for:\n{bad_overlay}");
+    }
+
+    // 4. `settings::set_at` refuses relaxing `default` below `config.toml` floor and rejects
+    //    invalid `audit_max_entries` or `rules`.
+    let _ = std::fs::remove_file(&overlay_path);
+    assert!(
+        settings::set_at(
+            &cfg_path,
+            "agents.policy.default",
+            &serde_json::json!("ask")
+        )
+        .is_err()
+    );
+    assert!(
+        settings::set_at(
+            &cfg_path,
+            "agents.policy.audit_max_entries",
+            &serde_json::json!(5)
+        )
+        .is_err()
+    );
+    assert!(
+        settings::set_at(&cfg_path, "agents.policy.rules", &serde_json::json!([])).is_err()
+    );
+    settings::set_at(
+        &cfg_path,
+        "agents.policy.default",
+        &serde_json::json!("deny"),
+    )
+    .unwrap();
+    let (after_set, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(after_set.agents.policy.default, PolicyDefault::Deny);
+
+    let view = settings::view_at(&cfg_path);
+    let item = view["settings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["key"] == "agents.policy.default")
+        .unwrap();
+    assert_eq!(item["source"], "overlay");
+    assert_eq!(item["value"], "deny");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn save_agent_policy_enforces_private_permissions_symlinks_and_floor() {
+    let dir = std::env::temp_dir().join(format!("thurm-policy-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    let overlay_path = overlay::path_beside(&cfg_path);
+
+    std::fs::write(
+        &cfg_path,
+        r#"
+[agents.policy]
+default = "escalate"
+
+[[agents.policy.rules]]
+name = "deny-sudo"
+action = "deny"
+tools = ["Bash"]
+command_glob = "sudo *"
+"#,
+    )
+    .unwrap();
+
+    // Relaxing default fails.
+    let relax = AgentPolicyConfig {
+        default: PolicyDefault::Ask,
+        ..Default::default()
+    };
+    assert!(save_agent_policy(&cfg_path, &relax).is_err());
+    assert!(!overlay_path.exists());
+
+    // Valid save succeeds with 0o600 permissions and preserves `deny-sudo` floor ahead of overlay rule.
+    let valid = AgentPolicyConfig {
+        default: PolicyDefault::Escalate,
+        audit_enabled: true,
+        audit_max_entries: 250,
+        rules: vec![sample_rule("allow-read", PolicyAction::Allow, "Read")],
+    };
+    save_agent_policy(&cfg_path, &valid).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&overlay_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    let (loaded, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(loaded.agents.policy.audit_max_entries, 250);
+    assert_eq!(loaded.agents.policy.rules.len(), 2);
+    assert_eq!(loaded.agents.policy.rules[0].name, "deny-sudo");
+    assert_eq!(loaded.agents.policy.rules[1].name, "allow-read");
+
+    // Passing `deny-sudo` at the front of `rules` does not duplicate it on disk or load.
+    let with_prefix = AgentPolicyConfig {
+        default: PolicyDefault::Deny,
+        audit_enabled: true,
+        audit_max_entries: 250,
+        rules: loaded.agents.policy.rules.clone(),
+    };
+    save_agent_policy(&cfg_path, &with_prefix).unwrap();
+    let (reloaded, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(reloaded.agents.policy.default, PolicyDefault::Deny);
+    assert_eq!(reloaded.agents.policy.rules.len(), 2);
+
+    // Symlinked `settings.toml` is rejected by `replace_file_private` (`O_NOFOLLOW`).
+    #[cfg(unix)]
+    {
+        let target = dir.join("elsewhere.toml");
+        std::fs::write(&target, "").unwrap();
+        std::fs::remove_file(&overlay_path).unwrap();
+        std::os::unix::fs::symlink(&target, &overlay_path).unwrap();
+        assert!(save_agent_policy(&cfg_path, &valid).is_err());
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn overlay_without_rules_preserves_file_allow_before_deny_order() {
+    let dir = std::env::temp_dir().join(format!("thurm-policy-allow-before-deny-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let cfg_path = dir.join("config.toml");
+    let overlay_path = overlay::path_beside(&cfg_path);
+
+    std::fs::write(
+        &cfg_path,
+        r#"
+[[agents.policy.rules]]
+name = "allow-read"
+action = "allow"
+tools = ["Read"]
+
+[[agents.policy.rules]]
+name = "deny-rm"
+action = "deny"
+tools = ["Bash"]
+command_glob = "rm *"
+"#,
+    )
+    .unwrap();
+    std::fs::write(&overlay_path, "[agents.policy]\naudit_enabled = false\n").unwrap();
+
+    let (loaded, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(!loaded.agents.policy.audit_enabled);
+    assert_eq!(loaded.agents.policy.rules.len(), 2);
+    assert_eq!(loaded.agents.policy.rules[0].name, "allow-read");
+    assert_eq!(loaded.agents.policy.rules[1].name, "deny-rm");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
