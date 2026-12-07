@@ -793,4 +793,64 @@ final class PluginWidgetsTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         XCTAssertGreaterThan(host.fittingSize.height, 0)
     }
+
+    func testBadgeStripFitWithinSupportsLegibleTruncationAndHeaderBorderlessStyle() {
+        let chrome = SessionManager.shared.config.chrome
+        let headerStrip = PluginBadgeStripView(
+            pillHeight: 22,
+            fontSize: 11,
+            maxPillWidth: 112,
+            spacing: 4,
+            style: .header
+        )
+        let badges = [
+            PluginBadgeInfo(
+                plugin: "plugin:workspace-pulse",
+                id: "git-dirty",
+                pane: 1,
+                text: "main (+2)",
+                icon: "git-branch",
+                tone: .accent,
+                tooltip: nil,
+                target: .both,
+                order: 10,
+                updatedSeq: 1
+            ),
+            PluginBadgeInfo(
+                plugin: "plugin:workspace-pulse",
+                id: "ahead",
+                pane: 1,
+                text: "2 ahead",
+                icon: nil,
+                tone: .neutral,
+                tooltip: nil,
+                target: .header,
+                order: 20,
+                updatedSeq: 1
+            ),
+        ]
+        headerStrip.update(badges: badges, chrome: chrome)
+        XCTAssertEqual(headerStrip.pillViewsForTesting.count, 2)
+        for pill in headerStrip.pillViewsForTesting {
+            XCTAssertEqual(pill.borderWidthForTesting, 0, accuracy: 0.01)
+            XCTAssertEqual(pill.cornerRadiusForTesting, 5, accuracy: 0.01)
+        }
+
+        // Moderate width keeps first pill cleanly truncated above minTruncatedWidth and hides second.
+        let fitted = headerStrip.fitWithin(maxWidth: 64, minTruncatedWidth: 56)
+        XCTAssertGreaterThan(fitted.width, 0)
+        XCTAssertLessThanOrEqual(fitted.width, 64)
+        XCTAssertEqual(headerStrip.visibleBadgeTexts, ["main (+2)"])
+
+        // Too narrow for minTruncatedWidth hides all pills rather than squeezing into "ma...".
+        let collapsed = headerStrip.fitWithin(maxWidth: 40, minTruncatedWidth: 56)
+        XCTAssertEqual(collapsed, .zero)
+        XCTAssertTrue(headerStrip.visibleBadgeTexts.isEmpty)
+
+        // Sidebar/pill style retains 0.5pt border and capsule corner radius.
+        let sidebarStrip = PluginBadgeStripView(pillHeight: 15, fontSize: 9.5, maxPillWidth: 80, spacing: 3)
+        sidebarStrip.update(badges: [badges[0]], chrome: chrome)
+        XCTAssertEqual(sidebarStrip.pillViewsForTesting[0].borderWidthForTesting, 0.5, accuracy: 0.01)
+        XCTAssertEqual(sidebarStrip.pillViewsForTesting[0].cornerRadiusForTesting, 7.5, accuracy: 0.01)
+    }
 }

@@ -400,7 +400,7 @@ private struct DiffRenderAppearance: Equatable {
                 p3: themeColorsAreDisplayP3
             ),
             fontSize: sm.effectiveFontSize,
-            fontSpec: DiffFontSpec.current(config: sm.config)
+            fontSpec: DiffFontSpec.current(config: sm.config, fontSize: sm.effectiveFontSize)
         )
     }
 

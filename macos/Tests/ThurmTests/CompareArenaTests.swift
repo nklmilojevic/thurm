@@ -600,6 +600,7 @@ final class CompareArenaTests: XCTestCase {
 
         func makeColumnScrollView() throws -> (NSWindow, DiffScrollView) {
             let sv = DiffScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 500))
+            sv.alwaysShowHorizontalScroller = true
             sv.diffContentView.configure(
                 document: doc,
                 filePath: "Sources/BigArena.swift",
@@ -623,6 +624,8 @@ final class CompareArenaTests: XCTestCase {
             win.contentView = sv
             sv.frame = NSRect(x: 0, y: 0, width: 400, height: 500)
             sv.layoutSubtreeIfNeeded()
+            XCTAssertTrue(sv.hasHorizontalScroller)
+            XCTAssertFalse(sv.autohidesScrollers)
             let vis = sv.diffContentView.visibleRect
             let rep = try XCTUnwrap(sv.diffContentView.bitmapImageRepForCachingDisplay(in: vis))
             sv.diffContentView.cacheDisplay(in: vis, to: rep)

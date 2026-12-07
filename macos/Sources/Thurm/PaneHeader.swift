@@ -34,7 +34,13 @@ final class PaneHeader: NSView {
     private let copyBadgeLabel = NSTextField(labelWithString: "")
     private let todoButton = HeaderBadgeButton(labelCompressionResistance: .defaultLow + 2)
     private let diffButton = HeaderBadgeButton(labelCompressionResistance: .defaultLow)
-    private let pluginBadgeStack = PluginBadgeStripView(pillHeight: 19, fontSize: 10.5, maxPillWidth: 112, spacing: 4)
+    private let pluginBadgeStack = PluginBadgeStripView(
+        pillHeight: HeaderBadgeButton.backdropHeight,
+        fontSize: HeaderBadgeButton.labelFontSize,
+        maxPillWidth: 112,
+        spacing: 4,
+        style: .header
+    )
     private let badgeStack = NSStackView()
     var widgetStore: PluginWidgetStore = Extensions.shared.widgets
     private let buttons = NSStackView()
@@ -45,9 +51,12 @@ final class PaneHeader: NSView {
     private var minimizeButton: NSButton?
     private var focused = false
     private var hasDiffStats = false
+    private var hasPluginBadges = false
     private var iconKind: PaneIcon?
     private lazy var iconLeading = icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.leading)
+    private lazy var pluginBadgeMaxWidth = pluginBadgeStack.widthAnchor.constraint(lessThanOrEqualToConstant: 400)
     static let minDiffBadgeHeaderWidth: CGFloat = 320
+    static let minPluginBadgeWidth: CGFloat = 56
 
     struct ProgramBackground: Equatable {
         let rgb: UInt32
@@ -64,7 +73,12 @@ final class PaneHeader: NSView {
     /// Where the icon starts: past the titlebar's controls when they overlap the header.
     var leadingInset: CGFloat {
         get { iconLeading.constant }
-        set { if iconLeading.constant != newValue { iconLeading.constant = newValue } }
+        set {
+            if iconLeading.constant != newValue {
+                iconLeading.constant = newValue
+                needsLayout = true
+            }
+        }
     }
 
     convenience init(pane: PaneKey) {
@@ -116,6 +130,7 @@ final class PaneHeader: NSView {
         badgeStack.orientation = .horizontal
         badgeStack.spacing = 6
         badgeStack.alignment = .centerY
+        badgeStack.clipsToBounds = true
         badgeStack.setContentHuggingPriority(.required, for: .horizontal)
         badgeStack.setContentCompressionResistancePriority(.defaultLow + 1, for: .horizontal)
         badgeStack.addArrangedSubview(pluginBadgeStack)
@@ -177,6 +192,7 @@ final class PaneHeader: NSView {
             title.trailingAnchor.constraint(lessThanOrEqualTo: badgeStack.leadingAnchor, constant: -6),
             badgeStack.trailingAnchor.constraint(equalTo: buttons.leadingAnchor, constant: -6),
             badgeStack.centerYAnchor.constraint(equalTo: centerYAnchor),
+            pluginBadgeMaxWidth,
             buttons.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             buttons.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
@@ -194,7 +210,47 @@ final class PaneHeader: NSView {
         if diffButton.isHidden != shouldHideDiff {
             diffButton.isHidden = shouldHideDiff
         }
+        updatePluginBadgeBudget()
         super.layout()
+        if pluginBadgeStack.isHidden {
+            pluginBadgeStack.frame = .zero
+        }
+    }
+
+    private func updatePluginBadgeBudget() {
+        guard hasPluginBadges else {
+            if !pluginBadgeStack.isHidden {
+                pluginBadgeStack.isHidden = true
+            }
+            return
+        }
+        guard bounds.width > 0 else {
+            if !pluginBadgeStack.isHidden {
+                pluginBadgeStack.isHidden = true
+            }
+            return
+        }
+
+        let visibleButtonCount = buttons.arrangedSubviews.reduce(0) { $0 + ($1.isHidden ? 0 : 1) }
+        let buttonsWidth = CGFloat(visibleButtonCount) * 26
+        let minTitleReserve = max(48, min(ceil(title.intrinsicContentSize.width), 72))
+        let leftUsed = leadingInset + 15 + 7 + minTitleReserve + 6
+        let rightUsed = buttonsWidth + 6 + (visibleButtonCount > 0 ? 6 : 0)
+
+        let siblingBadges = [copyBadgeContainer, diffButton, todoButton].filter { !$0.isHidden }
+        let siblingWidth = siblingBadges.reduce(CGFloat(0)) { $0 + $1.fittingSize.width }
+            + CGFloat(siblingBadges.count) * badgeStack.spacing
+
+        let available = max(0, floor(bounds.width - leftUsed - rightUsed - siblingWidth))
+        let fitSize = pluginBadgeStack.fitWithin(maxWidth: available, minTruncatedWidth: Self.minPluginBadgeWidth)
+        if fitSize.width > 0 {
+            pluginBadgeMaxWidth.constant = available
+            if pluginBadgeStack.isHidden {
+                pluginBadgeStack.isHidden = false
+            }
+        } else if !pluginBadgeStack.isHidden {
+            pluginBadgeStack.isHidden = true
+        }
     }
 
     var isDiffBadgeVisibleForTesting: Bool {
@@ -320,8 +376,20 @@ final class PaneHeader: NSView {
         pluginBadgeStack.badgeTexts
     }
 
+    var visiblePluginBadgeTextsForTesting: [String] {
+        pluginBadgeStack.visibleBadgeTexts
+    }
+
     var isPluginBadgesHiddenForTesting: Bool {
         pluginBadgeStack.isHidden
+    }
+
+    var pluginBadgeStackViewForTesting: NSView {
+        pluginBadgeStack
+    }
+
+    var pluginBadgePillViewsForTesting: [PluginBadgePillView] {
+        pluginBadgeStack.pillViewsForTesting
     }
 
     /// Refreshes the icon, title and colors from the surface's info and the theme.
@@ -368,6 +436,7 @@ final class PaneHeader: NSView {
                 b.hoverFill = fg.withAlphaComponent(0.1)
             }
             dot.isHidden = true
+            hasPluginBadges = false
             pluginBadgeStack.update(badges: [], chrome: cfg.chrome)
             if !copyBadgeContainer.isHidden { copyBadgeContainer.isHidden = true }
             hasDiffStats = false
@@ -568,7 +637,12 @@ final class PaneHeader: NSView {
             todoButton.isHidden = true
         }
         let pluginBadges = widgetStore.paneBadges(for: pane, target: .header)
+        hasPluginBadges = !pluginBadges.isEmpty
         pluginBadgeStack.update(badges: pluginBadges, chrome: cfg.chrome)
+        if bounds.width > 0 {
+            updatePluginBadgeBudget()
+        }
+        needsLayout = true
         // A floating pane docks rather than splits; the splits' only pane cannot float.
         for b in splitButtons where b.isHidden != floats { b.isHidden = floats }
         if let b = minimizeButton, b.isHidden == floats { b.isHidden = !floats }

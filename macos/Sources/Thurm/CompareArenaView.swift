@@ -396,12 +396,17 @@ final class CompareArenaModel: ObservableObject {
 
 @MainActor
 struct CompareArenaView: View {
+    private enum ArenaInitialFocus: Hashable {
+        case neutral
+    }
+
     @ObservedObject var model: CompareArenaModel
     let onClose: () -> Void
 
     @Environment(\.settingsTheme) private var theme
     @State private var scrollSyncCoordinator = DiffScrollSyncCoordinator()
     @State private var themeRevision: UInt64 = 0
+    @FocusState private var initialFocus: ArenaInitialFocus?
 
     private var chrome: ChromePalette {
         _ = themeRevision
@@ -428,7 +433,7 @@ struct CompareArenaView: View {
 
     private var fontSpec: DiffFontSpec {
         _ = themeRevision
-        return DiffFontSpec.current(config: SessionManager.shared.config)
+        return DiffFontSpec.current(config: SessionManager.shared.config, fontSize: fontSize)
     }
 
     var body: some View {
@@ -453,8 +458,19 @@ struct CompareArenaView: View {
             footerBar
         }
         .frame(minWidth: 840, idealWidth: 1080, minHeight: 540, idealHeight: 740)
+        .background(
+            Color.clear
+                .frame(width: 0, height: 0)
+                .focusable()
+                .focusEffectDisabled()
+                .focused($initialFocus, equals: .neutral)
+        )
+        .defaultFocus($initialFocus, .neutral)
         .background(theme.windowBackground)
         .foregroundStyle(theme.primaryText)
+        .onAppear {
+            initialFocus = .neutral
+        }
         .onReceive(TodoStore.shared.$themeRevision.dropFirst().removeDuplicates()) { _ in
             themeRevision &+= 1
         }
@@ -501,6 +517,7 @@ struct CompareArenaView: View {
                     .font(.system(size: 12, weight: .medium))
             }
             .buttonStyle(ThemedPillButtonStyle(variant: .secondary))
+            .focusEffectDisabled()
             .disabled(!model.loadingTaskIDs.isEmpty)
 
             Button(model.winnerSelectionExpanded ? "Hide Winner Panel" : "Select Winner & Merge…") {
@@ -988,6 +1005,7 @@ private struct ArenaCandidateDiffColumnBody: View {
                     fontSpec: fontSpec,
                     showLineNumbers: true,
                     maxEmbeddedHeight: nil,
+                    alwaysShowHorizontalScroller: true,
                     scrollSyncCoordinator: scrollSyncCoordinator
                 )
             } else {
@@ -1063,6 +1081,7 @@ final class CompareArenaPresenter {
         sheetWindow.isReleasedWhenClosed = false
         sheetWindow.minSize = NSSize(width: 840, height: 540)
         sheetWindow.setContentSize(NSSize(width: 1080, height: 740))
+        sheetWindow.initialFirstResponder = nil
         theme.apply(to: sheetWindow)
 
         activeSheetWindow = sheetWindow
@@ -1075,9 +1094,11 @@ final class CompareArenaPresenter {
                     self?.hostWindow = nil
                 }
             }
+            sheetWindow.makeFirstResponder(nil)
         } else {
             sheetWindow.center()
             sheetWindow.makeKeyAndOrderFront(nil)
+            sheetWindow.makeFirstResponder(nil)
             NSApp.activate()
         }
     }
