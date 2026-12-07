@@ -18,6 +18,11 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::git_safety::{
+    GIT_OP_TIMEOUT, GIT_PROBE_TIMEOUT, MAX_GIT_DIFF_BYTES, MAX_GIT_META_BYTES, SafeFileLock,
+    ensure_repo_safe, hardened_git, read_private_file_nofollow, run_cmd_bounded,
+    run_cmd_bounded_with_input, run_git_checked, run_git_cmd_checked, write_private_file_atomic,
+};
 use crate::ssh::Ssh;
 
 /// Where a handoff's commands run: the remote host over ssh, or (tests) this machine with a
@@ -27,6 +32,13 @@ pub trait Host {
     fn name(&self) -> &str;
     /// Runs a POSIX sh script there with `args` as `$1`...; stdout.
     fn run(&self, script: &str, args: &[&str]) -> Result<String, String>;
+    /// Runs a POSIX sh script there with `args` as `$1`... and optional `input` written to stdin.
+    fn run_with_input(
+        &self,
+        script: &str,
+        args: &[&str],
+        input: Option<&[u8]>,
+    ) -> Result<String, String>;
     /// A URL git on this machine can push to for `path` there.
     fn git_url(&self, path: &str) -> String;
     /// Environment for local git talking to the host.
@@ -45,13 +57,22 @@ impl Host for SshHost {
     }
 
     fn run(&self, script: &str, args: &[&str]) -> Result<String, String> {
+        self.run_with_input(script, args, None)
+    }
+
+    fn run_with_input(
+        &self,
+        script: &str,
+        args: &[&str],
+        input: Option<&[u8]>,
+    ) -> Result<String, String> {
         let script = format!(
             "{}; {}; {script}",
             crate::ssh::PRELUDE,
             crate::ssh::REMOTE_PATH
         );
         self.ssh
-            .run(&script, args, None, Duration::from_secs(120))
+            .run(&script, args, input, Duration::from_secs(120))
             .map_err(|e| e.to_string())
     }
 
@@ -79,19 +100,39 @@ impl Host for LocalHost {
     }
 
     fn run(&self, script: &str, args: &[&str]) -> Result<String, String> {
+        self.run_with_input(script, args, None)
+    }
+
+    fn run_with_input(
+        &self,
+        script: &str,
+        args: &[&str],
+        input: Option<&[u8]>,
+    ) -> Result<String, String> {
         let script = format!("{}; {script}", crate::ssh::PRELUDE);
-        let out = Command::new("sh")
-            .arg("-c")
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
             .arg(script)
             .arg("thurm")
             .args(args)
-            .env("THURM_HOME", &self.home)
-            .output()
-            .map_err(|e| e.to_string())?;
-        if out.status.success() {
-            Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+            .env("THURM_HOME", &self.home);
+        let out = run_cmd_bounded_with_input(
+            cmd,
+            input,
+            Duration::from_secs(120),
+            MAX_GIT_META_BYTES,
+            MAX_GIT_META_BYTES,
+        )?;
+        if out.timed_out {
+            return Err("remote script timed out".into());
+        }
+        if out.stdout_capped || out.stderr_capped {
+            return Err("remote script output exceeded size limit".into());
+        }
+        if out.code == Some(0) {
+            Ok(out.stdout_lossy())
         } else {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+            Err(out.stderr_lossy().trim().to_owned())
         }
     }
 
@@ -149,36 +190,21 @@ impl Handoff {
     }
 }
 
-fn git(repo: &Path) -> Command {
-    let mut c = Command::new("git");
-    c.arg("-C").arg(repo);
-    // Never prompt (no terminal here), never let a pager or editor start.
-    c.env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_PAGER", "cat")
-        .env("GIT_EDITOR", "true");
-    c
-}
-
-fn run_git(mut cmd: Command) -> Result<String, String> {
-    let out = cmd.output().map_err(|e| format!("cannot run git: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim().to_owned())
-    } else {
-        Err(String::from_utf8_lossy(&out.stderr).trim().to_owned())
-    }
+fn run_git(cmd: Command) -> Result<String, String> {
+    run_git_cmd_checked(cmd, GIT_OP_TIMEOUT, MAX_GIT_META_BYTES)
 }
 
 fn git_out(repo: &Path, args: &[&str]) -> Result<String, String> {
-    let mut c = git(repo);
-    c.args(args);
-    run_git(c)
+    run_git_checked(repo, args)
 }
 
 /// The top level of the repository containing `path`.
 pub fn toplevel(path: &Path) -> Result<PathBuf, String> {
-    git_out(path, &["rev-parse", "--show-toplevel"])
+    let root = git_out(path, &["rev-parse", "--show-toplevel"])
         .map(PathBuf::from)
-        .map_err(|e| format!("{} is not in a git repository: {e}", path.display()))
+        .map_err(|e| format!("{} is not in a git repository: {e}", path.display()))?;
+    ensure_repo_safe(&root)?;
+    Ok(root)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,18 +213,54 @@ pub struct Snapshot {
     pub wip: bool,
 }
 
-/// Untracked files a snapshot leaves out: they usually hold secrets (`.env.local`), and a
-/// handoff pushes the snapshot to another machine.
-const SECRET_PATHSPECS: &[&str] = &[
-    ":(exclude,glob)**/.env",
-    ":(exclude,glob)**/.env.*",
-    ":(exclude,glob)**/*.pem",
-    ":(exclude,glob)**/*.key",
+/// Case-insensitive untracked secret pathspecs aligned with [`thurm_config::project::is_secret_path`].
+pub(crate) const SECRET_PATHSPECS: &[&str] = &[
+    ":(icase,exclude,glob)**/.env",
+    ":(icase,exclude,glob)**/.env.*",
+    ":(icase,exclude,glob)**/*.pem",
+    ":(icase,exclude,glob)**/*.key",
+    ":(icase,exclude,glob)**/*.p12",
+    ":(icase,exclude,glob)**/*.pfx",
+    ":(icase,exclude,glob)**/*.jks",
+    ":(icase,exclude,glob)**/*.keystore",
+    ":(icase,exclude,glob)**/*.kdbx",
+    ":(icase,exclude,glob)**/*.ovpn",
+    ":(icase,exclude,glob)**/*.age",
+    ":(icase,exclude,glob)**/*.gpg",
+    ":(icase,exclude,glob)**/*.asc",
+    ":(icase,exclude,glob)**/.ssh",
+    ":(icase,exclude,glob)**/.ssh/**",
+    ":(icase,exclude,glob)**/.gnupg",
+    ":(icase,exclude,glob)**/.gnupg/**",
+    ":(icase,exclude,glob)**/.aws",
+    ":(icase,exclude,glob)**/.aws/**",
+    ":(icase,exclude,glob)**/.azure",
+    ":(icase,exclude,glob)**/.azure/**",
+    ":(icase,exclude,glob)**/.kube",
+    ":(icase,exclude,glob)**/.kube/**",
+    ":(icase,exclude,glob)**/.docker",
+    ":(icase,exclude,glob)**/.docker/**",
+    ":(icase,exclude,glob)**/id_rsa*",
+    ":(icase,exclude,glob)**/id_ed25519*",
+    ":(icase,exclude,glob)**/id_ecdsa*",
+    ":(icase,exclude,glob)**/id_dsa*",
+    ":(icase,exclude,glob)**/.netrc",
+    ":(icase,exclude,glob)**/.npmrc",
+    ":(icase,exclude,glob)**/.pypirc",
+    ":(icase,exclude,glob)**/.git-credentials",
+    ":(icase,exclude,glob)**/secrets.json",
+    ":(icase,exclude,glob)**/secrets.yaml",
+    ":(icase,exclude,glob)**/secrets.yml",
+    ":(icase,exclude,glob)**/secrets.toml",
+    ":(icase,exclude,glob)**/.secrets",
+    ":(icase,exclude,glob)**/.secrets.*",
 ];
 
 /// HEAD, or a WIP commit of HEAD plus every change (untracked files included, ignored ones
-/// and [`SECRET_PATHSPECS`] not), made through a temporary index so nothing local changes.
+/// and secrets per [`thurm_config::project::is_secret_path`] not), made through a temporary
+/// index so nothing local changes.
 pub fn snapshot(repo: &Path) -> Result<Snapshot, String> {
+    ensure_repo_safe(repo)?;
     let head = git_out(repo, &["rev-parse", "--verify", "-q", "HEAD^{commit}"])
         .map_err(|_| "the repository has no commits yet; commit something first".to_owned())?;
     let git_dir = PathBuf::from(git_out(repo, &["rev-parse", "--absolute-git-dir"])?);
@@ -210,18 +272,95 @@ pub fn snapshot(repo: &Path) -> Result<Snapshot, String> {
         NEXT.fetch_add(1, Ordering::Relaxed)
     ));
     let with_index = |args: &[&str]| {
-        let mut c = git(repo);
+        let mut c = hardened_git(repo);
         c.env("GIT_INDEX_FILE", &index).args(args);
         run_git(c)
     };
     let result = (|| {
         with_index(&["read-tree", "HEAD"])?;
         // Every change to tracked files (secrets included: an edit or a deletion must not
-        // travel as the old version), then the untracked files, without secret ones.
+        // travel as the old version), then safe untracked files.
         with_index(&["add", "-u", "--", "."])?;
-        let mut add = vec!["add", "-A", "--", "."];
-        add.extend(SECRET_PATHSPECS);
-        with_index(&add)?;
+
+        // Enumerate untracked non-ignored files (using the temporary index so newly staged files
+        // not yet in HEAD are included too) plus any force-staged additions in `.git/index`, and
+        // filter strictly via `is_secret_path` (exempting explicit benign templates such as
+        // `.env.example`).
+        let mut ls_cmd = hardened_git(repo);
+        ls_cmd
+            .env("GIT_INDEX_FILE", &index)
+            .args(["ls-files", "--others", "--exclude-standard", "-z"]);
+        let ls_out = run_cmd_bounded(
+            ls_cmd,
+            GIT_OP_TIMEOUT,
+            MAX_GIT_DIFF_BYTES,
+            MAX_GIT_META_BYTES,
+        )?;
+        if ls_out.timed_out || ls_out.stdout_capped || ls_out.stderr_capped || ls_out.code != Some(0)
+        {
+            return Err("failed to enumerate untracked files safely".into());
+        }
+        let mut safe_untracked = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for rel in ls_out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()) {
+            let rel_str = String::from_utf8_lossy(rel);
+            if !thurm_config::project::is_secret_path(&rel_str) && seen.insert(rel.to_vec()) {
+                safe_untracked.extend_from_slice(rel);
+                safe_untracked.push(0);
+            }
+        }
+        let mut staged_added_cmd = hardened_git(repo);
+        staged_added_cmd.args([
+            "diff",
+            "--cached",
+            "--name-only",
+            "--diff-filter=A",
+            "-z",
+        ]);
+        if let Ok(staged_out) = run_cmd_bounded(
+            staged_added_cmd,
+            GIT_OP_TIMEOUT,
+            MAX_GIT_DIFF_BYTES,
+            MAX_GIT_META_BYTES,
+        ) && staged_out.success()
+        {
+            for rel in staged_out
+                .stdout
+                .split(|b| *b == 0)
+                .filter(|s| !s.is_empty())
+            {
+                let rel_str = String::from_utf8_lossy(rel);
+                if !thurm_config::project::is_secret_path(&rel_str) && seen.insert(rel.to_vec()) {
+                    safe_untracked.extend_from_slice(rel);
+                    safe_untracked.push(0);
+                }
+            }
+        }
+        if !safe_untracked.is_empty() {
+            let mut add_cmd = hardened_git(repo);
+            add_cmd
+                .env("GIT_INDEX_FILE", &index)
+                .args([
+                    "--literal-pathspecs",
+                    "add",
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                ]);
+            let add_out = run_cmd_bounded_with_input(
+                add_cmd,
+                Some(&safe_untracked),
+                GIT_OP_TIMEOUT,
+                MAX_GIT_META_BYTES,
+                MAX_GIT_META_BYTES,
+            )?;
+            if !add_out.success() {
+                return Err(format!(
+                    "failed to stage untracked files: {}",
+                    add_out.stderr_lossy().trim()
+                ));
+            }
+        }
+
         let tree = with_index(&["write-tree"])?;
         let head_tree = git_out(repo, &["rev-parse", "HEAD^{tree}"])?;
         if tree == head_tree {
@@ -230,7 +369,7 @@ pub fn snapshot(repo: &Path) -> Result<Snapshot, String> {
                 wip: false,
             });
         }
-        let mut c = git(repo);
+        let mut c = hardened_git(repo);
         c.args([
             "commit-tree",
             &tree,
@@ -255,6 +394,7 @@ pub fn snapshot(repo: &Path) -> Result<Snapshot, String> {
 
 /// Names the repository on every host: from its origin URL, else its root commit.
 pub fn repo_id(repo: &Path) -> Result<String, String> {
+    ensure_repo_safe(repo)?;
     if let Ok(url) = git_out(repo, &["remote", "get-url", "origin"])
         && !url.is_empty()
     {
@@ -455,7 +595,7 @@ pub fn prepare(host: &dyn Host, path: &Path, branch: Option<&str>) -> Result<Han
     let worktree = format!("{home}/.local/share/thurm/worktrees/{id}/{slug}");
     let url = host.git_url(&mirror);
 
-    let mut push = git(&repo);
+    let mut push = hardened_git(&repo);
     push.envs(host.git_env()?).args([
         "push",
         "--quiet",
@@ -522,7 +662,8 @@ pub fn prepare(host: &dyn Host, path: &Path, branch: Option<&str>) -> Result<Han
 /// (a failure is kept for the tab to show) and returns the fetched commit.
 pub fn fetch(host: &dyn Host, h: &mut Handoff) -> Result<String, String> {
     let repo = PathBuf::from(&h.repo);
-    let mut c = git(&repo);
+    ensure_repo_safe(&repo)?;
+    let mut c = hardened_git(&repo);
     c.envs(host.git_env()?).args([
         "fetch",
         "--quiet",
@@ -582,6 +723,7 @@ impl CleanupCheck {
 }
 
 pub fn check_cleanup(host: &dyn Host, h: &Handoff) -> Result<CleanupCheck, String> {
+    ensure_repo_safe(Path::new(&h.repo))?;
     let out = host.run(CHECK, &[&h.repo_id, &h.slug])?;
     let mut c = CleanupCheck::default();
     let (mut head, mut branch) = (None, None);
@@ -618,6 +760,7 @@ pub struct CleanupOutcome {
 /// Final fetch, then removes the worktree on the host; deletes the branch there when the
 /// local default branch contains it. Refuses to lose work unless `force`.
 pub fn cleanup(host: &dyn Host, h: &mut Handoff, force: bool) -> Result<CleanupOutcome, String> {
+    ensure_repo_safe(Path::new(&h.repo))?;
     let fetch_error = fetch(host, h).err();
     let check = check_cleanup(host, h)?;
     if !check.safe() && !force {
@@ -639,9 +782,15 @@ pub fn cleanup(host: &dyn Host, h: &mut Handoff, force: bool) -> Result<CleanupO
     }
     let merged = match (&check.fetched, default_branch(Path::new(&h.repo))) {
         (Some(sha), Some(default)) => {
-            let mut c = git(Path::new(&h.repo));
+            let mut c = hardened_git(Path::new(&h.repo));
             c.args(["merge-base", "--is-ancestor", sha, &default]);
-            c.output().map(|o| o.status.success()).unwrap_or(false)
+            run_cmd_bounded(
+                c,
+                GIT_PROBE_TIMEOUT,
+                MAX_GIT_META_BYTES,
+                MAX_GIT_META_BYTES,
+            )
+            .is_ok_and(|o| o.code == Some(0))
                 && check.remote_head.as_ref() == Some(sha)
         }
         _ => false,
@@ -686,6 +835,7 @@ fn default_branch(repo: &Path) -> Option<String> {
 }
 
 /// Every handoff, in `<state dir>/handoffs.json` (shared by the app and the CLI).
+#[derive(Clone, Debug)]
 pub struct Registry {
     pub path: PathBuf,
 }
@@ -712,17 +862,24 @@ impl Registry {
     /// The stored handoffs; an error when the file exists but can't be read, so an edit
     /// doesn't replace every other handoff with its own.
     fn load(&self) -> Result<Vec<Handoff>, String> {
-        match std::fs::read_to_string(&self.path) {
-            Ok(t) => serde_json::from_str::<RegistryFile>(&t)
-                .map(|f| f.handoffs)
-                .map_err(|e| {
+        match read_private_file_nofollow(&self.path, 16 * 1024 * 1024, false)? {
+            Some(bytes) => {
+                let text = String::from_utf8(bytes).map_err(|e| {
                     format!(
-                        "{} is unreadable ({e}); fix or remove it",
+                        "{} is not valid UTF-8 ({e}); fix or remove it",
                         self.path.display()
                     )
-                }),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(format!("{}: {e}", self.path.display())),
+                })?;
+                serde_json::from_str::<RegistryFile>(&text)
+                    .map(|f| f.handoffs)
+                    .map_err(|e| {
+                        format!(
+                            "{} is unreadable ({e}); fix or remove it",
+                            self.path.display()
+                        )
+                    })
+            }
+            None => Ok(Vec::new()),
         }
     }
 
@@ -772,58 +929,16 @@ impl Registry {
     /// Read, change, write under an exclusive lock on `<path>.lock`, which the app's
     /// threads and the CLI all take.
     fn edit(&self, f: impl FnOnce(&mut Vec<Handoff>)) -> Result<(), String> {
-        if let Some(dir) = self.path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        }
-        let _lock = FileLock::acquire(&self.path.with_extension("json.lock"))?;
+        let _lock = SafeFileLock::acquire(&self.path.with_extension("json.lock"))?;
         let mut all = self.load()?;
         f(&mut all);
         let json = serde_json::to_string_pretty(&RegistryFile { handoffs: all })
             .map_err(|e| e.to_string())?;
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let tmp = self.path.with_extension(format!(
-            "json.tmp{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::write(&tmp, json).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, &self.path).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            e.to_string()
-        })
+        write_private_file_atomic(&self.path, json.as_bytes())
     }
 }
 
-/// `flock(LOCK_EX)` on a file, released on drop (and by the kernel if the process dies).
-pub(crate) struct FileLock(std::fs::File);
-
-impl FileLock {
-    pub(crate) fn acquire(path: &Path) -> Result<FileLock, String> {
-        use std::os::fd::AsRawFd;
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(path)
-            .map_err(|e| format!("{}: {e}", path.display()))?;
-        loop {
-            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } == 0 {
-                return Ok(FileLock(file));
-            }
-            let e = std::io::Error::last_os_error();
-            if e.kind() != std::io::ErrorKind::Interrupted {
-                return Err(format!("locking {}: {e}", path.display()));
-            }
-        }
-    }
-}
-
-impl Drop for FileLock {
-    fn drop(&mut self) {
-        use std::os::fd::AsRawFd;
-        unsafe { libc::flock(self.0.as_raw_fd(), libc::LOCK_UN) };
-    }
-}
+pub(crate) type FileLock = SafeFileLock;
 
 #[cfg(test)]
 mod tests {
