@@ -177,6 +177,9 @@ impl Pty {
         }
         // Never pass on a parent terminal's OSC 7577 token; each pane sets its own.
         cmd.env_remove(thurm_proto::ENV_OSC7577_TOKEN);
+        // Never inherit a parent terminal's PI_CLIPBOARD_OSC52; shell::spawn_options sets it
+        // according to this daemon's `terminal.osc52` (and `[terminal.env]` / `extra_env`).
+        cmd.env_remove("PI_CLIPBOARD_OSC52");
         for (k, v) in &opts.env {
             cmd.env(k, v);
         }
@@ -957,7 +960,8 @@ mod tests {
                     .env("SSH_CLIENT", "10.0.0.1 54321 22")
                     .env("SSH_TTY", "/dev/pts/0")
                     .env("SSH_ORIGINAL_COMMAND", "thurmd")
-                    .env("SSH_AUTH_SOCK", "/tmp/thurm-test-agent.sock"),
+                    .env("SSH_AUTH_SOCK", "/tmp/thurm-test-agent.sock")
+                    .env("PI_CLIPBOARD_OSC52", "1"),
             )
             .expect("run subprocess test");
             let stdout = String::from_utf8_lossy(&output.stdout);
@@ -981,16 +985,22 @@ mod tests {
             std::env::var("SSH_AUTH_SOCK").ok().as_deref(),
             Some("/tmp/thurm-test-agent.sock")
         );
+        assert_eq!(
+            std::env::var("PI_CLIPBOARD_OSC52").ok().as_deref(),
+            Some("1")
+        );
 
         let script = concat!(
             "printf 'SSH_CONNECTION=%s\\n' \"${SSH_CONNECTION-<unset>}\"; ",
             "printf 'SSH_CLIENT=%s\\n' \"${SSH_CLIENT-<unset>}\"; ",
             "printf 'SSH_TTY=%s\\n' \"${SSH_TTY-<unset>}\"; ",
             "printf 'SSH_ORIGINAL_COMMAND=%s\\n' \"${SSH_ORIGINAL_COMMAND-<unset>}\"; ",
-            "printf 'SSH_AUTH_SOCK=%s\\n' \"${SSH_AUTH_SOCK-<unset>}\""
+            "printf 'SSH_AUTH_SOCK=%s\\n' \"${SSH_AUTH_SOCK-<unset>}\"; ",
+            "printf 'PI_CLIPBOARD_OSC52=%s\\n' \"${PI_CLIPBOARD_OSC52-<unset>}\""
         );
 
-        // Default spawn: strip leaked SSH session vars, keep SSH_AUTH_SOCK.
+        // Default spawn: strip leaked SSH session vars and inherited PI_CLIPBOARD_OSC52,
+        // keep SSH_AUTH_SOCK.
         let out = run_pty_output("/bin/sh", &["-c", script], vec![]);
         assert_eq!(
             out,
@@ -999,17 +1009,20 @@ mod tests {
                 "SSH_CLIENT=<unset>\n",
                 "SSH_TTY=<unset>\n",
                 "SSH_ORIGINAL_COMMAND=<unset>\n",
-                "SSH_AUTH_SOCK=/tmp/thurm-test-agent.sock\n"
+                "SSH_AUTH_SOCK=/tmp/thurm-test-agent.sock\n",
+                "PI_CLIPBOARD_OSC52=<unset>\n"
             )
         );
 
-        // Explicit opts.env (e.g. `[terminal.env]` or client `extra_env`) overrides removal.
+        // Explicit opts.env (e.g. `shell::spawn_options`, `[terminal.env]`, or client `extra_env`)
+        // overrides removal.
         let out = run_pty_output(
             "/bin/sh",
             &["-c", script],
             vec![
                 ("SSH_CONNECTION".into(), "explicit-conn".into()),
                 ("SSH_TTY".into(), "/dev/pts/99".into()),
+                ("PI_CLIPBOARD_OSC52".into(), "1".into()),
             ],
         );
         assert_eq!(
@@ -1019,7 +1032,8 @@ mod tests {
                 "SSH_CLIENT=<unset>\n",
                 "SSH_TTY=/dev/pts/99\n",
                 "SSH_ORIGINAL_COMMAND=<unset>\n",
-                "SSH_AUTH_SOCK=/tmp/thurm-test-agent.sock\n"
+                "SSH_AUTH_SOCK=/tmp/thurm-test-agent.sock\n",
+                "PI_CLIPBOARD_OSC52=1\n"
             )
         );
     }
