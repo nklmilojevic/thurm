@@ -27,6 +27,7 @@ final class BrowserManager {
     var setSurfaceMinimized: ((String, Bool) -> Void)?
     var resolvePaneHost: ((UInt64) -> HostId?)?
     var listAvailablePanes: (() -> [(key: PaneKey, title: String, isAgent: Bool)])?
+    var onPickSendFailed: (@MainActor (_ message: String, _ targetPane: PaneKey) -> Void)?
 
     // Injectable transport seams (defaulting to live Core / AgentStreamStore).
     var closeForward: @Sendable (UInt64) -> Void = { forwardID in
@@ -127,6 +128,8 @@ final class BrowserManager {
         }
         onCloseSurface?(id)
     }
+
+    var inFlightCancelCountForTesting: Int { inFlightCancels.count }
 
     func resetAllForTesting() {
         for id in Array(controllers.keys) {
@@ -385,14 +388,23 @@ final class BrowserManager {
         }
 
         let paneID = jsonUInt64(params["pane"])
+        if params["pane"] != nil && !(params["pane"] is NSNull) && paneID == nil {
+            reply(nil, "invalid pane id")
+            return
+        }
         let resolvedHost: HostId?
         if sourceHost != localHost {
             resolvedHost = sourceHost
         } else if let requestedHost {
             resolvedHost = (requestedHost == localHost) ? nil : requestedHost
         } else if let paneID {
-            let inferred = inferHostForPane(paneID)
-            resolvedHost = (inferred == localHost) ? nil : inferred
+            switch inferHostForPane(paneID) {
+            case .failure(let err):
+                reply(nil, err.message)
+                return
+            case .success(let inferred):
+                resolvedHost = (inferred == localHost) ? nil : inferred
+            }
         } else {
             resolvedHost = nil
         }
@@ -763,6 +775,9 @@ final class BrowserManager {
             return sourceHost == localHost || spec.effectiveHost == sourceHost
         }
 
+        if params["pane"] != nil && !(params["pane"] is NSNull) && jsonUInt64(params["pane"]) == nil {
+            return .failure(TargetError(message: "invalid pane id"))
+        }
         if let paneID = jsonUInt64(params["pane"]) {
             let matching = eligibleIDs.filter { id in
                 guard let spec = specs[id] else { return false }
@@ -777,6 +792,7 @@ final class BrowserManager {
             if let first = matching.first, let spec = specs[first] {
                 return .success((first, ensureController(for: spec), spec))
             }
+            return .failure(TargetError(message: "no browser surface paired with pane \(paneID)"))
         }
 
         if let focused = lastFocusedID, eligibleIDs.contains(focused), let spec = specs[focused] {
@@ -822,18 +838,18 @@ final class BrowserManager {
         }
     }
 
-    private func inferHostForPane(_ paneID: UInt64) -> HostId {
+    private func inferHostForPane(_ paneID: UInt64) -> Result<HostId, TargetError> {
         if let resolved = resolvePaneHost?(paneID) {
-            return resolved
+            return .success(resolved)
         }
-        if SessionManager.shared.panes[PaneKey(localHost, paneID)] != nil {
-            return localHost
+        let matchingHosts = Set(SessionManager.shared.panes.keys.filter { $0.id == paneID }.map(\.host))
+        if matchingHosts.count > 1 {
+            return .failure(TargetError(message: "pane \(paneID) is ambiguous across hosts; pass --host"))
         }
-        let remoteMatches = SessionManager.shared.panes.keys.filter { $0.id == paneID }
-        if remoteMatches.count == 1, let only = remoteMatches.first {
-            return only.host
+        if matchingHosts.count == 1, let only = matchingHosts.first {
+            return .success(only)
         }
-        return localHost
+        return .success(localHost)
     }
 
     func surfaceInfoJSON(id: String) -> [String: Any] {
@@ -916,13 +932,12 @@ final class BrowserManager {
             initialTarget: initialPane,
             onSend: { [weak self, weak controller] editedNote, selectedPane in
                 guard let self else { return }
-                var updated = payload
-                updated.note = editedNote
-                if let selectedPane {
-                    controller?.pairedPane = selectedPane
-                    self.updateSpec(id: controller?.surfaceID ?? "") { $0.pane = selectedPane.id }
-                    self.sendPickedElement(updated, to: selectedPane) { _ in }
-                }
+                self.confirmSendPickedElement(
+                    payload,
+                    editedNote: editedNote,
+                    to: selectedPane,
+                    from: controller
+                )
                 self.pickConfirmPopover?.close()
             },
             onCancel: { [weak self] in
@@ -937,6 +952,52 @@ final class BrowserManager {
         pickConfirmController = vc
         pickConfirmPopover = popover
         popover.show(relativeTo: anchorRect, of: controller.webView, preferredEdge: .maxY)
+    }
+
+    func confirmSendPickedElement(
+        _ payload: BrowserPickPayload,
+        editedNote: String,
+        to selectedPane: PaneKey?,
+        from controller: BrowserPaneController?
+    ) {
+        var updated = payload
+        updated.note = editedNote
+        guard let selectedPane else { return }
+        sendPickedElement(updated, to: selectedPane) { [weak self, weak controller] result in
+            switch result {
+            case .success:
+                controller?.pairedPane = selectedPane
+                if let sid = controller?.surfaceID {
+                    self?.updateSpec(id: sid) { $0.pane = selectedPane.id }
+                }
+            case .failure(let err):
+                tlog("browser pick send failed: \(err.localizedDescription)")
+                self?.surfacePickSendError(err.localizedDescription, targetPane: selectedPane)
+            }
+        }
+    }
+
+    private func surfacePickSendError(_ message: String, targetPane: PaneKey) {
+        if let onPickSendFailed {
+            onPickSendFailed(message, targetPane)
+            return
+        }
+        let text = "Failed to send element to \(targetPane.description): \(message)"
+        if let view = SessionManager.shared.view(for: targetPane)
+            ?? SessionManager.shared.currentController?.content.focusedView {
+            view.showToast(text, duration: 5)
+            return
+        }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Could not send browser element"
+        alert.informativeText = text
+        alert.addButton(withTitle: "OK")
+        if let window = SessionManager.shared.currentController?.window ?? NSApp.keyWindow {
+            alert.beginSheetModal(for: window)
+        } else {
+            alert.runModal()
+        }
     }
 
     /// Sends the picked element context + cropped screenshot PNG into `targetPane`:

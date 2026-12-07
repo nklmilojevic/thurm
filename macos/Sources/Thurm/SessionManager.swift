@@ -1147,19 +1147,24 @@ final class SessionManager: NSObject, CoreDelegate {
         }
         bm.resolvePaneHost = { [weak self] rawID in
             guard let self else { return nil }
-            let matches = self.panes.keys.filter { $0.id == rawID }
-            if matches.count == 1, let sole = matches.first {
-                return sole.host
-            }
-            if let focused = self.currentController?.focusedPane, focused.id == rawID {
+            let matchingHosts = Set(self.panes.keys.filter { $0.id == rawID }.map(\.host))
+            if let focused = self.currentController?.focusedPane,
+               focused.id == rawID,
+               matchingHosts.contains(focused.host) {
                 return focused.host
             }
-            return self.panes.keys.first(where: { $0.id == rawID })?.host
+            if matchingHosts.count == 1 {
+                return matchingHosts.first
+            }
+            return nil
         }
         bm.listAvailablePanes = { [weak self] in
             guard let self else { return [] }
             return self.panes.values
-                .sorted { $0.key.id < $1.key.id }
+                .sorted { a, b in
+                    if a.key.id != b.key.id { return a.key.id < b.key.id }
+                    return a.key.host < b.key.host
+                }
                 .map { (key: $0.key, title: $0.displayTitle, isAgent: $0.agent != nil) }
         }
     }

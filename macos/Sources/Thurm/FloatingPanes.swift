@@ -40,10 +40,7 @@ struct FloatingCard: Equatable, Sendable {
     var surfaceKey: SurfaceKey { target.surfaceKey }
     var browserSpec: BrowserSurfaceSpec? { target.browserSpec }
 
-    var pane: PaneKey {
-        get { target.paneKey ?? .local(0) }
-        set { target = .pane(newValue) }
-    }
+    var pane: PaneKey? { target.paneKey }
 
     init(pane: PaneKey, frame: CGRect, zoomed: Bool = false, cells: CardCells? = nil, minimized: Bool = false,
          chip: CGPoint? = nil) {
@@ -87,11 +84,7 @@ struct FloatingCard: Equatable, Sendable {
                   chip: saved.chip.map { CGPoint(x: $0[0], y: $0[1]) })
     }
 
-    var saved: FloatingPane {
-        FloatingPane(pane: pane, frame: [frame.minX, frame.minY, frame.width, frame.height].map(Double.init),
-                     zoomed: zoomed, cells: cells, minimized: minimized,
-                     chip: chip.map { [Double($0.x), Double($0.y)] })
-    }
+    var saved: FloatingPane? { savedPane }
 
     var savedPane: FloatingPane? {
         guard case .pane(let key) = target else { return nil }
@@ -544,7 +537,7 @@ final class MinimizedCardChip: NSView {
     static let maxTitleWidth: CGFloat = 180
 
     let surface: SurfaceKey
-    var pane: PaneKey { surface.paneKey ?? .local(0) }
+    var pane: PaneKey? { surface.paneKey }
     var onClick: (() -> Void)?
     /// Tracks a press until the button is released; true when it moved the chip (or was
     /// cancelled), false for a click.

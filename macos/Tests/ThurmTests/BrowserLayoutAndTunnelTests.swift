@@ -536,4 +536,98 @@ final class BrowserLayoutAndTunnelTests: XCTestCase {
         XCTAssertNil(ctrl2.activeForward)
         ctrl1.teardown()
     }
+
+    // MARK: - 8. Regression Tests for Browser Card Identity, Palette Order & Pick Target
+
+    func testFloatingBrowserHasNoPaneZeroIdentityAndUndoCaptureSkipsIt() throws {
+        try requireMetal()
+
+        let b1 = BrowserSurfaceSpec(id: "float-only", url: "http://localhost:5173/", title: "Preview")
+        let fb = FloatingBrowser(id: b1.id, url: b1.url, title: b1.title, frame: [0.1, 0.1, 0.5, 0.5])
+        let card = FloatingCard(fb)
+        XCTAssertNil(card.pane)
+        XCTAssertNil(card.saved)
+        XCTAssertNil(card.savedPane)
+
+        let chip = MinimizedCardChip(surface: .browser(b1.id))
+        XCTAssertNil(chip.pane)
+        let header = PaneHeader(surface: .browser(b1.id))
+        XCTAssertNil(header.pane)
+
+        let content = TabContentView(
+            root: .leaf(pane(1)),
+            focused: pane(1),
+            zoomed: nil,
+            floating: [],
+            floatingBrowsers: [fb]
+        )
+        defer { content.detachAll() }
+
+        let captured = UndoPanePlacement.capture(pane: pane(0), in: content)
+        XCTAssertFalse(captured.wasFloating)
+        XCTAssertNil(captured.floatingCard)
+    }
+
+    func testCommandPaletteAndWindowPickTargetUseDeterministicBrowserOrder() throws {
+        try requireMetal()
+
+        let b1 = BrowserSurfaceSpec(id: "browser-a", url: "http://localhost:5173/", title: "Alpha")
+        let b2 = BrowserSurfaceSpec(id: "browser-b", url: "http://localhost:8080/", title: "Beta")
+        let root: SplitNode = .split(
+            axis: .horizontal,
+            ratio: 0.5,
+            first: .leaf(pane(1)),
+            second: .split(axis: .vertical, ratio: 0.5, first: .browser(b1), second: .browser(b2))
+        )
+        let content = TabContentView(root: root, focused: pane(1), zoomed: nil)
+        let tab = TabItem(content: content)
+        let wc = TerminalWindowController(tabs: [tab], selectedIndex: 0, contentSize: NSSize(width: 900, height: 600))
+        defer {
+            wc.closingWithoutConfirmation = true
+            wc.window?.close()
+        }
+
+        // Pane 1 is focused: palette exposes deterministic browserIds order with distinguishing labels,
+        // and WindowController pickTargetBrowser deterministically chooses first browser in browserIds.
+        let unfocusedItems = SessionManager.browserPaletteItems(in: content)
+        XCTAssertEqual(
+            unfocusedItems.map(\.title),
+            [
+                "Browser (browser-a): Reload",
+                "Browser (browser-a): Hard Reload",
+                "Browser (browser-a): Focus Address Bar",
+                "Browser (browser-a): Toggle Console & Network",
+                "Browser (browser-a): Close Preview",
+                "Browser (browser-b): Reload",
+                "Browser (browser-b): Hard Reload",
+                "Browser (browser-b): Focus Address Bar",
+                "Browser (browser-b): Toggle Console & Network",
+                "Browser (browser-b): Close Preview",
+            ]
+        )
+        XCTAssertTrue(wc.pickTargetBrowser?.surfaceID == "browser-a")
+
+        let pickMenuItem = NSMenuItem(title: "Pick Browser Element", action: #selector(TerminalWindowController.pickBrowserElement(_:)), keyEquivalent: "")
+        XCTAssertTrue(wc.validateMenuItem(pickMenuItem))
+        XCTAssertEqual(pickMenuItem.title, "Pick Browser Element")
+
+        wc.pickBrowserElement(nil)
+        XCTAssertEqual(content.browserControllers["browser-a"]?.isPickingElement, true)
+        XCTAssertEqual(content.browserControllers["browser-b"]?.isPickingElement, false)
+        XCTAssertTrue(wc.validateMenuItem(pickMenuItem))
+        XCTAssertEqual(pickMenuItem.title, "Stop Picking Element")
+        wc.pickBrowserElement(nil)
+        XCTAssertEqual(content.browserControllers["browser-a"]?.isPickingElement, false)
+
+        // When browser-b is focused, both palette and pickTargetBrowser target browser-b exclusively.
+        content.focusSurface(.browser("browser-b"))
+        let focusedItems = SessionManager.browserPaletteItems(in: content)
+        XCTAssertEqual(focusedItems.count, 5)
+        XCTAssertEqual(focusedItems.first?.title, "Browser: Reload")
+        XCTAssertEqual(focusedItems.first?.detail, "http://localhost:8080/")
+        XCTAssertTrue(wc.pickTargetBrowser?.surfaceID == "browser-b")
+        wc.pickBrowserElement(nil)
+        XCTAssertEqual(content.browserControllers["browser-b"]?.isPickingElement, true)
+        XCTAssertEqual(content.browserControllers["browser-a"]?.isPickingElement, false)
+    }
 }

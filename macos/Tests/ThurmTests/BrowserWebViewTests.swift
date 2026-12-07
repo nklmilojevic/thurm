@@ -565,6 +565,133 @@ final class BrowserWebViewTests: XCTestCase {
         XCTAssertTrue(preloaded.hasInitiatedLoad)
         XCTAssertTrue(pumpRunLoop { !preloaded.isLoading && preloaded.currentTitle == "Restored Initial" })
     }
+
+    // MARK: - 6. Full-Page PDF->PNG Uniform Aspect Ratio, Send-to-Agent Feedback & Wait Cancel
+
+    private func makeSyntheticPDF(size: CGSize) throws -> Data {
+        let data = NSMutableData()
+        var mediaBox = CGRect(origin: .zero, size: size)
+        let consumer = try XCTUnwrap(CGDataConsumer(data: data))
+        let ctx = try XCTUnwrap(CGContext(consumer: consumer, mediaBox: &mediaBox, nil))
+        ctx.beginPDFPage(nil)
+        ctx.setFillColor(NSColor.systemBlue.cgColor)
+        ctx.fill(CGRect(origin: .zero, size: size))
+        ctx.endPDFPage()
+        ctx.closePDF()
+        return data as Data
+    }
+
+    func testFullPagePDFToBoundedPNGPreservesAspectRatioUnderAxisClamps() throws {
+        // 1. Wide page exceeding 4096 width while height < 16384 -> uniform 0.5x scale (4096 x 500)
+        let widePDF = try makeSyntheticPDF(size: CGSize(width: 8192, height: 1000))
+        let wide = try XCTUnwrap(BrowserPaneController.renderFullPagePDFToBoundedPNG(
+            pdfData: widePDF,
+            maxBytes: BrowserPaneController.maxScreenshotPNGBytes
+        ))
+        XCTAssertEqual(wide.width, 4096)
+        XCTAssertEqual(wide.height, 500)
+
+        // 2. Tall page exceeding 16384 height while width < 4096 -> uniform 0.5x scale (500 x 16384)
+        let tallPDF = try makeSyntheticPDF(size: CGSize(width: 1000, height: 32768))
+        let tall = try XCTUnwrap(BrowserPaneController.renderFullPagePDFToBoundedPNG(
+            pdfData: tallPDF,
+            maxBytes: BrowserPaneController.maxScreenshotPNGBytes
+        ))
+        XCTAssertEqual(tall.width, 500)
+        XCTAssertEqual(tall.height, 16384)
+    }
+
+    func testConfirmSendPickedElementUpdatesPairingOnlyOnSuccessAndSurfacesFailure() throws {
+        let mgr = BrowserManager.shared
+        let savedDelivery = (mgr.sendAgentPrompt, mgr.writeTempFile, mgr.pasteToPane, mgr.onPickSendFailed)
+        defer {
+            mgr.sendAgentPrompt = savedDelivery.0
+            mgr.writeTempFile = savedDelivery.1
+            mgr.pasteToPane = savedDelivery.2
+            mgr.onPickSendFailed = savedDelivery.3
+        }
+
+        let spec = BrowserSurfaceSpec(id: "pick-confirm-1", url: "https://example.com/")
+        let ctrl = mgr.ensureController(for: spec)
+        controllers.append(ctrl)
+
+        let payload = BrowserPickPayload(
+            selector: "#cta",
+            tagName: "button",
+            attributes: [:],
+            textPreview: "Go",
+            boundingRect: CGRect(x: 0, y: 0, width: 100, height: 40),
+            computedStyles: [:],
+            consoleErrors: [],
+            pageURL: "https://example.com/",
+            logicalURL: "https://example.com/",
+            host: localHost,
+            pageTitle: "Example",
+            pngData: Data([0x89, 0x50, 0x4E, 0x47])
+        )
+
+        let failAgent = PaneKey(localHost, 501)
+        SessionManager.shared.panes[failAgent] = PaneInfo(json: [
+            "id": 501,
+            "alive": true,
+            "agent": ["name": "Claude", "kind": "claude", "status": "Idle"],
+        ])
+        let okAgent = PaneKey(localHost, 502)
+        SessionManager.shared.panes[okAgent] = PaneInfo(json: [
+            "id": 502,
+            "alive": true,
+            "agent": ["name": "Claude", "kind": "claude", "status": "Idle"],
+        ])
+
+        var surfacedFailures: [(String, PaneKey)] = []
+        mgr.onPickSendFailed = { msg, pane in
+            surfacedFailures.append((msg, pane))
+        }
+
+        // Failure case: must NOT update controller.pairedPane or spec.pane, and must surface failure.
+        mgr.sendAgentPrompt = { _, _, _, completion in
+            completion(.failure(AgentStoreError(message: "daemon unreachable")))
+        }
+        mgr.confirmSendPickedElement(payload, editedNote: "Fix CTA", to: failAgent, from: ctrl)
+        XCTAssertNil(ctrl.pairedPane)
+        XCTAssertNil(mgr.specs[spec.id]?.pane)
+        XCTAssertEqual(surfacedFailures.count, 1)
+        XCTAssertEqual(surfacedFailures.first?.0, "daemon unreachable")
+        XCTAssertEqual(surfacedFailures.first?.1, failAgent)
+
+        // Success case: MUST update controller.pairedPane and spec.pane.
+        mgr.sendAgentPrompt = { _, _, _, completion in
+            completion(.success(.submitted))
+        }
+        mgr.confirmSendPickedElement(payload, editedNote: "Fix CTA", to: okAgent, from: ctrl)
+        XCTAssertEqual(ctrl.pairedPane, okAgent)
+        XCTAssertEqual(mgr.specs[spec.id]?.pane, okAgent.id)
+        XCTAssertEqual(surfacedFailures.count, 1)
+    }
+
+    func testWaitForConditionCancelInvokesFailureCancelledSynchronously() throws {
+        let port = try startHTTPServer { _, _ in
+            ("200 OK", "text/html", "<html><body><div id='idle'>ok</div></body></html>")
+        }
+        let ctrl = BrowserPaneController(spec: BrowserSurfaceSpec(id: "wait-cancel", url: "http://127.0.0.1:\(port)/"))
+        hostInWindow(ctrl)
+
+        var outcome: Result<[String: Any], BrowserScriptError>?
+        let cancel = ctrl.waitForCondition(
+            selector: "#never",
+            visible: false,
+            text: nil,
+            load: false,
+            urlSubstring: nil,
+            timeoutMs: 15_000
+        ) { outcome = $0 }
+        XCTAssertEqual(ctrl.activeWaitCancelCountForTesting, 1)
+        cancel()
+        XCTAssertEqual(ctrl.activeWaitCancelCountForTesting, 0)
+        guard case .failure(.cancelled) = outcome else {
+            return XCTFail("expected .failure(.cancelled), got \(String(describing: outcome))")
+        }
+    }
 }
 
 private final class LockedCounter: @unchecked Sendable {

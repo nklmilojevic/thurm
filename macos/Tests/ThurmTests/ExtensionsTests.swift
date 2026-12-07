@@ -1116,16 +1116,22 @@ final class ExtensionsTests: XCTestCase {
         XCTAssertEqual(jsonString(expectedWaitResult["url"]), "http://localhost:5173/app")
         XCTAssertEqual(jsonString(expectedWaitResult["title"]), "Dev App")
 
-        // Sending `browser_wait` (15s timeout) and cancelling via `ui.cancel` aborts the wait immediately.
+        // Sending `browser_wait` (15s timeout) and cancelling via `ui.cancel` aborts the wait immediately
+        // and suppresses any stale `ui.reply`.
         sentReplies.removeAll()
         ext.handle(["name": "ui.request", "payload": JSON.encode(waitContract)], host: localHost)
+        XCTAssertEqual(mgr.inFlightCancelCountForTesting, 1)
+        let waitCtrl = try XCTUnwrap(mgr.controllers["preview-1"])
+        XCTAssertEqual(waitCtrl.activeWaitCancelCountForTesting, 1)
+
         ext.handle(["name": "ui.cancel", "payload": JSON.encode(["id": 8])], host: localHost)
+        XCTAssertEqual(mgr.inFlightCancelCountForTesting, 0)
+        XCTAssertEqual(waitCtrl.activeWaitCancelCountForTesting, 0)
+
         RunLoop.main.run(until: Date().addingTimeInterval(0.15))
-        for (_, r) in sentReplies {
-            XCTAssertEqual(jsonUInt64(r["id"]), 8)
-            XCTAssertTrue(r["result"] is NSNull, "cancelled browser_wait must not return a result: \(r)")
-            XCTAssertEqual(jsonString(r["error"]), "cancelled")
-        }
+        XCTAssertTrue(sentReplies.isEmpty, "ui.cancel must suppress ui.reply without emitting stale replies: \(sentReplies)")
+        XCTAssertEqual(mgr.inFlightCancelCountForTesting, 0)
+        XCTAssertEqual(waitCtrl.activeWaitCancelCountForTesting, 0)
     }
 }
 

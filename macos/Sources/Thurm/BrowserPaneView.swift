@@ -81,6 +81,7 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
     private var installedRulePort: Int?
     private var installedRuleHostIsRemote = false
     private var activeWaitCancelTokens: [UUID: () -> Void] = [:]
+    var activeWaitCancelCountForTesting: Int { activeWaitCancelTokens.count }
     // KVO token invalidated in `teardown()` and `deinit`.
     private nonisolated(unsafe) var titleObservation: NSKeyValueObservation?
 
@@ -1594,13 +1595,17 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
         }
     }
 
-    nonisolated private static func renderFullPagePDFToBoundedPNG(pdfData: Data, maxBytes: Int) -> (data: Data, width: Int, height: Int)? {
+    nonisolated static func renderFullPagePDFToBoundedPNG(pdfData: Data, maxBytes: Int) -> (data: Data, width: Int, height: Int)? {
         guard let doc = PDFDocument(data: pdfData), let page = doc.page(at: 0) else {
             return nil
         }
         let bounds = page.bounds(for: .mediaBox)
-        let width = max(1, min(Int(bounds.width.rounded()), 4096))
-        let height = max(1, min(Int(bounds.height.rounded()), 16384))
+        guard bounds.width > 0, bounds.height > 0 else {
+            return nil
+        }
+        let s = min(1.0, 4096.0 / bounds.width, 16384.0 / bounds.height)
+        let width = max(1, Int((bounds.width * s).rounded()))
+        let height = max(1, Int((bounds.height * s).rounded()))
         guard let colorSpace = CGColorSpace(name: CGColorSpace.sRGB),
               let ctx = CGContext(
                   data: nil,
@@ -1615,9 +1620,8 @@ final class BrowserPaneController: NSViewController, WKNavigationDelegate, WKUID
         }
         ctx.setFillColor(NSColor.white.cgColor)
         ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        if bounds.width > 0, bounds.height > 0 {
-            ctx.scaleBy(x: CGFloat(width) / bounds.width, y: CGFloat(height) / bounds.height)
-        }
+        ctx.scaleBy(x: s, y: s)
+        ctx.translateBy(x: -bounds.minX, y: -bounds.minY)
         page.draw(with: .mediaBox, to: ctx)
         guard let cgImage = ctx.makeImage() else { return nil }
         return encodeBoundedPNG(cgImage: cgImage, maxBytes: maxBytes)

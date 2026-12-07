@@ -23,7 +23,7 @@ final class PaneHeader: NSView {
     nonisolated static let height: CGFloat = 30
 
     let surface: SurfaceKey
-    var pane: PaneKey { surface.paneKey ?? .local(0) }
+    var pane: PaneKey? { surface.paneKey }
     weak var content: TabContentView?
 
     private let icon = NSImageView()

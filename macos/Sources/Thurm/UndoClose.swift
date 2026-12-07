@@ -13,11 +13,12 @@ struct UndoPanePlacement: Equatable, Sendable {
 
     @MainActor
     static func capture(pane: PaneKey, in content: TabContentView) -> UndoPanePlacement {
-        if let card = content.floating.first(where: { $0.pane == pane }) {
+        if let card = content.floating.first(where: { $0.target.paneKey == pane }),
+           let saved = card.savedPane {
             return UndoPanePlacement(
                 pane: pane,
                 wasFloating: true,
-                floatingCard: card.saved,
+                floatingCard: saved,
                 siblingAnchor: nil,
                 splitDirection: nil,
                 splitShare: nil,

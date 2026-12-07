@@ -1163,31 +1163,47 @@ extension SessionManager {
         cachedSettingsDocGeneration = .max
     }
 
+    static func browserPaletteItems(in content: TabContentView) -> [CommandPalette.Item] {
+        let targets: [BrowserPaneController]
+        if let focused = content.focusedBrowserController {
+            targets = [focused]
+        } else {
+            targets = content.browserIds.compactMap { content.browserControllers[$0] }
+        }
+        let multi = targets.count > 1
+        var items: [CommandPalette.Item] = []
+        for browser in targets {
+            let sid = browser.surfaceID
+            let label = multi ? "Browser (\(sid))" : "Browser"
+            let urlDetail = multi ? "\(sid) · \(browser.logicalURLString)" : browser.logicalURLString
+            items.append(CommandPalette.Item(title: "\(label): Reload", detail: urlDetail) {
+                browser.reload(hard: false)
+            })
+            items.append(CommandPalette.Item(title: "\(label): Hard Reload", detail: urlDetail) {
+                browser.reload(hard: true)
+            })
+            items.append(CommandPalette.Item(title: "\(label): Focus Address Bar", detail: sid) {
+                content.focusSurface(.browser(sid))
+                browser.focusAddressBar()
+            })
+            items.append(CommandPalette.Item(title: "\(label): Toggle Console & Network", detail: sid) {
+                content.focusSurface(.browser(sid))
+                browser.toggleConsolePopover()
+            })
+            items.append(CommandPalette.Item(title: "\(label): Close Preview", detail: sid) {
+                SessionManager.shared.userCloseBrowser(sid)
+            })
+        }
+        return items
+    }
+
     /// ⌘⇧P: every command of the main menu (as enabled for the front window, with its
     /// shortcut), action-unified Settings toggles/pickers, live Theme Tweaker, plus agent launch
     /// presets and forking the focused agent's session.
     func showCommandPalette() {
         var items = CommandPalette.menuCommands(NSApp.mainMenu)
-        if let c = currentController,
-           let browser = c.content.focusedBrowserController ?? c.content.browserControllers.values.first {
-            let sid = browser.surfaceID
-            items.append(CommandPalette.Item(title: "Browser: Reload", detail: browser.logicalURLString) {
-                browser.reload(hard: false)
-            })
-            items.append(CommandPalette.Item(title: "Browser: Hard Reload", detail: browser.logicalURLString) {
-                browser.reload(hard: true)
-            })
-            items.append(CommandPalette.Item(title: "Browser: Focus Address Bar", detail: sid) {
-                c.content.focusSurface(.browser(sid))
-                browser.focusAddressBar()
-            })
-            items.append(CommandPalette.Item(title: "Browser: Toggle Console & Network", detail: sid) {
-                c.content.focusSurface(.browser(sid))
-                browser.toggleConsolePopover()
-            })
-            items.append(CommandPalette.Item(title: "Browser: Close Preview", detail: sid) {
-                SessionManager.shared.userCloseBrowser(sid)
-            })
+        if let c = currentController {
+            items.append(contentsOf: Self.browserPaletteItems(in: c.content))
         }
         if let c = currentController, let agent = panes[c.focusedPane]?.agent, agent.sessionId != nil {
             items.append(CommandPalette.Item(title: "Fork \(agent.name) Session", detail: "in a split") {

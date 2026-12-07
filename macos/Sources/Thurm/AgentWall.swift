@@ -238,7 +238,7 @@ extension SessionManager {
         var tabs = windowTabs(of: host).filter { $0 !== wall && !$0.isQuick }
         let plan = AgentWall.returns(origins: origins, onWall: wall.content.paneIds,
                                      tabs: tabs.map(\.content.paneIds),
-                                     floating: tabs.map { Set($0.content.floating.map(\.pane)) })
+                                     floating: tabs.map { Set($0.content.floating.compactMap(\.pane)) })
         let existing = tabs
         let focused = wall.content.focusedPane
         wall.wall = nil

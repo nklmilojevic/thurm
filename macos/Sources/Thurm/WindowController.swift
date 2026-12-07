@@ -1242,8 +1242,12 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         SessionManager.shared.moveSurfaceCardToNewTab(content.focusedSurface, from: selectedTab)
     }
 
+    var pickTargetBrowser: BrowserPaneController? {
+        content.focusedBrowserController ?? content.browserIds.lazy.compactMap { self.content.browserControllers[$0] }.first
+    }
+
     @objc func pickBrowserElement(_ sender: Any?) {
-        guard let ctrl = content.focusedBrowserController ?? content.browserControllers.values.first else { return }
+        guard let ctrl = pickTargetBrowser else { return }
         ctrl.setPickElementMode(!ctrl.isPickingElement)
     }
 
@@ -1464,7 +1468,7 @@ extension TerminalWindowController: NSMenuItemValidation {
         case #selector(moveFloatingPaneToNewTab(_:)):
             return SessionManager.shared.canMoveCards(selectedTab) && content.isFloatingSurface(content.focusedSurface)
         case #selector(pickBrowserElement(_:)):
-            let ctrl = content.focusedBrowserController ?? content.browserControllers.values.first
+            let ctrl = pickTargetBrowser
             menuItem.title = (ctrl?.isPickingElement == true) ? "Stop Picking Element" : "Pick Browser Element"
             return !isQuick && ctrl != nil
         default:

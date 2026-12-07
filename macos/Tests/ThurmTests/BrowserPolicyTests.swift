@@ -732,6 +732,90 @@ final class BrowserPolicyTests: XCTestCase {
         mgr.handleUiCommand("BrowserClose", payload: ["id": "boxA-ui"], sourceHost: "boxA")
         XCTAssertNil(mgr.specs["boxA-ui"])
     }
+
+    // MARK: - 7. Explicit --pane Rejects Unmatched Targets & Ambiguous Multi-Host Pane IDs
+
+    func testUnmatchedExplicitPaneNeverFallsBackToFocusedBrowser() {
+        let mgr = BrowserManager.shared
+        let savedOpen = mgr.onOpenSurface
+        defer {
+            mgr.onOpenSurface = savedOpen
+            mgr.resetAllForTesting()
+        }
+        mgr.onOpenSurface = { _, _ in true }
+
+        func call(_ req: [String: Any], sourceHost: HostId = localHost) -> (result: Any?, error: String?) {
+            var out: (Any?, String?) = (nil, "not called")
+            mgr.handleExtRequest(req, sourceHost: sourceHost) { res, err in
+                out = (res, err)
+            }
+            return out
+        }
+
+        // Open a sole focused browser paired with pane 10.
+        XCTAssertNil(call(["kind": "browser_open", "id": "focused-b", "url": "http://localhost:3000/", "pane": 10]).error)
+        XCTAssertEqual(mgr.lastFocusedID, "focused-b")
+
+        // Every targeted browser operation with an unmatched explicit --pane must fail closed
+        // instead of falling back to lastFocusedID or sole-surface fallback.
+        let unmatchedOps: [[String: Any]] = [
+            ["kind": "browser_close", "pane": 999],
+            ["kind": "browser_eval", "pane": 999, "script": "1+1"],
+            ["kind": "browser_click", "pane": 999, "selector": "#btn"],
+            ["kind": "browser_navigate", "pane": 999, "url": "https://example.com"],
+            ["kind": "browser_reload", "pane": 999],
+            ["kind": "browser_console", "pane": 999],
+            ["kind": "browser_network", "pane": 999],
+            ["kind": "browser_screenshot", "pane": 999],
+            ["kind": "browser_wait", "pane": 999, "load": true],
+        ]
+        for op in unmatchedOps {
+            let res = call(op)
+            XCTAssertEqual(res.error, "no browser surface paired with pane 999", "unexpected error for \(op)")
+            XCTAssertNotNil(mgr.specs["focused-b"], "focused surface must remain intact after unmatched --pane")
+        }
+    }
+
+    func testMultiHostPaneIDCollisionIsDeterministicAndNeverGuessesHost() {
+        let mgr = BrowserManager.shared
+        let savedPanes = SessionManager.shared.panes
+        let savedOpen = mgr.onOpenSurface
+        defer {
+            SessionManager.shared.panes = savedPanes
+            mgr.onOpenSurface = savedOpen
+            mgr.resetAllForTesting()
+        }
+        mgr.onOpenSurface = { _, _ in true }
+
+        SessionManager.shared.panes[PaneKey("alpha", 7)] = PaneInfo(json: ["id": 7, "alive": true], host: "alpha")
+        SessionManager.shared.panes[PaneKey("beta", 7)] = PaneInfo(json: ["id": 7, "alive": true], host: "beta")
+        SessionManager.shared.panes[PaneKey("alpha", 8)] = PaneInfo(json: ["id": 8, "alive": true], host: "alpha")
+
+        // SessionManager's resolvePaneHost returns nil for ambiguous pane 7 and "alpha" for unique pane 8.
+        XCTAssertNil(mgr.resolvePaneHost?(7))
+        XCTAssertEqual(mgr.resolvePaneHost?(8), "alpha")
+
+        func call(_ req: [String: Any]) -> (result: Any?, error: String?) {
+            var out: (Any?, String?) = (nil, "not called")
+            mgr.handleExtRequest(req, sourceHost: localHost) { res, err in
+                out = (res, err)
+            }
+            return out
+        }
+
+        let ambiguous = call(["kind": "browser_open", "url": "http://localhost:3000/", "pane": 7])
+        XCTAssertEqual(ambiguous.error, "pane 7 is ambiguous across hosts; pass --host")
+
+        // Explicit --host disambiguates cleanly.
+        let explicit = call(["kind": "browser_open", "id": "beta-7", "url": "http://localhost:3000/", "pane": 7, "host": "beta"])
+        XCTAssertNil(explicit.error)
+        XCTAssertEqual(mgr.specs["beta-7"]?.effectiveHost, "beta")
+
+        // Unique pane 8 resolves deterministically to alpha.
+        let unique = call(["kind": "browser_open", "id": "alpha-8", "url": "http://localhost:3000/", "pane": 8])
+        XCTAssertNil(unique.error)
+        XCTAssertEqual(mgr.specs["alpha-8"]?.effectiveHost, "alpha")
+    }
 }
 
 private final class LockedCount: @unchecked Sendable {
