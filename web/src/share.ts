@@ -322,3 +322,26 @@ export function renderPresenceOverlay(
     }
   }
 }
+
+export function shouldVisibilityReconnect(params: {
+  visibilityState: string;
+  open: boolean;
+  stopped: boolean;
+  shareTerminalError: boolean;
+}): boolean {
+  return params.visibilityState === "visible" && !params.open && !params.stopped && !params.shareTerminalError;
+}
+
+export async function resolveOwnerShareState(
+  capShare: boolean,
+  requestShareStatus: () => Promise<{ ShareSession?: ShareSessionState }>,
+): Promise<ShareSessionState> {
+  if (!capShare) return defaultOwnerShareState();
+  try {
+    const statusRes = await requestShareStatus();
+    if (statusRes?.ShareSession) return statusRes.ShareSession;
+  } catch {
+    // Fall back when the daemon or test mock does not implement ShareStatus.
+  }
+  return defaultOwnerShareState();
+}

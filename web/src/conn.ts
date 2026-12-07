@@ -59,9 +59,13 @@ export class Conn {
     await init({ module_or_path: __WASM_URL__ });
   }
 
-  /** Opens the connection, unless one is open or opening: one socket, one session. */
-  connect() {
-    this.stopped = false;
+  /** Opens the connection, unless stopped or one is open/opening: one socket, one session. */
+  connect(options?: { resetStopped?: boolean }) {
+    if (options?.resetStopped) {
+      this.stopped = false;
+    } else if (this.stopped) {
+      return;
+    }
     clearTimeout(this.retry);
     this.retryAt = 0;
     const state = this.ws?.readyState;
@@ -101,10 +105,10 @@ export class Conn {
       this.client = null;
       for (const done of this.pending.values()) done(undefined, "disconnected");
       this.pending.clear();
-      this.onState("closed", ev.reason || (ev.code === 1006 ? "the connection was refused or lost" : ""));
       if (ev.reason === "share revoked" || ev.reason === "access changed" || ev.code === 1008 || ev.code === 4403) {
         this.stopReconnect();
       }
+      this.onState("closed", ev.reason || (ev.code === 1006 ? "the connection was refused or lost" : ""));
       if (!this.stopped) {
         // A hidden tab's timers may be held back for a minute or more; `tick`, which the
         // worker clock drives, retries on time anyway.
@@ -113,6 +117,10 @@ export class Conn {
         this.backoff = Math.min(this.backoff * 2, 30_000);
       }
     };
+  }
+
+  isStopped(): boolean {
+    return this.stopped;
   }
 
   stopReconnect() {

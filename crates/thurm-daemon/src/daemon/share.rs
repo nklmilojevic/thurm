@@ -1187,8 +1187,11 @@ impl Daemon {
                 client
                     .share_interactive
                     .store(auth.interactive, Ordering::Release);
-                client.share_pending.store(false, Ordering::Release);
+                // Publish `share_authenticated` (and all share metadata above) BEFORE clearing
+                // `share_pending` so concurrent `Acquire` readers checking `share_pending` then
+                // `share_authenticated` can never observe `(false, false)`.
                 client.share_authenticated.store(true, Ordering::Release);
+                client.share_pending.store(false, Ordering::Release);
                 Ok(Response::ShareSession(client.share_session_state(false)))
             }
             Err(fail) => {

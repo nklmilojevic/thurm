@@ -37,9 +37,9 @@ const (
 
 	protocolVersion = uint64(18)
 	reqHello        = uint64(0)
-	reqListShares   = uint64(123)
+	reqListShares   = uint64(127)
 	respHello       = uint64(1)
-	respShares      = uint64(51)
+	respShares      = uint64(52)
 )
 
 func main() {

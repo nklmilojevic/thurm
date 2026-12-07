@@ -10,7 +10,9 @@ import {
   parseShareUrl,
   renderPresenceOverlay,
   renderShareBanner,
+  resolveOwnerShareState,
   sanitizeControlReasonInput,
+  shouldVisibilityReconnect,
 } from "./share";
 
 class FakeElement {
@@ -209,5 +211,52 @@ describe("presence and banner safe DOM rendering (XSS inertness)", () => {
     expect(formatShareCountdown(10_000 + 3665_000, 10_000)).toBe("1h 01m");
     expect(sanitizeControlReasonInput("\x00\u{202E}\n   ")).toBeUndefined();
     expect(sanitizeControlReasonInput("a".repeat(200))!.length).toBe(160);
+  });
+
+  test("shouldVisibilityReconnect blocks terminal/stopped/open/hidden reconnects", () => {
+    expect(
+      shouldVisibilityReconnect({ visibilityState: "visible", open: false, stopped: false, shareTerminalError: false }),
+    ).toBe(true);
+    expect(
+      shouldVisibilityReconnect({ visibilityState: "visible", open: false, stopped: true, shareTerminalError: false }),
+    ).toBe(false);
+    expect(
+      shouldVisibilityReconnect({ visibilityState: "visible", open: false, stopped: false, shareTerminalError: true }),
+    ).toBe(false);
+    expect(
+      shouldVisibilityReconnect({ visibilityState: "visible", open: true, stopped: false, shareTerminalError: false }),
+    ).toBe(false);
+    expect(
+      shouldVisibilityReconnect({ visibilityState: "hidden", open: false, stopped: false, shareTerminalError: false }),
+    ).toBe(false);
+  });
+
+  test("resolveOwnerShareState fetches owner peer_id via ShareStatus and falls back safely", async () => {
+    let calls = 0;
+    const withoutCap = await resolveOwnerShareState(false, async () => {
+      calls++;
+      return { ShareSession: { ...defaultOwnerShareState(), peer_id: 42 } };
+    });
+    expect(calls).toBe(0);
+    expect(withoutCap.peer_id).toBe(0);
+
+    const withCap = await resolveOwnerShareState(true, async () => {
+      calls++;
+      return {
+        ShareSession: {
+          ...defaultOwnerShareState(),
+          peer_id: 42,
+          can_edit_layout: true,
+        },
+      };
+    });
+    expect(calls).toBe(1);
+    expect(withCap.peer_id).toBe(42);
+    expect(withCap.is_share).toBe(false);
+
+    const onError = await resolveOwnerShareState(true, async () => {
+      throw new Error("unsupported");
+    });
+    expect(onError).toEqual(defaultOwnerShareState());
   });
 });

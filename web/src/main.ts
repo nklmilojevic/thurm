@@ -99,6 +99,8 @@ import {
   parseShareUrl,
   renderPresenceOverlay,
   renderShareBanner,
+  resolveOwnerShareState,
+  shouldVisibilityReconnect,
 } from "./share";
 import {
   TodoClientStore,
@@ -457,6 +459,7 @@ function applyShareSessionState(next: ShareSessionState) {
   }
   syncShareBanner();
   syncCockpitBar();
+  for (const pane of panePresence.keys()) syncPanePresence(pane);
   renderNotices();
   renderWorkingAgents();
   if (todoDrawerOpen) {
@@ -831,7 +834,9 @@ async function hello(h: Hello) {
   compatible = !!h.compatible && !h.error;
   if (!compatible) {
     if (shareBootstrap.isShare) {
+      shareTerminalError = true;
       conn.stopReconnect();
+      conn.disconnect();
     }
     banner(
       h.error
@@ -862,6 +867,7 @@ async function hello(h: Hello) {
 
   if (shareBootstrap.isShare) {
     if (!capShare) {
+      shareTerminalError = true;
       banner("Share authentication failed: host daemon does not support sharing.");
       conn.stopReconnect();
       conn.disconnect();
@@ -879,6 +885,7 @@ async function hello(h: Hello) {
       }
       applyShareSessionState(authRes.ShareSession);
     } catch (err) {
+      shareTerminalError = true;
       const msg = err instanceof Error ? err.message : String(err);
       banner(`Share authentication failed: ${msg}`);
       conn.stopReconnect();
@@ -886,7 +893,11 @@ async function hello(h: Hello) {
       return;
     }
   } else {
-    applyShareSessionState(defaultOwnerShareState());
+    const ownerState = await resolveOwnerShareState(
+      capShare,
+      () => conn.request("ShareStatus") as Promise<{ ShareSession?: ShareSessionState }>,
+    );
+    applyShareSessionState(ownerState);
   }
 
   conn
@@ -4071,8 +4082,8 @@ async function main() {
     if (conn.open) {
       conn.disconnect();
       $("disconnect").textContent = "Connect";
-    } else {
-      conn.connect();
+    } else if (!shareTerminalError) {
+      conn.connect({ resetStopped: true });
       $("disconnect").textContent = "Disconnect";
     }
   };
@@ -4094,7 +4105,16 @@ async function main() {
   addEventListener("blur", syncFocus);
   document.addEventListener("visibilitychange", () => {
     syncFocus();
-    if (document.visibilityState === "visible" && !conn.open && !shareTerminalError) conn.connect();
+    if (
+      shouldVisibilityReconnect({
+        visibilityState: document.visibilityState,
+        open: conn.open,
+        stopped: conn.isStopped(),
+        shareTerminalError,
+      })
+    ) {
+      conn.connect();
+    }
   });
   // Ctrl+W (delete a word in a shell) would close the tab.
   addEventListener("beforeunload", (e) => {
