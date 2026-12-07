@@ -19,7 +19,7 @@ use std::io::{ErrorKind, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -239,9 +239,19 @@ fn accept_loop(
 
 fn send_busy_503(stream: &mut TcpStream) {
     let _ = stream.set_write_timeout(Some(BUSY_WRITE_TIMEOUT));
-    let _ = stream.set_nonblocking(true);
+    // Briefly wait for any already-in-flight request bytes (e.g. client `write_all` racing with
+    // `accept`) and drain them before closing, so closing the socket does not emit a TCP RST
+    // that masks the 503 response on the client.
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
     let mut drain = [0u8; 1024];
     let _ = stream.read(&mut drain);
+    let _ = stream.set_nonblocking(true);
+    for _ in 0..16 {
+        match stream.read(&mut drain) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
     let _ = stream.set_nonblocking(false);
     let _ = write_http_response(
         stream,
@@ -249,7 +259,6 @@ fn send_busy_503(stream: &mut TcpStream) {
         &[("Content-Type", "text/plain; charset=utf-8")],
         b"too many concurrent connections\n",
     );
-    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 fn handle_connection(mut stream: TcpStream, state: &HttpServerState) {
@@ -1124,22 +1133,109 @@ pub(crate) fn generate_hex_token<const N_BYTES: usize>() -> std::io::Result<Stri
     Ok(out)
 }
 
-/// Writes `token` to `path` using `O_NOFOLLOW | O_CREAT | O_WRONLY | O_NONBLOCK | O_CLOEXEC`,
-/// verifies `fstat` is a regular file, enforces `0o600` via `fchmod`, truncates via `ftruncate`,
-/// writes `token`, and flushes via `sync_all`.
+/// Writes `token` to `path` by traversing every directory component from `/` with
+/// `O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC` (normalizing only fixed macOS root aliases
+/// `/tmp`, `/var`, `/etc` -> `/private/*`) and opening the final component with
+/// `openat(..., O_NOFOLLOW | O_CREAT | O_WRONLY | O_NONBLOCK | O_CLOEXEC, 0o600)`, then verifying
+/// `fstat` is a regular file, enforcing `0o600` via `fchmod`, truncating via `ftruncate`,
+/// writing `token`, and flushing via `sync_all`.
 pub(crate) fn write_token_file_private(path: &Path, token: &str) -> std::io::Result<()> {
-    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-        std::io::Error::new(
-            ErrorKind::InvalidInput,
-            "token-file path contains interior NUL byte",
-        )
-    })?;
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
 
-    // SAFETY: `c_path` is a valid NUL-terminated CString; flags do not include O_TRUNC so a
+    #[cfg(target_os = "macos")]
+    let abs = {
+        let mut rewritten = abs;
+        for (alias, real) in [
+            ("/tmp", "/private/tmp"),
+            ("/var", "/private/var"),
+            ("/etc", "/private/etc"),
+        ] {
+            if let Ok(rest) = rewritten.strip_prefix(alias) {
+                rewritten = Path::new(real).join(rest);
+                break;
+            }
+        }
+        rewritten
+    };
+
+    let mut parts: Vec<CString> = Vec::new();
+    for comp in abs.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "token-file path must not contain '..'",
+                ));
+            }
+            Component::Normal(seg) => {
+                let c = CString::new(seg.as_bytes()).map_err(|_| {
+                    std::io::Error::new(
+                        ErrorKind::InvalidInput,
+                        "token-file path contains interior NUL byte",
+                    )
+                })?;
+                parts.push(c);
+            }
+            Component::Prefix(_) => {
+                return Err(std::io::Error::new(
+                    ErrorKind::InvalidInput,
+                    "unsupported token-file path prefix",
+                ));
+            }
+        }
+    }
+    let Some((file_name, dir_parts)) = parts.split_last() else {
+        return Err(std::io::Error::new(
+            ErrorKind::InvalidInput,
+            "token-file path must name a file",
+        ));
+    };
+
+    let root_c = CString::new("/").expect("static root path");
+    // SAFETY: `root_c` is static NUL-terminated `"/"`.
+    let root_fd = unsafe {
+        libc::open(
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if root_fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `root_fd` is a newly opened descriptor owned exclusively here.
+    let mut cur_dir = unsafe { OwnedFd::from_raw_fd(root_fd) };
+
+    for seg in dir_parts {
+        // SAFETY: `cur_dir` is a valid directory fd and `seg` is a single NUL-terminated component.
+        let next_fd = unsafe {
+            libc::openat(
+                cur_dir.as_raw_fd(),
+                seg.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ENOTDIR) && is_symlink_at(&cur_dir, seg) {
+                return Err(std::io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            return Err(err);
+        }
+        // SAFETY: `next_fd` is a newly opened directory fd owned exclusively here.
+        cur_dir = unsafe { OwnedFd::from_raw_fd(next_fd) };
+    }
+
+    // SAFETY: `cur_dir` is a verified non-symlink directory fd; flags omit O_TRUNC so a
     // pre-existing non-regular file cannot be truncated before `fstat` validates S_ISREG.
     let raw_fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
+        libc::openat(
+            cur_dir.as_raw_fd(),
+            file_name.as_ptr(),
             libc::O_NOFOLLOW | libc::O_CREAT | libc::O_WRONLY | libc::O_NONBLOCK | libc::O_CLOEXEC,
             0o600 as libc::c_uint,
         )
@@ -1173,6 +1269,20 @@ pub(crate) fn write_token_file_private(path: &Path, token: &str) -> std::io::Res
     file.write_all(token.as_bytes())?;
     file.sync_all()?;
     Ok(())
+}
+
+fn is_symlink_at(dir_fd: &OwnedFd, seg: &CString) -> bool {
+    // SAFETY: `st` is zero-initialized and `fstatat` checks `AT_SYMLINK_NOFOLLOW`.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            seg.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        ) == 0
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+    }
 }
 
 #[cfg(test)]
@@ -1432,6 +1542,17 @@ mod tests {
         let err = write_token_file_private(&link, &token).unwrap_err();
         assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+
+        // Intermediate parent directory symlink (`dir_symlink/tok`) is also refused.
+        let victim_dir = dir.0.join("victim_dir");
+        std::fs::create_dir_all(&victim_dir).unwrap();
+        let victim_tok = victim_dir.join("tok");
+        std::fs::write(&victim_tok, "keep-dir").unwrap();
+        let dir_link = dir.0.join("dir_symlink");
+        std::os::unix::fs::symlink(&victim_dir, &dir_link).unwrap();
+        let err = write_token_file_private(&dir_link.join("tok"), &token).unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+        assert_eq!(std::fs::read_to_string(&victim_tok).unwrap(), "keep-dir");
     }
 
     #[test]
