@@ -26,6 +26,7 @@ import {
   decodeWidgetsChangedNotice,
   decodeWidgetsSnapshot,
   panelSelectionKey,
+  reconcilePluginInspectorTabs,
   renderBadgePill,
   renderPluginPanel,
   renderSafeMarkdown,
@@ -37,6 +38,7 @@ import {
 } from "./widgets";
 
 type MockNode = {
+  id: string;
   nodeType: number;
   tagName?: string;
   className: string;
@@ -55,16 +57,48 @@ type MockNode = {
     width?: string;
     setProperty: (k: string, v: string) => void;
   };
+  parentNode: MockNode | null;
+  readonly nextSibling: MockNode | null;
   children: MockNode[];
   onclick: (() => void) | null;
+  focus: () => void;
+  remove: () => void;
+  insertBefore: (newNode: MockNode, refNode: MockNode | null) => MockNode;
   setAttribute: (k: string, v: string) => void;
   append: (...nodes: Array<MockNode | string>) => void;
   replaceChildren: (...nodes: Array<MockNode | string>) => void;
 };
 
 function makeMockDocument() {
+  const doc: {
+    activeElement: MockNode | null;
+    createElement: (tag: string) => MockNode;
+    createTextNode: (text: string) => MockNode;
+    createDocumentFragment: () => MockNode;
+  } = {
+    activeElement: null,
+    createElement: (tag: string) => createNode(tag, 1),
+    createTextNode: (text: string) => makeTextNode(text),
+    createDocumentFragment: () => createNode("#fragment", 11),
+  };
+
+  const attachChild = (parent: MockNode, child: MockNode, index?: number) => {
+    if (child.parentNode) {
+      if (doc.activeElement === child) doc.activeElement = null;
+      const oldIdx = child.parentNode.children.indexOf(child);
+      if (oldIdx >= 0) child.parentNode.children.splice(oldIdx, 1);
+    }
+    child.parentNode = parent;
+    if (index === undefined || index < 0 || index >= parent.children.length) {
+      parent.children.push(child);
+    } else {
+      parent.children.splice(index, 0, child);
+    }
+  };
+
   const createNode = (tagName: string, nodeType = 1): MockNode => {
     const node: MockNode = {
+      id: "",
       nodeType,
       tagName: tagName.toUpperCase(),
       className: "",
@@ -84,24 +118,59 @@ function makeMockDocument() {
           this.props[k] = v;
         },
       },
+      parentNode: null,
+      get nextSibling() {
+        if (!this.parentNode) return null;
+        const idx = this.parentNode.children.indexOf(this);
+        return idx >= 0 && idx + 1 < this.parentNode.children.length
+          ? this.parentNode.children[idx + 1]
+          : null;
+      },
       children: [],
       onclick: null,
+      focus() {
+        doc.activeElement = this;
+      },
+      remove() {
+        if (!this.parentNode) return;
+        if (doc.activeElement === this) doc.activeElement = null;
+        const idx = this.parentNode.children.indexOf(this);
+        if (idx >= 0) this.parentNode.children.splice(idx, 1);
+        this.parentNode = null;
+      },
+      insertBefore(newNode: MockNode, refNode: MockNode | null) {
+        if (refNode === null) {
+          attachChild(this, newNode);
+          return newNode;
+        }
+        const idx = this.children.indexOf(refNode);
+        attachChild(this, newNode, idx >= 0 ? idx : undefined);
+        return newNode;
+      },
       setAttribute(k: string, v: string) {
         this.attributes[k] = v;
       },
       append(...items: Array<MockNode | string>) {
         for (const item of items) {
           if (typeof item === "string") {
-            this.children.push(makeTextNode(item));
+            attachChild(this, makeTextNode(item));
           } else if (item.nodeType === 11) {
-            for (const c of item.children) this.children.push(c);
+            const moved = [...item.children];
             item.children = [];
+            for (const c of moved) {
+              c.parentNode = null;
+              attachChild(this, c);
+            }
           } else {
-            this.children.push(item);
+            attachChild(this, item);
           }
         }
       },
       replaceChildren(...items: Array<MockNode | string>) {
+        for (const c of this.children) {
+          if (doc.activeElement === c) doc.activeElement = null;
+          c.parentNode = null;
+        }
         this.children = [];
         this.append(...items);
       },
@@ -115,11 +184,7 @@ function makeMockDocument() {
     textContent: text,
   });
 
-  return {
-    createElement: (tag: string) => createNode(tag, 1),
-    createTextNode: (text: string) => makeTextNode(text),
-    createDocumentFragment: () => createNode("#fragment", 11),
-  };
+  return doc;
 }
 
 function withMockDocument<T>(fn: (doc: ReturnType<typeof makeMockDocument>) => T): T {
@@ -631,5 +696,117 @@ describe("strictly text-only DOM, XSS defense & scalar sanitization", () => {
     ]) {
       expect(css).toContain(selector);
     }
+  });
+
+  test("renderSafeMarkdown terminates cleanly on bare list markers and bare headings", () => {
+    withMockDocument(() => {
+      for (const sample of ["- ", "*  ", "a\n- ", "a\n* ", "# ", "a\n# "]) {
+        const frag = renderSafeMarkdown(sample) as unknown as MockNode;
+        expect(collectNodesByTag(frag, "p").length).toBeGreaterThanOrEqual(1);
+        expect(collectNodesByTag(frag, "ul")).toHaveLength(0);
+        expect(collectText(frag)).toContain(sample.includes("a") ? "a" : sample[0]);
+      }
+    });
+  });
+
+  test("reconcilePluginInspectorTabs reuses tab buttons in place and preserves focus across refreshes", () => {
+    withMockDocument((doc) => {
+      const strip = doc.createElement("div");
+      const tasksTab = doc.createElement("button");
+      tasksTab.id = "inspector-tab-tasks";
+      const diffTab = doc.createElement("button");
+      diffTab.id = "inspector-tab-diff";
+      const closeBtn = doc.createElement("button");
+      closeBtn.id = "inspector-close";
+      strip.append(tasksTab, diffTab, closeBtn);
+
+      const tabButtons = new Map<string, HTMLButtonElement>();
+      const makePanel = (id: string, title: string, icon: string | null = null): PanelInfo => ({
+        plugin: "plugin:demo",
+        id,
+        pane: 4,
+        title,
+        icon,
+        order: 0,
+        nodes: [],
+        updated_seq: 1,
+      });
+
+      const p1 = makePanel("alpha", "Alpha", "doc.text");
+      const p2 = makePanel("beta", "Beta");
+      const k1 = panelSelectionKey(p1);
+      const k2 = panelSelectionKey(p2);
+
+      // Initial render with [alpha, beta]
+      const r1 = reconcilePluginInspectorTabs({
+        tabsStrip: strip as unknown as HTMLElement,
+        closeBtn: closeBtn as unknown as HTMLElement,
+        tabButtons,
+        panels: [p1, p2],
+        inspectorTab: "plugin",
+        activeKey: k1,
+        onSelectPanel: () => {},
+      });
+      expect(r1.activeTabId).toBe("inspector-tab-plugin-0");
+      expect(strip.children.map((c) => c.id)).toEqual([
+        "inspector-tab-tasks",
+        "inspector-tab-diff",
+        "inspector-tab-plugin-0",
+        "inspector-tab-plugin-1",
+        "inspector-close",
+      ]);
+
+      const btnAlpha = tabButtons.get(k1)! as unknown as MockNode;
+      const btnBeta = tabButtons.get(k2)! as unknown as MockNode;
+      btnAlpha.focus();
+      expect(doc.activeElement).toBe(btnAlpha);
+
+      // Refresh with updated title/icon + selection change + new sibling inserted before closeBtn
+      const p1Updated = makePanel("alpha", "Alpha v2", "checkmark.circle");
+      const p3 = makePanel("gamma", "Gamma");
+      const k3 = panelSelectionKey(p3);
+      const r2 = reconcilePluginInspectorTabs({
+        tabsStrip: strip as unknown as HTMLElement,
+        closeBtn: closeBtn as unknown as HTMLElement,
+        tabButtons,
+        panels: [p3, p1Updated, p2],
+        inspectorTab: "plugin",
+        activeKey: k2,
+        onSelectPanel: () => {},
+      });
+
+      // Exact button instances preserved and focus remains on btnAlpha
+      expect(tabButtons.get(k1) as unknown as MockNode).toBe(btnAlpha);
+      expect(tabButtons.get(k2) as unknown as MockNode).toBe(btnBeta);
+      expect(doc.activeElement).toBe(btnAlpha);
+      expect(btnAlpha.title).toBe("Alpha v2");
+      expect(collectText(btnAlpha)).toContain("Alpha v2");
+      expect(btnAlpha.attributes["aria-selected"]).toBe("false");
+      expect(btnBeta.attributes["aria-selected"]).toBe("true");
+      expect(r2.activeTabId).toBe("inspector-tab-plugin-2");
+      expect(strip.children[strip.children.length - 1]).toBe(closeBtn);
+      expect(tabButtons.has(k3)).toBe(true);
+
+      // Remove gamma and beta: alpha remains same instance & focused before closeBtn
+      reconcilePluginInspectorTabs({
+        tabsStrip: strip as unknown as HTMLElement,
+        closeBtn: closeBtn as unknown as HTMLElement,
+        tabButtons,
+        panels: [p1Updated],
+        inspectorTab: "plugin",
+        activeKey: k1,
+        onSelectPanel: () => {},
+      });
+      expect(tabButtons.get(k1) as unknown as MockNode).toBe(btnAlpha);
+      expect(tabButtons.has(k2)).toBe(false);
+      expect(tabButtons.has(k3)).toBe(false);
+      expect(doc.activeElement).toBe(btnAlpha);
+      expect(strip.children.map((c) => c.id)).toEqual([
+        "inspector-tab-tasks",
+        "inspector-tab-diff",
+        "inspector-tab-plugin-0",
+        "inspector-close",
+      ]);
+    });
   });
 });

@@ -384,13 +384,7 @@ final class SidebarHeadingView: NSView {
          host: HostId? = nil, widgetStore: PluginWidgetStore = Extensions.shared.widgets) {
         label = NSTextField(labelWithString: title)
         self.widgetStore = widgetStore
-        if let host {
-            self.resolvedHost = host
-        } else if symbol != nil {
-            self.resolvedHost = title == SidebarHosts.title(localHost) ? localHost : title
-        } else {
-            self.resolvedHost = nil
-        }
+        self.resolvedHost = host.flatMap { $0.isEmpty ? nil : $0 }
         super.init(frame: .zero)
         let chrome = SessionManager.shared.config.chrome
         label.lineBreakMode = .byTruncatingTail
@@ -960,7 +954,7 @@ final class TabRowView: NSTableCellView {
             titleEnd.constant = -6
             let hidden = pluginBadgeStack.isHidden
             pluginBadgeZeroWidth.isActive = hidden
-            subtitleEnd.constant = hidden ? 0 : -4
+            subtitleEnd.constant = (!hidden || !shortcut.stringValue.isEmpty) ? -4 : 0
             pluginBadgeEnd.constant = (!hidden && !shortcut.stringValue.isEmpty) ? -4 : 0
         }
     }
@@ -978,6 +972,7 @@ final class TabRowView: NSTableCellView {
 
     var pluginBadgeTextsForTesting: [String] { pluginBadgeStack.badgeTexts }
     var isPluginBadgesHiddenForTesting: Bool { pluginBadgeStack.isHidden }
+    var subtitleTrailingSpacingForTesting: CGFloat { subtitleEnd.constant }
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")

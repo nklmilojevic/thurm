@@ -84,9 +84,9 @@ import {
   buildPanelActionRequest,
   decodeWidgetsSnapshot,
   panelSelectionKey,
+  reconcilePluginInspectorTabs,
   renderBadgePill,
   renderPluginPanel,
-  widgetIconGlyph,
   type PanelActionInvoke,
   type PanelInfo,
 } from "./widgets";
@@ -320,6 +320,7 @@ let widgetRefreshInFlight = false;
 let widgetRefreshPending = false;
 const widgetBusyButtons = new Set<string>();
 const widgetPanelErrors = new Map<string, string>();
+const pluginTabButtons = new Map<string, HTMLButtonElement>();
 
 let diffScope: GitDiffScope = "working";
 let diffData: GitDiff | null = null;
@@ -741,39 +742,17 @@ function syncInspectorChrome() {
   const activePanel = inspectorTab === "plugin" ? resolveActivePluginPanel() : null;
   const activeKey = activePanel ? panelSelectionKey(activePanel) : null;
   if (tabsStrip) {
-    tabsStrip.querySelectorAll(".inspector-tab-plugin").forEach((el) => el.remove());
-    let activeTabId: string | null = null;
-    panels.forEach((panel, idx) => {
-      const key = panelSelectionKey(panel);
-      const selectedTab = inspectorTab === "plugin" && key === activeKey;
-      const tabBtn = document.createElement("button");
-      const tabId = `inspector-tab-plugin-${idx}`;
-      tabBtn.id = tabId;
-      tabBtn.type = "button";
-      tabBtn.className = "inspector-tab inspector-tab-plugin";
-      tabBtn.setAttribute("role", "tab");
-      tabBtn.setAttribute("aria-selected", String(selectedTab));
-      tabBtn.setAttribute("aria-controls", "plugin-panel");
-      tabBtn.title = panel.title;
-      const glyph = widgetIconGlyph(panel.icon);
-      if (glyph) {
-        const iconSpan = document.createElement("span");
-        iconSpan.className = "widget-tab-icon";
-        iconSpan.setAttribute("aria-hidden", "true");
-        iconSpan.textContent = glyph;
-        tabBtn.append(iconSpan);
-      }
-      const lbl = document.createElement("span");
-      lbl.className = "widget-tab-label";
-      lbl.textContent = panel.title;
-      tabBtn.append(lbl);
-      tabBtn.onclick = () => {
+    const { activeTabId } = reconcilePluginInspectorTabs({
+      tabsStrip,
+      closeBtn,
+      tabButtons: pluginTabButtons,
+      panels,
+      inspectorTab,
+      activeKey,
+      onSelectPanel: (key) => {
         activePluginPanelKey = key;
         setInspectorDrawer(true, "plugin");
-      };
-      if (selectedTab) activeTabId = tabId;
-      if (closeBtn) tabsStrip.insertBefore(tabBtn, closeBtn);
-      else tabsStrip.append(tabBtn);
+      },
     });
     if (drawer) {
       let pluginPanel = document.getElementById("plugin-panel");

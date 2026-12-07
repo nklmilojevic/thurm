@@ -874,6 +874,9 @@ function appendInlineMarkdown(
   flush();
 }
 
+const LIST_ITEM_RE = /^\s*[-*]\s+(\S.*)$/;
+const HEADING_RE = /^(#{1,6})\s+(\S.*)$/;
+
 export function renderSafeMarkdown(rawText: string): DocumentFragment {
   const frag = document.createDocumentFragment();
   const safe = sanitizeWidgetText(rawText, true, WIDGET_MAX_MARKDOWN_BYTES);
@@ -887,7 +890,7 @@ export function renderSafeMarkdown(rawText: string): DocumentFragment {
       i++;
       continue;
     }
-    const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
+    const headingMatch = HEADING_RE.exec(trimmed);
     if (headingMatch) {
       const h3 = document.createElement("h3");
       h3.className = `widget-md-h widget-md-h${Math.min(3, headingMatch[1].length)}`;
@@ -896,11 +899,11 @@ export function renderSafeMarkdown(rawText: string): DocumentFragment {
       i++;
       continue;
     }
-    if (/^\s*[-*]\s+/.test(line)) {
+    if (LIST_ITEM_RE.test(line)) {
       const ul = document.createElement("ul");
       ul.className = "widget-md-list";
       while (i < lines.length) {
-        const listMatch = /^\s*[-*]\s+(.+)$/.exec(lines[i]);
+        const listMatch = LIST_ITEM_RE.exec(lines[i]);
         if (!listMatch) break;
         const li = document.createElement("li");
         appendInlineMarkdown(li, listMatch[1]);
@@ -914,11 +917,15 @@ export function renderSafeMarkdown(rawText: string): DocumentFragment {
     while (i < lines.length) {
       const cur = lines[i];
       const curTrim = cur.trim();
-      if (!curTrim || /^(#{1,6})\s+/.test(curTrim) || /^\s*[-*]\s+/.test(cur)) {
+      if (!curTrim || HEADING_RE.test(curTrim) || LIST_ITEM_RE.test(cur)) {
         break;
       }
       paraLines.push(cur);
       i++;
+    }
+    if (paraLines.length === 0) {
+      i++;
+      continue;
     }
     const p = document.createElement("p");
     p.className = "widget-md-p";
@@ -1266,4 +1273,121 @@ export function renderPluginPanel(
   }
 
   container.replaceChildren(head, body);
+}
+
+export type ReconcilePluginTabsParams = {
+  tabsStrip: HTMLElement;
+  closeBtn: HTMLElement | null;
+  tabButtons: Map<string, HTMLButtonElement>;
+  panels: readonly PanelInfo[];
+  inspectorTab: "tasks" | "diff" | "plugin";
+  activeKey: string | null;
+  onSelectPanel: (key: string) => void;
+};
+
+function findChildByClass(el: HTMLElement, className: string): HTMLElement | null {
+  for (let i = 0; i < el.children.length; i++) {
+    const child = el.children[i] as HTMLElement;
+    if (child.className === className) return child;
+  }
+  return null;
+}
+
+export function reconcilePluginInspectorTabs(params: ReconcilePluginTabsParams): {
+  activeTabId: string | null;
+} {
+  const { tabsStrip, closeBtn, tabButtons, panels, inspectorTab, activeKey, onSelectPanel } = params;
+  const prevActiveEl = typeof document !== "undefined" ? document.activeElement : null;
+  let focusedBtn: HTMLButtonElement | null = null;
+  if (prevActiveEl) {
+    for (const btn of tabButtons.values()) {
+      if (btn === prevActiveEl) {
+        focusedBtn = btn;
+        break;
+      }
+    }
+  }
+
+  const desiredKeys = new Set<string>();
+  for (const panel of panels) {
+    desiredKeys.add(panelSelectionKey(panel));
+  }
+
+  for (const [key, btn] of tabButtons) {
+    if (!desiredKeys.has(key)) {
+      if (btn === focusedBtn) focusedBtn = null;
+      btn.remove();
+      tabButtons.delete(key);
+    }
+  }
+
+  let activeTabId: string | null = null;
+  const orderedButtons: HTMLButtonElement[] = [];
+
+  for (let idx = 0; idx < panels.length; idx++) {
+    const panel = panels[idx];
+    const key = panelSelectionKey(panel);
+    const selectedTab = inspectorTab === "plugin" && key === activeKey;
+    const tabId = `inspector-tab-plugin-${idx}`;
+
+    let tabBtn = tabButtons.get(key);
+    if (!tabBtn) {
+      tabBtn = document.createElement("button");
+      tabBtn.type = "button";
+      tabBtn.className = "inspector-tab inspector-tab-plugin";
+      tabBtn.setAttribute("role", "tab");
+      tabBtn.setAttribute("aria-controls", "plugin-panel");
+      tabBtn.dataset.panelKey = key;
+      tabBtn.onclick = () => onSelectPanel(key);
+      tabButtons.set(key, tabBtn);
+    }
+
+    if (tabBtn.id !== tabId) tabBtn.id = tabId;
+    tabBtn.setAttribute("aria-selected", String(selectedTab));
+    if (tabBtn.title !== panel.title) tabBtn.title = panel.title;
+
+    let lbl = findChildByClass(tabBtn, "widget-tab-label");
+    if (!lbl) {
+      lbl = document.createElement("span");
+      lbl.className = "widget-tab-label";
+      tabBtn.append(lbl);
+    }
+    if (lbl.textContent !== panel.title) {
+      lbl.textContent = panel.title;
+    }
+
+    const glyph = widgetIconGlyph(panel.icon);
+    let iconSpan = findChildByClass(tabBtn, "widget-tab-icon");
+    if (glyph) {
+      if (!iconSpan) {
+        iconSpan = document.createElement("span");
+        iconSpan.className = "widget-tab-icon";
+        iconSpan.setAttribute("aria-hidden", "true");
+        tabBtn.insertBefore(iconSpan, lbl);
+      }
+      if (iconSpan.textContent !== glyph) {
+        iconSpan.textContent = glyph;
+      }
+    } else if (iconSpan) {
+      iconSpan.remove();
+    }
+
+    if (selectedTab) activeTabId = tabId;
+    orderedButtons.push(tabBtn);
+  }
+
+  let anchor: Node | null = closeBtn && closeBtn.parentNode === tabsStrip ? closeBtn : null;
+  for (let i = orderedButtons.length - 1; i >= 0; i--) {
+    const tabBtn = orderedButtons[i];
+    if (tabBtn.parentNode !== tabsStrip || tabBtn.nextSibling !== anchor) {
+      tabsStrip.insertBefore(tabBtn, anchor);
+    }
+    anchor = tabBtn;
+  }
+
+  if (focusedBtn && typeof document !== "undefined" && document.activeElement !== focusedBtn) {
+    focusedBtn.focus();
+  }
+
+  return { activeTabId };
 }

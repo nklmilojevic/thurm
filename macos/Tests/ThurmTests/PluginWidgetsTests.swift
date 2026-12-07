@@ -688,6 +688,78 @@ final class PluginWidgetsTests: XCTestCase {
         row.layoutSubtreeIfNeeded()
         XCTAssertTrue(row.isPluginBadgesHiddenForTesting)
         XCTAssertFalse(row.hasAmbiguousLayout)
+        XCTAssertEqual(row.subtitleTrailingSpacingForTesting, 0)
+
+        // Non-compact row with shortcut hint and no plugin badges keeps the 4pt trailing gap
+        var tabWithShortcut = tab
+        tabWithShortcut.trailingDetail = "2s ago"
+        row.configure(tabWithShortcut, compact: false)
+        row.layoutSubtreeIfNeeded()
+        XCTAssertTrue(row.isPluginBadgesHiddenForTesting)
+        XCTAssertEqual(row.shownShortcut, "2s ago")
+        XCTAssertEqual(row.subtitleTrailingSpacingForTesting, -4)
+        XCTAssertFalse(row.hasAmbiguousLayout)
+    }
+
+    func testSidebarHeadingUsesExplicitHostAndNeverGuessesFromTitle() {
+        let store = PluginWidgetStore()
+        store.applySnapshot(
+            PluginWidgetsSnapshot(
+                badges: [
+                    PluginBadgeInfo(
+                        plugin: "p",
+                        id: "local-g",
+                        pane: nil,
+                        text: "LocalOnly",
+                        icon: nil,
+                        tone: .neutral,
+                        tooltip: nil,
+                        target: .both,
+                        order: 0,
+                        updatedSeq: 1
+                    ),
+                ],
+                panels: [],
+                seq: 1
+            ),
+            for: localHost
+        )
+        store.applySnapshot(
+            PluginWidgetsSnapshot(
+                badges: [
+                    PluginBadgeInfo(
+                        plugin: "p",
+                        id: "remote-g",
+                        pane: nil,
+                        text: "RemoteMac",
+                        icon: nil,
+                        tone: .accent,
+                        tooltip: nil,
+                        target: .both,
+                        order: 0,
+                        updatedSeq: 1
+                    ),
+                ],
+                panels: [],
+                seq: 1
+            ),
+            for: "remote-mac"
+        )
+
+        let remoteTitledLocal = SidebarHeadingView(
+            "This Mac",
+            symbol: "globe",
+            detail: nil,
+            host: "remote-mac",
+            widgetStore: store
+        )
+        XCTAssertEqual(remoteTitledLocal.globalBadgeTextsForTesting, ["RemoteMac"])
+
+        let nilHostHeading = SidebarHeadingView("This Mac", symbol: "desktopcomputer", host: nil, widgetStore: store)
+        XCTAssertTrue(nilHostHeading.globalBadgeTextsForTesting.isEmpty)
+
+        let emptyHostHeading = SidebarHeadingView("This Mac", symbol: "desktopcomputer", host: "", widgetStore: store)
+        XCTAssertTrue(emptyHostHeading.globalBadgeTextsForTesting.isEmpty)
     }
 
     func testDeepPluginPanelViewHostsCleanly() {

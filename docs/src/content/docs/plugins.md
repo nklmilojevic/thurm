@@ -291,6 +291,27 @@ combines `thurm.git.status`, `thurm.todo`, `thurm.agent.explain`, and
 widgets to surface branch, checklist progress, and agent status in the sidebar
 and inspector.
 
+`install` clones the repository into the plugins directory (the name drops a
+`thurm-` prefix; `--name` picks another). `disable` and `enable` change
+`plugins.disabled` in `config.toml`:
+
+```toml
+[plugins]
+enabled = true            # false runs no plugin, init.lua included
+disabled = ["watcher"]
+
+[plugins.settings]
+git-tools = { remote = "origin", fetch_every = 300 }
+```
+
+A plugin's settings reach it as `thurm.settings`, or as JSON in
+`THURM_PLUGIN_SETTINGS` for a program. Reloading the configuration starts new
+plugins and those that failed to start, stops removed and disabled ones, and
+restarts those whose settings changed and the Lua ones. A Lua plugin (or
+`init.lua`) whose new code doesn't compile keeps running as it was, and one
+whose new code fails as it starts runs its code that worked again; the error
+shows either way.
+
 ## Declarative badges and inspector panels
 
 Plugins can publish bounded, declarative UI elements that render natively on
@@ -335,27 +356,6 @@ Supported `WidgetNode` kinds are `section`, `row`, `text`, `markdown`,
 asynchronously when clicked). Display strings are validated against control and
 bidi characters, trees are bounded (`depth <= 6`, `<= 128` nodes, `<= 64` list
 items), and each pane caps visible badges at 4.
-
-`install` clones the repository into the plugins directory (the name drops a
-`thurm-` prefix; `--name` picks another). `disable` and `enable` change
-`plugins.disabled` in `config.toml`:
-
-```toml
-[plugins]
-enabled = true            # false runs no plugin, init.lua included
-disabled = ["watcher"]
-
-[plugins.settings]
-git-tools = { remote = "origin", fetch_every = 300 }
-```
-
-A plugin's settings reach it as `thurm.settings`, or as JSON in
-`THURM_PLUGIN_SETTINGS` for a program. Reloading the configuration starts new
-plugins and those that failed to start, stops removed and disabled ones, and
-restarts those whose settings changed and the Lua ones. A Lua plugin (or
-`init.lua`) whose new code doesn't compile keeps running as it was, and one
-whose new code fails as it starts runs its code that worked again; the error
-shows either way.
 
 ## Program plugins
 
