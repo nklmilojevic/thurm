@@ -21,6 +21,7 @@ smoltcp = { version = "0.14", default-features = false, features = [
   "proto-ipv6",
   "socket-tcp",
   "socket-tcp-cubic",
+  "socket-udp",
   "iface-max-addr-count-8",
 ] }
 tokio = { version = "1", default-features = false, features = ["io-util", "sync", "time"] }

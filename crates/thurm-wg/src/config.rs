@@ -21,6 +21,11 @@ pub const DEFAULT_MTU: u16 = 1280;
 /// Maximum number of local interface addresses (`smoltcp` `iface-max-addr-count-8`).
 pub const MAX_INTERFACE_ADDRESSES: usize = 8;
 
+/// Maximum number of allowlisted peers in [`WgListenConfig`].
+pub const MAX_LISTEN_PEERS: usize = 64;
+
+const MAX_PEER_ALLOWED_IPS: usize = 256;
+
 /// A 32-byte WireGuard secret key or preshared key, redacted in `Debug` and zeroized on drop.
 #[derive(Clone)]
 pub struct SecretKey([u8; 32]);
@@ -331,6 +336,18 @@ pub(crate) fn is_disallowed_special_ip(ip: IpAddr) -> bool {
                 || v6
                     .to_ipv4_mapped()
                     .is_some_and(|v4| v4.is_unspecified() || v4.is_multicast() || v4.is_broadcast())
+        }
+    }
+}
+
+pub(crate) fn is_disallowed_special_ip_for_listen(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => v4.is_multicast() || v4.is_broadcast(),
+        IpAddr::V6(v6) => {
+            v6.is_multicast()
+                || v6
+                    .to_ipv4_mapped()
+                    .is_some_and(|v4| v4.is_multicast() || v4.is_broadcast())
         }
     }
 }
@@ -692,6 +709,134 @@ impl WgConfig {
     }
 }
 
+/// Authenticated peer identity resolved from a [`WgListenPeerConfig`] entry.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WgPeerIdentity {
+    pub public_key: PublicKey,
+    pub name: Option<String>,
+}
+
+/// Allowlisted peer entry for [`WgListenConfig`].
+#[derive(Debug, Clone)]
+pub struct WgListenPeerConfig {
+    pub name: Option<String>,
+    pub public_key: PublicKey,
+    pub preshared_key: Option<SecretKey>,
+    pub allowed_ips: Vec<IpCidr>,
+}
+
+/// Multi-peer server configuration for [`crate::WgServer::listen`].
+#[derive(Debug, Clone)]
+pub struct WgListenConfig {
+    pub private_key: SecretKey,
+    pub addresses: Vec<IpCidr>,
+    pub listen_addr: SocketAddr,
+    pub mtu: u16,
+    pub peers: Vec<WgListenPeerConfig>,
+}
+
+impl WgListenConfig {
+    /// Validate server keys, interface addresses, MTU, listen address, and fail-closed
+    /// disjoint peer allowlist rules.
+    pub fn validate(&self) -> Result<(), WgError> {
+        self.private_key.validate()?;
+        if self.addresses.is_empty() || self.addresses.len() > MAX_INTERFACE_ADDRESSES {
+            return Err(WgError::Config(format!(
+                "listen interface must have 1..={MAX_INTERFACE_ADDRESSES} addresses (got {})",
+                self.addresses.len()
+            )));
+        }
+        for cidr in &self.addresses {
+            IpCidr::new(cidr.addr, cidr.prefix_len)?;
+            validate_interface_address(cidr.addr)?;
+        }
+        if !(MIN_MTU..=MAX_MTU).contains(&self.mtu) {
+            return Err(WgError::Config(format!(
+                "MTU {} is outside allowed range {MIN_MTU}..={MAX_MTU}",
+                self.mtu
+            )));
+        }
+        if self.listen_addr.port() == 0 {
+            return Err(WgError::Config("listen_addr port must be non-zero".into()));
+        }
+        if is_disallowed_special_ip_for_listen(self.listen_addr.ip()) {
+            return Err(WgError::Config(format!(
+                "listen_addr IP {} cannot be multicast or broadcast",
+                self.listen_addr.ip()
+            )));
+        }
+        if self.peers.is_empty() || self.peers.len() > MAX_LISTEN_PEERS {
+            return Err(WgError::Config(format!(
+                "listen config must have 1..={MAX_LISTEN_PEERS} peers (got {})",
+                self.peers.len()
+            )));
+        }
+
+        let mut seen_keys = std::collections::HashSet::with_capacity(self.peers.len());
+        let mut assigned_cidrs: Vec<(usize, IpCidr)> = Vec::new();
+
+        for (idx, peer) in self.peers.iter().enumerate() {
+            peer.public_key.validate()?;
+            if !seen_keys.insert(peer.public_key) {
+                return Err(WgError::Config(format!(
+                    "duplicate peer public key {}",
+                    peer.public_key
+                )));
+            }
+            if let Some(psk) = &peer.preshared_key {
+                psk.validate()?;
+            }
+            if peer.allowed_ips.is_empty() || peer.allowed_ips.len() > MAX_PEER_ALLOWED_IPS {
+                return Err(WgError::Config(format!(
+                    "peer {} must have 1..={MAX_PEER_ALLOWED_IPS} allowed_ips (got {})",
+                    peer.public_key,
+                    peer.allowed_ips.len()
+                )));
+            }
+            for &cidr in &peer.allowed_ips {
+                IpCidr::new(cidr.addr, cidr.prefix_len)?;
+                for iface in &self.addresses {
+                    if cidr.contains(iface.addr) {
+                        return Err(WgError::Config(format!(
+                            "peer {} allowed_ips {cidr} overlaps local interface address {}",
+                            peer.public_key, iface.addr
+                        )));
+                    }
+                }
+                for &(other_idx, other_cidr) in &assigned_cidrs {
+                    if other_idx != idx && cidrs_overlap(cidr, other_cidr) {
+                        return Err(WgError::Config(format!(
+                            "peer {} allowed_ips {cidr} overlaps another peer's {other_cidr}",
+                            peer.public_key
+                        )));
+                    }
+                }
+                assigned_cidrs.push((idx, cidr));
+            }
+        }
+        Ok(())
+    }
+
+    /// Return `true` if `ip` is covered by any allowlisted peer's `allowed_ips`.
+    pub fn matches_allowed_ips(&self, ip: IpAddr) -> bool {
+        self.peers
+            .iter()
+            .any(|p| p.allowed_ips.iter().any(|c| c.contains(ip)))
+    }
+
+    /// Return `true` if the server interface has an address of the same IP family as `ip`.
+    pub fn has_address_family(&self, ip: IpAddr) -> bool {
+        match ip {
+            IpAddr::V4(_) => self.addresses.iter().any(|c| c.addr.is_ipv4()),
+            IpAddr::V6(_) => self.addresses.iter().any(|c| c.addr.is_ipv6()),
+        }
+    }
+}
+
+fn cidrs_overlap(a: IpCidr, b: IpCidr) -> bool {
+    a.addr.is_ipv4() == b.addr.is_ipv4() && (a.contains(b.addr) || b.contains(a.addr))
+}
+
 fn strip_comment(line: &str) -> &str {
     let idx = line.find(['#', ';']);
     match idx {
@@ -888,5 +1033,99 @@ mod tests {
                 .push(format!("10.66.{i}.2/24").parse().unwrap());
         }
         assert!(cfg.validate().is_err());
+    }
+
+    #[test]
+    fn listen_config_validates_disjoint_peers_and_listen_addrs() {
+        let srv_key = SecretKey::generate();
+        let peer1 = SecretKey::generate().public_key();
+        let peer2 = SecretKey::generate().public_key();
+
+        let base = || WgListenConfig {
+            private_key: srv_key.clone(),
+            addresses: vec![
+                "10.77.0.1/24".parse().unwrap(),
+                "fd00:77::1/64".parse().unwrap(),
+            ],
+            listen_addr: "0.0.0.0:51820".parse().unwrap(),
+            mtu: DEFAULT_MTU,
+            peers: vec![
+                WgListenPeerConfig {
+                    name: Some("alice".into()),
+                    public_key: peer1,
+                    preshared_key: None,
+                    allowed_ips: vec![
+                        "10.77.0.2/32".parse().unwrap(),
+                        "fd00:77::2/128".parse().unwrap(),
+                    ],
+                },
+                WgListenPeerConfig {
+                    name: Some("bob".into()),
+                    public_key: peer2,
+                    preshared_key: Some(SecretKey::generate()),
+                    allowed_ips: vec![
+                        "10.77.0.3/32".parse().unwrap(),
+                        "fd00:77::3/128".parse().unwrap(),
+                    ],
+                },
+            ],
+        };
+
+        // Valid dual-stack config with 0.0.0.0 or [::] wildcard succeeds.
+        assert!(base().validate().is_ok());
+        let mut v6_wild = base();
+        v6_wild.listen_addr = "[::]:51820".parse().unwrap();
+        assert!(v6_wild.validate().is_ok());
+
+        // Empty peer allowlist fails closed.
+        let mut empty_peers = base();
+        empty_peers.peers.clear();
+        assert!(empty_peers.validate().is_err());
+
+        // Exceeding MAX_LISTEN_PEERS fails.
+        let mut too_many = base();
+        too_many.peers.clear();
+        for i in 0..=MAX_LISTEN_PEERS {
+            too_many.peers.push(WgListenPeerConfig {
+                name: None,
+                public_key: SecretKey::generate().public_key(),
+                preshared_key: None,
+                allowed_ips: vec![format!("10.80.{}.1/32", i).parse().unwrap()],
+            });
+        }
+        assert!(too_many.validate().is_err());
+
+        // Duplicate public key fails.
+        let mut dup_key = base();
+        dup_key.peers[1].public_key = peer1;
+        assert!(dup_key.validate().is_err());
+
+        // Overlapping peer allowed_ips (subset/superset) fails.
+        let mut overlap = base();
+        overlap.peers[1].allowed_ips = vec!["10.77.0.0/25".parse().unwrap()];
+        assert!(overlap.validate().is_err());
+
+        let mut overlap_v6 = base();
+        overlap_v6.peers[1].allowed_ips = vec!["fd00:77::/64".parse().unwrap()];
+        assert!(overlap_v6.validate().is_err());
+
+        // Peer allowed_ips containing local interface IP fails.
+        let mut local_overlap = base();
+        local_overlap.peers[0].allowed_ips = vec!["10.77.0.0/24".parse().unwrap()];
+        assert!(local_overlap.validate().is_err());
+
+        // Disallowed listen addresses (port 0, multicast, broadcast, IPv4-mapped multicast/broadcast).
+        for bad in [
+            "0.0.0.0:0",
+            "224.0.0.1:51820",
+            "255.255.255.255:51820",
+            "[ff02::1]:51820",
+            "[::ffff:224.0.0.1]:51820",
+            "[::ffff:255.255.255.255]:51820",
+        ] {
+            let mut cfg = base();
+            cfg.listen_addr = bad.parse().unwrap();
+            assert!(cfg.validate().is_err(), "must reject {bad}");
+        }
     }
 }
