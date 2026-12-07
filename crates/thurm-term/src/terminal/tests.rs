@@ -4114,7 +4114,7 @@ fn command_blocks_fold_projection_snapshot_scroll_selection_search_copymode_refl
     let s_top = t.snapshot(1, &mut view).unwrap();
     assert_eq!(row_text(&s_top.frame, 0), "$ seq 8");
     assert_eq!(row_text(&s_top.frame, 1), "");
-    assert!(s_top.frame.history_size as usize == t.max_display_offset());
+    assert_eq!(s_top.frame.history_size as usize, t.display_offset());
 
     // Resize narrower (reflow) and back while folded.
     t.resize(PaneSize {
@@ -4217,12 +4217,12 @@ fn command_blocks_eviction_reset_clear_and_restore_scrollback() {
 
     // 2. Partial prompt eviction auto-unfolds & clamps prompt_abs_row to 0 until end evicted.
     let cfg = EngineConfig {
-        scrollback: 20,
+        scrollback: 200,
         ..Default::default()
     };
     let mut t2 = Terminal::new(
         PaneSize {
-            cols: 20,
+            cols: 200,
             rows: 6,
             cell_width: 10,
             cell_height: 20,
@@ -4230,36 +4230,50 @@ fn command_blocks_eviction_reset_clear_and_restore_scrollback() {
         cfg,
     );
     t2.advance(b"\x1b]133;A\x07$ \x1b]633;E;big\x07\r\n\x1b]133;C\x07");
-    for i in 0..10 {
-        t2.advance(format!("row-{i}\r\n").as_bytes());
+    let fill = "x".repeat(180);
+    for i in 0..500 {
+        t2.advance(
+            format!(
+                "\x1b[38;2;{};{};{}mrow-{i:04} {fill}\r\n",
+                i % 255,
+                (i * 3) % 255,
+                (i * 7) % 255,
+            )
+            .as_bytes(),
+        );
     }
-    t2.advance(b"\x1b]133;D;0\x07");
+    t2.advance(b"\x1b[0m\x1b]133;D;0\x07");
     let big_id = t2.command_blocks()[0].id;
     assert_eq!(t2.toggle_block_fold(big_id), Some(true));
     let mut view = ClientView::new();
     let _ = t2.snapshot(1, &mut view).unwrap();
 
-    // Push enough lines so prompt_anchor falls off scrollback while end_anchor remains.
-    // Note: Ghostty prunes scrollback in page chunks, so push progressively until prompt_anchor drops.
+    // Push enough wide styled rows so prompt_anchor's Ghostty page is pruned while end_anchor
+    // stays alive on a later page.
     let mut saw_partial = false;
-    for i in 0..300 {
-        t2.advance(format!("pad-{i}\r\n").as_bytes());
+    for i in 0..1500 {
+        t2.advance(
+            format!(
+                "\x1b[38;2;{};{};{}mpad-{i:04} {fill}\r\n",
+                (i * 5) % 255,
+                (i * 11) % 255,
+                (i * 13) % 255,
+            )
+            .as_bytes(),
+        );
         let cur = t2.command_blocks();
-        if let Some(b) = cur.iter().find(|b| b.id == big_id) {
-            if !b.folded && b.prompt_abs_row == 0 {
-                saw_partial = true;
-                assert_eq!(t2.toggle_block_fold(big_id), None);
-                break;
-            }
-        } else {
+        if let Some(b) = cur.iter().find(|b| b.id == big_id)
+            && !b.folded
+            && b.prompt_abs_row == 0
+        {
+            saw_partial = true;
+            assert_eq!(t2.toggle_block_fold(big_id), None);
             break;
         }
     }
-    // Either partial eviction auto-unfolded & clamped, or whole page evicted cleanly.
-    if saw_partial {
-        let s = t2.snapshot(1, &mut view).unwrap();
-        assert!(s.frame.full);
-    }
+    assert!(saw_partial, "expected partial prompt eviction auto-unfold while end_anchor survived");
+    let s = t2.snapshot(1, &mut view).unwrap();
+    assert!(s.frame.full);
 
     // 3. scrollback: 0 (0, 0) clamping cleanup prunes displaced older blocks.
     let cfg0 = EngineConfig {
@@ -4284,11 +4298,13 @@ fn command_blocks_eviction_reset_clear_and_restore_scrollback() {
 
     // 4. clear_scrollback & reset.
     let mut t_clr = term(20, 4);
-    run_shell_cmd(&mut t_clr, "old", "a\r\nb\r\nc\r\nd\r\ne\r\n", 0, 5);
-    run_shell_cmd(&mut t_clr, "cur", "ok\r\n", 0, 5);
+    run_shell_cmd(&mut t_clr, "old", "a\r\nb\r\nc\r\nd\r\ne\r\nf\r\n", 0, 5);
+    run_shell_cmd(&mut t_clr, "cur", "ok1\r\nok2\r\n", 0, 5);
     assert_eq!(t_clr.command_blocks().len(), 2);
     t_clr.clear_scrollback();
-    assert!(t_clr.command_blocks().iter().all(|b| b.command != "old" || b.end_abs_row < 4));
+    let after_clr = t_clr.command_blocks();
+    assert_eq!(after_clr.len(), 1);
+    assert_eq!(after_clr[0].command, "cur");
     t_clr.reset();
     assert!(t_clr.command_blocks().is_empty());
 

@@ -1222,11 +1222,15 @@ impl Terminal {
         }
         self.generation += 1;
         let pre_fold_pin = if self.fold_projection_active() {
-            let proj = self.fold_projection();
-            let proj_hist = proj.projected_history(self.rows);
-            let cur_off = self.display_offset();
-            let pin = if cur_off > 0 {
-                let proj_top = proj_hist.saturating_sub(cur_off);
+            let cur_off = self.folded_display_offset.unwrap_or(0);
+            if cur_off == 0 {
+                let proj = self.fold_projection();
+                Some((proj.projected_history(self.rows), 0, None))
+            } else {
+                let proj = self.fold_projection();
+                let proj_hist = proj.projected_history(self.rows);
+                let clamped_off = cur_off.min(proj_hist);
+                let proj_top = proj_hist.saturating_sub(clamped_off);
                 let phys_top = match proj.row_at(proj_top) {
                     ProjectedRow::Physical(p) => p,
                     ProjectedRow::Summary {
@@ -1235,13 +1239,11 @@ impl Terminal {
                     } => physical_first_hidden,
                     ProjectedRow::Blank => self.vt.history(),
                 };
-                u32::try_from(phys_top)
+                let pin = u32::try_from(phys_top)
                     .ok()
-                    .and_then(|y| self.vt.track(0, y))
-            } else {
-                None
-            };
-            Some((proj_hist, cur_off, pin))
+                    .and_then(|y| self.vt.track(0, y));
+                Some((proj_hist, clamped_off, pin))
+            }
         } else {
             None
         };
@@ -1513,11 +1515,17 @@ impl Terminal {
         self.size = size;
         self.scroll_hint = None;
         let fold_was_active = self.fold_projection_active();
-        let was_at_bottom = fold_was_active && self.display_offset() == 0;
+        let raw_fold_off = if fold_was_active {
+            self.folded_display_offset.unwrap_or(0)
+        } else {
+            0
+        };
+        let was_at_bottom = fold_was_active && raw_fold_off == 0;
         let top_pin = if fold_was_active && !was_at_bottom {
             let proj = self.fold_projection();
             let proj_hist = proj.projected_history(self.rows);
-            let proj_top = proj_hist.saturating_sub(self.display_offset());
+            let cur_off = raw_fold_off.min(proj_hist);
+            let proj_top = proj_hist.saturating_sub(cur_off);
             let phys_top = match proj.row_at(proj_top) {
                 ProjectedRow::Physical(p) => p,
                 ProjectedRow::Summary {
@@ -1761,26 +1769,22 @@ impl Terminal {
         }
     }
 
-    fn max_display_offset(&self) -> usize {
-        if self.fold_projection_active() {
-            self.fold_projection().projected_history(self.rows)
-        } else {
-            self.vt.history()
-        }
-    }
-
-    fn display_offset(&self) -> usize {
-        if self.fold_projection_active() {
-            let max_off = self.fold_projection().projected_history(self.rows);
-            self.folded_display_offset.unwrap_or(0).min(max_off)
+    fn display_offset_with(&self, proj: Option<&FoldProjection>) -> usize {
+        if let Some(p) = proj {
+            let raw = self.folded_display_offset.unwrap_or(0);
+            if raw == 0 {
+                0
+            } else {
+                raw.min(p.projected_history(self.rows))
+            }
         } else {
             self.vt_display_offset()
         }
     }
 
-    fn set_display_offset(&mut self, offset: i64) {
-        if self.fold_projection_active() {
-            let max_off = self.fold_projection().projected_history(self.rows) as i64;
+    fn set_display_offset_with(&mut self, proj: Option<&FoldProjection>, offset: i64) {
+        if let Some(p) = proj {
+            let max_off = p.projected_history(self.rows) as i64;
             let target = offset.clamp(0, max_off) as usize;
             self.folded_display_offset = Some(target);
         } else {
@@ -1788,9 +1792,29 @@ impl Terminal {
         }
     }
 
+    fn display_offset(&self) -> usize {
+        if self.fold_projection_active() {
+            let raw = self.folded_display_offset.unwrap_or(0);
+            if raw == 0 {
+                return 0;
+            }
+            let max_off = self.fold_projection().projected_history(self.rows);
+            raw.min(max_off)
+        } else {
+            self.vt_display_offset()
+        }
+    }
+
+    fn set_display_offset(&mut self, offset: i64) {
+        let proj = self.fold_projection_active().then(|| self.fold_projection());
+        self.set_display_offset_with(proj.as_ref(), offset);
+    }
+
     /// Scrolls the viewport by `lines` (positive: into the scrollback).
     fn scroll_lines(&mut self, lines: i64) {
-        self.set_display_offset(self.display_offset() as i64 + lines);
+        let proj = self.fold_projection_active().then(|| self.fold_projection());
+        let cur = self.display_offset_with(proj.as_ref()) as i64;
+        self.set_display_offset_with(proj.as_ref(), cur + lines);
     }
 
     fn now(&self) -> Instant {
@@ -2456,9 +2480,9 @@ impl Terminal {
         let projection = fold_active.then(|| self.fold_projection());
         let viewport_top = if let Some(proj) = &projection {
             proj.projected_history(self.rows)
-                .saturating_sub(self.display_offset())
+                .saturating_sub(self.display_offset_with(Some(proj)))
         } else {
-            history.saturating_sub(self.display_offset())
+            history.saturating_sub(self.display_offset_with(None))
         };
         let now = self.now();
         let cursor = self.cursor_point();
@@ -2620,27 +2644,30 @@ impl Terminal {
 
         // Capture current physical viewport anchor before mutating fold state.
         let was_active = self.fold_projection_active();
-        let current_off = self.display_offset();
-        let was_at_bottom = current_off == 0;
-        let phys_top = if !was_at_bottom {
-            if was_active {
+        let phys_top = if was_active {
+            let raw_off = self.folded_display_offset.unwrap_or(0);
+            if raw_off == 0 {
+                None
+            } else {
                 let old_proj = self.fold_projection();
                 let old_proj_hist = old_proj.projected_history(self.rows);
-                let old_proj_top = old_proj_hist.saturating_sub(current_off);
-                match old_proj.row_at(old_proj_top) {
+                let cur_off = raw_off.min(old_proj_hist);
+                let old_proj_top = old_proj_hist.saturating_sub(cur_off);
+                Some(match old_proj.row_at(old_proj_top) {
                     ProjectedRow::Physical(p) => p,
                     ProjectedRow::Summary {
                         physical_first_hidden,
                         ..
                     } => physical_first_hidden,
                     ProjectedRow::Blank => self.vt.history(),
-                }
-            } else {
-                self.vt.history().saturating_sub(current_off)
+                })
             }
         } else {
-            self.vt.history()
+            let cur_off = self.vt_display_offset();
+            (cur_off > 0).then(|| self.vt.history().saturating_sub(cur_off))
         };
+        let was_at_bottom = phys_top.is_none();
+        let phys_top = phys_top.unwrap_or_else(|| self.vt.history());
 
         self.blocks[idx].folded = folded;
         self.fold_generation = self.fold_generation.wrapping_add(1);
@@ -3197,7 +3224,7 @@ impl Terminal {
         let effective_history = projection
             .as_ref()
             .map_or(history, |p| p.projected_history(rows));
-        let display_offset = self.display_offset();
+        let display_offset = self.display_offset_with(projection.as_ref());
         let has_peek =
             (display_offset > 0 || view.smooth_scrolling) && display_offset < effective_history;
         let copy_view = self.copy_mode.as_ref().map(|s| s.mode.view(self));
@@ -3261,7 +3288,7 @@ impl Terminal {
             });
             (
                 self.selection_range(),
-                self.visible_matches(),
+                self.visible_matches_with(projection.as_ref(), display_offset),
                 fm,
                 Vec::new(),
             )
@@ -4056,8 +4083,9 @@ impl Terminal {
             ScrollCmd::PageDown => self.scroll_lines(-page),
             ScrollCmd::Top => {
                 if self.fold_projection_active() {
-                    let max_off = self.max_display_offset() as i64;
-                    self.set_display_offset(max_off);
+                    let proj = self.fold_projection();
+                    let max_off = proj.projected_history(self.rows) as i64;
+                    self.set_display_offset_with(Some(&proj), max_off);
                 } else {
                     self.vt.scroll_top();
                 }
@@ -4112,11 +4140,11 @@ impl Terminal {
     }
 
     fn jump_prompt(&mut self, up: bool) {
-        let offset = self.display_offset() as i32;
+        let proj = self.fold_projection_active().then(|| self.fold_projection());
+        let offset = self.display_offset_with(proj.as_ref()) as i32;
         let top_visible = -offset;
         let mut prompts = self.prompt_lines();
-        if self.fold_projection_active() {
-            let proj = self.fold_projection();
+        if let Some(proj) = &proj {
             let history = self.vt.history();
             let rows = self.rows;
             for p in &mut prompts {
@@ -4130,9 +4158,9 @@ impl Terminal {
             prompts.into_iter().find(|&l| l > top_visible)
         };
         if let Some(line) = target {
-            self.set_display_offset((-line).max(0) as i64);
+            self.set_display_offset_with(proj.as_ref(), (-line).max(0) as i64);
         } else if !up {
-            if self.fold_projection_active() {
+            if proj.is_some() {
                 self.folded_display_offset = Some(0);
             }
             self.vt.scroll_bottom();
@@ -4162,7 +4190,7 @@ impl Terminal {
         let (col_idx, y) = if self.fold_projection_active() {
             let proj = self.fold_projection();
             let proj_hist = proj.projected_history(self.rows);
-            let viewport_top_proj = proj_hist.saturating_sub(self.display_offset());
+            let viewport_top_proj = proj_hist.saturating_sub(self.display_offset_with(Some(&proj)));
             let vrow = (row as usize).min(self.rows.saturating_sub(1));
             match proj.row_at(viewport_top_proj + vrow) {
                 ProjectedRow::Physical(phys_abs) => {
@@ -4395,35 +4423,45 @@ impl Terminal {
 
     /// Scroll just enough to show `p`.
     fn scroll_to_point(&mut self, p: Point) {
-        let target_line = if self.fold_projection_active() {
-            let proj = self.fold_projection();
+        let proj = self.fold_projection_active().then(|| self.fold_projection());
+        let target_line = if let Some(proj) = &proj {
             proj.physical_to_projected_line(p.line, self.vt.history(), self.rows)
         } else {
             p.line
         };
-        let offset = self.display_offset() as i32;
+        let offset = self.display_offset_with(proj.as_ref()) as i32;
         let screen = self.rows as i32;
         if target_line < -offset {
-            self.set_display_offset(-target_line as i64);
+            self.set_display_offset_with(proj.as_ref(), -target_line as i64);
         } else if target_line >= screen - offset {
-            self.set_display_offset((screen - target_line - 1).max(0) as i64);
+            self.set_display_offset_with(proj.as_ref(), (screen - target_line - 1).max(0) as i64);
         }
     }
 
+    #[cfg(test)]
     fn visible_matches(&self) -> Vec<Match> {
+        let proj = self.fold_projection_active().then(|| self.fold_projection());
+        let offset = self.display_offset_with(proj.as_ref());
+        self.visible_matches_with(proj.as_ref(), offset)
+    }
+
+    fn visible_matches_with(
+        &self,
+        proj: Option<&FoldProjection>,
+        display_offset: usize,
+    ) -> Vec<Match> {
         let Some(state) = self.search.as_ref() else {
             return Vec::new();
         };
-        if !self.fold_projection_active() {
-            let offset = self.display_offset() as i32;
+        let Some(proj) = proj else {
+            let offset = display_offset as i32;
             let top = -offset;
             let bottom = self.rows as i32 - 1 - offset;
             return find_matches(self, &state.regex, top, bottom, 1000);
-        }
-        let proj = self.fold_projection();
+        };
         let history = self.vt.history();
         let proj_hist = proj.projected_history(self.rows);
-        let viewport_top = proj_hist.saturating_sub(self.display_offset());
+        let viewport_top = proj_hist.saturating_sub(display_offset);
         let mut first_phys: Option<usize> = None;
         let mut last_phys: Option<usize> = None;
         for vrow in 0..self.rows {
@@ -5235,13 +5273,14 @@ impl Terminal {
             return snap;
         }
         if self.fold_projection_active() {
-            let proj = self.fold_projection();
-            let proj_hist = proj.projected_history(self.rows);
-            let cur_off = self.display_offset();
+            let cur_off = self.folded_display_offset.unwrap_or(0);
             let phys_top = if cur_off == 0 {
                 self.vt.history()
             } else {
-                let proj_top = proj_hist.saturating_sub(cur_off);
+                let proj = self.fold_projection();
+                let proj_hist = proj.projected_history(self.rows);
+                let clamped_off = cur_off.min(proj_hist);
+                let proj_top = proj_hist.saturating_sub(clamped_off);
                 match proj.row_at(proj_top) {
                     ProjectedRow::Physical(p) => p,
                     ProjectedRow::Summary {
