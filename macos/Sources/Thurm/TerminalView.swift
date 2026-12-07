@@ -271,6 +271,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     var permissionDockOverlay: PermissionDockOverlayView?
     private var permissionStoreObserver: AnyCancellable?
     var commandBlocks: [CommandBlockInfo] = []
+    var lastCommandBlocksFetchKey: CommandBlockRefreshKey?
     var hoveredBlockId: UInt64?
     var stickyCommandHeader: StickyCommandHeaderView?
     var commandBlockActionRouter = CommandBlockActionRouter()
@@ -621,6 +622,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         stickyCommandHeader?.removeFromSuperview()
         stickyCommandHeader = nil
         commandBlocks = []
+        lastCommandBlocksFetchKey = nil
         hoveredBlockId = nil
         copyPulseStart = 0
         transientCopyPulseSpans = []
@@ -678,6 +680,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         reportedSize = nil
         reportedFocus = nil
         lastDrawnStamp = nil
+        lastCommandBlocksFetchKey = nil
         renderer.snapshot.invalidateGeneration()
         renderer.resetImages()
         updateSubscription()

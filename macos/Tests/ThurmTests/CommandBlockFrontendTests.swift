@@ -556,4 +556,95 @@ final class CommandBlockFrontendTests: XCTestCase {
             XCTAssertEqual(item?.action, entry.selector)
         }
     }
+
+    func testRefreshCommandBlocksCacheKeySkipsUnchangedFramesAndRefetchesOnInvalidation() {
+        let paneA = PaneKey.local(11)
+        let paneB = PaneKey.local(12)
+        let baseKey = CommandBlockRefreshKey(
+            paneKey: paneA,
+            snapshotValid: true,
+            generation: 10,
+            snapshotRevision: 2,
+            displayOffset: 0,
+            altScreen: false
+        )
+        XCTAssertTrue(CommandBlockRefreshKey.shouldFetch(lastKey: nil, nextKey: baseKey))
+        XCTAssertFalse(CommandBlockRefreshKey.shouldFetch(lastKey: baseKey, nextKey: baseKey))
+        XCTAssertTrue(CommandBlockRefreshKey.shouldFetch(lastKey: baseKey, nextKey: baseKey, force: true))
+
+        for changed in [
+            CommandBlockRefreshKey(paneKey: paneB, snapshotValid: true, generation: 10, snapshotRevision: 2, displayOffset: 0, altScreen: false),
+            CommandBlockRefreshKey(paneKey: paneA, snapshotValid: false, generation: 10, snapshotRevision: 2, displayOffset: 0, altScreen: false),
+            CommandBlockRefreshKey(paneKey: paneA, snapshotValid: true, generation: 11, snapshotRevision: 2, displayOffset: 0, altScreen: false),
+            CommandBlockRefreshKey(paneKey: paneA, snapshotValid: true, generation: 10, snapshotRevision: 3, displayOffset: 0, altScreen: false),
+            CommandBlockRefreshKey(paneKey: paneA, snapshotValid: true, generation: 10, snapshotRevision: 2, displayOffset: 4, altScreen: false),
+            CommandBlockRefreshKey(paneKey: paneA, snapshotValid: true, generation: 10, snapshotRevision: 2, displayOffset: 0, altScreen: true),
+        ] {
+            XCTAssertTrue(CommandBlockRefreshKey.shouldFetch(lastKey: baseKey, nextKey: changed))
+        }
+
+        let tv = TerminalView(pane: paneA)
+        tv.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
+        var fetches = 0
+        var folded = false
+        tv.commandBlocksFetcherForTesting = { _ in
+            fetches += 1
+            return [
+                self.makeBlock(
+                    id: 7,
+                    command: "cargo test",
+                    folded: folded,
+                    totalOutputLines: 10,
+                    hiddenOutputLines: folded ? 10 : 0,
+                    viewportPromptRow: -2,
+                    viewportEndRow: 5
+                ),
+            ]
+        }
+
+        // Initial refresh fetches once and updates sticky header.
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(fetches, 1)
+        XCTAssertEqual(tv.commandBlocks.count, 1)
+        XCTAssertEqual(tv.stickyCommandHeader?.isHidden, false)
+
+        // Repeated refreshes with unchanged snapshot state (e.g. cursor blink / skipped frames) skip fetch.
+        tv.refreshCommandBlocks()
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(fetches, 1)
+
+        // Explicit fold toggle forces immediate re-fetch even before snapshot generation advances.
+        let router = CommandBlockActionRouter()
+        router.toggleFold = { _, _ in
+            folded.toggle()
+            return folded
+        }
+        tv.commandBlockActionRouter = router
+        XCTAssertEqual(tv.commandBlockActionRouter.toggleFold(pane: paneA, blockId: 7, in: tv), true)
+        XCTAssertEqual(fetches, 2)
+        XCTAssertEqual(tv.commandBlocks.first?.folded, true)
+
+        // Snapshot update invalidates cache key and fetches once for the new state.
+        tv.renderer.snapshot.show(lines: ["prompt$ cargo test", "out"], cols: 40)
+        tv.refreshCommandBlocks()
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(fetches, 3)
+
+        // Resubscribe clears cache key so next refresh fetches even if snapshot state is unchanged.
+        tv.resubscribe()
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(fetches, 4)
+
+        // Offline clears cached blocks & key, hiding sticky header; coming back online re-fetches.
+        tv.setOffline("Disconnected")
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(fetches, 4)
+        XCTAssertTrue(tv.commandBlocks.isEmpty)
+        XCTAssertTrue(tv.stickyCommandHeader?.isHidden ?? true)
+
+        tv.setOffline(nil)
+        tv.refreshCommandBlocks()
+        XCTAssertEqual(fetches, 5)
+        XCTAssertEqual(tv.commandBlocks.count, 1)
+    }
 }

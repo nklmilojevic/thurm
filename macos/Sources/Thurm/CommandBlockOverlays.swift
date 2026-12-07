@@ -201,6 +201,23 @@ enum CommandBlockTextSanitizer {
 
 // MARK: - Pure UI State & Hit-Testing
 
+struct CommandBlockRefreshKey: Equatable, Sendable {
+    let paneKey: PaneKey
+    let snapshotValid: Bool
+    let generation: UInt64
+    let snapshotRevision: UInt64
+    let displayOffset: UInt32
+    let altScreen: Bool
+
+    nonisolated static func shouldFetch(
+        lastKey: CommandBlockRefreshKey?,
+        nextKey: CommandBlockRefreshKey,
+        force: Bool = false
+    ) -> Bool {
+        force || lastKey != nextKey
+    }
+}
+
 struct CommandBlockHit: Equatable, Sendable {
     let block: CommandBlockInfo
     let isGutter: Bool
@@ -1050,7 +1067,7 @@ final class CommandBlockActionRouter {
     func toggleFold(pane: PaneKey, blockId: UInt64, in view: TerminalView?) -> Bool? {
         let result = toggleFold(pane, blockId)
         if let view {
-            view.refreshCommandBlocks()
+            view.refreshCommandBlocks(force: true)
             view.needsRender = true
         }
         return result

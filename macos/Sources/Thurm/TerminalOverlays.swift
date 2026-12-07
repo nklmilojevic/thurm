@@ -421,20 +421,43 @@ extension TerminalView {
         }
     }
 
-    func refreshCommandBlocks() {
+    func refreshCommandBlocks(force: Bool = false) {
         let altScreen = (renderer.snapshot.info.modes & TermMode.altScreen) != 0
         if isDetached || isOffline || altScreen {
+            let hadState = !commandBlocks.isEmpty || hoveredBlockId != nil || lastCommandBlocksFetchKey != nil
             commandBlocks = []
             hoveredBlockId = nil
-        } else {
-            commandBlocks = commandBlocksFetcherForTesting?(pane) ?? Core.shared.commandBlocks(pane)
-            if isInCopyMode {
-                hoveredBlockId = nil
-            } else if let hovered = hoveredBlockId, !commandBlocks.contains(where: { $0.id == hovered }) {
-                hoveredBlockId = nil
+            lastCommandBlocksFetchKey = nil
+            if hadState || stickyCommandHeader?.isHidden == false {
+                updateStickyCommandHeader()
             }
+            return
         }
-        updateStickyCommandHeader()
+        let nextKey = CommandBlockRefreshKey(
+            paneKey: pane,
+            snapshotValid: renderer.snapshot.valid,
+            generation: renderer.snapshot.info.generation,
+            snapshotRevision: renderer.snapshot.revision,
+            displayOffset: renderer.snapshot.info.display_offset,
+            altScreen: altScreen
+        )
+        let didFetch = CommandBlockRefreshKey.shouldFetch(
+            lastKey: lastCommandBlocksFetchKey,
+            nextKey: nextKey,
+            force: force
+        )
+        if didFetch {
+            commandBlocks = commandBlocksFetcherForTesting?(pane) ?? Core.shared.commandBlocks(pane)
+            lastCommandBlocksFetchKey = nextKey
+        }
+        if isInCopyMode {
+            hoveredBlockId = nil
+        } else if let hovered = hoveredBlockId, !commandBlocks.contains(where: { $0.id == hovered }) {
+            hoveredBlockId = nil
+        }
+        if didFetch {
+            updateStickyCommandHeader()
+        }
     }
 
     func updateStickyCommandHeader() {
