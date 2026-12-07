@@ -89,7 +89,7 @@ pub(super) fn evaluate_trust_with_root(
     )
 }
 
-pub(super) fn evaluate_trust_with_options(
+pub fn evaluate_trust_with_options(
     subject: &TrustSubject<'_>,
     mode: ResumeProgramsMode,
     rules: &[ResumeRule],

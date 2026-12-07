@@ -2057,3 +2057,228 @@ allowed_ips = ["10.77.0.2/32"]
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn persist_scrollback_settings_default_validate_and_roundtrip() {
+    let def = Config::default();
+    assert!(!def.session.persist_scrollback_encrypted);
+    assert_eq!(
+        def.session.persist_scrollback_ttl_secs,
+        schema::DEFAULT_PERSIST_SCROLLBACK_TTL_SECS
+    );
+    assert_eq!(def.session.persist_scrollback_ttl_secs, 86_400);
+    assert_eq!(schema::MAX_PERSIST_SCROLLBACK_TTL_SECS, 2_592_000);
+
+    let shipped = Config::parse_strict(DEFAULT_CONFIG_TOML).unwrap();
+    assert!(!shipped.session.persist_scrollback_encrypted);
+    assert_eq!(shipped.session.persist_scrollback_ttl_secs, 86_400);
+
+    let example = Config::parse_strict(include_str!("../../../config.example.toml")).unwrap();
+    assert!(!example.session.persist_scrollback_encrypted);
+    assert_eq!(example.session.persist_scrollback_ttl_secs, 86_400);
+
+    let enabled = Config::parse(
+        "[session]\npersist_scrollback_encrypted = true\npersist_scrollback_ttl_secs = 0\n",
+    )
+    .unwrap();
+    assert!(enabled.session.persist_scrollback_encrypted);
+    assert_eq!(enabled.session.persist_scrollback_ttl_secs, 0);
+
+    let max_valid = Config::parse(&format!(
+        "[session]\npersist_scrollback_ttl_secs = {}\n",
+        schema::MAX_PERSIST_SCROLLBACK_TTL_SECS
+    ))
+    .unwrap();
+    assert_eq!(
+        max_valid.session.persist_scrollback_ttl_secs,
+        schema::MAX_PERSIST_SCROLLBACK_TTL_SECS
+    );
+
+    assert!(
+        Config::parse(&format!(
+            "[session]\npersist_scrollback_ttl_secs = {}\n",
+            schema::MAX_PERSIST_SCROLLBACK_TTL_SECS + 1
+        ))
+        .is_err()
+    );
+    assert!(Config::parse("[session]\npersist_scrollback_ttl_secs = -1\n").is_err());
+    assert!(Config::parse("[session]\npersist_scrollback_encrypted = \"yes\"\n").is_err());
+
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir =
+        std::env::temp_dir().join(format!("thurm-persist-scrollback-cfg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = Cleanup(dir.clone());
+    let cfg_path = dir.join("config.toml");
+    std::fs::write(&cfg_path, DEFAULT_CONFIG_TOML).unwrap();
+
+    settings::set_at(
+        &cfg_path,
+        "session.persist_scrollback_encrypted",
+        &serde_json::json!(true),
+    )
+    .unwrap();
+    settings::set_at(
+        &cfg_path,
+        "session.persist_scrollback_ttl_secs",
+        &serde_json::json!(3600),
+    )
+    .unwrap();
+    assert!(
+        settings::set_at(
+            &cfg_path,
+            "session.persist_scrollback_encrypted",
+            &serde_json::json!("yes"),
+        )
+        .is_err()
+    );
+    assert!(
+        settings::set_at(
+            &cfg_path,
+            "session.persist_scrollback_ttl_secs",
+            &serde_json::json!(schema::MAX_PERSIST_SCROLLBACK_TTL_SECS + 1),
+        )
+        .is_err()
+    );
+    assert!(
+        settings::set_at(
+            &cfg_path,
+            "session.persist_scrollback_ttl_secs",
+            &serde_json::json!(-1),
+        )
+        .is_err()
+    );
+
+    let (reloaded, warnings) = Config::load_with_warnings_from(&cfg_path).unwrap();
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(reloaded.session.persist_scrollback_encrypted);
+    assert_eq!(reloaded.session.persist_scrollback_ttl_secs, 3600);
+    assert_eq!(
+        settings::value_of(&reloaded, "session.persist_scrollback_encrypted").unwrap(),
+        serde_json::json!(true)
+    );
+    assert_eq!(
+        settings::value_of(&reloaded, "session.persist_scrollback_ttl_secs").unwrap(),
+        serde_json::json!(3600)
+    );
+
+    let view = settings::view_at(&cfg_path);
+    let items = view["settings"].as_array().unwrap();
+    for key in [
+        "session.persist_scrollback_encrypted",
+        "session.persist_scrollback_ttl_secs",
+    ] {
+        let item = items.iter().find(|s| s["key"] == key).unwrap();
+        assert_eq!(item["source"], "overlay", "{key}");
+        assert!(!item["doc"].as_str().unwrap().is_empty(), "{key}");
+    }
+    let ttl_item = items
+        .iter()
+        .find(|s| s["key"] == "session.persist_scrollback_ttl_secs")
+        .unwrap();
+    assert_eq!(ttl_item["min"], 0.0);
+    assert_eq!(
+        ttl_item["max"],
+        schema::MAX_PERSIST_SCROLLBACK_TTL_SECS as f64
+    );
+}
+
+#[test]
+fn overlay_failure_fails_closed_for_persist_scrollback_encrypted() {
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir = std::env::temp_dir().join(format!(
+        "thurm-overlay-persist-scrollback-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let _cleanup = Cleanup(dir.clone());
+
+    let path = dir.join("config.toml");
+    std::fs::write(
+        &path,
+        "[session]\npersist_scrollback_encrypted = true\npersist_scrollback_ttl_secs = 3600\n",
+    )
+    .unwrap();
+    let overlay_path = overlay::path_beside(&path);
+    let load = || Config::load_with_warnings_from(&path).unwrap();
+
+    // Base enabled with no overlay.
+    assert!(load().0.session.persist_scrollback_encrypted);
+
+    // Explicit overlay disable takes effect.
+    std::fs::write(&overlay_path, "[session]\npersist_scrollback_encrypted = false\n").unwrap();
+    assert!(!load().0.session.persist_scrollback_encrypted);
+
+    // Unrelated rejected key in overlay preserves base setting.
+    std::fs::write(&overlay_path, "[font]\nsize = \"big\"\n").unwrap();
+    assert!(load().0.session.persist_scrollback_encrypted);
+
+    // Broken overlay syntax ("*"), rejected "session", rejected "session.persist", rejected
+    // "session.persist_scrollback_encrypted", or rejected "session.persist_scrollback_ttl_secs"
+    // must fail closed to false with a warning.
+    for bad_overlay in [
+        "[session\npersist_scrollback_encrypted = false",
+        "session = \"invalid\"\n",
+        "[session]\npersist = \"no\"\n",
+        "[session]\npersist_scrollback_encrypted = \"no\"\n",
+        "[session]\npersist_scrollback_ttl_secs = \"x\"\n",
+    ] {
+        std::fs::write(&overlay_path, bad_overlay).unwrap();
+        let (cfg, warnings) = load();
+        assert!(
+            !cfg.session.persist_scrollback_encrypted,
+            "expected fail-closed false for:\n{bad_overlay}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("encrypted scrollback persistence is off")),
+            "expected warning for:\n{bad_overlay}\nwarnings: {warnings:?}"
+        );
+    }
+
+    // Unreadable overlay (directory) fails closed.
+    std::fs::remove_file(&overlay_path).unwrap();
+    std::fs::create_dir(&overlay_path).unwrap();
+    let (cfg, warnings) = load();
+    assert!(!cfg.session.persist_scrollback_encrypted);
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("encrypted scrollback persistence is off")),
+        "{warnings:?}"
+    );
+
+    // Dangling symlink overlay fails closed.
+    #[cfg(unix)]
+    {
+        std::fs::remove_dir(&overlay_path).unwrap();
+        std::os::unix::fs::symlink(dir.join("missing.toml"), &overlay_path).unwrap();
+        let (cfg, warnings) = load();
+        assert!(!cfg.session.persist_scrollback_encrypted);
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.contains("encrypted scrollback persistence is off")),
+            "{warnings:?}"
+        );
+        std::fs::remove_file(&overlay_path).unwrap();
+    }
+    #[cfg(not(unix))]
+    std::fs::remove_dir(&overlay_path).unwrap();
+
+    // Removing the overlay restores the base setting.
+    assert!(load().0.session.persist_scrollback_encrypted);
+}

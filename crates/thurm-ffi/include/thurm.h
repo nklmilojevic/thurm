@@ -326,6 +326,26 @@ void thurm_git_commits_async(thurm_client *client, thurm_pane_id pane, uint32_t 
 char *thurm_git_commits(thurm_client *client, thurm_pane_id pane, uint32_t limit);
 
 /* ---------------------------------------------------------------------------------------
+ * Program Resume v2 inspection (desktop-only, `desktop` feature; `program-resume-v2` cap).
+ * ------------------------------------------------------------------------------------- */
+
+/* Whether the connected daemon advertises `program-resume-v2`. Desktop-only (`desktop`
+ * feature; not exported on `mobile` builds). */
+bool thurm_supports_program_resume_v2(thurm_client *client);
+
+/* Synchronously fetch Program Resume v2 records (`{"ResumeRecordsV2":[...]}` or
+ * `{"error":"..."}`) for one pane (`!all_panes`) or all panes (`all_panes == true`), waiting
+ * up to 10s. Desktop-only (`desktop` feature). Returns NULL if `client` is NULL. Free with
+ * `thurm_string_free()`. */
+char *thurm_resume_records_v2(thurm_client *client, bool all_panes, thurm_pane_id pane);
+
+/* Asynchronous variant of `thurm_resume_records_v2`. Desktop-only (`desktop` feature). When
+ * `timeout_ms == 0`, defaults to `10000` ms. Invokes `cb(ctx, json)` on every exit path (free
+ * `json` with `thurm_string_free()`). */
+void thurm_resume_records_v2_async(thurm_client *client, bool all_panes, thurm_pane_id pane,
+                                   uint64_t timeout_ms, thurm_response_cb cb, void *ctx);
+
+/* ---------------------------------------------------------------------------------------
  * Hot paths (asynchronous, no JSON).
  * ------------------------------------------------------------------------------------- */
 

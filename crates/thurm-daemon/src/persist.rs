@@ -43,7 +43,21 @@ pub struct PaneSnapshot {
     /// [`Store`] writes it sealed (see [`seal_record`]) and opens it on load.
     #[serde(skip)]
     pub program_resume: Option<SavedProgramResume>,
+    /// Handle to opt-in AES-256-GCM encrypted persistent scrollback in
+    /// `<state_dir>/scrollback-sealed/` (Keychain/keyring-backed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_scrollback: Option<SealedScrollbackHandle>,
     pub size: PaneSizeSnap,
+}
+
+/// Metadata handle for a persistent v2 encrypted scrollback `.seal` file.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct SealedScrollbackHandle {
+    pub file_name: String,
+    pub file_id: [u8; 16],
+    pub sealed_bytes: u64,
+    pub created_at: u64,
+    pub expires_at: u64,
 }
 
 /// Persisted OSC 7577 program resume record for one pane.
@@ -190,11 +204,20 @@ impl Store {
     }
 
     pub fn load(&self) -> Option<SessionSnapshot> {
-        // Saved resume records are as sensitive as a shell startup file: trust them only when
+        // Never create `<state_dir>` or `session.lock` on load when missing (ENOENT -> None).
+        let (lock_guard, lock_untrusted) = match acquire_session_lock_shared_if_exists(&self.dir) {
+            LockLoadOutcome::MissingSession => return None,
+            LockLoadOutcome::Locked(guard) => (Some(guard), false),
+            LockLoadOutcome::NoLockFile => (None, false),
+            LockLoadOutcome::UntrustedLock => (None, true),
+        };
+        let _lock = lock_guard;
+
+        // Saved resume records and sealed scrollback handles are sensitive: trust them only when
         // the directory and the snapshot are private to this user, checked on the very handles
         // the bytes are read through. Otherwise restore the layout without them.
         let (text, trust_osc) = match read_private_session(&self.dir) {
-            Some(Ok(text)) => (text, true),
+            Some(Ok(text)) => (text, !lock_untrusted),
             Some(Err(())) => {
                 let path = self.session_path();
                 (std::fs::read_to_string(&path).ok()?, false)
@@ -224,13 +247,20 @@ impl Store {
         let sealed = serde_json::from_str::<SealedPanes>(&text)
             .map(|s| s.panes)
             .unwrap_or_default();
-        let had_any = sealed.iter().any(|p| p.program_resume.is_some());
-        if had_any && !trust_osc {
-            log::warn!(
-                "discarding saved program resume records: {} is not private to current user",
-                self.session_path().display()
-            );
-        } else if had_any {
+        let had_any_resume = sealed.iter().any(|p| p.program_resume.is_some());
+        let had_any_scrollback = snap.panes.iter().any(|p| p.sealed_scrollback.is_some());
+        if !trust_osc {
+            for p in &mut snap.panes {
+                p.program_resume = None;
+                p.sealed_scrollback = None;
+            }
+            if had_any_resume || had_any_scrollback {
+                log::warn!(
+                    "discarding saved program resume and sealed scrollback handles: {} is not private to current user",
+                    self.session_path().display()
+                );
+            }
+        } else if had_any_resume {
             let key = self.record_key();
             if key.is_none() {
                 log::warn!("discarding saved program resume records: no key to open them");
@@ -254,17 +284,26 @@ impl Store {
 
     /// Atomically write the snapshot.
     pub fn save(&self, snap: &SessionSnapshot) -> std::io::Result<()> {
+        let needs_private_dir = snap
+            .panes
+            .iter()
+            .any(|p| p.program_resume.is_some() || p.sealed_scrollback.is_some());
         if !self.dir.exists() {
             use std::os::unix::fs::DirBuilderExt;
             std::fs::DirBuilder::new()
                 .recursive(true)
                 .mode(0o700)
-                .create(&self.dir)?;
-        } else if snap.panes.iter().any(|p| p.program_resume.is_some()) {
-            // Only for resume records (trusted on the next start only from a private
-            // directory): a snapshot without them leaves the directory's access as it is.
+                .create(&self.dir)
+                .map_err(|e| {
+                    std::io::Error::new(e.kind(), format!("create state dir: {e}"))
+                })?;
+        } else if needs_private_dir {
+            // Only for resume records / sealed scrollback handles (trusted on the next start only
+            // from a private directory): a snapshot without them leaves the directory's access as
+            // it is.
             make_private(&self.dir);
         }
+        let _lock = acquire_session_lock_exclusive(&self.dir)?;
         let mut value = serde_json::to_value(snap).map_err(std::io::Error::other)?;
         if snap.panes.iter().any(|p| p.program_resume.is_some()) {
             let key = self.record_key();
@@ -421,6 +460,7 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
             .write(true)
             .create_new(true)
             .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
             .open(&tmp)?;
         f.write_all(data)?;
         f.sync_all()?;
@@ -430,10 +470,175 @@ pub(crate) fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&tmp);
         return result;
     }
-    if let Some(dir) = path.parent() {
+    if let Some(dir) = path.parent()
+        && !dir.as_os_str().is_empty()
+    {
         std::fs::File::open(dir)?.sync_all()?;
     }
     Ok(())
+}
+
+enum LockLoadOutcome {
+    MissingSession,
+    Locked(std::os::fd::OwnedFd),
+    NoLockFile,
+    UntrustedLock,
+}
+
+fn flock_retry(fd: std::os::fd::RawFd, op: libc::c_int) -> std::io::Result<()> {
+    loop {
+        if unsafe { libc::flock(fd, op) } == 0 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
+}
+
+fn verify_lock_fd(fd: std::os::fd::RawFd) -> Result<(), ()> {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(());
+    }
+    let uid = unsafe { libc::geteuid() };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG || st.st_uid != uid || (st.st_mode & 0o077) != 0
+    {
+        return Err(());
+    }
+    Ok(())
+}
+
+fn acquire_session_lock_shared_if_exists(dir: &Path) -> LockLoadOutcome {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let Ok(dir_c) = CString::new(dir.as_os_str().as_bytes()) else {
+        return LockLoadOutcome::MissingSession;
+    };
+    let dir_fd = unsafe {
+        libc::open(
+            dir_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        return LockLoadOutcome::MissingSession;
+    }
+    let dir_owned = unsafe { OwnedFd::from_raw_fd(dir_fd) };
+    let mut sess_st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            dir_owned.as_raw_fd(),
+            c"session.json".as_ptr(),
+            &mut sess_st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        return LockLoadOutcome::MissingSession;
+    }
+    let lock_fd = unsafe {
+        libc::openat(
+            dir_owned.as_raw_fd(),
+            c"session.lock".as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if lock_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        return if err.kind() == std::io::ErrorKind::NotFound {
+            LockLoadOutcome::NoLockFile
+        } else {
+            LockLoadOutcome::UntrustedLock
+        };
+    }
+    let lock_owned = unsafe { OwnedFd::from_raw_fd(lock_fd) };
+    if verify_lock_fd(lock_owned.as_raw_fd()).is_err() {
+        return LockLoadOutcome::UntrustedLock;
+    }
+    if flock_retry(lock_owned.as_raw_fd(), libc::LOCK_SH).is_err() {
+        return LockLoadOutcome::UntrustedLock;
+    }
+    LockLoadOutcome::Locked(lock_owned)
+}
+
+fn acquire_session_lock_exclusive(dir: &Path) -> std::io::Result<std::os::fd::OwnedFd> {
+    use std::ffi::CString;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::ffi::OsStrExt;
+
+    let dir_c = CString::new(dir.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid state dir"))?;
+    let dir_fd = unsafe {
+        libc::open(
+            dir_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if dir_fd < 0 {
+        let e = std::io::Error::last_os_error();
+        return Err(std::io::Error::new(
+            e.kind(),
+            format!("open state dir for lock: {e}"),
+        ));
+    }
+    let dir_owned = unsafe { OwnedFd::from_raw_fd(dir_fd) };
+    let lock_fd = {
+        let mut opened = None;
+        for _ in 0..4 {
+            let fd = unsafe {
+                libc::openat(
+                    dir_owned.as_raw_fd(),
+                    c"session.lock".as_ptr(),
+                    libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if fd >= 0 {
+                opened = Some(fd);
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::AlreadyExists {
+                let fd = unsafe {
+                    libc::openat(
+                        dir_owned.as_raw_fd(),
+                        c"session.lock".as_ptr(),
+                        libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    )
+                };
+                if fd >= 0 {
+                    opened = Some(fd);
+                    break;
+                }
+                let err2 = std::io::Error::last_os_error();
+                if err2.kind() == std::io::ErrorKind::NotFound {
+                    continue;
+                }
+                return Err(err2);
+            }
+            return Err(err);
+        }
+        opened.ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "could not open or create session.lock",
+            )
+        })?
+    };
+    let lock_owned = unsafe { OwnedFd::from_raw_fd(lock_fd) };
+    verify_lock_fd(lock_owned.as_raw_fd()).map_err(|()| {
+        std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "session.lock is not a private regular file",
+        )
+    })?;
+    flock_retry(lock_owned.as_raw_fd(), libc::LOCK_EX)?;
+    Ok(lock_owned)
 }
 
 pub fn now_secs() -> u64 {
@@ -588,6 +793,7 @@ mod tests {
                     env: Vec::new(),
                     detected: false,
                 }),
+                sealed_scrollback: None,
                 size: PaneSize::default().into(),
             }],
             next_pane_id: 4,
@@ -711,6 +917,7 @@ mod tests {
                                 agent_session: None,
                                 agent_resume: None,
                                 program_resume: None,
+                                sealed_scrollback: None,
                                 size: PaneSize::default().into(),
                             }],
                             ..Default::default()
@@ -824,12 +1031,87 @@ mod tests {
         let store = Store::new(dir.clone());
         // Saving writes no scrollback either.
         store.save(&SessionSnapshot::default()).unwrap();
-        let names: Vec<String> = std::fs::read_dir(&dir)
+        let mut names: Vec<String> = std::fs::read_dir(&dir)
             .unwrap()
             .flatten()
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        assert_eq!(names, ["session.json"]);
+        names.sort();
+        assert_eq!(names, ["session.json", "session.lock"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn sealed_scrollback_handle_roundtrip_enoent_no_lock_and_strips_on_untrusted() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Missing state_dir: Store::load() returns None without creating state_dir or session.lock.
+        let missing_dir = temp_dir("enoent-nolock");
+        let missing_store = Store::with_key(missing_dir.clone(), KEY);
+        assert!(missing_store.load().is_none());
+        assert!(!missing_dir.exists(), "load() must not create missing state_dir");
+
+        // Existing state_dir without session.json: Store::load() returns None without creating session.lock.
+        let dir = temp_dir("sealed-handle");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let store = Store::with_key(dir.clone(), KEY);
+        assert!(store.load().is_none());
+        assert!(
+            !dir.join("session.lock").exists(),
+            "load() must not create session.lock on ENOENT"
+        );
+
+        // Save with sealed_scrollback on a 0o775 dir: save() makes dir private (0o700) and preserves handle.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let mut snap = sample();
+        snap.panes[0].program_resume = None;
+        snap.panes[0].sealed_scrollback = Some(SealedScrollbackHandle {
+            file_name: "persist-pane-3-1-deadbeef01020304.seal".into(),
+            file_id: [0x11; 16],
+            sealed_bytes: 256,
+            created_at: 1_700_000_000,
+            expires_at: 1_700_086_400,
+        });
+        store.save(&snap).unwrap();
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(store.load().unwrap(), snap);
+
+        // Untrusted directory (0o775) strips sealed_scrollback on load.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let loaded = store.load().unwrap();
+        assert!(loaded.panes[0].sealed_scrollback.is_none());
+
+        // Untrusted session.json (0o644) strips sealed_scrollback on load.
+        store.save(&snap).unwrap();
+        std::fs::set_permissions(store.session_path(), std::fs::Permissions::from_mode(0o644))
+            .unwrap();
+        let loaded = store.load().unwrap();
+        assert!(loaded.panes[0].sealed_scrollback.is_none());
+
+        // Symlinked session.json strips sealed_scrollback on load.
+        store.save(&snap).unwrap();
+        let real = dir.join("real.json");
+        std::fs::rename(store.session_path(), &real).unwrap();
+        std::os::unix::fs::symlink(&real, store.session_path()).unwrap();
+        let loaded = store.load().unwrap();
+        assert!(loaded.panes[0].sealed_scrollback.is_none());
+        std::fs::remove_file(&real).unwrap();
+
+        // Symlinked session.lock strips sealed_scrollback and program_resume on load.
+        store.save(&sample()).unwrap();
+        let decoy_lock = dir.join("decoy.lock");
+        std::fs::write(&decoy_lock, b"").unwrap();
+        std::fs::set_permissions(&decoy_lock, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::remove_file(dir.join("session.lock")).unwrap();
+        std::os::unix::fs::symlink(&decoy_lock, dir.join("session.lock")).unwrap();
+        let loaded = store.load().unwrap();
+        assert!(loaded.panes[0].program_resume.is_none());
+        assert!(loaded.panes[0].sealed_scrollback.is_none());
+
         let _ = std::fs::remove_dir_all(dir);
     }
 }

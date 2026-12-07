@@ -49,8 +49,8 @@ pub use restore::{
 };
 #[allow(unused_imports)]
 pub use trust::{
-    Launch, TrustSubject, TrustVerdict, digest_value, evaluate_trust, evidence_key,
-    launch_evidence, matching_rule,
+    Launch, TrustSubject, TrustVerdict, digest_value, evaluate_trust,
+    evaluate_trust_with_options, evidence_key, launch_evidence, matching_rule,
 };
 
 use parse::{has_control_char, has_control_char_char, is_invisible_format};

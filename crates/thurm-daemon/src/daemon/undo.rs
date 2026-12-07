@@ -308,12 +308,14 @@ impl Daemon {
         // PaneClosed or not at all.
         let mut st = pane.state.lock();
         let stale_seal = st.take_suspended_file();
+        let stale_persist = st.take_persisted_scrollback();
         st.closed = true;
         st.quarantined = false;
         st.restoring = false;
         st.pty.hangup();
         drop(st);
         self.remove_sealed_file(stale_seal);
+        self.remove_persistent_sealed_file(stale_persist);
         let _ = pane.take_pending_meta();
         pane.clip_spool.lock().clear();
         self.broadcast(thurm_proto::Event::PaneClosed { pane: id }, false);
@@ -339,16 +341,18 @@ impl Daemon {
     pub(super) fn finalize_quarantined_pane(&self, pane: Arc<Pane>) {
         let id = pane.id;
         self.resume_tickets.lock().retain(|t| t.pane != id);
-        let stale_seal = {
+        let (stale_seal, stale_persist) = {
             let mut st = pane.state.lock();
             let stale = st.take_suspended_file();
+            let stale_persist = st.take_persisted_scrollback();
             st.closed = true;
             st.quarantined = false;
             st.restoring = false;
             st.pty.hangup();
-            stale
+            (stale, stale_persist)
         };
         self.remove_sealed_file(stale_seal);
+        self.remove_persistent_sealed_file(stale_persist);
         let _ = pane.take_pending_meta();
         pane.clip_spool.lock().clear();
         if !self.shutting_down.load(Ordering::Acquire) && !self.stopping.load(Ordering::Relaxed) {
@@ -624,6 +628,7 @@ impl Daemon {
         let drained = self.undo_quarantine.drain_for_upgrade();
         let mut handles = Vec::with_capacity(drained.len());
         let mut stale_seals = Vec::with_capacity(drained.len());
+        let mut stale_persists = Vec::with_capacity(drained.len());
         for pane in drained {
             let id = pane.id;
             self.resume_tickets.lock().retain(|t| t.pane != id);
@@ -634,6 +639,9 @@ impl Daemon {
                 st.restoring = false;
                 if let Some(seal) = st.take_suspended_file() {
                     stale_seals.push(seal);
+                }
+                if let Some(persist) = st.take_persisted_scrollback() {
+                    stale_persists.push(persist);
                 }
                 if let Some(handle) = st.pty.begin_terminate_sync() {
                     handles.push(handle);
@@ -646,6 +654,9 @@ impl Daemon {
         }
         for seal in stale_seals {
             self.remove_sealed_file(Some(seal));
+        }
+        for persist in stale_persists {
+            self.remove_persistent_sealed_file(Some(persist));
         }
         crate::pty::Pty::reap_handles_sync(
             handles,

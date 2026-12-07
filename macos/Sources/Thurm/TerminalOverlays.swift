@@ -133,6 +133,7 @@ private final class ToastButton: NSButton {
         super.init(frame: .zero)
         self.title = title
         isBordered = false
+        refusesFirstResponder = true
         target = self
         action = #selector(clicked)
     }
@@ -140,6 +141,111 @@ private final class ToastButton: NSButton {
     required init?(coder: NSCoder) { fatalError("init(coder:) is not supported") }
 
     @objc private func clicked() { run() }
+}
+
+/// Compact, non-focus-stealing banner shown on restored local panes after daemon restart/reboot.
+@MainActor
+final class RestoredBannerView: NSView {
+    private let label = NSTextField(labelWithString: "Session restored")
+    private let actionButton: ToastButton
+    private let dismissButton: ToastButton
+    private var showAction = false
+    private var currentText = "Session restored"
+
+    init(onOpenPicker: @escaping () -> Void, onDismiss: @escaping () -> Void) {
+        self.actionButton = ToastButton(title: "Program Resume\u{2026}", run: onOpenPicker)
+        self.dismissButton = ToastButton(title: "\u{00D7}", run: onDismiss)
+        super.init(frame: .zero)
+        wantsLayer = true
+        layer?.cornerRadius = ChromeRadius.control
+        layer?.borderWidth = 1
+
+        label.font = NSFont.systemFont(ofSize: 11, weight: .medium)
+        label.lineBreakMode = .byTruncatingTail
+        label.maximumNumberOfLines = 1
+        addSubview(label)
+
+        actionButton.font = NSFont.systemFont(ofSize: 11, weight: .semibold)
+        actionButton.isHidden = true
+        addSubview(actionButton)
+
+        dismissButton.font = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        dismissButton.toolTip = "Dismiss"
+        dismissButton.setAccessibilityLabel("Dismiss")
+        addSubview(dismissButton)
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override var isFlipped: Bool { true }
+    override var acceptsFirstResponder: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func resetCursorRects() {
+        if !bounds.isEmpty {
+            addCursorRect(bounds, cursor: .arrow)
+        }
+    }
+
+    func update(text: String, showAction: Bool, chrome: ChromePalette, maxWidth: CGFloat) {
+        self.currentText = text
+        self.showAction = showAction
+        label.stringValue = text
+        label.textColor = chrome.contentPrimary
+        actionButton.isHidden = !showAction
+        actionButton.contentTintColor = chrome.accent
+        dismissButton.contentTintColor = chrome.contentSecondary
+        layer?.backgroundColor = chrome.surfaceRaised.withAlphaComponent(0.95).cgColor
+        layer?.borderColor = chrome.stroke.cgColor
+        refit(maxWidth: maxWidth)
+    }
+
+    func refit(maxWidth: CGFloat) {
+        let clampedMax = max(140, maxWidth)
+        let padX: CGFloat = 10
+        let padY: CGFloat = 5
+        let gap: CGFloat = 8
+
+        dismissButton.sizeToFit()
+        let dismissW = max(16, dismissButton.frame.width)
+        let dismissH = dismissButton.frame.height
+
+        var actionW: CGFloat = 0
+        var actionH: CGFloat = 0
+        if showAction {
+            actionButton.sizeToFit()
+            actionW = actionButton.frame.width
+            actionH = actionButton.frame.height
+        }
+
+        let buttonsW = dismissW + gap + (showAction ? actionW + gap : 0)
+        let maxLabelW = max(40, clampedMax - padX * 2 - buttonsW)
+        label.stringValue = currentText
+        label.sizeToFit()
+        let labelW = min(maxLabelW, label.frame.width)
+        let labelH = label.frame.height
+
+        let height = max(labelH, max(actionH, dismissH)) + padY * 2
+        let width = min(clampedMax, padX * 2 + labelW + buttonsW)
+
+        frame.size = NSSize(width: width, height: height)
+        label.frame = NSRect(x: padX, y: floor((height - labelH) / 2), width: labelW, height: labelH)
+        var x = padX + labelW + gap
+        if showAction {
+            actionButton.frame = NSRect(x: x, y: floor((height - actionH) / 2), width: actionW, height: actionH)
+            x += actionW + gap
+        }
+        dismissButton.frame = NSRect(x: x, y: floor((height - dismissH) / 2), width: dismissW, height: dismissH)
+    }
+
+    // Absorb clicks & scrolls so interacting with the banner never leaks to the PTY.
+    override func mouseDown(with event: NSEvent) {}
+    override func mouseDragged(with event: NSEvent) {}
+    override func mouseUp(with event: NSEvent) {}
+    override func rightMouseDown(with event: NSEvent) {}
+    override func scrollWheel(with event: NSEvent) {}
 }
 
 private final class DockIntrinsicTrackingHostingView<Content: View>: NSHostingView<Content> {
@@ -409,6 +515,12 @@ extension TerminalView {
                 bottomY -= size.height + 6
             }
         }
+        if let banner = restoredBannerView, !banner.isHidden {
+            banner.refit(maxWidth: max(140, bounds.width - 24))
+            let size = banner.frame.size
+            banner.setFrameOrigin(NSPoint(x: max(10, floor((bounds.width - size.width) / 2)), y: bottomY - size.height))
+            bottomY -= size.height + 6
+        }
         if let pill = copyModePill, !pill.isHidden {
             pill.refit(maxWidth: max(44, bounds.width - 24))
             let size = pill.frame.size
@@ -659,10 +771,78 @@ extension TerminalView {
         if !transfers.isEmpty { refreshTransferToast() }
     }
 
-    /// "Restored" toast for panes that survived a daemon restart / reboot.
+    private func hideRestoredBanner() {
+        guard let banner = restoredBannerView, !banner.isHidden else { return }
+        banner.isHidden = true
+        layoutOverlays()
+    }
+
+    private func updateRestoredBanner(text: String, showAction: Bool) {
+        let banner = restoredBannerView ?? {
+            let targetPane = pane
+            let v = RestoredBannerView(
+                onOpenPicker: {
+                    SessionManager.shared.showProgramResumePicker(forPane: targetPane)
+                },
+                onDismiss: { [weak self] in
+                    PostRebootResumeBannerStore.shared.state.dismiss(pane: targetPane)
+                    self?.hideRestoredBanner()
+                }
+            )
+            addSubview(v, positioned: .above, relativeTo: nil)
+            restoredBannerView = v
+            return v
+        }()
+        banner.isHidden = false
+        banner.update(
+            text: text,
+            showAction: showAction,
+            chrome: SessionManager.shared.config.chrome,
+            maxWidth: max(140, bounds.width - 24)
+        )
+        layoutOverlays()
+    }
+
+    /// "Restored" banner/toast for panes that survived a daemon restart / reboot.
     func maybeShowRestoredToast() {
-        guard !restoredToastShown, subscribed, let info = SessionManager.shared.panes[pane], info.restored else { return }
+        guard !isDetached, subscribed, let info = SessionManager.shared.panes[pane], info.restored else {
+            hideRestoredBanner()
+            return
+        }
+        if pane.host != localHost {
+            guard !restoredToastShown else { return }
+            restoredToastShown = true
+            showToast("Session restored")
+            return
+        }
+        let store = PostRebootResumeBannerStore.shared
+        guard store.state.shouldShowBanner(for: pane, info: info) else {
+            hideRestoredBanner()
+            return
+        }
         restoredToastShown = true
-        showToast("Session restored")
+        let supportsV2 = Core.shared.supportsProgramResumeV2(host: pane.host)
+        updateRestoredBanner(
+            text: store.state.bannerText(for: pane),
+            showAction: supportsV2 && !store.state.records(for: pane).isEmpty
+        )
+        if supportsV2, store.beginFetch(pane) {
+            let targetPane = pane
+            Core.shared.resumeRecordsV2Async(pane: targetPane) { [weak self] paneList in
+                let records = paneList?.first(where: { $0.pane == targetPane })?.records
+                store.finishFetch(pane: targetPane, records: records)
+                guard let self, !self.isDetached else { return }
+                let currentInfo = SessionManager.shared.panes[targetPane]
+                guard store.state.shouldShowBanner(for: targetPane, info: currentInfo) else {
+                    self.hideRestoredBanner()
+                    return
+                }
+                self.updateRestoredBanner(
+                    text: store.state.bannerText(for: targetPane),
+                    showAction: Core.shared.supportsProgramResumeV2(host: targetPane.host)
+                        && !store.state.records(for: targetPane).isEmpty
+                )
+            }
+        }
     }
 }

@@ -22,6 +22,7 @@ extension SessionManager {
         case "PaneClosed":
             if let id = key {
                 PendingPermissionStore.shared.evictPane(id)
+                PostRebootResumeBannerStore.shared.clearPane(id)
                 handlePaneClosed(id, eventSequence: Core.shared.dispatchingEventSequence)
             }
         case "TailscaleStatusChanged":
@@ -142,6 +143,7 @@ extension SessionManager {
         case "AgentStream", "AgentStreamV2":
             AgentStreamStore.shared.applyEvent(name: name, payload: payload, host: host)
         case "Disconnected":
+            PostRebootResumeBannerStore.shared.clearHost(host)
             handleDisconnect(host: host)
         default:
             // Attach / Output / Resized are consumed by the Rust core.

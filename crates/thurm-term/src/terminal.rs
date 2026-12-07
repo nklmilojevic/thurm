@@ -4773,6 +4773,45 @@ impl Terminal {
         })
     }
 
+    /// Captures all primary scrollback rows plus non-empty primary screen rows for encrypted
+    /// cross-reboot persistence. Unlike [`Terminal::capture_scrollback_snapshot`], this captures
+    /// even when `history == 0` (as long as the primary screen has non-empty rows), when Copy
+    /// Mode is active, or when Kitty graphics are present, preserving text, SGR (including SGR 8
+    /// `A_HIDDEN`), OSC 8 hyperlinks, and OSC 133 marks.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn capture_persistent_scrollback_snapshot(&mut self) -> Option<ScrollbackSnapshot> {
+        let alt = self.is_alt_screen();
+        if alt {
+            self.vt.write(b"\x1b[?47l");
+        }
+        let history = self.vt.history();
+        let trimmed_screen_rows = (0..self.rows)
+            .rev()
+            .find(|&r| exported_cells(&self.read_row(r as i32)) > 0)
+            .map_or(0, |r| r + 1);
+        let total_rows = history.saturating_add(trimmed_screen_rows);
+        if total_rows == 0 {
+            if alt {
+                self.vt.write(b"\x1b[?47h");
+            }
+            self.collect_events();
+            return None;
+        }
+        let (rows, ended_non_output) = self.capture_primary_rows(-(history as i32), total_rows);
+        let clustered = self.vt.mode(vt::mode(2027, false));
+        if alt {
+            self.vt.write(b"\x1b[?47h");
+        }
+        self.collect_events();
+        Some(ScrollbackSnapshot {
+            rows,
+            clustered,
+            ended_non_output,
+            cols: self.cols as u16,
+            screen_rows: self.rows as u16,
+        })
+    }
+
     /// Drops primary scrollback from memory while keeping the live active screen, alt screen,
     /// cursor, modes, prompt marks, and `last_output` intact.
     #[cfg(not(target_arch = "wasm32"))]

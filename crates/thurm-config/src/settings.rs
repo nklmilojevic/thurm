@@ -413,6 +413,19 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
     ),
     ("session.persist", "Restore layout and agents", Kind::Bool),
     (
+        "session.persist_scrollback_encrypted",
+        "Persist encrypted scrollback across reboots",
+        Kind::Bool,
+    ),
+    (
+        "session.persist_scrollback_ttl_secs",
+        "Encrypted scrollback TTL (seconds, 0 = disabled)",
+        Kind::Int(Some((
+            0.0,
+            crate::schema::MAX_PERSIST_SCROLLBACK_TTL_SECS as f64,
+        ))),
+    ),
+    (
         "session.snapshot_interval_secs",
         "Snapshot interval (seconds)",
         Kind::Int(None),

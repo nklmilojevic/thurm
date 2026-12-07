@@ -66,12 +66,24 @@ impl PaneState {
             SuspendState::Suspending | SuspendState::Active => None,
         }
     }
+
+    pub(super) fn take_persisted_scrollback(&mut self) -> Option<String> {
+        self.persisted_scrollback.take().map(|e| e.handle.file_name)
+    }
 }
 
 impl Daemon {
     pub(super) fn remove_sealed_file(&self, file_name: Option<String>) {
         if let (Some(name), Some(store)) = (file_name, &self.seal_store) {
             store.remove(&name);
+        }
+    }
+
+    pub(super) fn remove_persistent_sealed_file(&self, file_name: Option<String>) {
+        if let Some(name) = file_name
+            && let Some(store) = self.persistent_seal.lock().clone()
+        {
+            store.remove_persistent(&name);
         }
     }
 

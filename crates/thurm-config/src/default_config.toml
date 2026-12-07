@@ -227,8 +227,13 @@ terminal_anchor = "top"
 
 [session]
 # Keep layout, working directories and agents across app restarts and reboots.
-# Scrollback is never written to disk: after a reboot, panes start empty.
+# Scrollback stays in memory unless `persist_scrollback_encrypted` is enabled.
 persist = true
+# Opt-in: encrypt pane scrollback with a Keychain/keyring key so it survives reboots.
+# Plaintext scrollback is never written to disk.
+persist_scrollback_encrypted = false
+# Lifetime in seconds for encrypted persistent scrollback on disk (0 = disabled, max 2592000).
+persist_scrollback_ttl_secs = 86400
 # Seconds between snapshots of the session.
 snapshot_interval_secs = 15
 # "detach": quitting the app leaves shells running and reattaches next launch.

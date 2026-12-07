@@ -3672,6 +3672,7 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
                 suspended_flag,
                 suspend_failures: 0,
                 suspend_retry_after: None,
+                persisted_scrollback: None,
             }),
         });
         (pane, read_end, write_end)
@@ -4162,6 +4163,7 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
             suspended_flag,
             suspend_failures: 0,
             suspend_retry_after: None,
+            persisted_scrollback: None,
         }),
     });
     daemon.panes.lock().insert(pane_id, pane.clone());
@@ -12394,4 +12396,1228 @@ fn wireguard_caller_cannot_run_config_command_via_ext_actions_run() {
         "remote WireGuard/Tailscale peers must never execute [[commands]] via ext actions.run ({err}; {ts_err})"
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn dir_contains_bytes_recursively(dir: &Path, needle: &[u8]) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            if dir_contains_bytes_recursively(&p, needle) {
+                return true;
+            }
+        } else if let Ok(data) = std::fs::read(&p)
+            && data.windows(needle.len()).any(|w| w == needle)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn make_desktop_app_client(daemon: &Arc<Daemon>) -> (Arc<Client>, ClientReceiver) {
+    let (client, rx) = daemon.add_client();
+    *client.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(unsafe { libc::getuid() }),
+        ..Default::default()
+    });
+    daemon
+        .dispatch(
+            &client,
+            Request::Hello {
+                client: "Thurm.app".into(),
+                version: PROTOCOL_VERSION,
+                ui: true,
+                capabilities: vec![thurm_proto::CAP_EXT_UI.into()],
+            },
+        )
+        .unwrap();
+    client.ext_ui.store(true, Ordering::SeqCst);
+    (client, rx)
+}
+
+fn scrollback_seal_files(state_dir: &Path) -> Vec<PathBuf> {
+    let dir = state_dir.join("scrollback-sealed");
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut out: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("seal"))
+        .collect();
+    out.sort();
+    out
+}
+
+#[test]
+fn persistent_scrollback_cross_restart_inmemory_and_file_keyring_roundtrip() {
+    let dir = test_dir("persist-scrollback-roundtrip");
+    let state_dir = dir.join("state");
+    let mut cfg = Config::default();
+    cfg.session.persist = true;
+    cfg.session.persist_scrollback_encrypted = true;
+    cfg.session.persist_scrollback_ttl_secs = 86_400;
+    cfg.session.idle_suspend_secs = 60;
+
+    // --- Part A: InMemoryKeyring roundtrip (active pane + idle-suspended pane + SGR 8 + handle reuse) ---
+    let mem_keyring = Arc::new(crate::sealfile::InMemoryKeyring::new());
+    let d1 = Daemon::new_with_keyring(
+        cfg.clone(),
+        dir.join("s1.sock"),
+        state_dir.clone(),
+        Arc::new(AtomicBool::new(false)),
+        mem_keyring.clone(),
+    );
+
+    let p_active = d1
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                size: PaneSize {
+                    cols: 80,
+                    rows: 6,
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane_active = d1.pane(p_active).unwrap();
+    let mut feed = String::new();
+    for i in 0..30 {
+        feed.push_str(&format!("UNIQUE_PERSIST_LINE_{i:02}\r\n"));
+    }
+    // Include an SGR 8 concealed token inside scrollback before pushing more lines.
+    feed.push_str("prefix \x1b[8mPERSISTENT_SGR8_SECRET\x1b[0m suffix\r\n");
+    for i in 0..10 {
+        feed.push_str(&format!("TAIL_VISIBLE_LINE_{i:02}\r\n"));
+    }
+    d1.parse_output(&pane_active, feed.as_bytes(), None);
+
+    let p_susp = d1
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                size: PaneSize {
+                    cols: 80,
+                    rows: 6,
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane_susp = d1.pane(p_susp).unwrap();
+    let mut susp_feed = String::new();
+    for i in 0..60 {
+        susp_feed.push_str(&format!("SUSPENDED_PERSIST_LINE_{i:02}\r\n"));
+    }
+    d1.parse_output(&pane_susp, susp_feed.as_bytes(), None);
+    d1.backdate_pane_activity(p_susp, Duration::from_secs(120));
+    d1.park_idle_panes_now();
+    assert!(
+        d1.suspended_file_of(p_susp).is_some(),
+        "second pane must be parked before save_session"
+    );
+
+    // Autosave must capture both panes without waking the parked pane in memory.
+    d1.save_session_now().unwrap();
+    assert!(
+        d1.suspended_file_of(p_susp).is_some(),
+        "autosave save_session() must keep parked pane suspended"
+    );
+    let files_after_first = scrollback_seal_files(&state_dir);
+    assert_eq!(files_after_first.len(), 2);
+
+    // Verify 0700 dir / 0600 file permissions and absence of plaintext on disk.
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir_mode = std::fs::metadata(state_dir.join("scrollback-sealed"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        for f in &files_after_first {
+            let f_mode = std::fs::metadata(f).unwrap().permissions().mode() & 0o777;
+            assert_eq!(f_mode, 0o600);
+        }
+    }
+    assert!(!dir_contains_bytes_recursively(
+        &state_dir,
+        b"UNIQUE_PERSIST_LINE_00"
+    ));
+    assert!(!dir_contains_bytes_recursively(
+        &state_dir,
+        b"PERSISTENT_SGR8_SECRET"
+    ));
+    assert!(!dir_contains_bytes_recursively(
+        &state_dir,
+        b"SUSPENDED_PERSIST_LINE_00"
+    ));
+
+    // Second autosave with unchanged generation must reuse identical .seal filenames.
+    d1.save_session_now().unwrap();
+    assert_eq!(scrollback_seal_files(&state_dir), files_after_first);
+
+    // Advancing scrollback generation on active pane rotates to a new .seal and unlinks the old one.
+    d1.parse_output(&pane_active, b"ROTATED_GENERATION_LINE\r\n", None);
+    d1.save_session_now().unwrap();
+    let files_after_rotate = scrollback_seal_files(&state_dir);
+    assert_eq!(files_after_rotate.len(), 2);
+    assert_ne!(files_after_rotate, files_after_first);
+
+    drop(d1);
+
+    let d2 = Daemon::new_with_keyring(
+        cfg.clone(),
+        dir.join("s2.sock"),
+        state_dir.clone(),
+        Arc::new(AtomicBool::new(false)),
+        mem_keyring,
+    );
+    d2.restore_session();
+
+    let cap_active = d2
+        .capture_pane(
+            p_active,
+            &thurm_proto::CaptureOpts {
+                lines: None,
+                scrollback: true,
+                ansi: false,
+            },
+        )
+        .unwrap();
+    assert!(
+        cap_active.contains("UNIQUE_PERSIST_LINE_00"),
+        "restored active pane must contain scrollback: {cap_active}"
+    );
+    assert!(
+        cap_active.contains("ROTATED_GENERATION_LINE"),
+        "{cap_active}"
+    );
+    assert!(
+        !cap_active.contains("PERSISTENT_SGR8_SECRET"),
+        "SGR 8 concealed text must remain blanked in capture_pane: {cap_active}"
+    );
+
+    // SGR 8 blanking invariant across selection_text and Search after persistent restore.
+    let (cli2, _) = d2.add_client();
+    d2.dispatch(
+        &cli2,
+        Request::Selection {
+            pane: p_active,
+            op: thurm_proto::SelectionOp::SelectAll,
+        },
+    )
+    .unwrap();
+    let Response::Text(sel) = d2
+        .dispatch(&cli2, Request::CopySelection { pane: p_active })
+        .unwrap()
+    else {
+        panic!("expected Response::Text from CopySelection");
+    };
+    assert!(
+        !sel.contains("PERSISTENT_SGR8_SECRET"),
+        "selection_text leaked SGR 8: {sel}"
+    );
+    let Response::Search { found } = d2
+        .dispatch(
+            &cli2,
+            Request::Search {
+                pane: p_active,
+                query: Some("PERSISTENT_SGR8_SECRET".into()),
+                direction: thurm_proto::SearchDirection::Backward,
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Response::Search");
+    };
+    assert!(!found, "Search must not match concealed SGR 8 text");
+
+    let cap_susp = d2
+        .capture_pane(
+            p_susp,
+            &thurm_proto::CaptureOpts {
+                lines: None,
+                scrollback: true,
+                ansi: false,
+            },
+        )
+        .unwrap();
+    assert!(
+        cap_susp.contains("SUSPENDED_PERSIST_LINE_00"),
+        "restored idle-suspended pane must contain full scrollback: {cap_susp}"
+    );
+    d2.close_pane(p_active);
+    d2.close_pane(p_susp);
+    drop(d2);
+
+    // --- Part B: FileKeyring roundtrip across two separate instances pointing to same key dir ---
+    let fk_state = dir.join("fk-state");
+    let fk_keys = dir.join("fk-keys");
+    let fk1 = Arc::new(crate::sealfile::FileKeyring::new(fk_keys.clone()));
+    let df1 = Daemon::new_with_keyring(
+        cfg.clone(),
+        dir.join("sf1.sock"),
+        fk_state.clone(),
+        Arc::new(AtomicBool::new(false)),
+        fk1,
+    );
+    let pf = df1
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                size: PaneSize {
+                    cols: 80,
+                    rows: 6,
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pf_arc = df1.pane(pf).unwrap();
+    let mut fk_feed = String::new();
+    for i in 0..24 {
+        fk_feed.push_str(&format!("FILE_KEYRING_LINE_{i:02}\r\n"));
+    }
+    df1.parse_output(&pf_arc, fk_feed.as_bytes(), None);
+    df1.save_session_for_shutdown().unwrap();
+    drop(df1);
+
+    let fk2 = Arc::new(crate::sealfile::FileKeyring::new(fk_keys));
+    let df2 = Daemon::new_with_keyring(
+        cfg,
+        dir.join("sf2.sock"),
+        fk_state,
+        Arc::new(AtomicBool::new(false)),
+        fk2,
+    );
+    df2.restore_session();
+    let cap_fk = df2
+        .capture_pane(
+            pf,
+            &thurm_proto::CaptureOpts {
+                lines: None,
+                scrollback: true,
+                ansi: false,
+            },
+        )
+        .unwrap();
+    assert!(cap_fk.contains("FILE_KEYRING_LINE_00"));
+    df2.close_pane(pf);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persistent_scrollback_fail_closed_keyring_locked_vs_unavailable_tamper_ttl_and_orphans() {
+    let dir = test_dir("persist-scrollback-failclosed");
+    let mut cfg = Config::default();
+    cfg.session.persist = true;
+    cfg.session.persist_scrollback_encrypted = true;
+    cfg.session.persist_scrollback_ttl_secs = 86_400;
+
+    let setup_pane = |state_dir: &Path, keyring: Arc<crate::sealfile::InMemoryKeyring>| {
+        let _ = std::fs::remove_dir_all(state_dir);
+        let d = Daemon::new_with_keyring(
+            cfg.clone(),
+            dir.join("s.sock"),
+            state_dir.to_path_buf(),
+            Arc::new(AtomicBool::new(false)),
+            keyring,
+        );
+        let p = d
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                    size: PaneSize {
+                        cols: 80,
+                        rows: 6,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let pane_arc = d.pane(p).unwrap();
+        let mut s = String::new();
+        for i in 0..24 {
+            s.push_str(&format!("FAILCLOSED_LINE_{i:02}\r\n"));
+        }
+        d.parse_output(&pane_arc, s.as_bytes(), None);
+        d.save_session_for_shutdown().unwrap();
+        p
+    };
+
+    // 1. KeyLocked preserves .seal files and restores with empty scrollback; later unlock recovers.
+    let kr1 = Arc::new(crate::sealfile::InMemoryKeyring::new());
+    let state1 = dir.join("state1");
+    let p1 = setup_pane(&state1, kr1.clone());
+    assert_eq!(scrollback_seal_files(&state1).len(), 1);
+    kr1.set_locked(true);
+
+    let d_locked = Daemon::new_with_keyring(
+        cfg.clone(),
+        dir.join("s_locked.sock"),
+        state1.clone(),
+        Arc::new(AtomicBool::new(false)),
+        kr1.clone(),
+    );
+    d_locked.restore_session();
+    let cap_locked = d_locked
+        .capture_pane(
+            p1,
+            &thurm_proto::CaptureOpts {
+                lines: None,
+                scrollback: true,
+                ansi: false,
+            },
+        )
+        .unwrap();
+    assert!(!cap_locked.contains("FAILCLOSED_LINE_00"));
+    assert_eq!(
+        scrollback_seal_files(&state1).len(),
+        1,
+        "KeyLocked must preserve scrollback-sealed files"
+    );
+    d_locked.close_pane(p1);
+    drop(d_locked);
+
+    kr1.set_locked(false);
+    let d_unlocked = Daemon::new_with_keyring(
+        cfg.clone(),
+        dir.join("s_unlocked.sock"),
+        state1.clone(),
+        Arc::new(AtomicBool::new(false)),
+        kr1,
+    );
+    d_unlocked.restore_session();
+    let cap_unlocked = d_unlocked
+        .capture_pane(
+            p1,
+            &thurm_proto::CaptureOpts {
+                lines: None,
+                scrollback: true,
+                ansi: false,
+            },
+        )
+        .unwrap();
+    assert!(cap_unlocked.contains("FAILCLOSED_LINE_00"));
+    d_unlocked.close_pane(p1);
+    drop(d_unlocked);
+
+    // 2. Wrong/auth-failed keyring fails closed and wipes scrollback-sealed/.
+    let kr_orig = Arc::new(crate::sealfile::InMemoryKeyring::new());
+    let state2 = dir.join("state2");
+    let p2 = setup_pane(&state2, kr_orig);
+    assert_eq!(scrollback_seal_files(&state2).len(), 1);
+    let kr_wrong = Arc::new(crate::sealfile::InMemoryKeyring::new());
+    kr_wrong.set_auth_failed(true);
+    let d_wrong = Daemon::new_with_keyring(
+        cfg.clone(),
+        dir.join("s_wrong.sock"),
+        state2.clone(),
+        Arc::new(AtomicBool::new(false)),
+        kr_wrong,
+    );
+    d_wrong.restore_session();
+    let cap_wrong = d_wrong
+        .capture_pane(
+            p2,
+            &thurm_proto::CaptureOpts {
+                lines: None,
+                scrollback: true,
+                ansi: false,
+            },
+        )
+        .unwrap();
+    assert!(!cap_wrong.contains("FAILCLOSED_LINE_00"));
+    assert!(
+        !state2.join("scrollback-sealed").exists(),
+        "KeyUnavailable must wipe scrollback-sealed/"
+    );
+    d_wrong.close_pane(p2);
+    drop(d_wrong);
+
+    // 3. Ciphertext tamper unlinks .seal file and restores empty scrollback; orphan files are swept.
+    let kr3 = Arc::new(crate::sealfile::InMemoryKeyring::new());
+    let state3 = dir.join("state3");
+    let p3 = setup_pane(&state3, kr3.clone());
+    let seal_files = scrollback_seal_files(&state3);
+    assert_eq!(seal_files.len(), 1);
+    let mut bytes = std::fs::read(&seal_files[0]).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 0xff;
+    std::fs::write(&seal_files[0], bytes).unwrap();
+    let orphan = state3.join("scrollback-sealed").join("orphan-pane.seal");
+    std::fs::write(&orphan, b"orphan-garbage").unwrap();
+
+    let d_tamper = Daemon::new_with_keyring(
+        cfg.clone(),
+        dir.join("s_tamper.sock"),
+        state3.clone(),
+        Arc::new(AtomicBool::new(false)),
+        kr3,
+    );
+    d_tamper.restore_session();
+    let cap_tamper = d_tamper
+        .capture_pane(
+            p3,
+            &thurm_proto::CaptureOpts {
+                lines: None,
+                scrollback: true,
+                ansi: false,
+            },
+        )
+        .unwrap();
+    assert!(!cap_tamper.contains("FAILCLOSED_LINE_00"));
+    assert!(!seal_files[0].exists(), "tampered .seal must be unlinked");
+    assert!(!orphan.exists(), "orphan .seal must be swept on restore");
+    d_tamper.close_pane(p3);
+    drop(d_tamper);
+
+    // 4. Snapshot metadata tamper (expires_at mismatch vs AAD) fails closed and unlinks .seal.
+    let kr4 = Arc::new(crate::sealfile::InMemoryKeyring::new());
+    let state4 = dir.join("state4");
+    let p4 = setup_pane(&state4, kr4.clone());
+    let seal4 = scrollback_seal_files(&state4).pop().unwrap();
+    let store4 = crate::persist::Store::new(state4.clone());
+    let mut snap4 = store4.load().unwrap();
+    let h = snap4.panes[0].sealed_scrollback.as_mut().unwrap();
+    h.expires_at = h.expires_at.saturating_add(10);
+    store4.save(&snap4).unwrap();
+
+    let d_aad = Daemon::new_with_keyring(
+        cfg.clone(),
+        dir.join("s_aad.sock"),
+        state4,
+        Arc::new(AtomicBool::new(false)),
+        kr4,
+    );
+    d_aad.restore_session();
+    let cap_aad = d_aad
+        .capture_pane(
+            p4,
+            &thurm_proto::CaptureOpts {
+                lines: None,
+                scrollback: true,
+                ansi: false,
+            },
+        )
+        .unwrap();
+    assert!(!cap_aad.contains("FAILCLOSED_LINE_00"));
+    assert!(!seal4.exists(), "AAD-mismatched .seal must be unlinked");
+    d_aad.close_pane(p4);
+    drop(d_aad);
+
+    // 5. Lowered config TTL expires previously valid seal on restore and unlinks it.
+    let kr5 = Arc::new(crate::sealfile::InMemoryKeyring::new());
+    let state5 = dir.join("state5");
+    let p5 = setup_pane(&state5, kr5.clone());
+    let seal5 = scrollback_seal_files(&state5).pop().unwrap();
+    let store5 = crate::persist::Store::new(state5.clone());
+    let mut snap5 = store5.load().unwrap();
+    let h5 = snap5.panes[0].sealed_scrollback.as_mut().unwrap();
+    h5.created_at = h5.created_at.saturating_sub(120);
+    store5.save(&snap5).unwrap();
+    let mut short_cfg = cfg;
+    short_cfg.session.persist_scrollback_ttl_secs = 60;
+    let d_ttl = Daemon::new_with_keyring(
+        short_cfg,
+        dir.join("s_ttl.sock"),
+        state5,
+        Arc::new(AtomicBool::new(false)),
+        kr5,
+    );
+    d_ttl.restore_session();
+    let cap_ttl = d_ttl
+        .capture_pane(
+            p5,
+            &thurm_proto::CaptureOpts {
+                lines: None,
+                scrollback: true,
+                ansi: false,
+            },
+        )
+        .unwrap();
+    assert!(!cap_ttl.contains("FAILCLOSED_LINE_00"));
+    assert!(!seal5.exists(), "TTL-expired .seal must be unlinked");
+    d_ttl.close_pane(p5);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persistent_scrollback_wipes_on_disable_and_zero_ttl_startup_and_runtime() {
+    let dir = test_dir("persist-scrollback-wipe");
+    let state_dir = dir.join("state");
+
+    // 1. Startup with persist_scrollback_encrypted = false wipes pre-existing scrollback-sealed/.
+    let sealed_dir = state_dir.join("scrollback-sealed");
+    std::fs::create_dir_all(&sealed_dir).unwrap();
+    std::fs::write(sealed_dir.join("leftover.seal"), b"stale").unwrap();
+    let mut off_cfg = Config::default();
+    off_cfg.session.persist = true;
+    off_cfg.session.persist_scrollback_encrypted = false;
+    let kr = Arc::new(crate::sealfile::InMemoryKeyring::new());
+    let d_off = Daemon::new_with_keyring(
+        off_cfg,
+        dir.join("s_off.sock"),
+        state_dir.clone(),
+        Arc::new(AtomicBool::new(false)),
+        kr.clone(),
+    );
+    assert!(!sealed_dir.exists());
+    drop(d_off);
+
+    // 2. Startup with persist_scrollback_ttl_secs = 0 wipes pre-existing scrollback-sealed/.
+    std::fs::create_dir_all(&sealed_dir).unwrap();
+    std::fs::write(sealed_dir.join("leftover2.seal"), b"stale").unwrap();
+    let mut zero_ttl_cfg = Config::default();
+    zero_ttl_cfg.session.persist = true;
+    zero_ttl_cfg.session.persist_scrollback_encrypted = true;
+    zero_ttl_cfg.session.persist_scrollback_ttl_secs = 0;
+    let d_zero = Daemon::new_with_keyring(
+        zero_ttl_cfg,
+        dir.join("s_zero.sock"),
+        state_dir.clone(),
+        Arc::new(AtomicBool::new(false)),
+        kr.clone(),
+    );
+    assert!(!sealed_dir.exists());
+    drop(d_zero);
+
+    // 3. Runtime apply_config toggling persist_scrollback_encrypted = false wipes files & clears handles.
+    let mut cfg = Config::default();
+    cfg.session.persist = true;
+    cfg.session.persist_scrollback_encrypted = true;
+    cfg.session.persist_scrollback_ttl_secs = 86_400;
+    let d = Daemon::new_with_keyring(
+        cfg.clone(),
+        dir.join("s_rt.sock"),
+        state_dir.clone(),
+        Arc::new(AtomicBool::new(false)),
+        kr,
+    );
+    let p = d
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                size: PaneSize {
+                    cols: 80,
+                    rows: 6,
+                    cell_width: 8,
+                    cell_height: 16,
+                },
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let p_arc = d.pane(p).unwrap();
+    let mut data = String::new();
+    for i in 0..20 {
+        data.push_str(&format!("RUNTIME_WIPE_{i:02}\r\n"));
+    }
+    d.parse_output(&p_arc, data.as_bytes(), None);
+    d.save_session_now().unwrap();
+    assert_eq!(scrollback_seal_files(&state_dir).len(), 1);
+
+    let mut disabled = cfg;
+    disabled.session.persist_scrollback_encrypted = false;
+    d.apply_config(disabled);
+    assert!(!sealed_dir.exists(), "runtime disable must wipe scrollback-sealed/");
+    let snap = d.store.as_ref().unwrap().load().unwrap();
+    assert!(snap.panes[0].sealed_scrollback.is_none());
+
+    d.close_pane(p);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persistent_scrollback_clear_reset_close_quarantine_shutdown_and_teardown() {
+    let dir = test_dir("persist-scrollback-lifecycle");
+    let state_dir = dir.join("state");
+    let mut cfg = Config::default();
+    cfg.session.persist = true;
+    cfg.session.persist_scrollback_encrypted = true;
+    cfg.session.persist_scrollback_ttl_secs = 86_400;
+    cfg.session.idle_suspend_secs = 60;
+    let kr = Arc::new(crate::sealfile::InMemoryKeyring::new());
+    let stopping = Arc::new(AtomicBool::new(false));
+
+    let d = Daemon::new_with_keyring(
+        cfg.clone(),
+        dir.join("s.sock"),
+        state_dir.clone(),
+        stopping,
+        kr.clone(),
+    );
+    let (client, _rx) = d.add_client();
+
+    let make_pane_with_scrollback = |daemon: &Arc<Daemon>, tag: &str| {
+        let p = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                    size: PaneSize {
+                        cols: 80,
+                        rows: 6,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let pane_arc = daemon.pane(p).unwrap();
+        let mut s = String::new();
+        for i in 0..60 {
+            s.push_str(&format!("{tag}_{i:02}\r\n"));
+        }
+        daemon.parse_output(&pane_arc, s.as_bytes(), None);
+        (p, pane_arc)
+    };
+
+    // ClearScrollback, ClearScreen, Reset, PTY ED 3, PTY RIS, close_pane, quarantine eviction all unlink .seal.
+    let (p1, p1_arc) = make_pane_with_scrollback(&d, "CLEAR_SB");
+    d.save_session_now().unwrap();
+    assert_eq!(scrollback_seal_files(&state_dir).len(), 1);
+    d.dispatch(&client, Request::ClearScrollback { pane: p1 })
+        .unwrap();
+    assert!(scrollback_seal_files(&state_dir).is_empty());
+    d.close_pane(p1);
+
+    let (p2, _) = make_pane_with_scrollback(&d, "CLEAR_SCR");
+    d.save_session_now().unwrap();
+    assert_eq!(scrollback_seal_files(&state_dir).len(), 1);
+    d.dispatch(&client, Request::ClearScreen { pane: p2 })
+        .unwrap();
+    assert!(scrollback_seal_files(&state_dir).is_empty());
+    d.close_pane(p2);
+
+    let (p3, _) = make_pane_with_scrollback(&d, "RESET_REQ");
+    d.save_session_now().unwrap();
+    assert_eq!(scrollback_seal_files(&state_dir).len(), 1);
+    d.dispatch(&client, Request::Reset { pane: p3 }).unwrap();
+    assert!(scrollback_seal_files(&state_dir).is_empty());
+    d.close_pane(p3);
+
+    let (p4, p4_arc) = make_pane_with_scrollback(&d, "PTY_ED3");
+    d.save_session_now().unwrap();
+    assert_eq!(scrollback_seal_files(&state_dir).len(), 1);
+    d.parse_output(&p4_arc, b"\x1b[3J", None);
+    assert!(scrollback_seal_files(&state_dir).is_empty());
+    d.close_pane(p4);
+
+    let (p5, p5_arc) = make_pane_with_scrollback(&d, "PTY_RIS");
+    d.save_session_now().unwrap();
+    assert_eq!(scrollback_seal_files(&state_dir).len(), 1);
+    d.parse_output(&p5_arc, b"\x1bc", None);
+    assert!(scrollback_seal_files(&state_dir).is_empty());
+    d.close_pane(p5);
+
+    let (p6, _) = make_pane_with_scrollback(&d, "CLOSE_PANE");
+    d.save_session_now().unwrap();
+    assert_eq!(scrollback_seal_files(&state_dir).len(), 1);
+    d.close_pane(p6);
+    assert!(scrollback_seal_files(&state_dir).is_empty());
+
+    let (p7, _) = make_pane_with_scrollback(&d, "QUARANTINE");
+    d.save_session_now().unwrap();
+    assert_eq!(scrollback_seal_files(&state_dir).len(), 1);
+    let t0 = Instant::now();
+    d.quarantine_panes_at(&client, vec![p7], 30, t0).unwrap();
+    d.sweep_expired_undo_quarantine_at(t0 + Duration::from_secs(31));
+    assert!(scrollback_seal_files(&state_dir).is_empty());
+    drop(p1_arc);
+
+    // Request::Shutdown preserves scrollback (including idle-Suspended panes) across restore.
+    let (ps_active, _) = make_pane_with_scrollback(&d, "SHUTDOWN_ACTIVE");
+    let (ps_susp, _) = make_pane_with_scrollback(&d, "SHUTDOWN_SUSP");
+    d.backdate_pane_activity(ps_susp, Duration::from_secs(120));
+    d.park_idle_panes_now();
+    assert!(d.suspended_file_of(ps_susp).is_some());
+    d.dispatch(&client, Request::Shutdown { kill_panes: true })
+        .unwrap();
+    d.notify_shutdown();
+    assert_eq!(scrollback_seal_files(&state_dir).len(), 2);
+    drop(d);
+
+    let d_restarted = Daemon::new_with_keyring(
+        cfg.clone(),
+        dir.join("s2.sock"),
+        state_dir.clone(),
+        Arc::new(AtomicBool::new(false)),
+        kr.clone(),
+    );
+    d_restarted.restore_session();
+    assert!(
+        d_restarted
+            .capture_pane(
+                ps_active,
+                &thurm_proto::CaptureOpts {
+                    lines: None,
+                    scrollback: true,
+                    ansi: false
+                }
+            )
+            .unwrap()
+            .contains("SHUTDOWN_ACTIVE_00")
+    );
+    assert!(
+        d_restarted
+            .capture_pane(
+                ps_susp,
+                &thurm_proto::CaptureOpts {
+                    lines: None,
+                    scrollback: true,
+                    ansi: false
+                }
+            )
+            .unwrap()
+            .contains("SHUTDOWN_SUSP_00")
+    );
+    d_restarted.close_pane(ps_active);
+    d_restarted.close_pane(ps_susp);
+    drop(d_restarted);
+
+    // SIGTERM teardown preserves `just_exited` within TEARDOWN_GRACE (including idle-Suspended),
+    // whereas expired `just_exited` when `!stopping` unlinks `.seal`.
+    let state_sig = dir.join("state-sig");
+    let stopping_sig = Arc::new(AtomicBool::new(false));
+    let d_sig = Daemon::new_with_keyring(
+        cfg.clone(),
+        dir.join("s_sig.sock"),
+        state_sig.clone(),
+        stopping_sig.clone(),
+        kr.clone(),
+    );
+    let (pe_expired, pe_expired_arc) = make_pane_with_scrollback(&d_sig, "EXITED_EXPIRED");
+    d_sig.save_session_now().unwrap();
+    let expired_seal = scrollback_seal_files(&state_sig).pop().unwrap();
+    assert!(expired_seal.exists());
+    // Simulate pane exiting cleanly while daemon is NOT stopping, then TEARDOWN_GRACE elapsing.
+    d_sig.pane_exited(&pe_expired_arc);
+    assert!(expired_seal.exists(), "pane_exited defers unlink during TEARDOWN_GRACE");
+    {
+        let mut je = d_sig.just_exited.lock();
+        je[0].1 = Instant::now() - TEARDOWN_GRACE - Duration::from_secs(1);
+    }
+    d_sig.prune_expired_just_exited();
+    assert!(
+        !expired_seal.exists(),
+        "expired just_exited while !stopping must unlink persistent .seal"
+    );
+    let _ = pe_expired;
+
+    let (pe_susp, pe_susp_arc) = make_pane_with_scrollback(&d_sig, "TEARDOWN_SUSP");
+    d_sig.backdate_pane_activity(pe_susp, Duration::from_secs(120));
+    d_sig.park_idle_panes_now();
+    d_sig.pane_exited(&pe_susp_arc);
+    // Now SIGTERM hits within TEARDOWN_GRACE.
+    stopping_sig.store(true, Ordering::SeqCst);
+    d_sig.teardown_exits();
+    d_sig.save_session_for_shutdown().unwrap();
+    d_sig.notify_shutdown();
+    drop(d_sig);
+
+    let d_sig2 = Daemon::new_with_keyring(
+        cfg,
+        dir.join("s_sig2.sock"),
+        state_sig,
+        Arc::new(AtomicBool::new(false)),
+        kr,
+    );
+    d_sig2.restore_session();
+    assert!(
+        d_sig2
+            .capture_pane(
+                pe_susp,
+                &thurm_proto::CaptureOpts {
+                    lines: None,
+                    scrollback: true,
+                    ansi: false
+                }
+            )
+            .unwrap()
+            .contains("TEARDOWN_SUSP_00")
+    );
+    d_sig2.close_pane(pe_susp);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn resume_records_v2_auth_boundary_and_post_reboot_inspect_lifecycle() {
+    let dir = test_dir("resume-records-v2-auth");
+    let mut cfg = Config::default();
+    cfg.session.persist = true;
+    cfg.session.resume_programs = thurm_config::ResumeProgramsMode::All;
+    cfg.terminal.shell = Some(vec!["/bin/sh".into()]);
+    let d = Daemon::new(
+        cfg.clone(),
+        dir.join("s1.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    // 1. Auth boundary for ResumeRecords (v1) vs ResumeRecordsV2 (v2).
+    let refused = |res: &Result<Response, String>| matches!(res, Err(e) if e == "not allowed");
+
+    // Verified local desktop app: v2 succeeds, v1 is still strictly rejected.
+    let (desktop, _drx) = make_desktop_app_client(&d);
+    assert!(refused(&d.dispatch(&desktop, Request::ResumeRecords { pane: None })));
+    assert!(matches!(
+        d.dispatch(&desktop, Request::ResumeRecordsV2 { pane: None }),
+        Ok(Response::ResumeRecordsV2(_))
+    ));
+
+    // principal == None (even with ui + ext_ui) MUST fail closed on v2.
+    let (no_principal, _) = d.add_client();
+    no_principal.ui.store(true, Ordering::SeqCst);
+    no_principal.ext_ui.store(true, Ordering::SeqCst);
+    assert!(refused(&d.dispatch(&no_principal, Request::ResumeRecordsV2 { pane: None })));
+
+    // Tailscale principal MUST fail closed on v2.
+    let (ts, _) = d.add_client();
+    *ts.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        ..Default::default()
+    });
+    ts.ui.store(true, Ordering::SeqCst);
+    ts.ext_ui.store(true, Ordering::SeqCst);
+    assert!(refused(&d.dispatch(&ts, Request::ResumeRecordsV2 { pane: None })));
+
+    // Wrong UID peer MUST fail closed on v2.
+    let (wrong_uid, _) = d.add_client();
+    *wrong_uid.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(unsafe { libc::getuid() }.wrapping_add(1)),
+        ..Default::default()
+    });
+    wrong_uid.ui.store(true, Ordering::SeqCst);
+    wrong_uid.ext_ui.store(true, Ordering::SeqCst);
+    assert!(refused(&d.dispatch(&wrong_uid, Request::ResumeRecordsV2 { pane: None })));
+
+    // Missing ext_ui, !ui, mobile = true, or passive_ui = true MUST fail closed on v2.
+    let (no_ext_ui, _) = make_desktop_app_client(&d);
+    no_ext_ui.ext_ui.store(false, Ordering::SeqCst);
+    assert!(refused(&d.dispatch(&no_ext_ui, Request::ResumeRecordsV2 { pane: None })));
+
+    let (no_ui, _) = make_desktop_app_client(&d);
+    no_ui.ui.store(false, Ordering::SeqCst);
+    assert!(refused(&d.dispatch(&no_ui, Request::ResumeRecordsV2 { pane: None })));
+
+    let (mob, _) = make_desktop_app_client(&d);
+    mob.mobile.store(true, Ordering::SeqCst);
+    assert!(refused(&d.dispatch(&mob, Request::ResumeRecordsV2 { pane: None })));
+
+    let (passive, _) = make_desktop_app_client(&d);
+    passive.passive_ui.store(true, Ordering::SeqCst);
+    assert!(refused(&d.dispatch(&passive, Request::ResumeRecordsV2 { pane: None })));
+
+    // 2. Post-reboot inspect-only `restored_record` lifecycle:
+    // Create two shell panes and persist SavedProgramResume records into session.json.
+    let p_resumed = d
+        .create_pane(
+            CreatePane {
+                command: None,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let p_skipped = d
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    d.save_session_for_shutdown().unwrap();
+    let store = d.store.as_ref().unwrap();
+    let mut snap = store.load().unwrap();
+    let uid = unsafe { libc::getuid() };
+    for ps in &mut snap.panes {
+        if ps.id == p_resumed {
+            ps.program_resume = Some(crate::persist::SavedProgramResume {
+                argv: vec!["/usr/bin/true".into(), "--arg".into()],
+                cwd: Some("/tmp".into()),
+                cwd_from_report: false,
+                first_process: false,
+                uid,
+                reported_at: 1_700_000_000,
+                process_name: "demo-resumed".into(),
+                process_exe: "/usr/bin/true".into(),
+                launch: Some(crate::persist::SavedLaunchEvidence {
+                    program: "/usr/bin/true".into(),
+                    script: None,
+                    script_target: None,
+                    flags: Vec::new(),
+                }),
+                wrapped: false,
+                attempted: false,
+                env: Vec::new(),
+                detected: false,
+            });
+        } else if ps.id == p_skipped {
+            ps.program_resume = Some(crate::persist::SavedProgramResume {
+                argv: vec!["/usr/bin/false".into()],
+                cwd: Some("/tmp".into()),
+                cwd_from_report: false,
+                first_process: false,
+                uid,
+                reported_at: 1_700_000_001,
+                process_name: "demo-skipped".into(),
+                process_exe: "/usr/bin/false".into(),
+                launch: Some(crate::persist::SavedLaunchEvidence {
+                    program: "/usr/bin/false".into(),
+                    script: None,
+                    script_target: None,
+                    flags: Vec::new(),
+                }),
+                wrapped: false,
+                attempted: true,
+                env: Vec::new(),
+                detected: true,
+            });
+        }
+    }
+    store.save(&snap).unwrap();
+    d.close_pane(p_resumed);
+    d.close_pane(p_skipped);
+    drop(d);
+
+    // Verify root fails closed and discards saved program_resume records during restore.
+    let d_root = Daemon::new(
+        cfg.clone(),
+        dir.join("s_root.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    d_root.restore_session_with_root(true);
+    let (desktop_root, _) = make_desktop_app_client(&d_root);
+    let Response::ResumeRecordsV2(root_records) = d_root
+        .dispatch(&desktop_root, Request::ResumeRecordsV2 { pane: None })
+        .unwrap()
+    else {
+        panic!("expected ResumeRecordsV2");
+    };
+    assert!(
+        root_records.iter().all(|r| r.records.is_empty()),
+        "running as root must discard saved program_resume records on restore"
+    );
+    d_root.close_pane(p_resumed);
+    d_root.close_pane(p_skipped);
+    drop(d_root);
+
+    let d2 = Daemon::new(
+        cfg,
+        dir.join("s2.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    d2.restore_session_with_root(false);
+    let (desktop2, _) = make_desktop_app_client(&d2);
+    let Response::ResumeRecordsV2(all) = d2
+        .dispatch(&desktop2, Request::ResumeRecordsV2 { pane: None })
+        .unwrap()
+    else {
+        panic!("expected ResumeRecordsV2");
+    };
+    let rec_resumed = all.iter().find(|r| r.pane == p_resumed).unwrap();
+    assert_eq!(rec_resumed.records.len(), 1);
+    assert_eq!(rec_resumed.records[0].process_name, "demo-resumed");
+    assert_eq!(rec_resumed.records[0].pid, 0);
+    assert!(rec_resumed.records[0].chosen);
+    assert!(!rec_resumed.records[0].detected);
+
+    let rec_skipped = all.iter().find(|r| r.pane == p_skipped).unwrap();
+    assert_eq!(rec_skipped.records.len(), 1);
+    assert_eq!(rec_skipped.records[0].process_name, "demo-skipped");
+    assert_eq!(rec_skipped.records[0].pid, 0);
+    assert!(!rec_skipped.records[0].chosen);
+    assert!(rec_skipped.records[0].detected);
+
+    // Inspect-only restored records must NEVER be re-saved into session.json.
+    d2.save_session_for_shutdown().unwrap();
+    let snap_after = d2.store.as_ref().unwrap().load().unwrap();
+    assert!(
+        snap_after.panes.iter().all(|p| p.program_resume.is_none()),
+        "restored_record must not be persisted back to session.json"
+    );
+
+    // Clearing removes the inspect-only record.
+    {
+        let p_arc = d2.pane(p_resumed).unwrap();
+        let mut st = p_arc.state.lock();
+        st.resume.clear_restored_record();
+    }
+    let Response::ResumeRecordsV2(after_clear) = d2
+        .dispatch(
+            &desktop2,
+            Request::ResumeRecordsV2 {
+                pane: Some(p_resumed),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected ResumeRecordsV2");
+    };
+    assert!(after_clear[0].records.is_empty());
+
+    d2.close_pane(p_resumed);
+    d2.close_pane(p_skipped);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn persistent_scrollback_apply_config_disable_racing_save_leaves_no_seal_files() {
+    struct BlockingKeyring {
+        inner: crate::sealfile::InMemoryKeyring,
+        arm: AtomicBool,
+        entered_tx: crossbeam_channel::Sender<()>,
+        release_rx: crossbeam_channel::Receiver<()>,
+    }
+
+    impl crate::sealfile::KeyringBackend for BlockingKeyring {
+        fn load_or_create_key(&self, account: &str) -> std::io::Result<crate::sealfile::SealKey> {
+            if self.arm.swap(false, Ordering::SeqCst) {
+                let _ = self.entered_tx.send(());
+                let _ = self.release_rx.recv();
+            }
+            self.inner.load_or_create_key(account)
+        }
+
+        fn load_key(&self, account: &str) -> std::io::Result<Option<crate::sealfile::SealKey>> {
+            self.inner.load_key(account)
+        }
+
+        fn delete_key(&self, account: &str) -> std::io::Result<()> {
+            self.inner.delete_key(account)
+        }
+    }
+
+    for zero_ttl in [false, true] {
+        let dir = test_dir(if zero_ttl {
+            "persist-race-ttl0"
+        } else {
+            "persist-race-disable"
+        });
+        let state_dir = dir.join("state");
+        let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+        let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+        let kr = Arc::new(BlockingKeyring {
+            inner: crate::sealfile::InMemoryKeyring::new(),
+            arm: AtomicBool::new(true),
+            entered_tx,
+            release_rx,
+        });
+
+        let mut cfg = Config::default();
+        cfg.session.persist = true;
+        cfg.session.persist_scrollback_encrypted = true;
+        cfg.session.persist_scrollback_ttl_secs = 86_400;
+
+        let d = Daemon::new_with_keyring(
+            cfg.clone(),
+            dir.join("s.sock"),
+            state_dir.clone(),
+            Arc::new(AtomicBool::new(false)),
+            kr,
+        );
+        let p = d
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                    size: PaneSize {
+                        cols: 80,
+                        rows: 6,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        let pane_arc = d.pane(p).unwrap();
+        let mut s = String::new();
+        for i in 0..30 {
+            s.push_str(&format!("RACE_LINE_{i:02}\r\n"));
+        }
+        d.parse_output(&pane_arc, s.as_bytes(), None);
+
+        let d_save = Arc::clone(&d);
+        let save_handle = std::thread::spawn(move || d_save.save_session_now());
+
+        // Wait until `save_session_now` is actively inside off-lock `seal_persistent_at`.
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("save never reached keyring");
+
+        let mut next_cfg = cfg;
+        if zero_ttl {
+            next_cfg.session.persist_scrollback_ttl_secs = 0;
+        } else {
+            next_cfg.session.persist_scrollback_encrypted = false;
+        }
+        let d_cfg = Arc::clone(&d);
+        let cfg_handle = std::thread::spawn(move || d_cfg.apply_config(next_cfg));
+
+        // Wait until `apply_config` has updated config, bumped `persist_scrollback_epoch`,
+        // cleared `persistent_seal`, and is waiting on `save_lock`.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while d.persist_scrollback_epoch.load(Ordering::SeqCst) == 0
+            || d.persistent_seal.lock().is_some()
+        {
+            assert!(
+                Instant::now() < deadline,
+                "apply_config did not advance persist_scrollback_epoch"
+            );
+            std::thread::yield_now();
+        }
+
+        // Release `save_session_now` to complete off-lock encryption and disk write.
+        release_tx.send(()).unwrap();
+        save_handle.join().unwrap().unwrap();
+        cfg_handle.join().unwrap();
+
+        assert!(
+            scrollback_seal_files(&state_dir).is_empty(),
+            "no .seal files may survive apply_config disable race"
+        );
+        assert!(
+            !state_dir.join("scrollback-sealed").exists(),
+            "scrollback-sealed/ must stay wiped after race"
+        );
+        assert!(
+            pane_arc.state.lock().persisted_scrollback.is_none(),
+            "st.persisted_scrollback must be None after race"
+        );
+        let snap = d.store.as_ref().unwrap().load().unwrap();
+        assert!(
+            snap.panes.iter().all(|ps| ps.sealed_scrollback.is_none()),
+            "session.json must not retain sealed_scrollback handle after race"
+        );
+
+        d.close_pane(p);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

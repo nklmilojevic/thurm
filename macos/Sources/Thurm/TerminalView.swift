@@ -250,6 +250,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     var lockBadge: NSImageView?
     var markedLabel: NSTextField?
     var toastView: NSView?
+    var restoredBannerView: RestoredBannerView?
     /// The transfers under way from this pane, the first shown in the toast, and that toast.
     var transfers: [PaneTransfer] = [] {
         didSet { syncTeardownTransfers() }
@@ -624,6 +625,8 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         commandBlocks = []
         lastCommandBlocksFetchKey = nil
         hoveredBlockId = nil
+        restoredBannerView?.removeFromSuperview()
+        restoredBannerView = nil
         copyPulseStart = 0
         transientCopyPulseSpans = []
         transientCopyPulseGridSize = nil

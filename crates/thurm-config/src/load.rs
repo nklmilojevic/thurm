@@ -131,19 +131,32 @@ impl Config {
             .agents
             .policy;
         let overlay_path = overlay::path_beside(&path);
-        // Whether program resume settings in the overlay may have been lost: it could not be
-        // read or parsed, or one of them was left out.
-        let (merged_text, mut warnings, resume_lost) = match overlay::read_for_load(&overlay_path) {
-            Ok(overlay) => {
-                let merged = overlay::merge(&text, &overlay).map_err(fail)?;
-                let lost = merged
-                    .rejected
-                    .iter()
-                    .any(|k| k == "*" || k == "session" || k.starts_with("session.resume"));
-                (merged.text, merged.warnings, lost)
-            }
-            Err(e) => (text, vec![format!("{}: {e}", overlay_path.display())], true),
-        };
+        // Whether program resume or encrypted scrollback persistence settings in the overlay may
+        // have been lost: it could not be read or parsed, or one of them was left out.
+        let (merged_text, mut warnings, resume_lost, persist_scrollback_lost) =
+            match overlay::read_for_load(&overlay_path) {
+                Ok(overlay) => {
+                    let merged = overlay::merge(&text, &overlay).map_err(fail)?;
+                    let r_lost = merged
+                        .rejected
+                        .iter()
+                        .any(|k| k == "*" || k == "session" || k.starts_with("session.resume"));
+                    let p_lost = merged.rejected.iter().any(|k| {
+                        k == "*"
+                            || k == "session"
+                            || k == "session.persist"
+                            || k == "session.persist_scrollback_encrypted"
+                            || k == "session.persist_scrollback_ttl_secs"
+                    });
+                    (merged.text, merged.warnings, r_lost, p_lost)
+                }
+                Err(e) => (
+                    text,
+                    vec![format!("{}: {e}", overlay_path.display())],
+                    true,
+                    true,
+                ),
+            };
         let (mut cfg, unknown) = Self::parse_with_warnings(&merged_text).map_err(fail)?;
         warnings.extend(unknown);
         // Defense-in-depth: never let an overlay relax `config.toml`'s `[agents.policy]` floor or
@@ -174,6 +187,15 @@ impl Config {
             cfg.session.resume_programs = ResumeProgramsMode::Off;
             warnings.push(format!(
                 "{}: program resume is off until it loads",
+                overlay_path.display()
+            ));
+        }
+        // Fail closed for encrypted scrollback persistence too if the overlay failed or rejected
+        // session persistence keys.
+        if persist_scrollback_lost && cfg.session.persist_scrollback_encrypted {
+            cfg.session.persist_scrollback_encrypted = false;
+            warnings.push(format!(
+                "{}: encrypted scrollback persistence is off until it loads",
                 overlay_path.display()
             ));
         }
@@ -288,6 +310,11 @@ impl Config {
                 16_384,
             ),
             ("session.idle_suspend_secs", self.session.idle_suspend_secs, 86_400),
+            (
+                "session.persist_scrollback_ttl_secs",
+                self.session.persist_scrollback_ttl_secs,
+                crate::schema::MAX_PERSIST_SCROLLBACK_TTL_SECS,
+            ),
         ] {
             if value > hi {
                 return Err(format!("{key} = {value} is out of range (at most {hi})"));
