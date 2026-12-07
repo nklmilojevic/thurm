@@ -21,6 +21,7 @@ mod open;
 mod pair;
 mod remote;
 mod replay;
+mod share;
 mod skill;
 mod tailscale;
 mod task;
@@ -852,6 +853,8 @@ enum Cmd {
         #[command(subcommand)]
         action: replay::ReplayCmd,
     },
+    /// Create, list, revoke, or approve ephemeral pane/workspace share links.
+    Share(share::ShareArgs),
 }
 
 fn main() -> ExitCode {
@@ -2810,6 +2813,7 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
         }
         Cmd::Layout { action } => return layouts::run(c, action),
         Cmd::Tailscale { action } => return tailscale::run(c, action, json),
+        Cmd::Share(args) => return share::run(c, args, json),
         Cmd::Whoami => return tailscale::whoami(c, json),
         Cmd::Pair { name, link } => return pair::run(c, name, link, json),
         Cmd::Reload => {
