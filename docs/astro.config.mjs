@@ -9,7 +9,7 @@ export default defineConfig({
   integrations: [
     starlight({
       title: 'Thurm',
-      description: 'A native macOS terminal with persistent sessions and coding agent controls.',
+      description: 'A native macOS terminal with persistent sessions, coding agent controls, remote workspaces, and a browser cockpit.',
       logo: { src: './src/assets/icon.png', alt: '' },
       favicon: '/favicon.png',
       social: [

@@ -91,6 +91,8 @@ sidebar_all_workspaces = false
 sidebar_by_host = false
 sidebar_host = ""
 sidebar_active_only = false
+# Single-line rows in the sidebar: icon and title only, hiding the branch or directory line.
+sidebar_compact = false
 # What is left of the Claude Code / Codex / Antigravity subscription limits, at the bottom of the sidebar.
 sidebar_usage_claude = false
 sidebar_usage_codex = false
@@ -253,6 +255,8 @@ detect = true
 idle_after_ms = 1500
 # Use agent session titles for tabs. Requires agent hooks.
 session_titles = true
+# Default view for panes running a supported coding agent: "terminal" or "chat".
+default_view = "terminal"
 # Install the agent hooks (see `thurm hooks install`) when an agent launches without them.
 install_hooks = true
 # Empty presets use the installed built-in agents.
@@ -270,6 +274,7 @@ presets = []
 # processes = ["mybot"]
 # argv = ["mybot/cli"]
 # working = ["Working"]
+# working_title = ["⠋", "⠙", "⠹"]
 # attention = ["Approve?"]
 # launch = ["mybot"]
 # resume = ["mybot", "--continue"]
@@ -277,8 +282,34 @@ presets = []
 # fork_session = ["mybot", "--fork", "{session}"]
 # processes matches executable names; argv matches parts of process arguments.
 # working and attention match text on the screen.
+# working_title matches spinner frames in the window title.
 # launch, resume, resume_session, and fork_session are optional commands.
 # {session} is replaced with the session ID reported by agent hooks.
+
+# Declarative permission policy for coding agents (defaults to "ask" with no auto-allow rules).
+# [agents.policy]
+# What happens when no rule matches: "ask", "escalate", or "deny".
+# default = "ask"
+# Record permission policy decisions in the local audit log.
+# audit_enabled = true
+# Maximum number of permission audit log entries retained on disk (10 to 10000).
+# audit_max_entries = 1000
+
+# Ordered first-match permission policy rules for coding agents:
+# [[agents.policy.rules]]
+# name = "allow-cargo-test"
+# action = "allow"                  # "allow", "deny", "escalate", or "ask"
+# agents = ["claude"]               # optional: agent kinds (e.g. "claude", "codex")
+# tools = ["Bash"]                  # optional: tool name globs (e.g. "Bash", "Edit", "Read")
+# command_glob = "cargo test*"      # optional: shell command glob
+# command_regex = "^cargo test( |$)" # optional: bounded regex on command
+# path_glob = "src/**/*.rs"         # optional: path glob (repo-relative when within_repo = true)
+# workspace = "*"                   # optional: Thurm workspace name glob
+# repo = "*"                        # optional: git repo directory name glob
+# within_repo = true                # optional: defaults to true for "allow" rules
+# allow_outside_repo = false        # opt-in: allow paths outside the git repo
+# allow_shell_operators = false     # opt-in: allow pipes, &&, ;, redirections, subshells
+# allow_destructive = false         # opt-in: allow destructive commands or wrappers
 
 [programs]
 # Show known programs (Neovim, Node, htop) with an icon for their kind in headers and the sidebar.
@@ -334,6 +365,12 @@ status = true
 notifications = true
 # Allow Edit > Explain Last Command and `thurm explain`.
 explain = true
+
+[push]
+# Agent notifications on paired iPhones and iPads go through this push relay (empty: off).
+relay = ""
+# The code the relay asks of new devices; Pair iPhone puts it in the pairing code.
+code = ""
 
 [plugins]
 # Run plugins: init.lua next to this file, and the plugins in plugins/.
@@ -415,11 +452,12 @@ auth_key_file = ""
 # Also listen on this machine's tailnet addresses through its own Tailscale.
 host_listen = ""
 # host_listen = ":7297"
-# A coordination server other than Tailscale's, such as a headscale.
-# control_url = "https://headscale.example.com"
+# A coordination server other than Tailscale's, such as a headscale
+# (e.g. "https://headscale.example.com"). Empty uses Tailscale's.
+control_url = ""
 # Without HTTPS (no MagicDNS or certificates, as on headscale), listen on a tailnet address
-# without TLS.
-# plain_listen = ":7297"
+# without TLS (e.g. ":7297"). Empty is off.
+plain_listen = ""
 # With host_listen: admit every identified caller, not only this machine's owner.
 host_allow_identified = false
 # A socket for `tailscale serve` to proxy to.
@@ -441,16 +479,38 @@ web = false
 # allowed_ips = ["10.0.10.0/24"]
 # config_file = "~/.config/thurm/home.conf"          # optional wg-quick .conf
 
-# Remote workspaces: thurmd on another machine, reached with the system ssh, or over
-# Tailscale when `tailnet` is set (ssh still installs, checks and hands off).
-# `thurm remote add devbox devbox` checks the connection and writes an entry.
+# Direct userspace WireGuard daemon listener (`[wireguard.listen]`): accept authenticated
+# WireGuard peers directly without Tailscale.
+# [wireguard.listen]
+# enabled = false
+# listen = "0.0.0.0:51820"
+# port = 7297
+# private_key_file = "~/.config/thurm/wg-listen.key"
+# address = "10.77.0.1/24"
+# mtu = 1280
+# [[wireguard.listen.peers]]
+# name = "phone"
+# public_key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+# preshared_key_file = "~/.config/thurm/wg-phone.psk"   # optional
+# allowed_ips = ["10.77.0.2/32"]
+
+# Remote workspaces: thurmd on another machine, reached with the system ssh, over Tailscale
+# when `tailnet` is set (ssh still installs, checks and hands off), or directly over pure-Rust
+# SSH/Mosh when `mode = "direct"`. `thurm remote add devbox devbox` checks and writes an entry.
 # [[remote]]
 # name = "devbox"
 # host = "devbox"          # an ssh Host alias, user@host, or ssh://user@host:port
-# socket = "/run/user/1000/thurm-1000/thurmd.sock"   # discovered when unset
+# mode = "thurmd"          # "thurmd" (default) or "direct" (pure-Rust SSH/Mosh without thurmd)
+# socket = "/run/user/1000/thurm-1000/thurmd.sock"   # thurmd only; discovered when unset
 # enabled = true
 # clipboard_read = "ask"   # "ask", "always" or "never"
-# forward_links = true     # cmd-click on a localhost link forwards that port here
+# forward_links = true     # thurmd only: cmd-click on a localhost link forwards that port here
 # icon = "mac-studio"      # sidebar icon: mac-studio, mac-mini, macbook, imac, mac-pro, pc, server, cloud, cpu, drive, terminal, or an SF Symbol
 # tailnet = "wss://devbox.YOUR-TAILNET.ts.net/v1/connect"   # over Tailscale instead of ssh
 # wireguard = "home"       # optional [wireguard.<name>] tunnel profile
+# transport = "mosh"       # direct only: "mosh" (SSH fallback), "mosh_only", or "ssh"
+# user = "deploy"          # direct only: optional SSH username override
+# identity_file = "~/.ssh/id_ed25519"   # direct only: optional private key path
+# host_keys = ["SHA256:..."]            # direct only: pinned host key fingerprints (else known_hosts)
+# mosh_server = "/opt/homebrew/bin/mosh-server"   # direct only: optional remote mosh-server path
+# mosh_ports = "60000:61000"            # direct only: optional UDP port or START:END range

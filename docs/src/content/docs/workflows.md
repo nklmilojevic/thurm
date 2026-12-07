@@ -12,8 +12,9 @@ thurm layout export --output project.json
 
 Outside a Thurm pane, add `--pane ID`. The template contains the split directions,
 split sizes, tab title, and working directories. It does not contain pane IDs,
-remote host names, terminal output, or live process arguments. Each exported pane
-starts a shell when you apply the template.
+remote host names, terminal output, or live process arguments, and browser
+preview surfaces are not supported (`thurm layout export` fails if the tab
+contains one). Each exported pane starts a shell when you apply the template.
 
 You can add a `command` argument array to a pane. For example:
 
@@ -105,3 +106,10 @@ read current state. When an event arrives, read current state again if needed.
 The command fails if the connection closes or its event buffer fills. Reconnect
 and read current state again. It does not silently reconnect or replay events.
 Press Ctrl+C to stop it.
+
+## Parallel agent worktrees
+
+For isolated agent runs, parallel candidate comparisons, and cross-agent
+handoffs, use `thurm task` (**Shell › New Agent Task…**, **Shell › Compare
+Agents in Arena…**) with optional `.thurm.toml` repository setup. See
+[Task arena](/agents/#task-arena).

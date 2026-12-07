@@ -13,22 +13,37 @@ and the saved window, tab, and split layout.
 | --- | --- |
 | Quit with `session.quit = "detach"` (default) | Shells continue to run in the daemon |
 | Open the app again | The app connects to the existing session |
-| Close a pane | Its process stops |
+| Close a pane | Its process stops (unless quarantined via Undo Close) |
 | Quit with `session.quit = "terminate"` | Shells stop |
 | Upgrade the daemon (`thurm daemon upgrade`) | Shells and scrollback continue |
 | Reboot or restart the daemon | The saved layout returns with empty panes; new processes start |
 
 A disk snapshot cannot restore the memory of a stopped process.
 
+Closing a pane or tab normally stops its process right away. With **Shell >
+Undo Close** (**Cmd+Shift+T**) or `thurm close --undoable[=SECS]` (`1..=600`,
+default `120` seconds), Thurm instead quarantines the panes in the daemon until
+the timeout expires so `thurm undo-close` or **Cmd+Shift+T** can bring them back
+with their running processes intact.
+
 ## Saved state
 
 With `session.persist = true`, the daemon saves state under
 `~/Library/Application Support/Thurm`. `THURM_STATE_DIR` overrides this directory.
-The default snapshot interval is 15 seconds. A snapshot holds the layout and each
-pane's working directory, command and agent session, never its scrollback:
-terminal output often holds tokens and keys, so it stays in the daemon's memory
-(`terminal.scrollback`, 10,000 lines by default). Older versions saved scrollback
-in a `scrollback` folder there; the daemon deletes it when it starts.
+The default snapshot interval is 15 seconds. By default
+(`session.persist_scrollback_encrypted = false`), a snapshot holds the layout and
+each pane's working directory, command, and agent session while scrollback stays
+in the daemon's memory (`terminal.scrollback`, 10,000 lines by default).
+
+- **Encrypted persistent scrollback (opt-in)**: Set
+  `session.persist_scrollback_encrypted = true` to encrypt pane scrollback with a
+  Keychain/keyring key so scrollback survives reboots (bounded by
+  `session.persist_scrollback_ttl_secs`, default `86400`, max `2592000`).
+  Plaintext scrollback is never written to disk.
+- **Idle pane parking**: After `session.idle_suspend_secs` without activity
+  (default `1800`, `0` disables), detached panes are parked and their scrollback
+  is suspended to ephemeral AES-256-GCM temp files until a client attaches or
+  focuses the pane.
 
 An in-place upgrade passes every terminal to the new daemon in a file sealed with
 AES-256-GCM. Its key never touches the disk: the new daemon reads it from a pipe
@@ -145,10 +160,42 @@ until it loads.
 
 To disable a built-in rule, add an entry with its `name` and `enabled = false`. Set
 `session.resume_programs = "all"` to trust any verified report from an unwrapped process,
-or `"off"` to disable OSC 7577 resumption. Inspect held records and their trust status
-with `thurm resume` (or `thurm resume --all --json`). The records hold the programs'
-arguments, so the daemon answers only the `thurm` command run on the same machine as the
-same user: not the phone app, a tailnet device, or a connection forwarded over SSH.
+or `"off"` to disable OSC 7577 resumption.
+
+Rules also support flag sanitization, environment preservation, and foreground
+process fallback:
+
+- `drop_flags`, `drop_value_flags`, `drop_prefixes`, `drop_value_prefixes`,
+  `keep_flags`, and `replace_flags` strip or rewrite risky flags before a
+  resumed command runs while leaving `preserve_flags` intact.
+- `env_allowlist` preserves allowlisted environment variables or safe prefixes
+  (such as `LC_*`), while hard-denying execution-hijack variables (`LD_*`,
+  `DYLD_*`, `PATH`, `BASH_ENV`, `THURM_*`) and secret-wildcard matches.
+- `detect = true` with `resume_args` (enabled globally by
+  `session.resume_detect_foreground = true`) lets a rule synthesize a resume
+  command from a matching foreground process even if it did not emit an OSC 7577
+  report.
+
+Inspect held records and their trust status with `thurm resume` (or
+`thurm resume --all --json`), or choose which programs to resume in the macOS
+Program Resume Picker when restoring a session. The records hold the programs'
+arguments, so the daemon answers only the `thurm` command run on the same
+machine as the same user: not the phone app, a tailnet device, or a connection
+forwarded over SSH.
+
+## Session replays (.cast)
+
+Export a pane's bounded, secret-redacted recording in asciicast v2 (`.cast`)
+format with **Shell > Export Session Replay…** or:
+
+```sh
+thurm replay export --pane 7 -o session.cast
+```
+
+The daemon keeps a bounded per-pane replay ring (`4 MiB` / `16,384` events,
+with a `16 MiB` export cap). Concealed `SGR 8` text and password-prompt
+(echo-off) input are suppressed, common secret patterns are redacted, and
+exported files are written atomically with `0o600` permissions (`O_NOFOLLOW`).
 
 ## Daemon controls
 

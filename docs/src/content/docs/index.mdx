@@ -1,9 +1,9 @@
 ---
 title: Thurm
-description: A native macOS terminal with persistent sessions and coding agent controls.
+description: A native macOS terminal with persistent sessions, coding agent controls, remote workspaces, and a browser cockpit.
 template: splash
 hero:
-  tagline: A terminal for Apple silicon Macs with native tabs, split panes, workspaces, and controls for coding agents. Your shells keep running after you quit.
+  tagline: A multi-window terminal for Apple silicon Macs with tabs, split panes, workspaces, coding agent controls, remote hosts, and a live web cockpit. Your shells keep running after you quit.
   actions:
     - text: Install Thurm
       link: /install/
@@ -16,23 +16,21 @@ hero:
 
 import { CardGrid, LinkCard } from '@astrojs/starlight/components';
 
-On macOS, AppKit provides the interface, and Metal and CoreText draw text and
-images. The libghostty-vt library
-maintains terminal state. The `thurmd` daemon runs your
-shells. By default, they continue to run when you quit the app. Open Thurm again
-to return to them.
+On macOS, AppKit provides a multi-window interface with tear-off tabs, semantic command blocks, embedded browser previews, and Vim copy mode, while Metal and CoreText draw text and images. The libghostty-vt library maintains terminal state, and the `thurmd` daemon runs your shells so they keep running when you quit the app or detach.
+
+For coding agents, Thurm pairs automatic hooks (`Claude Code`, `Codex`, `Pi`, `Antigravity`, `OpenCode`) with an attention inbox, declarative permission policies, native agent chat, a scoped Git diff inspector, live todo checklists, a worktree task arena, and a scoped `thurm mcp` server. Remote workspaces connect to `thurmd` over SSH or Tailscale, or directly over pure-Rust SSH/Mosh and userspace WireGuard, and can be controlled from the interactive Web Cockpit, ephemeral guest share links, or the iOS and iPadOS app.
 
 <CardGrid>
-  <LinkCard title="Install Thurm" href="/install/" description="Build the app and open your first terminal." />
-  <LinkCard title="Use Thurm" href="/usage/" description="Organize your work with tabs, splits, and workspaces." />
-  <LinkCard title="Configuration" href="/configuration/" description="Change settings, fonts, and themes." />
-  <LinkCard title="Command line" href="/cli/" description="Open panes, send input, and read output from scripts." />
-  <LinkCard title="Coding agents" href="/agents/" description="Install hooks and get notified when a turn ends." />
-  <LinkCard title="Sessions" href="/sessions/" description="Understand saved sessions before you stop the daemon." />
+  <LinkCard title="Install Thurm" href="/install/" description="Build or install the app and open your first terminal." />
+  <LinkCard title="Use Thurm" href="/usage/" description="Organize work with windows, tabs, splits, command blocks, and browser previews." />
+  <LinkCard title="Configuration" href="/configuration/" description="Change settings, themes, AI providers, and modal key bindings." />
+  <LinkCard title="Command line" href="/cli/" description="Open panes, send input, inspect diffs, and drive workflows from scripts." />
+  <LinkCard title="Coding agents" href="/agents/" description="Manage hooks, permissions, policies, agent chat, arenas, and MCP." />
+  <LinkCard title="Remote & Web" href="/remote/" description="Attach over SSH, Tailscale, WireGuard, Web Cockpit, or share links." />
+  <LinkCard title="Sessions" href="/sessions/" description="Understand persistence, encrypted scrollback, undo-close, and replays." />
+  <LinkCard title="Plugins & Lua" href="/plugins/" description="Extend actions, modal keymaps, browser automation, and UI widgets." />
 </CardGrid>
 
-On macOS, Thurm requires macOS 14 or later and Apple silicon. Optional on-device AI
-features require macOS 26 or later and Apple Intelligence. They are off by default.
+On macOS, Thurm requires macOS 14 or later and Apple silicon. On-device Apple Intelligence features require macOS 26 or later and Apple Intelligence; `[ai]` also supports Ollama, MLX, and OpenAI-compatible endpoints. All AI features are off by default.
 
-These pages describe the `main` branch. An older installed build can have fewer
-commands or settings. Use `thurm --version` to check your CLI version.
+These pages describe the `main` branch. An older installed build can have fewer commands or settings. Use `thurm --version` to check your CLI version.
