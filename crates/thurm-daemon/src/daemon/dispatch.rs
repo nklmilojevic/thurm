@@ -707,15 +707,17 @@ impl Daemon {
                     client.clip_query.store(true, Ordering::Relaxed);
                 }
                 if ui && !is_mobile {
-                    // This daemon's own app, or a desktop app the tailnet helper let in: the
-                    // helper's socket is not the app's, but the caller is a tailnet identity
-                    // the helper admitted, as for a phone.
+                    // This daemon's own app, a verified same-user OpenSSH daemon tunnel, or a
+                    // desktop app the tailnet helper let in: their socket is not the app's, but
+                    // the caller is an authenticated peer/identity admitted by that boundary.
                     let our_app = client
                         .socket
                         .lock()
                         .as_ref()
                         .is_some_and(ext::peer_is_our_app);
+                    let ssh_peer = self.is_trusted_ssh_peer(client);
                     let verified = our_app
+                        || ssh_peer
                         || self.came_through_tailnet_helper(client)
                         || client.principal.lock().as_ref().is_some_and(|p| {
                             p.kind == thurm_proto::PrincipalKind::WireGuard

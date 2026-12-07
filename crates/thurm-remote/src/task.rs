@@ -417,17 +417,23 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 fn resolve_jj_bin() -> Option<PathBuf> {
     if let Some(over) = std::env::var_os("THURM_JJ") {
+        if over.is_empty() {
+            return None;
+        }
+        if let Some(s) = over.to_str() {
+            return thurm_config::which(s);
+        }
         let p = PathBuf::from(&over);
-        if p.is_file() {
-            return Some(p);
-        }
-        if let Some(s) = over.to_str()
-            && !s.is_empty()
-            && let Some(found) = thurm_config::which(s)
+        #[cfg(unix)]
         {
-            return Some(found);
+            use std::os::unix::fs::PermissionsExt;
+            return (p.is_absolute()
+                && std::fs::metadata(&p)
+                    .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0)))
+            .then_some(p);
         }
-        return None;
+        #[cfg(not(unix))]
+        return (p.is_absolute() && p.is_file()).then_some(p);
     }
     thurm_config::which("jj")
 }
@@ -483,6 +489,7 @@ fn resolve_repo_location(path: &Path) -> Result<RepoLocation, String> {
 
 fn run_jj_checked(jj: &Path, repo: &Path, args: &[&str], timeout: Duration) -> Result<String, String> {
     let mut cmd = Command::new(jj);
+    thurm_config::configure_command_path(&mut cmd);
     cmd.arg("--repository").arg(repo).args(args);
     let out = run_cmd_bounded(cmd, timeout, MAX_GIT_META_BYTES, MAX_GIT_META_BYTES)?;
     if out.timed_out {
@@ -1346,6 +1353,7 @@ fn run_hook_commands_local(commands: &[String], record: &TaskRecord) -> Result<(
     for cmd_str in commands {
         validate_no_nul("hook command", cmd_str)?;
         let mut cmd = Command::new("/bin/sh");
+        thurm_config::configure_command_path(&mut cmd);
         cmd.arg("-c")
             .arg(cmd_str)
             .current_dir(worktree)
@@ -1564,6 +1572,7 @@ pub fn diff_task(
 
             let rev_expr = format!("{}@", task.slug);
             let mut diff_cmd = Command::new(&jj);
+            thurm_config::configure_command_path(&mut diff_cmd);
             diff_cmd
                 .arg("--repository")
                 .arg(wt)

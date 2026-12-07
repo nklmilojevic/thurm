@@ -2066,6 +2066,11 @@ fn process_matches_command_resolves_symlink_via_path() {
         std::fs::create_dir_all(&store).unwrap();
         let real_exe = store.join("custom-runtime-v1");
         std::fs::write(&real_exe, "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&real_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
         let link = bin.join("mytool");
         std::os::unix::fs::symlink(&real_exe, &link).unwrap();
 

@@ -2,13 +2,20 @@
 //! the name of a clipboard tool (`pbcopy`, `pbpaste`, `xclip`, `xsel`, `wl-copy`, `wl-paste`,
 //! a symlink `thurm remote doctor` installs), `thurm` acts as that tool.
 
+use std::ffi::{OsStr, OsString};
 use std::io::{IsTerminal, Read, Write};
-use std::process::ExitCode;
+use std::path::Path;
+use std::process::{Command, ExitCode, ExitStatus, Stdio};
 
 use clap::Subcommand;
+use thurm_client::ClientError;
 use thurm_proto::{
     CLIP_MAX, CLIP_PNG, CLIP_TARGETS, CLIP_TEXT, CLIP_TOOLS, PaneId, Request, Response,
 };
+
+const NO_CLIPBOARD_UI: &str = "no Thurm app that can share its clipboard is connected";
+const SYSTEM_PBCOPY: &str = "/usr/bin/pbcopy";
+const SYSTEM_PBPASTE: &str = "/usr/bin/pbpaste";
 
 #[derive(Subcommand)]
 pub enum ClipCmd {
@@ -482,38 +489,310 @@ pub fn list_types(answer: &str, xclip: bool) -> String {
 
 /// The tool's arguments as text, refused when one is not UTF-8, as text on standard input is:
 /// `wl-copy` would copy a replacement character in place of its bytes.
-fn utf8_args(args: Vec<std::ffi::OsString>) -> Result<Vec<String>, String> {
-    args.into_iter()
+fn utf8_args_ref(args: &[OsString]) -> Result<Vec<String>, String> {
+    args.iter()
         .map(|a| {
-            a.into_string()
-                .map_err(|_| "only UTF-8 arguments are supported".to_string())
+            a.to_str()
+                .map(str::to_owned)
+                .ok_or_else(|| "only UTF-8 arguments are supported".to_string())
         })
         .collect()
 }
 
-/// `thurm` run as one of [`CLIP_TOOLS`]: `None` when `argv0` names none of them.
-pub fn run_as_tool(argv0: &std::ffi::OsStr, args: Vec<std::ffi::OsString>) -> Option<ExitCode> {
-    let name = std::path::Path::new(argv0).file_name()?.to_str()?;
+#[cfg(test)]
+fn utf8_args(args: Vec<OsString>) -> Result<Vec<String>, String> {
+    utf8_args_ref(&args)
+}
+
+trait ClipClient {
+    fn request(&self, req: Request) -> Result<Response, ClientError>;
+}
+
+impl ClipClient for std::sync::Arc<thurm_client::Client> {
+    fn request(&self, req: Request) -> Result<Response, ClientError> {
+        thurm_client::Client::request(self, req)
+    }
+}
+
+struct ToolEnv<'a> {
+    is_macos: bool,
+    pane_id: Option<PaneId>,
+    stdin_tty: bool,
+    stdout_tty: bool,
+    pbcopy_path: &'a Path,
+    pbpaste_path: &'a Path,
+    inherited_stdin_path: Option<&'a Path>,
+}
+
+fn is_connect_unreachable(err: &ClientError) -> bool {
+    matches!(
+        err,
+        ClientError::Connect(_) | ClientError::Io(_) | ClientError::Disconnected
+    )
+}
+
+fn is_no_clipboard_ui(err: &ClientError) -> bool {
+    matches!(err, ClientError::Daemon(msg) if msg == NO_CLIPBOARD_UI)
+}
+
+fn exit_code_byte_from_status(status: ExitStatus) -> u8 {
+    if status.success() {
+        return 0;
+    }
+    if let Some(code) = status.code() {
+        return u8::try_from(code).ok().filter(|&n| n != 0).unwrap_or(1);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(sig) = status.signal() {
+            return 128i32.saturating_add(sig).clamp(128, 255) as u8;
+        }
+    }
+    1
+}
+
+fn run_fallback_inherited(
+    bin: &Path,
+    args: &[OsString],
+    stdin_path: Option<&Path>,
+) -> std::io::Result<ExitStatus> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    if let Some(path) = stdin_path {
+        cmd.stdin(std::fs::File::open(path)?);
+    }
+    cmd.status()
+}
+
+fn run_fallback_piped(bin: &Path, args: &[OsString], bytes: &[u8]) -> std::io::Result<ExitStatus> {
+    let mut child = Command::new(bin).args(args).stdin(Stdio::piped()).spawn()?;
+    let mut write_err = None;
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(bytes)
+            && e.kind() != std::io::ErrorKind::BrokenPipe
+        {
+            write_err = Some(e);
+        }
+        drop(stdin);
+    }
+    let status = child.wait()?;
+    if let Some(e) = write_err {
+        return Err(e);
+    }
+    Ok(status)
+}
+
+fn run_fallback_with_err(name: &str, res: std::io::Result<ExitStatus>, err: &mut impl Write) -> u8 {
+    match res {
+        Ok(status) => exit_code_byte_from_status(status),
+        Err(e) => {
+            let _ = writeln!(err, "{name}: {e}");
+            1
+        }
+    }
+}
+
+fn no_pane_err() -> String {
+    format!(
+        "not running inside Thurm (no ${})",
+        thurm_proto::ENV_PANE_ID
+    )
+}
+
+fn run_tool_code_with<C: ClipClient>(
+    argv0: &OsStr,
+    args: &[OsString],
+    env: ToolEnv<'_>,
+    read_stdin_fn: &mut impl FnMut() -> Result<String, Box<dyn std::error::Error>>,
+    connect: &mut impl FnMut() -> Result<C, ClientError>,
+    out: &mut impl Write,
+    err: &mut impl Write,
+) -> Option<u8> {
+    let name = Path::new(argv0).file_name()?.to_str()?;
     if !CLIP_TOOLS.contains(&name) {
         return None;
     }
-    let done = utf8_args(args)
-        .and_then(|args| {
-            parse(
-                name,
-                &args,
-                std::io::stdin().is_terminal(),
-                std::io::stdout().is_terminal(),
-            )
-        })
-        .and_then(|action| perform(action, empty_is_nothing(name)).map_err(|e| e.to_string()));
-    Some(match done {
-        Ok(()) => ExitCode::SUCCESS,
+    let allow_fallback = env.is_macos && matches!(name, "pbcopy" | "pbpaste");
+    let fallback_bin = if name == "pbcopy" {
+        env.pbcopy_path
+    } else {
+        env.pbpaste_path
+    };
+
+    if allow_fallback && env.pane_id.is_none() {
+        return Some(run_fallback_with_err(
+            name,
+            run_fallback_inherited(fallback_bin, args, env.inherited_stdin_path),
+            err,
+        ));
+    }
+
+    let action = match utf8_args_ref(args)
+        .and_then(|str_args| parse(name, &str_args, env.stdin_tty, env.stdout_tty))
+    {
+        Ok(action) => action,
         Err(e) => {
-            eprintln!("{name}: {e}");
-            ExitCode::FAILURE
+            let _ = writeln!(err, "{name}: {e}");
+            return Some(1);
         }
-    })
+    };
+
+    if allow_fallback {
+        let pane = env.pane_id.expect("checked above");
+        match action {
+            Action::Help(usage) => {
+                if let Err(e) = writeln!(out, "{usage}").and_then(|()| out.flush()) {
+                    let _ = writeln!(err, "{name}: {e}");
+                    return Some(1);
+                }
+                return Some(0);
+            }
+            Action::Copy {
+                text: None,
+                trim: false,
+                echo: false,
+            } => {
+                let client = match connect() {
+                    Ok(c) => c,
+                    Err(e) if is_connect_unreachable(&e) => {
+                        return Some(run_fallback_with_err(
+                            name,
+                            run_fallback_inherited(fallback_bin, args, env.inherited_stdin_path),
+                            err,
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = writeln!(err, "{name}: {e}");
+                        return Some(1);
+                    }
+                };
+                let text = match read_stdin_fn() {
+                    Ok(t) => t,
+                    Err(e) => {
+                        let _ = writeln!(err, "{name}: {e}");
+                        return Some(1);
+                    }
+                };
+                let fallback_bytes = text.as_bytes().to_vec();
+                match client.request(Request::ClipboardSet { pane, text }) {
+                    Ok(_) => return Some(0),
+                    Err(e) if is_no_clipboard_ui(&e) => {
+                        return Some(run_fallback_with_err(
+                            name,
+                            run_fallback_piped(fallback_bin, args, &fallback_bytes),
+                            err,
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = writeln!(err, "{name}: {e}");
+                        return Some(1);
+                    }
+                }
+            }
+            Action::Paste {
+                mime,
+                newline: false,
+            } => {
+                let client = match connect() {
+                    Ok(c) => c,
+                    Err(e) if is_connect_unreachable(&e) => {
+                        return Some(run_fallback_with_err(
+                            name,
+                            run_fallback_inherited(fallback_bin, args, env.inherited_stdin_path),
+                            err,
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = writeln!(err, "{name}: {e}");
+                        return Some(1);
+                    }
+                };
+                match client.request(Request::ClipboardGet { pane, mime }) {
+                    Ok(Response::ClipboardData { data }) => {
+                        if let Err(e) = out.write_all(&data).and_then(|()| out.flush()) {
+                            let _ = writeln!(err, "{name}: {e}");
+                            return Some(1);
+                        }
+                        return Some(0);
+                    }
+                    Ok(other) => {
+                        let _ = writeln!(err, "{name}: unexpected response {other:?}");
+                        return Some(1);
+                    }
+                    Err(e) if is_no_clipboard_ui(&e) => {
+                        return Some(run_fallback_with_err(
+                            name,
+                            run_fallback_inherited(fallback_bin, args, env.inherited_stdin_path),
+                            err,
+                        ));
+                    }
+                    Err(e) => {
+                        let _ = writeln!(err, "{name}: {e}");
+                        return Some(1);
+                    }
+                }
+            }
+            other => {
+                return Some(
+                    match perform_with(
+                        other,
+                        empty_is_nothing(name),
+                        &mut || Ok(pane),
+                        read_stdin_fn,
+                        connect,
+                        out,
+                    ) {
+                        Ok(()) => 0,
+                        Err(e) => {
+                            let _ = writeln!(err, "{name}: {e}");
+                            1
+                        }
+                    },
+                );
+            }
+        }
+    }
+
+    let mut pane_fn = || env.pane_id.ok_or_else(no_pane_err);
+    Some(
+        match perform_with(
+            action,
+            empty_is_nothing(name),
+            &mut pane_fn,
+            read_stdin_fn,
+            connect,
+            out,
+        ) {
+            Ok(()) => 0,
+            Err(e) => {
+                let _ = writeln!(err, "{name}: {e}");
+                1
+            }
+        },
+    )
+}
+
+/// `thurm` run as one of [`CLIP_TOOLS`]: `None` when `argv0` names none of them.
+pub fn run_as_tool(argv0: &OsStr, args: Vec<OsString>) -> Option<ExitCode> {
+    run_tool_code_with(
+        argv0,
+        &args,
+        ToolEnv {
+            is_macos: cfg!(target_os = "macos"),
+            pane_id: pane().ok(),
+            stdin_tty: std::io::stdin().is_terminal(),
+            stdout_tty: std::io::stdout().is_terminal(),
+            pbcopy_path: Path::new(SYSTEM_PBCOPY),
+            pbpaste_path: Path::new(SYSTEM_PBPASTE),
+            inherited_stdin_path: None,
+        },
+        &mut read_stdin,
+        &mut || crate::connect(false),
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    )
+    .map(ExitCode::from)
 }
 
 /// `thurm clip ...`.
@@ -546,12 +825,7 @@ fn pane() -> Result<PaneId, String> {
     std::env::var(thurm_proto::ENV_PANE_ID)
         .ok()
         .and_then(|v| v.parse().ok())
-        .ok_or_else(|| {
-            format!(
-                "not running inside Thurm (no ${})",
-                thurm_proto::ENV_PANE_ID
-            )
-        })
+        .ok_or_else(no_pane_err)
 }
 
 fn read_stdin() -> Result<String, Box<dyn std::error::Error>> {
@@ -565,8 +839,12 @@ fn read_stdin() -> Result<String, Box<dyn std::error::Error>> {
     Ok(String::from_utf8(buf).map_err(|_| "only UTF-8 text can be copied")?)
 }
 
-fn get(pane: PaneId, mime: &str) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
-    let c = crate::connect(false)?;
+fn get_with<C: ClipClient>(
+    connect: &mut impl FnMut() -> Result<C, ClientError>,
+    pane: PaneId,
+    mime: &str,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let c = connect()?;
     match c.request(Request::ClipboardGet {
         pane,
         mime: mime.into(),
@@ -612,48 +890,62 @@ fn pasted_text(data: Vec<u8>, empty_fails: bool) -> Result<Vec<u8>, String> {
     }
 }
 
-fn perform(action: Action, empty_fails: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn perform_with<C: ClipClient>(
+    action: Action,
+    empty_fails: bool,
+    pane_fn: &mut impl FnMut() -> Result<PaneId, String>,
+    read_stdin_fn: &mut impl FnMut() -> Result<String, Box<dyn std::error::Error>>,
+    connect: &mut impl FnMut() -> Result<C, ClientError>,
+    out: &mut impl Write,
+) -> Result<(), Box<dyn std::error::Error>> {
     if let Action::PasteThenCopy { trim } = action {
         // The copy goes ahead though the paste failed (a refused read), as xsel's does.
-        let pasted = perform(
+        let pasted = perform_with(
             Action::Paste {
                 mime: CLIP_TEXT.into(),
                 newline: false,
             },
             empty_fails,
+            pane_fn,
+            read_stdin_fn,
+            connect,
+            out,
         );
-        let copied = perform(
+        let copied = perform_with(
             Action::Copy {
                 text: None,
                 trim,
                 echo: false,
             },
             empty_fails,
+            pane_fn,
+            read_stdin_fn,
+            connect,
+            out,
         );
         return pasted.and(copied);
     }
-    let mut out = std::io::stdout().lock();
     match action {
         Action::Help(usage) => writeln!(out, "{usage}")?,
         Action::Copy { text, trim, echo } => {
-            let pane = pane()?;
+            let pane = pane_fn()?;
             let text = match text {
                 Some(t) => t,
-                None => read_stdin()?,
+                None => read_stdin_fn()?,
             };
             copy_then_echo(
                 text,
                 trim,
                 echo,
                 |text| {
-                    crate::connect(false)?.request(Request::ClipboardSet { pane, text })?;
+                    connect()?.request(Request::ClipboardSet { pane, text })?;
                     Ok(())
                 },
-                &mut out,
+                out,
             )?;
         }
         Action::Paste { mime, newline } => {
-            let mut data = get(pane()?, &mime)?;
+            let mut data = get_with(connect, pane_fn()?, &mime)?;
             if mime == CLIP_TEXT {
                 data = pasted_text(data, empty_fails)?;
             }
@@ -663,16 +955,28 @@ fn perform(action: Action, empty_fails: bool) -> Result<(), Box<dyn std::error::
             out.write_all(&data)?;
         }
         Action::Types { xclip } => {
-            let data = get(pane()?, CLIP_TARGETS)?;
+            let data = get_with(connect, pane_fn()?, CLIP_TARGETS)?;
             out.write_all(list_types(&String::from_utf8_lossy(&data), xclip).as_bytes())?;
         }
         Action::PasteThenCopy { .. } => unreachable!("handled above"),
         Action::Clear => {
-            crate::connect(false)?.request(Request::ClipboardClear { pane: pane()? })?;
+            connect()?.request(Request::ClipboardClear { pane: pane_fn()? })?;
         }
     }
     out.flush()?;
     Ok(())
+}
+
+fn perform(action: Action, empty_fails: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let mut out = std::io::stdout().lock();
+    perform_with(
+        action,
+        empty_fails,
+        &mut pane,
+        &mut read_stdin,
+        &mut || crate::connect(false),
+        &mut out,
+    )
 }
 
 #[cfg(test)]
@@ -1161,5 +1465,551 @@ mod tests {
             assert!(parse(t, &args, false, true).is_ok(), "{t}");
         }
         assert!(parse("thurm", &[], false, true).is_err());
+    }
+
+    type MockHandler = fn(Request) -> Result<Response, ClientError>;
+    type MockConnectResult = Result<MockClient<MockHandler>, ClientError>;
+
+    struct MockClient<F>(std::cell::RefCell<F>);
+
+    impl<F: FnMut(Request) -> Result<Response, ClientError>> ClipClient for MockClient<F> {
+        fn request(&self, req: Request) -> Result<Response, ClientError> {
+            (self.0.borrow_mut())(req)
+        }
+    }
+
+    fn write_exec_script(path: &Path, body: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::write(path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn pbcopy_pbpaste_fallback_triggers_on_macos() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let dir = std::env::temp_dir().join(format!("thurm-clip-fallback-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let pbcopy_log = dir.join("pbcopy.log");
+        let pbcopy_stdin = dir.join("pbcopy.stdin");
+        let inherited_input = dir.join("inherited.stdin");
+        let pbpaste_log = dir.join("pbpaste.log");
+        let pbcopy_bin = dir.join("pbcopy");
+        let pbpaste_bin = dir.join("pbpaste");
+
+        std::fs::write(&inherited_input, b"raw\xffstdin\n").unwrap();
+        write_exec_script(
+            &pbcopy_bin,
+            &format!(
+                "printf 'args:%s\\n' \"$*\" >> '{}'\ncat > '{}'",
+                pbcopy_log.display(),
+                pbcopy_stdin.display()
+            ),
+        );
+        write_exec_script(
+            &pbpaste_bin,
+            &format!("printf 'args:%s\\n' \"$*\" >> '{}'", pbpaste_log.display()),
+        );
+
+        let make_env = |pane_id| ToolEnv {
+            is_macos: true,
+            pane_id,
+            stdin_tty: false,
+            stdout_tty: true,
+            pbcopy_path: &pbcopy_bin,
+            pbpaste_path: &pbpaste_bin,
+            inherited_stdin_path: Some(&inherited_input),
+        };
+
+        // 1. Outside Thurm (pane_id = None): falls back immediately before utf8_args/parse/stdin,
+        // preserving native flags, non-UTF-8 args, and raw inherited stdin.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let mut connect_called = false;
+        let mut stdin_called = false;
+        let raw_bad = OsString::from_vec(vec![b'a', 0xff]);
+        let code = run_tool_code_with(
+            OsStr::new("pbcopy"),
+            &[OsString::from("-pboard"), OsString::from("find"), raw_bad],
+            make_env(None),
+            &mut || {
+                stdin_called = true;
+                Ok(String::new())
+            },
+            &mut || -> MockConnectResult {
+                connect_called = true;
+                unreachable!("must not connect outside Thurm")
+            },
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, Some(0));
+        assert!(!connect_called);
+        assert!(!stdin_called);
+        assert!(err.is_empty());
+        assert!(pbcopy_log.exists());
+        assert_eq!(std::fs::read(&pbcopy_stdin).unwrap(), b"raw\xffstdin\n");
+
+        let _ = std::fs::remove_file(&pbcopy_log);
+        let _ = std::fs::remove_file(&pbcopy_stdin);
+
+        // 2. Inside Thurm: `-help` prints Thurm usage and exits 0 without connecting or falling back.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_tool_code_with(
+            OsStr::new("pbcopy"),
+            &[OsString::from("-help")],
+            make_env(Some(7)),
+            &mut || unreachable!("must not read stdin for -help"),
+            &mut || -> MockConnectResult { unreachable!("must not connect for -help") },
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, Some(0));
+        assert!(String::from_utf8_lossy(&out).contains("pbcopy (thurm):"));
+        assert!(!pbcopy_log.exists());
+
+        // 3. Inside Thurm: invalid args fail without falling back.
+        for bad_args in [
+            vec![OsString::from("-pboard"), OsString::from("find")],
+            vec![OsString::from_vec(vec![0xff])],
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_tool_code_with(
+                OsStr::new("pbcopy"),
+                &bad_args,
+                make_env(Some(7)),
+                &mut || unreachable!(),
+                &mut || -> MockConnectResult { unreachable!() },
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code, Some(1));
+            assert!(!err.is_empty());
+            assert!(!pbcopy_log.exists());
+        }
+
+        // 4. Daemon unreachable on connect (Connect / Io / Disconnected): falls back BEFORE reading stdin.
+        for connect_err in [
+            ClientError::Connect("no such file".into()),
+            ClientError::Io(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "refused",
+            )),
+            ClientError::Disconnected,
+        ] {
+            let _ = std::fs::remove_file(&pbcopy_log);
+            let _ = std::fs::remove_file(&pbcopy_stdin);
+            let _ = std::fs::remove_file(&pbpaste_log);
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let mut stdin_read = false;
+            let code = run_tool_code_with(
+                OsStr::new("pbcopy"),
+                &[OsString::from("-pboard"), OsString::from("general")],
+                make_env(Some(7)),
+                &mut || {
+                    stdin_read = true;
+                    Ok("unused".into())
+                },
+                &mut || -> MockConnectResult {
+                    Err(match &connect_err {
+                        ClientError::Connect(s) => ClientError::Connect(s.clone()),
+                        ClientError::Io(io) => {
+                            ClientError::Io(std::io::Error::new(io.kind(), io.to_string()))
+                        }
+                        ClientError::Disconnected => ClientError::Disconnected,
+                        _ => unreachable!(),
+                    })
+                },
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code, Some(0));
+            assert!(
+                !stdin_read,
+                "must not consume stdin before unreachable fallback"
+            );
+            assert!(err.is_empty());
+            assert_eq!(
+                std::fs::read_to_string(&pbcopy_log).unwrap().trim(),
+                "args:-pboard general"
+            );
+            assert_eq!(std::fs::read(&pbcopy_stdin).unwrap(), b"raw\xffstdin\n");
+
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_tool_code_with(
+                OsStr::new("pbpaste"),
+                &[OsString::from("-Prefer"), OsString::from("txt")],
+                make_env(Some(7)),
+                &mut || unreachable!(),
+                &mut || -> MockConnectResult {
+                    Err(match &connect_err {
+                        ClientError::Connect(s) => ClientError::Connect(s.clone()),
+                        ClientError::Io(io) => {
+                            ClientError::Io(std::io::Error::new(io.kind(), io.to_string()))
+                        }
+                        ClientError::Disconnected => ClientError::Disconnected,
+                        _ => unreachable!(),
+                    })
+                },
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code, Some(0));
+            assert!(err.is_empty());
+            assert_eq!(
+                std::fs::read_to_string(&pbpaste_log).unwrap().trim(),
+                "args:-Prefer txt"
+            );
+        }
+
+        // 5. Daemon connected, returns NO_CLIPBOARD_UI: pbcopy pipes buffered bytes, pbpaste delegates.
+        let _ = std::fs::remove_file(&pbcopy_log);
+        let _ = std::fs::remove_file(&pbcopy_stdin);
+        let _ = std::fs::remove_file(&pbpaste_log);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let payload = "hello café\nline 2";
+        let code = run_tool_code_with(
+            OsStr::new("pbcopy"),
+            &[OsString::from("-pboard"), OsString::from("general")],
+            make_env(Some(7)),
+            &mut || Ok(payload.to_owned()),
+            &mut || {
+                Ok(MockClient(std::cell::RefCell::new(|_req| {
+                    Err(ClientError::Daemon(NO_CLIPBOARD_UI.into()))
+                })))
+            },
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, Some(0));
+        assert!(err.is_empty());
+        assert_eq!(
+            std::fs::read_to_string(&pbcopy_log).unwrap().trim(),
+            "args:-pboard general"
+        );
+        assert_eq!(std::fs::read_to_string(&pbcopy_stdin).unwrap(), payload);
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_tool_code_with(
+            OsStr::new("pbpaste"),
+            &[],
+            make_env(Some(7)),
+            &mut || unreachable!(),
+            &mut || {
+                Ok(MockClient(std::cell::RefCell::new(|_req| {
+                    Err(ClientError::Daemon(NO_CLIPBOARD_UI.into()))
+                })))
+            },
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, Some(0));
+        assert!(err.is_empty());
+        assert!(pbpaste_log.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pbcopy_broken_pipe_and_exit_codes_are_handled_cleanly() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let dir = std::env::temp_dir().join(format!("thurm-clip-exit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Child closes stdin immediately and exits 7 without reading a large payload (BrokenPipe).
+        let pbcopy_early = dir.join("pbcopy-early");
+        write_exec_script(&pbcopy_early, "exec <&- 2>/dev/null; exit 7");
+        let pbpaste_sig = dir.join("pbpaste-sig");
+        write_exec_script(&pbpaste_sig, "kill -9 $$");
+
+        let large_payload = "x".repeat(512 * 1024);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_tool_code_with(
+            OsStr::new("pbcopy"),
+            &[],
+            ToolEnv {
+                is_macos: true,
+                pane_id: Some(9),
+                stdin_tty: false,
+                stdout_tty: true,
+                pbcopy_path: &pbcopy_early,
+                pbpaste_path: &pbpaste_sig,
+                inherited_stdin_path: Some(Path::new("/dev/null")),
+            },
+            &mut || Ok(large_payload.clone()),
+            &mut || {
+                Ok(MockClient(std::cell::RefCell::new(|_req| {
+                    Err(ClientError::Daemon(NO_CLIPBOARD_UI.into()))
+                })))
+            },
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, Some(7), "child exit code preserved");
+        assert!(
+            err.is_empty(),
+            "must not emit duplicate stderr: {}",
+            String::from_utf8_lossy(&err)
+        );
+
+        // Signal termination maps to 128 + signal without duplicate stderr.
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        let code = run_tool_code_with(
+            OsStr::new("pbpaste"),
+            &[],
+            ToolEnv {
+                is_macos: true,
+                pane_id: Some(9),
+                stdin_tty: false,
+                stdout_tty: true,
+                pbcopy_path: &pbcopy_early,
+                pbpaste_path: &pbpaste_sig,
+                inherited_stdin_path: Some(Path::new("/dev/null")),
+            },
+            &mut || unreachable!(),
+            &mut || {
+                Ok(MockClient(std::cell::RefCell::new(|_req| {
+                    Err(ClientError::Daemon(NO_CLIPBOARD_UI.into()))
+                })))
+            },
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, Some(128 + 9));
+        assert!(err.is_empty());
+
+        // Direct ExitStatus -> u8 mapping checks.
+        assert_eq!(exit_code_byte_from_status(ExitStatus::from_raw(0)), 0);
+        assert_eq!(
+            exit_code_byte_from_status(ExitStatus::from_raw(42 << 8)),
+            42
+        );
+        assert_eq!(exit_code_byte_from_status(ExitStatus::from_raw(9)), 137);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn policy_denials_and_other_tools_never_fall_back() {
+        let dir = std::env::temp_dir().join(format!("thurm-clip-deny-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let marker = dir.join("fallback-ran");
+        let fake_pbcopy = dir.join("pbcopy");
+        let fake_pbpaste = dir.join("pbpaste");
+        for bin in [&fake_pbcopy, &fake_pbpaste] {
+            write_exec_script(bin, &format!("touch '{}'", marker.display()));
+        }
+
+        let policy_and_daemon_errors = [
+            "copies to the clipboard are off on this host (terminal.osc52)",
+            "pastes from the clipboard are off on this host (terminal.osc52)",
+            "the Thurm app did not take it: this Mac's terminal.osc52 does not allow copies from this host",
+            "the clipboard was not shared: it has nothing of that type",
+            "more than one Thurm app is connected and none has shown this pane since: show it in the one whose clipboard to use",
+            "the Thurm app did not answer in time",
+            "the Thurm app disconnected",
+            "the Thurm app left",
+            "no such pane",
+            "the text is larger than 32 MiB",
+            "only UTF-8 text can be copied",
+            "clipboard tools are for programs on this machine",
+            "too many clipboard requests are waiting",
+            "too much clipboard data is on its way already; try again in a moment",
+        ];
+
+        for tool in ["pbcopy", "pbpaste"] {
+            for msg in policy_and_daemon_errors {
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let code = run_tool_code_with(
+                    OsStr::new(tool),
+                    &[],
+                    ToolEnv {
+                        is_macos: true,
+                        pane_id: Some(7),
+                        stdin_tty: false,
+                        stdout_tty: true,
+                        pbcopy_path: &fake_pbcopy,
+                        pbpaste_path: &fake_pbpaste,
+                        inherited_stdin_path: Some(Path::new("/dev/null")),
+                    },
+                    &mut || Ok("hi".into()),
+                    &mut || {
+                        Ok(MockClient(std::cell::RefCell::new(move |_req| {
+                            Err(ClientError::Daemon(msg.to_owned()))
+                        })))
+                    },
+                    &mut out,
+                    &mut err,
+                );
+                assert_eq!(code, Some(1), "{tool} {msg}");
+                assert!(!marker.exists(), "{tool} fell back on policy error: {msg}");
+                assert!(String::from_utf8_lossy(&err).contains(msg));
+            }
+
+            // Timeout, QueueFull, and Disconnected mid-request never fall back.
+            for req_err in ["timeout", "queue_full", "disconnected"] {
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let code = run_tool_code_with(
+                    OsStr::new(tool),
+                    &[],
+                    ToolEnv {
+                        is_macos: true,
+                        pane_id: Some(7),
+                        stdin_tty: false,
+                        stdout_tty: true,
+                        pbcopy_path: &fake_pbcopy,
+                        pbpaste_path: &fake_pbpaste,
+                        inherited_stdin_path: Some(Path::new("/dev/null")),
+                    },
+                    &mut || Ok("hi".into()),
+                    &mut || {
+                        Ok(MockClient(std::cell::RefCell::new(
+                            move |_req| match req_err {
+                                "timeout" => Err(ClientError::Timeout),
+                                "queue_full" => Err(ClientError::QueueFull),
+                                "disconnected" => Err(ClientError::Disconnected),
+                                _ => unreachable!(),
+                            },
+                        )))
+                    },
+                    &mut out,
+                    &mut err,
+                );
+                assert_eq!(code, Some(1), "{tool} {req_err}");
+                assert!(!marker.exists(), "{tool} fell back on {req_err}");
+            }
+
+            // Connect errors other than Connect/Io/Disconnected never fall back.
+            for conn_err in ["timeout", "queue_full", "daemon"] {
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                let code = run_tool_code_with(
+                    OsStr::new(tool),
+                    &[],
+                    ToolEnv {
+                        is_macos: true,
+                        pane_id: Some(7),
+                        stdin_tty: false,
+                        stdout_tty: true,
+                        pbcopy_path: &fake_pbcopy,
+                        pbpaste_path: &fake_pbpaste,
+                        inherited_stdin_path: Some(Path::new("/dev/null")),
+                    },
+                    &mut || Ok("hi".into()),
+                    &mut || -> MockConnectResult {
+                        Err(match conn_err {
+                            "timeout" => ClientError::Timeout,
+                            "queue_full" => ClientError::QueueFull,
+                            "daemon" => ClientError::Daemon("protocol mismatch".into()),
+                            _ => unreachable!(),
+                        })
+                    },
+                    &mut out,
+                    &mut err,
+                );
+                assert_eq!(code, Some(1));
+                assert!(!marker.exists());
+            }
+
+            // Non-macOS never falls back even when outside Thurm or with NO_CLIPBOARD_UI.
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_tool_code_with(
+                OsStr::new(tool),
+                &[],
+                ToolEnv {
+                    is_macos: false,
+                    pane_id: None,
+                    stdin_tty: false,
+                    stdout_tty: true,
+                    pbcopy_path: &fake_pbcopy,
+                    pbpaste_path: &fake_pbpaste,
+                    inherited_stdin_path: Some(Path::new("/dev/null")),
+                },
+                &mut || Ok("hi".into()),
+                &mut || -> MockConnectResult { unreachable!() },
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code, Some(1));
+            assert!(!marker.exists());
+
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_tool_code_with(
+                OsStr::new(tool),
+                &[],
+                ToolEnv {
+                    is_macos: false,
+                    pane_id: Some(7),
+                    stdin_tty: false,
+                    stdout_tty: true,
+                    pbcopy_path: &fake_pbcopy,
+                    pbpaste_path: &fake_pbpaste,
+                    inherited_stdin_path: Some(Path::new("/dev/null")),
+                },
+                &mut || Ok("hi".into()),
+                &mut || {
+                    Ok(MockClient(std::cell::RefCell::new(|_req| {
+                        Err(ClientError::Daemon(NO_CLIPBOARD_UI.into()))
+                    })))
+                },
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code, Some(1));
+            assert!(!marker.exists());
+        }
+
+        // xclip/xsel/wl-copy/wl-paste NEVER fall back even on macOS.
+        for (tool, args) in [
+            (
+                "xclip",
+                vec![OsString::from("-selection"), OsString::from("clipboard")],
+            ),
+            ("xsel", vec![OsString::from("-bi")]),
+            ("wl-copy", vec![]),
+            ("wl-paste", vec![]),
+        ] {
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            let code = run_tool_code_with(
+                OsStr::new(tool),
+                &args,
+                ToolEnv {
+                    is_macos: true,
+                    pane_id: None,
+                    stdin_tty: false,
+                    stdout_tty: true,
+                    pbcopy_path: &fake_pbcopy,
+                    pbpaste_path: &fake_pbpaste,
+                    inherited_stdin_path: Some(Path::new("/dev/null")),
+                },
+                &mut || Ok("hi".into()),
+                &mut || -> MockConnectResult { unreachable!() },
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code, Some(1), "{tool}");
+            assert!(!marker.exists(), "{tool} must never fall back");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
