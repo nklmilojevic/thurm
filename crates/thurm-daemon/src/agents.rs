@@ -148,6 +148,10 @@ struct HookState {
     policy_rule: Option<String>,
     /// Consecutive auto-denies in the current turn (breaks retry loops when exceeding limit).
     consecutive_auto_denies: u8,
+    /// True after a policy auto-deny until consumed by a post-deny completion (`tool-complete`
+    /// in OpenCode `permission.replied`) or cleared by human input / new turn, so post-deny
+    /// tool completions do not reset `consecutive_auto_denies`.
+    last_policy_auto_denied: bool,
     /// On-disk JSONL conversation transcript path (kept separately from `TitleReader`, since
     /// Antigravity reads titles from `.pbtxt` annotations while its conversation lives in `.jsonl`).
     conversation_path: Option<std::path::PathBuf>,
@@ -210,6 +214,7 @@ impl AgentTracker {
             h.message = None;
             h.answered = true;
             h.consecutive_auto_denies = 0;
+            h.last_policy_auto_denied = false;
         }
     }
 
@@ -328,12 +333,14 @@ impl AgentTracker {
     pub fn reset_consecutive_auto_denies(&mut self) {
         if let Some(h) = &mut self.hook {
             h.consecutive_auto_denies = 0;
+            h.last_policy_auto_denied = false;
         }
     }
 
     pub fn increment_consecutive_auto_denies(&mut self, prev: u8) {
         if let Some(h) = &mut self.hook {
             h.consecutive_auto_denies = prev.saturating_add(1);
+            h.last_policy_auto_denied = true;
         }
     }
 
@@ -579,6 +586,7 @@ impl AgentTracker {
                 permission_escalated: false,
                 policy_rule: None,
                 consecutive_auto_denies: 0,
+                last_policy_auto_denied: false,
                 conversation_path: None,
             })
             }
@@ -589,8 +597,19 @@ impl AgentTracker {
         h.policy_pending = false;
         h.permission_escalated = false;
         h.policy_rule = None;
-        if event != "permission-prompt" {
-            h.consecutive_auto_denies = 0;
+        match event {
+            "session-start" | "prompt-submit" | "stop" | "idle" => {
+                h.consecutive_auto_denies = 0;
+                h.last_policy_auto_denied = false;
+            }
+            "tool-complete" => {
+                if h.last_policy_auto_denied {
+                    h.last_policy_auto_denied = false;
+                } else {
+                    h.consecutive_auto_denies = 0;
+                }
+            }
+            _ => {}
         }
         if event != "stop" {
             self.stop_signal = None;
@@ -3109,5 +3128,92 @@ mod tests {
         claude.apply_hook(Some(1), "claude", "Claude Code", "stop", None, None);
         claude.refresh();
         assert_eq!(claude.interrupt_working(&defs), None);
+    }
+
+    #[test]
+    fn opencode_tool_complete_after_auto_deny_preserves_deny_loop_counter() {
+        let mut t = AgentTracker::default();
+        t.saw_foreground(Some(7));
+
+        // Cycle 1..3: permission-prompt -> auto-deny -> OpenCode `permission.replied` (`tool-complete`).
+        for expected in 1..=3u8 {
+            t.apply_hook(
+                Some(7),
+                "opencode",
+                "OpenCode",
+                "permission-prompt",
+                Some("s-oc".into()),
+                Some("Bash: rm -rf /tmp/x".into()),
+            );
+            t.refresh();
+            let pid = t.permission_prompt().expect("prompt active");
+            let prev = t.consecutive_auto_denies();
+            assert_eq!(prev, expected - 1);
+            let keys = t.answer_permission(pid, false).expect("Esc keys");
+            assert_eq!(keys, b"\x1b");
+            t.increment_consecutive_auto_denies(prev);
+            assert_eq!(t.consecutive_auto_denies(), expected);
+
+            // OpenCode emits `tool-complete` immediately upon `permission.replied`.
+            t.apply_hook(
+                Some(7),
+                "opencode",
+                "OpenCode",
+                "tool-complete",
+                Some("s-oc".into()),
+                None,
+            );
+            assert_eq!(
+                t.consecutive_auto_denies(),
+                expected,
+                "post-deny tool-complete must not wipe deny-loop streak"
+            );
+        }
+
+        // Notification hook also preserves the counter.
+        t.apply_hook(
+            Some(7),
+            "opencode",
+            "OpenCode",
+            "notification",
+            Some("s-oc".into()),
+            Some("hi".into()),
+        );
+        assert_eq!(t.consecutive_auto_denies(), 3);
+
+        // A genuine subsequent (non-denied) tool completion resets the streak.
+        t.apply_hook(
+            Some(7),
+            "opencode",
+            "OpenCode",
+            "tool-complete",
+            Some("s-oc".into()),
+            None,
+        );
+        assert_eq!(t.consecutive_auto_denies(), 0);
+
+        // New user turn (`prompt-submit`) also clears the post-deny flag & counter.
+        t.apply_hook(
+            Some(7),
+            "opencode",
+            "OpenCode",
+            "permission-prompt",
+            Some("s-oc".into()),
+            Some("Bash: rm -rf /tmp/y".into()),
+        );
+        t.refresh();
+        let pid = t.permission_prompt().unwrap();
+        let _ = t.answer_permission(pid, false);
+        t.increment_consecutive_auto_denies(0);
+        assert_eq!(t.consecutive_auto_denies(), 1);
+        t.apply_hook(
+            Some(7),
+            "opencode",
+            "OpenCode",
+            "prompt-submit",
+            Some("s-oc".into()),
+            Some("try again".into()),
+        );
+        assert_eq!(t.consecutive_auto_denies(), 0);
     }
 }

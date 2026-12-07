@@ -4611,35 +4611,40 @@ mod policy_tests {
             );
         }
 
-        // Local peer whose executable is NOT `thurm` CLI cannot mutate agents.policy.* via SetSetting.
-        let non_cli_err = daemon
-            .dispatch(
-                &local,
-                Request::SetSetting {
-                    key: "agents.policy.default".into(),
-                    value: "deny".into(),
-                },
-            )
-            .unwrap_err();
-        assert!(non_cli_err.contains("thurm CLI"), "{non_cli_err}");
-
-        // Extension API (`ext` method::REQUEST) blocks SetSetting on agents.policy* and audit RPCs.
-        assert!(
-            daemon
-                .ext_call(
+        // Local peer whose executable is NOT `thurm` CLI cannot mutate agents / agents.policy* via SetSetting.
+        for protected_key in ["agents", " agents ", "agents.policy", "agents.policy.default"] {
+            let non_cli_err = daemon
+                .dispatch(
                     &local,
-                    thurm_proto::ext::method::REQUEST,
-                    serde_json::json!({
-                        "request": {
-                            "SetSetting": {
-                                "key": "agents.policy.default",
-                                "value": "ask"
-                            }
-                        }
-                    }),
+                    Request::SetSetting {
+                        key: protected_key.into(),
+                        value: "deny".into(),
+                    },
                 )
-                .is_err()
-        );
+                .unwrap_err();
+            assert!(non_cli_err.contains("thurm CLI"), "key={protected_key}: {non_cli_err}");
+        }
+
+        // Extension API (`ext` method::REQUEST) blocks SetSetting on agents / agents.policy* and audit RPCs.
+        for protected_key in ["agents", "agents.policy", "agents.policy.default"] {
+            assert!(
+                daemon
+                    .ext_call(
+                        &local,
+                        thurm_proto::ext::method::REQUEST,
+                        serde_json::json!({
+                            "request": {
+                                "SetSetting": {
+                                    "key": protected_key,
+                                    "value": "ask"
+                                }
+                            }
+                        }),
+                    )
+                    .is_err(),
+                "ext SetSetting should block {protected_key}"
+            );
+        }
         assert!(
             daemon
                 .ext_call(
@@ -4724,11 +4729,20 @@ mod policy_tests {
             (pid, st.agent.episode())
         };
 
-        // While policy_pending is true, AiJob::Detail logic suppresses emission.
+        // While policy_pending is true, AiJob::Detail AND agent_notifications_with_notice suppress emission.
         daemon.update_agent(pane, |st| {
             assert!(st.agent.is_policy_pending());
             let current = st.agent.episode() == episode && !st.agent.is_policy_pending();
             assert!(!current);
+            let suppressed = daemon.agent_notifications_with_notice(
+                pane,
+                st,
+                None,
+                None,
+                st.info.agent.as_ref(),
+                st.agent.notice_state_for(st.info.agent.as_ref()),
+            );
+            assert!(suppressed.is_empty(), "policy_pending must suppress agent notifications");
             Vec::new()
         });
 

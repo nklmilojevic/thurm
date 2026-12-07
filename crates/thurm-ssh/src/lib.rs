@@ -2722,6 +2722,71 @@ mod unit_tests {
     }
 
     #[test]
+    fn mobile_ssh_hello_advertises_agent_policy_and_pending_prompt_exactly_once() {
+        use std::os::unix::net::UnixStream;
+        use thurm_proto::{Envelope, Response, ServerMessage, codec};
+
+        assert!(thurm_proto::CAPABILITIES.contains(&thurm_proto::CAP_AGENT_POLICY));
+        for extra in [MOBILE_CAPABILITIES, MOBILE_CAPABILITIES_NO_DEFLATE] {
+            assert!(!extra.contains(&thurm_proto::CAP_AGENT_POLICY));
+            assert!(extra.contains(&thurm_proto::CAP_PENDING_PROMPT));
+
+            let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+            let (caps_tx, caps_rx) = std::sync::mpsc::channel();
+            let server = std::thread::spawn(move || {
+                let hello: Envelope = codec::read_message(&mut s_stream).unwrap().unwrap();
+                if let thurm_proto::Request::Hello { capabilities, .. } = hello.request {
+                    let _ = caps_tx.send(capabilities);
+                }
+                codec::write_message(
+                    &mut s_stream,
+                    &ServerMessage::Response {
+                        id: hello.id,
+                        result: Ok(Response::Hello {
+                            version: thurm_proto::PROTOCOL_VERSION,
+                            daemon_pid: 1,
+                            restored: false,
+                            build: String::new(),
+                            capabilities: thurm_proto::CAPABILITIES
+                                .iter()
+                                .copied()
+                                .map(str::to_owned)
+                                .collect(),
+                        }),
+                    },
+                )
+                .unwrap();
+                let _ = codec::read_message::<_, Envelope>(&mut s_stream);
+            });
+
+            let client = ::thurm_client::Client::from_stream(
+                c_stream,
+                "ssh-cap-test",
+                false,
+                extra,
+                |_| {},
+                || {},
+            )
+            .unwrap();
+            let sent = caps_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            assert_eq!(
+                sent.iter()
+                    .filter(|c| c.as_str() == thurm_proto::CAP_AGENT_POLICY)
+                    .count(),
+                1
+            );
+            assert_eq!(
+                sent.iter()
+                    .filter(|c| c.as_str() == thurm_proto::CAP_PENDING_PROMPT)
+                    .count(),
+                1
+            );
+            drop(client);
+            server.join().unwrap();
+        }
+    }
+
+    #[test]
     fn preferred_compression_excludes_pre_auth_zlib_legacy() {
         let pref = client_preferred();
         assert!(!pref.compression.contains(&compression::ZLIB_LEGACY));

@@ -38,6 +38,8 @@ pub struct HookHandoff {
     policy_rule: Option<String>,
     #[serde(default)]
     consecutive_auto_denies: u8,
+    #[serde(default)]
+    last_policy_auto_denied: bool,
 }
 
 impl AgentTracker {
@@ -72,6 +74,7 @@ impl AgentTracker {
             permission_escalated: h.permission_escalated,
             policy_rule: h.policy_rule.clone(),
             consecutive_auto_denies: h.consecutive_auto_denies,
+            last_policy_auto_denied: h.last_policy_auto_denied,
         })
     }
 
@@ -122,6 +125,7 @@ impl AgentTracker {
             permission_escalated: saved.permission_escalated,
             policy_rule: saved.policy_rule,
             consecutive_auto_denies: saved.consecutive_auto_denies,
+            last_policy_auto_denied: saved.last_policy_auto_denied,
             conversation_path,
         });
         // Published now: a snapshot before the next monitor tick must have the session.

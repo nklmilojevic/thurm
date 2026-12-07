@@ -1109,7 +1109,6 @@ unsafe fn connect_to(
     let mut capabilities = capabilities.to_vec();
     capabilities.push(thurm_proto::CAP_AGENT_ACTIVITY);
     capabilities.push(thurm_proto::CAP_PENDING_PROMPT);
-    capabilities.push(thurm_proto::CAP_AGENT_POLICY);
     capabilities.push(thurm_proto::CAP_CLIP_SPOOL);
     let streams_on = socket.clone();
     let connected = new_connection(on_event, on_frame, ctx, |on_ev, on_disc| {
@@ -12885,9 +12884,12 @@ mod tests {
             let hello: thurm_proto::Envelope =
                 thurm_proto::codec::read_message(&mut s_stream).unwrap().unwrap();
             let caps = hello_caps(&hello.request);
-            assert!(
-                caps.contains(&thurm_proto::CAP_AGENT_POLICY.to_owned()),
-                "expected CAP_AGENT_POLICY in Hello caps: {caps:?}"
+            assert_eq!(
+                caps.iter()
+                    .filter(|c| c.as_str() == thurm_proto::CAP_AGENT_POLICY)
+                    .count(),
+                1,
+                "expected CAP_AGENT_POLICY once in Hello caps: {caps:?}"
             );
             assert!(caps.contains(&thurm_proto::CAP_PENDING_PROMPT.to_owned()));
             thurm_proto::codec::write_message(

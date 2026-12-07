@@ -274,7 +274,7 @@ impl Daemon {
                     return Err("not through `request`".into());
                 }
                 if let Request::SetSetting { ref key, .. } = req
-                    && (key == "agents.policy" || key.starts_with("agents.policy."))
+                    && super::dispatch::is_protected_agent_policy_setting_key(key)
                 {
                     return Err("agents.policy settings cannot be modified by extensions".into());
                 }

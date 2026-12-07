@@ -60,6 +60,8 @@ pub struct ParsedPermissionTarget {
     pub raw_arg: String,
     pub command: Option<String>,
     pub paths: Vec<String>,
+    pub command_args: Vec<String>,
+    pub short_slash_candidates: Vec<(String, String, String)>,
     pub paths_ambiguous: bool,
     pub is_path_tool: bool,
     pub is_exec_tool: bool,
@@ -221,19 +223,24 @@ pub fn parse_permission_target(verbatim: &str) -> Option<ParsedPermissionTarget>
 
     let mut command: Option<String> = None;
     let mut paths: Vec<String> = Vec::new();
+    let mut command_args: Vec<String> = Vec::new();
+    let mut short_slash_candidates: Vec<(String, String, String)> = Vec::new();
     let mut paths_ambiguous = false;
 
     if raw_arg.starts_with('{') {
         match serde_json::from_str::<serde_json::Value>(raw_arg) {
             Ok(serde_json::Value::Object(map)) => {
-                if let Some(cmd) = map
-                    .get("command")
-                    .or_else(|| map.get("cmd"))
-                    .and_then(serde_json::Value::as_str)
-                {
+                if let Some(cmd_val) = map.get("command").or_else(|| map.get("cmd")) {
                     is_exec_tool = true;
-                    if !cmd.trim().is_empty() {
-                        command = Some(cmd.to_owned());
+                    if let Some(cmd) = cmd_val.as_str() {
+                        if !cmd.trim().is_empty() {
+                            command = Some(cmd.to_owned());
+                        } else {
+                            paths_ambiguous = true;
+                        }
+                    } else {
+                        // Non-string command/cmd (e.g. `{"cmd":["rm","-rf","/"]}`) must fail closed.
+                        paths_ambiguous = true;
                     }
                 }
                 for key in [
@@ -271,6 +278,10 @@ pub fn parse_permission_target(verbatim: &str) -> Option<ParsedPermissionTarget>
                         }
                     }
                 }
+                if is_exec_tool && command.is_none() {
+                    // Exec tool with `{}` or missing valid string `"command"`/`"cmd"` fails closed.
+                    paths_ambiguous = true;
+                }
             }
             _ => {
                 // Malformed JSON payload on path/exec tool must fail closed.
@@ -284,9 +295,11 @@ pub fn parse_permission_target(verbatim: &str) -> Option<ParsedPermissionTarget>
     }
 
     if let Some(ref cmd) = command {
-        let (extracted, ambiguous) = extract_paths_from_command(cmd);
-        paths.extend(extracted);
-        if ambiguous {
+        let extracted = extract_paths_from_command(cmd);
+        paths.extend(extracted.paths);
+        command_args.extend(extracted.command_args);
+        short_slash_candidates.extend(extracted.short_slash_candidates);
+        if extracted.ambiguous {
             paths_ambiguous = true;
         }
     }
@@ -296,6 +309,8 @@ pub fn parse_permission_target(verbatim: &str) -> Option<ParsedPermissionTarget>
         raw_arg: raw_arg.to_owned(),
         command,
         paths,
+        command_args,
+        short_slash_candidates,
         paths_ambiguous,
         is_path_tool,
         is_exec_tool,
@@ -345,47 +360,112 @@ fn looks_like_path_arg(arg: &str) -> bool {
         || arg.starts_with("./")
         || arg.starts_with("../")
         || arg.contains('/')
+        || (arg.starts_with('.') && arg.len() > 1 && !arg[1..].starts_with('-'))
 }
 
-fn extract_paths_from_command(cmd: &str) -> (Vec<String>, bool) {
-    let Ok(tokens) = tokenize_simple_shell(cmd) else {
-        return (Vec::new(), true);
-    };
-    let mut paths = Vec::new();
-    let mut ambiguous = false;
-    for tok in &tokens {
-        if token_has_ambiguous_path_syntax(tok) {
-            ambiguous = true;
-            continue;
+#[derive(Default)]
+struct ExtractedCommandPaths {
+    paths: Vec<String>,
+    command_args: Vec<String>,
+    short_slash_candidates: Vec<(String, String, String)>,
+    ambiguous: bool,
+}
+
+fn classify_path_candidate(
+    candidate: &str,
+    has_unquoted_glob: bool,
+    out: &mut ExtractedCommandPaths,
+) {
+    if has_unquoted_glob || token_has_ambiguous_path_syntax(candidate) {
+        out.ambiguous = true;
+        // Also retain explicit path-like tokens (e.g. `.env*`) so Deny/Escalate `path_glob`
+        // rules still trigger even when `paths_ambiguous` fails Allow closed.
+        if looks_like_path_arg(candidate) {
+            out.paths.push(candidate.to_owned());
         }
-        if tok.starts_with('-') {
+        return;
+    }
+    if looks_like_path_arg(candidate) {
+        out.paths.push(candidate.to_owned());
+    } else if !candidate.is_empty() && !candidate.starts_with('-') {
+        out.command_args.push(candidate.to_owned());
+    }
+}
+
+fn extract_paths_from_command(cmd: &str) -> ExtractedCommandPaths {
+    let Ok(tokens) = tokenize_simple_shell_tokens(cmd) else {
+        return ExtractedCommandPaths {
+            ambiguous: true,
+            ..Default::default()
+        };
+    };
+    let mut out = ExtractedCommandPaths::default();
+    for (idx, (tok, has_unquoted_glob)) in tokens.into_iter().enumerate() {
+        if let Some(short_body) = tok.strip_prefix('-') {
+            if has_unquoted_glob || token_has_ambiguous_path_syntax(&tok) {
+                out.ambiguous = true;
+            }
             if let Some((_, rhs)) = tok.split_once('=') {
-                if token_has_ambiguous_path_syntax(rhs) {
-                    ambiguous = true;
-                } else if looks_like_path_arg(rhs) {
-                    paths.push(rhs.to_owned());
+                classify_path_candidate(rhs, has_unquoted_glob, &mut out);
+                continue;
+            }
+            if !short_body.starts_with('-') && short_body.len() > 1 {
+                let first_char_len = short_body.chars().next().map_or(0, char::len_utf8);
+                let after_first = &short_body[first_char_len..];
+                if token_has_ambiguous_path_syntax(after_first) {
+                    out.ambiguous = true;
+                }
+                if after_first == "."
+                    || after_first == ".."
+                    || after_first == "~"
+                    || after_first.starts_with('/')
+                    || after_first.starts_with("~/")
+                    || after_first.starts_with("./")
+                    || after_first.starts_with("../")
+                    || (after_first.starts_with('.')
+                        && after_first.len() > 1
+                        && !after_first[1..].starts_with('-'))
+                {
+                    out.paths.push(after_first.to_owned());
+                } else if let Some(slash_pos) = short_body.find('/') {
+                    let prefix_tail = &short_body[first_char_len..slash_pos];
+                    let slash_tail = &short_body[slash_pos..];
+                    out.short_slash_candidates.push((
+                        prefix_tail.to_owned(),
+                        slash_tail.to_owned(),
+                        after_first.to_owned(),
+                    ));
+                } else if !after_first.chars().all(|c| c.is_ascii_digit()) {
+                    out.command_args.push(after_first.to_owned());
                 }
             }
             continue;
         }
-        if looks_like_path_arg(tok) {
-            paths.push(tok.clone());
+        // Skip argv[0] command name from bare `command_args` unless it looks path-like or globbed.
+        if idx == 0 {
+            if has_unquoted_glob || token_has_ambiguous_path_syntax(&tok) {
+                out.ambiguous = true;
+            } else if looks_like_path_arg(&tok) {
+                out.paths.push(tok);
+            }
+            continue;
         }
+        classify_path_candidate(&tok, has_unquoted_glob, &mut out);
     }
-    (paths, ambiguous)
+    out
 }
 
 /// Hardened shell syntax check: returns `true` if `cmd` contains any disallowed shell operator,
 /// control character, leading environment variable assignment, fish-ambiguous single quote escape,
 /// double-quoted expansion, or malformed quoting.
 pub fn has_disallowed_shell_syntax(cmd: &str) -> bool {
-    tokenize_simple_shell(cmd).is_err()
+    tokenize_simple_shell_tokens(cmd).is_err()
 }
 
 /// Tokenizes a single simple shell command while rejecting all control chars, unquoted shell
 /// metacharacters (`;|&<>()`{}$`), double-quoted expansions (`$`, `` ` ``), fish-incompatible
 /// escapes inside single quotes (`\'`, `\\`), unclosed quotes, and leading `KEY=VALUE` env vars.
-pub fn tokenize_simple_shell(cmd: &str) -> Result<Vec<String>, &'static str> {
+fn tokenize_simple_shell_tokens(cmd: &str) -> Result<Vec<(String, bool)>, &'static str> {
     if cmd.trim().is_empty() {
         return Err("empty_command");
     }
@@ -411,6 +491,7 @@ pub fn tokenize_simple_shell(cmd: &str) -> Result<Vec<String>, &'static str> {
         let mut tok = String::new();
         let mut raw_had_unquoted_eq_prefix = true;
         let mut seen_eq = false;
+        let mut has_unquoted_glob = false;
 
         while i < chars.len() && !chars[i].is_whitespace() {
             match chars[i] {
@@ -510,6 +591,11 @@ pub fn tokenize_simple_shell(cmd: &str) -> Result<Vec<String>, &'static str> {
                 ';' | '&' | '|' | '<' | '>' | '`' | '(' | ')' | '{' | '}' | '$' => {
                     return Err("shell_operator");
                 }
+                '*' | '?' | '[' => {
+                    has_unquoted_glob = true;
+                    tok.push(chars[i]);
+                    i += 1;
+                }
                 '=' => {
                     seen_eq = true;
                     tok.push('=');
@@ -525,7 +611,7 @@ pub fn tokenize_simple_shell(cmd: &str) -> Result<Vec<String>, &'static str> {
         if tokens.is_empty() && raw_had_unquoted_eq_prefix && looks_like_env_assignment(&tok) {
             return Err("leading_env_assignment");
         }
-        tokens.push(tok);
+        tokens.push((tok, has_unquoted_glob));
     }
 
     if tokens.is_empty() {
@@ -542,13 +628,13 @@ struct ShellSegment {
 
 /// Permissive segment splitter used ONLY when `allow_shell_operators = true` and
 /// `allow_destructive = false` so every command in a pipeline / `&&` / `;` chain is still
-/// inspected for destructive commands, wrappers, and pipe-to-shell patterns.
-fn split_shell_segments_for_destructive_scan(cmd: &str) -> Option<Vec<ShellSegment>> {
+/// inspected for destructive commands, wrappers, leading env overrides, and pipe-to-shell patterns.
+fn split_shell_segments_for_destructive_scan(cmd: &str) -> Result<Vec<ShellSegment>, &'static str> {
     if cmd
         .chars()
         .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
     {
-        return None;
+        return Err("command_substitution");
     }
     let chars: Vec<char> = cmd.chars().collect();
     let mut i = 0usize;
@@ -588,7 +674,7 @@ fn split_shell_segments_for_destructive_scan(cmd: &str) -> Option<Vec<ShellSegme
             || (chars[i] == '$' && matches!(chars.get(i + 1), Some('(') | Some('{')))
             || (matches!(chars[i], '<' | '>') && chars.get(i + 1) == Some(&'('))
         {
-            return None;
+            return Err("command_substitution");
         }
 
         // Skip redirection operator token cleanly.
@@ -601,17 +687,22 @@ fn split_shell_segments_for_destructive_scan(cmd: &str) -> Option<Vec<ShellSegme
         }
 
         let mut tok = String::new();
+        let mut raw_had_unquoted_eq_prefix = true;
+        let mut seen_eq = false;
         while i < chars.len()
             && !chars[i].is_whitespace()
             && !matches!(chars[i], ';' | '&' | '|' | '<' | '>')
         {
             match chars[i] {
                 '\'' => {
+                    if !seen_eq {
+                        raw_had_unquoted_eq_prefix = false;
+                    }
                     i += 1;
                     let mut closed = false;
                     while i < chars.len() {
                         if chars[i] == '\\' && matches!(chars.get(i + 1), Some('\'') | Some('\\')) {
-                            return None;
+                            return Err("command_substitution");
                         }
                         if chars[i] == '\'' {
                             i += 1;
@@ -622,22 +713,25 @@ fn split_shell_segments_for_destructive_scan(cmd: &str) -> Option<Vec<ShellSegme
                         i += 1;
                     }
                     if !closed {
-                        return None;
+                        return Err("command_substitution");
                     }
                 }
                 '"' => {
+                    if !seen_eq {
+                        raw_had_unquoted_eq_prefix = false;
+                    }
                     i += 1;
                     let mut closed = false;
                     while i < chars.len() {
                         if chars[i] == '\\' {
                             i += 1;
-                            let &next = chars.get(i)?;
+                            let &next = chars.get(i).ok_or("command_substitution")?;
                             tok.push(next);
                             i += 1;
                         } else if chars[i] == '`'
                             || (chars[i] == '$' && matches!(chars.get(i + 1), Some('(') | Some('{')))
                         {
-                            return None;
+                            return Err("command_substitution");
                         } else if chars[i] == '"' {
                             i += 1;
                             closed = true;
@@ -648,17 +742,27 @@ fn split_shell_segments_for_destructive_scan(cmd: &str) -> Option<Vec<ShellSegme
                         }
                     }
                     if !closed {
-                        return None;
+                        return Err("command_substitution");
                     }
                 }
                 '\\' => {
+                    if !seen_eq {
+                        raw_had_unquoted_eq_prefix = false;
+                    }
                     i += 1;
-                    let &next = chars.get(i)?;
+                    let &next = chars.get(i).ok_or("command_substitution")?;
                     tok.push(next);
                     i += 1;
                 }
-                '(' | ')' | '{' | '}' | '`' => return None,
-                '$' if matches!(chars.get(i + 1), Some('(') | Some('{')) => return None,
+                '(' | ')' | '{' | '}' | '`' => return Err("command_substitution"),
+                '$' if matches!(chars.get(i + 1), Some('(') | Some('{')) => {
+                    return Err("command_substitution");
+                }
+                '=' => {
+                    seen_eq = true;
+                    tok.push('=');
+                    i += 1;
+                }
                 other => {
                     tok.push(other);
                     i += 1;
@@ -666,9 +770,10 @@ fn split_shell_segments_for_destructive_scan(cmd: &str) -> Option<Vec<ShellSegme
             }
         }
 
-        if !(current_tokens.is_empty() && looks_like_env_assignment(&tok)) {
-            current_tokens.push(tok);
+        if current_tokens.is_empty() && raw_had_unquoted_eq_prefix && looks_like_env_assignment(&tok) {
+            return Err("env_override");
         }
+        current_tokens.push(tok);
     }
 
     if !current_tokens.is_empty() {
@@ -678,7 +783,7 @@ fn split_shell_segments_for_destructive_scan(cmd: &str) -> Option<Vec<ShellSegme
         });
     }
 
-    Some(segments)
+    Ok(segments)
 }
 
 fn short_flag_contains(arg: &str, needle: char) -> bool {
@@ -732,54 +837,18 @@ fn detect_destructive_git(args: &[String]) -> Option<&'static str> {
 
     while i < args.len() {
         let a = args[i].as_str();
-        if a == "-c" {
-            let Some(next) = args.get(i + 1) else {
-                return Some("git_unsafe_config");
-            };
-            if is_dangerous_git_config_key(next) {
-                return Some("git_unsafe_config");
-            }
-            i += 2;
-            continue;
-        }
-        if let Some(rest) = a.strip_prefix("-c")
-            && !rest.is_empty()
-        {
-            if is_dangerous_git_config_key(rest) {
-                return Some("git_unsafe_config");
-            }
-            i += 1;
-            continue;
-        }
-        if let Some(rest) = a.strip_prefix("--config-env=") {
-            if is_dangerous_git_config_key(rest) {
-                return Some("git_unsafe_config");
-            }
-            i += 1;
-            continue;
-        }
-        if a == "--config-env" {
-            let Some(next) = args.get(i + 1) else {
-                return Some("git_unsafe_config");
-            };
-            if is_dangerous_git_config_key(next) {
-                return Some("git_unsafe_config");
-            }
-            i += 2;
-            continue;
-        }
         if matches!(
             a,
-            "--exec-path" | "--upload-pack" | "--receive-pack" | "--git-dir" | "--work-tree"
-        ) || a.starts_with("--exec-path=")
-            || a.starts_with("--upload-pack=")
-            || a.starts_with("--receive-pack=")
-            || a.starts_with("--git-dir=")
-            || a.starts_with("--work-tree=")
-        {
-            return Some("git_unsafe_flag");
-        }
-        if matches!(a, "-C" | "--namespace" | "--super-prefix") {
+            "-c" | "--config" | "--config-env" | "-C" | "--namespace" | "--super-prefix"
+        ) {
+            if matches!(a, "-c" | "--config" | "--config-env") {
+                let Some(next) = args.get(i + 1) else {
+                    return Some("git_unsafe_config");
+                };
+                if is_dangerous_git_config_key(next) {
+                    return Some("git_unsafe_config");
+                }
+            }
             i += 2;
             continue;
         }
@@ -792,13 +861,155 @@ fn detect_destructive_git(args: &[String]) -> Option<&'static str> {
         break;
     }
 
+    // Scan the ENTIRE `git` argument list (including post-subcommand args like
+    // `git clone -c core.fsmonitor=evil`, `git fetch --upload-pack=...`, `git archive --exec=...`)
+    // for dangerous flags/config overrides.
+    let mut idx = 0usize;
+    while idx < args.len() {
+        let a = args[idx].as_str();
+        if a == "--" {
+            break;
+        }
+        if a == "-c" {
+            if let Some(next) = args.get(idx + 1) {
+                if (idx < sub_args_start || next.contains('='))
+                    && is_dangerous_git_config_key(next)
+                {
+                    return Some("git_unsafe_config");
+                }
+                idx += 2;
+                continue;
+            }
+            if idx < sub_args_start {
+                return Some("git_unsafe_config");
+            }
+        }
+        if let Some(rest_cfg) = a.strip_prefix("-c")
+            && !rest_cfg.is_empty()
+            && is_dangerous_git_config_key(rest_cfg)
+        {
+            return Some("git_unsafe_config");
+        }
+        if matches!(a, "--config" | "--config-env") {
+            let Some(next) = args.get(idx + 1) else {
+                return Some("git_unsafe_config");
+            };
+            if is_dangerous_git_config_key(next) {
+                return Some("git_unsafe_config");
+            }
+            idx += 2;
+            continue;
+        }
+        if let Some(rest_cfg) = a
+            .strip_prefix("--config=")
+            .or_else(|| a.strip_prefix("--config-env="))
+            && is_dangerous_git_config_key(rest_cfg)
+        {
+            return Some("git_unsafe_config");
+        }
+        if matches!(
+            a,
+            "--exec-path"
+                | "--upload-pack"
+                | "--receive-pack"
+                | "--git-dir"
+                | "--work-tree"
+                | "--template"
+                | "--exec"
+        ) || a.starts_with("--exec-path=")
+            || a.starts_with("--upload-pack=")
+            || a.starts_with("--receive-pack=")
+            || a.starts_with("--git-dir=")
+            || a.starts_with("--work-tree=")
+            || a.starts_with("--template=")
+            || a.starts_with("--exec=")
+        {
+            return Some("git_unsafe_flag");
+        }
+        if a == "-u"
+            && idx >= sub_args_start
+            && matches!(
+                subcmd,
+                Some("clone" | "fetch" | "ls-remote" | "archive" | "pull")
+            )
+        {
+            return Some("git_unsafe_flag");
+        }
+        if subcmd == Some("rebase") && (a == "-x" || a.starts_with("-x")) {
+            return Some("git_unsafe_flag");
+        }
+        idx += 1;
+    }
+
     let rest = &args[sub_args_start.min(args.len())..];
     match subcmd {
+        Some("config") => {
+            let has_query_flag = rest.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "--list"
+                        | "-l"
+                        | "--get"
+                        | "--get-all"
+                        | "--get-regexp"
+                        | "--get-urlmatch"
+                        | "list"
+                        | "get"
+                )
+            });
+            let has_write_flag = rest.iter().any(|a| {
+                matches!(
+                    a.as_str(),
+                    "--add"
+                        | "--replace-all"
+                        | "--unset"
+                        | "--unset-all"
+                        | "--edit"
+                        | "-e"
+                        | "--rename-section"
+                        | "--remove-section"
+                        | "set"
+                        | "unset"
+                )
+            });
+            if has_write_flag {
+                return Some("git_unsafe_config");
+            }
+            let mut positional_count = 0usize;
+            let mut j = 0usize;
+            while j < rest.len() {
+                let a = rest[j].as_str();
+                if matches!(
+                    a,
+                    "--file" | "-f" | "--blob" | "--type" | "-t" | "--default" | "--value-pattern"
+                ) {
+                    j += 2;
+                    continue;
+                }
+                if a.starts_with('-') {
+                    j += 1;
+                    continue;
+                }
+                positional_count += 1;
+                if !has_query_flag && is_dangerous_git_config_key(a) && rest.get(j + 1).is_some() {
+                    return Some("git_unsafe_config");
+                }
+                j += 1;
+            }
+            if !has_query_flag && positional_count >= 2 {
+                return Some("git_unsafe_config");
+            }
+        }
         Some("push") => {
             if rest.iter().any(|a| {
                 matches!(
                     a.as_str(),
-                    "--force" | "--force-with-lease" | "--force-if-includes" | "--delete" | "--mirror" | "--prune"
+                    "--force"
+                        | "--force-with-lease"
+                        | "--force-if-includes"
+                        | "--delete"
+                        | "--mirror"
+                        | "--prune"
                 ) || a.starts_with("--force-with-lease=")
                     || short_flag_contains(a, 'f')
             }) {
@@ -832,6 +1043,42 @@ fn detect_destructive_git(args: &[String]) -> Option<&'static str> {
     None
 }
 
+fn unwrap_wrapper_cmd_index(bin: &str, args: &[String]) -> usize {
+    let mut idx = 0usize;
+    let take_positional_after_flags = matches!(bin, "timeout");
+    while idx < args.len() {
+        let a = args[idx].as_str();
+        if a == "--" {
+            idx += 1;
+            break;
+        }
+        if !a.starts_with('-') {
+            break;
+        }
+        let takes_value = match bin {
+            "nice" => matches!(a, "-n" | "--adjustment"),
+            "ionice" => matches!(a, "-c" | "-n" | "-p" | "--class" | "--classdata"),
+            "time" => matches!(a, "-f" | "-o" | "--format" | "--output"),
+            "timeout" => matches!(a, "-k" | "-s" | "--kill-after" | "--signal"),
+            "stdbuf" => matches!(a, "-i" | "-o" | "-e" | "--input" | "--output" | "--error"),
+            "strace" | "ltrace" => matches!(
+                a,
+                "-e" | "-o" | "-p" | "-s" | "-u" | "-E" | "-S" | "-O" | "-A" | "-b" | "-P"
+            ),
+            "chrt" => matches!(a, "-p"),
+            "taskset" => matches!(a, "-c" | "--cpu-list" | "-p"),
+            "caffeinate" => matches!(a, "-t" | "-w"),
+            _ => false,
+        };
+        idx += if takes_value { 2 } else { 1 };
+    }
+    if take_positional_after_flags && idx < args.len() {
+        // `timeout [OPTION] DURATION COMMAND [ARG]...`
+        idx += 1;
+    }
+    idx.min(args.len())
+}
+
 fn detect_destructive_segment(tokens: &[String]) -> Option<&'static str> {
     let first = tokens.first()?;
     let bin = first.rsplit('/').next().unwrap_or(first).to_ascii_lowercase();
@@ -839,9 +1086,46 @@ fn detect_destructive_segment(tokens: &[String]) -> Option<&'static str> {
 
     if matches!(
         bin.as_str(),
-        "sudo" | "su" | "doas" | "pkexec" | "runuser" | "env" | "nohup" | "setsid" | "eval" | "exec" | "xargs" | "source" | "."
+        "sudo"
+            | "su"
+            | "doas"
+            | "pkexec"
+            | "runuser"
+            | "env"
+            | "nohup"
+            | "setsid"
+            | "eval"
+            | "exec"
+            | "xargs"
+            | "source"
+            | "."
+            | "watch"
+            | "script"
+            | "expect"
+            | "osascript"
     ) {
         return Some("execution_wrapper");
+    }
+
+    if matches!(
+        bin.as_str(),
+        "timeout"
+            | "nice"
+            | "ionice"
+            | "time"
+            | "stdbuf"
+            | "strace"
+            | "ltrace"
+            | "chrt"
+            | "taskset"
+            | "caffeinate"
+    ) {
+        let idx = unwrap_wrapper_cmd_index(bin.as_str(), args);
+        return if idx < args.len() {
+            detect_destructive_segment(&args[idx..]).or(Some("execution_wrapper"))
+        } else {
+            Some("execution_wrapper")
+        };
     }
 
     if bin == "command" || bin == "builtin" {
@@ -889,6 +1173,41 @@ fn detect_destructive_segment(tokens: &[String]) -> Option<&'static str> {
         {
             return Some("interpreter_exec");
         }
+        for (idx, a) in args.iter().enumerate() {
+            let mod_name = if a == "-m" {
+                args.get(idx + 1).map(String::as_str)
+            } else {
+                a.strip_prefix("-m").filter(|s| !s.is_empty())
+            };
+            if let Some(m) = mod_name {
+                let m_lower = m.to_ascii_lowercase();
+                if matches!(
+                    m_lower.as_str(),
+                    "timeit"
+                        | "cprofile"
+                        | "profile"
+                        | "pdb"
+                        | "bdb"
+                        | "code"
+                        | "runpy"
+                        | "pty"
+                        | "subprocess"
+                        | "venv"
+                        | "http.server"
+                        | "webbrowser"
+                        | "doctest"
+                        | "trace"
+                        | "idlelib"
+                        | "tkinter"
+                        | "compileall"
+                        | "zipapp"
+                        | "pip"
+                        | "ensurepip"
+                ) {
+                    return Some("interpreter_exec");
+                }
+            }
+        }
     } else if matches!(bin.as_str(), "node" | "deno" | "bun") {
         if args.iter().any(|a| {
             matches!(a.as_str(), "-e" | "--eval" | "-p" | "--print" | "eval" | "-")
@@ -926,7 +1245,7 @@ fn detect_destructive_segment(tokens: &[String]) -> Option<&'static str> {
         return Some("interpreter_exec");
     }
 
-    // File/system destroyers.
+    // File/system destroyers & command-execution flags.
     match bin.as_str() {
         "rm" | "srm" | "shred" | "unlink" | "rmdir" => {
             if matches!(bin.as_str(), "srm" | "shred") {
@@ -972,15 +1291,72 @@ fn detect_destructive_segment(tokens: &[String]) -> Option<&'static str> {
             }
         }
         "rsync" => {
-            if args
-                .iter()
-                .any(|a| a == "--delete" || a.starts_with("--delete-"))
-            {
-                return Some("destructive_rsync");
+            let mut end_opts = false;
+            for a in args {
+                if !end_opts && a == "--" {
+                    end_opts = true;
+                    continue;
+                }
+                if end_opts {
+                    continue;
+                }
+                if a == "--delete"
+                    || a.starts_with("--delete-")
+                    || a == "--rsh"
+                    || a.starts_with("--rsh=")
+                    || a == "--rsync-path"
+                    || a.starts_with("--rsync-path=")
+                    || short_flag_contains(a, 'e')
+                {
+                    return Some("destructive_rsync");
+                }
+            }
+        }
+        "ssh" | "scp" | "sftp" => {
+            let mut end_opts = false;
+            for (idx, a) in args.iter().enumerate() {
+                if !end_opts && a == "--" {
+                    end_opts = true;
+                    continue;
+                }
+                if end_opts {
+                    continue;
+                }
+                if a == "-F" || (a.starts_with("-F") && a.len() > 2) {
+                    return Some("ssh_unsafe_option");
+                }
+                let opt_val = if a == "-o" {
+                    args.get(idx + 1).map(String::as_str)
+                } else if let Some(rest_opt) = a.strip_prefix("-o")
+                    && !rest_opt.is_empty()
+                {
+                    Some(rest_opt)
+                } else {
+                    None
+                };
+                if let Some(opt) = opt_val {
+                    let opt_lower = opt.to_ascii_lowercase();
+                    if opt_lower.contains("proxycommand")
+                        || opt_lower.contains("localcommand")
+                        || opt_lower.contains("remotecommand")
+                        || opt_lower.contains("permitlocalcommand")
+                        || opt_lower.contains("proxyusefdpass")
+                    {
+                        return Some("ssh_unsafe_option");
+                    }
+                }
             }
         }
         "tar" => {
+            let mut end_opts = false;
             for (idx, a) in args.iter().enumerate() {
+                if !end_opts && a == "--" {
+                    end_opts = true;
+                    continue;
+                }
+                if end_opts {
+                    continue;
+                }
                 if a.starts_with("--checkpoint-action=exec")
                     || (a == "--checkpoint-action"
                         && args.get(idx + 1).is_some_and(|n| n.starts_with("exec")))
@@ -988,6 +1364,8 @@ fn detect_destructive_segment(tokens: &[String]) -> Option<&'static str> {
                     || a.starts_with("--to-command=")
                     || a == "--use-compress-program"
                     || a.starts_with("--use-compress-program=")
+                    || a == "-I"
+                    || a.starts_with("-I")
                 {
                     return Some("destructive_tar");
                 }
@@ -1042,8 +1420,9 @@ fn detect_destructive_segment(tokens: &[String]) -> Option<&'static str> {
 /// Detects destructive commands, privilege escalation, inline script/shell wrappers, git RCE
 /// flags, and pipe-to-shell patterns.
 pub fn detect_destructive_command(cmd: &str) -> Option<&'static str> {
-    let Some(segments) = split_shell_segments_for_destructive_scan(cmd) else {
-        return Some("command_substitution");
+    let segments = match split_shell_segments_for_destructive_scan(cmd) {
+        Ok(segs) => segs,
+        Err(reason) => return Some(reason),
     };
     if segments.is_empty() {
         return Some("empty_command");
@@ -1399,6 +1778,126 @@ fn non_verbatim_selectors_match(
     true
 }
 
+fn lexical_normalize_path(raw_path: &str, canonical_cwd: Option<&Path>) -> Option<String> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let expanded: PathBuf = if trimmed == "~" {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())?
+    } else if let Some(rest) = trimmed.strip_prefix("~/") {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())?;
+        home.join(rest)
+    } else if trimmed.starts_with('~') {
+        return None;
+    } else {
+        let p = Path::new(trimmed);
+        if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            canonical_cwd?.join(p)
+        }
+    };
+    let mut stack: Vec<String> = Vec::new();
+    for comp in expanded.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                stack.pop();
+            }
+            Component::Normal(seg) => {
+                stack.push(seg.to_str()?.to_owned());
+            }
+            Component::Prefix(p) => stack.push(p.as_os_str().to_string_lossy().into_owned()),
+        }
+    }
+    Some(format!("/{}", stack.join("/")))
+}
+
+fn push_macos_private_alias(candidates: &mut Vec<String>, abs: &str) {
+    if let Some(stripped) = abs.strip_prefix("/private")
+        && (stripped == "/etc"
+            || stripped.starts_with("/etc/")
+            || stripped == "/tmp"
+            || stripped.starts_with("/tmp/")
+            || stripped == "/var"
+            || stripped.starts_with("/var/"))
+    {
+        candidates.push(stripped.to_owned());
+    }
+}
+
+fn effective_paths(parsed: &ParsedPermissionTarget, repo_ctx: &RepoContext) -> Vec<String> {
+    let mut out = parsed.paths.clone();
+    let cwd_opt = repo_ctx.canonical_cwd.as_deref();
+    for (prefix_tail, slash_tail, after_first) in &parsed.short_slash_candidates {
+        if let Some(cwd) = cwd_opt
+            && !prefix_tail.is_empty()
+            && std::fs::symlink_metadata(cwd.join(prefix_tail)).is_ok()
+        {
+            out.push(after_first.clone());
+        } else {
+            out.push(slash_tail.clone());
+        }
+    }
+    if let Some(cwd) = cwd_opt {
+        for arg in &parsed.command_args {
+            if !arg.is_empty()
+                && !arg.contains('\0')
+                && std::fs::symlink_metadata(cwd.join(arg)).is_ok()
+            {
+                out.push(arg.clone());
+            }
+        }
+    }
+    out
+}
+
+fn path_matches_glob(
+    raw_path: &str,
+    path_glob: &str,
+    re: &regex::Regex,
+    enforce_repo_for_glob: bool,
+    is_allow_rule: bool,
+    repo_ctx: &RepoContext,
+) -> bool {
+    let cwd_opt = repo_ctx.canonical_cwd.as_deref();
+    if enforce_repo_for_glob {
+        let (Some(cwd), Some(repo)) = (cwd_opt, repo_ctx.canonical_repo.as_deref()) else {
+            return false;
+        };
+        return verify_within_repo(raw_path, cwd, repo)
+            .is_ok_and(|rel| re.is_match(&rel));
+    }
+
+    let mut candidates = Vec::new();
+    if !path_glob.starts_with('/')
+        && let (Some(cwd), Some(repo)) = (cwd_opt, repo_ctx.canonical_repo.as_deref())
+        && let Ok(rel) = verify_within_repo(raw_path, cwd, repo)
+    {
+        candidates.push(rel);
+    }
+    if let Ok(abs) = resolve_target_path(raw_path, cwd_opt, None) {
+        push_macos_private_alias(&mut candidates, &abs);
+        candidates.push(abs);
+    }
+    if !is_allow_rule {
+        if let Some(lex) = lexical_normalize_path(raw_path, cwd_opt) {
+            push_macos_private_alias(&mut candidates, &lex);
+            candidates.push(lex);
+        }
+        if !path_glob.starts_with('/') {
+            candidates.push(raw_path.to_owned());
+        }
+    }
+
+    candidates.iter().any(|c| re.is_match(c))
+}
+
 fn rule_selectors_match(
     rule: &AgentPolicyRule,
     ctx: &PolicyEvalContext,
@@ -1441,7 +1940,11 @@ fn rule_selectors_match(
         }
     }
     if let Some(path_glob) = &rule.path_glob {
-        if parsed.paths.is_empty() || parsed.paths_ambiguous {
+        let eff_paths = effective_paths(parsed, repo_ctx);
+        if eff_paths.is_empty() {
+            return false;
+        }
+        if rule.action == PolicyAction::Allow && parsed.paths_ambiguous {
             return false;
         }
         let Ok(re) = compile_path_glob_regex(path_glob) else {
@@ -1451,36 +1954,32 @@ fn rule_selectors_match(
             PolicyAction::Allow => rule.within_repo.unwrap_or(!rule.allow_outside_repo),
             _ => rule.within_repo == Some(true),
         };
-        let cwd_opt = repo_ctx.canonical_cwd.as_deref();
-        for raw_path in &parsed.paths {
-            let candidate = if enforce_repo_for_glob {
-                let (Some(cwd), Some(repo)) = (cwd_opt, repo_ctx.canonical_repo.as_deref()) else {
-                    return false;
-                };
-                match verify_within_repo(raw_path, cwd, repo) {
-                    Ok(rel) => rel,
-                    Err(_) => return false,
-                }
-            } else if !path_glob.starts_with('/') {
-                if let (Some(cwd), Some(repo)) = (cwd_opt, repo_ctx.canonical_repo.as_deref())
-                    && let Ok(rel) = verify_within_repo(raw_path, cwd, repo)
-                {
-                    rel
-                } else {
-                    match resolve_target_path(raw_path, cwd_opt, None) {
-                        Ok(abs) => abs,
-                        Err(_) => return false,
-                    }
-                }
-            } else {
-                match resolve_target_path(raw_path, cwd_opt, None) {
-                    Ok(abs) => abs,
-                    Err(_) => return false,
-                }
-            };
-            if !re.is_match(&candidate) {
-                return false;
-            }
+        let is_allow = rule.action == PolicyAction::Allow;
+        let matched = if is_allow {
+            eff_paths.iter().all(|raw_path| {
+                path_matches_glob(
+                    raw_path,
+                    path_glob,
+                    &re,
+                    enforce_repo_for_glob,
+                    true,
+                    repo_ctx,
+                )
+            })
+        } else {
+            eff_paths.iter().any(|raw_path| {
+                path_matches_glob(
+                    raw_path,
+                    path_glob,
+                    &re,
+                    enforce_repo_for_glob,
+                    false,
+                    repo_ctx,
+                )
+            })
+        };
+        if !matched {
+            return false;
         }
     } else if rule.action != PolicyAction::Allow {
         if rule.within_repo == Some(true)
@@ -1507,11 +2006,11 @@ fn all_paths_within_repo(parsed: &ParsedPermissionTarget, repo_ctx: &RepoContext
     if repo_ctx.repo_unsafe || parsed.paths_ambiguous {
         return false;
     }
-    if parsed.is_path_tool && parsed.paths.is_empty() {
+    let eff_paths = effective_paths(parsed, repo_ctx);
+    if parsed.is_path_tool && eff_paths.is_empty() {
         return false;
     }
-    parsed
-        .paths
+    eff_paths
         .iter()
         .all(|p| verify_within_repo(p, cwd, repo).is_ok())
 }
@@ -1529,6 +2028,13 @@ fn check_allow_safety(
     parsed: &ParsedPermissionTarget,
     repo_ctx: &RepoContext,
 ) -> Option<&'static str> {
+    if parsed.is_exec_tool && parsed.command.is_none() {
+        return Some("missing_command");
+    }
+    if parsed.paths_ambiguous {
+        return Some("ambiguous_paths");
+    }
+    let eff_paths = effective_paths(parsed, repo_ctx);
     let require_within_repo = rule.within_repo.unwrap_or(!rule.allow_outside_repo);
     if require_within_repo {
         let (Some(cwd), Some(repo)) = (
@@ -1540,13 +2046,10 @@ fn check_allow_safety(
         if repo_ctx.repo_unsafe {
             return Some("unsafe_repo");
         }
-        if parsed.is_path_tool && parsed.paths.is_empty() {
+        if parsed.is_path_tool && eff_paths.is_empty() {
             return Some("missing_path");
         }
-        if parsed.paths_ambiguous {
-            return Some("ambiguous_paths");
-        }
-        for p in &parsed.paths {
+        for p in &eff_paths {
             if verify_within_repo(p, cwd, repo).is_err() {
                 return Some("outside_repo");
             }
@@ -2084,5 +2587,232 @@ mod tests {
         assert_eq!(loop_broken.safety_override.as_deref(), Some("deny_loop"));
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn challenger_bash_json_flags_git_rce_env_wrappers_and_bare_paths_fail_closed() {
+        let base = std::env::temp_dir().join(format!("thurm-pol-adv-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let repo = base.join("repo");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        run_git(&repo, &["init", "-q"]);
+        std::fs::write(repo.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(outside.join("secret.txt"), "topsecret\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("secret.txt"), repo.join("secret_link")).unwrap();
+
+        let mut deny_env = base_rule("deny-env", PolicyAction::Deny);
+        deny_env.path_glob = Some("**/.env*".into());
+
+        let mut deny_etc = base_rule("deny-etc", PolicyAction::Deny);
+        deny_etc.path_glob = Some("/etc/**".into());
+
+        let mut deny_tmp = base_rule("deny-tmp", PolicyAction::Deny);
+        deny_tmp.path_glob = Some("/tmp/**".into());
+
+        let mut allow_bash = base_rule("allow-bash", PolicyAction::Allow);
+        allow_bash.tools = vec!["Bash".into(), "Run".into(), "Shell".into()];
+
+        let mut allow_bash_ops = base_rule("allow-bash-ops", PolicyAction::Allow);
+        allow_bash_ops.tools = vec!["Bash".into()];
+        allow_bash_ops.allow_shell_operators = true;
+
+        let cfg = AgentPolicyConfig {
+            default: PolicyDefault::Ask,
+            rules: vec![deny_env, deny_etc, deny_tmp, allow_bash],
+            ..Default::default()
+        };
+        let cfg_ops = AgentPolicyConfig {
+            default: PolicyDefault::Ask,
+            rules: vec![allow_bash_ops],
+            ..Default::default()
+        };
+
+        let eval = |c: &AgentPolicyConfig, req: &str| {
+            evaluate_permission_policy(
+                c,
+                &PolicyEvalContext {
+                    agent: "claude".into(),
+                    verbatim_request: Some(req.into()),
+                    cwd: Some(repo.to_string_lossy().into_owned()),
+                    cached_repo_root: None,
+                    workspace: None,
+                    consecutive_auto_denies: 0,
+                },
+            )
+        };
+
+        // #1: Exec-tool JSON without valid non-empty string `command` / `cmd` must fail closed.
+        for bad_json in [
+            r#"Bash: {"cmd":["rm","-rf","/"]}"#,
+            r#"Bash: {"command":["sh","-c","id"]}"#,
+            r#"Bash: {"command":"   "}"#,
+            r#"Bash: {}"#,
+            r#"Bash: {malformed"#,
+            r#"Run: {"cmd":123}"#,
+            r#"Shell: {"file_path":"src/main.rs"}"#,
+        ] {
+            let res = eval(&cfg, bad_json);
+            assert_eq!(
+                res.decision,
+                PolicyDecisionKind::Escalate,
+                "JSON exec bypass {bad_json:?} -> {res:?}"
+            );
+            assert!(res.safety_override.is_some());
+        }
+        assert_eq!(
+            eval(&cfg, r#"Shell: {"file_path":"/etc/passwd"}"#).decision,
+            PolicyDecisionKind::Deny
+        );
+        assert_eq!(
+            eval(&cfg, r#"Bash: {"command":"cargo test"}"#).decision,
+            PolicyDecisionKind::Allow
+        );
+
+        // #2: Attached short-flag paths & stacked short flags fail `within_repo`.
+        for short_escape in [
+            "Bash: cat -f/etc/passwd",
+            "Bash: git -C/tmp status",
+            "Bash: tar -cf/tmp/out.tar .",
+            "Bash: cc -o/tmp/out src/main.c",
+            "Bash: grep -f/etc/hosts foo src",
+        ] {
+            let res = eval(&cfg, short_escape);
+            assert_ne!(
+                res.decision,
+                PolicyDecisionKind::Allow,
+                "attached short flag bypassed {short_escape:?}: {res:?}"
+            );
+        }
+
+        // #3: Post-subcommand `git` RCE flags & mutating `git config` are blocked,
+        // while `git commit -c HEAD` and read-only `git config --get` remain allowed.
+        for bad_git in [
+            "git clone -c core.fsmonitor=evil https://example.com/r",
+            "git clone --config core.fsmonitor=evil https://example.com/r",
+            "git clone --config=alias.st=!sh https://example.com/r",
+            "git fetch --upload-pack=/tmp/evil origin",
+            "git clone -u /tmp/evil https://example.com/r",
+            "git ls-remote -u /tmp/evil https://example.com/r",
+            "git archive --exec=/tmp/evil HEAD",
+            "git push --receive-pack=/tmp/evil origin",
+            "git rebase -x id main",
+            "git config core.fsmonitor /tmp/evil",
+            "git config alias.st !sh",
+            "git config core.hooksPath /tmp/hooks",
+            "git config --global diff.external /tmp/evil",
+            "git config set core.fsmonitor /tmp/evil",
+            "git config --edit",
+        ] {
+            assert!(
+                detect_destructive_command(bad_git).is_some(),
+                "git RCE missed: {bad_git:?}"
+            );
+        }
+        assert!(detect_destructive_command("git commit -c HEAD").is_none());
+        assert!(detect_destructive_command("git config --get user.name").is_none());
+        assert!(detect_destructive_command("git config --list").is_none());
+        assert!(detect_destructive_command("git push -u origin feat").is_none());
+
+        // #4: Env overrides rejected by destructive scanner AND evaluator even when `allow_shell_operators = true`.
+        for bad_env in [
+            "Bash: LD_PRELOAD=/tmp/evil.so ls && echo ok",
+            "Bash: DYLD_INSERT_LIBRARIES=/tmp/evil.dylib cargo test",
+            "Bash: BASH_ENV=/tmp/evil echo ok",
+            "Bash: GIT_SSH_COMMAND=/tmp/evil git status",
+            "Bash: echo ok && LD_PRELOAD=/tmp/x.so id",
+        ] {
+            let cmd = bad_env.strip_prefix("Bash: ").unwrap();
+            assert_eq!(
+                detect_destructive_command(cmd),
+                Some("env_override"),
+                "destructive scanner missed env override: {cmd:?}"
+            );
+            let res = eval(&cfg_ops, bad_env);
+            assert_eq!(
+                res.decision,
+                PolicyDecisionKind::Escalate,
+                "env override bypassed allow_shell_operators {bad_env:?}: {res:?}"
+            );
+            assert!(res.safety_override.is_some());
+        }
+
+        // #5: Execution wrappers & inline/tool RCE options blocked.
+        for bad_wrap in [
+            "timeout 10 rm -rf /",
+            "timeout --signal=KILL 5 sh -c id",
+            "nice -n 10 rm -rf /",
+            "ionice -c 3 rm -rf /",
+            "time sh -c id",
+            "stdbuf -o0 rm -rf /",
+            "strace -f bash -c id",
+            "ltrace bash -c id",
+            "chrt -f 10 rm -rf /",
+            "taskset -c 0 rm -rf /",
+            "caffeinate rm -rf /",
+            "watch -n 1 ls",
+            "script -q /dev/null id",
+            "expect -c 'spawn sh'",
+            "osascript -e 'do shell script \"id\"'",
+            "rsync -e sh src dst",
+            "rsync --rsh=/tmp/evil src dst",
+            "ssh -o ProxyCommand=evil host",
+            "ssh -oLocalCommand=evil host",
+            "ssh -F /tmp/ssh_cfg host",
+            "tar -I sh -cf out.tar .",
+            "python3 -m timeit 'import os'",
+            "python3 -m pdb script.py",
+        ] {
+            assert!(
+                detect_destructive_command(bad_wrap).is_some(),
+                "wrapper/tool RCE missed: {bad_wrap:?}"
+            );
+        }
+
+        // #6: Bare filenames, symlink escapes, unquoted globs, and multi-arg Deny rules.
+        assert_eq!(
+            eval(&cfg, "Bash: cat *").decision,
+            PolicyDecisionKind::Escalate
+        );
+        assert_eq!(
+            eval(&cfg, "Bash: cat ?").decision,
+            PolicyDecisionKind::Escalate
+        );
+        assert_eq!(
+            eval(&cfg, "Bash: ls 'foo*.rs'").decision,
+            PolicyDecisionKind::Allow
+        );
+        let sym_res = eval(&cfg, "Bash: cat secret_link");
+        assert_eq!(sym_res.decision, PolicyDecisionKind::Escalate);
+        assert_eq!(sym_res.safety_override.as_deref(), Some("outside_repo"));
+
+        let env_cat = eval(&cfg, "Bash: cat .env");
+        assert_eq!(env_cat.decision, PolicyDecisionKind::Deny);
+        assert_eq!(env_cat.rule_name.as_deref(), Some("deny-env"));
+
+        let env_cp = eval(&cfg, "Bash: cp .env /tmp/out");
+        assert_eq!(env_cp.decision, PolicyDecisionKind::Deny);
+        assert_eq!(env_cp.rule_name.as_deref(), Some("deny-env"));
+
+        // #7: macOS `/etc/**` & `/tmp/**` match even when canonicalized through `/private`.
+        assert_eq!(
+            eval(&cfg, "Read: /etc/hosts").decision,
+            PolicyDecisionKind::Deny
+        );
+        assert_eq!(
+            eval(&cfg, "Read: /etc/hosts").rule_name.as_deref(),
+            Some("deny-etc")
+        );
+        assert_eq!(
+            eval(&cfg, "Read: /tmp/leak.txt").decision,
+            PolicyDecisionKind::Deny
+        );
+        assert_eq!(
+            eval(&cfg, "Read: /tmp/leak.txt").rule_name.as_deref(),
+            Some("deny-tmp")
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

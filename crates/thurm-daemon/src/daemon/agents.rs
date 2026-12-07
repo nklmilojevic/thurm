@@ -389,8 +389,11 @@ impl Daemon {
                 let before = st.info.agent.clone();
                 st.agent.apply_polled_transcript(generation, reader, false);
                 if let Some(new) = st.agent.refresh() {
-                    let events =
-                        d.agent_notifications(pane_ref.id, &st, before.as_ref(), new.as_ref());
+                    let events = if st.agent.is_policy_pending() {
+                        Vec::new()
+                    } else {
+                        d.agent_notifications(pane_ref.id, &st, before.as_ref(), new.as_ref())
+                    };
                     st.info.agent = new;
                     st.info.title = pane_title(&st, st.info.foreground.as_ref());
                     d.broadcast_pane_info(&mut st, false);
@@ -486,6 +489,9 @@ impl Daemon {
         after: Option<&AgentState>,
         after_notice: Option<NoticeState>,
     ) -> Vec<Outgoing> {
+        if st.agent.is_policy_pending() {
+            return Vec::new();
+        }
         let (n, ai_cfg) = {
             let c = self.config.read();
             (c.notifications.clone(), c.ai.clone())

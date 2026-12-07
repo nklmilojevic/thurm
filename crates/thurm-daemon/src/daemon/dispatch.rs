@@ -2,6 +2,15 @@
 
 use super::*;
 
+pub(super) fn is_protected_agent_policy_setting_key(key: &str) -> bool {
+    let trimmed = key.trim();
+    if trimmed == "agents" || trimmed == "agents.policy" || trimmed.starts_with("agents.policy.") {
+        return true;
+    }
+    let mut segs = trimmed.split('.').map(str::trim);
+    segs.next() == Some("agents") && segs.next().is_none_or(|s| s == "policy" || s.is_empty())
+}
+
 impl Daemon {
     pub(super) fn apply_input_meta(
         &self,
@@ -1987,7 +1996,7 @@ impl Daemon {
                 Ok(Response::Ok)
             }
             Request::SetSetting { key, value } => {
-                if (key == "agents.policy" || key.starts_with("agents.policy."))
+                if is_protected_agent_policy_setting_key(&key)
                     && (!client.is_verified_local_peer() || !client.is_local_cli())
                 {
                     return Err(

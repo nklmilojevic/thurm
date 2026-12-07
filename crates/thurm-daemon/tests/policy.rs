@@ -771,3 +771,112 @@ workspace = "prod"
 
     let _ = std::fs::remove_dir_all(&repo);
 }
+
+#[test]
+fn opencode_deny_loop_and_set_setting_agents_guard_work_end_to_end() {
+    let repo = std::env::temp_dir().join(format!("thurm-pol-e2e-oc-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&repo);
+    std::fs::create_dir_all(&repo).unwrap();
+    run_git(&repo, &["init", "-q"]);
+
+    let cfg = r#"
+[agents.policy]
+default = "ask"
+audit_enabled = true
+audit_max_entries = 20
+
+[[agents.policy.rules]]
+name = "allow-bash"
+action = "allow"
+tools = ["Bash"]
+
+[[agents.policy.rules]]
+name = "deny-rm"
+action = "deny"
+tools = ["Bash"]
+command_glob = "rm *"
+"#;
+
+    let env = Env::new("oc-deny-and-guard", cfg);
+    let _daemon = env.start();
+    let (client, _rx) = env.connect();
+    let pane = create_cat_pane(&client, &repo);
+
+    send_hook(&client, pane, "opencode", "session-start", None);
+
+    // Non-CLI client cannot bypass agents.policy protection via `SetSetting { key: "agents" }`.
+    let err = client
+        .request(Request::SetSetting {
+            key: "agents".into(),
+            value: "{}".into(),
+        })
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("thurm CLI"),
+        "expected thurm CLI rejection for SetSetting(agents), got: {err}"
+    );
+
+    // Malformed / non-string exec JSON and short-flag escape must escalate (never auto-allow).
+    for req in [
+        r#"Bash: {"cmd":["rm","-rf","/"]}"#,
+        "Bash: cat -f/etc/passwd",
+    ] {
+        send_hook(&client, pane, "opencode", "permission-prompt", Some(req));
+        let Response::PendingPromptV2(Some(pp)) = client
+            .request(Request::GetPendingPromptV2 { pane })
+            .unwrap()
+        else {
+            panic!("expected PendingPromptV2 for unsafe {req:?}");
+        };
+        assert!(pp.escalated, "expected escalated for {req:?}");
+        client
+            .request(Request::AnswerPermission {
+                pane,
+                prompt: pp.prompt,
+                allow: false,
+            })
+            .unwrap();
+        send_hook(&client, pane, "opencode", "tool-complete", None);
+    }
+
+    // OpenCode `permission-prompt` -> auto-deny -> `tool-complete` x3, 4th breaks loop -> Escalate.
+    // Note: use `rm_deny` rule via a second config? No, `allow-bash` comes first above unless `deny-rm` is first;
+    // Wait: `allow-bash` doesn't allow `rm -rf`, check_allow_safety blocks it to Escalate (`allow` skips on destructive)!
+    // Instead test a non-destructive deny rule? Look: `rm target/x` is non-recursive/non-force, wait: `allow-bash`
+    // is before `deny-rm`, so `rm target/x` would match `allow-bash`! Let's check rule ordering: `rm -rf` hits
+    // `allow-bash` safety override -> skips `allow-bash` -> matches `deny-rm` (`Deny`)!
+    for i in 0..3 {
+        send_hook(
+            &client,
+            pane,
+            "opencode",
+            "permission-prompt",
+            Some("Bash: rm -rf target/x"),
+        );
+        assert!(
+            matches!(
+                client.request(Request::GetPendingPromptV2 { pane }).unwrap(),
+                Response::PendingPromptV2(None)
+            ),
+            "OpenCode deny #{i} should auto-answer Esc"
+        );
+        send_hook(&client, pane, "opencode", "tool-complete", None);
+    }
+
+    send_hook(
+        &client,
+        pane,
+        "opencode",
+        "permission-prompt",
+        Some("Bash: rm -rf target/x"),
+    );
+    let Response::PendingPromptV2(Some(pp)) = client
+        .request(Request::GetPendingPromptV2 { pane })
+        .unwrap()
+    else {
+        panic!("OpenCode 4th consecutive deny must break loop and escalate");
+    };
+    assert!(pp.escalated);
+
+    let _ = std::fs::remove_dir_all(&repo);
+}
