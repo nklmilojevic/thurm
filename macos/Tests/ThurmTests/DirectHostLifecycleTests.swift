@@ -317,23 +317,145 @@ final class DirectHostLifecycleTests: XCTestCase {
         let savedSessionReady = manager.sessionReady
         let savedIsTerminating = manager.isTerminating
         let savedQuitTerminates = manager.config.quitTerminates
+        let savedTransport = manager.terminationTransport
         defer {
             manager.sessionReady = savedSessionReady
             manager.isTerminating = savedIsTerminating
             manager.config.quitTerminates = savedQuitTerminates
+            manager.terminationTransport = savedTransport
         }
 
-        manager.sessionReady = false
-        manager.config.quitTerminates = false
-        let start = CFAbsoluteTimeGetCurrent()
-        manager.prepareForTermination()
-        let elapsed = CFAbsoluteTimeGetCurrent() - start
-        XCTAssertTrue(manager.isTerminating)
-        XCTAssertLessThan(elapsed, 4.0)
+        @MainActor final class TerminationRecorder {
+            var clearedAgentHosts: [HostId] = []
+            var shutdownKillPanesCalls = 0
+            var stopRemotesCalls = 0
+            var clearRetainedCalls = 0
+            var disconnectAllAndWaitTimeouts: [UInt64] = []
+            var releaseSecureInputCalls = 0
+            var events: [String] = []
+        }
+        let recorder = TerminationRecorder()
+        manager.terminationTransport = TerminationTransport(
+            clearAgentStreamHost: { recorder.clearedAgentHosts.append($0) },
+            requestShutdownKillPanes: {
+                recorder.shutdownKillPanesCalls += 1
+                recorder.events.append("shutdownKillPanes")
+            },
+            stopRemotes: {
+                recorder.stopRemotesCalls += 1
+                recorder.events.append("stopRemotes")
+            },
+            clearRetained: {
+                recorder.clearRetainedCalls += 1
+                recorder.events.append("clearRetained")
+            },
+            disconnectAllAndWait: { timeoutMs in
+                recorder.disconnectAllAndWaitTimeouts.append(timeoutMs)
+                recorder.events.append("disconnectAllAndWait:\(timeoutMs)")
+            },
+            releaseSecureInput: {
+                recorder.releaseSecureInputCalls += 1
+                recorder.events.append("releaseSecureInput")
+            }
+        )
 
-        // Direct disconnectAllAndWait(timeoutMs: 3500) is also safe and bounded.
-        Core.shared.disconnectAllAndWait(timeoutMs: 3500)
-        XCTAssertTrue(Core.shared.connectedRemotes.isEmpty)
+        manager.sessionReady = false
+        manager.isTerminating = false
+        manager.config.quitTerminates = false
+        manager.prepareForTermination()
+
+        XCTAssertTrue(manager.isTerminating)
+        XCTAssertEqual(recorder.shutdownKillPanesCalls, 0)
+        XCTAssertEqual(recorder.stopRemotesCalls, 1)
+        XCTAssertEqual(recorder.clearRetainedCalls, 1)
+        XCTAssertEqual(recorder.disconnectAllAndWaitTimeouts, [3500])
+        XCTAssertEqual(recorder.releaseSecureInputCalls, 1)
+        XCTAssertEqual(
+            recorder.events,
+            ["stopRemotes", "clearRetained", "disconnectAllAndWait:3500", "releaseSecureInput"]
+        )
+
+        // Now verify Core.disconnectAllAndWait(timeoutMs:) directly against an isolated Core
+        // instance with both a fake direct client and a fake non-direct client.
+        final class CoreDisconnectRecorder: @unchecked Sendable {
+            let lock = NSLock()
+            var disconnectedPtrs: [UInt] = []
+            var disconnectAndWaitCalls: [(bits: UInt, timeoutMs: UInt64, offMainThread: Bool)] = []
+            var cleanedHosts: [(HostId, Bool)] = []
+        }
+        let coreRec = CoreDisconnectRecorder()
+        let directPtr = OpaquePointer(bitPattern: 0x1001)!
+        let daemonPtr = OpaquePointer(bitPattern: 0x1002)!
+        let directBits = UInt(bitPattern: UnsafeRawPointer(directPtr))
+        let daemonBits = UInt(bitPattern: UnsafeRawPointer(daemonPtr))
+
+        let core = Core(disconnectTransport: Core.DisconnectTransport(
+            isDirectHost: { ptr in
+                UInt(bitPattern: UnsafeRawPointer(ptr)) == directBits
+            },
+            disconnect: { ptr in
+                coreRec.lock.withLock {
+                    coreRec.disconnectedPtrs.append(UInt(bitPattern: UnsafeRawPointer(ptr)))
+                }
+            },
+            disconnectAndWait: { ptr, timeoutMs in
+                Thread.sleep(forTimeInterval: 0.06)
+                coreRec.lock.withLock {
+                    coreRec.disconnectAndWaitCalls.append((
+                        bits: UInt(bitPattern: UnsafeRawPointer(ptr)),
+                        timeoutMs: timeoutMs,
+                        offMainThread: !Thread.isMainThread
+                    ))
+                }
+            },
+            cleanupHost: { host, notify in
+                coreRec.lock.withLock {
+                    coreRec.cleanedHosts.append((host, notify))
+                }
+            }
+        ))
+
+        let directHost = "direct-term-\(UUID().uuidString)"
+        let daemonHost = "daemon-term-\(UUID().uuidString)"
+        core.installConnectedClientForTesting(directPtr, host: directHost)
+        core.installConnectedClientForTesting(daemonPtr, host: daemonHost)
+        XCTAssertEqual(Set(core.connectedRemotes), Set([directHost, daemonHost]))
+
+        let start = CFAbsoluteTimeGetCurrent()
+        core.disconnectAllAndWait(timeoutMs: 3500)
+        let elapsed = CFAbsoluteTimeGetCurrent() - start
+
+        XCTAssertTrue(core.connectedRemotes.isEmpty)
+        XCTAssertGreaterThanOrEqual(elapsed, 0.05, "disconnectAllAndWait must wait for direct teardown")
+        XCTAssertLessThan(elapsed, 2.0)
+
+        coreRec.lock.withLock {
+            XCTAssertEqual(coreRec.disconnectedPtrs, [daemonBits])
+            XCTAssertEqual(coreRec.disconnectAndWaitCalls.count, 1)
+            XCTAssertEqual(coreRec.disconnectAndWaitCalls.first?.bits, directBits)
+            XCTAssertEqual(coreRec.disconnectAndWaitCalls.first?.timeoutMs, 3500)
+            XCTAssertEqual(coreRec.disconnectAndWaitCalls.first?.offMainThread, true)
+            XCTAssertEqual(coreRec.cleanedHosts.count, 2)
+        }
+
+        // Verify bounded deadline when a direct host disconnect worker exceeds timeoutMs + 250ms.
+        let slowFinished = DispatchSemaphore(value: 0)
+        let slowCore = Core(disconnectTransport: Core.DisconnectTransport(
+            isDirectHost: { _ in true },
+            disconnect: { _ in },
+            disconnectAndWait: { _, _ in
+                Thread.sleep(forTimeInterval: 0.5)
+                slowFinished.signal()
+            },
+            cleanupHost: { _, _ in }
+        ))
+        slowCore.installConnectedClientForTesting(directPtr, host: directHost)
+        let slowStart = CFAbsoluteTimeGetCurrent()
+        slowCore.disconnectAllAndWait(timeoutMs: 50)
+        let slowElapsed = CFAbsoluteTimeGetCurrent() - slowStart
+        XCTAssertGreaterThanOrEqual(slowElapsed, 0.25)
+        XCTAssertLessThan(slowElapsed, 1.5, "disconnectAllAndWait must return at bounded deadline")
+        XCTAssertEqual(slowFinished.wait(timeout: .now() + 2.0), .success)
     }
 
     func testDirectHostValidationRejectsLeadingDashMoshServerQuotesAndBidiScalars() {

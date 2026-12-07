@@ -2404,6 +2404,14 @@ impl Inner {
     /// The app is gone, and with it the only holder of the mosh keys: end the host's shells,
     /// those still starting included (they end themselves once started, seeing `closed`).
     fn shutdown(&self) {
+        self.shutdown_with(CREATING_TIMEOUT, kill_with_timeout);
+    }
+
+    fn shutdown_with(
+        &self,
+        default_creating_timeout: Duration,
+        kill_fn: impl FnOnce(&Session, &[u32], Duration),
+    ) {
         {
             // Sequence setting `closed` with `session` so any reconnect finishing concurrently
             // either sees `closed == true` before storing or is taken and disconnected below.
@@ -2424,17 +2432,23 @@ impl Inner {
             gate.cancel();
         }
         self.session_ready.notify_all();
-        let deadline = self
-            .shutdown_deadline
-            .lock()
-            .unwrap_or_else(|| Instant::now() + CREATING_TIMEOUT);
+        let shutdown_deadline = *self.shutdown_deadline.lock();
+        let creating_deadline = shutdown_deadline.unwrap_or_else(|| {
+            Instant::now()
+                .checked_add(default_creating_timeout)
+                .unwrap_or_else(Instant::now)
+        });
         {
             let mut creating = self.creating.lock();
             while *creating > 0 {
-                if Instant::now() >= deadline {
+                if Instant::now() >= creating_deadline {
                     break;
                 }
-                if self.created.wait_until(&mut creating, deadline).timed_out() {
+                if self
+                    .created
+                    .wait_until(&mut creating, creating_deadline)
+                    .timed_out()
+                {
                     break;
                 }
             }
@@ -2454,13 +2468,17 @@ impl Inner {
                 .into_iter()
                 .filter_map(|(pid, origin_id)| (origin_id == session_id).then_some(pid))
                 .collect();
-            let kill_timeout = deadline
-                .saturating_duration_since(Instant::now())
-                .min(EXEC_TIMEOUT);
-            kill_with_timeout(&session, &matching, kill_timeout);
-            let disc_timeout = deadline
-                .saturating_duration_since(Instant::now())
-                .min(Duration::from_millis(250));
+            let kill_timeout = match shutdown_deadline {
+                Some(dl) => dl.saturating_duration_since(Instant::now()).min(EXEC_TIMEOUT),
+                None => EXEC_TIMEOUT,
+            };
+            kill_fn(&session, &matching, kill_timeout);
+            let disc_timeout = match shutdown_deadline {
+                Some(dl) => dl
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(250)),
+                None => Duration::from_millis(250),
+            };
             session.disconnect_timeout(disc_timeout);
         }
         *self.wg_tunnel.lock() = None;

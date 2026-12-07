@@ -40,6 +40,7 @@ final class SessionManager: NSObject, CoreDelegate {
     let undoCloseManager = UndoCloseManager()
     var suppressedCloseUntilSeq: [PaneKey: UInt64] = [:]
     var undoCloseTransport = UndoCloseTransport.live
+    var terminationTransport = TerminationTransport.live
     var inFlightUndoableCloses: [HostId: Int] = [:]
     var isUndoingClose = false
     var queuedUndoCloses: [(@MainActor @Sendable (Bool) -> Void)?] = []

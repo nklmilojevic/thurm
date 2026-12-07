@@ -1,6 +1,28 @@
 import AppKit
 import CThurm
 
+/// Injectable singleton/Core boundary for `SessionManager.prepareForTermination()` so tests
+/// can verify termination behavior without mutating shared global singletons.
+struct TerminationTransport: Sendable {
+    var clearAgentStreamHost: @MainActor @Sendable (HostId) -> Void
+    var requestShutdownKillPanes: @MainActor @Sendable () -> Void
+    var stopRemotes: @MainActor @Sendable () -> Void
+    var clearRetained: @MainActor @Sendable () -> Void
+    var disconnectAllAndWait: @MainActor @Sendable (UInt64) -> Void
+    var releaseSecureInput: @MainActor @Sendable () -> Void
+
+    static let live = TerminationTransport(
+        clearAgentStreamHost: { AgentStreamStore.shared.clearHost($0) },
+        requestShutdownKillPanes: {
+            Core.shared.request(object: ["Shutdown": ["kill_panes": true]], timeout: 3)
+        },
+        stopRemotes: { Remotes.shared.stop() },
+        clearRetained: { Core.shared.clearRetained() },
+        disconnectAllAndWait: { Core.shared.disconnectAllAndWait(timeoutMs: $0) },
+        releaseSecureInput: { SecureInput.shared.releaseAll() }
+    )
+}
+
 extension SessionManager {
     // MARK: - Startup
 
@@ -326,9 +348,9 @@ extension SessionManager {
         }
         clipboardSpool.cancel()
         for host in panes.keys.map(\.host) {
-            AgentStreamStore.shared.clearHost(host)
+            terminationTransport.clearAgentStreamHost(host)
         }
-        AgentStreamStore.shared.clearHost(localHost)
+        terminationTransport.clearAgentStreamHost(localHost)
         NSObject.cancelPreviousPerformRequests(withTarget: self)
         saveLayoutNow(force: true, blocking: true)
         isTerminating = true
@@ -340,7 +362,7 @@ extension SessionManager {
             quitTerminates: config.quitTerminates,
             isRelaunchingForUpdate: Updater.shared.isRelaunchingForUpdate
         ) {
-            Core.shared.request(object: ["Shutdown": ["kill_panes": true]], timeout: 3)
+            terminationTransport.requestShutdownKillPanes()
         }
         for t in liveTabs {
             t.content.detachAll()
@@ -349,10 +371,10 @@ extension SessionManager {
             ws.invalidateCachedTabs()
         }
         // Remote daemons keep their panes; direct hosts close cleanly within a bounded timeout.
-        Remotes.shared.stop()
-        Core.shared.clearRetained()
-        Core.shared.disconnectAllAndWait(timeoutMs: 3500)
-        SecureInput.shared.releaseAll()
+        terminationTransport.stopRemotes()
+        terminationTransport.clearRetained()
+        terminationTransport.disconnectAllAndWait(3500)
+        terminationTransport.releaseSecureInput()
     }
 
     // MARK: - Errors

@@ -2633,3 +2633,165 @@ fn shutdown_and_wait_bounds_creating_teardown() {
     *app._direct.inner.creating.lock() = 0;
     app._direct.inner.created.notify_all();
 }
+
+#[test]
+fn default_shutdown_keeps_full_kill_timeout_when_creating_times_out() {
+    let key = TestKey::new(73);
+    let server = ssh_server(&key);
+    let app = open(&server, key, Mode::Ssh);
+
+    // Put a live SSH session and a Mosh pane with a remote PID onto `inner`, and leave
+    // `shutdown_deadline` as `None` (the Drop / default shutdown() path).
+    let (ours, theirs) = UnixStream::pair().unwrap();
+    let mosh_rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mosh_session =
+        MoshSession::start(mosh_rt.handle(), udp.local_addr().unwrap(), [9u8; 16], (80, 24), |_| {})
+            .unwrap();
+    let inner = Arc::new(Inner {
+        target: direct_target(&server, Mode::Ssh),
+        auth: DirectAuth::from(AuthOptions {
+            device_key: Some(TestKey::new(73)),
+            ..Default::default()
+        }),
+        fd_backed: false,
+        wg_tunnel: Mutex::new(None),
+        wg_explicit: false,
+        session: Mutex::new(SessionSlot {
+            current: app._direct.inner.session.lock().current.clone(),
+            session_id: 1,
+            ip: None,
+            connecting: false,
+        }),
+        next_session_id: AtomicU64::new(2),
+        session_ready: Condvar::new(),
+        panes: Mutex::new(HashMap::from([(
+            1,
+            Arc::new(Mutex::new(Pane {
+                id: 1,
+                term: new_terminal(size(80, 24)),
+                backend: Backend::Mosh {
+                    session: mosh_session,
+                    pid: Some(4242),
+                    origin_session_id: 1,
+                    current: 0,
+                    snapshots: BTreeMap::new(),
+                    status: Status::Connected,
+                },
+                subscribed: false,
+                alive: true,
+                exit_code: None,
+                held_replies: Vec::new(),
+            })),
+        )])),
+        next_pane: AtomicU64::new(2),
+        closed: AtomicBool::new(false),
+        creating: Mutex::new(1),
+        created: Condvar::new(),
+        out: Mutex::new(theirs),
+        wake_dns: Mutex::new(WakeDnsState::new()),
+        idempotency: DirectIdempotencyCache::new(
+            DIRECT_IDEMPOTENCY_MAX_ENTRIES,
+            DIRECT_IDEMPOTENCY_TTL,
+        ),
+        has_server_thread: AtomicBool::new(false),
+        shutdown_deadline: Mutex::new(None),
+        shutdown_done: Mutex::new(false),
+        shutdown_cv: Condvar::new(),
+        mosh_rt: Mutex::new(Some(mosh_rt)),
+    });
+    let _keep = ours;
+
+    // Force the `creating` wait to time out against a short default creating timeout.
+    // Even after `creating` times out, remote kill must still receive full EXEC_TIMEOUT.
+    let mut observed: Option<(Vec<u32>, Duration)> = None;
+    inner.shutdown_with(Duration::from_millis(25), |_session, pids, timeout| {
+        observed = Some((pids.to_vec(), timeout));
+    });
+    let (pids, timeout) = observed.expect("kill_fn must be invoked even when creating timed out");
+    assert_eq!(pids, vec![4242]);
+    assert_eq!(
+        timeout, EXEC_TIMEOUT,
+        "default shutdown(None) must give remote kill full EXEC_TIMEOUT after creating wait"
+    );
+
+    // Conversely, when `shutdown_deadline` is Some(dl) and already expired waiting for `creating`,
+    // the shared deadline is honored and kill timeout is clamped to zero.
+    let (ours2, theirs2) = UnixStream::pair().unwrap();
+    let mosh_rt2 = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap();
+    let mosh_session2 =
+        MoshSession::start(mosh_rt2.handle(), udp.local_addr().unwrap(), [8u8; 16], (80, 24), |_| {})
+            .unwrap();
+    let inner2 = Arc::new(Inner {
+        target: direct_target(&server, Mode::Ssh),
+        auth: DirectAuth::from(AuthOptions {
+            device_key: Some(TestKey::new(73)),
+            ..Default::default()
+        }),
+        fd_backed: false,
+        wg_tunnel: Mutex::new(None),
+        wg_explicit: false,
+        session: Mutex::new(SessionSlot {
+            current: app._direct.inner.session.lock().current.clone(),
+            session_id: 1,
+            ip: None,
+            connecting: false,
+        }),
+        next_session_id: AtomicU64::new(2),
+        session_ready: Condvar::new(),
+        panes: Mutex::new(HashMap::from([(
+            1,
+            Arc::new(Mutex::new(Pane {
+                id: 1,
+                term: new_terminal(size(80, 24)),
+                backend: Backend::Mosh {
+                    session: mosh_session2,
+                    pid: Some(4343),
+                    origin_session_id: 1,
+                    current: 0,
+                    snapshots: BTreeMap::new(),
+                    status: Status::Connected,
+                },
+                subscribed: false,
+                alive: true,
+                exit_code: None,
+                held_replies: Vec::new(),
+            })),
+        )])),
+        next_pane: AtomicU64::new(2),
+        closed: AtomicBool::new(false),
+        creating: Mutex::new(1),
+        created: Condvar::new(),
+        out: Mutex::new(theirs2),
+        wake_dns: Mutex::new(WakeDnsState::new()),
+        idempotency: DirectIdempotencyCache::new(
+            DIRECT_IDEMPOTENCY_MAX_ENTRIES,
+            DIRECT_IDEMPOTENCY_TTL,
+        ),
+        has_server_thread: AtomicBool::new(false),
+        shutdown_deadline: Mutex::new(Some(Instant::now() + Duration::from_millis(20))),
+        shutdown_done: Mutex::new(false),
+        shutdown_cv: Condvar::new(),
+        mosh_rt: Mutex::new(Some(mosh_rt2)),
+    });
+    let _keep2 = ours2;
+    let mut observed2: Option<(Vec<u32>, Duration)> = None;
+    inner2.shutdown_with(CREATING_TIMEOUT, |_session, pids, timeout| {
+        observed2 = Some((pids.to_vec(), timeout));
+    });
+    let (pids2, timeout2) = observed2.expect("kill_fn must be invoked");
+    assert_eq!(pids2, vec![4343]);
+    assert_eq!(
+        timeout2,
+        Duration::ZERO,
+        "shutdown_and_wait with expired shared deadline must clamp kill_timeout to zero"
+    );
+}

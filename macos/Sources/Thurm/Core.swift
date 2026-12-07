@@ -584,6 +584,31 @@ final class ActivePrewarmWaiters: Sendable {
 /// per daemon (this Mac's, and each connected remote host's through its tunnel).
 @MainActor
 final class Core {
+    struct DisconnectTransport: Sendable {
+        var isDirectHost: @Sendable (OpaquePointer) -> Bool
+        var disconnect: @Sendable (OpaquePointer) -> Void
+        var disconnectAndWait: @Sendable (OpaquePointer, UInt64) -> Void
+        var cleanupHost: @MainActor @Sendable (HostId, Bool) -> Void
+
+        static let live = DisconnectTransport(
+            isDirectHost: { thurm_is_direct_host($0) },
+            disconnect: { thurm_disconnect($0) },
+            disconnectAndWait: { thurm_disconnect_and_wait($0, $1) },
+            cleanupHost: { host, notifyDisconnected in
+                AgentMediaLoader.shared.cancelHost(host)
+                AgentPromptQueue.shared.handleDisconnect(host: host)
+                SessionManager.shared.cancelPrewarmScheduling(for: host)
+                if notifyDisconnected {
+                    if host == localHost {
+                        NotificationCenter.default.post(name: Core.localDaemonConnectionDidChangeNotification, object: nil)
+                    } else {
+                        Extensions.shared.remoteHostDisconnected(host)
+                    }
+                }
+            }
+        )
+    }
+
     nonisolated static let shared = Core()
     nonisolated static let localDaemonConnectionDidChangeNotification = Notification.Name("ThurmLocalDaemonConnectionDidChange")
 
@@ -603,8 +628,15 @@ final class Core {
     private nonisolated let eventSeqLock = NSLock()
     private nonisolated(unsafe) var eventSeqByHost: [HostId: UInt64] = [:]
     private(set) var dispatchingEventSequence: UInt64 = 0
+    private let disconnectTransport: DisconnectTransport
 
-    nonisolated private init() {}
+    nonisolated init(disconnectTransport: DisconnectTransport = .live) {
+        self.disconnectTransport = disconnectTransport
+    }
+
+    func installConnectedClientForTesting(_ client: OpaquePointer, host: HostId) {
+        clients[host] = client
+    }
 
     /// The live connection to this Mac's daemon, nil while disconnected.
     var client: OpaquePointer? { clients[localHost] }
@@ -989,27 +1021,24 @@ final class Core {
     func disconnectAllAndWait(timeoutMs: UInt64 = 3500) {
         let clampedMs = min(timeoutMs, 5000)
         var directClientBits: [UInt] = []
+        let transport = disconnectTransport
         for host in Set(clients.keys).union(connecting.keys) {
             dirtyTracker.removeAll(host: host)
-            AgentMediaLoader.shared.cancelHost(host)
-            AgentPromptQueue.shared.handleDisconnect(host: host)
             let wasConnecting = connecting.removeValue(forKey: host) != nil
             let c = clients.removeValue(forKey: host)
             if wasConnecting || c != nil {
                 epochs[host] = (epochs[host] ?? 0) + 1
             }
-            SessionManager.shared.cancelPrewarmScheduling(for: host)
-            guard let c else { continue }
-            if thurm_is_direct_host(c) {
+            guard let c else {
+                transport.cleanupHost(host, false)
+                continue
+            }
+            if transport.isDirectHost(c) {
                 directClientBits.append(UInt(bitPattern: UnsafeRawPointer(c)))
             } else {
-                thurm_disconnect(c)
+                transport.disconnect(c)
             }
-            if host == localHost {
-                NotificationCenter.default.post(name: Self.localDaemonConnectionDidChangeNotification, object: nil)
-            } else {
-                Extensions.shared.remoteHostDisconnected(host)
-            }
+            transport.cleanupHost(host, true)
         }
         guard !directClientBits.isEmpty else { return }
         let group = DispatchGroup()
@@ -1019,7 +1048,7 @@ final class Core {
             queue.async {
                 defer { group.leave() }
                 if let ptr = OpaquePointer(bitPattern: bits) {
-                    thurm_disconnect_and_wait(ptr, clampedMs)
+                    transport.disconnectAndWait(ptr, clampedMs)
                 }
             }
         }

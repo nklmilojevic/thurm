@@ -68,13 +68,13 @@ pub fn parse_direct_address(raw: &str) -> Result<ParsedDirectAddress, AddError> 
         )));
     }
 
-    let (has_scheme, authority) = if let Some((scheme, rest)) = a.split_once("://") {
+    let authority = if let Some((scheme, rest)) = a.split_once("://") {
         if !scheme.eq_ignore_ascii_case("ssh") {
             return Err(AddError::Other(format!(
                 "{a}: unsupported scheme {scheme:?}; use ssh:// or omit the scheme"
             )));
         }
-        let authority = match rest.find('/') {
+        match rest.find('/') {
             Some(i) => {
                 let path = &rest[i..];
                 if path != "/" {
@@ -85,15 +85,14 @@ pub fn parse_direct_address(raw: &str) -> Result<ParsedDirectAddress, AddError> 
                 &rest[..i]
             }
             None => rest,
-        };
-        (true, authority)
+        }
     } else {
         if a.contains('/') {
             return Err(AddError::Other(format!(
                 "direct host address {a:?} must not contain '/'"
             )));
         }
-        (false, a)
+        a
     };
 
     if authority.is_empty() {
@@ -168,7 +167,6 @@ pub fn parse_direct_address(raw: &str) -> Result<ParsedDirectAddress, AddError> 
             "direct host address {a:?} has invalid host {host:?}"
         )));
     }
-    let _ = has_scheme;
     Ok(ParsedDirectAddress {
         raw: a.to_owned(),
         user,

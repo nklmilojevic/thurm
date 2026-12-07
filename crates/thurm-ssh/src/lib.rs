@@ -899,6 +899,14 @@ enum ConnectTransport {
     },
 }
 
+struct HandshakeContext<'a> {
+    timeout: Duration,
+    cancel: Option<&'a CancelToken>,
+    rejection: &'a std::sync::Mutex<Option<HostKeyRejection>>,
+    pinned_any: bool,
+    evict_wg_pool_on_handshake_failure: bool,
+}
+
 /// A connected, authenticated ssh session. Blocking API; the session runs on its own runtime.
 pub struct Session {
     rt: Option<tokio::runtime::Runtime>,
@@ -1265,10 +1273,7 @@ impl Session {
         transport: ConnectTransport,
         config: Arc<client::Config>,
         handler: H,
-        timeout: Duration,
-        cancel_ref: Option<&CancelToken>,
-        rejection: &std::sync::Mutex<Option<HostKeyRejection>>,
-        pinned_any: bool,
+        ctx: HandshakeContext<'_>,
     ) -> Result<
         (
             Handle<H>,
@@ -1277,6 +1282,13 @@ impl Session {
         ),
         SessionError,
     > {
+        let HandshakeContext {
+            timeout,
+            cancel: cancel_ref,
+            rejection,
+            pinned_any,
+            evict_wg_pool_on_handshake_failure,
+        } = ctx;
         match transport {
             ConnectTransport::Tcp(addr) => {
                 let h = Self::await_handshake(
@@ -1407,7 +1419,9 @@ impl Session {
                 {
                     Ok(h) => h,
                     Err(e) => {
-                        if matches!(e, SessionError::Ssh(SshError::Transient(_))) {
+                        if evict_wg_pool_on_handshake_failure
+                            && matches!(e, SessionError::Ssh(SshError::Transient(_)))
+                        {
                             thurm_remote::wireguard::WgPool::shared()
                                 .invalidate_if_same(&pool_key, &keepalive);
                         }
@@ -1478,10 +1492,13 @@ impl Session {
                 transport,
                 config,
                 handler,
-                timeout,
-                cancel,
-                &rejection,
-                false,
+                HandshakeContext {
+                    timeout,
+                    cancel,
+                    rejection: &rejection,
+                    pinned_any: false,
+                    evict_wg_pool_on_handshake_failure: false,
+                },
             )
             .await
             {
@@ -1623,10 +1640,13 @@ impl Session {
                 transport,
                 config,
                 handler,
-                timeout,
-                cancel_ref,
-                &rejection,
-                pinned_any,
+                HandshakeContext {
+                    timeout,
+                    cancel: cancel_ref,
+                    rejection: &rejection,
+                    pinned_any,
+                    evict_wg_pool_on_handshake_failure: true,
+                },
             )
             .await?;
             if let Err(e) = Self::authenticate_session(

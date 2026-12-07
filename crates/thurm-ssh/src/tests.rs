@@ -2572,3 +2572,113 @@ fn probe_host_key_captures_key_without_authenticating() {
     assert_eq!(probe.algorithm, "ssh-ed25519");
     assert_eq!(probe.fingerprint, expected_fp);
 }
+
+#[test]
+fn probe_host_key_over_pooled_wg_spec_leaves_pool_entry_intact() {
+    use thurm_remote::wireguard::{WgPool, WireGuardSpec};
+    use thurm_wg::{SecretKey, WgConfig, WgEndpoint, WgPeerConfig, WgTunnel};
+
+    let key = testing::TestKey::new(78);
+    let server = testing::serve(&key);
+    let server_port = server.port;
+
+    let key_a_b64 = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+    let key_a = SecretKey::from_base64(key_a_b64).unwrap();
+    let pub_a = key_a.public_key();
+    let key_b = SecretKey::from_base64("AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=").unwrap();
+    let pub_b = key_b.public_key();
+
+    let cfg_b = WgConfig {
+        private_key: key_b,
+        addresses: vec!["10.66.66.1/24".parse().unwrap()],
+        mtu: 1280,
+        dns: vec![],
+        peer: WgPeerConfig {
+            public_key: pub_a,
+            preshared_key: None,
+            endpoint: WgEndpoint::Ip("127.0.0.1:1".parse().unwrap()),
+            allowed_ips: vec!["10.66.66.2/32".parse().unwrap()],
+            persistent_keepalive: None,
+        },
+    };
+    let peer_b = Arc::new(WgTunnel::connect(cfg_b).unwrap());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let peer_b_srv = Arc::clone(&peer_b);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let bridge_thread = std::thread::spawn(move || {
+        let mut ready_tx = Some(ready_tx);
+        let mut proxies = Vec::new();
+        while !stop_srv.load(Ordering::Acquire) {
+            let Ok(listener) = peer_b_srv.bind_listener(2223) else {
+                break;
+            };
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(());
+            }
+            let wg_stream = match listener.accept(Duration::from_secs(5)) {
+                Ok(s) => s,
+                Err(_) => continue,
+            };
+            let tcp = std::net::TcpStream::connect(("127.0.0.1", server_port)).unwrap();
+            proxies.push(std::thread::spawn(move || {
+                let (mut wg_r, mut wg_w) = wg_stream.into_split();
+                let mut tcp_r = tcp.try_clone().unwrap();
+                let mut tcp_w = tcp;
+                let up = std::thread::spawn(move || {
+                    let _ = std::io::copy(&mut wg_r, &mut tcp_w);
+                    let _ = tcp_w.shutdown(std::net::Shutdown::Both);
+                });
+                let _ = std::io::copy(&mut tcp_r, &mut wg_w);
+                let _ = wg_w.shutdown();
+                let _ = up.join();
+            }));
+        }
+        for p in proxies {
+            let _ = p.join();
+        }
+    });
+    ready_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("bridge listener ready");
+
+    let spec = WireGuardSpec {
+        profile: Some(format!("probe-wg-pool-test-{}", std::process::id())),
+        endpoint: Some(peer_b.local_udp_addr().to_string()),
+        server_public_key: Some(pub_b.to_base64()),
+        private_key: Some(key_a_b64.into()),
+        address: Some("10.66.66.2/24".into()),
+        allowed_ips: Some(vec!["10.66.66.1/32".into()]),
+        ..Default::default()
+    };
+    let cfg_a = spec.resolve().unwrap();
+    let pool_key = spec.pool_key(&cfg_a);
+    let pooled_before = WgPool::shared().get_or_connect(&pool_key, cfg_a.clone()).unwrap();
+
+    let mut wg_target = testing::target(&server);
+    let expected_fp = wg_target.host_keys[0].clone();
+    wg_target.host = "10.66.66.1".into();
+    wg_target.port = 2223;
+    wg_target.host_keys.clear();
+    wg_target.wireguard = Some(spec);
+
+    let probe = Session::probe_host_key(&wg_target, Duration::from_secs(5), None)
+        .expect("host-key probe over pooled WireGuard must succeed");
+    assert_eq!(probe.algorithm, "ssh-ed25519");
+    assert_eq!(probe.fingerprint, expected_fp);
+
+    let pooled_after = WgPool::shared().get_or_connect(&pool_key, cfg_a).unwrap();
+    assert!(
+        Arc::ptr_eq(&pooled_before, &pooled_after),
+        "ProbeHandler returning Ok(false) must not evict the pooled WireGuard tunnel"
+    );
+
+    drop(pooled_before);
+    drop(pooled_after);
+    WgPool::shared().invalidate(&pool_key);
+    stop.store(true, Ordering::Release);
+    peer_b.shutdown();
+    drop(peer_b);
+    let _ = bridge_thread.join();
+}
