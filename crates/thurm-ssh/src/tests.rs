@@ -2397,6 +2397,168 @@ fn agent_auth_filters_rsa_validates_socket_permissions_and_supports_launchd_styl
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(all(unix, not(target_os = "ios")))]
+#[test]
+fn agent_filters_rsa_ed25519_only_and_rejects_0o777_parent_dir() {
+    use std::io::Read as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use russh::keys::ssh_key::private::{Ed25519Keypair, KeypairData};
+
+    let dir = temp_dir("agent-rsa-ed");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut rsa_blob = Vec::new();
+    put_string(&mut rsa_blob, b"ssh-rsa");
+    put_mpint(&mut rsa_blob, &[0x01, 0x00, 0x01]);
+    let mut rsa_mod = vec![0x81u8; 256];
+    rsa_mod[255] = 0x01;
+    put_mpint(&mut rsa_blob, &rsa_mod);
+
+    let ed_pk = PrivateKey::new(
+        KeypairData::Ed25519(Ed25519Keypair::from_seed(&[29u8; 32])),
+        "ed25519-agent",
+    )
+    .unwrap();
+    let ed_blob = ed_pk.public_key().to_bytes().unwrap();
+
+    let server = serve_with(
+        &TestKey::new(98),
+        Options {
+            allowed_public_keys: vec![ed_pk.public_key().clone()],
+            ..Default::default()
+        },
+    );
+    let target = target(&server);
+
+    let priv_dir = dir.join("launchd_priv");
+    std::fs::create_dir_all(&priv_dir).unwrap();
+    std::fs::set_permissions(&priv_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let launchd_sock = priv_dir.join("agent.sock");
+
+    let sign_calls = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+    let sign_calls_srv = Arc::clone(&sign_calls);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let listener = UnixListener::bind(&launchd_sock).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    std::fs::set_permissions(&launchd_sock, std::fs::Permissions::from_mode(0o666)).unwrap();
+
+    let rsa_blob_srv = rsa_blob.clone();
+    let ed_blob_srv = ed_blob.clone();
+    let ed_pk_srv = ed_pk.clone();
+    let handle = std::thread::spawn(move || {
+        while !stop_srv.load(Ordering::Acquire) {
+            let mut stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            loop {
+                let mut len_buf = [0u8; 4];
+                if stream.read_exact(&mut len_buf).is_err() {
+                    break;
+                }
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut req = vec![0u8; len];
+                if stream.read_exact(&mut req).is_err() || req.is_empty() {
+                    break;
+                }
+                let mut reply = Vec::new();
+                match req[0] {
+                    11 => {
+                        reply.push(12);
+                        reply.extend_from_slice(&2u32.to_be_bytes());
+                        put_string(&mut reply, &rsa_blob_srv);
+                        put_string(&mut reply, b"rsa-ignored");
+                        put_string(&mut reply, &ed_blob_srv);
+                        put_string(&mut reply, b"ed-accepted");
+                    }
+                    13 => {
+                        let mut pos = 1usize;
+                        let n = u32::from_be_bytes(req[pos..pos + 4].try_into().unwrap()) as usize;
+                        pos += 4;
+                        let key_blob = req[pos..pos + n].to_vec();
+                        pos += n;
+                        let dn = u32::from_be_bytes(req[pos..pos + 4].try_into().unwrap()) as usize;
+                        pos += 4;
+                        let data = req[pos..pos + dn].to_vec();
+                        sign_calls_srv.lock().unwrap().push(key_blob.clone());
+                        if key_blob == ed_blob_srv {
+                            let sig: russh::keys::ssh_key::Signature =
+                                <_ as russh::keys::signature::Signer<_>>::sign(&ed_pk_srv, &data);
+                            let mut sig_blob = Vec::new();
+                            put_string(&mut sig_blob, b"ssh-ed25519");
+                            put_string(&mut sig_blob, sig.as_bytes());
+                            reply.push(14);
+                            put_string(&mut reply, &sig_blob);
+                        } else {
+                            reply.push(5);
+                        }
+                    }
+                    _ => reply.push(5),
+                }
+                let mut frame = (reply.len() as u32).to_be_bytes().to_vec();
+                frame.extend_from_slice(&reply);
+                if stream.write_all(&frame).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+
+    // 1. launchd-style 0o666 inside 0o700 user-owned directory succeeds and sends ONLY Ed25519.
+    let session = Session::connect_direct_with(
+        &target,
+        DirectAuth {
+            agent_socket: Some(launchd_sock),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        true,
+    )
+    .expect("Ed25519 agent identity inside 0o700 launchd dir must succeed");
+    assert_eq!(
+        session
+            .run("printf ed-agent-ok", &[], None, Duration::from_secs(5))
+            .unwrap(),
+        "ed-agent-ok"
+    );
+    drop(session);
+
+    let recorded = sign_calls.lock().unwrap().clone();
+    assert_eq!(recorded, vec![ed_blob], "RSA identity must never be signed");
+
+    // 2. 0o666 socket inside world-writable 0o777 directory fails closed with UnsafeAgentSocket.
+    let world_dir = dir.join("world_open");
+    std::fs::create_dir_all(&world_dir).unwrap();
+    std::fs::set_permissions(&world_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let world_sock = world_dir.join("agent.sock");
+    let _world_listener = UnixListener::bind(&world_sock).unwrap();
+    std::fs::set_permissions(&world_sock, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let err = Session::connect_direct_with(
+        &target,
+        DirectAuth {
+            agent_socket: Some(world_sock),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        true,
+    )
+    .err()
+    .expect("0o666 socket in 0o777 dir must fail closed");
+    assert!(matches!(err, SessionError::UnsafeAgentSocket(_)), "{err:?}");
+
+    stop.store(true, Ordering::Release);
+    let _ = handle.join();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn probe_host_key_captures_key_without_authenticating() {
     let key = TestKey::new(44);
