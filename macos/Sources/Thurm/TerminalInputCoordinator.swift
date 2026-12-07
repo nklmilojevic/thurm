@@ -247,6 +247,7 @@ extension TerminalView {
     }
 
     func enterCopyModeSession() {
+        forwardedCopyKeyCodes.removeAll()
         guard !isDetached, !isOffline else { return }
         if completion.isVisible {
             closeCompletion()
@@ -428,21 +429,17 @@ extension TerminalView {
 
     // MARK: Keyboard
 
-    override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        guard event.type == .keyDown, window?.firstResponder === self else { return false }
-        let flags = event.modifierFlags
-        // Command shortcuts belong to the menu.
-        if flags.contains(.command) { return false }
-        // Control combinations (Ctrl+Tab, Ctrl+Return, ...) would otherwise be eaten by AppKit.
-        if flags.contains(.control) {
-            keyDown(with: event)
-            return true
-        }
-        return false
+    private func shouldForwardPerformableCopy(_ event: NSEvent) -> Bool {
+        guard !isOffline, !isDetached, !isInCopyMode, !hasNativeSelection(),
+              (snapshotModes & TermMode.kittyKeyboardProtocol) != 0 else { return false }
+        return MainMenu.matchesAction(
+            #selector(copy(_:)),
+            event: event,
+            in: mainMenuForTesting?() ?? NSApp.mainMenu
+        )
     }
 
-    override func keyDown(with event: NSEvent) {
-        if isOffline { return }
+    private func prepareForKeyDown() {
         SessionManager.shared.paneDidReceiveUserInteraction(pane)
         if window?.firstResponder === self {
             reportFocus()
@@ -457,6 +454,42 @@ extension TerminalView {
         resetBlink()
         flushPendingFallbackTab()
         completionQuery &+= 1
+    }
+
+    private func forwardPerformableCopy(_ event: NSEvent) {
+        if isOffline { return }
+        prepareForKeyDown()
+        let action = event.isARepeat ? KeyActionCode.repeating : KeyActionCode.press
+        if !event.isARepeat {
+            forwardedCopyKeyCodes.insert(event.keyCode)
+        }
+        sendKey(event, action: action, text: nil, optionIsAlt: false)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        guard event.type == .keyDown, window?.firstResponder === self else { return false }
+        let flags = event.modifierFlags
+        // Command shortcuts belong to the menu, except Copy when no native selection exists:
+        // AppKit consumes disabled menu key equivalents instead of passing them to keyDown,
+        // so forward here so Kitty-protocol TUIs (e.g. Codex) receive Super+c.
+        if flags.contains(.command) {
+            if shouldForwardPerformableCopy(event) {
+                forwardPerformableCopy(event)
+                return true
+            }
+            return false
+        }
+        // Control combinations (Ctrl+Tab, Ctrl+Return, ...) would otherwise be eaten by AppKit.
+        if flags.contains(.control) {
+            keyDown(with: event)
+            return true
+        }
+        return false
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if isOffline { return }
+        prepareForKeyDown()
         let flags = event.modifierFlags
         let action = event.isARepeat ? KeyActionCode.repeating : KeyActionCode.press
 
@@ -467,6 +500,9 @@ extension TerminalView {
             }
             // Not a menu shortcut: a few fallbacks, otherwise forward with the Super modifier.
             if handleCommandFallback(event) { return }
+            if !event.isARepeat {
+                forwardedCopyKeyCodes.insert(event.keyCode)
+            }
             sendKey(event, action: action, text: nil, optionIsAlt: false)
             return
         }
@@ -525,18 +561,22 @@ extension TerminalView {
     }
 
     override func keyUp(with event: NSEvent) {
+        let wasForwardedCopy = forwardedCopyKeyCodes.remove(event.keyCode) != nil
         if isOffline || isInCopyMode { return }
         guard Self.shouldForwardKeyRelease(
             modes: snapshotModes,
-            hasCommand: event.modifierFlags.contains(.command),
+            hasCommand: event.modifierFlags.contains(.command) && !wasForwardedCopy,
             hasMarkedText: hasMarkedText()
         ) else { return }
-        let optionIsAlt = KeyMapping.optionActsAsAlt(event, setting: config.optionAsAlt)
+        let optionIsAlt = wasForwardedCopy ? false : KeyMapping.optionActsAsAlt(event, setting: config.optionAsAlt)
         sendKey(event, action: KeyActionCode.release, text: nil, optionIsAlt: optionIsAlt)
     }
 
     override func flagsChanged(with event: NSEvent) {
         updateHover(modifiers: event.modifierFlags)
+        if !event.modifierFlags.contains(.command) {
+            forwardedCopyKeyCodes.removeAll()
+        }
         if isOffline || isInCopyMode { return }
         let flags = event.modifierFlags
         let optionIsAlt = config.optionAsAlt != .none

@@ -416,10 +416,26 @@ enum MainMenu {
         return true
     }
 
+    static func matchesAction(
+        _ action: Selector,
+        event: NSEvent,
+        in menu: NSMenu? = NSApp.mainMenu
+    ) -> Bool {
+        guard event.type == .keyDown,
+              let chars = event.charactersIgnoringModifiers,
+              !chars.isEmpty
+        else { return false }
+        let mods = event.modifierFlags.intersection([.command, .shift, .option, .control])
+        if event.modifierFlags.contains(.function), fallbackNamedKeys[event.keyCode] == nil {
+            return false
+        }
+        return keyedItem(chars, mods, in: menu)?.action == action
+    }
+
     /// The first item under `menu` with this key equivalent, hidden copies included.
     static func keyedItem(_ key: String, _ mods: NSEvent.ModifierFlags, in menu: NSMenu?) -> NSMenuItem? {
         guard let menu else { return nil }
-        let wanted = chord(key, mods)
+        let wanted = explicitChord(key, mods)
         for item in menu.items {
             if item.isHidden && !item.allowsKeyEquivalentWhenHidden { continue }
             if let sub = item.submenu {
@@ -432,6 +448,11 @@ enum MainMenu {
             }
         }
         return nil
+    }
+
+    private static func explicitChord(_ key: String, _ mods: NSEvent.ModifierFlags) -> String {
+        let m = mods.intersection([.command, .shift, .option, .control])
+        return "\(m.rawValue)+\(key.lowercased())"
     }
 
     /// A key equivalent in one spelling: an uppercase letter is the lowercase one with Shift.

@@ -5308,6 +5308,16 @@ pub unsafe extern "C" fn thurm_key(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_has_selection(client: *mut thurm_client, pane: u64) -> bool {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return false;
+    };
+    c.shared
+        .local_entry(pane)
+        .is_some_and(|e| (e.key_state.load(Ordering::Acquire) & key_mode::HAS_SELECTION) != 0)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_mouse(
     client: *mut thurm_client,
     pane: u64,
@@ -11117,9 +11127,12 @@ mod tests {
             entry.key_state.load(Ordering::Acquire) & key_mode::HAS_SELECTION,
             0
         );
+        assert!(!unsafe { thurm_has_selection(std::ptr::null_mut(), 1) });
+        assert!(!unsafe { thurm_has_selection(client, 999) });
+        assert!(!unsafe { thurm_has_selection(client, 1) });
 
-        // Hold `entry.pane` lock across both `thurm_input` and `thurm_paste`: must not deadlock.
         let held = entry.pane.lock();
+        assert!(!unsafe { thurm_has_selection(client, 1) });
         unsafe { thurm_input(client, 1, b"abc".as_ptr(), 3) };
         unsafe { thurm_paste(client, 1, c"def".as_ptr()) };
 
@@ -11133,7 +11146,6 @@ mod tests {
         }
         drop(held);
 
-        // Once a selection exists (`HAS_SELECTION != 0`), `thurm_input` must clear it and fire on_frame.
         let _ = c.local_request(Request::Selection {
             pane: 1,
             op: SelectionOp::SelectAll,
@@ -11142,6 +11154,10 @@ mod tests {
             entry.key_state.load(Ordering::Acquire) & key_mode::HAS_SELECTION,
             0
         );
+        {
+            let _held = entry.pane.lock();
+            assert!(unsafe { thurm_has_selection(client, 1) });
+        }
         frames.lock().clear();
 
         unsafe { thurm_input(client, 1, b"x".as_ptr(), 1) };
@@ -11153,6 +11169,7 @@ mod tests {
             entry.key_state.load(Ordering::Acquire) & key_mode::HAS_SELECTION,
             0
         );
+        assert!(!unsafe { thurm_has_selection(client, 1) });
         assert_eq!(*frames.lock(), vec![1]);
 
         unsafe { thurm_disconnect(client) };

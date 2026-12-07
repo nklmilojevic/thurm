@@ -1411,6 +1411,11 @@ final class Core {
         }
     }
 
+    func hasSelection(_ pane: PaneKey) -> Bool {
+        guard let c = clients[pane.host] else { return false }
+        return thurm_has_selection(c, pane.id)
+    }
+
     func mouse(_ pane: PaneKey, kind: UInt8, button: UInt8, mods: UInt8, clicks: Int,
                col: Int, row: Int, rightHalf: Bool, x: Int, y: Int) {
         guard let c = clients[pane.host] else { return }

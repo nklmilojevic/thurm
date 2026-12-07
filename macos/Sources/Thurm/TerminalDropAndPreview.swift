@@ -107,6 +107,11 @@ struct NeovimFileOpenTarget: Equatable, Sendable {
 extension TerminalView {
     // MARK: Edit actions
 
+    func hasNativeSelection() -> Bool {
+        if let override = hasSelectionForTesting { return override() }
+        return !isDetached && Core.shared.hasSelection(pane)
+    }
+
     /// The selected text, or nil without a selection.
     func selectedText() -> String? {
         // Local panes answer from the app's own copy; a remote host gets a moment, not forever.
@@ -1541,6 +1546,8 @@ extension TerminalView: NSMenuItemValidation {
             }
         }
         switch menuItem.action {
+        case #selector(copy(_:)):
+            return hasNativeSelection()
         case #selector(jumpPreviousCommandBlock(_:)),
              #selector(jumpNextCommandBlock(_:)):
             return !isDetached && !isOffline && (snapshotModes & TermMode.altScreen) == 0 && !commandBlocks.isEmpty

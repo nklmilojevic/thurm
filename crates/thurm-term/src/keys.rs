@@ -385,6 +385,7 @@ fn encode_with_key_encoder(
     let had_text = !ev.text.is_empty() && !ev.text.chars().all(char::is_control);
     let kitty_active = flags != 0 && flags & KITTY_REPORT_ALL == 0;
     let text = match ev.key {
+        Key::Char(_) if !had_text && ev.mods & mods::SUPER != 0 => String::new(),
         Key::Char(c) if !had_text => {
             if ev.mods & mods::SHIFT != 0 && ev.mods & mods::CTRL == 0 {
                 ev.shifted.unwrap_or(c).to_string()

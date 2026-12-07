@@ -421,3 +421,150 @@ test("Input gates key/text/paste when readOnly is true while preserving Find, Co
     else (globalThis as { window?: unknown }).window = prevWin;
   }
 });
+
+test("Input forwards Cmd+C with SUPER when no terminal or DOM selection is active on macOS", () => {
+  const area = makeTarget();
+  const doc = makeTarget();
+  const win = makeTarget();
+
+  const prevDoc = (globalThis as { document?: unknown }).document;
+  const prevWin = (globalThis as { window?: unknown }).window;
+  let domSelection = "";
+  (globalThis as { document?: unknown }).document = {
+    getElementById: () => area,
+    addEventListener: doc.addEventListener,
+  };
+  (globalThis as { window?: unknown }).window = {
+    addEventListener: win.addEventListener,
+    getSelection: () => ({ toString: () => domSelection }),
+  };
+
+  try {
+    let selectionText = "";
+    let keyReturn = true;
+    let readOnly = false;
+    let activity = 0;
+    const keys: Array<{ method: string; pane: number; code: string; key: string; mods: number; action: number }> = [];
+    const client = {
+      selection_text: () => selectionText,
+      key_if_encoded: (pane: number, code: string, key: string, mods: number, action: number) => {
+        keys.push({ method: "key_if_encoded", pane, code, key, mods, action });
+        return keyReturn;
+      },
+      key: (pane: number, code: string, key: string, mods: number, action: number) => {
+        keys.push({ method: "key", pane, code, key, mods, action });
+        return keyReturn;
+      },
+    };
+    const conn = {
+      client,
+      with: <T>(f: (c: typeof client) => T) => f(client),
+    } as unknown as Conn;
+
+    const view = { canvas: makeTarget() } as unknown as PaneView;
+    new Input(conn, {
+      target: () => ({ pane: 7, view }),
+      onActivity: () => {
+        activity += 1;
+      },
+      preedit: () => {},
+      readOnly: () => readOnly,
+      isMac: true,
+    });
+
+    const fireCmdC = () => {
+      let prevented = false;
+      area.emit("keydown", {
+        code: "KeyC",
+        key: "c",
+        keyCode: 67,
+        repeat: false,
+        ctrlKey: false,
+        altKey: false,
+        metaKey: true,
+        shiftKey: false,
+        isComposing: false,
+        preventDefault: () => {
+          prevented = true;
+        },
+      });
+      return prevented;
+    };
+
+    expect(fireCmdC()).toBe(true);
+    expect(keys).toEqual([{ method: "key_if_encoded", pane: 7, code: "KeyC", key: "c", mods: 8, action: 0 }]);
+    expect(activity).toBe(1);
+
+    area.emit("keyup", {
+      code: "MetaRight",
+      key: "Meta",
+      keyCode: 93,
+      repeat: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: true,
+      shiftKey: false,
+      isComposing: false,
+      preventDefault: () => {},
+    });
+    area.emit("keyup", {
+      code: "KeyC",
+      key: "c",
+      keyCode: 67,
+      repeat: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: true,
+      shiftKey: false,
+      isComposing: false,
+      preventDefault: () => {},
+    });
+    expect(keys).toEqual([
+      { method: "key_if_encoded", pane: 7, code: "KeyC", key: "c", mods: 8, action: 0 },
+      { method: "key", pane: 7, code: "MetaRight", key: "Meta", mods: 0, action: 2 },
+      { method: "key", pane: 7, code: "KeyC", key: "c", mods: 8, action: 2 },
+    ]);
+
+    keys.length = 0;
+    area.emit("keyup", {
+      code: "KeyK",
+      key: "k",
+      keyCode: 75,
+      repeat: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: true,
+      shiftKey: false,
+      isComposing: false,
+      preventDefault: () => {},
+    });
+    expect(keys).toEqual([{ method: "key", pane: 7, code: "KeyK", key: "k", mods: 0, action: 2 }]);
+
+    keys.length = 0;
+    keyReturn = false;
+    expect(fireCmdC()).toBe(false);
+    expect(keys).toEqual([{ method: "key_if_encoded", pane: 7, code: "KeyC", key: "c", mods: 8, action: 0 }]);
+    expect(activity).toBe(1);
+
+    keys.length = 0;
+    keyReturn = true;
+    domSelection = "selected ui text";
+    expect(fireCmdC()).toBe(false);
+    expect(keys).toEqual([]);
+
+    domSelection = "";
+    readOnly = true;
+    expect(fireCmdC()).toBe(false);
+    expect(keys).toEqual([]);
+
+    readOnly = false;
+    selectionText = "terminal text";
+    expect(fireCmdC()).toBe(true);
+    expect(keys).toEqual([]);
+  } finally {
+    if (prevDoc === undefined) delete (globalThis as { document?: unknown }).document;
+    else (globalThis as { document?: unknown }).document = prevDoc;
+    if (prevWin === undefined) delete (globalThis as { window?: unknown }).window;
+    else (globalThis as { window?: unknown }).window = prevWin;
+  }
+});
