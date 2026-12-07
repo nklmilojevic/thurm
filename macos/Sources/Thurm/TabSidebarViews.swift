@@ -792,6 +792,7 @@ final class TabRowView: NSTableCellView {
     private var titleEnd: NSLayoutConstraint!
     private var subtitleEnd: NSLayoutConstraint!
     private var pluginBadgeEnd: NSLayoutConstraint!
+    private var pluginBadgeZeroWidth: NSLayoutConstraint!
     private var compactWorkingTrailing: NSLayoutConstraint!
     private var normalConstraints: [NSLayoutConstraint] = []
     private var compactConstraints: [NSLayoutConstraint] = []
@@ -848,7 +849,8 @@ final class TabRowView: NSTableCellView {
         titleLeading = titleBox.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: Self.normalTitleSpacing)
         titleEnd = titleBox.trailingAnchor.constraint(lessThanOrEqualTo: unreadDot.leadingAnchor, constant: -6)
         subtitleEnd = subtitle.trailingAnchor.constraint(lessThanOrEqualTo: pluginBadgeStack.leadingAnchor)
-        pluginBadgeEnd = pluginBadgeStack.trailingAnchor.constraint(lessThanOrEqualTo: shortcut.leadingAnchor)
+        pluginBadgeEnd = pluginBadgeStack.trailingAnchor.constraint(equalTo: shortcut.leadingAnchor)
+        pluginBadgeZeroWidth = pluginBadgeStack.widthAnchor.constraint(equalToConstant: 0)
         normalConstraints = [
             titleBox.topAnchor.constraint(equalTo: topAnchor, constant: 4),
             working.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
@@ -858,6 +860,7 @@ final class TabRowView: NSTableCellView {
             subtitleEnd,
             pluginBadgeStack.centerYAnchor.constraint(equalTo: subtitle.centerYAnchor),
             pluginBadgeEnd,
+            pluginBadgeZeroWidth,
             shortcut.firstBaselineAnchor.constraint(equalTo: subtitle.firstBaselineAnchor),
         ]
         compactWorkingTrailing = working.trailingAnchor.constraint(equalTo: shortcut.leadingAnchor)
@@ -940,6 +943,7 @@ final class TabRowView: NSTableCellView {
         } else {
             NSLayoutConstraint.deactivate(compactConstraints)
             NSLayoutConstraint.activate(normalConstraints)
+            pluginBadgeZeroWidth.isActive = pluginBadgeStack.isHidden
         }
         updateTrailingSpacing()
     }
@@ -954,8 +958,10 @@ final class TabRowView: NSTableCellView {
             titleEnd.constant = (hasBadge || !shortcut.stringValue.isEmpty) ? -6 : 0
         } else {
             titleEnd.constant = -6
-            subtitleEnd.constant = pluginBadgeStack.isHidden ? 0 : -4
-            pluginBadgeEnd.constant = shortcut.stringValue.isEmpty ? 0 : -4
+            let hidden = pluginBadgeStack.isHidden
+            pluginBadgeZeroWidth.isActive = hidden
+            subtitleEnd.constant = hidden ? 0 : -4
+            pluginBadgeEnd.constant = (!hidden && !shortcut.stringValue.isEmpty) ? -4 : 0
         }
     }
 

@@ -263,6 +263,8 @@ final class Extensions {
 
     private func invalidateQuestions(for host: HostId) {
         hosts[host, default: HostState()].connection += 1
+        hosts[host]?.widgetsFetchInFlight = false
+        hosts[host]?.widgetsRefreshNeeded = false
         if pending?.host == host {
             pending = nil
         }

@@ -791,7 +791,7 @@ final class PluginBadgeStripView: NSStackView {
         orientation = .horizontal
         self.spacing = spacing
         alignment = .centerY
-        setHuggingPriority(.defaultLow, for: .horizontal)
+        setHuggingPriority(.required, for: .horizontal)
         setClippingResistancePriority(.defaultLow, for: .horizontal)
         setContentHuggingPriority(.required, for: .horizontal)
         setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
@@ -802,9 +802,17 @@ final class PluginBadgeStripView: NSStackView {
         fatalError("init(coder:) is not supported")
     }
 
+    override var intrinsicContentSize: NSSize {
+        if isHidden || arrangedSubviews.isEmpty {
+            return NSSize(width: 0, height: pillHeight)
+        }
+        return super.intrinsicContentSize
+    }
+
     func update(badges: [PluginBadgeInfo], chrome: ChromePalette) {
         if badges == renderedBadges && renderedIsDark == chrome.isDark {
             isHidden = badges.isEmpty
+            invalidateIntrinsicContentSize()
             return
         }
         renderedBadges = badges
@@ -824,6 +832,7 @@ final class PluginBadgeStripView: NSStackView {
             pill?.configure(badge, chrome: chrome)
         }
         isHidden = badges.isEmpty
+        invalidateIntrinsicContentSize()
     }
 
     /// Hides trailing pills that exceed `maxWidth` so `NSStackView` never triggers unsatisfiable

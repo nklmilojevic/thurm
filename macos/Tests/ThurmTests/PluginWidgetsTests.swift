@@ -434,6 +434,55 @@ final class PluginWidgetsTests: XCTestCase {
         XCTAssertTrue(ext.widgets.globalBadges(for: "devbox").isEmpty)
     }
 
+    func testReconnectWhileOldWidgetsListIsInFlightDoesNotWedgeRefreshWidgets() {
+        let ext = Extensions()
+        var pendingWidgetCallbacks: [((Any?, String?) -> Void)] = []
+        ext.performExtCall = { method, _, _, _, completion in
+            if method == "actions.list" {
+                completion?(["actions": [], "bindings": [], "modes": []], nil)
+            } else if method == "ui.widgets.list" {
+                if let completion {
+                    pendingWidgetCallbacks.append(completion)
+                }
+            }
+        }
+
+        // Start initial fetch (in flight, unanswered).
+        ext.refreshWidgets(host: "devbox")
+        XCTAssertEqual(pendingWidgetCallbacks.count, 1)
+
+        // Reconnect without an intervening disconnected(host:): must reset in-flight state
+        // and immediately issue a fresh ui.widgets.list request.
+        ext.connected(host: "devbox")
+        XCTAssertEqual(pendingWidgetCallbacks.count, 2)
+
+        // Old callback completes late: ignored because connection epoch bumped.
+        pendingWidgetCallbacks[0]([
+            "seq": 1,
+            "badges": [["plugin": "plugin:stale", "id": "old", "pane": 7, "text": "stale"]],
+            "panels": [],
+        ], nil)
+        XCTAssertTrue(ext.widgets.paneBadges(for: PaneKey("devbox", 7), target: .both).isEmpty)
+
+        // New callback completes: applied cleanly.
+        pendingWidgetCallbacks[1]([
+            "seq": 2,
+            "badges": [["plugin": "plugin:fresh", "id": "new", "pane": 7, "text": "fresh"]],
+            "panels": [],
+        ], nil)
+        XCTAssertEqual(ext.widgets.paneBadges(for: PaneKey("devbox", 7), target: .both).map(\.text), ["fresh"])
+
+        // Subsequent refreshWidgets is not wedged.
+        ext.refreshWidgets(host: "devbox")
+        XCTAssertEqual(pendingWidgetCallbacks.count, 3)
+        pendingWidgetCallbacks[2]([
+            "seq": 3,
+            "badges": [["plugin": "plugin:fresh", "id": "new", "pane": 7, "text": "third"]],
+            "panels": [],
+        ], nil)
+        XCTAssertEqual(ext.widgets.paneBadges(for: PaneKey("devbox", 7), target: .both).map(\.text), ["third"])
+    }
+
     func testSessionEventRouterRoutesWidgetsChangedToExtensionsShared() {
         let saved = Extensions.shared.performExtCall
         defer {
@@ -610,11 +659,14 @@ final class PluginWidgetsTests: XCTestCase {
         row.frame = NSRect(x: 0, y: 0, width: 220, height: TabRowView.normalHeight)
         row.layoutSubtreeIfNeeded()
         XCTAssertFalse(row.isPluginBadgesHiddenForTesting)
+        XCTAssertFalse(row.hasAmbiguousLayout)
         XCTAssertEqual(row.pluginBadgeTextsForTesting, ["S0", "S1", "S2", "S3"])
 
         // Compact mode hides subtitle-row badges cleanly
         row.configure(tab, compact: true)
+        row.layoutSubtreeIfNeeded()
         XCTAssertTrue(row.isPluginBadgesHiddenForTesting)
+        XCTAssertFalse(row.hasAmbiguousLayout)
 
         // Host heading renders up to 8 global badges without overlapping label or detail
         let heading = SidebarHeadingView(
@@ -629,6 +681,13 @@ final class PluginWidgetsTests: XCTestCase {
         XCTAssertEqual(heading.globalBadgeTextsForTesting.count, PluginWidgetBounds.maxGlobalBadges)
         let detail = heading.subviews.compactMap { $0 as? NSTextField }.first { $0.stringValue == "reconnecting" }!
         XCTAssertLessThanOrEqual(heading.label.frame.maxX, detail.frame.minX)
+
+        // Clearing badges returns row to empty/hidden badge state without ambiguous layout
+        store.applySnapshot(PluginWidgetsSnapshot(badges: [], panels: [], seq: 2), for: "devbox")
+        row.configure(tab, compact: false)
+        row.layoutSubtreeIfNeeded()
+        XCTAssertTrue(row.isPluginBadgesHiddenForTesting)
+        XCTAssertFalse(row.hasAmbiguousLayout)
     }
 
     func testDeepPluginPanelViewHostsCleanly() {
