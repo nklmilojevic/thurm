@@ -465,7 +465,7 @@ wireguard = "office"
 
 You can also import an existing `wg-quick` `.conf` file (copied into
 `settings.toml` or referenced via `--link` as `config_file`) and inspect or
-manage profiles from **Settings › WireGuard** or the CLI:
+manage profiles from **Settings › Remotes › WireGuard** or the CLI:
 
 ```sh
 thurm wireguard import office ~/Downloads/office.conf

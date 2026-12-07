@@ -205,7 +205,7 @@ editor, and **Edit > Explain Last Command** (requires `ai.enabled = true`),
 command palette.
 
 Change any shortcut in the `[keybindings]` table of the configuration or visually
-in **Thurm > Settings… > Keybindings**: a key combination or `>`-separated
+in **Thurm > Settings… > Keys**: a key combination or `>`-separated
 sequence maps to an action name, or to `none` to remove it. See
 [Key bindings](/configuration/#key-bindings) for the action names.
 
@@ -318,7 +318,7 @@ tab (accepting `http://` and `https://` URLs).
 
 - **Native Settings window** (**Cmd+,**, **Thurm > Settings…**): Search all
   options, inspect whether each setting comes from `Default`, `config.toml`, or
-  `settings.toml`, record shortcuts visually in **Keybindings**, manage
+  `settings.toml`, record shortcuts visually in **Keys**, manage
   WireGuard profiles, and edit `[agents.policy]` rules.
 - **Theme Picker & Live Theme Tweaker**: Use **View > Theme > Browse Themes…**
   to browse built-in themes, or open the **Theme Tweaker** from **Settings >

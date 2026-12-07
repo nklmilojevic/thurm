@@ -271,7 +271,7 @@ to 4 steps) and modal keymaps:
   [Plugins and scripting](/plugins/).
 - **Conflict detection & Shortcut Recorder**: Exact collisions and
   prefix-shadowing conflicts across Default, Config, and Lua layers are reported
-  when configuration loads and highlighted in **Thurm > Settings… > Keybindings**,
+  when configuration loads and highlighted in **Thurm > Settings… > Keys**,
   where you can record shortcuts visually.
 
 ## Commands

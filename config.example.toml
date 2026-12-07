@@ -385,8 +385,6 @@ check_automatically = true
 download_automatically = false
 # Relaunch quietly to install downloaded updates when idle (needs download_automatically).
 quiet_update_relaunch = false
-# Relaunch quietly to install downloaded updates when idle (needs download_automatically).
-quiet_update_relaunch = false
 
 [quick_terminal]
 # A terminal that slides in from a screen edge on a global shortcut, from
