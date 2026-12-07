@@ -3299,6 +3299,9 @@ mod tests {
             pinned: false,
             muted: false,
             unread: false,
+            floating_browsers: Vec::new(),
+            focused_browser: None,
+            zoomed_browser: None,
         };
         let layout = thurm_proto::Layout {
             windows: vec![thurm_proto::WindowLayout {

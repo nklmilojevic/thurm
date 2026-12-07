@@ -94,6 +94,9 @@ pub fn run(c: &Client, action: Option<LayoutCmd>) -> super::R {
                     pinned: false,
                     muted: false,
                     unread: false,
+                    floating_browsers: Vec::new(),
+                    focused_browser: None,
+                    zoomed_browser: None,
                 };
                 // Once sent, only a confirmed pre-commit failure permits cleanup.
                 rollback = false;
@@ -147,6 +150,9 @@ fn export_node(
         }
         LayoutNode::Pane { host: Some(_), .. } => {
             return Err("export the layout through its remote daemon".into());
+        }
+        LayoutNode::Browser { .. } => {
+            return Err("layout export does not support browser surfaces".into());
         }
         LayoutNode::Split {
             dir,
@@ -216,5 +222,14 @@ mod tests {
         assert_eq!(cwd.as_deref(), Some("/tmp/project"));
         assert!(command.is_none());
         assert!(export_node(&LayoutNode::local(4), &infos).is_err());
+        let browser = LayoutNode::Browser {
+            id: "b1".into(),
+            url: "http://localhost:5173".into(),
+            title: None,
+            host: None,
+            pane: Some(3),
+        };
+        let err = export_node(&browser, &infos).unwrap_err();
+        assert!(err.contains("browser"), "{err}");
     }
 }

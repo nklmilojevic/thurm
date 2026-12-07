@@ -17,7 +17,10 @@ pub mod todo;
 
 use serde::{Deserialize, Serialize};
 
-pub use layout::{FloatingPane, Layout, LayoutNode, SplitDir, TabLayout, WallOrigin, WindowLayout};
+pub use layout::{
+    FloatingBrowser, FloatingPane, Layout, LayoutNode, SplitDir, TabLayout, WallOrigin,
+    WindowLayout,
+};
 pub use tailnet::{Principal, PrincipalKind, TailscaleStatus};
 pub use todo::{
     TODO_MAX_GROUPS, TODO_MAX_ITEMS, TODO_MAX_LISTS, TODO_MAX_NAME_BYTES, TODO_MAX_TEXT_BYTES,
@@ -414,6 +417,203 @@ pub const CAP_PUSH_RULES: &str = "push-rules";
 /// The daemon triggers Push-to-Start Live Activities (`event: "start"`) when an unfollowed
 /// agent becomes active on a device that opted in via [`Request::SetPushRules`].
 pub const CAP_PUSH_START: &str = "push-start";
+
+/// The desktop UI carries out browser preview surfaces (`UiCommand::BrowserOpen`,
+/// `UiCommand::BrowserNavigate`, `UiCommand::BrowserClose`, and `ext::UiRequest::Browser*`).
+/// Desktop-only: intentionally omitted from [`CAPABILITIES`].
+pub const CAP_BROWSER: &str = "browser";
+
+/// Maximum UTF-8 byte length accepted for a browser preview URL.
+pub const MAX_BROWSER_URL_BYTES: usize = 8192;
+
+/// Maximum ASCII byte length accepted for a browser surface identifier.
+pub const MAX_BROWSER_ID_BYTES: usize = 64;
+
+fn is_unsafe_browser_format_scalar(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Validates a browser surface identifier: 1..=64 ASCII `[A-Za-z0-9_-]`.
+pub fn validate_browser_id(id: &str) -> Result<(), String> {
+    if id.is_empty() || id.len() > MAX_BROWSER_ID_BYTES {
+        return Err(format!(
+            "browser id must be 1..={MAX_BROWSER_ID_BYTES} bytes"
+        ));
+    }
+    if !id
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err("browser id must contain only ASCII [A-Za-z0-9_-]".into());
+    }
+    Ok(())
+}
+
+fn is_ipv4_numeric_part(part: &str) -> bool {
+    if let Some(hex) = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
+        !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())
+    } else {
+        !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())
+    }
+}
+
+fn is_canonical_ipv4_part(part: &str) -> bool {
+    (part == "0" || (!part.starts_with('0') && !part.is_empty()))
+        && part.bytes().all(|b| b.is_ascii_digit())
+        && part.parse::<u8>().is_ok()
+}
+
+fn validate_browser_authority(authority: &str) -> Result<(), String> {
+    if authority.is_empty() {
+        return Err("browser URL must include a host".into());
+    }
+    if authority.contains('@') {
+        return Err("browser URL must not contain userinfo".into());
+    }
+    if authority.contains('\\') || authority.contains('%') {
+        return Err("browser URL host contains invalid characters".into());
+    }
+    let (host, port) = if authority.starts_with('[') {
+        let Some(close) = authority.find(']') else {
+            return Err("browser URL has an unclosed IPv6 host".into());
+        };
+        let inner = &authority[1..close];
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("browser URL has an invalid IPv6 host".into());
+        }
+        let rest = &authority[close + 1..];
+        let port = if rest.is_empty() {
+            None
+        } else {
+            Some(
+                rest.strip_prefix(':')
+                    .ok_or_else(|| "browser URL has invalid characters after IPv6 host".to_owned())?,
+            )
+        };
+        (inner, port)
+    } else {
+        if authority.contains('[') || authority.contains(']') {
+            return Err("browser URL host has stray brackets".into());
+        }
+        match authority.split_once(':') {
+            Some((h, p)) => {
+                if p.contains(':') {
+                    return Err("browser URL host has invalid port separator".into());
+                }
+                (h, Some(p))
+            }
+            None => (authority, None),
+        }
+    };
+    if let Some(port_str) = port
+        && (port_str.is_empty()
+            || !port_str.bytes().all(|b| b.is_ascii_digit())
+            || port_str.parse::<u16>().ok().filter(|&p| p >= 1).is_none())
+    {
+        return Err("browser URL port must be 1..=65535".into());
+    }
+    if host.is_empty() {
+        return Err("browser URL must include a non-empty host".into());
+    }
+    if !authority.starts_with('[') {
+        let trimmed = host.strip_suffix('.').unwrap_or(host);
+        if trimmed.is_empty() {
+            return Err("browser URL must include a non-empty host".into());
+        }
+        let parts: Vec<&str> = trimmed.split('.').collect();
+        if parts.iter().any(|p| p.is_empty()) {
+            return Err("browser URL host contains an empty label".into());
+        }
+        if trimmed.bytes().any(|b| {
+            matches!(
+                b,
+                b'<' | b'>' | b'"' | b'`' | b'^' | b'{' | b'}' | b'|' | b';' | b','
+            )
+        }) {
+            return Err("browser URL host contains invalid characters".into());
+        }
+        if (1..=4).contains(&parts.len()) && parts.iter().all(|p| is_ipv4_numeric_part(p)) {
+            let is_canonical = !host.ends_with('.')
+                && parts.len() == 4
+                && parts.iter().all(|p| is_canonical_ipv4_part(p));
+            if !is_canonical {
+                return Err("browser URL non-canonical IPv4 host is not allowed".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates and normalizes a browser preview URL:
+/// - non-empty, `<= MAX_BROWSER_URL_BYTES`
+/// - rejects whitespace, control chars, line/paragraph separators, and format/bidi scalars
+/// - percent-decodes valid `%XX` sequences and rejects decoded ASCII control bytes and decoded
+///   format/bidi/line-separator scalars (e.g. `%E2%80%AE`, `%D8%9C`)
+/// - requires `http://` or `https://` only, normalized to lowercase scheme
+/// - rejects `userinfo@`, requires valid host (`[ipv6]` or hostname/canonical IPv4) and `1..=65535` port.
+pub fn validate_browser_url(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.len() > MAX_BROWSER_URL_BYTES {
+        return Err(format!(
+            "browser URL must be 1..={MAX_BROWSER_URL_BYTES} bytes"
+        ));
+    }
+    if raw
+        .chars()
+        .any(|c| c.is_whitespace() || is_unsafe_browser_format_scalar(c))
+    {
+        return Err("browser URL must not contain whitespace, control, or bidi characters".into());
+    }
+    let bytes = raw.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(hex, 16)
+        {
+            if val < 0x20 || val == 0x7F {
+                return Err(
+                    "browser URL must not contain percent-encoded control characters".into(),
+                );
+            }
+            decoded.push(val);
+            i += 3;
+            continue;
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    let decoded_str = String::from_utf8_lossy(&decoded);
+    if decoded_str.chars().any(is_unsafe_browser_format_scalar) {
+        return Err(
+            "browser URL must not contain percent-encoded control, format, or bidi scalars".into(),
+        );
+    }
+    let Some((scheme, after)) = raw.split_once("://") else {
+        return Err("browser URL must use http:// or https://".into());
+    };
+    let scheme_lower = if scheme.eq_ignore_ascii_case("http") {
+        "http"
+    } else if scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else {
+        return Err("browser URL scheme must be http or https".into());
+    };
+    let end = after.find(['/', '?', '#']).unwrap_or(after.len());
+    let authority = &after[..end];
+    validate_browser_authority(authority)?;
+    Ok(format!("{scheme_lower}://{after}"))
+}
 /// Environment variable with that directory, in panes that have it first on `PATH`: the shell
 /// integration keeps it there.
 pub const ENV_CLIP_SHIMS: &str = "THURM_CLIP_SHIMS";
@@ -2874,6 +3074,28 @@ pub enum UiCommand {
         list: Option<TodoListKey>,
         open: Option<bool>,
     },
+    /// Open or focus a native `WKWebView` browser preview surface. Needs [`CAP_BROWSER`].
+    BrowserOpen {
+        id: String,
+        url: String,
+        target: Option<PaneId>,
+        split: Option<SplitDir>,
+        float: bool,
+        place: Option<FloatPlace>,
+        minimized: bool,
+        background: bool,
+        host: Option<String>,
+        pane: Option<PaneId>,
+    },
+    /// Navigate an existing browser preview surface to `url` (`http`/`https` only). Needs [`CAP_BROWSER`].
+    BrowserNavigate {
+        id: String,
+        url: String,
+    },
+    /// Close a browser preview surface. Needs [`CAP_BROWSER`].
+    BrowserClose {
+        id: String,
+    },
 }
 
 /// Where a floating pane goes.
@@ -2932,6 +3154,9 @@ impl UiCommand {
             UiCommand::AgentWall { pane, .. } => vec![*pane],
             UiCommand::Float { pane, .. } => vec![*pane],
             UiCommand::TodoInspector { pane, .. } => pane.iter().copied().collect(),
+            UiCommand::BrowserOpen { target, pane, .. } => {
+                [target, pane].into_iter().flatten().copied().collect()
+            }
             _ => Vec::new(),
         }
     }
@@ -2952,6 +3177,19 @@ impl UiCommand {
                 | UiCommand::OpenFloatingMinimized { .. }
                 | UiCommand::MinimizeFloating { .. }
                 | UiCommand::TodoInspector { .. }
+                | UiCommand::BrowserOpen { .. }
+                | UiCommand::BrowserNavigate { .. }
+                | UiCommand::BrowserClose { .. }
+        )
+    }
+
+    /// Only UIs with [`CAP_BROWSER`] carry it out.
+    pub fn needs_browser(&self) -> bool {
+        matches!(
+            self,
+            UiCommand::BrowserOpen { .. }
+                | UiCommand::BrowserNavigate { .. }
+                | UiCommand::BrowserClose { .. }
         )
     }
 
@@ -4325,5 +4563,126 @@ mod tests {
         assert_eq!(ev_audit_bytes[0], 32);
         let back_ev_audit: Event = postcard::from_bytes(&ev_audit_bytes).unwrap();
         assert_eq!(to_json(&back_ev_audit), to_json(&ev_audit));
+    }
+
+    #[test]
+    fn browser_capability_url_id_and_ui_commands() {
+        assert_eq!(CAP_BROWSER, "browser");
+        assert!(
+            !CAPABILITIES.contains(&CAP_BROWSER),
+            "CAP_BROWSER is desktop-only and must not appear in shared CAPABILITIES"
+        );
+
+        assert!(validate_browser_id("preview-1_a").is_ok());
+        assert!(validate_browser_id(&"a".repeat(MAX_BROWSER_ID_BYTES)).is_ok());
+        assert!(validate_browser_id("").is_err());
+        assert!(validate_browser_id(&"a".repeat(MAX_BROWSER_ID_BYTES + 1)).is_err());
+        assert!(validate_browser_id("bad/id").is_err());
+        assert!(validate_browser_id("bad id").is_err());
+
+        // Valid http/https URLs + scheme normalization.
+        assert_eq!(
+            validate_browser_url("HTTP://localhost:5173/app?a=1#frag").unwrap(),
+            "http://localhost:5173/app?a=1#frag"
+        );
+        assert_eq!(
+            validate_browser_url("HTTPS://127.0.0.1:8443/a%20b").unwrap(),
+            "https://127.0.0.1:8443/a%20b"
+        );
+        assert_eq!(
+            validate_browser_url("http://[::1]:3000/").unwrap(),
+            "http://[::1]:3000/"
+        );
+        assert_eq!(
+            validate_browser_url("http://sub.localhost.:8080").unwrap(),
+            "http://sub.localhost.:8080"
+        );
+
+        // Rejected schemes, smuggling, userinfo, non-canonical IPv4, bad ports.
+        for bad in [
+            "",
+            "javascript:alert(1)",
+            "JavaScript:alert(1)",
+            "data:text/html,<script>1</script>",
+            "blob:https://example.com/1",
+            "about:blank",
+            "file:///etc/passwd",
+            "applescript://com.apple.scripteditor",
+            "osascript:foo",
+            "shortcuts://run-shortcut?name=x",
+            "smb://host/share",
+            "ssh://host",
+            "thurm://pair?d=1",
+            "http://",
+            "http:///path",
+            "http://user:pass@localhost:5173",
+            "https://trusted.com@evil.com",
+            "http://localhost:0",
+            "http://localhost:65536",
+            "http://localhost:",
+            "http://localhost:5173/a\nb",
+            "http://localhost:5173/a b",
+            "http://localhost:5173/\u{061C}abc",
+            "http://localhost:5173/\u{202E}abc",
+            "http://localhost:5173/\u{2028}abc",
+            "http://localhost:5173/%00",
+            "http://localhost:5173/%0a",
+            "http://localhost:5173/%7f",
+            "http://localhost:5173/%E2%80%AE",
+            "http://localhost:5173/%D8%9C",
+            "http://localhost:5173/%C2%85",
+            "http://2130706433:8080",
+            "http://0177.0.0.1:8080",
+            "http://0x7f000001:8080",
+            "http://127.1:8080",
+            "http://127.0.0.01:8080",
+            "http://[::1]garbage:80",
+            "http://[127.0.0.1]:80",
+        ] {
+            assert!(validate_browser_url(bad).is_err(), "expected err for {bad:?}");
+        }
+        assert!(validate_browser_url(&format!("https://example.com/{}", "a".repeat(8200))).is_err());
+
+        // Postcard variant ordering: TodoInspector stays before BrowserOpen..BrowserClose.
+        let todo_idx = postcard::to_allocvec(&UiCommand::TodoInspector {
+            pane: None,
+            list: None,
+            open: None,
+        })
+        .unwrap()[0];
+        let open_cmd = UiCommand::BrowserOpen {
+            id: "b1".into(),
+            url: "http://localhost:5173".into(),
+            target: Some(3),
+            split: Some(SplitDir::Right),
+            float: false,
+            place: None,
+            minimized: false,
+            background: false,
+            host: Some("devbox".into()),
+            pane: Some(4),
+        };
+        assert!(open_cmd.needs_browser());
+        assert!(open_cmd.needs_ui_layout());
+        assert_eq!(open_cmd.layout_panes(), vec![3, 4]);
+        let open_bytes = postcard::to_allocvec(&open_cmd).unwrap();
+        assert_eq!(open_bytes[0], todo_idx + 1);
+        assert_eq!(
+            postcard::from_bytes::<UiCommand>(&open_bytes).unwrap(),
+            open_cmd
+        );
+
+        let nav_cmd = UiCommand::BrowserNavigate {
+            id: "b1".into(),
+            url: "https://example.com".into(),
+        };
+        assert!(nav_cmd.needs_browser());
+        assert!(nav_cmd.needs_ui_layout());
+        assert_eq!(postcard::to_allocvec(&nav_cmd).unwrap()[0], todo_idx + 2);
+
+        let close_cmd = UiCommand::BrowserClose { id: "b1".into() };
+        assert!(close_cmd.needs_browser());
+        assert!(close_cmd.needs_ui_layout());
+        assert_eq!(postcard::to_allocvec(&close_cmd).unwrap()[0], todo_idx + 3);
     }
 }

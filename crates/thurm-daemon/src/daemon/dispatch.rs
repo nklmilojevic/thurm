@@ -119,6 +119,11 @@ impl Daemon {
                 | Request::TailscaleRename { .. }
                 | Request::GetPolicyAudit(_)
                 | Request::ClearPolicyAudit
+                | Request::Ui(
+                    thurm_proto::UiCommand::BrowserOpen { .. }
+                    | thurm_proto::UiCommand::BrowserNavigate { .. }
+                    | thurm_proto::UiCommand::BrowserClose { .. },
+                )
         );
         if privileged && !client.is_local_peer() {
             return Err("not allowed over the tailnet".into());
@@ -575,6 +580,9 @@ impl Daemon {
                 if has(thurm_proto::CAP_TODO) {
                     client.todo.store(true, Ordering::Relaxed);
                 }
+                if has(thurm_proto::CAP_BROWSER) && !client.mobile.load(Ordering::Relaxed) {
+                    client.browser.store(true, Ordering::Relaxed);
+                }
                 if has(thurm_proto::CAP_IDEMPOTENCY) {
                     client.set_supports_event_dropped(true);
                 }
@@ -693,6 +701,7 @@ impl Daemon {
                             thurm_proto::CAP_MOBILE_EXT_FORWARDS,
                             thurm_proto::CAP_REMOTE_EXT_UI,
                             thurm_proto::CAP_PANE_TITLES,
+                            thurm_proto::CAP_BROWSER,
                         ])
                         .map(str::to_owned)
                         .collect(),
@@ -1144,8 +1153,9 @@ impl Daemon {
             | Request::ClipboardClear { .. } => unreachable!("handled in handle()"),
             Request::ClipboardAnswer { id, data } => self.clipboard_answer(client.id, id, data),
             Request::SetLayout { json } => {
-                serde_json::from_str::<Layout>(&json)
+                let layout = serde_json::from_str::<Layout>(&json)
                     .map_err(|e| format!("invalid layout: {e}"))?;
+                layout.validate_browsers()?;
                 {
                     let mut store = self.layout.lock();
                     store.json = Some(json);
@@ -1161,8 +1171,9 @@ impl Daemon {
                 Ok(Response::LayoutVersioned { json, rev })
             }
             Request::SetLayoutIfMatch { json, expected_rev } => {
-                serde_json::from_str::<Layout>(&json)
+                let layout = serde_json::from_str::<Layout>(&json)
                     .map_err(|e| format!("invalid layout: {e}"))?;
+                layout.validate_browsers()?;
                 enum Outcome {
                     Applied(u64),
                     Conflict { rev: u64, raw: Option<String> },
@@ -1352,13 +1363,14 @@ impl Daemon {
                 }
                 Ok(Response::Ok)
             }
-            Request::Ui(cmd) => {
+            Request::Ui(mut cmd) => {
                 if !self.has_ui_clients() {
                     return Err("no Thurm window is open".into());
                 }
                 if matches!(cmd, thurm_proto::UiCommand::OpenLayout { .. }) {
                     return Err("use ApplyLayout to wait for desktop confirmation".into());
                 }
+                validate_browser_ui_cmd(&mut cmd)?;
                 if cmd.needs_ui_layout() {
                     return self.layout_ui(cmd);
                 }
@@ -2589,4 +2601,34 @@ impl Daemon {
         cwd.filter(|s| Path::new(s).is_absolute())
             .ok_or_else(|| "The terminal's working folder is not available.".to_owned())
     }
+}
+
+pub(super) fn validate_browser_ui_cmd(cmd: &mut thurm_proto::UiCommand) -> Result<(), String> {
+    match cmd {
+        thurm_proto::UiCommand::BrowserOpen { id, url, place, .. } => {
+            thurm_proto::validate_browser_id(id)?;
+            *url = thurm_proto::validate_browser_url(url)?;
+            if let Some(thurm_proto::FloatPlace::Fraction(f)) = place {
+                let [_, _, w, h] = *f;
+                if f.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
+                    || w <= 0.0
+                    || h <= 0.0
+                {
+                    return Err(
+                        "frame: fractions go from 0 to 1, and the width and height can't be 0"
+                            .into(),
+                    );
+                }
+            }
+        }
+        thurm_proto::UiCommand::BrowserNavigate { id, url } => {
+            thurm_proto::validate_browser_id(id)?;
+            *url = thurm_proto::validate_browser_url(url)?;
+        }
+        thurm_proto::UiCommand::BrowserClose { id } => {
+            thurm_proto::validate_browser_id(id)?;
+        }
+        _ => {}
+    }
+    Ok(())
 }

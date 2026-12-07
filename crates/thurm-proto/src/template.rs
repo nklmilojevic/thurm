@@ -94,20 +94,29 @@ impl TemplateNode {
 
 /// Check the layout before a desktop client receives it.
 pub fn validate_tab(tab: &crate::TabLayout) -> Result<Vec<crate::PaneId>, String> {
-    fn walk(
-        node: &crate::LayoutNode,
+    fn walk<'a>(
+        node: &'a crate::LayoutNode,
         depth: usize,
         ids: &mut Vec<crate::PaneId>,
+        browser_ids: &mut Vec<&'a str>,
     ) -> Result<(), String> {
         if depth > 16 {
             return Err("layout exceeds 16 split levels".into());
         }
         match node {
             crate::LayoutNode::Pane { id, host } => {
-                if host.is_some() || ids.contains(id) || ids.len() >= 64 {
-                    return Err("layout must contain up to 64 unique local panes".into());
+                if host.is_some() || ids.contains(id) || ids.len() + browser_ids.len() >= 64 {
+                    return Err("layout must contain up to 64 unique surfaces".into());
                 }
                 ids.push(*id);
+            }
+            crate::LayoutNode::Browser { id, url, .. } => {
+                crate::validate_browser_id(id)?;
+                crate::validate_browser_url(url)?;
+                if browser_ids.contains(&id.as_str()) || ids.len() + browser_ids.len() >= 64 {
+                    return Err("layout must contain up to 64 unique surfaces".into());
+                }
+                browser_ids.push(id.as_str());
             }
             crate::LayoutNode::Split {
                 ratio,
@@ -118,18 +127,20 @@ pub fn validate_tab(tab: &crate::TabLayout) -> Result<Vec<crate::PaneId>, String
                 if !ratio.is_finite() || !(0.05..=0.95).contains(ratio) {
                     return Err("split ratio must be between 0.05 and 0.95".into());
                 }
-                walk(first, depth + 1, ids)?;
-                walk(second, depth + 1, ids)?;
+                walk(first, depth + 1, ids, browser_ids)?;
+                walk(second, depth + 1, ids, browser_ids)?;
             }
         }
         Ok(())
     }
     let mut ids = Vec::new();
-    walk(&tab.root, 0, &mut ids)?;
+    let mut browser_ids: Vec<&str> = Vec::new();
+    walk(&tab.root, 0, &mut ids, &mut browser_ids)?;
     let tiled = ids.len();
+    let tiled_browsers = browser_ids.len();
     for f in &tab.floating {
-        if f.host.is_some() || ids.contains(&f.id) || ids.len() >= 64 {
-            return Err("layout must contain up to 64 unique local panes".into());
+        if f.host.is_some() || ids.contains(&f.id) || ids.len() + browser_ids.len() >= 64 {
+            return Err("layout must contain up to 64 unique surfaces".into());
         }
         let [_, _, w, h] = f.frame;
         if !f.frame.iter().all(|v| v.is_finite()) || w <= 0.0 || h <= 0.0 {
@@ -137,8 +148,41 @@ pub fn validate_tab(tab: &crate::TabLayout) -> Result<Vec<crate::PaneId>, String
         }
         ids.push(f.id);
     }
-    if !ids.contains(&tab.focused) || tab.zoomed.is_some_and(|id| !ids[..tiled].contains(&id)) {
+    for b in &tab.floating_browsers {
+        crate::validate_browser_id(&b.id)?;
+        crate::validate_browser_url(&b.url)?;
+        if browser_ids.contains(&b.id.as_str()) || ids.len() + browser_ids.len() >= 64 {
+            return Err("layout must contain up to 64 unique surfaces".into());
+        }
+        let [_, _, w, h] = b.frame;
+        if !b.frame.iter().all(|v| v.is_finite())
+            || w <= 0.0
+            || h <= 0.0
+            || b.chip.is_some_and(|c| !c.iter().all(|v| v.is_finite()))
+        {
+            return Err("floating browsers need a finite, non-empty frame".into());
+        }
+        browser_ids.push(b.id.as_str());
+    }
+    if let Some(bid) = tab.focused_browser.as_deref() {
+        if !browser_ids.contains(&bid) {
+            return Err("focused browser must belong to the layout".into());
+        }
+    } else if !ids.contains(&tab.focused) {
         return Err("focused and zoomed panes must belong to the layout".into());
+    }
+    if tab.zoomed.is_some() && tab.zoomed_browser.is_some() {
+        return Err("cannot zoom both a pane and a browser surface".into());
+    }
+    if tab.zoomed.is_some_and(|id| !ids[..tiled].contains(&id)) {
+        return Err("focused and zoomed panes must belong to the layout".into());
+    }
+    if tab
+        .zoomed_browser
+        .as_deref()
+        .is_some_and(|id| !browser_ids[..tiled_browsers].contains(&id))
+    {
+        return Err("zoomed browser must belong to the tiled layout".into());
     }
     Ok(ids)
 }
@@ -188,6 +232,9 @@ mod tests {
             pinned: false,
             muted: false,
             unread: false,
+            floating_browsers: Vec::new(),
+            focused_browser: None,
+            zoomed_browser: None,
         };
         assert_eq!(validate_tab(&tab).unwrap(), vec![7]);
         tab.focused = 8;
@@ -225,6 +272,9 @@ mod tests {
             pinned: false,
             muted: false,
             unread: false,
+            floating_browsers: Vec::new(),
+            focused_browser: None,
+            zoomed_browser: None,
         };
         assert_eq!(validate_tab(&tab).unwrap(), vec![7, 8]);
         // Only a pane of the splits can be zoomed.
@@ -240,5 +290,66 @@ mod tests {
             assert!(validate_tab(&tab).is_err());
             tab.floating.pop();
         }
+    }
+
+    #[test]
+    fn ui_layout_validates_browser_surfaces() {
+        let mut tab = crate::TabLayout {
+            title: None,
+            root: crate::LayoutNode::Split {
+                dir: SplitDir::Right,
+                ratio: 0.5,
+                first: Box::new(crate::LayoutNode::local(7)),
+                second: Box::new(crate::LayoutNode::Browser {
+                    id: "b1".into(),
+                    url: "http://localhost:5173".into(),
+                    title: None,
+                    host: None,
+                    pane: Some(7),
+                }),
+            },
+            focused: 7,
+            zoomed: None,
+            handoff: None,
+            wall: None,
+            floating: Vec::new(),
+            floating_hidden: false,
+            pinned: false,
+            muted: false,
+            unread: false,
+            floating_browsers: vec![crate::FloatingBrowser {
+                id: "fb1".into(),
+                url: "https://example.com".into(),
+                title: None,
+                host: None,
+                pane: None,
+                frame: [0.1, 0.1, 0.4, 0.4],
+                zoomed: false,
+                minimized: false,
+                chip: None,
+            }],
+            focused_browser: Some("fb1".into()),
+            zoomed_browser: Some("b1".into()),
+        };
+        assert_eq!(validate_tab(&tab).unwrap(), vec![7]);
+
+        // Cannot zoom both pane and browser.
+        tab.zoomed = Some(7);
+        assert!(validate_tab(&tab).is_err());
+        tab.zoomed = None;
+
+        // Floating browser cannot be zoomed via zoomed_browser.
+        tab.zoomed_browser = Some("fb1".into());
+        assert!(validate_tab(&tab).is_err());
+        tab.zoomed_browser = None;
+
+        // Invalid browser URL rejected.
+        tab.floating_browsers[0].url = "javascript:alert(1)".into();
+        assert!(validate_tab(&tab).is_err());
+        tab.floating_browsers[0].url = "https://example.com".into();
+
+        // Duplicate browser ID rejected.
+        tab.floating_browsers[0].id = "b1".into();
+        assert!(validate_tab(&tab).is_err());
     }
 }

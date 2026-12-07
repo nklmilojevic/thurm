@@ -430,6 +430,9 @@ fn passive_ui_and_versioned_layout_sync_e2e() {
                         pinned: false,
                         muted: false,
                         unread: false,
+                        floating_browsers: Vec::new(),
+                        focused_browser: None,
+                        zoomed_browser: None,
                     }],
                     workspace: 1,
                     ..Default::default()

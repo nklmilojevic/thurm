@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { type LayoutNode, type Rect, leaves, place, tabsOf } from "./layout";
 
 const pane = (id: number, host?: string): LayoutNode => ({ type: "pane", id, ...(host ? { host } : {}) });
+const browser = (id: string, url = "http://localhost:5173"): LayoutNode => ({ type: "browser", id, url });
 const split = (dir: "right" | "down" | "left" | "up", ratio: number, first: LayoutNode, second: LayoutNode): LayoutNode => ({
   type: "split",
   dir,
@@ -66,4 +67,27 @@ test("tabs of windows, other workspaces and the quick terminal, each once", () =
     ["Quick Terminal", 5],
   ]);
   expect(leaves(split("right", 0.5, pane(1), pane(2, "devbox")))).toEqual([1]);
+});
+
+test("browser leaves are ignored by leaves/tabsOf and placed as remote placeholders", () => {
+  expect(leaves(browser("b1"))).toEqual([]);
+  expect(leaves(split("right", 0.5, pane(1), browser("b1")))).toEqual([1]);
+
+  const { out, remote } = layout(split("right", 0.4, pane(1), browser("b1")));
+  expect(out.get(1)).toEqual({ x: 0, y: 0, w: 400, h: 600 });
+  expect(remote).toEqual([{ x: 400, y: 0, w: 600, h: 600 }]);
+
+  const tabs = tabsOf({
+    windows: [
+      {
+        workspace: 1,
+        tabs: [
+          { root: browser("only-browser"), focused: 0 },
+          { root: split("right", 0.5, pane(2), browser("b2")), focused: 2 },
+        ],
+      },
+    ],
+  });
+  expect(tabs.length).toBe(1);
+  expect(tabs[0].focused).toBe(2);
 });
