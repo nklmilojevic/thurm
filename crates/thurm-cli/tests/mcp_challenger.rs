@@ -842,6 +842,68 @@ fn http_33rd_connection_503_recovery_lru_eviction_reauth_and_half_closed_slowlor
     std::thread::sleep(Duration::from_millis(50));
     let (code, _, _) = send_raw(addr, b"POST /mcp HTTP/1.1\r\n\r\n");
     assert_eq!(code, 503);
+
+    // Unflushed / silent 33rd client must receive 503 promptly (~25ms read drain, never unbounded).
+    {
+        let start = Instant::now();
+        let mut slow_silent = TcpStream::connect(addr).unwrap();
+        slow_silent
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut resp = Vec::new();
+        slow_silent.read_to_end(&mut resp).unwrap();
+        let elapsed = start.elapsed();
+        let text = String::from_utf8(resp).unwrap();
+        assert!(
+            text.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "expected 503 for silent 33rd client, got: {text:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "send_busy_503 stalled on silent client for {elapsed:?}"
+        );
+    }
+
+    // Streaming slow 33rd client (trickling 1 byte every 5ms) must not keep the accept thread
+    // looping indefinitely: bounded to 16 nonblocking reads after the initial read.
+    {
+        let start = Instant::now();
+        let mut slow_stream = TcpStream::connect(addr).unwrap();
+        slow_stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut writer = slow_stream.try_clone().unwrap();
+        let trickle = std::thread::spawn(move || {
+            for _ in 0..40 {
+                if writer.write_all(b"X").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+        let mut resp = Vec::new();
+        let mut buf = [0u8; 256];
+        loop {
+            match slow_stream.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => resp.extend_from_slice(&buf[..n]),
+                Err(e) if e.kind() == std::io::ErrorKind::ConnectionReset => break,
+                Err(e) => panic!("unexpected read error on slow streaming 33rd client: {e}"),
+            }
+        }
+        let elapsed = start.elapsed();
+        let _ = trickle.join();
+        let text = String::from_utf8_lossy(&resp);
+        assert!(
+            text.starts_with("HTTP/1.1 503 Service Unavailable"),
+            "expected 503 for slow streaming 33rd client, got: {text:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "send_busy_503 stalled on streaming client for {elapsed:?}"
+        );
+    }
+
     // Release all 32 held connections and verify recovery.
     drop(held);
     let rec_deadline = Instant::now() + Duration::from_secs(3);
