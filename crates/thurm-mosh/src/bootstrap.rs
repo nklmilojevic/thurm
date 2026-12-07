@@ -189,7 +189,8 @@ pub type ExecResult = Result<(Option<u32>, String), String>;
 
 /// Starts a session with `exec`, which runs a command line over ssh.
 pub fn start(exec: &dyn Fn(&str) -> ExecResult, opts: &Options) -> Result<Connect, BootstrapError> {
-    if let Some(p) = &opts.ports
+    let ports = opts.ports.as_deref().map(str::trim);
+    if let Some(p) = ports
         && !valid_ports(p)
     {
         return Err(BootstrapError::Invalid(format!(
@@ -212,7 +213,7 @@ pub fn start(exec: &dyn Fn(&str) -> ExecResult, opts: &Options) -> Result<Connec
     for server in candidates {
         let mut locale = "en_US.UTF-8";
         loop {
-            let line = command(server, opts.ports.as_deref(), locale);
+            let line = command(server, ports, locale);
             let (code, out) = exec(&line).map_err(BootstrapError::Exec)?;
             if let Some(connect) = parse_connect(&out) {
                 return connect.map_err(BootstrapError::Failed);
@@ -287,8 +288,13 @@ mod tests {
             assert!(matches!(err, BootstrapError::Invalid(_)), "{bad_ports}: {err:?}");
         }
 
-        for good_ports in ["60001", "60000:61000", "1:65535"] {
-            let ok_exec = |_: &str| -> ExecResult {
+        for good_ports in ["60001", "60000:61000", " 60000:61000 ", "1:65535"] {
+            let trimmed_expected = good_ports.trim().to_owned();
+            let ok_exec = |line: &str| -> ExecResult {
+                assert!(
+                    line.contains(&format!("-p {trimmed_expected}\"")),
+                    "expected trimmed port in command line: {line}"
+                );
                 Ok((Some(0), "MOSH CONNECT 60001 4+m5V9hS6B4h0Q3pX8j1Kw".into()))
             };
             let res = start(

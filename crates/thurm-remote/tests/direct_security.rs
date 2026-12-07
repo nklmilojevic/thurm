@@ -307,3 +307,39 @@ fn loopback_normalization_covers_v4_v6_mapped_and_localhost_domains() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn identity_file_and_known_hosts_reject_intermediate_symlinks() {
+    let dir = temp_dir("ancestor-sym");
+    let real_dir = dir.join("real");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let key = real_dir.join("id_ed25519");
+    std::fs::write(&key, b"PRIVATE KEY DATA").unwrap();
+    std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let kh = real_dir.join("known_hosts");
+    std::fs::write(&kh, "").unwrap();
+
+    let sym_dir = dir.join("sym_dir");
+    std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+
+    let res_id = load_identity_file(&sym_dir.join("id_ed25519"));
+    assert!(
+        matches!(res_id, Err(DirectResolveError::UnsafeIdentityFile(_))),
+        "expected UnsafeIdentityFile for intermediate dir symlink, got {res_id:?}"
+    );
+
+    let res_kh = thurm_remote::direct::lookup_known_hosts(
+        &[sym_dir.join("known_hosts")],
+        &["example.com".into()],
+        Path::new("ssh-keygen"),
+    );
+    assert!(
+        res_kh.is_err(),
+        "expected intermediate dir symlink rejection for known_hosts, got {res_kh:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -2756,24 +2756,33 @@ impl Inner {
         pane: &Arc<Mutex<Pane>>,
         size: PaneSize,
     ) -> Result<(), BootstrapError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(BootstrapError::Failed("the connection is closing".into()));
+        }
         let opts = bootstrap::Options {
             server: self.target.mosh_server.clone(),
             ports: self.target.mosh_ports.clone(),
         };
         let exec = |line: &str| session.exec(line, EXEC_TIMEOUT).map_err(|e| e.to_string());
         let connect = bootstrap::start(&exec, &opts)?;
+        let rt_handle = {
+            if self.closed.load(Ordering::SeqCst) {
+                None
+            } else {
+                self.mosh_rt.lock().as_ref().map(|rt| rt.handle().clone())
+            }
+        };
+        let Some(rt_handle) = rt_handle else {
+            if let Some(pid) = connect.pid {
+                kill_with_timeout(session, &[pid], Duration::from_secs(2));
+            }
+            return Err(BootstrapError::Failed("the connection is closing".into()));
+        };
         let id = pane.lock().id;
         let me = Arc::downgrade(self);
         let (answered, answer) = std::sync::mpsc::sync_channel(1);
         let mut p = pane.lock();
         let initial = p.term.serialize_state();
-        let rt_handle = self
-            .mosh_rt
-            .lock()
-            .as_ref()
-            .expect("the mosh runtime")
-            .handle()
-            .clone();
         let started = MoshSession::start(
             &rt_handle,
             SocketAddr::new(ip, connect.port),
@@ -2797,6 +2806,14 @@ impl Inner {
                 return Err(BootstrapError::Failed(format!("udp: {e}")));
             }
         };
+        if self.closed.load(Ordering::SeqCst) {
+            drop(p);
+            mosh.close();
+            if let Some(pid) = connect.pid {
+                kill_with_timeout(session, &[pid], Duration::from_secs(2));
+            }
+            return Err(BootstrapError::Failed("the connection is closing".into()));
+        }
         p.backend = Backend::Mosh {
             session: mosh,
             pid: connect.pid,

@@ -2426,6 +2426,7 @@ enum DirectHostErrorKind: String, Sendable {
     case unsafeIdentityFile = "unsafe_identity_file"
     case identityFileReadFailed = "identity_file_read_failed"
     case unsupportedProxyConfig = "unsupported_proxy_config"
+    case invalidConfig = "invalid_config"
     case tailscaleCheckRequired = "tailscale_check_required"
     case authCancelled = "auth_cancelled"
     case authFailed = "auth_failed"

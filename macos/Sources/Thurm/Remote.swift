@@ -923,9 +923,9 @@ final class Remotes {
     /// Ends the modal session of `window`, once it is the one in front.
     private static func abortWhenFront(_ window: NSWindow) {
         // Answered or closed meanwhile: nothing to end.
-        guard window.isVisible, NSApp.modalWindow != nil else { return }
-        if NSApp.modalWindow === window {
-            NSApp.abortModal()
+        guard window.isVisible, NSApp?.modalWindow != nil else { return }
+        if NSApp?.modalWindow === window {
+            NSApp?.abortModal()
             return
         }
         let retry = Timer(timeInterval: 0.5, repeats: false) { _ in

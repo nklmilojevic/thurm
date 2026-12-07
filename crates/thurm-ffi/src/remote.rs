@@ -90,6 +90,7 @@ struct DirectHostState {
     attention_kind: Option<String>,
     message: Option<String>,
     connection_id: Option<u64>,
+    last_disconnected_id: u64,
     settings: u64,
     destination: DirectDestination,
 }
@@ -389,6 +390,7 @@ fn sync_with(m: &mut Manager, loaded: Result<Config, String>) -> SyncResult {
                     attention_kind: None,
                     message: None,
                     connection_id: None,
+                    last_disconnected_id: 0,
                     settings: 0,
                     destination: dest,
                 };
@@ -722,6 +724,7 @@ pub(crate) fn direct_disconnected(name: &str, connection_id: u64) {
         let Some(d) = m.direct_hosts.get_mut(name) else {
             return;
         };
+        d.last_disconnected_id = d.last_disconnected_id.max(connection_id);
         if d.connection_id != Some(connection_id) {
             return;
         }
@@ -730,6 +733,39 @@ pub(crate) fn direct_disconnected(name: &str, connection_id: u64) {
             d.phase = DirectHostPhase::Offline;
             d.message = None;
         }
+        Some((m.cb_gen, d.to_status()))
+    };
+    if let Some((cb_gen, status)) = update {
+        emit_direct_status(cb_gen, &status);
+    }
+}
+
+fn register_direct_connection(name: &str, connection_id: u64) {
+    let mut g = MANAGER.lock();
+    if let Some(m) = g.as_mut()
+        && let Some(d) = m.direct_hosts.get_mut(name)
+    {
+        d.connection_id = Some(connection_id);
+    }
+}
+
+fn mark_direct_connected(name: &str, connection_id: u64) {
+    let update = {
+        let mut g = MANAGER.lock();
+        let Some(m) = g.as_mut() else {
+            return;
+        };
+        let Some(d) = m.direct_hosts.get_mut(name) else {
+            return;
+        };
+        // If the connection's reader thread already fired `direct_disconnected(connection_id)`
+        // before `mark_direct_connected` acquired the lock, do not promote back to Connected.
+        if d.last_disconnected_id >= connection_id || d.connection_id != Some(connection_id) {
+            return;
+        }
+        d.phase = DirectHostPhase::Connected;
+        d.attention_kind = None;
+        d.message = None;
         Some((m.cb_gen, d.to_status()))
     };
     if let Some((cb_gen, status)) = update {
@@ -1787,7 +1823,7 @@ fn map_direct_resolve_error(e: &thurm_remote::direct::DirectResolveError) -> (St
         E::UnsafeAgentSocket(_) => ("unsafe_agent_socket", true),
         E::UnsafeIdentityFile(_) => ("unsafe_identity_file", true),
         E::IdentityFileReadFailed(_) => ("identity_file_read_failed", true),
-        E::InvalidConfig(_) | E::InvalidAddress(_) => ("failed", true),
+        E::InvalidConfig(_) | E::InvalidAddress(_) => ("invalid_config", true),
         E::SshConfigLookupFailed(_) | E::WireGuard(_) | E::Other(_) => ("failed", false),
     };
     (crate::direct_failure_json(kind, e, None, None), attention)
@@ -1822,6 +1858,7 @@ fn direct_error_kind(json_err: &str) -> (&'static str, String) {
         "unsafe_identity_file" => "unsafe_identity_file",
         "identity_file_read_failed" => "identity_file_read_failed",
         "unsupported_proxy_config" => "unsupported_proxy_config",
+        "invalid_config" => "invalid_config",
         "tailscale_check_required" => "tailscale_check_required",
         "auth_cancelled" => "auth_cancelled",
         "auth_failed" => "auth_failed",
@@ -2096,6 +2133,9 @@ pub unsafe extern "C" fn thurm_direct_connect_host(
                     crate::map_direct_connect_error(&e)
                 }
             })?;
+            // Register `conn_id` BEFORE `Client::from_stream_timeout` spawns its reader thread
+            // so an immediate EOF / `direct_disconnected(conn_id)` is never dropped.
+            register_direct_connection(&name, conn_id);
             let client = ::thurm_client::Client::from_stream_timeout(
                 stream,
                 &client_name,
@@ -2113,13 +2153,9 @@ pub unsafe extern "C" fn thurm_direct_connect_host(
 
     match res {
         Ok(ptr) => {
-            update_direct_host_state(
-                &name,
-                DirectHostPhase::Connected,
-                None,
-                None,
-                connected_id,
-            );
+            if let Some(cid) = connected_id {
+                mark_direct_connected(&name, cid);
+            }
             ptr
         }
         Err(json_err) => {
@@ -2161,14 +2197,17 @@ pub unsafe extern "C" fn thurm_direct_probe_host_json(
     else {
         set_direct_err(
             err,
-            crate::direct_failure_json("failed", "address must not be empty", None, None),
+            crate::direct_failure_json("invalid_config", "address must not be empty", None, None),
         );
         return std::ptr::null_mut();
     };
     let parsed = match add::parse_direct_address(address) {
         Ok(p) => p,
         Err(e) => {
-            set_direct_err(err, crate::direct_failure_json("failed", e, None, None));
+            set_direct_err(
+                err,
+                crate::direct_failure_json("invalid_config", e, None, None),
+            );
             return std::ptr::null_mut();
         }
     };
@@ -2176,7 +2215,10 @@ pub unsafe extern "C" fn thurm_direct_probe_host_json(
         Some(u) if !u.trim().is_empty() => {
             let trimmed = u.trim();
             if let Err(e) = thurm_config::validate_remote_user(trimmed) {
-                set_direct_err(err, crate::direct_failure_json("failed", e, None, None));
+                set_direct_err(
+                    err,
+                    crate::direct_failure_json("invalid_config", e, None, None),
+                );
                 return std::ptr::null_mut();
             }
             Some(trimmed.to_owned())
@@ -2190,7 +2232,10 @@ pub unsafe extern "C" fn thurm_direct_probe_host_json(
     if let Some(ref wg) = wg_profile
         && let Err(e) = thurm_config::validate_wireguard_name(wg)
     {
-        set_direct_err(err, crate::direct_failure_json("failed", e, None, None));
+        set_direct_err(
+            err,
+            crate::direct_failure_json("invalid_config", e, None, None),
+        );
         return std::ptr::null_mut();
     }
     let host_keys: Vec<String> = match unsafe { opt_str(host_keys_json) }
@@ -2201,7 +2246,10 @@ pub unsafe extern "C" fn thurm_direct_probe_host_json(
             Ok(list) => {
                 for fk in &list {
                     if let Err(e) = thurm_config::validate_host_key_fingerprint(fk) {
-                        set_direct_err(err, crate::direct_failure_json("failed", e, None, None));
+                        set_direct_err(
+                            err,
+                            crate::direct_failure_json("invalid_config", e, None, None),
+                        );
                         return std::ptr::null_mut();
                     }
                 }
@@ -2210,7 +2258,12 @@ pub unsafe extern "C" fn thurm_direct_probe_host_json(
             Err(e) => {
                 set_direct_err(
                     err,
-                    crate::direct_failure_json("failed", format!("invalid host_keys_json: {e}"), None, None),
+                    crate::direct_failure_json(
+                        "invalid_config",
+                        format!("invalid host_keys_json: {e}"),
+                        None,
+                        None,
+                    ),
                 );
                 return std::ptr::null_mut();
             }
@@ -3902,6 +3955,34 @@ mod tests {
             MANAGER.lock().as_ref().unwrap().direct_hosts["box"].phase,
             DirectHostPhase::Offline
         );
+
+        // 4. Early EOF race: `direct_disconnected(cid)` firing after `register_direct_connection(cid)`
+        //    and before `mark_direct_connected(cid)` must leave the host Offline (never Connected).
+        update_direct_host_state("box", DirectHostPhase::Connecting, None, None, None);
+        let early_cid = 7777;
+        register_direct_connection("box", early_cid);
+        direct_disconnected("box", early_cid);
+        assert_eq!(
+            MANAGER.lock().as_ref().unwrap().direct_hosts["box"].phase,
+            DirectHostPhase::Offline
+        );
+        mark_direct_connected("box", early_cid);
+        assert_eq!(
+            MANAGER.lock().as_ref().unwrap().direct_hosts["box"].phase,
+            DirectHostPhase::Offline,
+            "mark_direct_connected must not overwrite an earlier disconnect for the same connection_id"
+        );
+
+        // 5. InvalidConfig / InvalidAddress map to `"invalid_config"` + `NeedsAttention`.
+        for err_val in [
+            thurm_remote::direct::DirectResolveError::InvalidConfig("bad config".into()),
+            thurm_remote::direct::DirectResolveError::InvalidAddress("bad addr".into()),
+        ] {
+            let (json_str, is_attn) = map_direct_resolve_error(&err_val);
+            assert!(is_attn);
+            let (kind, _) = direct_error_kind(&json_str);
+            assert_eq!(kind, "invalid_config", "{json_str}");
+        }
 
         thurm_remotes_stop();
         let _ = std::fs::remove_dir_all(&dir);

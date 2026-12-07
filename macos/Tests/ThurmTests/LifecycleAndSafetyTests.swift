@@ -734,7 +734,7 @@ final class LifecycleAndSafetyTests: XCTestCase {
             currentEventSeq: { _ in 0 }
         )
 
-        // When epoch mismatches (0 vs 1), dropWithoutClose must NOT close on wrong epoch.
+        // When epoch mismatches (0 vs 999), dropWithoutClose must NOT close on wrong epoch.
         let keptEpochZero = sm.validateOrCleanupAsyncPane(
             orphan,
             expectedEpoch: 999,
@@ -744,8 +744,24 @@ final class LifecycleAndSafetyTests: XCTestCase {
         XCTAssertFalse(keptEpochZero)
         XCTAssertTrue(recorder.panes.isEmpty)
 
-        // Note: Core.shared.isConnected("lab") is false in unit test without live client,
-        // so disconnectAllAndWait(timeoutMs: 100) also completes cleanly and non-blockingly.
+        // When controller has closed/deallocated (controller == nil, requiresController == true)
+        // on the live matching epoch, validateOrCleanupAsyncPane must send ClosePane (.orphanClosePane)
+        // so direct shells/mosh-servers are never leaked.
+        let liveEpoch = Core.shared.connectionEpoch(for: "lab")
+        let keptOrphan = sm.validateOrCleanupAsyncPane(
+            orphan,
+            expectedEpoch: liveEpoch,
+            controller: nil,
+            requiresController: true
+        )
+        XCTAssertFalse(keptOrphan)
+        XCTAssertEqual(recorder.panes, [orphan])
+
+        // DirectHostErrorKind.invalidConfig maps cleanly and halts auto-retry via requiresAttention.
+        let invalidCfgErr = DirectHostConnectError.parse(#"{"kind":"invalid_config","message":"invalid host config"}"#)
+        XCTAssertEqual(invalidCfgErr.kind, .invalidConfig)
+        XCTAssertTrue(invalidCfgErr.kind.requiresAttention)
+
         Core.shared.disconnectAllAndWait(timeoutMs: 100)
         XCTAssertFalse(Core.shared.isDirectHost(localHost))
     }

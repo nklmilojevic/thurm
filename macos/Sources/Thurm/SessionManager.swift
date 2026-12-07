@@ -504,7 +504,7 @@ final class SessionManager: NSObject, CoreDelegate {
     ) -> Bool {
         let decision = AsyncPaneCompletionPolicy.decide(
             isTerminating: isTerminating,
-            isConnected: Core.shared.isConnected(pane.host),
+            isConnected: undoCloseTransport.isConnected(pane.host),
             expectedEpoch: expectedEpoch,
             currentEpoch: Core.shared.connectionEpoch(for: pane.host),
             requiresController: requiresController,
@@ -605,8 +605,8 @@ final class SessionManager: NSObject, CoreDelegate {
     /// The controller of the key window, else the last key one (the quick terminal only while
     /// it is on screen).
     var currentController: TerminalWindowController? {
-        if let c = NSApp.keyWindow?.windowController as? TerminalWindowController, !c.isClosed { return c }
-        if let c = NSApp.mainWindow?.windowController as? TerminalWindowController, !c.isClosed { return c }
+        if let c = NSApp?.keyWindow?.windowController as? TerminalWindowController, !c.isClosed { return c }
+        if let c = NSApp?.mainWindow?.windowController as? TerminalWindowController, !c.isClosed { return c }
         if let c = lastKeyController, !c.isClosed, !c.isQuick || QuickTerminal.shared.isShown { return c }
         return currentRegularController
     }
@@ -614,7 +614,7 @@ final class SessionManager: NSObject, CoreDelegate {
     /// `currentController`, or the last regular window's when that is the quick terminal: where
     /// new tabs and workspaces go.
     var currentRegularController: TerminalWindowController? {
-        if let c = NSApp.keyWindow?.windowController as? TerminalWindowController, !c.isClosed, !c.isQuick {
+        if let c = NSApp?.keyWindow?.windowController as? TerminalWindowController, !c.isClosed, !c.isQuick {
             return c
         }
         if let c = lastRegularKeyController, !c.isClosed { return c }
@@ -750,7 +750,17 @@ final class SessionManager: NSObject, CoreDelegate {
                         expectedEpoch: epoch,
                         controller: window,
                         requiresController: hadWindow
-                    ) else { return }
+                    ) else {
+                        if let targetWSID,
+                           let orphanWS = self.workspace(targetWSID),
+                           !self.isShown(orphanWS),
+                           orphanWS.hiddenTabs.isEmpty,
+                           (orphanWS.cachedTabs?.isEmpty ?? true) {
+                            self.workspaces.removeAll { $0 === orphanWS }
+                            self.refreshSidebars()
+                        }
+                        return
+                    }
                     let resolvedWS = targetWSID.flatMap { self.workspace($0) }
                     if targetWSID != nil && resolvedWS == nil {
                         self.sendClosePane(pane)
@@ -993,15 +1003,15 @@ final class SessionManager: NSObject, CoreDelegate {
                     let toastView = (c?.isClosed == false ? c : self.currentController)?.content.focusedView
                     toastView?.showToast(error.localizedDescription, duration: 5)
                 case .success(let id):
-                    guard let c,
-                          self.validateOrCleanupAsyncPane(
+                    guard self.validateOrCleanupAsyncPane(
                               id,
                               expectedEpoch: epoch,
                               controller: c,
                               requiresController: true,
                               expectedWorkspaceID: workspaceID,
                               requiredTargetPane: target
-                          ) else { return }
+                          ),
+                          let c else { return }
                     c.content.split(target: target, newPane: id, direction: direction)
                     self.scheduleLayoutSave()
                 }
@@ -1037,15 +1047,15 @@ final class SessionManager: NSObject, CoreDelegate {
                     let toastView = (c?.isClosed == false ? c : self.currentController)?.content.focusedView
                     toastView?.showToast(error.localizedDescription, duration: 5)
                 case .success(let id):
-                    guard let c,
-                          self.validateOrCleanupAsyncPane(
+                    guard self.validateOrCleanupAsyncPane(
                               id,
                               expectedEpoch: epoch,
                               controller: c,
                               requiresController: true,
                               expectedWorkspaceID: workspaceID,
                               requiredTargetPane: target
-                          ) else { return }
+                          ),
+                          let c else { return }
                     c.content.addNewFloating(id)
                     self.scheduleLayoutSave()
                 }
@@ -1291,11 +1301,12 @@ final class SessionManager: NSObject, CoreDelegate {
             }
         }
         c.sidebar?.reload()
-        if activate { NSApp.activate() }
+        if activate { NSApp?.activate() }
     }
 
     func isPaneFocused(_ id: PaneKey) -> Bool {
-        guard NSApp.isActive, let c = NSApp.keyWindow?.windowController as? TerminalWindowController else {
+        guard NSApp?.isActive == true,
+              let c = NSApp?.keyWindow?.windowController as? TerminalWindowController else {
             return false
         }
         return c.content.focusedPane == id
@@ -1320,7 +1331,8 @@ final class SessionManager: NSObject, CoreDelegate {
     /// the keyboard focus stays until the user next moves the focus. Also runs when a zoom
     /// changes which panes are on screen.
     func withdrawNotificationsOnScreen() {
-        guard NSApp.isActive, let c = NSApp.keyWindow?.windowController as? TerminalWindowController else {
+        guard NSApp?.isActive == true,
+              let c = NSApp?.keyWindow?.windowController as? TerminalWindowController else {
             return
         }
         Notifications.shared.withdraw(panes: Set(c.content.visiblePaneIds))
@@ -1357,7 +1369,7 @@ final class SessionManager: NSObject, CoreDelegate {
 
     func refreshLockBadges() {
         let show = SecureInput.shared.isActive && config.secureInputIndicator
-        let key = NSApp.keyWindow?.windowController as? TerminalWindowController
+        let key = NSApp?.keyWindow?.windowController as? TerminalWindowController
         for t in liveTabs {
             for (id, view) in t.content.views {
                 view.setLockBadgeVisible(show && t.windowController === key && t.isSelected
@@ -1380,7 +1392,7 @@ final class SessionManager: NSObject, CoreDelegate {
 
     func updateDockBadge() {
         // On screen in the active window's tab counts as read.
-        if NSApp.isActive, let c = NSApp.keyWindow?.windowController as? TerminalWindowController {
+        if NSApp?.isActive == true, let c = NSApp?.keyWindow?.windowController as? TerminalWindowController {
             for id in c.content.visiblePaneIds where hasBadgeableAlert(id) {
                 seenAlerts.insert(id)
             }
@@ -1395,7 +1407,7 @@ final class SessionManager: NSObject, CoreDelegate {
         }.map(\.key)
         let extraUnreadTabs = unreadTabsNotCoveredBy(Set(unseenAlertPanes))
         let count = unseenAlertPanes.count + extraUnreadTabs
-        NSApp.dockTile.badgeLabel = count > 0 ? "\(count)" : nil
+        NSApp?.dockTile.badgeLabel = count > 0 ? "\(count)" : nil
     }
 
     func invalidateVisiblePresentedFrames() {

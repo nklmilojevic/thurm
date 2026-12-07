@@ -1,12 +1,99 @@
 //! CLI integration tests for `mode = "direct"` remote hosts (`thurm remote add/list/status/edit`
-//! and daemon-only command guardrails).
+//! and daemon-only command guardrails) using a real loopback `sshd` KEX endpoint.
 
+use std::net::{TcpListener, TcpStream};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Child, Command, Output, Stdio};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use serde_json::Value;
+
+struct Sshd {
+    child: Child,
+    port: u16,
+}
+
+impl Drop for Sshd {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn find_sshd() -> Option<PathBuf> {
+    let from_path = std::env::var_os("PATH").and_then(|p| {
+        std::env::split_paths(&p)
+            .map(|d| d.join("sshd"))
+            .find(|p| p.is_file())
+    });
+    from_path
+        .or_else(|| Some(PathBuf::from("/usr/sbin/sshd")).filter(|p| p.is_file()))
+        .and_then(|p| std::fs::canonicalize(p).ok())
+}
+
+fn free_port() -> u16 {
+    TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn spawn_loopback_sshd(dir: &Path, host_key_path: &Path) -> Option<Sshd> {
+    let Some(sshd) = find_sshd() else {
+        assert!(
+            std::env::var_os("THURM_REQUIRE_SSHD").is_none(),
+            "no sshd found, and THURM_REQUIRE_SSHD is set"
+        );
+        eprintln!("note: no sshd found; skipping remote_direct sshd KEX test");
+        return None;
+    };
+
+    let port = free_port();
+    let auth_keys = dir.join("authorized_keys");
+    std::fs::write(&auth_keys, "").unwrap();
+    let cfg_path = dir.join("sshd_config");
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "Port {port}\n\
+             ListenAddress 127.0.0.1\n\
+             HostKey {}\n\
+             AuthorizedKeysFile {}\n\
+             PasswordAuthentication no\n\
+             KbdInteractiveAuthentication no\n\
+             PubkeyAuthentication yes\n\
+             StrictModes no\n\
+             PidFile {}/sshd.pid\n",
+            host_key_path.display(),
+            auth_keys.display(),
+            dir.display(),
+        ),
+    )
+    .unwrap();
+
+    let child = Command::new(&sshd)
+        .arg("-D")
+        .arg("-f")
+        .arg(&cfg_path)
+        .arg("-E")
+        .arg(dir.join("sshd.log"))
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start loopback sshd");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(Instant::now() < deadline, "loopback sshd did not listen on {port}");
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    Some(Sshd { child, port })
+}
 
 fn temp_dir(name: &str) -> PathBuf {
     static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -24,8 +111,8 @@ fn sha256_fingerprint_from_pub_line(pub_line: &str) -> String {
     use std::io::Write as _;
     let mut child = Command::new("ssh-keygen")
         .args(["-lf", "-"])
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
         .spawn()
         .unwrap();
     child
@@ -43,13 +130,12 @@ fn sha256_fingerprint_from_pub_line(pub_line: &str) -> String {
         .to_owned()
 }
 
-fn run_thurm(env_root: &Path, path_env: &str, args: &[&str]) -> Output {
+fn run_thurm(env_root: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_thurm"))
         .env("HOME", env_root.join("home"))
         .env("THURM_CONFIG_DIR", env_root.join("config"))
         .env("THURM_STATE_DIR", env_root.join("state"))
         .env("THURM_SOCKET", env_root.join("nonexistent.sock"))
-        .env("PATH", path_env)
         .env_remove("SSH_AUTH_SOCK")
         .args(args)
         .output()
@@ -63,13 +149,12 @@ fn cli_remote_direct_add_trust_list_status_edit_and_daemon_exclusions() {
     let ssh_dir = home.join(".ssh");
     let cfg_dir = dir.join("config");
     let state_dir = dir.join("state");
-    let bin_dir = dir.join("bin");
-    for d in [&ssh_dir, &cfg_dir, &state_dir, &bin_dir] {
+    for d in [&ssh_dir, &cfg_dir, &state_dir] {
         std::fs::create_dir_all(d).unwrap();
     }
     std::fs::set_permissions(&ssh_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
 
-    // Generate an Ed25519 host keypair and an empty known_hosts.
+    // Generate an Ed25519 host keypair and start a real loopback sshd KEX listener.
     let host_key_path = dir.join("host_ed25519");
     let ok = Command::new("ssh-keygen")
         .args(["-q", "-t", "ed25519", "-N", "", "-f"])
@@ -84,6 +169,12 @@ fn cli_remote_direct_add_trust_list_status_edit_and_daemon_exclusions() {
         .to_owned();
     let expected_fp = sha256_fingerprint_from_pub_line(&pub_line);
 
+    let Some(sshd) = spawn_loopback_sshd(&dir, &host_key_path) else {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    let endpoint = format!("me@127.0.0.1:{}", sshd.port);
+
     let known_hosts = ssh_dir.join("known_hosts");
     std::fs::write(&known_hosts, "").unwrap();
     std::fs::write(
@@ -95,27 +186,14 @@ fn cli_remote_direct_add_trust_list_status_edit_and_daemon_exclusions() {
              \n\
              Host proxied\n\
              \tHostName 127.0.0.1\n\
+             \tPort {}\n\
              \tUser alice\n\
              \tProxyJump bastion\n",
-            known_hosts.display()
+            known_hosts.display(),
+            sshd.port,
         ),
     )
     .unwrap();
-
-    // Create deterministic ssh-keyscan stub returning the generated Ed25519 public key.
-    let keyscan_stub = bin_dir.join("ssh-keyscan");
-    let mut parts = pub_line.split_whitespace();
-    let key_type = parts.next().unwrap();
-    let key_b64 = parts.next().unwrap();
-    std::fs::write(
-        &keyscan_stub,
-        format!("#!/bin/sh\nprintf '[127.0.0.1]:2222 {key_type} {key_b64}\\n'\n"),
-    )
-    .unwrap();
-    std::fs::set_permissions(&keyscan_stub, std::fs::Permissions::from_mode(0o755)).unwrap();
-
-    let orig_path = std::env::var("PATH").unwrap_or_default();
-    let path_env = format!("{}:{orig_path}", bin_dir.display());
 
     // Pre-seed a WireGuard profile in config.toml.
     let wg_priv = base64::engine::general_purpose::STANDARD.encode([1u8; 32]);
@@ -133,27 +211,14 @@ fn cli_remote_direct_add_trust_list_status_edit_and_daemon_exclusions() {
     .unwrap();
 
     // 1. Non-TTY & --yes without --host-key fail closed when known_hosts is empty.
-    let out_no_tty = run_thurm(
-        &dir,
-        &path_env,
-        &["remote", "add", "lab", "me@127.0.0.1:2222", "--mode", "direct"],
-    );
+    let out_no_tty = run_thurm(&dir, &["remote", "add", "lab", &endpoint, "--mode", "direct"]);
     assert!(!out_no_tty.status.success());
     let err_no_tty = String::from_utf8_lossy(&out_no_tty.stderr);
     assert!(err_no_tty.contains("--host-key"), "{err_no_tty}");
 
     let out_yes = run_thurm(
         &dir,
-        &path_env,
-        &[
-            "remote",
-            "add",
-            "lab",
-            "me@127.0.0.1:2222",
-            "--mode",
-            "direct",
-            "--yes",
-        ],
+        &["remote", "add", "lab", &endpoint, "--mode", "direct", "--yes"],
     );
     assert!(!out_yes.status.success());
     let err_yes = String::from_utf8_lossy(&out_yes.stderr);
@@ -165,12 +230,11 @@ fn cli_remote_direct_add_trust_list_status_edit_and_daemon_exclusions() {
     // 2. Reject invalid flag/mode/config combinations.
     let out_bad_mode = run_thurm(
         &dir,
-        &path_env,
         &[
             "remote",
             "add",
             "bad1",
-            "me@127.0.0.1:2222",
+            &endpoint,
             "--mode",
             "thurmd",
             "--transport",
@@ -181,21 +245,12 @@ fn cli_remote_direct_add_trust_list_status_edit_and_daemon_exclusions() {
 
     let out_ws = run_thurm(
         &dir,
-        &path_env,
-        &[
-            "remote",
-            "add",
-            "bad2",
-            "ws://box.ts.net:7443",
-            "--mode",
-            "direct",
-        ],
+        &["remote", "add", "bad2", "ws://box.ts.net:7443", "--mode", "direct"],
     );
     assert!(!out_ws.status.success());
 
     let out_wg_mosh_only = run_thurm(
         &dir,
-        &path_env,
         &[
             "remote",
             "add",
@@ -215,7 +270,6 @@ fn cli_remote_direct_add_trust_list_status_edit_and_daemon_exclusions() {
 
     let out_proxy = run_thurm(
         &dir,
-        &path_env,
         &[
             "remote",
             "add",
@@ -234,12 +288,11 @@ fn cli_remote_direct_add_trust_list_status_edit_and_daemon_exclusions() {
     let wrong_fp = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU";
     let out_mismatch = run_thurm(
         &dir,
-        &path_env,
         &[
             "remote",
             "add",
             "bad5",
-            "me@127.0.0.1:2222",
+            &endpoint,
             "--mode",
             "direct",
             "--host-key",
@@ -250,15 +303,15 @@ fn cli_remote_direct_add_trust_list_status_edit_and_daemon_exclusions() {
     let err_mismatch = String::from_utf8_lossy(&out_mismatch.stderr);
     assert!(err_mismatch.contains("mismatch"), "{err_mismatch}");
 
-    // 3. Valid --mode direct --host-key persists [[remote]] with mode="direct", forward_links=false.
+    // 3. Valid --mode direct --host-key probes live sshd KEX, matches expected_fp,
+    //    and persists [[remote]] with mode="direct", forward_links=false.
     let out_add = run_thurm(
         &dir,
-        &path_env,
         &[
             "remote",
             "add",
             "lab",
-            "me@127.0.0.1:2222",
+            &endpoint,
             "--mode",
             "direct",
             "--transport",
@@ -284,12 +337,12 @@ fn cli_remote_direct_add_trust_list_status_edit_and_daemon_exclusions() {
     assert_eq!(lab.mosh_ports.as_deref(), Some("60000:60100"));
 
     // 4. `remote list` and `remote list --json`.
-    let out_list = run_thurm(&dir, &path_env, &["remote", "list"]);
+    let out_list = run_thurm(&dir, &["remote", "list"]);
     assert!(out_list.status.success());
     let list_text = String::from_utf8_lossy(&out_list.stdout);
     assert!(list_text.contains("direct (mosh)"), "{list_text}");
 
-    let out_list_json = run_thurm(&dir, &path_env, &["remote", "list", "--json"]);
+    let out_list_json = run_thurm(&dir, &["remote", "list", "--json"]);
     assert!(out_list_json.status.success());
     let list_v: Value = serde_json::from_slice(&out_list_json.stdout).unwrap();
     assert_eq!(list_v[0]["name"], "lab");
@@ -298,7 +351,7 @@ fn cli_remote_direct_add_trust_list_status_edit_and_daemon_exclusions() {
     assert_eq!(list_v[0]["transport"], "direct");
 
     // 5. `remote status`, `remote status --probe`, and `--json`.
-    let out_status = run_thurm(&dir, &path_env, &["remote", "status", "lab"]);
+    let out_status = run_thurm(&dir, &["remote", "status", "lab"]);
     assert!(
         out_status.status.success(),
         "{}",
@@ -308,11 +361,7 @@ fn cli_remote_direct_add_trust_list_status_edit_and_daemon_exclusions() {
     assert!(status_text.contains("direct"), "{status_text}");
     assert!(!status_text.contains("daemon socket missing"), "{status_text}");
 
-    let out_probe = run_thurm(
-        &dir,
-        &path_env,
-        &["remote", "status", "lab", "--probe", "--json"],
-    );
+    let out_probe = run_thurm(&dir, &["remote", "status", "lab", "--probe", "--json"]);
     assert!(
         out_probe.status.success(),
         "{}",
@@ -322,11 +371,11 @@ fn cli_remote_direct_add_trust_list_status_edit_and_daemon_exclusions() {
     assert_eq!(probe_v["mode"], "direct");
     assert_eq!(probe_v["probe"]["ok"], true);
     assert_eq!(probe_v["probe"]["trusted"], true);
+    assert_eq!(probe_v["probe"]["presented"][0]["fingerprint"], expected_fp);
 
     // 6. `remote edit` updates direct fields and enforces mosh_only + wireguard validation.
     let out_edit_ok = run_thurm(
         &dir,
-        &path_env,
         &[
             "remote",
             "edit",
@@ -342,11 +391,7 @@ fn cli_remote_direct_add_trust_list_status_edit_and_daemon_exclusions() {
         "{}",
         String::from_utf8_lossy(&out_edit_ok.stderr)
     );
-    let out_edit_bad = run_thurm(
-        &dir,
-        &path_env,
-        &["remote", "edit", "lab", "--wireguard", "wg0"],
-    );
+    let out_edit_bad = run_thurm(&dir, &["remote", "edit", "lab", "--wireguard", "wg0"]);
     assert!(!out_edit_bad.status.success());
 
     // 7. Daemon-only commands reject direct hosts cleanly.
@@ -358,7 +403,7 @@ fn cli_remote_direct_add_trust_list_status_edit_and_daemon_exclusions() {
         &["remote", "install", "lab"],
         &["remote", "doctor", "lab"],
     ] {
-        let out = run_thurm(&dir, &path_env, args);
+        let out = run_thurm(&dir, args);
         assert!(!out.status.success(), "{args:?} unexpectedly succeeded");
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(
@@ -367,5 +412,6 @@ fn cli_remote_direct_add_trust_list_status_edit_and_daemon_exclusions() {
         );
     }
 
+    drop(sshd);
     let _ = std::fs::remove_dir_all(&dir);
 }

@@ -791,13 +791,22 @@ extension SessionManager {
                 let toastView = (c?.isClosed == false ? c : self.currentController)?.content.focusedView
                 toastView?.showToast(error.localizedDescription, duration: 5)
             case .success(let pane):
-                guard let c,
-                      self.validateOrCleanupAsyncPane(
-                          pane,
-                          expectedEpoch: epoch,
-                          controller: c,
-                          requiresController: true
-                      ) else { return }
+                let valid = self.validateOrCleanupAsyncPane(
+                    pane,
+                    expectedEpoch: epoch,
+                    controller: c,
+                    requiresController: true
+                )
+                guard valid, let c else {
+                    if let ws = self.workspace(targetID),
+                       !self.isShown(ws),
+                       ws.hiddenTabs.isEmpty,
+                       (ws.cachedTabs?.isEmpty ?? true) {
+                        self.workspaces.removeAll { $0 === ws }
+                        self.refreshSidebars()
+                    }
+                    return
+                }
                 guard let ws = self.workspace(targetID) else {
                     self.sendClosePane(pane)
                     return
@@ -1354,7 +1363,7 @@ extension SessionManager {
             groups.append(group(of: c))
         }
         guard groups.count > 1 else { return }
-        let key = NSApp.keyWindow
+        let key = NSApp?.keyWindow
         func rank(_ g: [TerminalWindowController]) -> (Int, Int) {
             (g.flatMap(\.tabs).count, g.contains { $0.window === key } ? 0 : 1)
         }

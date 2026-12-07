@@ -2718,6 +2718,7 @@ dependencies = [
  "signal-hook",
  "thurm-client",
  "thurm-config",
+ "thurm-direct",
  "thurm-proto",
  "thurm-remote",
  "thurm-term",

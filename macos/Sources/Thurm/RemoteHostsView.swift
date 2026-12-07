@@ -964,6 +964,11 @@ private struct HostDetails: View {
     private func saveIdentityFile() {
         let trimmed = identityFile.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let host, trimmed != (host.identityFile ?? "") else { return }
+        if let err = DirectHostValidation.validateIdentityFile(trimmed) {
+            failure = err
+            identityFile = host.identityFile ?? ""
+            return
+        }
         save("identity_file", trimmed)
     }
 
@@ -1413,7 +1418,7 @@ private struct AddHostSheet: View {
                                 saveDirect(pinnedKeys: [tofu.fingerprint])
                             }
                             .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
-                            .disabled(connecting)
+                            .disabled(connecting || directValidationError != nil || effectiveName.isEmpty || trimmedAddress.isEmpty)
                         }
                     }
                 }
@@ -1471,7 +1476,11 @@ private struct AddHostSheet: View {
             }
         }
         .onChange(of: directUser) { _, _ in pendingTofu = nil }
+        .onChange(of: directTransport) { _, _ in pendingTofu = nil }
         .onChange(of: selectedWireGuard) { _, _ in pendingTofu = nil }
+        .onChange(of: identityFile) { _, _ in pendingTofu = nil }
+        .onChange(of: moshServer) { _, _ in pendingTofu = nil }
+        .onChange(of: moshPorts) { _, _ in pendingTofu = nil }
     }
 
     private func formRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {

@@ -14,7 +14,7 @@ use std::io::Read as _;
 use std::net::{IpAddr, Ipv4Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -482,37 +482,184 @@ fn run_ssh_g(
         .map_err(|e| DirectResolveError::SshConfigLookupFailed(e.to_string()))
 }
 
-fn open_regular_nofollow(path: &Path) -> Result<Option<OwnedFd>, DirectResolveError> {
-    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-        DirectResolveError::Other(format!(
-            "path {} contains interior NUL byte",
+enum OpenNofollowError {
+    Symlink(String),
+    Missing(String),
+    Other(String),
+}
+
+fn is_symlink_at(dir_fd: &OwnedFd, seg: &CString) -> bool {
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            seg.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        ) == 0
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFLNK
+    }
+}
+
+fn open_nofollow_components(
+    path: &Path,
+    allow_missing: bool,
+) -> Result<Option<OwnedFd>, OpenNofollowError> {
+    if path.as_os_str().is_empty() {
+        return Err(OpenNofollowError::Other("path cannot be empty".into()));
+    }
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| OpenNofollowError::Other(format!("cannot resolve current directory: {e}")))?
+            .join(path)
+    };
+
+    #[cfg(target_os = "macos")]
+    let abs = {
+        let mut rewritten = abs;
+        for (alias, real) in [
+            ("/tmp", "/private/tmp"),
+            ("/var", "/private/var"),
+            ("/etc", "/private/etc"),
+        ] {
+            if let Ok(rest) = rewritten.strip_prefix(alias) {
+                rewritten = Path::new(real).join(rest);
+                break;
+            }
+        }
+        rewritten
+    };
+
+    let mut parts: Vec<CString> = Vec::new();
+    for comp in abs.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(OpenNofollowError::Symlink(format!(
+                    "{}: parent directory traversal ('..') is not allowed",
+                    path.display()
+                )));
+            }
+            Component::Normal(seg) => {
+                let c = CString::new(seg.as_bytes()).map_err(|_| {
+                    OpenNofollowError::Other(format!(
+                        "path {} contains interior NUL byte",
+                        path.display()
+                    ))
+                })?;
+                parts.push(c);
+            }
+            Component::Prefix(_) => {
+                return Err(OpenNofollowError::Other(format!(
+                    "{}: unsupported path prefix",
+                    path.display()
+                )));
+            }
+        }
+    }
+    let Some((file_name, dir_parts)) = parts.split_last() else {
+        return Err(OpenNofollowError::Other(format!(
+            "{} is not a regular file",
             path.display()
-        ))
-    })?;
-    let fd = unsafe {
+        )));
+    };
+
+    let root_c = CString::new("/").expect("static root path");
+    let root_fd = unsafe {
         libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            root_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
         )
     };
-    if fd < 0 {
+    if root_fd < 0 {
         let err = std::io::Error::last_os_error();
-        if err.kind() == std::io::ErrorKind::NotFound {
-            return Ok(None);
-        }
-        if err.raw_os_error() == Some(libc::ELOOP) {
-            return Err(DirectResolveError::Other(format!(
-                "refusing symlink path {}",
+        return Err(OpenNofollowError::Other(format!(
+            "cannot open root directory: {err}"
+        )));
+    }
+    // SAFETY: `root_fd` is a newly opened descriptor owned exclusively here.
+    let mut cur_dir = unsafe { OwnedFd::from_raw_fd(root_fd) };
+
+    for seg in dir_parts {
+        let next_fd = unsafe {
+            libc::openat(
+                cur_dir.as_raw_fd(),
+                seg.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if next_fd < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::ELOOP)
+                || (err.raw_os_error() == Some(libc::ENOTDIR) && is_symlink_at(&cur_dir, seg))
+            {
+                return Err(OpenNofollowError::Symlink(format!(
+                    "{}: symlinked directory components are not allowed",
+                    path.display()
+                )));
+            }
+            if err.kind() == std::io::ErrorKind::NotFound {
+                if allow_missing {
+                    return Ok(None);
+                }
+                return Err(OpenNofollowError::Missing(format!(
+                    "cannot open {}: {err}",
+                    path.display()
+                )));
+            }
+            return Err(OpenNofollowError::Other(format!(
+                "cannot open {}: {err}",
                 path.display()
             )));
         }
-        return Err(DirectResolveError::Other(format!(
+        // SAFETY: `next_fd` is a newly opened directory fd owned exclusively here.
+        cur_dir = unsafe { OwnedFd::from_raw_fd(next_fd) };
+    }
+
+    let file_fd = unsafe {
+        libc::openat(
+            cur_dir.as_raw_fd(),
+            file_name.as_ptr(),
+            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if file_fd < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return Err(OpenNofollowError::Symlink(format!(
+                "{} must not be a symlink",
+                path.display()
+            )));
+        }
+        if err.kind() == std::io::ErrorKind::NotFound {
+            if allow_missing {
+                return Ok(None);
+            }
+            return Err(OpenNofollowError::Missing(format!(
+                "cannot open {}: {err}",
+                path.display()
+            )));
+        }
+        return Err(OpenNofollowError::Other(format!(
             "cannot open {}: {err}",
             path.display()
         )));
     }
-    // SAFETY: `fd` is a newly opened descriptor exclusively owned here.
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+    // SAFETY: `file_fd` is a newly opened descriptor exclusively owned here.
+    Ok(Some(unsafe { OwnedFd::from_raw_fd(file_fd) }))
+}
+
+fn open_regular_nofollow(path: &Path) -> Result<Option<OwnedFd>, DirectResolveError> {
+    let owned = match open_nofollow_components(path, true) {
+        Ok(Some(fd)) => fd,
+        Ok(None) => return Ok(None),
+        Err(OpenNofollowError::Symlink(msg) | OpenNofollowError::Other(msg)) => {
+            return Err(DirectResolveError::Other(msg));
+        }
+        Err(OpenNofollowError::Missing(_)) => return Ok(None),
+    };
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
         let err = std::io::Error::last_os_error();
@@ -530,36 +677,24 @@ fn open_regular_nofollow(path: &Path) -> Result<Option<OwnedFd>, DirectResolveEr
     Ok(Some(owned))
 }
 
-/// Reads an SSH private key file securely (`O_NOFOLLOW`, regular file, current user owner,
-/// `mode & 0o077 == 0`, bounded `<= 64 KiB`) into a zeroized [`SecretBytes`].
+/// Reads an SSH private key file securely (component-wise `O_NOFOLLOW`, regular file, current
+/// user owner, `mode & 0o077 == 0`, bounded `<= 64 KiB`) into a zeroized [`SecretBytes`].
 pub fn load_identity_file(path: &Path) -> Result<SecretBytes, DirectResolveError> {
-    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-        DirectResolveError::UnsafeIdentityFile(format!(
-            "identity file path {} contains interior NUL byte",
-            path.display()
-        ))
-    })?;
-    let fd = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-        )
-    };
-    if fd < 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ELOOP) {
-            return Err(DirectResolveError::UnsafeIdentityFile(format!(
-                "identity file {} must not be a symlink",
+    let owned = match open_nofollow_components(path, false) {
+        Ok(Some(fd)) => fd,
+        Ok(None) => {
+            return Err(DirectResolveError::IdentityFileReadFailed(format!(
+                "identity file {} not found",
                 path.display()
             )));
         }
-        return Err(DirectResolveError::IdentityFileReadFailed(format!(
-            "cannot open identity file {}: {err}",
-            path.display()
-        )));
-    }
-    // SAFETY: `fd` is a newly opened descriptor exclusively owned here.
-    let owned = unsafe { OwnedFd::from_raw_fd(fd) };
+        Err(OpenNofollowError::Symlink(msg)) => {
+            return Err(DirectResolveError::UnsafeIdentityFile(msg));
+        }
+        Err(OpenNofollowError::Missing(msg) | OpenNofollowError::Other(msg)) => {
+            return Err(DirectResolveError::IdentityFileReadFailed(msg));
+        }
+    };
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(owned.as_raw_fd(), &mut st) } != 0 {
         let err = std::io::Error::last_os_error();
@@ -657,12 +792,8 @@ pub fn resolve_agent_socket_with_env(
             if env.ssh_auth_sock.is_some() {
                 match resolve_ssh_agent_with_env(SshAgent::System, "", env) {
                     Ok(path) => return Ok(Some(path)),
-                    Err(SshAgentError::Unsafe { .. } | SshAgentError::InvalidPath(_)) => {
-                        return Err(DirectResolveError::UnsafeAgentSocket(
-                            resolve_ssh_agent_with_env(SshAgent::System, "", env)
-                                .unwrap_err()
-                                .to_string(),
-                        ));
+                    Err(e @ (SshAgentError::Unsafe { .. } | SshAgentError::InvalidPath(_))) => {
+                        return Err(DirectResolveError::UnsafeAgentSocket(e.to_string()));
                     }
                     Err(SshAgentError::NotFound { .. } | SshAgentError::NotConfigured(_)) => {}
                 }
@@ -784,8 +915,28 @@ fn run_ssh_keygen_find(
     })?;
     let mut stdout_pipe = child.stdout.take().expect("piped");
     let mut stderr_pipe = child.stderr.take().expect("piped");
-    let out_t = std::thread::spawn(move || read_bounded_pipe(&mut stdout_pipe));
-    let err_t = std::thread::spawn(move || read_bounded_pipe(&mut stderr_pipe));
+    let out_t = std::thread::Builder::new()
+        .name("ssh-keygen-stdout".into())
+        .spawn(move || read_bounded_pipe(&mut stdout_pipe))
+        .map_err(|e| {
+            let _ = child.kill();
+            let _ = child.wait();
+            DirectResolveError::Other(format!("cannot spawn ssh-keygen stdout reader: {e}"))
+        })?;
+    let err_t = match std::thread::Builder::new()
+        .name("ssh-keygen-stderr".into())
+        .spawn(move || read_bounded_pipe(&mut stderr_pipe))
+    {
+        Ok(h) => h,
+        Err(e) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = out_t.join();
+            return Err(DirectResolveError::Other(format!(
+                "cannot spawn ssh-keygen stderr reader: {e}"
+            )));
+        }
+    };
 
     let deadline = Instant::now() + SUBPROCESS_TIMEOUT;
     let mut poll_delay = Duration::from_millis(1);

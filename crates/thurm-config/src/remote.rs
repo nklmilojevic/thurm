@@ -186,9 +186,9 @@ impl RemoteConfig {
                         self.name
                     ));
                 }
-                if host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+                if host.chars().any(|c| is_unsafe_unicode_scalar(c) || c.is_whitespace()) {
                     return Err(format!(
-                        "remote {:?}: host must not contain whitespace or control characters",
+                        "remote {:?}: host must not contain whitespace, control, or format characters",
                         self.name
                     ));
                 }
@@ -394,6 +394,34 @@ pub fn validate_remote_icon(icon: &str) -> Result<(), String> {
     Ok(())
 }
 
+fn is_unsafe_unicode_scalar(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
+        )
+}
+
 /// Validates an SSH username override (`user` on `[[remote]]`).
 pub fn validate_remote_user(user: &str) -> Result<(), String> {
     if user.is_empty() {
@@ -403,7 +431,9 @@ pub fn validate_remote_user(user: &str) -> Result<(), String> {
         return Err(format!("user {user:?} must not start with '-'"));
     }
     if user.chars().any(|c| {
-        c.is_whitespace() || c.is_control() || matches!(c, '@' | ':' | '/' | '\'' | '\\' | '"')
+        c.is_whitespace()
+            || is_unsafe_unicode_scalar(c)
+            || matches!(c, '@' | ':' | '/' | '\'' | '\\' | '"' | '%' | '$')
     }) {
         return Err(format!("user {user:?} contains disallowed characters"));
     }
@@ -416,8 +446,8 @@ pub fn validate_identity_file_str(path: &str) -> Result<(), String> {
     if trimmed.is_empty() {
         return Err("identity_file must not be empty".to_owned());
     }
-    if path.chars().any(char::is_control) {
-        return Err("identity_file must not contain control characters".to_owned());
+    if path.chars().any(is_unsafe_unicode_scalar) {
+        return Err("identity_file must not contain control or format characters".to_owned());
     }
     Ok(())
 }
@@ -425,6 +455,9 @@ pub fn validate_identity_file_str(path: &str) -> Result<(), String> {
 /// Validates a `SHA256:<base64>` host key fingerprint (accepting standard unpadded or padded
 /// base64 without whitespace that decodes to exactly 32 bytes).
 pub fn validate_host_key_fingerprint(raw: &str) -> Result<(), String> {
+    if raw.chars().any(is_unsafe_unicode_scalar) {
+        return Err("host_keys entry must not contain control or format characters".to_owned());
+    }
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Err("host_keys entry must not be empty".to_owned());
@@ -522,11 +555,20 @@ fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Validates a `mosh_server` path or executable name (`[A-Za-z0-9._/~-]`, no `..` components).
+/// Validates a `mosh_server` path or executable name (`[A-Za-z0-9._/~-]`, no leading `-` or
+/// `..` components).
 pub fn validate_mosh_server(server: &str) -> Result<(), String> {
+    if server.chars().any(is_unsafe_unicode_scalar) {
+        return Err("mosh_server must not contain control or format characters".to_owned());
+    }
     let trimmed = server.trim();
     if trimmed.is_empty() {
         return Err("mosh_server must not be empty".to_owned());
+    }
+    if trimmed.starts_with('-') {
+        return Err(format!(
+            "mosh_server {trimmed:?} must not start with '-'"
+        ));
     }
     if !trimmed
         .chars()
@@ -1144,5 +1186,14 @@ mode = "direct"
         let (cfg, warnings) = Config::parse_with_warnings(warn_cfg).unwrap();
         assert_eq!(cfg.remote[0].mode, RemoteMode::Direct);
         assert_eq!(warnings.len(), 1);
+    }
+
+    #[test]
+    fn direct_validation_rejects_leading_dash_mosh_server_and_bidi_user() {
+        assert!(validate_mosh_server("-").is_err());
+        assert!(validate_mosh_server("-foo").is_err());
+        assert!(validate_remote_user("alice\u{202E}bob").is_err());
+        assert!(validate_remote_user("alice\u{0600}bob").is_err());
+        assert!(validate_remote_user("alice\u{200B}bob").is_err());
     }
 }

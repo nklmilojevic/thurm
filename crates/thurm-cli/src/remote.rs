@@ -5,11 +5,10 @@
 //! connected to that host.
 
 use std::io::{BufRead, IsTerminal, Write};
-use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::ExitCode;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use thurm_client::{Client, ClientError, ConnectOptions};
 use thurm_config::{Config, DirectTransport, RemoteConfig, RemoteMode};
@@ -17,13 +16,12 @@ use thurm_proto::{CreatePane, PaneSize, Request, Response, UiCommand};
 use thurm_remote::add::{self, AddError, Address, Candidate};
 use thurm_remote::direct::{
     HostKeyTrustStatus, ResolveOptions, ResolvedDirectTarget,
-    parse_ssh_keygen_known_hosts_output, resolve_direct_target_with_options,
+    resolve_direct_target_with_options,
 };
 use thurm_remote::doctor::{self, Report, State};
 use thurm_remote::handoff::{self, Registry, SshHost};
 use thurm_remote::install;
 use thurm_remote::tunnel::{Phase, Status};
-use thurm_remote::wireguard::{WgBridgeOptions, WgPool, WgTcpBridge};
 use thurm_remote::{Ssh, ThurmInfo};
 
 type R = Result<ExitCode, Box<dyn std::error::Error>>;
@@ -310,191 +308,74 @@ fn normalized_host_keys(keys: &[String]) -> Vec<String> {
     out
 }
 
-fn host_key_algorithm_rank(alg: &str) -> usize {
-    match alg {
-        "ssh-ed25519" => 0,
-        "ecdsa-sha2-nistp256" => 1,
-        "ecdsa-sha2-nistp384" => 2,
-        "ecdsa-sha2-nistp521" => 3,
-        _ => 4,
+fn direct_mode_of(t: DirectTransport) -> thurm_direct::Mode {
+    match t {
+        DirectTransport::Mosh => thurm_direct::Mode::Mosh,
+        DirectTransport::MoshOnly => thurm_direct::Mode::MoshOnly,
+        DirectTransport::Ssh => thurm_direct::Mode::Ssh,
     }
-}
-
-fn parse_keyscan_output(stdout: &str) -> (Vec<ProbedHostKey>, Vec<String>) {
-    let mut supported = Vec::new();
-    let mut unsupported = Vec::new();
-    for raw_line in stdout.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let mut fields = line.split_whitespace();
-        let Some(_host) = fields.next() else {
-            continue;
-        };
-        let Some(alg) = fields.next() else {
-            continue;
-        };
-        let Some(_blob) = fields.next() else {
-            continue;
-        };
-        let (fps, _, saw_unsupported) = parse_ssh_keygen_known_hosts_output(line);
-        if let Some(fp) = fps.into_iter().next() {
-            let key = ProbedHostKey {
-                algorithm: alg.to_owned(),
-                fingerprint: fp,
-            };
-            if !supported.contains(&key) {
-                supported.push(key);
-            }
-        } else if saw_unsupported && !unsupported.iter().any(|u| u == alg) {
-            unsupported.push(alg.to_owned());
-        }
-    }
-    supported.sort_by_key(|k| host_key_algorithm_rank(&k.algorithm));
-    (supported, unsupported)
-}
-
-fn read_bounded_probe_pipe(reader: &mut dyn std::io::Read) -> Vec<u8> {
-    const MAX_BYTES: usize = 256 * 1024;
-    let mut out = Vec::new();
-    let mut buf = [0u8; 4096];
-    while out.len() < MAX_BYTES {
-        match reader.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                let take = n.min(MAX_BYTES - out.len());
-                out.extend_from_slice(&buf[..take]);
-                if take < n {
-                    break;
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    out
-}
-
-fn run_ssh_keyscan(host: &str, port: u16) -> Result<String, String> {
-    if host.is_empty()
-        || host.starts_with('-')
-        || host.chars().any(|c| c.is_whitespace() || c.is_control())
-    {
-        return Err(format!("invalid probe hostname {host:?}"));
-    }
-    let mut cmd = Command::new("ssh-keyscan");
-    cmd.args(["-T", "5", "-t", "ed25519,ecdsa,rsa", "-p"])
-        .arg(port.to_string())
-        .arg(host)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("cannot run ssh-keyscan: {e}"))?;
-    let mut stdout_pipe = child.stdout.take().expect("piped");
-    let mut stderr_pipe = child.stderr.take().expect("piped");
-    let out_t = std::thread::spawn(move || read_bounded_probe_pipe(&mut stdout_pipe));
-    let err_t = std::thread::spawn(move || read_bounded_probe_pipe(&mut stderr_pipe));
-
-    let deadline = Instant::now() + Duration::from_secs(7);
-    let mut delay = Duration::from_millis(2);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break s,
-            Ok(None) => {
-                let Some(rem) = deadline
-                    .checked_duration_since(Instant::now())
-                    .filter(|d| !d.is_zero())
-                else {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = out_t.join();
-                    let _ = err_t.join();
-                    return Err("timed out waiting for SSH host key".into());
-                };
-                std::thread::sleep(delay.min(rem));
-                delay = (delay * 2).min(Duration::from_millis(20));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = out_t.join();
-                let _ = err_t.join();
-                return Err(format!("ssh-keyscan failed: {e}"));
-            }
-        }
-    };
-    let stdout = String::from_utf8_lossy(&out_t.join().unwrap_or_default()).into_owned();
-    let stderr = String::from_utf8_lossy(&err_t.join().unwrap_or_default())
-        .trim()
-        .to_owned();
-    if stdout.trim().is_empty() && !status.success() {
-        return Err(if stderr.is_empty() {
-            format!("ssh-keyscan exited with {status}")
-        } else {
-            stderr
-        });
-    }
-    Ok(stdout)
 }
 
 fn probe_direct_host_keys(resolved: &ResolvedDirectTarget) -> ProbeOutcome {
-    let _bridge;
-    let (scan_host, scan_port) = if let Some(wg_spec) = &resolved.wireguard {
-        let wg_cfg = match wg_spec.resolve() {
-            Ok(c) => c,
-            Err(e) => return ProbeOutcome::Unreachable(e),
-        };
-        let unbracketed = resolved
-            .host
-            .strip_prefix('[')
-            .and_then(|s| s.strip_suffix(']'))
-            .unwrap_or(&resolved.host);
-        let Ok(ip) = unbracketed.parse::<IpAddr>() else {
-            return ProbeOutcome::Unreachable(format!(
-                "WireGuard direct probe requires an IPv4 or IPv6 literal (got {:?}; OS DNS is disabled)",
-                resolved.host
-            ));
-        };
-        let tunnel = match WgPool::shared().get_or_connect(&wg_spec.pool_key(&wg_cfg), wg_cfg) {
-            Ok(t) => t,
-            Err(e) => return ProbeOutcome::Unreachable(format!("wireguard: {e}")),
-        };
-        let bridge = match WgTcpBridge::start_with_options(
-            tunnel,
-            SocketAddr::new(ip, resolved.port),
-            WgBridgeOptions {
-                max_conns: Some(4),
-                accept_timeout: Some(Duration::from_secs(6)),
-            },
-        ) {
-            Ok(b) => b,
-            Err(e) => return ProbeOutcome::Unreachable(format!("wireguard bridge: {e}")),
-        };
-        let port = bridge.local_port();
-        _bridge = Some(bridge);
-        ("127.0.0.1", port)
-    } else {
-        _bridge = None;
-        (resolved.host.as_str(), resolved.port)
+    const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+    let target = thurm_direct::DirectTarget {
+        host: resolved.host.clone(),
+        port: resolved.port,
+        user: resolved.user.clone(),
+        host_keys: Vec::new(),
+        mode: direct_mode_of(resolved.transport),
+        mosh_server: resolved.mosh_server.clone(),
+        mosh_ports: resolved.mosh_ports.clone(),
+        allow_tailscale_ssh: resolved.allow_tailscale_ssh,
+        ssh_compression: resolved.ssh_compression,
+        wireguard: resolved.wireguard.clone(),
+    };
+    let cancel = thurm_direct::CancelToken::new();
+    let cancel_thread = cancel.clone();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let handle = match std::thread::Builder::new()
+        .name("thurm-direct-probe".into())
+        .spawn(move || {
+            let res = thurm_direct::probe_host_key(&target, Some(&cancel_thread));
+            let _ = tx.send(res);
+        }) {
+        Ok(h) => h,
+        Err(e) => return ProbeOutcome::Unreachable(format!("cannot spawn probe thread: {e}")),
     };
 
-    let stdout = match run_ssh_keyscan(scan_host, scan_port) {
-        Ok(out) => out,
-        Err(e) => return ProbeOutcome::Unreachable(e),
-    };
-    let (supported, unsupported) = parse_keyscan_output(&stdout);
-    if !supported.is_empty() {
-        ProbeOutcome::Supported(supported)
-    } else if !unsupported.is_empty() {
-        ProbeOutcome::UnsupportedAlgorithmOnly(unsupported)
-    } else {
-        ProbeOutcome::Unreachable(format!(
-            "no SSH host key received from {}",
-            format_host_port(&resolved.host, resolved.port)
-        ))
+    match rx.recv_timeout(PROBE_TIMEOUT) {
+        Ok(Ok(probe)) => {
+            let _ = handle.join();
+            ProbeOutcome::Supported(vec![ProbedHostKey {
+                algorithm: probe.algorithm,
+                fingerprint: probe.fingerprint,
+            }])
+        }
+        Ok(Err(thurm_direct::DirectError::UnsupportedHostKey(msg))) => {
+            let _ = handle.join();
+            ProbeOutcome::UnsupportedAlgorithmOnly(vec![msg])
+        }
+        Ok(Err(thurm_direct::DirectError::UnsupportedHostCertificate)) => {
+            let _ = handle.join();
+            ProbeOutcome::UnsupportedAlgorithmOnly(vec!["OpenSSH host certificate".into()])
+        }
+        Ok(Err(e)) => {
+            let _ = handle.join();
+            ProbeOutcome::Unreachable(e.to_string())
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            cancel.cancel();
+            ProbeOutcome::Unreachable(format!(
+                "timed out probing {} after {}s",
+                format_host_port(&resolved.host, resolved.port),
+                PROBE_TIMEOUT.as_secs()
+            ))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            let _ = handle.join();
+            ProbeOutcome::Unreachable("host key probe thread terminated unexpectedly".into())
+        }
     }
 }
 
@@ -2962,7 +2843,7 @@ mod tests {
 
             let key_path = dir.join("host_ed");
             assert!(
-                Command::new("ssh-keygen")
+                std::process::Command::new("ssh-keygen")
                     .args(["-q", "-t", "ed25519", "-N", "", "-f"])
                     .arg(&key_path)
                     .status()
@@ -2973,7 +2854,9 @@ mod tests {
                 .unwrap()
                 .trim()
                 .to_owned();
-            let (fps, _, _) = parse_ssh_keygen_known_hosts_output(&format!("10.20.30.40 {pub_line}"));
+            let (fps, _, _) = thurm_remote::direct::parse_ssh_keygen_known_hosts_output(
+                &format!("10.20.30.40 {pub_line}"),
+            );
             let fp = fps[0].clone();
 
             // @revoked fails closed immediately.

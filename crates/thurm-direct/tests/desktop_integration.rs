@@ -719,3 +719,101 @@ forward_links = false
     drop(peer_b);
     let _ = bridge.join();
 }
+
+#[test]
+fn shutdown_and_wait_during_slow_mosh_bootstrap_does_not_panic_or_leak() {
+    let dir = temp_dir("slow-bootstrap-shutdown");
+    let (id_pub, id_pem) = ed25519_keypair([89u8; 32]);
+    let server = serve_with(
+        &TestKey::new(89),
+        Options {
+            allowed_public_keys: vec![id_pub],
+            ..Default::default()
+        },
+    );
+    let base = target(&server);
+
+    let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = udp.local_addr().unwrap().port();
+    let pid_file = dir.join("slow-mosh.pid");
+    let slow_script = dir.join("slow-mosh.sh");
+    std::fs::write(
+        &slow_script,
+        format!(
+            "#!/bin/sh\n\
+             sleep 0.4\n\
+             sleep 30 </dev/null >/dev/null 2>&1 &\n\
+             pid=$!\n\
+             printf '%s\\n' \"$pid\" > \"{}\"\n\
+             printf 'MOSH CONNECT {port} {MOCK_KEY_B64}\\n'\n\
+             printf '[mosh-server detached, pid = %s]\\n' \"$pid\"\n",
+            pid_file.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&slow_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let saw_runtime_panic = Arc::new(AtomicBool::new(false));
+    let panic_flag = Arc::clone(&saw_runtime_panic);
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if info.to_string().contains("the mosh runtime") {
+            panic_flag.store(true, Ordering::SeqCst);
+        }
+        prev_hook(info);
+    }));
+
+    let dt = DirectTarget {
+        host: base.host,
+        port: base.port,
+        user: base.user,
+        host_keys: base.host_keys,
+        mode: Mode::MoshOnly,
+        mosh_server: Some(slow_script.to_string_lossy().into_owned()),
+        mosh_ports: None,
+        allow_tailscale_ssh: false,
+        ssh_compression: None,
+        wireguard: None,
+    };
+    let auth = DirectAuth {
+        private_key_pem: Some(thurm_direct::SecretBytes::new(id_pem.into_bytes())),
+        ..Default::default()
+    };
+    let (stream, direct) = serve_with_auth(dt, auth).unwrap();
+    let client = Client::from_stream(stream, "slow-shutdown", false, &[], |_| {}, || {}).unwrap();
+
+    let req_handle = std::thread::spawn(move || {
+        let _ = client.request(Request::CreatePane(CreatePane {
+            size: size(80, 24),
+            ..Default::default()
+        }));
+    });
+
+    std::thread::sleep(Duration::from_millis(80));
+    let start = Instant::now();
+    direct.shutdown_and_wait(Duration::from_millis(120));
+    assert!(
+        start.elapsed() < Duration::from_millis(400),
+        "shutdown_and_wait exceeded bound: {:?}",
+        start.elapsed()
+    );
+
+    // Wait past the 400ms mosh-server bootstrap delay to ensure worker exits cleanly without panic.
+    let _ = req_handle.join();
+    std::thread::sleep(Duration::from_millis(450));
+
+    if let Ok(raw) = std::fs::read_to_string(&pid_file)
+        && let Ok(pid) = raw.trim().parse::<u32>()
+        && pid > 0
+    {
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        !saw_runtime_panic.load(Ordering::SeqCst),
+        "thurm-direct-create panicked with 'the mosh runtime' after shutdown_and_wait timed out"
+    );
+}

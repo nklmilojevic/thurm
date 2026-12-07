@@ -17,6 +17,7 @@ thurm-client.workspace = true
 thurm-term.workspace = true
 signal-hook.workspace = true
 thurm-remote.workspace = true
+thurm-direct.workspace = true
 clap.workspace = true
 clap_complete.workspace = true
 libc.workspace = true

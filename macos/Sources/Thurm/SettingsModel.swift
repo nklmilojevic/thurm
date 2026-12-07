@@ -661,6 +661,45 @@ enum DirectHostTransport: String, Codable, CaseIterable, Hashable, Sendable {
 
 /// Pure validation rules for direct SSH/Mosh `[[remote]]` host configuration in Settings.
 enum DirectHostValidation {
+    private static func isUnsafeUnicodeScalar(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        if v <= 0x1F || v == 0x7F || (v >= 0x80 && v <= 0x9F) {
+            return true
+        }
+        switch scalar.properties.generalCategory {
+        case .control, .format, .lineSeparator, .paragraphSeparator:
+            return true
+        default:
+            break
+        }
+        switch v {
+        case 0x00AD,
+             0x0600...0x0605,
+             0x061C,
+             0x06DD,
+             0x070F,
+             0x0890...0x0891,
+             0x08E2,
+             0x180E,
+             0x200B...0x200F,
+             0x2028...0x202E,
+             0x2060...0x2064,
+             0x2066...0x206F,
+             0xFEFF,
+             0xFFF9...0xFFFB,
+             0x110BD,
+             0x110CD,
+             0x13430...0x1343F,
+             0x1BCA0...0x1BCA3,
+             0x1D173...0x1D17A,
+             0xE0001,
+             0xE0020...0xE007F:
+            return true
+        default:
+            return false
+        }
+    }
+
     static func validateUser(_ raw: String) -> String? {
         let u = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if u.isEmpty { return nil }
@@ -668,18 +707,34 @@ enum DirectHostValidation {
             return "SSH user must not start with '-'."
         }
         for scalar in u.unicodeScalars {
-            if scalar.properties.isWhitespace || scalar.value < 0x20 || scalar.value == 0x7F
-                || CharacterSet.controlCharacters.contains(scalar)
-                || scalar == "@" || scalar == ":" || scalar == "/" {
+            if scalar.properties.isWhitespace || isUnsafeUnicodeScalar(scalar)
+                || scalar == "@" || scalar == ":" || scalar == "/"
+                || scalar == "'" || scalar == "\\" || scalar == "\""
+                || scalar == "%" || scalar == "$" {
                 return "SSH user contains invalid characters."
             }
         }
         return nil
     }
 
+    static func validateIdentityFile(_ raw: String) -> String? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty { return nil }
+        if raw.unicodeScalars.contains(where: isUnsafeUnicodeScalar) {
+            return "Identity file path contains invalid control or format characters."
+        }
+        return nil
+    }
+
     static func validateMoshServer(_ raw: String) -> String? {
+        if raw.unicodeScalars.contains(where: isUnsafeUnicodeScalar) {
+            return "Mosh server path must not contain control or format characters."
+        }
         let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if s.isEmpty { return nil }
+        if s.hasPrefix("-") {
+            return "Mosh server path must not start with '-'."
+        }
         for scalar in s.unicodeScalars {
             let v = scalar.value
             let ok = (v >= 0x41 && v <= 0x5A)
@@ -721,13 +776,16 @@ enum DirectHostValidation {
     }
 
     static func validateHostKeyFingerprint(_ raw: String) -> String? {
+        if raw.unicodeScalars.contains(where: isUnsafeUnicodeScalar) {
+            return "Host key fingerprint must not contain control or format characters."
+        }
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmed.hasPrefix("SHA256:") else {
             return "Host key fingerprint must start with \"SHA256:\"."
         }
         let b64 = String(trimmed.dropFirst("SHA256:".count))
         guard !b64.isEmpty,
-              !b64.unicodeScalars.contains(where: { $0.properties.isWhitespace || $0.value < 0x20 || $0.value == 0x7F })
+              !b64.unicodeScalars.contains(where: { $0.properties.isWhitespace || isUnsafeUnicodeScalar($0) })
         else {
             return "Host key fingerprint must be SHA256:<base64> without whitespace."
         }
@@ -765,12 +823,7 @@ enum DirectHostValidation {
             }
         }
         if let user, let err = validateUser(user) { return err }
-        if let identityFile {
-            let id = identityFile.trimmingCharacters(in: .whitespacesAndNewlines)
-            if id.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F }) {
-                return "Identity file path contains invalid control characters."
-            }
-        }
+        if let identityFile, let err = validateIdentityFile(identityFile) { return err }
         if let err = validateMoshServer(ms) { return err }
         if let err = validateMoshPorts(mp) { return err }
         return nil

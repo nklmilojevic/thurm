@@ -335,4 +335,19 @@ final class DirectHostLifecycleTests: XCTestCase {
         Core.shared.disconnectAllAndWait(timeoutMs: 3500)
         XCTAssertTrue(Core.shared.connectedRemotes.isEmpty)
     }
+
+    func testDirectHostValidationRejectsLeadingDashMoshServerQuotesAndBidiScalars() {
+        XCTAssertNotNil(DirectHostValidation.validateMoshServer("-"))
+        XCTAssertNotNil(DirectHostValidation.validateMoshServer("-foo"))
+        XCTAssertNotNil(DirectHostValidation.validateUser("alice'bob"))
+        XCTAssertNotNil(DirectHostValidation.validateUser("alice\"bob"))
+        XCTAssertNotNil(DirectHostValidation.validateUser("alice\\bob"))
+        XCTAssertNotNil(DirectHostValidation.validateUser("alice\u{202E}bob"))
+        XCTAssertNotNil(DirectHostValidation.validateUser("alice\u{0600}bob"))
+        XCTAssertNotNil(DirectHostValidation.validateCombination(
+            transport: .mosh,
+            wireguard: nil,
+            identityFile: "/tmp/id\u{202E}key"
+        ))
+    }
 }
