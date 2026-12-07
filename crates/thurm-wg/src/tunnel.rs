@@ -2114,7 +2114,9 @@ fn run_driver(
     let mut udp_rx_buf = [0u8; WG_BUFFER_SIZE];
     let mut wg_out = [0u8; WG_BUFFER_SIZE];
     let mut events = Events::with_capacity(64);
-    let mut next_wg_timer = Instant::now() + TIMER_TICK_INTERVAL;
+    let init_now = Instant::now();
+    let mut next_wg_timer = init_now + TIMER_TICK_INTERVAL;
+    let mut next_rl_reset = init_now + Duration::from_secs(1);
 
     // Proactively initiate the WireGuard Noise handshake on startup in client mode.
     if let DriverEngine::Client { tunn, peer_addr } = &mut engine
@@ -2234,7 +2236,7 @@ fn run_driver(
             reap_sockets(&mut sockets, &mut active_sockets) || closed_listener_emitted;
         reap_udp_sockets(&mut sockets, &mut active_udp_sockets);
 
-        // 5. Run boringtun timers (and server rate-limiter reset) periodically.
+        // 5. Run boringtun timers periodically and reset server rate limiter once per second.
         let now = Instant::now();
         if now >= next_wg_timer {
             match &mut engine {
@@ -2247,12 +2249,7 @@ fn run_driver(
                     }
                     _ => {}
                 },
-                DriverEngine::Server {
-                    rate_limiter,
-                    peers,
-                    ..
-                } => {
-                    rate_limiter.reset_count();
+                DriverEngine::Server { peers, .. } => {
                     for peer in peers.iter_mut() {
                         match peer.tunn.update_timers(&mut wg_out) {
                             TunnResult::WriteToNetwork(pkt) => {
@@ -2270,6 +2267,12 @@ fn run_driver(
             }
             next_wg_timer = now + TIMER_TICK_INTERVAL;
         }
+        if now >= next_rl_reset {
+            if let DriverEngine::Server { rate_limiter, .. } = &mut engine {
+                rate_limiter.reset_count();
+            }
+            next_rl_reset = now + Duration::from_secs(1);
+        }
 
         if shutdown.load(Ordering::Acquire) {
             break;
@@ -2278,7 +2281,11 @@ fn run_driver(
         // 6. Compute poll wait without busy spinning or missing edge-triggered data.
         let now_ms = i64::try_from(start.elapsed().as_millis()).unwrap_or(i64::MAX);
         let smol_now = SmolInstant::from_millis(now_ms);
-        let wg_wait = next_wg_timer.saturating_duration_since(Instant::now());
+        let next_timer = match &engine {
+            DriverEngine::Client { .. } => next_wg_timer,
+            DriverEngine::Server { .. } => next_wg_timer.min(next_rl_reset),
+        };
+        let wg_wait = next_timer.saturating_duration_since(Instant::now());
         let wait = if udp_hit_cap
             || !poll_converged
             || abort_emitted

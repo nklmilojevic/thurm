@@ -6,7 +6,6 @@ use crate::config::{
 use std::future::Future;
 use std::io::ErrorKind;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket as StdUdpSocket};
-use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll as TaskPoll, Waker as TaskWaker};
 use std::time::{Duration, Instant};
@@ -354,11 +353,12 @@ async fn listener_multi_connection_accept_async_rebind_and_drop_preserves_stream
         })
     };
 
-    let mut dial_futs = Vec::with_capacity(total_conns);
-    let peer_a_ref = &peer_a;
+    let peer_a = Arc::new(peer_a);
+    let mut dial_set = tokio::task::JoinSet::new();
     for i in 0..total_conns {
-        dial_futs.push(async move {
-            let mut s = peer_a_ref
+        let peer_a = Arc::clone(&peer_a);
+        dial_set.spawn(async move {
+            let mut s = peer_a
                 .connect_tcp("10.66.66.1:5555".parse().unwrap(), Duration::from_secs(5))
                 .await
                 .expect("connect_tcp");
@@ -374,7 +374,10 @@ async fn listener_multi_connection_accept_async_rebind_and_drop_preserves_stream
             s
         });
     }
-    let client_streams = futures_join_all(dial_futs).await;
+    let mut client_streams = Vec::with_capacity(total_conns);
+    while let Some(res) = dial_set.join_next().await {
+        client_streams.push(res.expect("dial task"));
+    }
     let server_streams = listener_task.await.unwrap();
 
     // Verify dropping WgListener keeps already-accepted streams alive AND allows immediate rebind.
@@ -413,46 +416,6 @@ async fn listener_multi_connection_accept_async_rebind_and_drop_preserves_stream
         .await
         .unwrap();
     assert_eq!(&small, b"new");
-}
-
-async fn futures_join_all<F: Future>(futs: Vec<F>) -> Vec<F::Output> {
-    let mut out = Vec::with_capacity(futs.len());
-    let handles: Vec<_> = futs
-        .into_iter()
-        .map(|f| {
-            // Poll sequentially via tokio::task would require 'static; drive concurrently via
-            // JoinSet-like polling on stack is unneeded — poll_fn across pinned futures works!
-            Box::pin(f)
-        })
-        .collect();
-    let mut slots: Vec<Option<Pin<Box<F>>>> = handles.into_iter().map(Some).collect();
-    let mut results: Vec<Option<F::Output>> = (0..slots.len()).map(|_| None).collect();
-    std::future::poll_fn(|cx| {
-        let mut all_done = true;
-        for (idx, slot) in slots.iter_mut().enumerate() {
-            if let Some(fut) = slot.as_mut() {
-                match fut.as_mut().poll(cx) {
-                    TaskPoll::Ready(val) => {
-                        results[idx] = Some(val);
-                        *slot = None;
-                    }
-                    TaskPoll::Pending => {
-                        all_done = false;
-                    }
-                }
-            }
-        }
-        if all_done {
-            TaskPoll::Ready(())
-        } else {
-            TaskPoll::Pending
-        }
-    })
-    .await;
-    for r in results {
-        out.push(r.expect("all futures completed"));
-    }
-    out
 }
 
 #[tokio::test]
@@ -681,8 +644,10 @@ async fn server_listen_multi_peer_auth_identity_spoof_drop_and_rate_limit_recove
     flood_sock
         .set_read_timeout(Some(Duration::from_millis(500)))
         .unwrap();
+    // Flooder is intentionally not an allowlisted peer; RateLimiter checks mac1 before peer lookup.
+    let flood_key = SecretKey::generate();
     let mut flood_tunn = Tunn::new(
-        boringtun::x25519::StaticSecret::from(*alice_key_for_flood().as_bytes()),
+        boringtun::x25519::StaticSecret::from(*flood_key.as_bytes()),
         boringtun::x25519::PublicKey::from(*srv_pub.as_bytes()),
         None,
         None,
@@ -752,8 +717,105 @@ async fn server_listen_multi_peer_auth_identity_spoof_drop_and_rate_limit_recove
     ));
 }
 
-fn alice_key_for_flood() -> SecretKey {
-    SecretKey::generate()
+#[tokio::test]
+async fn server_listen_rate_limiter_resets_per_second_not_every_timer_tick() {
+    let srv_key = SecretKey::generate();
+    let srv_pub = srv_key.public_key();
+    let alice_key = SecretKey::generate();
+    let alice_pub = alice_key.public_key();
+
+    let server = WgServer::listen(WgListenConfig {
+        private_key: srv_key,
+        addresses: vec!["10.99.0.1/24".parse().unwrap()],
+        listen_addr: pick_unused_loopback_addr(),
+        mtu: DEFAULT_MTU,
+        peers: vec![WgListenPeerConfig {
+            name: Some("alice".into()),
+            public_key: alice_pub,
+            preshared_key: None,
+            allowed_ips: vec!["10.99.0.2/32".parse().unwrap()],
+        }],
+    })
+    .expect("WgServer::listen");
+    let srv_udp_addr = server.local_udp_addr();
+
+    let sock = StdUdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+
+    let flood_key = SecretKey::generate();
+    let mut flood_tunn = Tunn::new(
+        boringtun::x25519::StaticSecret::from(*flood_key.as_bytes()),
+        boringtun::x25519::PublicKey::from(*srv_pub.as_bytes()),
+        None,
+        None,
+        78,
+        None,
+    );
+    let mut alice_tunn = Tunn::new(
+        boringtun::x25519::StaticSecret::from(*alice_key.as_bytes()),
+        boringtun::x25519::PublicKey::from(*srv_pub.as_bytes()),
+        None,
+        None,
+        79,
+        None,
+    );
+
+    let mut out = [0u8; 2048];
+    let mut resp = [0u8; 2048];
+
+    // Batch 1: 15 unlisted + 1 allowlisted = 16 handshakes (below HANDSHAKE_RATE_LIMIT = 20).
+    // Waiting for alice's HandshakeResponse guarantees the driver processed all 16 packets.
+    for _ in 0..15 {
+        if let TunnResult::WriteToNetwork(pkt) =
+            flood_tunn.format_handshake_initiation(&mut out, true)
+        {
+            sock.send_to(pkt, srv_udp_addr).unwrap();
+        }
+    }
+    if let TunnResult::WriteToNetwork(pkt) = alice_tunn.format_handshake_initiation(&mut out, false)
+    {
+        sock.send_to(pkt, srv_udp_addr).unwrap();
+    }
+    let (_, _) = sock.recv_from(&mut resp).expect("alice handshake response");
+    assert_eq!(
+        u32::from_le_bytes(resp[..4].try_into().unwrap()),
+        WG_MSG_HANDSHAKE_RESP,
+        "16 handshakes must still be below HANDSHAKE_RATE_LIMIT"
+    );
+
+    // Cross the 250ms TIMER_TICK_INTERVAL while remaining well under 1s.
+    tokio::time::sleep(Duration::from_millis(350)).await;
+
+    // Batch 2: 10 more handshakes push the 1s total to 26 > HANDSHAKE_RATE_LIMIT (20).
+    // If reset_count() ran on the 250ms timer tick, this batch would only count 10 and pass.
+    for _ in 0..10 {
+        if let TunnResult::WriteToNetwork(pkt) =
+            flood_tunn.format_handshake_initiation(&mut out, true)
+        {
+            sock.send_to(pkt, srv_udp_addr).unwrap();
+        }
+    }
+    let mut saw_cookie = false;
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while Instant::now() < deadline {
+        match sock.recv_from(&mut resp) {
+            Ok((n, _))
+                if n == 64
+                    && u32::from_le_bytes(resp[..4].try_into().unwrap()) == WG_MSG_COOKIE_REPLY =>
+            {
+                saw_cookie = true;
+                break;
+            }
+            Ok(_) => continue,
+            Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => break,
+            Err(e) => panic!("unexpected sock recv err: {e:?}"),
+        }
+    }
+    assert!(
+        saw_cookie,
+        "expected COOKIE_REPLY across >300ms (<1s) window without 250ms rate-limiter reset"
+    );
 }
 
 #[tokio::test]
