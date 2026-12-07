@@ -353,6 +353,10 @@ final class ProgramResumePickerTests: XCTestCase {
 
         let toast = try XCTUnwrap(tv.toastView)
         XCTAssertLessThanOrEqual(toast.frame.maxY, banner.frame.minY)
+    }
+
+    func testSupportsProgramResumeV2DefaultsFalseWhenDisconnectedAndForRemoteHosts() {
         XCTAssertFalse(Core.shared.supportsProgramResumeV2())
+        XCTAssertFalse(Core.shared.supportsProgramResumeV2(host: "devbox"))
     }
 }
