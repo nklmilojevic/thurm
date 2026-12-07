@@ -476,15 +476,17 @@ private struct DiffSubHeaderAndScopeSection: View {
     let chrome: ChromePalette
 
     @State private var paneInfo: PaneInfo? = nil
+    @State private var lastObservedPaneRev: UInt64? = nil
     @State private var commitPopoverPresented = false
 
     var body: some View {
-        let pane = state.focusedPane
         VStack(spacing: 0) {
             subHeaderBar
             scopeBar
         }
         .onAppear {
+            let pane = state.focusedPane
+            lastObservedPaneRev = AgentStreamStore.shared.paneInfoRevision[pane]
             let info = SessionManager.shared.panes[pane]
             paneInfo = info
             if state.isActive && state.diff == nil && state.error == nil && !state.loading {
@@ -492,14 +494,15 @@ private struct DiffSubHeaderAndScopeSection: View {
             }
         }
         .onChange(of: state.focusedPane) { _, newPane in
+            lastObservedPaneRev = AgentStreamStore.shared.paneInfoRevision[newPane]
             paneInfo = SessionManager.shared.panes[newPane]
         }
-        .onReceive(
-            AgentStreamStore.shared.$paneInfoRevision
-                .map { $0[pane] }
-                .removeDuplicates()
-        ) { _ in
-            let latest = SessionManager.shared.panes[pane]
+        .onReceive(AgentStreamStore.shared.$paneInfoRevision) { revisions in
+            let activePane = state.focusedPane
+            let rev = revisions[activePane]
+            guard rev != lastObservedPaneRev else { return }
+            lastObservedPaneRev = rev
+            let latest = SessionManager.shared.panes[activePane]
             paneInfo = latest
             if state.isActive {
                 state.scheduleReloadIfActive(paneInfo: latest)
@@ -937,17 +940,16 @@ private struct DiffBannersSection: View {
             }
         }
         .onAppear {
-            queueState = AgentPromptQueue.shared.state(for: pane)
+            queueState = AgentPromptQueue.shared.state(for: state.focusedPane)
         }
         .onChange(of: state.focusedPane) { _, newPane in
             queueState = AgentPromptQueue.shared.state(for: newPane)
         }
-        .onReceive(
-            AgentPromptQueue.shared.$queues
-                .map { $0[pane] }
-                .removeDuplicates()
-        ) { newState in
-            queueState = newState ?? .init()
+        .onReceive(AgentPromptQueue.shared.$queues) { queues in
+            let next = queues[state.focusedPane] ?? .init()
+            if queueState != next {
+                queueState = next
+            }
         }
     }
 
@@ -1583,29 +1585,25 @@ private struct DiffComposerHostSection: View {
             }
         }
         .onAppear {
-            paneInfo = SessionManager.shared.panes[pane]
-            queueState = AgentPromptQueue.shared.state(for: pane)
+            let activePane = state.focusedPane
+            paneInfo = SessionManager.shared.panes[activePane]
+            queueState = AgentPromptQueue.shared.state(for: activePane)
         }
         .onChange(of: state.focusedPane) { _, newPane in
             paneInfo = SessionManager.shared.panes[newPane]
             queueState = AgentPromptQueue.shared.state(for: newPane)
         }
-        .onReceive(
-            AgentStreamStore.shared.$paneInfoRevision
-                .map { $0[pane] }
-                .removeDuplicates()
-        ) { _ in
-            let next = SessionManager.shared.panes[pane]
+        .onReceive(AgentStreamStore.shared.$paneInfoRevision) { _ in
+            let next = SessionManager.shared.panes[state.focusedPane]
             if paneInfo?.agent != next?.agent {
                 paneInfo = next
             }
         }
-        .onReceive(
-            AgentPromptQueue.shared.$queues
-                .map { $0[pane] }
-                .removeDuplicates()
-        ) { newState in
-            queueState = newState ?? .init()
+        .onReceive(AgentPromptQueue.shared.$queues) { queues in
+            let next = queues[state.focusedPane] ?? .init()
+            if queueState != next {
+                queueState = next
+            }
         }
     }
 }

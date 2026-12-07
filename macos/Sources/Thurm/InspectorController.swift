@@ -24,6 +24,7 @@ final class InspectorState: ObservableObject {
     let todoState: TodoInspectorState
     let diffState: GitDiffInspectorState
     let widgetStore: PluginWidgetStore
+    var modeBarGitSummaryForTesting: GitInfo? = nil
 
     init(
         focusedPane: PaneKey,
@@ -340,7 +341,6 @@ private struct InspectorModeBar: View {
     }
 
     var body: some View {
-        let pane = state.focusedPane
         HStack(spacing: 8) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 2) {
@@ -370,23 +370,22 @@ private struct InspectorModeBar: View {
         .padding(.vertical, 8)
         .background(Color(nsColor: chrome.surface))
         .onAppear {
-            let next = SessionManager.shared.panes[pane]?.git
+            let next = SessionManager.shared.panes[state.focusedPane]?.git
+            state.modeBarGitSummaryForTesting = next
             if focusedGitSummary != next {
                 focusedGitSummary = next
             }
         }
         .onChange(of: state.focusedPane) { _, newPane in
             let next = SessionManager.shared.panes[newPane]?.git
+            state.modeBarGitSummaryForTesting = next
             if focusedGitSummary != next {
                 focusedGitSummary = next
             }
         }
-        .onReceive(
-            AgentStreamStore.shared.$paneInfoRevision
-                .map { $0[pane] }
-                .removeDuplicates()
-        ) { _ in
-            let next = SessionManager.shared.panes[pane]?.git
+        .onReceive(AgentStreamStore.shared.$paneInfoRevision) { _ in
+            let next = SessionManager.shared.panes[state.focusedPane]?.git
+            state.modeBarGitSummaryForTesting = next
             if focusedGitSummary != next {
                 focusedGitSummary = next
             }

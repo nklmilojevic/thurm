@@ -1408,8 +1408,7 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
             menu.addItem(copyItem)
         }
 
-        if let onTapLine, let row = rowIndex(atY: point.y), document.lines[row].isSelectable {
-            _ = onTapLine
+        if onTapLine != nil, let row = rowIndex(atY: point.y), document.lines[row].isSelectable {
             if !menu.items.isEmpty {
                 menu.addItem(.separator())
             }
@@ -1421,15 +1420,6 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
             selectLine.target = self
             selectLine.representedObject = row
             menu.addItem(selectLine)
-
-            let rangeStart = NSMenuItem(
-                title: "Select Range Start",
-                action: #selector(contextSelectRangeStart(_:)),
-                keyEquivalent: ""
-            )
-            rangeStart.target = self
-            rangeStart.representedObject = row
-            menu.addItem(rangeStart)
 
             if hasRangeAnchor {
                 let rangeEnd = NSMenuItem(
@@ -1447,11 +1437,6 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
     }
 
     @objc private func contextSelectLineForReview(_ sender: NSMenuItem) {
-        guard let row = sender.representedObject as? Int else { return }
-        onTapLine?(row, false)
-    }
-
-    @objc private func contextSelectRangeStart(_ sender: NSMenuItem) {
         guard let row = sender.representedObject as? Int else { return }
         onTapLine?(row, false)
     }
