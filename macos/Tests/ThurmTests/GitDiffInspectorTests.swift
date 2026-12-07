@@ -1954,4 +1954,81 @@ final class GitDiffInspectorTests: XCTestCase {
         try click(at: NSPoint(x: pill1.midX, y: pill1.midY))
         XCTAssertEqual(reviewed.count, 2)
     }
+
+    func testDiffScrollViewDisablesCopiesOnScrollAndInvalidatesFullVisibleRectOnResizeAndHorizontalScroll() throws {
+        let longSig = "func veryLongFunctionNameThatExceedsInspectorWidth(firstParam: String, secondParam: String, thirdParam: Int)"
+        let patch = """
+        @@ -10,3 +10,3 @@ \(longSig)
+         let a = 1
+        -let b = 2
+        +let b = 3
+        """
+        let doc = ParsedDiffDocument.parse(patch)
+        let cfg = SessionManager.shared.config
+        let chrome = cfg.chrome
+        let chromeColors = ChromeColors(
+            background: cfg.theme.background,
+            foreground: cfg.theme.foreground,
+            cursor: cfg.theme.cursor,
+            palette: cfg.theme.palette,
+            isDark: cfg.theme.isDark,
+            p3: false
+        )
+
+        let scrollView = DiffScrollView(frame: NSRect(x: 0, y: 0, width: 300, height: 220))
+        XCTAssertFalse(scrollView.contentView.copiesOnScroll,
+                       "ClipView must not bit-blit scrolled pixels when Review Hunk pills are viewport-pinned")
+
+        let contentView = scrollView.diffContentView
+        contentView.configure(
+            document: doc,
+            filePath: "Sources/ResizeSmear.swift",
+            chrome: chrome,
+            chromeColors: chromeColors,
+            fontSize: 14,
+            showLineNumbers: true,
+            onReviewHunk: { _ in }
+        )
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 300, height: 220),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = scrollView
+        scrollView.frame = NSRect(x: 0, y: 0, width: 300, height: 220)
+        defer {
+            window.orderOut(nil)
+            window.close()
+        }
+
+        scrollView.layoutSubtreeIfNeeded()
+        let vis0 = contentView.visibleRect
+        XCTAssertFalse(vis0.isEmpty)
+        let rep0 = try XCTUnwrap(contentView.bitmapImageRepForCachingDisplay(in: vis0))
+        contentView.cacheDisplay(in: vis0, to: rep0)
+
+        // Resize scrollView wider (simulating inspector drawer animation) -> must mark full visibleRect dirty.
+        contentView.resetInvalidatedRectForTesting()
+        window.setContentSize(NSSize(width: 360, height: 220))
+        scrollView.frame = NSRect(x: 0, y: 0, width: 360, height: 220)
+        scrollView.layoutSubtreeIfNeeded()
+        let visResized = contentView.visibleRect
+        XCTAssertEqual(visResized.width, 360, accuracy: 0.5)
+        XCTAssertTrue(contentView.needsDisplay)
+        XCTAssertLessThanOrEqual(contentView.lastInvalidatedRectForTesting.minX, visResized.minX + 0.5)
+        XCTAssertGreaterThanOrEqual(contentView.lastInvalidatedRectForTesting.maxX, visResized.maxX - 0.5)
+
+        // Horizontal scroll -> must mark full visibleRect dirty (not just a delta strip).
+        contentView.resetInvalidatedRectForTesting()
+        scrollView.contentView.setBoundsOrigin(NSPoint(x: 64, y: 0))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        let visScrolled = contentView.visibleRect
+        XCTAssertEqual(visScrolled.minX, 64, accuracy: 0.5)
+        XCTAssertTrue(contentView.needsDisplay)
+        XCTAssertLessThanOrEqual(contentView.lastInvalidatedRectForTesting.minX, visScrolled.minX + 0.5)
+        XCTAssertGreaterThanOrEqual(contentView.lastInvalidatedRectForTesting.maxX, visScrolled.maxX - 0.5)
+    }
 }

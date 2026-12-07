@@ -283,6 +283,7 @@ final class DiffScrollView: NSScrollView {
     private var suppressScrollNotifications = false
     private var didFlashHorizontalScroller = false
     private nonisolated(unsafe) var boundsObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var frameObserver: NSObjectProtocol?
 
     override init(frame frameRect: NSRect) {
         self.diffContentView = DiffContentView(frame: frameRect)
@@ -293,7 +294,9 @@ final class DiffScrollView: NSScrollView {
         autohidesScrollers = true
         hasHorizontalScroller = true
         hasVerticalScroller = true
+        contentView.copiesOnScroll = false
         contentView.postsBoundsChangedNotifications = true
+        contentView.postsFrameChangedNotifications = true
         documentView = diffContentView
 
         boundsObserver = NotificationCenter.default.addObserver(
@@ -313,6 +316,24 @@ final class DiffScrollView: NSScrollView {
                 }
             }
         }
+
+        frameObserver = NotificationCenter.default.addObserver(
+            forName: NSView.frameDidChangeNotification,
+            object: contentView,
+            queue: nil
+        ) { [weak self] _ in
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.diffContentView.handleVisibleRectChanged()
+                }
+            } else {
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        self?.diffContentView.handleVisibleRectChanged()
+                    }
+                }
+            }
+        }
     }
 
     @available(*, unavailable)
@@ -323,6 +344,9 @@ final class DiffScrollView: NSScrollView {
     deinit {
         if let boundsObserver {
             NotificationCenter.default.removeObserver(boundsObserver)
+        }
+        if let frameObserver {
+            NotificationCenter.default.removeObserver(frameObserver)
         }
     }
 
@@ -337,6 +361,7 @@ final class DiffScrollView: NSScrollView {
         let width = contentView.bounds.width > 0 ? contentView.bounds.width : bounds.width
         updateVerticalScrollerVisibility(viewportWidth: width)
         syncCoordinator?.syncVerticalOffsetIfNeeded(for: self)
+        diffContentView.handleVisibleRectChanged()
     }
 
     func updateVerticalScrollerVisibility(viewportWidth: CGFloat, legacyHScrollerHeight: CGFloat? = nil) {
@@ -511,7 +536,8 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
     private(set) var contentHeight: CGFloat = 24
     private var pillHeight: CGFloat = 16
     private var pillWidth: CGFloat = DiffContentView.reviewHunkPillWidth
-    private var lastKnownVisibleRect: NSRect = .zero
+    private var lastRenderedViewportX: CGFloat = .nan
+    private var lastRenderedViewportWidth: CGFloat = .nan
 
     private var tokenCache: [Int: [SyntaxHighlighter.Token]] = [:]
     private var ctLineCache: [Int: CachedLineRender] = [:]
@@ -530,6 +556,7 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
     // Testing diagnostics
     private(set) var lastVisibleRowRangeForTesting: ClosedRange<Int>?
     private(set) var lastDrawnRowCountForTesting: Int = 0
+    private(set) var lastInvalidatedRectForTesting: NSRect = .zero
     var tokenCacheCountForTesting: Int { tokenCache.count }
     var ctLineCacheCountForTesting: Int { ctLineCache.count }
 
@@ -606,6 +633,8 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
                 hoveredHunkRow = nil
                 pressedHunkRow = nil
                 isDraggingSelection = false
+                lastRenderedViewportX = .nan
+                lastRenderedViewportWidth = .nan
             }
         } else if fontChanged || themeChanged {
             ctLineCache.removeAll()
@@ -623,6 +652,23 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
         }
     }
 
+    override func setNeedsDisplay(_ invalidRect: NSRect) {
+        lastInvalidatedRectForTesting = lastInvalidatedRectForTesting.isEmpty
+            ? invalidRect
+            : lastInvalidatedRectForTesting.union(invalidRect)
+        super.setNeedsDisplay(invalidRect)
+    }
+
+    func resetInvalidatedRectForTesting() {
+        lastInvalidatedRectForTesting = .zero
+        needsDisplay = false
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        handleVisibleRectChanged()
+    }
+
     func syncFrameToClipView(_ clipSize: NSSize) {
         let targetWidth = max(clipSize.width, contentWidth)
         let targetHeight = max(clipSize.height, contentHeight)
@@ -633,42 +679,15 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
 
     func handleVisibleRectChanged() {
         let vis = visibleRect
-        let horizontalChanged = abs(vis.minX - lastKnownVisibleRect.minX) > 0.5
-            || abs(vis.width - lastKnownVisibleRect.width) > 0.5
-        if horizontalChanged && !vis.isEmpty {
-            if onReviewHunk != nil && !document.hunkHeaderIndices.isEmpty && !document.lines.isEmpty {
-                let firstVis = max(0, Int(floor((vis.minY - Self.verticalPadding) / rowHeight)))
-                let lastVis = min(
-                    document.lines.count - 1,
-                    Int(floor((max(vis.minY, vis.maxY - 0.001) - Self.verticalPadding) / rowHeight))
-                )
-                if firstVis <= lastVis {
-                    for hunkRow in document.hunkHeaderIndices where hunkRow >= firstVis && hunkRow <= lastVis {
-                        invalidateRowsInVisibleRect(hunkRow...hunkRow)
-                    }
-                }
-            }
-            if contentWidth > vis.width + 2 {
-                let fadeStripWidth: CGFloat = 18
-                if !lastKnownVisibleRect.isEmpty {
-                    let oldStrip = NSRect(
-                        x: max(0, lastKnownVisibleRect.maxX - fadeStripWidth),
-                        y: vis.minY,
-                        width: fadeStripWidth + 2,
-                        height: vis.height
-                    ).intersection(vis)
-                    if !oldStrip.isEmpty { setNeedsDisplay(oldStrip) }
-                }
-                let newStrip = NSRect(
-                    x: max(0, vis.maxX - fadeStripWidth),
-                    y: vis.minY,
-                    width: fadeStripWidth,
-                    height: vis.height
-                )
-                if !newStrip.isEmpty { setNeedsDisplay(newStrip) }
+        if !vis.isEmpty {
+            let xChanged = lastRenderedViewportX.isNaN || abs(vis.minX - lastRenderedViewportX) > 0.5
+            let widthChanged = lastRenderedViewportWidth.isNaN || abs(vis.width - lastRenderedViewportWidth) > 0.5
+            if xChanged || widthChanged {
+                lastRenderedViewportX = vis.minX
+                lastRenderedViewportWidth = vis.width
+                invalidateVisibleRect()
             }
         }
-        lastKnownVisibleRect = vis
         scheduleViewportHighlightIfNeeded()
     }
 
@@ -747,7 +766,10 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
         }
 
         let visibleBounds = visibleRect.isEmpty ? effectiveRect : visibleRect
-        lastKnownVisibleRect = visibleBounds
+        if !visibleBounds.isEmpty {
+            lastRenderedViewportX = visibleBounds.minX
+            lastRenderedViewportWidth = visibleBounds.width
+        }
         if !document.lines.isEmpty {
             let visFirst = max(0, Int(floor((visibleBounds.minY - Self.verticalPadding) / rowHeight)))
             let visLast = min(
