@@ -255,13 +255,18 @@ fn format_diff_human(diff: &GitDiff, stat_only: bool, color: bool) -> String {
             }
             continue;
         }
+        let mut in_hunk = false;
         for line in file.patch.lines() {
+            if line.starts_with("diff --git ") {
+                in_hunk = false;
+            }
             if color {
                 if line.starts_with("@@") {
+                    in_hunk = true;
                     let _ = writeln!(out, "\x1b[36m{line}\x1b[0m");
-                } else if line.starts_with('+') && !line.starts_with("+++") {
+                } else if in_hunk && line.starts_with('+') {
                     let _ = writeln!(out, "\x1b[32m{line}\x1b[0m");
-                } else if line.starts_with('-') && !line.starts_with("---") {
+                } else if in_hunk && line.starts_with('-') {
                     let _ = writeln!(out, "\x1b[31m{line}\x1b[0m");
                 } else {
                     let _ = writeln!(out, "{line}");
@@ -534,5 +539,31 @@ mod tests {
         );
         assert_eq!(commits_out, "abcdef1  fix: thing  (Alice, 2m ago)\n");
         assert_eq!(format_timestamp(1_700_000_000, 1_705_000_000), "2023-11-14 22:13Z");
+    }
+
+    #[test]
+    fn ansi_coloring_skips_file_headers_but_colors_triple_plus_minus_hunk_lines() {
+        let diff = GitDiff {
+            root: "/repo".into(),
+            branch: "main".into(),
+            files: vec![GitDiffFile {
+                path: "doc.md".into(),
+                old_path: None,
+                status: GitFileStatus::Modified,
+                added: 1,
+                removed: 1,
+                patch: "--- a/doc.md\n+++ b/doc.md\n@@ -1,3 +1,3 @@\n line1\n----\n+++x;\n line3\n"
+                    .into(),
+                binary: false,
+                truncated: false,
+            }],
+            truncated: false,
+        };
+        let colored = format_diff_human(&diff, false, true);
+        assert!(colored.contains("\n--- a/doc.md\n"), "{colored}");
+        assert!(colored.contains("\n+++ b/doc.md\n"), "{colored}");
+        assert!(colored.contains("\x1b[36m@@ -1,3 +1,3 @@\x1b[0m"), "{colored}");
+        assert!(colored.contains("\x1b[31m----\x1b[0m"), "{colored}");
+        assert!(colored.contains("\x1b[32m+++x;\x1b[0m"), "{colored}");
     }
 }

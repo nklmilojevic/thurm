@@ -748,4 +748,283 @@ final class GitDiffInspectorTests: XCTestCase {
             .passToAppKit
         )
     }
+
+    // MARK: - Gate 2 Regression Tests
+
+    func testAgentPromptQueueIgnoresStaleCompletionAfterDisconnectAndPaneClosed() {
+        let queue = AgentPromptQueue.shared
+        let pane1 = PaneKey.local(105)
+        let pane2 = PaneKey.local(106)
+        queue.agentForPane = { _ in self.makeAgent(status: .idle) }
+
+        var completions: [@MainActor @Sendable (Result<Void, Error>) -> Void] = []
+        queue.submitPrompt = { _, _, _, completion in
+            completions.append(completion)
+        }
+
+        enum MockErr: LocalizedError {
+            case msg(String)
+            var errorDescription: String? {
+                if case .msg(let s) = self { return s }
+                return nil
+            }
+        }
+
+        // Pane 1: disconnect + reconnect + second send before stale callback #1 fires
+        queue.enqueueOrSend(pane: pane1, locationLabel: "a.swift:L1", promptText: "first", singleLineFallback: "first")
+        queue.handleDisconnect(host: localHost)
+        queue.enqueueOrSend(pane: pane1, locationLabel: "a.swift:L2", promptText: "second", singleLineFallback: "second")
+        XCTAssertTrue(queue.state(for: pane1).isSending)
+        XCTAssertEqual(completions.count, 2)
+
+        completions[0](.failure(MockErr.msg("disconnected")))
+        XCTAssertTrue(queue.state(for: pane1).isSending, "Stale completion must not clear active send")
+        XCTAssertNil(queue.state(for: pane1).failedPrompt, "Stale completion must not set failedPrompt")
+
+        // Pane 2: PaneClosed before in-flight completion fires must not resurrect queue state
+        queue.enqueueOrSend(pane: pane2, locationLabel: "b.swift:L1", promptText: "first", singleLineFallback: "first")
+        XCTAssertEqual(completions.count, 3)
+        queue.clearPane(pane2)
+        completions[2](.failure(MockErr.msg("disconnected")))
+        XCTAssertEqual(queue.state(for: pane2), AgentPromptQueue.PaneQueueState())
+    }
+
+    func testAgentPromptQueueSendNextNowPreservesFIFOOnBusyAndChecksAgent() {
+        let queue = AgentPromptQueue.shared
+        let pane = PaneKey.local(107)
+        var activeAgent: AgentState? = makeAgent(status: .working)
+
+        enum MockErr: LocalizedError {
+            case msg(String)
+            var errorDescription: String? {
+                if case .msg(let s) = self { return s }
+                return nil
+            }
+        }
+
+        queue.agentForPane = { _ in activeAgent }
+        queue.refreshPaneInfo = { _ in }
+        queue.submitPrompt = { _, _, _, completion in
+            completion(.failure(MockErr.msg("the agent is working")))
+        }
+
+        queue.enqueueOrSend(pane: pane, locationLabel: "a.swift:L1", promptText: "first", singleLineFallback: "first")
+        queue.enqueueOrSend(pane: pane, locationLabel: "a.swift:L2", promptText: "second", singleLineFallback: "second")
+        XCTAssertEqual(queue.state(for: pane).queued.map(\.promptText), ["first", "second"])
+
+        // sendNextNow hitting busy race must re-insert at index 0 (preserving FIFO order)
+        queue.sendNextNow(for: pane)
+        XCTAssertEqual(queue.state(for: pane).queued.map(\.promptText), ["first", "second"])
+
+        // sendNextNow when agent is gone must reject without dropping queued items
+        activeAgent = nil
+        var rejected: AgentPromptQueue.EnqueueResult?
+        queue.sendNextNow(for: pane) { rejected = $0 }
+        XCTAssertEqual(rejected, .rejected("No coding agent is active in this pane."))
+        XCTAssertEqual(queue.state(for: pane).queued.map(\.promptText), ["first", "second"])
+    }
+
+    func testAgentPromptQueuePreservesUnacknowledgedFailedPromptAndChecksAgentOnRetry() {
+        let queue = AgentPromptQueue.shared
+        let pane = PaneKey.local(108)
+        var activeAgent: AgentState? = makeAgent(status: .idle)
+
+        enum MockErr: LocalizedError {
+            case msg(String)
+            var errorDescription: String? {
+                if case .msg(let s) = self { return s }
+                return nil
+            }
+        }
+
+        queue.agentForPane = { _ in activeAgent }
+        queue.refreshPaneInfo = { _ in }
+        queue.submitPrompt = { _, text, _, completion in
+            if text == "first" {
+                completion(.failure(MockErr.msg("an agent prompt is already pending")))
+            } else {
+                completion(.failure(MockErr.msg("the agent is working")))
+            }
+        }
+
+        queue.enqueueOrSend(pane: pane, locationLabel: "a.swift:L1", promptText: "first", singleLineFallback: "first")
+        XCTAssertEqual(queue.state(for: pane).failedPrompt?.kind, .alreadyPending)
+        XCTAssertEqual(queue.state(for: pane).failedPrompt?.item.promptText, "first")
+
+        // Sending a second prompt that hits a busy race must NOT wipe the unacknowledged failedPrompt
+        queue.enqueueOrSend(pane: pane, locationLabel: "a.swift:L2", promptText: "second", singleLineFallback: "second")
+        XCTAssertEqual(queue.state(for: pane).failedPrompt?.item.promptText, "first")
+        XCTAssertEqual(queue.state(for: pane).queued.map(\.promptText), ["second"])
+
+        // retryFailedPrompt when agent disappeared must reject and keep failedPrompt intact
+        activeAgent = nil
+        var retryResult: AgentPromptQueue.EnqueueResult?
+        queue.retryFailedPrompt(for: pane) { retryResult = $0 }
+        XCTAssertEqual(retryResult, .rejected("No coding agent is active in this pane."))
+        XCTAssertEqual(queue.state(for: pane).failedPrompt?.item.promptText, "first")
+    }
+
+    func testSessionManagerPaneInfoUpdatedTriggersAgentPromptQueueDrain() {
+        let queue = AgentPromptQueue.shared
+        let pane = PaneKey.local(109)
+        let savedPane = SessionManager.shared.panes[pane]
+        defer {
+            if let savedPane {
+                SessionManager.shared.panes[pane] = savedPane
+            } else {
+                SessionManager.shared.panes.removeValue(forKey: pane)
+            }
+        }
+
+        let workingInfo = makePaneInfo(id: 109, agent: makeAgent(status: .working))
+        let idleInfo = makePaneInfo(id: 109, agent: makeAgent(status: .idle))
+        SessionManager.shared.panes[pane] = workingInfo
+        SessionManager.shared.paneInfoUpdated(workingInfo)
+
+        var sent: [String] = []
+        queue.submitPrompt = { _, text, _, completion in
+            sent.append(text)
+            completion(.success(()))
+        }
+
+        queue.enqueueOrSend(pane: pane, locationLabel: "a.swift:L1", promptText: "queued review", singleLineFallback: "queued review")
+        XCTAssertEqual(sent, [])
+
+        // Direct PaneInfo RPC update through SessionManager must drain the queue
+        SessionManager.shared.paneInfoUpdated(idleInfo)
+        XCTAssertEqual(sent, ["queued review"])
+    }
+
+    func testDiffLineParseHandlesAddedPlusPlusAndRemovedMinusMinusLines() throws {
+        let patch = """
+        diff --git a/doc.md b/doc.md
+        --- a/doc.md
+        +++ b/doc.md
+        @@ -1,3 +1,3 @@
+         line1
+        ----
+        +++x;
+         line3
+        """
+        let lines = DiffLine.parse(patch)
+        let hunkIdx = try XCTUnwrap(lines.firstIndex { $0.kind == .hunk })
+        XCTAssertEqual(lines[hunkIdx + 1].kind, .context)
+        XCTAssertEqual(lines[hunkIdx + 2].kind, .removed)
+        XCTAssertEqual(lines[hunkIdx + 2].oldLine, 2)
+        XCTAssertNil(lines[hunkIdx + 2].newLine)
+        XCTAssertEqual(lines[hunkIdx + 3].kind, .added)
+        XCTAssertNil(lines[hunkIdx + 3].oldLine)
+        XCTAssertEqual(lines[hunkIdx + 3].newLine, 2)
+        XCTAssertEqual(lines[hunkIdx + 4].kind, .context)
+        XCTAssertEqual(lines[hunkIdx + 4].oldLine, 3)
+        XCTAssertEqual(lines[hunkIdx + 4].newLine, 3)
+    }
+
+    func testCommitRefValidationRejectsC1Controls() {
+        XCTAssertNil(GitDiffScope.validateCommitRef("HEAD\u{0080}"))
+        XCTAssertNil(GitDiffScope.validateCommitRef("HEAD\u{009F}"))
+        XCTAssertNil(GitDiffScope.validateCommitRef("HEAD\u{00A0}1"))
+    }
+
+    func testGitDiffReviewCoordinatorDoubleSubmitGuardPreventsDuplicateEnqueue() {
+        let pane = PaneKey.local(302)
+        let diffState = GitDiffInspectorState(focusedPane: pane)
+        let coordinator = GitDiffReviewCoordinator()
+        let file = GitDiffFile(path: "Sources/Guard.swift", status: .modified)
+
+        coordinator.beginFileReview(file: file, diffState: diffState)
+        coordinator.commentDraft = "Check double submit"
+
+        let queue = AgentPromptQueue.shared
+        queue.agentForPane = { _ in self.makeAgent(name: "Claude", status: .idle) }
+        var capturedCompletions: [@MainActor @Sendable (Result<Void, Error>) -> Void] = []
+        queue.submitPrompt = { _, _, _, completion in
+            capturedCompletions.append(completion)
+        }
+
+        // Two rapid submissions while the first RPC is still in flight
+        coordinator.submitReview(pane: pane, agentName: "Claude", promptQueue: queue, diffState: diffState)
+        XCTAssertTrue(coordinator.isSubmitting)
+        coordinator.submitReview(pane: pane, agentName: "Claude", promptQueue: queue, diffState: diffState)
+
+        XCTAssertEqual(capturedCompletions.count, 1, "Second rapid submit must be blocked while isSubmitting is true")
+        XCTAssertTrue(queue.state(for: pane).queued.isEmpty, "Duplicate review must not be queued")
+
+        capturedCompletions[0](.success(()))
+        XCTAssertFalse(coordinator.isSubmitting)
+        XCTAssertNil(coordinator.activeTarget)
+        XCTAssertEqual(coordinator.commentDraft, "")
+    }
+
+    func testRemoteQuickLookColonFilenameAndCacheHoldRelease() throws {
+        // 1. Remote filename containing `:` in repo root must produce unambiguous absolute path
+        let ref = try GitDiffQuickActions.remoteQuickLookReference(
+            relativePath: "foo:bar.txt",
+            root: "/Users/remote/repo",
+            paneCwd: nil
+        )
+        XCTAssertEqual(ref.reference, .path("/Users/remote/repo/foo:bar.txt"))
+        XCTAssertEqual(try ref.reference.remotePaths(), ["/Users/remote/repo/foo:bar.txt"])
+
+        // 2. DiffQuickLookCoordinator holds remote cached file while active and releases on end/teardown
+        let fm = FileManager.default
+        let cacheRoot = fm.temporaryDirectory.appendingPathComponent("thurm-ql-hold-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: cacheRoot) }
+
+        let cache = RemoteFileCache(root: cacheRoot, maxBytes: 1024)
+        let entry1 = cache.entry(host: "remote", path: "/repo/a.txt", cwd: "/repo")
+        let stage1 = try cache.stage(entry1)
+        try Data(repeating: 0x41, count: 600).write(to: stage1)
+        let file1 = try cache.install(entry1, staged: stage1, name: "a.txt", version: "v1")
+
+        let coordinator = DiffQuickLookCoordinator()
+        coordinator.openPreviewForTesting = { _ in }
+        XCTAssertTrue(coordinator.present(url: file1, cache: cache))
+
+        // Refreshing the same file while Quick Look displays file1 must NOT delete file1
+        let stage1Refresh = try cache.stage(entry1)
+        try Data(repeating: 0x42, count: 600).write(to: stage1Refresh)
+        let file1Fresh = try cache.install(entry1, staged: stage1Refresh, name: "a.txt", version: "v2")
+        XCTAssertTrue(fm.fileExists(atPath: file1.path), "Held preview file must not be retired while shown")
+        XCTAssertTrue(fm.fileExists(atPath: file1Fresh.path))
+
+        // Switching Quick Look to the fresh file releases file1 (which is retired immediately)
+        XCTAssertTrue(coordinator.present(url: file1Fresh, cache: cache))
+        XCTAssertFalse(fm.fileExists(atPath: file1.path), "Old copy must be released when Quick Look switches files")
+        XCTAssertTrue(fm.fileExists(atPath: file1Fresh.path))
+
+        // Installing a second entry exceeding maxBytes leaves file1Fresh held until quickLookDidEnd()
+        let entry2 = cache.entry(host: "remote", path: "/repo/b.txt", cwd: "/repo")
+        try fm.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -60)], ofItemAtPath: entry1.path)
+        let stage2 = try cache.stage(entry2)
+        try Data(repeating: 0x43, count: 600).write(to: stage2)
+        let file2 = try cache.install(entry2, staged: stage2, name: "b.txt", version: "v1")
+        XCTAssertTrue(fm.fileExists(atPath: file1Fresh.path), "Held preview file must not be pruned while shown")
+        XCTAssertTrue(fm.fileExists(atPath: file2.path))
+
+        // Releasing when Quick Look closes prunes the over-limit held entry
+        coordinator.quickLookDidEnd()
+        XCTAssertFalse(fm.fileExists(atPath: file1Fresh.path), "Released over-limit preview file should prune cleanly")
+    }
+
+    func testWatchEarlyPaneExitIgnoresCleanExitCodeZeroAndFiresOnNonZero() {
+        let session = SessionManager.shared
+        let cleanPane = PaneKey.local(9801)
+        let failingPane = PaneKey.local(9802)
+
+        var cleanFired = false
+        session.watchEarlyPaneExit(cleanPane, timeout: 1.5) {
+            cleanFired = true
+        }
+        session.notePaneExited(cleanPane, code: 0)
+        session.removePaneFromUI(cleanPane)
+        XCTAssertFalse(cleanFired, "Clean exit (code == 0) must not trigger missing-nvim toast")
+
+        var failingFired = false
+        session.watchEarlyPaneExit(failingPane, timeout: 1.5) {
+            failingFired = true
+        }
+        session.notePaneExited(failingPane, code: 127)
+        XCTAssertTrue(failingFired, "Non-zero exit (code == 127) must trigger early-exit callback")
+    }
 }

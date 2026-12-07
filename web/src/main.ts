@@ -12,6 +12,7 @@ import { Conn, type Hello, type Incoming } from "./conn";
 import { formatCopyModePill, type CopyModeKeyResult, type CopyModeSnapshot } from "./copy-mode";
 import {
   DIFF_PROMPT_TIMEOUT_MS,
+  DiffSubmitGuard,
   PromptQueueManager,
   buildGitCommitsRequest,
   buildGitDiffRequest,
@@ -327,6 +328,7 @@ const diffParsedCache = new Map<string, { patch: string; lines: DiffLine[] }>();
 const diffQueue = new PromptQueueManager(() => {
   if (todoDrawerOpen && inspectorTab === "diff") renderDiffPanel();
 });
+const diffSubmitGuard = new DiffSubmitGuard();
 
 function banner(text: string | null) {
   const b = $("banner");
@@ -957,35 +959,35 @@ async function fetchCommitsNow() {
 }
 
 async function submitDiffReview() {
-  if (focusedPane === null || !diffReviewTarget) return;
+  if (diffSubmitGuard.inFlight || focusedPane === null || !diffReviewTarget) return;
   const pane = focusedPane;
   const target = diffReviewTarget;
   const promptText = formatDiffReviewPrompt(target, diffReviewDraft);
   const singleLine = formatDiffReviewSingleLine(target, diffReviewDraft);
-  const res = await diffQueue.enqueueOrSend(
-    pane,
-    formatTargetLabel(target),
-    promptText,
-    singleLine,
-    infos.get(pane),
-    sendAgentPromptToDaemon,
-  );
-  if (res.outcome === "sent" || res.outcome === "queued") {
-    diffReviewDraft = "";
-    diffReviewTarget = null;
-    diffSelection = null;
-    diffReviewNotice = null;
+  const runResult = await diffSubmitGuard.run(async () => {
     renderDiffPanel();
-  } else if (res.outcome === "failed") {
-    diffReviewDraft = "";
-    diffReviewTarget = null;
-    diffSelection = null;
+    return diffQueue.enqueueOrSend(
+      pane,
+      formatTargetLabel(target),
+      promptText,
+      singleLine,
+      infos.get(pane),
+      sendAgentPromptToDaemon,
+    );
+  });
+  if (runResult.skipped || runResult.stale) return;
+  const res = runResult.value;
+  if (res.outcome === "sent" || res.outcome === "queued" || res.outcome === "failed") {
+    if (diffReviewTarget === target) {
+      diffReviewDraft = "";
+      diffReviewTarget = null;
+      diffSelection = null;
+    }
     diffReviewNotice = null;
-    renderDiffPanel();
   } else {
     diffReviewNotice = res.error;
-    renderDiffPanel();
   }
+  renderDiffPanel();
 }
 
 function renderDiffPanel() {
@@ -1202,16 +1204,28 @@ function renderDiffPanel() {
         singleBtn.type = "button";
         singleBtn.className = "diff-banner-primary";
         singleBtn.textContent = "Send Single-Line";
-        singleBtn.onclick = () =>
-          void diffQueue.sendSingleLineFailed(pane, infos.get(pane), sendAgentPromptToDaemon);
+        singleBtn.disabled = qState.isSending;
+        singleBtn.onclick = async () => {
+          const res = await diffQueue.sendSingleLineFailed(pane, infos.get(pane), sendAgentPromptToDaemon);
+          if (res.outcome === "rejected") {
+            diffReviewNotice = res.error;
+            renderDiffPanel();
+          }
+        };
         acts.append(singleBtn);
       } else {
         const retryBtn = document.createElement("button");
         retryBtn.type = "button";
         retryBtn.className = "diff-banner-primary";
         retryBtn.textContent = "Retry";
-        retryBtn.onclick = () =>
-          void diffQueue.retryFailed(pane, infos.get(pane), sendAgentPromptToDaemon);
+        retryBtn.disabled = qState.isSending;
+        retryBtn.onclick = async () => {
+          const res = await diffQueue.retryFailed(pane, infos.get(pane), sendAgentPromptToDaemon);
+          if (res.outcome === "rejected") {
+            diffReviewNotice = res.error;
+            renderDiffPanel();
+          }
+        };
         acts.append(retryBtn);
       }
       const copyBtn = document.createElement("button");
@@ -1252,8 +1266,13 @@ function renderDiffPanel() {
         sendNowBtn.className = "diff-mini-btn";
         sendNowBtn.textContent = "Send";
         sendNowBtn.disabled = qState.isSending;
-        sendNowBtn.onclick = () =>
-          void diffQueue.sendNow(pane, item.id, infos.get(pane), sendAgentPromptToDaemon);
+        sendNowBtn.onclick = async () => {
+          const res = await diffQueue.sendNow(pane, item.id, infos.get(pane), sendAgentPromptToDaemon);
+          if (res?.outcome === "rejected") {
+            diffReviewNotice = res.error;
+            renderDiffPanel();
+          }
+        };
         const rmBtn = document.createElement("button");
         rmBtn.type = "button";
         rmBtn.className = "diff-mini-btn";
@@ -1562,6 +1581,7 @@ function renderDiffPanel() {
           ta.className = "diff-composer-input";
           ta.placeholder = "Write review comment… (Enter sends, Shift+Enter newline)";
           ta.value = diffReviewDraft;
+          ta.disabled = diffSubmitGuard.inFlight;
           ta.oninput = () => {
             diffReviewDraft = ta.value;
           };
@@ -1595,8 +1615,12 @@ function renderDiffPanel() {
           const sendBtn = document.createElement("button");
           sendBtn.type = "button";
           sendBtn.className = "diff-composer-send";
-          sendBtn.disabled = !hasAgent;
-          sendBtn.textContent = busyOrSending ? "Queue Review" : "Send Review";
+          sendBtn.disabled = !hasAgent || diffSubmitGuard.inFlight;
+          sendBtn.textContent = diffSubmitGuard.inFlight
+            ? "Sending…"
+            : busyOrSending
+              ? "Queue Review"
+              : "Send Review";
           sendBtn.onclick = () => void submitDiffReview();
 
           cFoot.append(hint, sendBtn);
@@ -2373,6 +2397,7 @@ function event(ev: Record<string, any> | string) {
     renderWorkingAgents();
     if (closedPane === focusedPane) {
       renderProgramStatus();
+      diffSubmitGuard.reset();
       diffData = null;
       diffError = null;
       diffSelection = null;
@@ -2704,6 +2729,7 @@ async function main() {
       diffCommits = [];
       diffCommitsOpen = false;
       diffQueue.onDisconnected();
+      diffSubmitGuard.reset();
       notices = notices.filter((n) => n.permission === null);
       renderNotices();
       renderWorkingAgents();

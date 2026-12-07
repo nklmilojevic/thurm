@@ -335,6 +335,7 @@ struct GitDiffInspectorView: View {
                     focusToken: reviewCoordinator.composerFocusToken,
                     agent: paneInfo?.agent,
                     queueState: queueState,
+                    isSubmitting: reviewCoordinator.isSubmitting,
                     composerError: reviewCoordinator.composerError,
                     chrome: chrome,
                     onSubmit: {

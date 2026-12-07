@@ -127,6 +127,20 @@ enum GitDiffQuickActions {
         return writePasteboard(fullPath)
     }
 
+    static func remoteQuickLookReference(
+        relativePath: String,
+        root: String,
+        paneCwd: String?
+    ) throws -> (reference: TerminalFileReference, cwd: String?) {
+        let safeRel = try DiffPathSecurity.validateRelativePath(relativePath)
+        let effectiveRoot = root.isEmpty ? (paneCwd ?? "") : root
+        if effectiveRoot.hasPrefix("/") || effectiveRoot.hasPrefix("~/") {
+            let fullPath = try DiffPathSecurity.joinRoot(effectiveRoot, relativePath: safeRel)
+            return (.path(fullPath), effectiveRoot)
+        }
+        return (.path(safeRel), effectiveRoot.isEmpty ? nil : effectiveRoot)
+    }
+
     static func openInNeovim(
         file: GitDiffFile,
         diff: GitDiff,
@@ -262,10 +276,26 @@ final class DiffQuickLookAnchorView: NSView {
 final class DiffQuickLookCoordinator: NSObject, @preconcurrency QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     weak var anchorView: DiffQuickLookAnchorView?
     private(set) var previewURL: URL?
+    private var heldCache: RemoteFileCache?
+    private var heldURL: URL?
     var openPreviewForTesting: ((URL) -> Void)?
 
     @discardableResult
-    func present(url: URL) -> Bool {
+    func present(url: URL, cache: RemoteFileCache? = nil) -> Bool {
+        let previousCache = heldCache
+        let previousURL = heldURL
+
+        if let cache {
+            if let previousCache, previousCache !== cache, let previousURL {
+                previousCache.release(previousURL)
+            }
+            cache.switchHeld(from: (previousCache === cache ? previousURL : nil), to: url)
+            heldCache = cache
+            heldURL = url
+        } else {
+            releaseHeldURL()
+        }
+
         if let openPreviewForTesting {
             previewURL = url
             openPreviewForTesting(url)
@@ -274,6 +304,7 @@ final class DiffQuickLookCoordinator: NSObject, @preconcurrency QLPreviewPanelDa
         guard let anchor = anchorView,
               let window = anchor.window,
               let panel = QLPreviewPanel.shared() else {
+            releaseHeldURL()
             return false
         }
         previewURL = url
@@ -283,6 +314,7 @@ final class DiffQuickLookCoordinator: NSObject, @preconcurrency QLPreviewPanelDa
         panel.updateController()
         guard panel.currentController as AnyObject? === anchor else {
             previewURL = nil
+            releaseHeldURL()
             if panel.currentController == nil {
                 panel.orderOut(nil)
             }
@@ -292,8 +324,17 @@ final class DiffQuickLookCoordinator: NSObject, @preconcurrency QLPreviewPanelDa
         return true
     }
 
+    func releaseHeldURL() {
+        if let url = heldURL {
+            heldCache?.release(url)
+        }
+        heldURL = nil
+        heldCache = nil
+    }
+
     func quickLookDidEnd() {
         previewURL = nil
+        releaseHeldURL()
     }
 
     func teardown() {
@@ -307,6 +348,7 @@ final class DiffQuickLookCoordinator: NSObject, @preconcurrency QLPreviewPanelDa
         } else {
             previewURL = nil
         }
+        releaseHeldURL()
     }
 
     func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {
@@ -346,15 +388,19 @@ final class GitDiffReviewCoordinator: ObservableObject {
     @Published var commentDraft: String = ""
     @Published var composerFocusToken: Int = 0
     @Published var composerError: String? = nil
+    @Published private(set) var isSubmitting: Bool = false
     @Published var transferProgressText: String? = nil
     @Published var actionError: String? = nil
 
     let quickLookCoordinator = DiffQuickLookCoordinator()
     private var activeRemoteCancel: (() -> Void)? = nil
     private var remoteFetchGeneration: UInt64 = 0
+    private var submitGeneration: UInt64 = 0
     private var noticeClearTask: Task<Void, Never>? = nil
 
     func resetSelection(clearDraft: Bool = true) {
+        submitGeneration &+= 1
+        isSubmitting = false
         activeTarget = nil
         selectedFilePath = nil
         selectionAnchorIndex = nil
@@ -445,8 +491,12 @@ final class GitDiffReviewCoordinator: ObservableObject {
         promptQueue: AgentPromptQueue = .shared,
         diffState: GitDiffInspectorState
     ) {
-        guard let target = activeTarget else { return }
+        guard !isSubmitting, let target = activeTarget else { return }
         composerError = nil
+        isSubmitting = true
+        submitGeneration &+= 1
+        let gen = submitGeneration
+
         let prompt = DiffReviewFormatter.format(target: target, comment: commentDraft)
         let fallback = DiffReviewFormatter.formatSingleLine(target: target, comment: commentDraft)
         let displayAgent = (agentName?.isEmpty == false) ? agentName! : "agent"
@@ -457,7 +507,8 @@ final class GitDiffReviewCoordinator: ObservableObject {
             promptText: prompt,
             singleLineFallback: fallback
         ) { [weak self, weak diffState] result in
-            guard let self else { return }
+            guard let self, self.submitGeneration == gen else { return }
+            self.isSubmitting = false
             switch result {
             case .sent:
                 self.resetSelection(clearDraft: true)
@@ -507,7 +558,13 @@ final class GitDiffReviewCoordinator: ObservableObject {
         transferProgressText = nil
     }
 
-    func quickLook(file: GitDiffFile, diff: GitDiff, pane: PaneKey, paneInfo: PaneInfo?) {
+    func quickLook(
+        file: GitDiffFile,
+        diff: GitDiff,
+        pane: PaneKey,
+        paneInfo: PaneInfo?,
+        remoteCache: RemoteFileCache = .shared
+    ) {
         actionError = nil
         guard file.status != .deleted else {
             actionError = "Deleted files cannot be previewed with Quick Look."
@@ -526,15 +583,26 @@ final class GitDiffReviewCoordinator: ObservableObject {
                 actionError = "Quick Look requires file transfer support on \(pane.host)."
                 return
             }
+            let target: (reference: TerminalFileReference, cwd: String?)
+            do {
+                target = try GitDiffQuickActions.remoteQuickLookReference(
+                    relativePath: safeRel,
+                    root: diff.root,
+                    paneCwd: paneInfo?.cwd
+                )
+            } catch {
+                actionError = error.localizedDescription
+                return
+            }
             cancelRemoteTransfer()
             remoteFetchGeneration &+= 1
             let gen = remoteFetchGeneration
             let name = file.filename
             transferProgressText = "Fetching \(name) from \(pane.host)…"
-            activeRemoteCancel = RemoteFileCache.shared.fetch(
-                .path(safeRel),
+            activeRemoteCancel = remoteCache.fetch(
+                target.reference,
                 pane: pane,
-                cwd: cwd.isEmpty ? nil : cwd,
+                cwd: target.cwd,
                 progress: { [weak self] progress in
                     guard let self, self.remoteFetchGeneration == gen else { return }
                     self.transferProgressText = "Fetching \(name) from \(pane.host)… \(Int(progress.fraction * 100))%"
@@ -545,7 +613,7 @@ final class GitDiffReviewCoordinator: ObservableObject {
                     self.transferProgressText = nil
                     switch result {
                     case .success(let localURL):
-                        if !self.quickLookCoordinator.present(url: localURL) {
+                        if !self.quickLookCoordinator.present(url: localURL, cache: remoteCache) {
                             self.actionError = "Quick Look could not open \(name)."
                         }
                     case .failure(let error as RemoteFileError) where error == .cancelled:
@@ -560,7 +628,7 @@ final class GitDiffReviewCoordinator: ObservableObject {
 
         do {
             let localURL = try DiffPathSecurity.resolveLocalFile(root: cwd, relativePath: safeRel)
-            if !quickLookCoordinator.present(url: localURL) {
+            if !quickLookCoordinator.present(url: localURL, cache: nil) {
                 actionError = "Quick Look could not open \(file.filename)."
             }
         } catch {
@@ -569,6 +637,8 @@ final class GitDiffReviewCoordinator: ObservableObject {
     }
 
     func teardown() {
+        submitGeneration &+= 1
+        isSubmitting = false
         noticeClearTask?.cancel()
         noticeClearTask = nil
         cancelRemoteTransfer()
@@ -733,6 +803,7 @@ struct DiffInlineReviewComposer: View {
     let focusToken: Int
     let agent: AgentState?
     let queueState: AgentPromptQueue.PaneQueueState
+    let isSubmitting: Bool
     let composerError: String?
     let chrome: ChromePalette
     let onSubmit: () -> Void
@@ -749,8 +820,13 @@ struct DiffInlineReviewComposer: View {
             || !queueState.queued.isEmpty
     }
 
+    private var isSubmitDisabled: Bool {
+        agent == nil || isSubmitting
+    }
+
     private var submitTitle: String {
-        shouldQueue ? "Queue Review" : "Send Review"
+        if isSubmitting { return "Sending…" }
+        return shouldQueue ? "Queue Review" : "Send Review"
     }
 
     var body: some View {
@@ -808,7 +884,10 @@ struct DiffInlineReviewComposer: View {
                     measuredHeight: $measuredHeight,
                     focusToken: focusToken,
                     chrome: chrome,
-                    onSubmit: onSubmit,
+                    onSubmit: {
+                        guard !isSubmitDisabled else { return }
+                        onSubmit()
+                    },
                     onCancel: onCancel
                 )
                 .frame(height: measuredHeight)
@@ -849,11 +928,11 @@ struct DiffInlineReviewComposer: View {
                 .padding(.vertical, 4)
                 .background(
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color(nsColor: agent == nil ? chrome.control : chrome.accent))
+                        .fill(Color(nsColor: isSubmitDisabled ? chrome.control : chrome.accent))
                 )
-                .foregroundStyle(Color(nsColor: agent == nil ? chrome.contentDisabled : chrome.surface))
+                .foregroundStyle(Color(nsColor: isSubmitDisabled ? chrome.contentDisabled : chrome.surface))
                 .buttonStyle(.plain)
-                .disabled(agent == nil)
+                .disabled(isSubmitDisabled)
                 .help(agent == nil ? "Start a coding agent in this pane to send review comments" : submitTitle)
             }
         }

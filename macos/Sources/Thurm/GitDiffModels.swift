@@ -231,7 +231,11 @@ enum GitDiffScope: Hashable, Sendable {
             return nil
         }
         for scalar in trimmed.unicodeScalars {
-            if scalar.value < 0x20 || scalar.value == 0x7F || scalar.properties.isWhitespace {
+            if scalar.value < 0x20
+                || scalar.value == 0x7F
+                || (scalar.value >= 0x80 && scalar.value <= 0x9F)
+                || scalar.properties.generalCategory == .control
+                || scalar.properties.isWhitespace {
                 return nil
             }
         }
@@ -566,14 +570,14 @@ struct DiffLine: Identifiable, Equatable, Sendable {
                             nextNewLine = n + 1
                         }
                     }
-                } else if line.hasPrefix("+") && !line.hasPrefix("+++") {
+                } else if line.hasPrefix("+") {
                     kind = .added
                     markerLen = 1
                     if let n = nextNewLine {
                         lineNew = n
                         nextNewLine = n + 1
                     }
-                } else if line.hasPrefix("-") && !line.hasPrefix("---") {
+                } else if line.hasPrefix("-") {
                     kind = .removed
                     markerLen = 1
                     if let o = nextOldLine {

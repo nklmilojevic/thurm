@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   DIFF_PROMPT_TIMEOUT_MS,
+  DiffSubmitGuard,
   MAX_QUEUED_PROMPTS,
   MAX_SINGLE_LINE_CHARS,
   PromptQueueManager,
@@ -199,6 +200,12 @@ describe("capability routing and commit validation", () => {
     expect(validateCommitRef("a..b").ok).toBe(false);
     expect(validateCommitRef("bad ref").ok).toBe(false);
     expect(validateCommitRef("a".repeat(257)).ok).toBe(false);
+    // UTF-8 byte cap (> 256 bytes even when UTF-16 length <= 256) and C1/Unicode whitespace
+    expect(validateCommitRef("é".repeat(129)).ok).toBe(false);
+    expect(validateCommitRef("🚀".repeat(65)).ok).toBe(false);
+    expect(validateCommitRef("HEAD\u0080").ok).toBe(false);
+    expect(validateCommitRef("HEAD\u009f").ok).toBe(false);
+    expect(validateCommitRef("HEAD\u00a01").ok).toBe(false);
 
     expect(buildGitCommitsRequest(7, 25, { gitDiffScopes: false }).ok).toBe(false);
     expect(buildGitCommitsRequest(7, 999, { gitDiffScopes: true })).toEqual({
@@ -386,5 +393,87 @@ describe("PromptQueueManager", () => {
     expect(q.getState(1).queued.length).toBe(MAX_QUEUED_PROMPTS - 1);
     q.clearPane(1);
     expect(q.getState(1).queued.length).toBe(0);
+  });
+
+  test("preserves failedPrompt when retry/single-line is rejected or unrelated send hits busy", async () => {
+    const q = new PromptQueueManager();
+    const idlePane = { agent: { name: "Claude Code", status: "Idle" } };
+    const noAgentPane = { agent: null };
+
+    const fail = await q.enqueueOrSend(
+      11,
+      "a.ts:L1",
+      "multi\nline",
+      "single line",
+      idlePane,
+      async () => {
+        throw new Error("the agent must enable bracketed paste for a multiline prompt");
+      },
+    );
+    expect(fail).toMatchObject({ outcome: "failed", kind: "bracketed_paste" });
+    expect(q.getState(11).failedPrompt).not.toBeNull();
+
+    // Agent gone when clicking Retry / Send Single-Line -> rejected AND failedPrompt preserved.
+    const rejectedRetry = await q.retryFailed(11, noAgentPane, async () => {});
+    expect(rejectedRetry.outcome).toBe("rejected");
+    expect(q.getState(11).failedPrompt?.item.promptText).toBe("multi\nline");
+
+    const rejectedSingle = await q.sendSingleLineFailed(11, noAgentPane, async () => {});
+    expect(rejectedSingle.outcome).toBe("rejected");
+    expect(q.getState(11).failedPrompt?.item.singleLineFallback).toBe("single line");
+
+    // Unrelated send hitting busy-race must not wipe existing unacknowledged failedPrompt.
+    const busyRace = await q.enqueueOrSend(11, "b.ts:L2", "other", "other", idlePane, async () => {
+      throw new Error("the agent is working");
+    });
+    expect(busyRace.outcome).toBe("queued");
+    expect(q.getState(11).failedPrompt?.item.promptText).toBe("multi\nline");
+
+    // Recovering with single-line while working queues it and clears failedPrompt.
+    const busyPane = { agent: { name: "Claude Code", status: "Working" } };
+    const queuedSingle = await q.sendSingleLineFailed(11, busyPane, async () => {});
+    expect(queuedSingle).toMatchObject({ outcome: "queued" });
+    expect(q.getState(11).failedPrompt).toBeNull();
+  });
+
+  test("DiffSubmitGuard prevents duplicate queueing on rapid double-submit while RPC is in flight", async () => {
+    const q = new PromptQueueManager();
+    const guard = new DiffSubmitGuard();
+    const idlePane = { agent: { name: "Claude Code", status: "Idle" } };
+    let resolveRpc!: () => void;
+    const sent: string[] = [];
+
+    const submit = () =>
+      guard.run(() =>
+        q.enqueueOrSend(12, "c.ts:L5", "check", "check", idlePane, (_p, t) => {
+          sent.push(t);
+          return new Promise<void>((res) => {
+            resolveRpc = res;
+          });
+        }),
+      );
+
+    const p1 = submit();
+    expect(guard.inFlight).toBe(true);
+    const p2 = submit();
+
+    const r2 = await p2;
+    expect(r2).toEqual({ skipped: true });
+    expect(sent.length).toBe(1);
+    expect(q.getState(12).queued.length).toBe(0);
+
+    resolveRpc();
+    const r1 = await p1;
+    expect(r1).toMatchObject({ skipped: false, stale: false, value: { outcome: "sent" } });
+    expect(guard.inFlight).toBe(false);
+
+    // Resetting guard marks any in-flight completion stale and allows immediate new submission.
+    const p3 = submit();
+    expect(guard.inFlight).toBe(true);
+    guard.reset();
+    expect(guard.inFlight).toBe(false);
+    resolveRpc();
+    const r3 = await p3;
+    expect(r3).toMatchObject({ skipped: false, stale: true });
   });
 });

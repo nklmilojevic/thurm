@@ -15,6 +15,7 @@ extension SessionManager {
                 Notifications.shared.withdraw(pane: id)
                 PendingPermissionStore.shared.evictPane(id)
                 panes[id]?.alive = false
+                notePaneExited(id, code: jsonInt(dict?["code"]))
                 updateDockBadge()
                 HandoffCoordinator.shared.refreshFromSession()
             }
@@ -161,6 +162,7 @@ extension SessionManager {
         if plan.shouldIgnore { return }
         panes[key] = info
         PendingPermissionStore.shared.syncPaneInfo(info)
+        AgentPromptQueue.shared.handlePaneInfoUpdated(info)
         AgentStreamStore.shared.notePaneInfoUpdated(info)
         var needsSidebarRefresh = plan.needsFullSidebarRefresh
         if let t = liveTab {

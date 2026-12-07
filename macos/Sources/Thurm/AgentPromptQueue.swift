@@ -61,6 +61,7 @@ final class AgentPromptQueue: ObservableObject {
     private var lastObservedStatus: [PaneKey: AgentStatus] = [:]
     private var lastObservedPermission: [PaneKey: UInt64?] = [:]
     private var lastRefreshRequestAt: [PaneKey: Date] = [:]
+    private var dispatchGenerations: [PaneKey: UInt64] = [:]
 
     // MARK: Transport & State Hooks (overridable in tests)
 
@@ -88,7 +89,6 @@ final class AgentPromptQueue: ObservableObject {
                   ["PaneInfo", "PaneActivity"].contains(v.name),
                   let info = PaneInfo(json: v.payload, host: pane.host) else { return }
             SessionManager.shared.paneInfoUpdated(info)
-            AgentPromptQueue.shared.handlePaneInfoUpdated(info)
         }
     }
 
@@ -146,7 +146,14 @@ final class AgentPromptQueue: ObservableObject {
         }
 
         queues[pane] = current
-        dispatch(item: item, for: pane, insertAtFrontOnBusy: false, useSingleLine: false, completion: completion)
+        dispatch(
+            item: item,
+            for: pane,
+            insertAtFrontOnBusy: false,
+            clearFailedPrompt: false,
+            useSingleLine: false,
+            completion: completion
+        )
     }
 
     func dispatchNextIfReady(for pane: PaneKey) {
@@ -162,15 +169,34 @@ final class AgentPromptQueue: ObservableObject {
         let next = current.queued.removeFirst()
         current.lastAgentName = agent.name
         queues[pane] = current
-        dispatch(item: next, for: pane, insertAtFrontOnBusy: true, useSingleLine: false, completion: nil)
+        dispatch(
+            item: next,
+            for: pane,
+            insertAtFrontOnBusy: true,
+            clearFailedPrompt: false,
+            useSingleLine: false,
+            completion: nil
+        )
     }
 
     func sendNextNow(for pane: PaneKey, completion: (@MainActor @Sendable (EnqueueResult) -> Void)? = nil) {
         var current = queues[pane] ?? PaneQueueState()
         guard !current.isSending, !current.queued.isEmpty else { return }
+        guard let agent = agentForPane(pane) else {
+            completion?(.rejected("No coding agent is active in this pane."))
+            return
+        }
         let next = current.queued.removeFirst()
+        current.lastAgentName = agent.name
         queues[pane] = current
-        dispatch(item: next, for: pane, insertAtFrontOnBusy: false, useSingleLine: false, completion: completion)
+        dispatch(
+            item: next,
+            for: pane,
+            insertAtFrontOnBusy: true,
+            clearFailedPrompt: false,
+            useSingleLine: false,
+            completion: completion
+        )
     }
 
     func retryFailedPrompt(
@@ -180,9 +206,21 @@ final class AgentPromptQueue: ObservableObject {
     ) {
         var current = queues[pane] ?? PaneQueueState()
         guard !current.isSending, let failed = current.failedPrompt else { return }
+        guard let agent = agentForPane(pane) else {
+            completion?(.rejected("No coding agent is active in this pane."))
+            return
+        }
         current.failedPrompt = nil
+        current.lastAgentName = agent.name
         queues[pane] = current
-        dispatch(item: failed.item, for: pane, insertAtFrontOnBusy: false, useSingleLine: singleLine, completion: completion)
+        dispatch(
+            item: failed.item,
+            for: pane,
+            insertAtFrontOnBusy: false,
+            clearFailedPrompt: true,
+            useSingleLine: singleLine,
+            completion: completion
+        )
     }
 
     func discardFailedPrompt(for pane: PaneKey) {
@@ -229,6 +267,11 @@ final class AgentPromptQueue: ObservableObject {
     }
 
     func handleDisconnect(host: HostId) {
+        let affectedPanes = Set(queues.keys.filter { $0.host == host })
+            .union(dispatchGenerations.keys.filter { $0.host == host })
+        for pane in affectedPanes {
+            dispatchGenerations[pane] = (dispatchGenerations[pane] ?? 0) &+ 1
+        }
         for (pane, var state) in queues where pane.host == host {
             if state.isSending {
                 state.isSending = false
@@ -241,6 +284,7 @@ final class AgentPromptQueue: ObservableObject {
     }
 
     func clearPane(_ pane: PaneKey) {
+        dispatchGenerations[pane] = (dispatchGenerations[pane] ?? 0) &+ 1
         queues.removeValue(forKey: pane)
         lastObservedStatus.removeValue(forKey: pane)
         lastObservedPermission.removeValue(forKey: pane)
@@ -249,6 +293,7 @@ final class AgentPromptQueue: ObservableObject {
 
     func resetAllForTesting() {
         queues.removeAll()
+        dispatchGenerations.removeAll()
         lastObservedStatus.removeAll()
         lastObservedPermission.removeAll()
         lastRefreshRequestAt.removeAll()
@@ -260,17 +305,21 @@ final class AgentPromptQueue: ObservableObject {
         item: QueuedReviewPrompt,
         for pane: PaneKey,
         insertAtFrontOnBusy: Bool,
+        clearFailedPrompt: Bool,
         useSingleLine: Bool,
         completion: (@MainActor @Sendable (EnqueueResult) -> Void)?
     ) {
+        let gen = dispatchGenerations[pane] ?? 0
         var current = queues[pane] ?? PaneQueueState()
         current.isSending = true
-        current.failedPrompt = nil
+        if clearFailedPrompt {
+            current.failedPrompt = nil
+        }
         queues[pane] = current
 
         let text = useSingleLine ? item.singleLineFallback : item.promptText
         submitPrompt(pane, text, AgentStreamStore.defaultPromptTimeoutMs) { [weak self] result in
-            guard let self else { return }
+            guard let self, (self.dispatchGenerations[pane] ?? 0) == gen else { return }
             var state = self.queues[pane] ?? PaneQueueState()
             state.isSending = false
 
@@ -282,8 +331,6 @@ final class AgentPromptQueue: ObservableObject {
                 }
                 self.queues[pane] = state
                 completion?(.sent)
-                // If additional prompts arrived while in flight and agent is still ready, leave
-                // auto-drain to PaneInfo updates unless agent stayed idle.
             case .failure(let error):
                 let message = error.localizedDescription
                 let classification = Self.classifyDaemonError(message)

@@ -155,6 +155,8 @@ export function fileStatusLabel(status: string): string {
   }
 }
 
+const utf8Encoder = new TextEncoder();
+
 export function validateCommitRef(
   rev: string | null | undefined,
 ): { ok: true; rev: string | null } | { ok: false; error: string } {
@@ -162,10 +164,10 @@ export function validateCommitRef(
   const trimmed = rev.trim();
   if (!trimmed) return { ok: true, rev: null };
   if (
-    trimmed.length > 256 ||
+    utf8Encoder.encode(trimmed).length > 256 ||
     trimmed.startsWith("-") ||
     trimmed.includes("..") ||
-    /[\u0000-\u001f\u007f\s]/.test(trimmed)
+    /[\u0000-\u001f\u007f-\u009f\s]/.test(trimmed)
   ) {
     return { ok: false, error: "Invalid commit reference." };
   }
@@ -773,7 +775,6 @@ export class PromptQueueManager {
     const sendEpoch = this.epoch;
     const sendPaneEpoch = this.paneEpochs.get(pane) ?? 0;
     st.isSending = true;
-    st.failedPrompt = null;
     this.notify();
 
     try {
@@ -862,10 +863,14 @@ export class PromptQueueManager {
     if (!st?.failedPrompt) {
       return { outcome: "rejected", error: "No failed prompt to retry." };
     }
-    const { item } = st.failedPrompt;
-    st.failedPrompt = null;
-    this.notify();
-    return this.enqueueOrSend(
+    if (st.isSending) {
+      return { outcome: "rejected", error: "Another prompt send is already in progress." };
+    }
+    const prevFailed = st.failedPrompt;
+    const { item } = prevFailed;
+    const myEpoch = this.epoch;
+    const myPaneEpoch = this.paneEpochs.get(pane) ?? 0;
+    const res = await this.enqueueOrSend(
       pane,
       item.locationLabel,
       item.promptText,
@@ -873,6 +878,18 @@ export class PromptQueueManager {
       paneInfo,
       sendFn,
     );
+    if (
+      this.epoch === myEpoch &&
+      (this.paneEpochs.get(pane) ?? 0) === myPaneEpoch &&
+      (res.outcome === "sent" || res.outcome === "queued")
+    ) {
+      const cur = this.panes.get(pane);
+      if (cur && cur.failedPrompt === prevFailed) {
+        cur.failedPrompt = null;
+        this.notify();
+      }
+    }
+    return res;
   }
 
   async sendSingleLineFailed(
@@ -884,10 +901,14 @@ export class PromptQueueManager {
     if (!st?.failedPrompt) {
       return { outcome: "rejected", error: "No failed prompt to send." };
     }
-    const { item } = st.failedPrompt;
-    st.failedPrompt = null;
-    this.notify();
-    return this.enqueueOrSend(
+    if (st.isSending) {
+      return { outcome: "rejected", error: "Another prompt send is already in progress." };
+    }
+    const prevFailed = st.failedPrompt;
+    const { item } = prevFailed;
+    const myEpoch = this.epoch;
+    const myPaneEpoch = this.paneEpochs.get(pane) ?? 0;
+    const res = await this.enqueueOrSend(
       pane,
       item.locationLabel,
       item.singleLineFallback,
@@ -895,6 +916,18 @@ export class PromptQueueManager {
       paneInfo,
       sendFn,
     );
+    if (
+      this.epoch === myEpoch &&
+      (this.paneEpochs.get(pane) ?? 0) === myPaneEpoch &&
+      (res.outcome === "sent" || res.outcome === "queued")
+    ) {
+      const cur = this.panes.get(pane);
+      if (cur && cur.failedPrompt === prevFailed) {
+        cur.failedPrompt = null;
+        this.notify();
+      }
+    }
+    return res;
   }
 
   discardFailed(pane: number): void {
@@ -936,6 +969,36 @@ export class PromptQueueManager {
       }
     }
     if (changed) this.notify();
+  }
+}
+
+export class DiffSubmitGuard {
+  private _inFlight = false;
+  private gen = 0;
+
+  get inFlight(): boolean {
+    return this._inFlight;
+  }
+
+  async run<T>(
+    fn: () => Promise<T>,
+  ): Promise<{ skipped: true } | { skipped: false; stale: boolean; value: T }> {
+    if (this._inFlight) return { skipped: true };
+    this._inFlight = true;
+    const myGen = this.gen;
+    try {
+      const value = await fn();
+      return { skipped: false, stale: this.gen !== myGen, value };
+    } finally {
+      if (this.gen === myGen) {
+        this._inFlight = false;
+      }
+    }
+  }
+
+  reset(): void {
+    this.gen++;
+    this._inFlight = false;
   }
 }
 

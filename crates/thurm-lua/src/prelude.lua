@@ -499,22 +499,38 @@ end
 
 thurm.git = {}
 
+local function is_control_cp(cp)
+  return (cp >= 0x00 and cp <= 0x1F) or cp == 0x7F or (cp >= 0x80 and cp <= 0x9F)
+end
+
 local function validate_commit_ref(rev)
   if rev == nil then
     return nil
   end
-  check(type(rev) == "string", "Invalid commit reference.")
-  local trimmed = rev:match("^%s*(.-)%s*$")
-  if trimmed == "" then
+  check(type(rev) == "string" and utf8.len(rev) ~= nil, "Invalid commit reference.")
+  local first_pos = nil
+  local last_end = 0
+  for pos, cp in utf8.codes(rev) do
+    if not is_unicode_whitespace(cp) then
+      if first_pos == nil then
+        first_pos = pos
+      end
+      last_end = (utf8.offset(rev, 2, pos) or (#rev + 1)) - 1
+    end
+  end
+  if first_pos == nil then
     return nil
   end
+  local trimmed = rev:sub(first_pos, last_end)
   check(
     #trimmed <= 256
       and trimmed:sub(1, 1) ~= "-"
-      and not trimmed:find("..", 1, true)
-      and not trimmed:find("[%c%s]"),
+      and not trimmed:find("..", 1, true),
     "Invalid commit reference."
   )
+  for _, cp in utf8.codes(trimmed) do
+    check(not is_control_cp(cp) and not is_unicode_whitespace(cp), "Invalid commit reference.")
+  end
   return trimmed
 end
 

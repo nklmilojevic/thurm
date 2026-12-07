@@ -385,6 +385,19 @@ final class SessionManager: NSObject, CoreDelegate {
         }
     }
 
+    /// Handles `PaneExited` for early-exit watchers: clean exit (`code == 0`, e.g. `:q`) cancels
+    /// the watch silently; non-zero or signal exit triggers the missing-command toast.
+    func notePaneExited(_ pane: PaneKey, code: Int?) {
+        if code == 0 {
+            cancelEarlyPaneExitWatch(pane)
+            return
+        }
+        if let watcher = earlyExitWatchers.removeValue(forKey: pane) {
+            watcher.task.cancel()
+            watcher.onEarlyExit()
+        }
+    }
+
     /// Asynchronously creates a pane in `host`'s daemon without blocking `@MainActor` on slow tunnels.
     func createPaneAsync(
         cols: Int,
