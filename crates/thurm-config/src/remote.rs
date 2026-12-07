@@ -193,7 +193,7 @@ impl RemoteConfig {
         while out.ends_with('-') || out.ends_with('_') {
             out.pop();
         }
-        if out.is_empty() || out.eq_ignore_ascii_case(LOCAL_HOST) {
+        if validate_new_remote_name(&out).is_err() {
             "remote-host".to_owned()
         } else {
             out
@@ -205,7 +205,7 @@ impl RemoteConfig {
     /// Always leaves `clipboard_read` at [`ClipboardRead::Ask`] and `wireguard` at `None`.
     pub fn from_synced_record(record: &thurm_proto::SyncedHostRecord) -> Result<Self, String> {
         thurm_proto::validate_synced_host_record(record)?;
-        validate_remote_name(&record.name)?;
+        validate_new_remote_name(&record.name)?;
         if record.deleted {
             return Err(format!("remote {:?} is deleted", record.name));
         }
@@ -534,6 +534,10 @@ pub enum ClipboardRead {
 pub const LOCAL_HOST: &str = "local";
 
 /// Checks a `[[remote]]` name (it names files and appears in commands).
+///
+/// Preserves compatibility for legacy configs that already use mixed-case `"Local"`, while
+/// rejecting exact `"local"` (which names the local host). For newly added or adopted remotes,
+/// prefer [`validate_new_remote_name`] to also forbid case-insensitive `"local"` variants.
 pub fn validate_remote_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name.len() > 32 {
         return Err(format!("remote name {name:?} must be 1-32 characters"));
@@ -546,6 +550,15 @@ pub fn validate_remote_name(name: &str) -> Result<(), String> {
             "remote name {name:?} may only contain letters, digits, '-' and '_'"
         ));
     }
+    if name == LOCAL_HOST {
+        return Err(format!("{LOCAL_HOST:?} is reserved for this machine"));
+    }
+    Ok(())
+}
+
+/// Checks a newly added or adopted `[[remote]]` name, rejecting case-insensitive `"local"` too.
+pub fn validate_new_remote_name(name: &str) -> Result<(), String> {
+    validate_remote_name(name)?;
     if name.eq_ignore_ascii_case(LOCAL_HOST) {
         return Err(format!("{LOCAL_HOST:?} is reserved for this machine"));
     }
@@ -1382,8 +1395,22 @@ mode = "direct"
     #[test]
     fn synced_record_conversion_and_peer_matching() {
         assert!(validate_remote_name("local").is_err());
-        assert!(validate_remote_name("LOCAL").is_err());
-        assert!(validate_remote_name("Local").is_err());
+        assert!(validate_remote_name("LOCAL").is_ok());
+        assert!(validate_remote_name("Local").is_ok());
+        assert!(validate_new_remote_name("local").is_err());
+        assert!(validate_new_remote_name("LOCAL").is_err());
+        assert!(validate_new_remote_name("Local").is_err());
+
+        // Existing config with legacy `name = "Local"` must still load cleanly.
+        let legacy_cfg: crate::Config = toml::from_str(
+            r#"
+[[remote]]
+name = "Local"
+host = "me@localbox.example"
+"#,
+        )
+        .unwrap();
+        legacy_cfg.remote[0].validate().unwrap();
 
         assert_eq!(RemoteConfig::suggest_name("My Mac Studio!"), "My-Mac-Studio");
         assert_eq!(RemoteConfig::suggest_name("Local"), "remote-host");
@@ -1434,9 +1461,13 @@ mode = "direct"
             Some("d-2")
         ));
 
-        // Invalid remote name (spaces) is rejected by from_synced_record.
+        // Invalid remote name (spaces, or case-insensitive "local") is rejected by from_synced_record.
         let mut bad = rec.clone();
         bad.name = "My Studio".into();
+        assert!(RemoteConfig::from_synced_record(&bad).is_err());
+        bad.name = "Local".into();
+        assert!(RemoteConfig::from_synced_record(&bad).is_err());
+        bad.name = "LOCAL".into();
         assert!(RemoteConfig::from_synced_record(&bad).is_err());
 
         // Deleted tombstone cannot be adopted as an active remote.

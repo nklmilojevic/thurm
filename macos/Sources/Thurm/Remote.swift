@@ -2213,26 +2213,85 @@ enum RemoteHostAdoption {
         return trimmed
     }
 
-    private static func hasDestinationMatch(_ record: SyncedHostRecord, entry: RemoteHostEntry) -> Bool {
-        if let recTailnet = normalizedTailnetKey(record.tailnetUrl),
-           let cfgTailnet = normalizedTailnetKey(entry.tailnet),
-           recTailnet == cfgTailnet {
-            return true
+    private static func normalizedSSHUserAndHost(_ raw: String?) -> (user: String?, host: String)? {
+        guard let raw else { return nil }
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        if s.lowercased().hasPrefix("ssh://") {
+            s = String(s.dropFirst("ssh://".count))
+            if let slash = s.firstIndex(of: "/") {
+                s = String(s[..<slash])
+            }
         }
-        if let recPlain = record.plainUrls.first.flatMap(normalizedTailnetKey),
-           let cfgTailnet = normalizedTailnetKey(entry.tailnet),
-           recPlain == cfgTailnet {
-            return true
+        var user: String?
+        if let at = s.lastIndex(of: "@") {
+            let rawUser = String(s[..<at]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !rawUser.isEmpty { user = rawUser }
+            s = String(s[s.index(after: at)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let host: String
+        if s.hasPrefix("["), let close = s.firstIndex(of: "]") {
+            host = String(s[s.index(after: s.startIndex)..<close])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+        } else if let firstColon = s.firstIndex(of: ":"),
+                  firstColon == s.lastIndex(of: ":") {
+            let portPart = s[s.index(after: firstColon)...]
+            if portPart.isEmpty || portPart.allSatisfy(\.isNumber) {
+                host = String(s[..<firstColon]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            } else {
+                host = s.lowercased()
+            }
+        } else {
+            host = s.lowercased()
+        }
+        guard !host.isEmpty else { return nil }
+        return (user: user, host: host)
+    }
+
+    private static func sshUsersCompatible(_ lhs: String?, _ rhs: String?) -> Bool {
+        if let lhs, !lhs.isEmpty, let rhs, !rhs.isEmpty {
+            return lhs == rhs
+        }
+        return true
+    }
+
+    private static func hasDestinationMatch(_ record: SyncedHostRecord, entry: RemoteHostEntry) -> Bool {
+        if let cfgTailnet = normalizedTailnetKey(entry.tailnet) {
+            if normalizedTailnetKey(record.tailnetUrl) == cfgTailnet {
+                return true
+            }
+            if record.plainUrls.contains(where: { normalizedTailnetKey($0) == cfgTailnet }) {
+                return true
+            }
         }
         let cfgTarget = entry.target.trimmingCharacters(in: .whitespacesAndNewlines)
         if !cfgTarget.isEmpty {
             if let recTarget = record.sshTarget?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !recTarget.isEmpty, recTarget == cfgTarget {
+               !recTarget.isEmpty, recTarget.lowercased() == cfgTarget.lowercased() {
                 return true
             }
-            if let recHost = record.sshHost?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !recHost.isEmpty, recHost == cfgTarget {
-                return true
+            if let cfgParsed = normalizedSSHUserAndHost(cfgTarget) {
+                let entryUser = cfgParsed.user ?? entry.user?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                let cfgUser = (entryUser?.isEmpty == false) ? entryUser : nil
+
+                if let recTargetParsed = normalizedSSHUserAndHost(record.sshTarget),
+                   recTargetParsed.host == cfgParsed.host,
+                   sshUsersCompatible(recTargetParsed.user, cfgUser) {
+                    return true
+                }
+                if let recHost = normalizedSSHUserAndHost(record.sshHost)?.host,
+                   recHost == cfgParsed.host {
+                    let recUserTrimmed = record.sshUser?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased()
+                    let recUser = (recUserTrimmed?.isEmpty == false) ? recUserTrimmed : nil
+                    if sshUsersCompatible(recUser, cfgUser) {
+                        return true
+                    }
+                }
             }
         }
         return false

@@ -280,6 +280,83 @@ final class TailnetDiscoverAndSyncTests: XCTestCase {
         XCTAssertEqual(RemoteHosts.shared.pendingHostBookAdoptions.map(\.id), ["rec-direct-collision"])
     }
 
+    func testPendingAdoptionsMatchesNonFirstPlainURLAndUserHostPortTargets() {
+        let configured = [
+            RemoteHostEntry(
+                name: "plain-box",
+                target: "",
+                tailnet: "ws://100.64.0.55:8080/v1/connect",
+                mode: .thurmd
+            ),
+            RemoteHostEntry(
+                name: "ssh-user-port",
+                target: "Me@BuildBox.Example:2222",
+                tailnet: nil,
+                mode: .thurmd
+            ),
+            RemoteHostEntry(
+                name: "ssh-ipv6",
+                target: "ops@[2001:db8::42]:2200",
+                tailnet: nil,
+                mode: .thurmd
+            ),
+        ]
+
+        let book = SignedHostBook(
+            bookId: "mac-book-dest-match",
+            revision: 1,
+            updatedAtMs: 1_700_000_000_000,
+            signingPubkey: "BTest==",
+            signature: "Sig==",
+            records: [
+                // Matches entry.tailnet via NON-first plain_urls element.
+                SyncedHostRecord(
+                    id: "rec-plain-second",
+                    name: "plain-box-alias",
+                    plainUrls: [
+                        "ws://100.64.0.10:8080/v1/connect",
+                        "WS://100.64.0.55:8080/v1/connect",
+                    ],
+                    writerId: "iphone-key"
+                ),
+                // Matches entry.target "Me@BuildBox.Example:2222" via bare ssh_host + matching ssh_user.
+                SyncedHostRecord(
+                    id: "rec-ssh-bare-host",
+                    name: "buildbox",
+                    sshHost: "buildbox.example",
+                    sshUser: "me",
+                    writerId: "iphone-key"
+                ),
+                // Matches entry.target "Me@BuildBox.Example:2222" via bare ssh_host with nil ssh_user.
+                SyncedHostRecord(
+                    id: "rec-ssh-host-no-user",
+                    name: "buildbox-nouser",
+                    sshHost: "buildbox.example",
+                    writerId: "iphone-key"
+                ),
+                // Matches entry.target "ops@[2001:db8::42]:2200" via unbracketed IPv6 ssh_host.
+                SyncedHostRecord(
+                    id: "rec-ssh-ipv6",
+                    name: "v6box",
+                    sshHost: "2001:DB8::42",
+                    sshUser: "ops",
+                    writerId: "iphone-key"
+                ),
+                // Same host but explicitly different user account must NOT be deduplicated away.
+                SyncedHostRecord(
+                    id: "rec-ssh-diff-user",
+                    name: "buildbox-deploy",
+                    sshHost: "buildbox.example",
+                    sshUser: "deploy",
+                    writerId: "iphone-key"
+                ),
+            ]
+        )
+
+        let pending = RemoteHostAdoption.pendingAdoptions(from: book, configuredHosts: configured)
+        XCTAssertEqual(pending.map(\.id), ["rec-ssh-diff-user"])
+    }
+
     func testValidateMacRemoteNameRejectsUnsafeUnicodeScalarsAndReservedLocal() {
         XCTAssertNil(RemoteHostAdoption.validateMacRemoteName("devbox_01-a"))
         XCTAssertNil(RemoteHostAdoption.validateMacRemoteName(String(repeating: "a", count: 32)))

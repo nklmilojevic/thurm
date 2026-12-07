@@ -2465,7 +2465,7 @@ fn add_discovered_peer(
         .filter(|u| !u.trim().is_empty())
         .ok_or_else(|| format!("peer {:?} has no tailnet endpoint URL", peer.name))?;
     let name = RemoteConfig::suggest_name(&peer.name);
-    thurm_config::validate_remote_name(&name)?;
+    thurm_config::validate_new_remote_name(&name)?;
     let cfg = Config::load()?;
     if let Some(existing) = cfg
         .remote

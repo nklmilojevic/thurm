@@ -4430,6 +4430,7 @@ impl Daemon {
         if let Some(batch) = batch {
             crate::host_book::write_batch(&batch)
                 .map_err(|e| format!("persist host book: {e}"))?;
+            self.host_book.lock().mark_batch_flushed(&batch);
         }
         Ok(())
     }

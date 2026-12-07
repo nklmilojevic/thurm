@@ -1792,6 +1792,7 @@ fn call(c: Call) -> Result<Value, String> {
             }
         }
         Call::HostBookAdopt { record } => {
+            thurm_config::validate_new_remote_name(&record.name)?;
             let entry = thurm_config::RemoteConfig::from_synced_record(&record)?;
             if !entry.host.is_empty() {
                 thurm_remote::ssh::validate_target(&entry.host)?;
@@ -2056,7 +2057,7 @@ impl From<add::AddError> for Refused {
     }
 }
 
-/// Writes `entry`, marked as just added, and has the app connect to it.
+/// Connects to the local `thurmd` daemon socket with a short timeout.
 fn connect_local_daemon() -> Result<Arc<thurm_client::Client>, String> {
     thurm_client::Client::connect_with_timeout(
         thurm_client::ConnectOptions {
@@ -2087,6 +2088,7 @@ fn try_local_host_book() -> Option<thurm_proto::SignedHostBook> {
     }
 }
 
+/// Writes `entry`, marked as just added, and has the app connect to it.
 fn save_added(entry: &thurm_config::RemoteConfig) -> Result<(), String> {
     thurm_config::edit_remotes(|t| thurm_config::with_remote_added(t, entry))?;
     if let Err(e) = thurm_config::mark_remote_added(&entry.name) {
@@ -4727,6 +4729,17 @@ host = "me@lab.example"
         .unwrap_err();
         assert!(err.contains("direct host"), "{err}");
         assert!(err.contains("lab"), "{err}");
+
+        let err = call(Call::HostBookAdopt {
+            record: mk_record(
+                "r2-local",
+                "Local",
+                Some("wss://local-box.tail1234.ts.net/v1/connect"),
+                None,
+            ),
+        })
+        .unwrap_err();
+        assert!(err.contains("reserved"), "{err}");
 
         // Colliding daemon_id under a different name must be rejected.
         let err = call(Call::HostBookAdopt {

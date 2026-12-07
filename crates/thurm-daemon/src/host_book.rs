@@ -418,6 +418,8 @@ pub struct HostBookWriteBatch {
     pub state_dir: PathBuf,
     pub book_bytes: Option<Vec<u8>>,
     pub writers_bytes: Option<Vec<u8>>,
+    book_gen: Option<u64>,
+    writers_gen: Option<u64>,
 }
 
 /// In-memory signed host-book and trusted-writer store backed by `<state_dir>/host_book*.json`.
@@ -429,6 +431,8 @@ pub struct HostBookStore {
     writers: BTreeMap<String, TrustedWriter>,
     book_dirty: bool,
     writers_dirty: bool,
+    book_gen: u64,
+    writers_gen: u64,
 }
 
 impl HostBookStore {
@@ -465,6 +469,8 @@ impl HostBookStore {
                     writers: BTreeMap::new(),
                     book_dirty: false,
                     writers_dirty: false,
+                    book_gen: 0,
+                    writers_gen: 0,
                 };
                 if store.signing_key.is_some() {
                     let _ = store.sign_book();
@@ -526,9 +532,11 @@ impl HostBookStore {
                         && parsed.signing_pubkey == public_sec1_b64
                     {
                         loaded_book = Some(parsed);
-                    } else if validate_signed_host_book(&parsed).is_ok() {
-                        // Re-sign under current key if valid structurally for same book_id.
-                        loaded_book = Some(parsed);
+                    } else {
+                        log::warn!(
+                            "ignoring {}/{BOOK_FILE} with invalid or mismatched signature",
+                            state_dir.display()
+                        );
                     }
                 }
                 Ok(_) => {
@@ -561,6 +569,8 @@ impl HostBookStore {
             writers,
             book_dirty: false,
             writers_dirty: false,
+            book_gen: 0,
+            writers_gen: 0,
         };
         store
             .sign_book()
@@ -632,6 +642,16 @@ impl HostBookStore {
         let sig: Signature = signing_key.sign(&bytes);
         self.book.signature = STANDARD.encode(sig.to_bytes());
         Ok(())
+    }
+
+    fn mark_book_dirty(&mut self) {
+        self.book_dirty = true;
+        self.book_gen = self.book_gen.wrapping_add(1);
+    }
+
+    fn mark_writers_dirty(&mut self) {
+        self.writers_dirty = true;
+        self.writers_gen = self.writers_gen.wrapping_add(1);
     }
 
     /// Synchronizes resolved Mac `[[remote]]` entries into the host book, returning `Some(book)`
@@ -731,7 +751,7 @@ impl HostBookStore {
             log::warn!("host_book: failed to re-sign after config sync: {e}");
             return None;
         }
-        self.book_dirty = true;
+        self.mark_book_dirty();
         Some(self.book.clone())
     }
 
@@ -810,7 +830,7 @@ impl HostBookStore {
         self.book.revision = self.book.revision.saturating_add(1);
         self.book.updated_at_ms = now_ms();
         self.sign_book()?;
-        self.book_dirty = true;
+        self.mark_book_dirty();
         Ok((self.book.clone(), true))
     }
 
@@ -830,7 +850,7 @@ impl HostBookStore {
             ));
         }
         self.writers.insert(normalized_pubkey, writer);
-        self.writers_dirty = true;
+        self.mark_writers_dirty();
         Ok(())
     }
 
@@ -838,7 +858,7 @@ impl HostBookStore {
         let normalized = normalize_p256_pubkey_b64(pubkey)?;
         let removed = self.writers.remove(&normalized).is_some();
         if removed {
-            self.writers_dirty = true;
+            self.mark_writers_dirty();
         }
         Ok(removed)
     }
@@ -851,44 +871,62 @@ impl HostBookStore {
         self.writers.retain(|_, w| w.label != target);
         let removed = before - self.writers.len();
         if removed > 0 {
-            self.writers_dirty = true;
+            self.mark_writers_dirty();
         }
         removed
     }
 
-    /// Captures dirty serialized payloads under lock so `Daemon::save_pool` can write atomically
-    /// off-lock.
-    pub fn take_dirty_write_batch(&mut self) -> Result<Option<HostBookWriteBatch>, String> {
+    /// Snapshots dirty serialized payloads under lock so `Daemon::save_pool` can write atomically
+    /// off-lock. Does NOT clear dirty flags — callers must call [`Self::mark_batch_flushed`] only
+    /// after [`write_batch`] succeeds on disk.
+    pub fn take_dirty_write_batch(&self) -> Result<Option<HostBookWriteBatch>, String> {
         if !self.book_dirty && !self.writers_dirty {
             return Ok(None);
         }
-        let book_bytes = if self.book_dirty {
-            Some(
-                serde_json::to_vec(&self.book)
-                    .map_err(|e| format!("serialize host_book.json: {e}"))?,
+        let (book_bytes, book_gen) = if self.book_dirty {
+            (
+                Some(
+                    serde_json::to_vec(&self.book)
+                        .map_err(|e| format!("serialize host_book.json: {e}"))?,
+                ),
+                Some(self.book_gen),
             )
         } else {
-            None
+            (None, None)
         };
-        let writers_bytes = if self.writers_dirty {
+        let (writers_bytes, writers_gen) = if self.writers_dirty {
             let payload = PersistedWriters {
                 version: STORE_VERSION,
                 writers: self.writers.values().cloned().collect(),
             };
-            Some(
-                serde_json::to_vec(&payload)
-                    .map_err(|e| format!("serialize host_book_writers.json: {e}"))?,
+            (
+                Some(
+                    serde_json::to_vec(&payload)
+                        .map_err(|e| format!("serialize host_book_writers.json: {e}"))?,
+                ),
+                Some(self.writers_gen),
             )
         } else {
-            None
+            (None, None)
         };
-        self.book_dirty = false;
-        self.writers_dirty = false;
         Ok(Some(HostBookWriteBatch {
             state_dir: self.state_dir.clone(),
             book_bytes,
             writers_bytes,
+            book_gen,
+            writers_gen,
         }))
+    }
+
+    /// Clears dirty flags for components whose generation still matches `batch`.
+    /// Must only be called AFTER [`write_batch`] succeeds.
+    pub fn mark_batch_flushed(&mut self, batch: &HostBookWriteBatch) {
+        if batch.book_gen.is_some_and(|g| g == self.book_gen) {
+            self.book_dirty = false;
+        }
+        if batch.writers_gen.is_some_and(|g| g == self.writers_gen) {
+            self.writers_dirty = false;
+        }
     }
 }
 
@@ -1580,9 +1618,11 @@ mod tests {
         assert_eq!(book2.records.len(), 1);
         assert!(book2.records[0].deleted);
 
-        // Persistence roundtrip via write_batch.
+        // Persistence roundtrip via write_batch: dirty stays set until mark_batch_flushed.
         let batch = store.take_dirty_write_batch().unwrap().unwrap();
         write_batch(&batch).unwrap();
+        store.mark_batch_flushed(&batch);
+        assert!(store.take_dirty_write_batch().unwrap().is_none());
         let reloaded = HostBookStore::try_load(&state_dir).unwrap();
         assert_eq!(reloaded.signed_book().unwrap().revision, book2.revision);
         assert!(reloaded.signed_book().unwrap().records[0].deleted);
@@ -1646,6 +1686,134 @@ mod tests {
         assert_eq!(
             store.apply_patch(patch, false).unwrap_err(),
             "host-book signing key unavailable"
+        );
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn failed_write_batch_keeps_dirty_flags_for_retry_and_concurrent_writes_stay_dirty() {
+        let state_dir = temp_state_dir("dirty-retry");
+        let mut store = HostBookStore::try_load(&state_dir).unwrap();
+
+        let mut seed = [0u8; 32];
+        seed[31] = 21;
+        let phone_sk = SigningKey::from_slice(&seed).unwrap();
+        let phone_pub = signing_key_to_sec1_b64(&phone_sk);
+        store
+            .trust_writer(TrustedWriter {
+                label: "iPhone 16".into(),
+                pubkey: phone_pub.clone(),
+                added_at_ms: 100,
+            })
+            .unwrap();
+        let batch1 = store.take_dirty_write_batch().unwrap().unwrap();
+        write_batch(&batch1).unwrap();
+        store.mark_batch_flushed(&batch1);
+        assert!(store.take_dirty_write_batch().unwrap().is_none());
+
+        // Revoke writer and simulate a failed write_batch (never calling mark_batch_flushed).
+        assert_eq!(store.revoke_writers_named("iPhone 16"), 1);
+        let mut failing_batch = store.take_dirty_write_batch().unwrap().unwrap();
+        let blocker_file = state_dir.join("not-a-dir");
+        std::fs::write(&blocker_file, b"x").unwrap();
+        failing_batch.state_dir = blocker_file;
+        assert!(write_batch(&failing_batch).is_err());
+
+        // Dirty flags MUST still be set so retry persists the revocation.
+        let retry_batch = store.take_dirty_write_batch().unwrap().unwrap();
+        assert!(retry_batch.writers_bytes.is_some());
+        write_batch(&retry_batch).unwrap();
+        store.mark_batch_flushed(&retry_batch);
+        assert!(store.take_dirty_write_batch().unwrap().is_none());
+
+        let reloaded = HostBookStore::try_load(&state_dir).unwrap();
+        assert!(reloaded.writers().is_empty());
+
+        // Concurrent mutation while an earlier snapshot is in flight must NOT be cleared by mark_batch_flushed.
+        store
+            .trust_writer(TrustedWriter {
+                label: "iPad".into(),
+                pubkey: phone_pub.clone(),
+                added_at_ms: 200,
+            })
+            .unwrap();
+        let inflight = store.take_dirty_write_batch().unwrap().unwrap();
+        assert_eq!(store.revoke_writers_named("iPad"), 1);
+        write_batch(&inflight).unwrap();
+        store.mark_batch_flushed(&inflight);
+        let remaining = store.take_dirty_write_batch().unwrap().unwrap();
+        write_batch(&remaining).unwrap();
+        store.mark_batch_flushed(&remaining);
+        assert!(HostBookStore::try_load(&state_dir).unwrap().writers().is_empty());
+
+        let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn try_load_rejects_tampered_and_foreign_signed_host_book() {
+        let state_dir = temp_state_dir("bad-sig");
+        let mut store = HostBookStore::try_load(&state_dir).unwrap();
+        let rec = SyncedHostRecord {
+            id: "id-good".into(),
+            name: "goodbox".into(),
+            ssh_host: Some("goodbox.ts.net".into()),
+            ssh_port: Some(22),
+            ssh_user: Some("alice".into()),
+            ssh_target: None,
+            ssh_socket: None,
+            ssh_host_keys: Vec::new(),
+            tailnet_url: Some("wss://goodbox.ts.net/v1/connect".into()),
+            plain_urls: Vec::new(),
+            daemon_id: None,
+            icon: None,
+            forward_links: false,
+            enabled: true,
+            rev: 1,
+            updated_at_ms: 100,
+            writer_id: "local".into(),
+            deleted: false,
+        };
+        let mut local_seed = [0u8; 32];
+        local_seed[31] = 33;
+        let local_patch_sk = SigningKey::from_slice(&local_seed).unwrap();
+        let patch = sign_patch_with(&local_patch_sk, store.book_id(), 0, vec![rec.clone()]);
+        let mut foreign_book = store.apply_patch(patch, true).unwrap().0;
+        let batch = store.take_dirty_write_batch().unwrap().unwrap();
+        write_batch(&batch).unwrap();
+        store.mark_batch_flushed(&batch);
+
+        // 1. Tamper a record field without re-signing -> must NOT be trusted or re-signed!
+        let mut tampered = foreign_book.clone();
+        tampered.records[0].name = "evil-tampered".into();
+        std::fs::write(
+            state_dir.join(BOOK_FILE),
+            serde_json::to_vec(&tampered).unwrap(),
+        )
+        .unwrap();
+        let reloaded = HostBookStore::try_load(&state_dir).unwrap();
+        assert!(
+            reloaded.signed_book().unwrap().records.is_empty(),
+            "tampered host_book.json must be rejected rather than re-signed"
+        );
+
+        // 2. Sign with a different (foreign) P-256 key -> must NOT be trusted or re-signed!
+        let mut seed = [0u8; 32];
+        seed[31] = 77;
+        let foreign_sk = SigningKey::from_slice(&seed).unwrap();
+        foreign_book.signing_pubkey = signing_key_to_sec1_b64(&foreign_sk);
+        let canonical = canonical_host_book_bytes(&foreign_book).unwrap();
+        let sig: Signature = foreign_sk.sign(&canonical);
+        foreign_book.signature = STANDARD.encode(sig.to_bytes());
+        std::fs::write(
+            state_dir.join(BOOK_FILE),
+            serde_json::to_vec(&foreign_book).unwrap(),
+        )
+        .unwrap();
+        let reloaded2 = HostBookStore::try_load(&state_dir).unwrap();
+        assert!(
+            reloaded2.signed_book().unwrap().records.is_empty(),
+            "foreign-signed host_book.json must be rejected rather than re-signed"
         );
 
         let _ = std::fs::remove_dir_all(&state_dir);
