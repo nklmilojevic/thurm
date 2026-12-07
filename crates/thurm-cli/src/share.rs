@@ -21,7 +21,13 @@ pub struct ShareArgs {
     pub pane: Option<PaneId>,
 
     /// Share a local workspace (numeric ID or unambiguous name).
-    #[arg(short, long, value_name = "ID_OR_NAME", conflicts_with = "pane")]
+    #[arg(
+        short,
+        long,
+        value_name = "ID_OR_NAME",
+        conflicts_with = "pane",
+        allow_hyphen_values = true
+    )]
     pub workspace: Option<String>,
 
     /// Create a read-only share (default).
@@ -37,7 +43,7 @@ pub struct ShareArgs {
     pub ttl: Option<u32>,
 
     /// Optional display label for this share (max 128 bytes).
-    #[arg(long, value_name = "LABEL")]
+    #[arg(long, value_name = "LABEL", allow_hyphen_values = true)]
     pub label: Option<String>,
 
     #[command(subcommand)]
@@ -55,6 +61,7 @@ pub enum ShareCmd {
         /// Share ID to revoke.
         #[arg(
             value_name = "SHARE_ID",
+            allow_hyphen_values = true,
             required_unless_present = "all",
             conflicts_with = "all"
         )]
@@ -441,9 +448,9 @@ fn tailscale_origin(status: &TailscaleStatus) -> Option<String> {
     if let Some(dns) = status.dns_name.as_deref() {
         let host = dns.trim().trim_end_matches('.');
         if !host.is_empty()
-            && !host.chars().any(|c| {
-                c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@')
-            })
+            && !host
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '/' | '?' | '#' | '@'))
         {
             return Some(format!("https://{host}"));
         }
@@ -573,6 +580,49 @@ mod tests {
             }) if id == "AbCdEf0123456789_-abcd"
         ));
 
+        // Base64url share IDs beginning with `-` (including `-v...` and `-h...`) must parse as
+        // positional `share_id`, not short flags; `-h`/`--help` must still trigger DisplayHelp.
+        for hyphen_id in ["-voS2St0WWmCPP_gN45hww", "-hAbCdEf0123456789_-ab", "-v"] {
+            let (_, args) = parse_share(&["share", "revoke", hyphen_id]).unwrap();
+            assert!(matches!(
+                args.action,
+                Some(ShareCmd::Revoke {
+                    share_id: Some(ref id),
+                    all: false
+                }) if id == hyphen_id
+            ));
+
+            let (json, args) = parse_share(&["share", "revoke", "--json", hyphen_id]).unwrap();
+            assert!(json);
+            assert!(matches!(
+                args.action,
+                Some(ShareCmd::Revoke {
+                    share_id: Some(ref id),
+                    all: false
+                }) if id == hyphen_id
+            ));
+
+            let (json, args) = parse_share(&["share", "revoke", hyphen_id, "--json"]).unwrap();
+            assert!(json);
+            assert!(matches!(
+                args.action,
+                Some(ShareCmd::Revoke {
+                    share_id: Some(ref id),
+                    all: false
+                }) if id == hyphen_id
+            ));
+        }
+
+        let help_short = parse_share(&["share", "revoke", "-h"]).unwrap_err();
+        assert_eq!(help_short.kind(), clap::error::ErrorKind::DisplayHelp);
+        let help_long = parse_share(&["share", "revoke", "--help"]).unwrap_err();
+        assert_eq!(help_long.kind(), clap::error::ErrorKind::DisplayHelp);
+
+        let (_, args) =
+            parse_share(&["share", "--workspace", "-ops", "--label", "-debug"]).unwrap();
+        assert_eq!(args.workspace.as_deref(), Some("-ops"));
+        assert_eq!(args.label.as_deref(), Some("-debug"));
+
         let (_, args) = parse_share(&["share", "revoke", "--all"]).unwrap();
         assert!(matches!(
             args.action,
@@ -686,7 +736,10 @@ mod tests {
             ..Default::default()
         };
         let ok = build_share_url(id, secret, Some(&ready), true);
-        assert_eq!(ok.url, format!("https://mac.tail1234.ts.net/s/{id}#{secret}"));
+        assert_eq!(
+            ok.url,
+            format!("https://mac.tail1234.ts.net/s/{id}#{secret}")
+        );
         assert_eq!(ok.origin.as_deref(), Some("https://mac.tail1234.ts.net"));
         assert!(ok.https_ready);
         assert!(ok.warnings.is_empty(), "{:?}", ok.warnings);

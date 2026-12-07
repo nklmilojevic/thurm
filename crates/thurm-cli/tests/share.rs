@@ -1,7 +1,7 @@
 //! Integration tests for `thurm share` CLI against a live `thurmd` daemon.
 
 use std::io::Write;
-use std::os::unix::net::UnixStream;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -621,4 +621,119 @@ fn share_approve_deny_and_revoke_lifecycle() {
         .unwrap();
     let empty: Vec<ShareInfo> = serde_json::from_slice(&empty_list.stdout).unwrap();
     assert!(empty.is_empty());
+}
+
+#[test]
+fn share_revoke_accepts_hyphen_prefixed_share_ids_end_to_end() {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+
+    for hyphen_id in ["-voS2St0WWmCPP_gN45hww", "-hAbCdEf0123456789_-ab"] {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-cli-share-hyphen-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let socket = dir.join("d.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+
+        let srv = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            let mut reqs = Vec::new();
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut stream) {
+                let result = match env.request {
+                    Request::Hello { .. } => Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: std::process::id(),
+                        restored: false,
+                        build: thurm_proto::BUILD.into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                    req => {
+                        reqs.push(req);
+                        Ok(Response::Ok)
+                    }
+                };
+                codec::write_message(&mut stream, &ServerMessage::Response { id: env.id, result })
+                    .unwrap();
+            }
+            reqs
+        });
+
+        let out = Command::new(env!("CARGO_BIN_EXE_thurm"))
+            .env("THURM_SOCKET", &socket)
+            .args(["share", "revoke", hyphen_id, "--json"])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "revoke {hyphen_id} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let parsed: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(parsed["revoked"], hyphen_id);
+        assert_eq!(parsed["all"], false);
+
+        let reqs = srv.join().unwrap();
+        assert!(
+            matches!(
+                reqs.as_slice(),
+                [Request::RevokeShare { share_id: Some(id) }] if id == hyphen_id
+            ),
+            "unexpected requests: {reqs:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Short hyphen-prefixed invalid share ID `-v` must reach share_id validation rather than
+    // failing in clap as an unexpected `-v` flag.
+    let dir = std::env::temp_dir().join(format!(
+        "thurm-cli-share-hyphen-bad-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("d.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let srv = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut stream) {
+            let result = match env.request {
+                Request::Hello { .. } => Ok(Response::Hello {
+                    version: PROTOCOL_VERSION,
+                    daemon_pid: std::process::id(),
+                    restored: false,
+                    build: thurm_proto::BUILD.into(),
+                    capabilities: thurm_proto::CAPABILITIES
+                        .iter()
+                        .map(|c| (*c).to_owned())
+                        .collect(),
+                }),
+                _ => Ok(Response::Ok),
+            };
+            codec::write_message(&mut stream, &ServerMessage::Response { id: env.id, result })
+                .unwrap();
+        }
+    });
+    let bad = Command::new(env!("CARGO_BIN_EXE_thurm"))
+        .env("THURM_SOCKET", &socket)
+        .args(["share", "revoke", "-v"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let stderr = String::from_utf8_lossy(&bad.stderr);
+    assert!(stderr.contains("invalid share id"), "{stderr}");
+    let _ = srv.join();
+    let _ = std::fs::remove_dir_all(&dir);
 }
