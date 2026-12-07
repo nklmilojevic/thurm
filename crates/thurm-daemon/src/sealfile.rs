@@ -2607,7 +2607,7 @@ mod tests {
 
     #[test]
     fn seal_key_drop_zeroizes_and_debug_redacts() {
-        let mut key = SealKey::generate().unwrap();
+        let key = SealKey::generate().unwrap();
         assert_eq!(format!("{key:?}"), "SealKey(\"[REDACTED]\")");
         let parsed = SealKey::from_slice(&key.0).unwrap();
         assert_eq!(parsed.0, key.0);
@@ -2615,15 +2615,20 @@ mod tests {
             SealKey::from_slice(&[0u8; 31]).unwrap_err().kind(),
             ErrorKind::InvalidData
         );
+        let mut key = std::mem::ManuallyDrop::new(key);
         key.0.fill(0xA5);
         let ptr = key.0.as_ptr();
-        drop(key);
-        // Immediately check the stack slot/backing bytes zeroized (volatile write in Drop).
+        // Safety: `key` is `ManuallyDrop<SealKey>`, so its backing `[u8; KEY_LEN]` stack storage
+        // remains valid to read via volatile reads immediately after `SealKey::drop` runs.
+        unsafe { std::ptr::drop_in_place(&mut *key) };
+        let after: [u8; KEY_LEN] =
+            std::array::from_fn(|i| unsafe { std::ptr::read_volatile(ptr.add(i)) });
+        assert!(after.iter().all(|&b| b == 0));
+
         // Also test zeroize_bytes directly to verify deterministic zeroing.
         let mut buf = [0x5Au8; 32];
         zeroize_bytes(&mut buf);
         assert!(buf.iter().all(|&b| b == 0));
-        let _ = ptr;
     }
 
     #[test]

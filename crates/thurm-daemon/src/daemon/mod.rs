@@ -4581,7 +4581,6 @@ impl Daemon {
         let new_persist_sb_enabled = cfg.session.persist
             && cfg.session.persist_scrollback_encrypted
             && cfg.session.persist_scrollback_ttl_secs > 0;
-        let new_persist_ttl = cfg.session.persist_scrollback_ttl_secs;
         let resume_off = cfg.session.resume_programs == thurm_config::ResumeProgramsMode::Off;
         *self.engine.write() = EngineConfig::from_config(&cfg, self.dark.load(Ordering::Relaxed));
         *self.agent_defs.write() = cfg.agent_defs();
@@ -4596,7 +4595,7 @@ impl Daemon {
         let audit_max_entries = cfg.agents.policy.audit_max_entries;
         *self.config.write() = cfg;
         self.persist_scrollback_epoch.fetch_add(1, Ordering::SeqCst);
-        let mut early_old_store = (!new_persist_sb_enabled)
+        let early_old_store = (!new_persist_sb_enabled)
             .then(|| self.persistent_seal.lock().take())
             .flatten();
         if self.policy_audit.lock().set_max_entries(audit_max_entries) {
@@ -4666,14 +4665,13 @@ impl Daemon {
                         cleared_any_persisted = true;
                     }
                 }
-                let old_store = early_old_store
-                    .take()
-                    .or_else(|| self.persistent_seal.lock().take());
+                let old_store = early_old_store.or_else(|| self.persistent_seal.lock().take());
                 let wiped = Self::wipe_persistent_dir_at(&self.state_dir, old_store.as_deref());
                 if prev_persist_sb_enabled || cleared_any_persisted || wiped > 0 {
                     needs_save_after = true;
                 }
             } else {
+                drop(early_old_store);
                 if !prev_persist_sb_enabled {
                     needs_save_after = true;
                 }
@@ -4700,7 +4698,6 @@ impl Daemon {
                 }
             }
         }
-        let _ = (new_persist_ttl, early_old_store);
         if resume_changed {
             self.drop_stale_tickets();
         }

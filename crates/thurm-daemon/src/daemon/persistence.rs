@@ -818,6 +818,15 @@ impl Daemon {
 
     /// Recreate panes from the last snapshot (after a reboot or daemon restart).
     pub fn restore_session(self: &Arc<Self>) {
+        self.restore_session_inner(program_resume::is_root());
+    }
+
+    #[cfg(test)]
+    pub(super) fn restore_session_with_root(self: &Arc<Self>, running_as_root: bool) {
+        self.restore_session_inner(running_as_root);
+    }
+
+    fn restore_session_inner(self: &Arc<Self>, running_as_root: bool) {
         let cfg = self.config.read().clone();
         let persist_sb_active = cfg.session.persist
             && cfg.session.persist_scrollback_encrypted
@@ -915,9 +924,9 @@ impl Daemon {
             rule: Option<String>,
         }
 
-        // With OSC 7577 resume off, a saved record is as good as absent: the pane's command
-        // and `resume_agents` apply as if it had never been reported.
-        if program_resume::is_root()
+        // With OSC 7577 resume off (or running as root), a saved record is as good as absent: the
+        // pane's command and `resume_agents` apply as if it had never been reported.
+        if running_as_root
             || cfg.session.resume_programs == thurm_config::ResumeProgramsMode::Off
         {
             for p in &mut snap.panes {
@@ -1044,7 +1053,7 @@ impl Daemon {
             let trust = if dir_unrepresentable {
                 TrustVerdict::Untrusted("dir_unrepresentable")
             } else {
-                program_resume::evaluate_trust(
+                program_resume::evaluate_trust_with_options(
                     &TrustSubject {
                         argv: &rec.argv,
                         cwd: resolved_cwd.as_deref(),
@@ -1059,6 +1068,7 @@ impl Daemon {
                     cfg.session.resume_programs,
                     &resume_rules,
                     true,
+                    running_as_root,
                     cfg.session.resume_detect_foreground,
                 )
             };

@@ -146,6 +146,7 @@ impl Config {
                             || k == "session"
                             || k == "session.persist"
                             || k == "session.persist_scrollback_encrypted"
+                            || k == "session.persist_scrollback_ttl_secs"
                     });
                     (merged.text, merged.warnings, r_lost, p_lost)
                 }

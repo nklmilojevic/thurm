@@ -1,9 +1,15 @@
 import AppKit
+import Metal
 import XCTest
 @testable import Thurm
 
 @MainActor
 final class ProgramResumePickerTests: XCTestCase {
+    private func requireMetal() throws {
+        try XCTSkipIf(MTLCreateSystemDefaultDevice() == nil, "no Metal device")
+        _ = try XCTUnwrap(MetalContext.shared, "Metal pipeline initialization failed")
+    }
+
     private func makePaneInfo(
         id: UInt64 = 7,
         host: HostId = localHost,
@@ -324,6 +330,7 @@ final class ProgramResumePickerTests: XCTestCase {
     }
 
     func testRestoredBannerViewNonFocusStealingAndOverlayStacking() throws {
+        try requireMetal()
         _ = NSApplication.shared
         let tv = TerminalView(pane: PaneKey.local(1))
         tv.frame = NSRect(x: 0, y: 0, width: 640, height: 400)

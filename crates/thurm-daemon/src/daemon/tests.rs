@@ -13267,6 +13267,7 @@ fn resume_records_v2_auth_boundary_and_post_reboot_inspect_lifecycle() {
     let mut cfg = Config::default();
     cfg.session.persist = true;
     cfg.session.resume_programs = thurm_config::ResumeProgramsMode::All;
+    cfg.terminal.shell = Some(vec!["/bin/sh".into()]);
     let d = Daemon::new(
         cfg.clone(),
         dir.join("s1.sock"),
@@ -13334,7 +13335,7 @@ fn resume_records_v2_auth_boundary_and_post_reboot_inspect_lifecycle() {
     let p_resumed = d
         .create_pane(
             CreatePane {
-                command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 60".into()]),
+                command: None,
                 ..Default::default()
             },
             None,
@@ -13359,7 +13360,7 @@ fn resume_records_v2_auth_boundary_and_post_reboot_inspect_lifecycle() {
                 argv: vec!["/usr/bin/true".into(), "--arg".into()],
                 cwd: Some("/tmp".into()),
                 cwd_from_report: false,
-                first_process: true,
+                first_process: false,
                 uid,
                 reported_at: 1_700_000_000,
                 process_name: "demo-resumed".into(),
@@ -13403,13 +13404,36 @@ fn resume_records_v2_auth_boundary_and_post_reboot_inspect_lifecycle() {
     d.close_pane(p_skipped);
     drop(d);
 
+    // Verify root fails closed and discards saved program_resume records during restore.
+    let d_root = Daemon::new(
+        cfg.clone(),
+        dir.join("s_root.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    d_root.restore_session_with_root(true);
+    let (desktop_root, _) = make_desktop_app_client(&d_root);
+    let Response::ResumeRecordsV2(root_records) = d_root
+        .dispatch(&desktop_root, Request::ResumeRecordsV2 { pane: None })
+        .unwrap()
+    else {
+        panic!("expected ResumeRecordsV2");
+    };
+    assert!(
+        root_records.iter().all(|r| r.records.is_empty()),
+        "running as root must discard saved program_resume records on restore"
+    );
+    d_root.close_pane(p_resumed);
+    d_root.close_pane(p_skipped);
+    drop(d_root);
+
     let d2 = Daemon::new(
         cfg,
         dir.join("s2.sock"),
         dir.join("state"),
         Arc::new(AtomicBool::new(false)),
     );
-    d2.restore_session();
+    d2.restore_session_with_root(false);
     let (desktop2, _) = make_desktop_app_client(&d2);
     let Response::ResumeRecordsV2(all) = d2
         .dispatch(&desktop2, Request::ResumeRecordsV2 { pane: None })

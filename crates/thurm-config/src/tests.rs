@@ -2225,13 +2225,15 @@ fn overlay_failure_fails_closed_for_persist_scrollback_encrypted() {
     std::fs::write(&overlay_path, "[font]\nsize = \"big\"\n").unwrap();
     assert!(load().0.session.persist_scrollback_encrypted);
 
-    // Broken overlay syntax ("*"), rejected "session", rejected "session.persist", or rejected
-    // "session.persist_scrollback_encrypted" must fail closed to false with a warning.
+    // Broken overlay syntax ("*"), rejected "session", rejected "session.persist", rejected
+    // "session.persist_scrollback_encrypted", or rejected "session.persist_scrollback_ttl_secs"
+    // must fail closed to false with a warning.
     for bad_overlay in [
         "[session\npersist_scrollback_encrypted = false",
         "session = \"invalid\"\n",
         "[session]\npersist = \"no\"\n",
         "[session]\npersist_scrollback_encrypted = \"no\"\n",
+        "[session]\npersist_scrollback_ttl_secs = \"x\"\n",
     ] {
         std::fs::write(&overlay_path, bad_overlay).unwrap();
         let (cfg, warnings) = load();
