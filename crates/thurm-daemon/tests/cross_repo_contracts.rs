@@ -12,13 +12,16 @@ use thurm_proto::{
     AgentStreamDelta, AgentStreamSnapshot, AgentStreamV2Delta, AgentStreamV2Snapshot,
     CAP_AGENT_ACTIVITY, CAP_AGENT_INTERRUPT, CAP_AGENT_MEDIA, CAP_AGENT_STREAM, CAP_DELTA_ATTACH,
     CAP_GIT_DIFF,
-    CAP_GIT_DIFF_SCOPES, CAP_MOBILE, CAP_MOBILE_EXT_FORWARDS, CAP_MOBILE_EXT_UI, CAP_PANE_TITLES,
-    CAP_PENDING_PROMPT, CAP_PERMISSION_ACTIONS, CAP_PUSH_RULES, CAP_PUSH_START, CAP_REMOTE_EXT_UI,
-    CAPABILITIES,
-    Envelope, Event, GitCommitInfo, GitDiff, GitDiffFile, GitDiffScope, GitFileStatus, GitInfo,
-    PaneActivity, PaneInfo, PaneSize, PaneTitles, PermissionAction, ProcessInfo, ProgramMatch,
-    ProgramRecord, ProgramState, Progress, ProgressState, PushRules, Request, Response,
-    ServerMessage, codec, ext,
+    CAP_GIT_DIFF_SCOPES, CAP_HOST_BOOK_SYNC, CAP_MOBILE, CAP_MOBILE_EXT_FORWARDS,
+    CAP_MOBILE_EXT_UI, CAP_PANE_TITLES, CAP_PENDING_PROMPT, CAP_PERMISSION_ACTIONS,
+    CAP_PUSH_RULES, CAP_PUSH_START, CAP_REMOTE_EXT_UI, CAP_TAILNET_DISCOVER, CAPABILITIES,
+    DiscoveredPeer, Envelope, Event, GitCommitInfo, GitDiff, GitDiffFile, GitDiffScope,
+    GitFileStatus, GitInfo, HostBookPatch, MIN_COMPATIBLE_PROTOCOL,
+    PROTOCOL_VERSION, PaneActivity, PaneInfo, PaneSize, PaneTitles, PeerProbeStatus,
+    PermissionAction, Principal, PrincipalKind, ProcessInfo, ProgramMatch, ProgramRecord,
+    ProgramState, Progress, ProgressState, PushRules, Request, Response, ServerMessage,
+    SignedHostBook, SyncedHostRecord, TailnetDiscoverOptions, TrustedWriter,
+    canonical_host_book_bytes, canonical_host_book_patch_bytes, codec, ext, tailnet,
 };
 
 fn assert_keys(value: &Value, expected: &[&str], context: &str) {
@@ -2144,4 +2147,193 @@ fn plugin_widget_capabilities_and_ext_wire_contract() {
 
     let list_params = WidgetsListParams { pane: Some(4) };
     assert_eq!(json_roundtrip(&list_params), list_params);
+}
+
+#[test]
+fn tailnet_discovery_and_host_book_wire_contracts_and_p256_canonical_vectors() {
+    use base64::Engine;
+    use p256::ecdsa::signature::{Signer, Verifier};
+    use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
+
+    assert_eq!(PROTOCOL_VERSION, 18);
+    assert_eq!(MIN_COMPATIBLE_PROTOCOL, 18);
+    assert!(CAPABILITIES.contains(&CAP_TAILNET_DISCOVER));
+    assert!(CAPABILITIES.contains(&CAP_HOST_BOOK_SYNC));
+
+    // Principal postcard wire compatibility (must keep existing layout; is_owner stays off-wire).
+    let principal = Principal {
+        kind: PrincipalKind::Tailscale,
+        display: "alice@example.ts.net".into(),
+        uid: None,
+        via: Some("node".into()),
+        ..Default::default()
+    };
+    let whoami = Response::Whoami(principal.clone());
+    let whoami_back = postcard_roundtrip(&whoami);
+    assert_eq!(
+        serde_json::to_value(&whoami_back).unwrap(),
+        serde_json::to_value(&whoami).unwrap()
+    );
+
+    // Ingress preamble owner propagation (true, false, omitted -> fail-closed false).
+    let read_preamble = |json: &str| {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        buf.extend_from_slice(json.as_bytes());
+        let mut cur = std::io::Cursor::new(buf);
+        tailnet::read_ingress_with_owner(&mut cur).unwrap()
+    };
+    let (p_true, owner_true) =
+        read_preamble(r#"{"kind":"tailscale","display":"me","via":"node","is_owner":true}"#);
+    assert_eq!(p_true.kind, PrincipalKind::Tailscale);
+    assert!(owner_true);
+    let (_, owner_false) =
+        read_preamble(r#"{"kind":"tailscale","display":"peer","via":"node","is_owner":false}"#);
+    assert!(!owner_false);
+    let (_, owner_omitted) =
+        read_preamble(r#"{"kind":"tailscale","display":"legacy","via":"node"}"#);
+    assert!(!owner_omitted);
+
+    // P-256 canonical signing & verification cross-repo contract (raw 64B (r||s) + 65B 0x04||x||y SEC1).
+    let mut seed = [0u8; 32];
+    seed[31] = 11;
+    let signing = SigningKey::from_slice(&seed).unwrap();
+    let sec1 = signing.verifying_key().to_sec1_point(false);
+    assert_eq!(sec1.as_bytes().len(), 65);
+    assert_eq!(sec1.as_bytes()[0], 0x04);
+    let pubkey_b64 = base64::engine::general_purpose::STANDARD.encode(sec1.as_bytes());
+
+    let record = SyncedHostRecord {
+        id: "rec-1".into(),
+        name: "prod".into(),
+        ssh_host: Some("prod.example.ts.net".into()),
+        ssh_port: Some(2222),
+        ssh_user: Some("deploy".into()),
+        ssh_target: Some("deploy@prod.example.ts.net".into()),
+        ssh_socket: None,
+        ssh_host_keys: vec!["ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMockKey".into()],
+        tailnet_url: Some("wss://prod.example.ts.net/v1/connect".into()),
+        plain_urls: vec!["ws://100.64.0.10:7297/v1/connect".into()],
+        daemon_id: Some("daemon-abc".into()),
+        icon: Some("server".into()),
+        forward_links: true,
+        enabled: true,
+        rev: 3,
+        updated_at_ms: 1_700_000_000_000,
+        writer_id: "local".into(),
+        deleted: false,
+    };
+
+    let mut book = SignedHostBook {
+        book_id: "book-1".into(),
+        revision: 3,
+        updated_at_ms: 1_700_000_000_000,
+        signing_pubkey: pubkey_b64.clone(),
+        signature: String::new(),
+        records: vec![record.clone()],
+    };
+    let book_canonical = canonical_host_book_bytes(&book).unwrap();
+    assert!(book_canonical.starts_with(b"thurm-host-book-v1\n"));
+    let book_sig: Signature = signing.sign(&book_canonical);
+    assert_eq!(book_sig.to_bytes().len(), 64);
+    book.signature = base64::engine::general_purpose::STANDARD.encode(book_sig.to_bytes());
+    let decoded_vk = VerifyingKey::from_sec1_bytes(
+        &base64::engine::general_purpose::STANDARD
+            .decode(&book.signing_pubkey)
+            .unwrap(),
+    )
+    .unwrap();
+    let decoded_sig = Signature::from_slice(
+        &base64::engine::general_purpose::STANDARD
+            .decode(&book.signature)
+            .unwrap(),
+    )
+    .unwrap();
+    decoded_vk.verify(&book_canonical, &decoded_sig).unwrap();
+
+    let mut patch = HostBookPatch {
+        book_id: "book-1".into(),
+        writer_pubkey: pubkey_b64.clone(),
+        base_revision: 3,
+        records: vec![record],
+        signature: String::new(),
+    };
+    let patch_canonical = canonical_host_book_patch_bytes(&patch).unwrap();
+    assert!(patch_canonical.starts_with(b"thurm-host-book-write-v1\n"));
+    let patch_sig: Signature = signing.sign(&patch_canonical);
+    patch.signature = base64::engine::general_purpose::STANDARD.encode(patch_sig.to_bytes());
+
+    let writer = TrustedWriter {
+        label: "iPhone 16".into(),
+        pubkey: pubkey_b64,
+        added_at_ms: 1_700_000_000_000,
+    };
+    let discovered = vec![DiscoveredPeer {
+        name: "prod".into(),
+        dns_name: "prod.example.ts.net".into(),
+        addrs: vec!["100.64.0.10".into()],
+        online: true,
+        status: PeerProbeStatus::Ready,
+        url: Some("wss://prod.example.ts.net/v1/connect".into()),
+        via: Some("node".into()),
+        protocol: Some(18),
+        build: Some("0.2.0".into()),
+        daemon_id: Some("daemon-abc".into()),
+        already_saved: true,
+        detail: None,
+    }];
+
+    for (req, expected_idx) in [
+        (
+            Request::TailnetDiscover(TailnetDiscoverOptions {
+                include_non_thurm: false,
+                include_offline: false,
+                include_plain: false,
+                timeout_ms: Some(2500),
+            }),
+            116u8,
+        ),
+        (Request::HostBookGet, 117u8),
+        (Request::HostBookSyncPush(patch), 118u8),
+        (Request::HostBookTrustWriter { writer }, 119u8),
+        (
+            Request::HostBookUntrustWriter {
+                pubkey: "BAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==".into(),
+            },
+            120u8,
+        ),
+    ] {
+        assert_eq!(codec::encode(&req).unwrap()[4], expected_idx);
+        let back = postcard_roundtrip(&Envelope { id: 9, request: req.clone() });
+        assert_eq!(
+            serde_json::to_value(&back.request).unwrap(),
+            serde_json::to_value(&req).unwrap()
+        );
+    }
+
+    for (resp, expected_idx) in [
+        (Response::TailnetDiscovered(discovered), 47u8),
+        (Response::HostBook(book.clone()), 48u8),
+    ] {
+        assert_eq!(codec::encode(&resp).unwrap()[4], expected_idx);
+        let back = postcard_roundtrip(&ServerMessage::Response {
+            id: 9,
+            result: Ok(resp.clone()),
+        });
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&ServerMessage::Response {
+                id: 9,
+                result: Ok(resp),
+            })
+            .unwrap()
+        );
+    }
+
+    let ev = ServerMessage::Event(Event::HostBookUpdated(book));
+    let back_ev = postcard_roundtrip(&ev);
+    assert_eq!(
+        serde_json::to_value(&back_ev).unwrap(),
+        serde_json::to_value(&ev).unwrap()
+    );
 }

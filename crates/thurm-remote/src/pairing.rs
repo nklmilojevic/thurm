@@ -47,6 +47,95 @@ pub struct HostEntry {
     pub error: Option<String>,
 }
 
+fn default_ssh_port() -> u16 {
+    22
+}
+
+/// Tailnet `wss://` endpoint descriptor inside [`PairingPayload`] and [`PairingRemote`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PairingTailnet {
+    pub url: String,
+}
+
+/// A remote host entry embedded inside [`PairingPayload`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+pub struct PairingRemote {
+    pub name: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub host_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailnet: Option<PairingTailnet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tailnet_plain: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_id: Option<String>,
+}
+
+/// Full QR / `thurm://pair?d=` pairing payload shared between macOS, CLI, and iOS.
+///
+/// Includes backward-compatible optional `sync_key` (65-byte SEC1 P-256 base64) and `daemon_id`
+/// for signed host-book verification.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PairingPayload {
+    pub v: u32,
+    pub name: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default = "default_ssh_port")]
+    pub port: u16,
+    #[serde(default)]
+    pub user: String,
+    #[serde(default)]
+    pub host_keys: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tailnet: Option<PairingTailnet>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tailnet_plain: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub remotes: Vec<PairingRemote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_id: Option<String>,
+}
+
+impl PairingPayload {
+    pub const URL_PREFIX: &'static str = "thurm://pair?d=";
+
+    pub fn to_link(&self) -> Result<String, String> {
+        let json = serde_json::to_vec(self).map_err(|e| e.to_string())?;
+        Ok(format!(
+            "{}{}",
+            Self::URL_PREFIX,
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(json)
+        ))
+    }
+
+    pub fn from_link(link: &str) -> Result<Self, String> {
+        let b64 = link
+            .trim()
+            .strip_prefix(Self::URL_PREFIX)
+            .ok_or_else(|| "not a thurm://pair?d= link".to_owned())?;
+        let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(b64)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(b64))
+            .map_err(|e| format!("invalid pairing link base64: {e}"))?;
+        serde_json::from_slice(&json).map_err(|e| format!("invalid pairing payload: {e}"))
+    }
+}
+
 /// What `ssh -G` says about a host, as far as pairing cares.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Effective {
@@ -1792,5 +1881,48 @@ mod tests {
                 .is_some_and(|e| e.contains("direct")),
             "{entry:?}"
         );
+    }
+
+    #[test]
+    fn pairing_payload_roundtrips_with_and_without_sync_fields() {
+        let legacy_json = r#"{"v":1,"name":"studio","host":"studio.ts.net","user":"me","host_keys":[]}"#;
+        let legacy: PairingPayload = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(legacy.port, 22);
+        assert_eq!(legacy.sync_key, None);
+        assert_eq!(legacy.daemon_id, None);
+        let legacy_link = legacy.to_link().unwrap();
+        assert_eq!(PairingPayload::from_link(&legacy_link).unwrap(), legacy);
+
+        let modern = PairingPayload {
+            v: 1,
+            name: "studio".into(),
+            host: "studio.ts.net".into(),
+            port: 2222,
+            user: "me".into(),
+            host_keys: vec!["SHA256:abc".into()],
+            tailnet: Some(PairingTailnet {
+                url: "wss://studio.ts.net/v1/connect".into(),
+            }),
+            tailnet_plain: vec!["ws://100.64.0.1:7297/v1/connect".into()],
+            relay: Some("https://relay.example.com".into()),
+            code: Some("pair-1".into()),
+            remotes: vec![PairingRemote {
+                name: "devbox".into(),
+                host: "devbox.ts.net".into(),
+                port: 22,
+                user: "alice".into(),
+                host_keys: vec![],
+                socket: None,
+                tailnet: Some(PairingTailnet {
+                    url: "wss://devbox.ts.net/v1/connect".into(),
+                }),
+                tailnet_plain: vec![],
+                daemon_id: Some("did-devbox".into()),
+            }],
+            sync_key: Some("BTestSec1PubKey==".into()),
+            daemon_id: Some("did-studio".into()),
+        };
+        let link = modern.to_link().unwrap();
+        assert_eq!(PairingPayload::from_link(&link).unwrap(), modern);
     }
 }

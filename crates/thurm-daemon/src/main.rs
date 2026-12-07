@@ -11,6 +11,7 @@ mod bundle;
 mod complete;
 mod daemon;
 mod git;
+mod host_book;
 mod path_search;
 mod persist;
 mod policy;
@@ -270,6 +271,7 @@ fn main() {
         }
     }
     daemon.start_plugins();
+    daemon.schedule_host_book_sync();
     transfer::raise_fd_limit();
     transfer::start_pruning(&daemon);
 

@@ -290,19 +290,23 @@ fn ended_mid_frame() -> std::io::Error {
     )
 }
 
+enum StartFrame {
+    Ingress(thurm_proto::Principal, bool),
+    Frame(Vec<u8>),
+}
+
 /// Reads how a connection starts: an ingress preamble (`thurm_proto::tailnet`), or the first
 /// frame, returned whole so it isn't lost.
-fn read_start<R: Read>(
-    r: &mut R,
-) -> std::io::Result<(Option<thurm_proto::Principal>, Option<Vec<u8>>)> {
+fn read_start<R: Read>(r: &mut R) -> std::io::Result<StartFrame> {
     let mut len = [0u8; 4];
     r.read_exact(&mut len)?;
     let len = u32::from_le_bytes(len);
     if len == thurm_proto::tailnet::INGRESS_MAGIC {
-        return Ok((Some(thurm_proto::tailnet::read_ingress(r)?), None));
+        let (principal, is_owner) = thurm_proto::tailnet::read_ingress_with_owner(r)?;
+        return Ok(StartFrame::Ingress(principal, is_owner));
     }
     let frame = codec::read_payload(r, len as usize)?;
-    Ok((None, Some(frame)))
+    Ok(StartFrame::Frame(frame))
 }
 
 fn handle_client(daemon: Arc<Daemon>, stream: UnixStream) {
@@ -409,7 +413,7 @@ fn handle_wg_client_with_timeouts(
     let _ = reader.get_ref().set_read_timeout(Some(timeouts.handshake));
     // Intentionally skips `read_start` / `INGRESS_MAGIC`: a WireGuard peer cannot inject a
     // spoofed ingress preamble and goes straight into length-prefixed frame decoding.
-    handle_connected_client(daemon, stream, reader, principal, None, None, handshake_deadline, timeouts);
+    handle_connected_client(daemon, stream, reader, principal, None, None, false, handshake_deadline, timeouts);
 }
 
 fn handle_client_with_timeouts_and_trust(
@@ -439,7 +443,7 @@ fn handle_client_with_timeouts_and_trust(
     let _ = reader.get_ref().set_read_timeout(Some(timeout));
     // A tailnet caller's connection starts with who it is (from the Tailscale helper); any
     // other starts with its first frame.
-    let (principal, first_frame) = match read_start(&mut reader) {
+    let start = match read_start(&mut reader) {
         Ok(start) => start,
         Err(e) => {
             log::debug!("connection dropped before its first message: {e}");
@@ -450,20 +454,25 @@ fn handle_client_with_timeouts_and_trust(
         .as_unix()
         .expect("unix client stream must be DaemonStream::Unix");
     let peer_pid = thurm_config::peer_pid(unix);
-    if principal
-        .as_ref()
-        .is_some_and(|p| p.kind == thurm_proto::PrincipalKind::Tailscale)
-    {
-        let trusted_ingress = peer_pid.is_some_and(|pid| daemon.tailnet.is_helper_pid(pid))
-            || allow_unverified_ingress;
-        if !trusted_ingress {
-            log::warn!(
-                "rejecting tailnet ingress from unauthorized peer pid {:?}",
-                peer_pid
-            );
-            return;
+    let (principal, first_frame, tailnet_owner) = match start {
+        StartFrame::Ingress(p, is_owner) => {
+            let came_from_helper = peer_pid.is_some_and(|pid| daemon.tailnet.is_helper_pid(pid));
+            if p.kind == thurm_proto::PrincipalKind::Tailscale {
+                let trusted_ingress = came_from_helper || allow_unverified_ingress;
+                if !trusted_ingress {
+                    log::warn!(
+                        "rejecting tailnet ingress from unauthorized peer pid {:?}",
+                        peer_pid
+                    );
+                    return;
+                }
+            }
+            // Only an authenticated `thurm-tailnet` helper process can vouch for `is_owner`.
+            // Unverified test harnesses or non-helper ingress fail closed to `false`.
+            (Some(p), None, came_from_helper && is_owner)
         }
-    }
+        StartFrame::Frame(frame) => (None, Some(frame), false),
+    };
     let principal = principal.unwrap_or_else(|| {
         let uid = thurm_config::peer_uid(unix);
         thurm_proto::Principal {
@@ -479,6 +488,7 @@ fn handle_client_with_timeouts_and_trust(
         principal,
         peer_pid,
         first_frame,
+        tailnet_owner,
         handshake_deadline,
         timeouts,
     );
@@ -492,10 +502,12 @@ fn handle_connected_client(
     principal: thurm_proto::Principal,
     peer_pid: Option<u32>,
     first_frame: Option<Vec<u8>>,
+    tailnet_owner: bool,
     handshake_deadline: Instant,
     timeouts: ClientTimeouts,
 ) {
     let (client, rx) = daemon.add_client();
+    client.tailnet_owner.store(tailnet_owner, Ordering::Release);
     match principal.kind {
         thurm_proto::PrincipalKind::Tailscale => log::info!(
             "client {} is {} over the tailnet ({})",
@@ -1078,6 +1090,89 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("handler should exit after client drops");
         join.join().unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tailnet_ingress_propagates_owner_only_for_authenticated_helper() {
+        let dir = std::env::temp_dir().join(format!("thurm-server-owner-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("s.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let daemon = Daemon::new(
+            thurm_config::Config::default(),
+            sock.clone(),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let write_ingress_with_raw_owner =
+            |stream: &mut UnixStream, display: &str, is_owner: Option<bool>| {
+                use std::io::Write;
+                let mut payload = format!(
+                    "{{\"kind\":\"tailscale\",\"display\":\"{display}\",\"via\":\"node\""
+                );
+                if let Some(owner) = is_owner {
+                    payload.push_str(&format!(",\"is_owner\":{owner}"));
+                }
+                payload.push('}');
+                let bytes = payload.as_bytes();
+                stream
+                    .write_all(&thurm_proto::tailnet::INGRESS_MAGIC.to_le_bytes())
+                    .unwrap();
+                stream
+                    .write_all(&(bytes.len() as u32).to_le_bytes())
+                    .unwrap();
+                stream.write_all(bytes).unwrap();
+                stream.flush().unwrap();
+            };
+
+        let run_case = |allow_unverified: bool, helper_pid: Option<u32>, is_owner: Option<bool>| {
+            daemon
+                .tailnet
+                .set_test_helper_pid(helper_pid.map_or(-1, |p| p as i32));
+            let mut client_end = UnixStream::connect(&sock).unwrap();
+            let (server_end, _) = listener.accept().unwrap();
+            let d = daemon.clone();
+            let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+            let join = std::thread::spawn(move || {
+                handle_client_with_timeout_and_trust(
+                    d,
+                    server_end,
+                    Duration::from_secs(2),
+                    allow_unverified,
+                );
+                let _ = done_tx.send(());
+            });
+            write_ingress_with_raw_owner(&mut client_end, "peer@example", is_owner);
+            let client =
+                thurm_client::Client::from_stream(client_end, "ios", true, &[], |_| {}, || {})
+                    .expect("hello handshake");
+            let res = client.request(Request::HostBookGet);
+            drop(client);
+            done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            join.join().unwrap();
+            daemon.tailnet.set_test_helper_pid(-1);
+            res
+        };
+
+        // 1. Authenticated helper ingress with `is_owner: true` -> HostBookGet authorized.
+        assert!(matches!(
+            run_case(false, Some(std::process::id()), Some(true)),
+            Ok(Response::HostBook(_))
+        ));
+
+        // 2. Authenticated helper ingress with `is_owner: false` -> denied.
+        assert!(run_case(false, Some(std::process::id()), Some(false)).is_err());
+
+        // 3. Authenticated helper ingress with omitted `is_owner` -> denied (fail-closed).
+        assert!(run_case(false, Some(std::process::id()), None).is_err());
+
+        // 4. Unverified harness ingress (`allow_unverified = true`, no helper PID) asserting
+        // `is_owner: true` -> STILL denied (`came_from_helper` is false).
+        assert!(run_case(true, None, Some(true)).is_err());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

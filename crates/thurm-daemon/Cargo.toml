@@ -36,9 +36,10 @@ hmac = "0.13"
 sha2 = "0.11"
 rustls.workspace = true
 ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+p256 = { version = "0.14", features = ["ecdsa"] }
+thurm-remote = { path = "../thurm-remote" }
 
 [dev-dependencies]
 thurm-ffi = { path = "../thurm-ffi" }
-thurm-remote = { path = "../thurm-remote" }
 serde_json.workspace = true
 crossbeam-channel.workspace = true

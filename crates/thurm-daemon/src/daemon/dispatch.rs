@@ -104,6 +104,17 @@ impl Daemon {
     }
 
     fn require_local_peer(&self, client: &Client, req: &Request) -> Result<(), String> {
+        let strictly_verified_local = matches!(
+            req,
+            Request::GetPolicyAudit(_)
+                | Request::ClearPolicyAudit
+                | Request::TailnetDiscover(_)
+                | Request::HostBookTrustWriter { .. }
+                | Request::HostBookUntrustWriter { .. }
+        );
+        if strictly_verified_local && !client.is_verified_local_peer() {
+            return Err("not allowed over the tailnet".into());
+        }
         let privileged = matches!(
             req,
             Request::RunCommand { .. }
@@ -118,8 +129,6 @@ impl Daemon {
                 | Request::TailscaleLogin
                 | Request::TailscaleLogout
                 | Request::TailscaleRename { .. }
-                | Request::GetPolicyAudit(_)
-                | Request::ClearPolicyAudit
                 | Request::Ui(
                     thurm_proto::UiCommand::BrowserOpen { .. }
                     | thurm_proto::UiCommand::BrowserNavigate { .. }
@@ -246,12 +255,17 @@ impl Daemon {
                     }
                 }
             }
-            // The Tailscale helper can take a while (starting the node, signing out).
+            // The Tailscale helper can take a while (starting the node, signing out, peer probes).
             req @ (Request::TailscaleEnable { .. }
             | Request::TailscaleDisable
             | Request::TailscaleLogin
             | Request::TailscaleLogout
-            | Request::TailscaleRename { .. }) => {
+            | Request::TailscaleRename { .. }
+            | Request::TailnetDiscover(_)
+            | Request::HostBookGet
+            | Request::HostBookSyncPush(_)
+            | Request::HostBookTrustWriter { .. }
+            | Request::HostBookUntrustWriter { .. }) => {
                 let daemon = self.clone();
                 let c = client.clone();
                 match self.spawn_request(client, id, move || daemon.dispatch(&c, req)) {
@@ -583,6 +597,9 @@ impl Daemon {
                 }
                 if has(thurm_proto::CAP_BROWSER) && !client.mobile.load(Ordering::Relaxed) {
                     client.browser.store(true, Ordering::Relaxed);
+                }
+                if has(thurm_proto::CAP_HOST_BOOK_SYNC) {
+                    client.host_book_sync.store(true, Ordering::Relaxed);
                 }
                 if has(thurm_proto::CAP_IDEMPOTENCY) {
                     client.set_supports_event_dropped(true);
@@ -1307,7 +1324,16 @@ impl Daemon {
                     }
                 }
                 let gone = self.push.revoke_named(&name)?;
-                log::info!("revoked {name}: {} push device(s) forgotten", gone.len());
+                let revoked_writers = self.host_book.lock().revoke_writers_named(&name);
+                drop(_admission);
+                if revoked_writers > 0 {
+                    self.flush_host_book()?;
+                }
+                log::info!(
+                    "revoked {name}: {} push device(s) forgotten, {} host-book writer(s) revoked",
+                    gone.len(),
+                    revoked_writers
+                );
                 Ok(Response::Ok)
             }
             Request::FollowAgent {
@@ -1525,6 +1551,7 @@ impl Daemon {
                     log::warn!("config: {w}");
                 }
                 self.apply_config(cfg);
+                self.schedule_host_book_sync();
                 self.sync_plugins(false);
                 Ok(Response::Ok)
             }
@@ -1539,6 +1566,7 @@ impl Daemon {
                 self.drain_undo_quarantine();
                 self.flush_todos();
                 self.flush_policy_audit();
+                self.flush_host_book_best_effort();
                 self.wake_shutdown_waiters();
                 self.state_notify.notify();
                 if kill_panes {
@@ -2493,6 +2521,73 @@ impl Daemon {
             } => self
                 .read_agent_media(pane, &id, offset, max_bytes)
                 .map(Response::AgentMediaChunk),
+            Request::TailnetDiscover(opts) => {
+                if !client.is_verified_local_peer() {
+                    return Err("not allowed over the tailnet".into());
+                }
+                let saved = self.config.read().remote.clone();
+                let dial_socket = thurm_config::tailnet_dial_socket_path();
+                let peers = thurm_remote::discover::discover_with_system(
+                    &dial_socket,
+                    &saved,
+                    &opts,
+                    || {
+                        let helper = std::env::var_os("THURM_TAILNET")
+                            .map(PathBuf::from)
+                            .or_else(|| {
+                                std::env::current_exe()
+                                    .ok()
+                                    .and_then(|exe| crate::bundle::helper_path(&exe, "thurm-tailnet"))
+                            })
+                            .unwrap_or_else(|| PathBuf::from("thurm-tailnet"));
+                        let mut cmd = std::process::Command::new(&helper);
+                        cmd.arg("--system-peers");
+                        let output = crate::pty::output_locked(&mut cmd)
+                            .map_err(|e| format!("running {}: {e}", helper.display()))?;
+                        thurm_remote::discover::parse_system_peers_output(&output)
+                    },
+                )?;
+                Ok(Response::TailnetDiscovered(peers))
+            }
+            Request::HostBookGet => {
+                if !self.is_host_book_authorized(client) {
+                    return Err("unauthorized host-book access".into());
+                }
+                self.ensure_host_book_synced();
+                let book = self.host_book.lock().signed_book().clone();
+                Ok(Response::HostBook(book))
+            }
+            Request::HostBookSyncPush(patch) => {
+                if !self.is_host_book_authorized(client) {
+                    return Err("unauthorized host-book access".into());
+                }
+                self.ensure_host_book_synced();
+                let is_local = client.is_verified_local_peer();
+                let (signed, changed) = self.host_book.lock().apply_patch(patch, is_local)?;
+                if changed {
+                    self.flush_host_book()?;
+                    self.broadcast_host_book_updated(signed.clone());
+                }
+                Ok(Response::HostBook(signed))
+            }
+            Request::HostBookTrustWriter { writer } => {
+                if !client.is_verified_local_peer() {
+                    return Err("not allowed over the tailnet".into());
+                }
+                self.host_book.lock().trust_writer(writer)?;
+                self.flush_host_book()?;
+                Ok(Response::Ok)
+            }
+            Request::HostBookUntrustWriter { pubkey } => {
+                if !client.is_verified_local_peer() {
+                    return Err("not allowed over the tailnet".into());
+                }
+                let removed = self.host_book.lock().untrust_writer(&pubkey)?;
+                if removed {
+                    self.flush_host_book()?;
+                }
+                Ok(Response::Ok)
+            }
         }
     }
 

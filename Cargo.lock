@@ -2768,6 +2768,7 @@ dependencies = [
  "libc",
  "log",
  "memchr",
+ "p256",
  "parking_lot 0.13.0",
  "regex",
  "rustls",
