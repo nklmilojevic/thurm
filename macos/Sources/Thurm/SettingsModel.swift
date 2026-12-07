@@ -808,10 +808,7 @@ enum DirectHostValidation {
         moshServer: String? = nil,
         moshPorts: String? = nil
     ) -> String? {
-        let wg = wireguard?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if transport == .moshOnly && !wg.isEmpty {
-            return "Mosh only cannot be combined with WireGuard (WireGuard tunnels TCP only; use Mosh with SSH fallback or SSH only)."
-        }
+        _ = wireguard
         let ms = moshServer?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let mp = moshPorts?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if transport == .ssh {

@@ -944,9 +944,8 @@ pub fn edit(o: EditOptions) -> R {
         .map(|s| serde_json::to_string(s.trim()))
         .transpose()?;
 
-    // Apply clears before sets so intermediate `check_edit` validations (e.g. switching from
-    // `mosh_only` + `--clear-wireguard`, or switching to `ssh` + clearing `--mosh-server ""`)
-    // always see valid intermediate TOML configs.
+    // Apply clears before sets so intermediate `check_edit` validations (e.g. switching to `ssh`
+    // + clearing `--mosh-server ""`) always see valid intermediate TOML configs.
     thurm_config::edit_remotes(|text| {
         let mut out = text.to_owned();
         if o.clear_wireguard
@@ -2619,7 +2618,7 @@ mod tests {
             .unwrap_err();
             assert!(err.to_string().contains("require --mode direct"), "{err}");
 
-            // ws://, wss://, --socket, --tailnet, mosh_only + wireguard rejected in direct mode.
+            // ws://, wss://, --socket, --tailnet, and ssh + mosh_server rejected in direct mode.
             for bad in [
                 AddOptions {
                     name: "d1".into(),
@@ -2643,14 +2642,6 @@ mod tests {
                 },
                 AddOptions {
                     name: "d1".into(),
-                    address: "me@10.66.66.10".into(),
-                    mode: RemoteMode::Direct,
-                    transport: Some(DirectTransport::MoshOnly),
-                    wireguard: Some("home".into()),
-                    ..Default::default()
-                },
-                AddOptions {
-                    name: "d1".into(),
                     address: "me@box".into(),
                     mode: RemoteMode::Direct,
                     transport: Some(DirectTransport::Ssh),
@@ -2663,6 +2654,34 @@ mod tests {
 
             let opts = write_direct_ssh_fixture(dir, "", "");
             let cfg = Config::load().unwrap();
+
+            // mosh_only + wireguard is allowed in direct mode (Mosh runs over thurm-wg UDP).
+            let exit = add_direct_with(
+                &AddOptions {
+                    name: "wg-mosh-only".into(),
+                    address: "me@10.66.66.10".into(),
+                    mode: RemoteMode::Direct,
+                    transport: Some(DirectTransport::MoshOnly),
+                    wireguard: Some("home".into()),
+                    host_keys: vec![TEST_FP_ED.into()],
+                    ..Default::default()
+                },
+                Some("home"),
+                &cfg,
+                &opts,
+                false,
+                |_| ProbeOutcome::Unreachable("offline".into()),
+                |_| unreachable!(),
+            )
+            .expect("mosh_only + wireguard should succeed");
+            assert_eq!(exit, ExitCode::SUCCESS);
+            let saved_wg = Config::load()
+                .unwrap()
+                .remote("wg-mosh-only")
+                .unwrap()
+                .clone();
+            assert_eq!(saved_wg.transport, Some(DirectTransport::MoshOnly));
+            assert_eq!(saved_wg.wireguard.as_deref(), Some("home"));
 
             // --yes MUST NEVER auto-trust unknown host keys!
             let err = add_direct_with(
@@ -3038,14 +3057,16 @@ mod tests {
             assert_eq!(updated.mosh_server.as_deref(), Some("/opt/bin/mosh-server"));
             assert_eq!(updated.mosh_ports.as_deref(), Some("60000:60100"));
 
-            // Adding wireguard to mosh_only fails closed.
-            let err = edit(EditOptions {
+            // Adding wireguard to mosh_only succeeds (Mosh runs over thurm-wg UDP).
+            let _ = edit(EditOptions {
                 name: "dbox".into(),
                 wireguard: Some("home".into()),
                 ..Default::default()
             })
-            .unwrap_err();
-            assert!(err.to_string().contains("mosh_only"), "{err}");
+            .expect("adding wireguard to mosh_only should succeed");
+            let updated_wg = Config::load().unwrap().remote("dbox").unwrap().clone();
+            assert_eq!(updated_wg.transport, Some(DirectTransport::MoshOnly));
+            assert_eq!(updated_wg.wireguard.as_deref(), Some("home"));
 
             // Switching to `ssh` + clearing `mosh_server`/`mosh_ports` atomically succeeds.
             let _ = edit(EditOptions {

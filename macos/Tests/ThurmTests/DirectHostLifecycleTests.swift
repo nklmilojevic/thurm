@@ -3,7 +3,7 @@ import XCTest
 
 @MainActor
 final class DirectHostLifecycleTests: XCTestCase {
-    func testSettingsModelDirectRoundtripDefaultOmissionAndMoshOnlyWireGuardRejection() throws {
+    func testSettingsModelDirectRoundtripDefaultOmissionAndMoshOnlyWireGuardSupport() throws {
         // Full mode = "direct" roundtrip with all direct fields + forward_links = true safety.
         let raw = JSON.decode("""
         [
@@ -65,15 +65,21 @@ final class DirectHostLifecycleTests: XCTestCase {
         XCTAssertTrue(daemon.forwardLinks)
         XCTAssertTrue(daemon.effectiveForwardLinks)
 
-        // mosh_only + WireGuard must be rejected inline.
+        // mosh_only + WireGuard is allowed (Mosh runs over thurm-wg UDP).
         let comboErr = DirectHostValidation.validateCombination(
             transport: .moshOnly,
             wireguard: "wg0",
             moshServer: nil,
             moshPorts: nil
         )
-        XCTAssertNotNil(comboErr)
-        XCTAssertTrue(comboErr?.localizedCaseInsensitiveContains("wireguard") == true)
+        XCTAssertNil(comboErr)
+        // ssh + mosh_server must still be rejected.
+        XCTAssertNotNil(DirectHostValidation.validateCombination(
+            transport: .ssh,
+            wireguard: "wg0",
+            moshServer: "/usr/bin/mosh-server",
+            moshPorts: nil
+        ))
     }
 
     func testRemoteLayoutSyncAndCommandPaletteExclusionsForDirectHosts() {
