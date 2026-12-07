@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 /// A git command that takes longer (a huge or hung repository) is killed.
-const TIMEOUT: Duration = Duration::from_secs(3);
+const TIMEOUT: Duration = Duration::from_secs(5);
 /// Maximum total unified patch bytes returned by [`diff`].
 const MAX_TOTAL_PATCH_BYTES: usize = 512 * 1024;
 /// Maximum raw stdout bytes read from `git diff` so huge lockfiles or minified assets never
@@ -560,6 +560,13 @@ const UNSAFE_CONFIG_PROBE_ENV: &[(&str, &str)] = &[
     ("GIT_CONFIG_GLOBAL", "/dev/null"),
 ];
 
+const UNSAFE_CONFIG_PROBE_REMOVE_ENV: &[&str] = &[
+    "GIT_CONFIG",
+    "GIT_CONFIG_SYSTEM",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+];
+
 /// Returns `true` when `dir`'s repo-local or worktree config defines filter drivers, includes,
 /// worktreeConfig, attributesFile, or hooksPath (or when config inspection fails — fail closed).
 /// System and global config files are suppressed during the probe so Apple's Xcode `gitconfig`
@@ -574,6 +581,7 @@ fn repo_has_unsafe_filters_with_git(git_bin: &std::ffi::OsStr, dir: &str) -> boo
         dir,
         UNSAFE_CONFIG_PROBE_ARGS,
         UNSAFE_CONFIG_PROBE_ENV,
+        UNSAFE_CONFIG_PROBE_REMOVE_ENV,
         usize::MAX,
     ) else {
         return true;
@@ -1110,6 +1118,7 @@ fn run_git_bounded(
         dir,
         args,
         &[],
+        &[],
         max_bytes,
     )
 }
@@ -1119,6 +1128,7 @@ fn run_git_bounded_with_git_and_env(
     dir: &str,
     args: &[&str],
     extra_env: &[(&str, &str)],
+    remove_env: &[&str],
     max_bytes: usize,
 ) -> Option<(Option<i32>, String, bool)> {
     use std::io::Read;
@@ -1144,6 +1154,9 @@ fn run_git_bounded_with_git_and_env(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
+    for k in remove_env {
+        cmd.env_remove(k);
+    }
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -1811,11 +1824,26 @@ mod tests {
         );
 
         let apple_git = Path::new("/usr/bin/git");
-        if apple_git.is_file() {
-            assert!(
-                !repo_has_unsafe_filters_with_git(apple_git.as_os_str(), repo.to_str().unwrap()),
-                "/usr/bin/git must allow a clean repo"
-            );
+        if apple_git.is_file()
+            && Command::new(apple_git)
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        {
+            if repo_has_unsafe_filters_with_git(apple_git.as_os_str(), repo.to_str().unwrap()) {
+                let diag = run_git_bounded_with_git_and_env(
+                    apple_git.as_os_str(),
+                    repo.to_str().unwrap(),
+                    UNSAFE_CONFIG_PROBE_ARGS,
+                    UNSAFE_CONFIG_PROBE_ENV,
+                    UNSAFE_CONFIG_PROBE_REMOVE_ENV,
+                    usize::MAX,
+                );
+                panic!("/usr/bin/git must allow a clean repo; probe diag: {diag:?}");
+            }
             run(&repo, &["config", "core.hooksPath", "/tmp/evil-hooks"]);
             assert!(
                 repo_has_unsafe_filters_with_git(apple_git.as_os_str(), repo.to_str().unwrap()),

@@ -417,12 +417,23 @@ fn sha256_hex(bytes: &[u8]) -> String {
 
 fn resolve_jj_bin() -> Option<PathBuf> {
     if let Some(over) = std::env::var_os("THURM_JJ") {
-        if let Some(s) = over.to_str()
-            && !s.is_empty()
-        {
+        if over.is_empty() {
+            return None;
+        }
+        if let Some(s) = over.to_str() {
             return thurm_config::which(s);
         }
-        return None;
+        let p = PathBuf::from(&over);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            return (p.is_absolute()
+                && std::fs::metadata(&p)
+                    .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111 != 0)))
+            .then_some(p);
+        }
+        #[cfg(not(unix))]
+        return (p.is_absolute() && p.is_file()).then_some(p);
     }
     thurm_config::which("jj")
 }

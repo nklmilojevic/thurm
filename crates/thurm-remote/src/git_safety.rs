@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 pub const MAX_GIT_META_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_GIT_DIFF_BYTES: usize = 16 * 1024 * 1024;
-pub const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+pub const GIT_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 pub const GIT_OP_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone)]
@@ -431,6 +431,10 @@ fn filter_probe_command(git_bin: &std::ffi::OsStr, repo: &Path) -> Command {
             "--get-regexp",
             r"^(filter\..*\.(clean|smudge|process)|include\..*|includeif\..*|extensions\.worktreeconfig|core\.attributesfile|core\.hookspath|core\.sshcommand|core\.gitproxy|core\.askpass|core\.alternaterefscommand|merge\.default|merge\..*\.driver|diff\.external|diff\..*\.(command|textconv)|commit\.gpgsign|tag\.gpgsign|gpg\.program|gpg\..*\.program|remote\..*\.(uploadpack|receivepack|proxy)|uploadpack\.packobjectshook|credential\.(.*\.)?helper|protocol\.ext\.allow)$",
         ])
+        .env_remove("GIT_CONFIG")
+        .env_remove("GIT_CONFIG_SYSTEM")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -1412,16 +1416,31 @@ mod tests {
         // Exercise local unsafe configs under default `git`, and also `/usr/bin/git` on macOS.
         let mut git_bins: Vec<std::path::PathBuf> = vec![thurm_config::resolved_git()];
         let apple_git = Path::new("/usr/bin/git");
-        if apple_git.is_file() {
+        if apple_git.is_file()
+            && Command::new(apple_git)
+                .arg("--version")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        {
             git_bins.push(apple_git.to_path_buf());
         }
 
         for (bin_idx, git_bin) in git_bins.into_iter().enumerate() {
-            assert!(
-                !repo_has_unsafe_filters_with_git(git_bin.as_os_str(), &repo),
-                "{} should allow a clean repo once system/global gitconfig are suppressed",
-                git_bin.display()
-            );
+            if repo_has_unsafe_filters_with_git(git_bin.as_os_str(), &repo) {
+                let diag = run_cmd_bounded(
+                    filter_probe_command(git_bin.as_os_str(), &repo),
+                    GIT_PROBE_TIMEOUT,
+                    MAX_GIT_META_BYTES,
+                    MAX_GIT_META_BYTES,
+                );
+                panic!(
+                    "{} should allow a clean repo once system/global gitconfig are suppressed; diag={diag:?}",
+                    git_bin.display()
+                );
+            }
 
             let evil_cfg = base.join(format!("evil-{bin_idx}.cfg"));
             std::fs::write(&evil_cfg, "[filter \"evil\"]\n\tclean = touch pwn\n").unwrap();
