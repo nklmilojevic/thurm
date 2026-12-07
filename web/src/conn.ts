@@ -30,7 +30,7 @@ export type ConnDeps = {
   now: () => number;
 };
 
-const browserDeps: ConnDeps = {
+export const browserDeps: ConnDeps = {
   url: () => `${location.protocol === "https:" ? "wss:" : "ws:"}//${location.host}/v1/connect`,
   socket: (url) => new WebSocket(url),
   // The terminal's default theme on the page's side of light and dark.
@@ -102,6 +102,9 @@ export class Conn {
       for (const done of this.pending.values()) done(undefined, "disconnected");
       this.pending.clear();
       this.onState("closed", ev.reason || (ev.code === 1006 ? "the connection was refused or lost" : ""));
+      if (ev.reason === "share revoked" || ev.reason === "access changed" || ev.code === 1008 || ev.code === 4403) {
+        this.stopReconnect();
+      }
       if (!this.stopped) {
         // A hidden tab's timers may be held back for a minute or more; `tick`, which the
         // worker clock drives, retries on time anyway.
@@ -112,10 +115,14 @@ export class Conn {
     };
   }
 
-  disconnect() {
+  stopReconnect() {
     this.stopped = true;
     clearTimeout(this.retry);
     this.retryAt = 0;
+  }
+
+  disconnect() {
+    this.stopReconnect();
     this.ws?.close(1000, "disconnected");
   }
 

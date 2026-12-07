@@ -139,3 +139,23 @@ test("no retry after Disconnect", () => {
   conn.tick();
   expect(FakeSocket.all.length).toBe(1);
 });
+
+test("stops reconnect loop on share revocation or stopReconnect", () => {
+  const { conn, clock } = setup();
+  conn.connect();
+  FakeSocket.all[0].open();
+  FakeSocket.all[0].readyState = WebSocket.CLOSED;
+  FakeSocket.all[0].onclose?.({ code: 1001, reason: "share revoked" });
+  clock.now += 60_000;
+  conn.tick();
+  expect(FakeSocket.all.length).toBe(1);
+
+  conn.connect();
+  FakeSocket.all[1].open();
+  conn.stopReconnect();
+  FakeSocket.all[1].readyState = WebSocket.CLOSED;
+  FakeSocket.all[1].onclose?.({ code: 1006, reason: "" });
+  clock.now += 60_000;
+  conn.tick();
+  expect(FakeSocket.all.length).toBe(2);
+});

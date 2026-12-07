@@ -1796,6 +1796,7 @@ export type ChatPaneOptions = {
   pane: number;
   transport: ChatTransport;
   mediaCache: MediaBlobCache;
+  readOnly?: () => boolean;
   onToggleTerminal: () => void;
   onFocusPane: () => void;
 };
@@ -1929,6 +1930,24 @@ export class ChatPaneController {
     this.composerWrap.append(this.acEl, composerRow);
 
     this.root.append(header, scrollWrap, this.permDockEl, this.composerWrap);
+    this.syncReadOnly();
+  }
+
+  syncReadOnly() {
+    const ro = Boolean(this.opts.readOnly?.());
+    this.textarea.disabled = ro;
+    this.sendBtn.disabled = ro;
+    this.textarea.placeholder = ro
+      ? "Read-only share — request keyboard control to message agent"
+      : "Message agent… (Enter to send, Shift+Enter for newline, @ for files)";
+    if (ro) {
+      this.closeAutocomplete();
+      this.stopBtn.hidden = true;
+    } else {
+      this.stopBtn.hidden =
+        this.info?.agent?.status !== "Working" || !this.opts.transport.capabilities().includes("agent-interrupt");
+    }
+    this.renderPermissionDock();
   }
 
   focus() {
@@ -1942,7 +1961,8 @@ export class ChatPaneController {
     const status = agent?.status ?? "Idle";
     const statusCls = status.replace(/[A-Z]/g, (c, i) => (i ? "-" : "") + c.toLowerCase());
     this.headerDotEl.className = `agent ${statusCls}`;
-    this.stopBtn.hidden = agent?.status !== "Working" || !this.opts.transport.capabilities().includes("agent-interrupt");
+    const ro = Boolean(this.opts.readOnly?.());
+    this.stopBtn.hidden = ro || agent?.status !== "Working" || !this.opts.transport.capabilities().includes("agent-interrupt");
 
     const permId = agent?.permission ?? null;
     if (permId === null) {
@@ -2159,6 +2179,7 @@ export class ChatPaneController {
   }
 
   private async submitPrompt() {
+    if (this.opts.readOnly?.()) return;
     const text = normalizePromptText(this.textarea.value).trim();
     if (!text) return;
     this.textarea.value = "";
@@ -2183,6 +2204,7 @@ export class ChatPaneController {
   }
 
   private async interrupt() {
+    if (this.opts.readOnly?.()) return;
     try {
       await this.opts.transport.request({ InterruptAgent: { pane: this.opts.pane } });
     } catch {
@@ -2210,6 +2232,15 @@ export class ChatPaneController {
       pre.className = "chat-perm-body";
       pre.textContent = reqText;
       this.permDockEl.append(pre);
+    }
+
+    const ro = Boolean(this.opts.readOnly?.());
+    if (ro) {
+      const note = document.createElement("div");
+      note.className = "notice-readonly-note";
+      note.textContent = "Read-only share — approval disabled";
+      this.permDockEl.append(note);
+      return;
     }
 
     const actions = document.createElement("div");

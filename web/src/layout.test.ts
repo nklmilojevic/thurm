@@ -1,9 +1,27 @@
 import { expect, test } from "bun:test";
-import { type LayoutNode, type Rect, leaves, place, tabsOf } from "./layout";
+import {
+  type LayoutNode,
+  type RawLayout,
+  type Rect,
+  type SplitDir,
+  addTab,
+  describePanePlacement,
+  dividerRatioFromPointer,
+  dividersOf,
+  leaves,
+  place,
+  reinsertPane,
+  removePane,
+  resizeDivider,
+  splitPane,
+  synthesizeLayout,
+  tabsOf,
+  zoomPane,
+} from "./layout";
 
 const pane = (id: number, host?: string): LayoutNode => ({ type: "pane", id, ...(host ? { host } : {}) });
 const browser = (id: string, url = "http://localhost:5173"): LayoutNode => ({ type: "browser", id, url });
-const split = (dir: "right" | "down" | "left" | "up", ratio: number, first: LayoutNode, second: LayoutNode): LayoutNode => ({
+const split = (dir: SplitDir, ratio: number, first: LayoutNode, second: LayoutNode): LayoutNode => ({
   type: "split",
   dir,
   ratio,
@@ -90,4 +108,148 @@ test("browser leaves are ignored by leaves/tabsOf and placed as remote placehold
   });
   expect(tabs.length).toBe(1);
   expect(tabs[0].focused).toBe(2);
+});
+
+function sampleRichLayout(): RawLayout {
+  return {
+    windows: [
+      {
+        frame: [10, 20, 1200, 800],
+        workspace: 1,
+        selected_tab: 0,
+        fullscreen: false,
+        tabs: [
+          {
+            title: "Main",
+            root: pane(1),
+            focused: 1,
+            zoomed: null,
+            floating: [{ id: 90, host: "remote-box", frame: [0.1, 0.1, 0.3, 0.3] }],
+            floating_browsers: [{ id: "b1", url: "https://example.com", frame: [0.2, 0.2, 0.4, 0.4] }],
+          },
+        ],
+      },
+    ],
+    workspaces: [
+      { id: 1, name: "Local", last_active: 100, tabs: [], selected_tab: 0 },
+      {
+        id: 2,
+        name: "RemoteBox",
+        host: "devbox",
+        last_active: 50,
+        tabs: [{ root: pane(77, "devbox"), focused: 77 }],
+        selected_tab: 0,
+      },
+    ],
+    quick: { root: pane(88), focused: 88 },
+  };
+}
+
+test("splitPane splits in all 4 directions, clamps ratio, and preserves remote/floating/untouched workspaces", () => {
+  const base = sampleRichLayout();
+  for (const dir of ["right", "down", "left", "up"] as const) {
+    const next = splitPane(base, 1, 2, dir, dir === "right" ? 0.01 : dir === "left" ? 0.99 : 0.4);
+    expect(next.windows[0].tabs[0].focused).toBe(2);
+    expect(next.windows[0].tabs[0].floating).toEqual(base.windows[0].tabs[0].floating);
+    expect(next.windows[0].tabs[0].floating_browsers).toEqual(base.windows[0].tabs[0].floating_browsers);
+    expect(next.windows[0].frame).toEqual([10, 20, 1200, 800]);
+    expect(next.workspaces[1]).toEqual(base.workspaces[1]);
+    expect(next.quick).toEqual(base.quick);
+
+    const node = next.windows[0].tabs[0].root;
+    expect(node.type).toBe("split");
+    if (node.type === "split") {
+      expect(node.dir).toBe(dir);
+      if (dir === "right") expect(node.ratio).toBe(0.05);
+      else if (dir === "left") expect(node.ratio).toBe(0.95);
+      else expect(node.ratio).toBe(0.4);
+      expect(node.first).toEqual(pane(1));
+      expect(node.second).toEqual(pane(2));
+    }
+  }
+  // Input layout was not mutated.
+  expect(base.windows[0].tabs[0].root).toEqual(pane(1));
+});
+
+test("resizeDivider clamps ratio to [0.05, 0.95] and dividerRatioFromPointer handles all 4 SplitDirs", () => {
+  const container: Rect = { x: 100, y: 50, w: 1000, h: 600 };
+
+  // Pointer at x=400 (30% from left edge):
+  // - right: first gets 0.30
+  // - left: second is on left (0.30), first gets 0.70
+  expect(dividerRatioFromPointer("right", container, 400, 200)).toBeCloseTo(0.3, 5);
+  expect(dividerRatioFromPointer("left", container, 400, 200)).toBeCloseTo(0.7, 5);
+  // Pointer at y=200 (25% from top edge):
+  // - down: first gets 0.25
+  // - up: second is on top (0.25), first gets 0.75
+  expect(dividerRatioFromPointer("down", container, 200, 200)).toBeCloseTo(0.25, 5);
+  expect(dividerRatioFromPointer("up", container, 200, 200)).toBeCloseTo(0.75, 5);
+  // Extreme pointer coordinates clamp cleanly to [0.05, 0.95]
+  expect(dividerRatioFromPointer("right", container, -50, 0)).toBe(0.05);
+  expect(dividerRatioFromPointer("right", container, 5000, 0)).toBe(0.95);
+  expect(dividerRatioFromPointer("left", container, -50, 0)).toBe(0.95);
+  expect(dividerRatioFromPointer("up", container, 0, 5000)).toBe(0.05);
+
+  const base = splitPane(sampleRichLayout(), 1, 2, "left", 0.5);
+  const nested = splitPane(base, 2, 3, "up", 0.5);
+  const divs = dividersOf(nested.windows[0].tabs[0].root, { x: 0, y: 0, w: 1000, h: 600 });
+  expect(divs.length).toBe(2);
+  expect(divs[0].dir).toBe("left");
+  expect(divs[0].horizontal).toBe(true);
+  expect(divs[0].dividerPos).toBe(500);
+  expect(divs[1].dir).toBe("up");
+  expect(divs[1].horizontal).toBe(false);
+  expect(divs[1].dividerPos).toBe(300);
+
+  const resizedRoot = resizeDivider(nested, 1, divs[0].path, 0.99);
+  expect((resizedRoot.windows[0].tabs[0].root as { ratio: number }).ratio).toBe(0.95);
+  const resizedChild = resizeDivider(resizedRoot, 2, divs[1].path, 0.01);
+  const outer = resizedChild.windows[0].tabs[0].root;
+  if (outer.type === "split" && outer.second.type === "split") {
+    expect(outer.second.ratio).toBe(0.05);
+  } else {
+    throw new Error("expected nested split");
+  }
+  expect(resizedChild.workspaces[1]).toEqual(base.workspaces[1]);
+});
+
+test("addTab, zoomPane, removePane, and describePanePlacement + reinsertPane preserve fields", () => {
+  const base = synthesizeLayout([1], 1);
+  const withTab = addTab(base, 2, { afterPane: 1, title: "Logs" });
+  expect(withTab.windows[0].tabs.length).toBe(2);
+  expect(withTab.windows[0].selected_tab).toBe(1);
+  expect(withTab.windows[0].tabs[1].title).toBe("Logs");
+
+  const splitTab = splitPane(withTab, 2, 3, "right", 0.4);
+  const zoomed = zoomPane(splitTab, 3);
+  expect(zoomed.windows[0].tabs[1].zoomed).toBe(3);
+  const unzoomed = zoomPane(zoomed, 3);
+  expect(unzoomed.windows[0].tabs[1].zoomed).toBeNull();
+
+  // Capture placement before removing pane 2 (which is `first` in right 0.4 split with pane 3).
+  const placement = describePanePlacement(splitTab, 2);
+  expect(placement).toEqual({
+    kind: "split",
+    siblingId: 3,
+    dir: "right",
+    ratio: 0.4,
+    wasFirst: true,
+    workspaceId: 1,
+    title: "Logs",
+  });
+
+  const removed = removePane(splitTab, 2);
+  expect(removed.windows[0].tabs[1].root).toEqual(pane(3));
+  expect(removed.windows[0].tabs[1].focused).toBe(3);
+
+  const reinserted = reinsertPane(removed, 2, placement);
+  expect(reinserted.windows[0].tabs[1].root).toEqual(split("right", 0.4, pane(2), pane(3)));
+  expect(reinserted.windows[0].tabs[1].focused).toBe(2);
+
+  // If sibling is also gone, reinsertPane falls back to adding a tab cleanly.
+  const allRemoved = removePane(removed, 3);
+  expect(allRemoved.windows[0].tabs.length).toBe(1);
+  const fallbackReinserted = reinsertPane(allRemoved, 2, placement);
+  expect(fallbackReinserted.windows[0].tabs.length).toBe(2);
+  expect(fallbackReinserted.windows[0].tabs[1].focused).toBe(2);
 });
