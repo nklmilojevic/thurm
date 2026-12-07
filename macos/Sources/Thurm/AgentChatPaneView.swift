@@ -3277,6 +3277,106 @@ private struct AgentMacQueuedPromptPill: View {
 
 // MARK: - Native Composer (`NSTextView` with Enter / Shift+Enter / IME / @file / /slash / Paste)
 
+private struct AgentMacDictationStrip: View {
+    @ObservedObject var dictation: MacDictationController
+    let chrome: ChromePalette
+    let typography: AgentChatTypography
+    let onInsert: () -> Void
+    let onCancel: () -> Void
+    let onDismissError: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            switch dictation.state {
+            case .idle:
+                EmptyView()
+            case .requestingPermission:
+                ProgressView().controlSize(.mini)
+                Text("Preparing on-device dictation…")
+                    .font(.system(size: typography.caption))
+                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                Spacer()
+                Button("Cancel", action: onCancel)
+                    .font(.system(size: typography.caption, weight: .medium))
+                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                    .buttonStyle(.plain)
+            case .listening(let partial):
+                Circle()
+                    .fill(Color(nsColor: chrome.danger))
+                    .frame(width: 7, height: 7)
+                    .scaleEffect(1 + CGFloat(min(0.45, dictation.audioLevel * 0.45)))
+                Text(partial.isEmpty ? "Listening on-device…" : partial)
+                    .font(.system(size: typography.activity))
+                    .foregroundStyle(Color(nsColor: partial.isEmpty ? chrome.contentTertiary : chrome.contentPrimary))
+                    .lineLimit(2)
+                Spacer()
+                Button("Insert", action: onInsert)
+                    .font(.system(size: typography.caption, weight: .semibold))
+                    .foregroundStyle(Color(nsColor: chrome.accent))
+                    .buttonStyle(.plain)
+                Button("Cancel", action: onCancel)
+                    .font(.system(size: typography.caption, weight: .medium))
+                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                    .buttonStyle(.plain)
+            case .finalizing:
+                ProgressView().controlSize(.mini)
+                Text("Finalizing dictation…")
+                    .font(.system(size: typography.caption))
+                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                Spacer()
+            case .permissionDenied(let kind):
+                Image(systemName: "mic.slash.fill")
+                    .font(.system(size: typography.metadata))
+                    .foregroundStyle(Color(nsColor: chrome.warning))
+                Text(kind == .microphone
+                     ? "Microphone access is required for on-device dictation."
+                     : "Speech Recognition access is required for on-device dictation.")
+                    .font(.system(size: typography.caption))
+                    .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                    .lineLimit(2)
+                Spacer()
+                Button("Open System Settings") {
+                    MacDictationController.openSystemPrivacySettings(for: kind)
+                }
+                .font(.system(size: typography.caption, weight: .semibold))
+                .foregroundStyle(Color(nsColor: chrome.accent))
+                .buttonStyle(.plain)
+                Button(action: onDismissError) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                }
+                .buttonStyle(.plain)
+            case .unavailable(let message), .failed(let message):
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: typography.metadata))
+                    .foregroundStyle(Color(nsColor: chrome.warning))
+                Text(message)
+                    .font(.system(size: typography.caption))
+                    .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                    .lineLimit(2)
+                Spacer()
+                Button(action: onDismissError) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, 7)
+        .background(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color(nsColor: chrome.surfaceRaised))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
+        )
+    }
+}
+
 private struct AgentMacComposerView: View {
     let pane: PaneKey
     let agentName: String
@@ -3300,6 +3400,7 @@ private struct AgentMacComposerView: View {
     @State private var pathSuggestions: [AgentPathSuggestion] = []
     @State private var selectedSuggestionIndex = 0
     @State private var searchWorkItem: DispatchWorkItem? = nil
+    @StateObject private var dictation = MacDictationController()
 
     private enum AutocompleteMode: Equatable {
         case file(range: NSRange, query: String)
@@ -3342,6 +3443,19 @@ private struct AgentMacComposerView: View {
         VStack(alignment: .leading, spacing: 6) {
             if isAutocompleteOpen {
                 autocompletePopover
+            }
+
+            if dictation.state != .idle {
+                AgentMacDictationStrip(
+                    dictation: dictation,
+                    chrome: chrome,
+                    typography: typography,
+                    onInsert: { commitDictation() },
+                    onCancel: {
+                        Task { await dictation.cancel() }
+                    },
+                    onDismissError: { dictation.dismissError() }
+                )
             }
 
             VStack(alignment: .leading, spacing: 8) {
@@ -3400,6 +3514,18 @@ private struct AgentMacComposerView: View {
                         .frame(height: min(max(composerHeight, typography.scaled(22)), typography.scaled(140)))
                     }
 
+                    Button {
+                        toggleDictation()
+                    } label: {
+                        Image(systemName: dictation.state.isActive ? "mic.circle.fill" : "mic")
+                            .font(.system(size: dictation.state.isActive ? 19 : 14, weight: .medium))
+                            .foregroundStyle(Color(nsColor: dictation.state.isActive ? chrome.danger : chrome.contentSecondary))
+                            .frame(width: 24, height: 24)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help(dictation.state.isActive ? "Finish dictation and insert into draft" : "Dictate on-device")
+
                     if isWorking {
                         Button(action: onInterrupt) {
                             Image(systemName: "stop.circle.fill")
@@ -3430,6 +3556,30 @@ private struct AgentMacComposerView: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(Color(nsColor: chrome.strokeStrong), lineWidth: 0.5)
             )
+        }
+        .onChange(of: pane) { _, newPane in
+            Task { await dictation.cancelIfPaneChanged(to: newPane) }
+        }
+        .onDisappear {
+            Task { await dictation.cancel() }
+        }
+    }
+
+    private func toggleDictation() {
+        if dictation.state.isActive {
+            commitDictation()
+        } else {
+            Task { await dictation.start(pane: pane) }
+        }
+    }
+
+    private func commitDictation() {
+        let targetPane = pane
+        Task {
+            if let finalized = await dictation.stop(expectedPane: targetPane) {
+                draftText = MacDictationController.mergeDictatedText(finalized, into: draftText)
+                onFocusPane()
+            }
         }
     }
 

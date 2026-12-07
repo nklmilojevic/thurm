@@ -56,6 +56,8 @@ let package = Package(
                 .linkedFramework("UserNotifications"),
                 .linkedFramework("AppIntents"),
                 .linkedFramework("WebKit"),
+                .linkedFramework("AVFAudio"),
+                .linkedFramework("Speech"),
                 // Needed by Rust's std / dependencies inside the static library.
                 .linkedFramework("CoreFoundation"),
                 .linkedFramework("Security"),

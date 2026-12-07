@@ -139,6 +139,8 @@
 	<string>A program running in Thurm wants to use the camera.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>A program running in Thurm wants to use the microphone.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Thurm transcribes your voice strictly on-device to compose agent prompts.</string>
 	<key>NSLocationUsageDescription</key>
 	<string>A program running in Thurm wants to use your location.</string>
 	<key>NSLocationWhenInUseUsageDescription</key>
