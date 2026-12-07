@@ -31,13 +31,9 @@ fn secret_rules() -> &'static [(Regex, &'static str)] {
             // Authorization / X-API-Key HTTP headers.
             (r"(?i)\b(Authorization\s*:\s*)[^\r\n]+", "${1}[REDACTED]"),
             (r#"(?i)\b(X-API-Key\s*:\s*)[^\s"']+"#, "${1}[REDACTED]"),
-            // Bearer / Basic auth tokens.
+            // Bearer auth tokens (`Basic` tokens are handled by `redact_basic_tokens` below).
             (
                 r"(?i)\b(Bearer\s+)[A-Za-z0-9._~+/=-]{4,}",
-                "${1}[REDACTED]",
-            ),
-            (
-                r"\b(Basic\s+)(?:(?:[A-Za-z0-9+/]{4})+(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)|(?:[A-Za-z0-9+/]{0,3}[0-9+/][A-Za-z0-9+/]{7,}|[A-Za-z0-9+/]{4,}[0-9+/][A-Za-z0-9+/]{3,}|[A-Za-z0-9+/]{7,}[0-9+/][A-Za-z0-9+/]*)={0,2})",
                 "${1}[REDACTED]",
             ),
             // Known API / provider token prefixes.
@@ -69,6 +65,81 @@ fn secret_rules() -> &'static [(Regex, &'static str)] {
     })
 }
 
+fn basic_auth_rule() -> &'static Regex {
+    static BASIC: OnceLock<Regex> = OnceLock::new();
+    BASIC.get_or_init(|| {
+        Regex::new(r"\b(Basic\s+)([A-Za-z0-9+/=_-]{8,})").expect("valid basic auth regex")
+    })
+}
+
+fn looks_like_basic_token(tok: &str) -> bool {
+    if tok.len() < 8
+        || !tok
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return false;
+    }
+    let pad = tok.bytes().rev().take_while(|&b| b == b'=').count();
+    if pad > 2 {
+        return false;
+    }
+    let body = &tok[..tok.len() - pad];
+    if body.contains('=') {
+        return false;
+    }
+    // 1. Valid `=`/`==` Base64 padding (total length divisible by 4).
+    if pad >= 1 && tok.len().is_multiple_of(4) {
+        return true;
+    }
+    // 2. Contains Base64 digits or symbols (`0-9`, `+`, `/`).
+    if body
+        .bytes()
+        .any(|b| b.is_ascii_digit() || b == b'+' || b == b'/')
+    {
+        return true;
+    }
+    // 3. Pure-alphabetic unpadded Base64: length >= 8, divisible by 4, and mixed case `[a-z][A-Z]`.
+    pad == 0
+        && tok.len().is_multiple_of(4)
+        && body
+            .as_bytes()
+            .windows(2)
+            .any(|w| w[0].is_ascii_lowercase() && w[1].is_ascii_uppercase())
+}
+
+fn redact_basic_tokens<'a>(input: &'a str) -> Cow<'a, str> {
+    let re = basic_auth_rule();
+    let mut out: Option<String> = None;
+    let mut last = 0;
+    for caps in re.captures_iter(input) {
+        let Some(full) = caps.get(0) else {
+            continue;
+        };
+        let Some(prefix) = caps.get(1) else {
+            continue;
+        };
+        let Some(tok) = caps.get(2) else {
+            continue;
+        };
+        if !looks_like_basic_token(tok.as_str()) {
+            continue;
+        }
+        let buf = out.get_or_insert_with(|| String::with_capacity(input.len()));
+        buf.push_str(&input[last..full.start()]);
+        buf.push_str(prefix.as_str());
+        buf.push_str(REDACTED);
+        last = full.end();
+    }
+    match out {
+        Some(mut buf) => {
+            buf.push_str(&input[last..]);
+            Cow::Owned(buf)
+        }
+        None => Cow::Borrowed(input),
+    }
+}
+
 /// Redacts common API keys, tokens, JWTs, PEM private keys, URL userinfo, HTTP auth headers,
 /// and sensitive env/config assignments from `input`.
 pub fn redact_secrets(input: &str) -> String {
@@ -77,6 +148,9 @@ pub fn redact_secrets(input: &str) -> String {
         if let Cow::Owned(replaced) = re.replace_all(&out, *rep) {
             out = Cow::Owned(replaced);
         }
+    }
+    if let Cow::Owned(replaced) = redact_basic_tokens(&out) {
+        out = Cow::Owned(replaced);
     }
     out.into_owned()
 }
@@ -441,6 +515,9 @@ mod tests {
     fn redacts_tokens_headers_urls_pem_and_env_assignments() {
         let samples = [
             ("Bearer sk_live_1234567890abcdef", "Bearer [REDACTED]"),
+            ("Basic dXNlcjpwYXNz", "Basic [REDACTED]"),
+            ("Basic YTpiY2Rl", "Basic [REDACTED]"),
+            ("Basic dXNlcjphYnJhaGFt", "Basic [REDACTED]"),
             ("Basic YWRtaW46YWRtaW4=", "Basic [REDACTED]"),
             ("Basic dXNlcjpwYXNzd29yZA==", "Basic [REDACTED]"),
             ("Basic YWxpY2U6c2VjcmV0", "Basic [REDACTED]"),
@@ -488,7 +565,7 @@ mod tests {
         }
 
         // Normal prose and non-secret URLs must pass through untouched.
-        let benign = "Basic usage: https://example.com/docs?q=1\nBasic configuration\nBasic initialization\nBasic authentication guide\ncargo test --workspace";
+        let benign = "Basic usage: https://example.com/docs?q=1\nBasic configuration\nBasic initialization\nBasic authentication guide\nBasic Configuration\nBasic Authentication\nBasic CONFIGURATION\nBasic JavaScript\nBasic TypeScript\nBasic PostgreSQL\ncargo test --workspace";
         assert_eq!(redact_secrets(benign), benign);
     }
 
