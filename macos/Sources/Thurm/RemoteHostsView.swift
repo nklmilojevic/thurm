@@ -78,6 +78,191 @@ struct RemoteHostRows: View {
                 Button("Add Host\u{2026}") { remotes.sheet = .add }
                     .buttonStyle(ThemedPillButtonStyle(variant: .secondary))
             }
+
+            if !remotes.pendingHostBookAdoptions.isEmpty {
+                SyncedHostAdoptionSection(
+                    candidates: remotes.pendingHostBookAdoptions,
+                    existingHosts: hosts,
+                    remotes: remotes
+                )
+            }
+        }
+        .onAppear {
+            if Core.shared.isConnected, Core.shared.hasCapability(localHost, "host-book-sync") {
+                remotes.refreshHostBook(syncFromConfig: false)
+            }
+        }
+    }
+}
+
+/// Displays non-local host-book records pushed by paired iOS devices for explicit adoption
+/// onto this Mac without silently overwriting existing or colliding `[[remote]]` / `Direct` hosts.
+@MainActor
+private struct SyncedHostAdoptionSection: View {
+    let candidates: [HostBookAdoptionCandidate]
+    let existingHosts: [RemoteHostEntry]
+    @ObservedObject var remotes: RemoteHosts
+    @Environment(\.settingsTheme) private var theme
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text("Synced from Paired Devices")
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(theme.primaryText)
+                .padding(.leading, 4)
+
+            SettingsCard {
+                ForEach(Array(candidates.enumerated()), id: \.element.id) { index, candidate in
+                    if index > 0 {
+                        ThemedHairline()
+                            .padding(.leading, 14)
+                    }
+                    SyncedHostAdoptionRow(
+                        candidate: candidate,
+                        existingHosts: existingHosts,
+                        remotes: remotes
+                    )
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 10)
+                }
+            }
+
+            if let error = remotes.hostBookError, !error.isEmpty {
+                Label {
+                    Text(error)
+                        .font(.caption)
+                        .foregroundStyle(theme.primaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                } icon: {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(theme.warningOnSoft)
+                }
+            }
+        }
+        .padding(.top, 4)
+    }
+}
+
+@MainActor
+private struct SyncedHostAdoptionRow: View {
+    let candidate: HostBookAdoptionCandidate
+    let existingHosts: [RemoteHostEntry]
+    @ObservedObject var remotes: RemoteHosts
+    @Environment(\.settingsTheme) private var theme
+    @State private var editedName: String = ""
+
+    private var activeName: String {
+        let trimmed = editedName.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? candidate.defaultAdoptedName : trimmed
+    }
+
+    private var nameError: String? {
+        if let invalid = RemoteHostAdoption.validateMacRemoteName(activeName) {
+            return invalid
+        }
+        if let existing = existingHosts.first(where: { $0.name.lowercased() == activeName.lowercased() }) {
+            return existing.isDirect
+                ? "Conflicts with Direct host \"\(existing.name)\"; choose a different name."
+                : "A host named \"\(existing.name)\" already exists; choose a different name."
+        }
+        return nil
+    }
+
+    private var isAdopting: Bool {
+        remotes.adoptingHostIds.contains(candidate.record.id)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 12) {
+                HStack(spacing: 10) {
+                    Image(systemName: RemoteIcon.symbol(for: candidate.record.icon))
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(theme.secondaryText)
+                        .frame(width: 28, height: 28)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(theme.controlFill)
+                        )
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(candidate.record.name)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(theme.primaryText)
+                            Text("Synced")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(theme.infoOnSoft)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Capsule(style: .continuous).fill(theme.infoSoft))
+                            if candidate.needsRename {
+                                Text(candidate.isDirectCollision ? "Direct Collision" : "Needs Rename")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .foregroundStyle(theme.warningOnSoft)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(Capsule(style: .continuous).fill(theme.warningSoft))
+                            }
+                        }
+                        if !candidate.destinationSummary.isEmpty {
+                            Text(candidate.destinationSummary)
+                                .font(.system(size: 11.5))
+                                .foregroundStyle(theme.secondaryText)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
+                    }
+                }
+                Spacer(minLength: 12)
+                HStack(spacing: 8) {
+                    Button("Dismiss") {
+                        remotes.dismissHostBookAdoption(candidate)
+                    }
+                    .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                    .disabled(isAdopting)
+
+                    Button(isAdopting ? "Adopting\u{2026}" : "Adopt") {
+                        remotes.adoptHostBookRecord(candidate.record, asName: activeName) { _ in }
+                    }
+                    .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
+                    .disabled(isAdopting || nameError != nil)
+                }
+            }
+
+            if candidate.needsRename {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(candidate.isDirectCollision
+                        ? "A Direct SSH/Mosh host named \"\(candidate.record.name)\" already exists on this Mac. Enter a distinct name to adopt without overwriting it."
+                        : (candidate.nameCollision
+                            ? "A host named \"\(candidate.record.name)\" already exists. Enter a new name to adopt."
+                            : "Mac remote names must be 1–32 ASCII letters, digits, '-' or '_'."))
+                        .font(.caption)
+                        .foregroundStyle(theme.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack(spacing: 8) {
+                        Text("Adopt as")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(theme.secondaryText)
+                        ThemedInputField(
+                            placeholder: candidate.defaultAdoptedName,
+                            text: $editedName,
+                            width: 210
+                        )
+                        if let nameError {
+                            Text(nameError)
+                                .font(.caption)
+                                .foregroundStyle(theme.warningOnSoft)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                }
+                .padding(.leading, 38)
+            }
+        }
+        .onAppear {
+            if editedName.isEmpty {
+                editedName = candidate.needsRename ? candidate.defaultAdoptedName : candidate.record.name
+            }
         }
     }
 }
@@ -1262,8 +1447,12 @@ private struct AddHostSheet: View {
     @State private var failure: String?
     @State private var failureDetail: String?
     @State private var connecting = false
+    @State private var includeNonThurmPeers = false
 
     private var trimmedAddress: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var existingRemoteNames: Set<String> {
+        Set(RemoteHostEntry.entries(store.setting("remote")?.value).map(\.name))
+    }
     /// The name typed, else one made from the address (devbox for me@devbox.example.org).
     private var effectiveName: String {
         let typed = name.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1312,6 +1501,9 @@ private struct AddHostSheet: View {
                 .font(.callout)
                 .foregroundStyle(theme.secondaryText)
                 .fixedSize(horizontal: false, vertical: true)
+            if mode == .thurmd {
+                tailnetDiscoverySection
+            }
             SettingsCard(padding: 12) {
                 VStack(alignment: .leading, spacing: 10) {
                     formRow("Address") {
@@ -1462,12 +1654,20 @@ private struct AddHostSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 500)
+        .frame(width: 540)
         .background(theme.windowBackground)
-        .onChange(of: mode) { _, _ in
+        .onAppear {
+            if mode == .thurmd {
+                triggerDiscovery()
+            }
+        }
+        .onChange(of: mode) { _, next in
             pendingTofu = nil
             failure = nil
             failureDetail = nil
+            if next == .thurmd {
+                triggerDiscovery()
+            }
         }
         .onChange(of: trimmedAddress) { _, next in
             pendingTofu = nil
@@ -1481,6 +1681,170 @@ private struct AddHostSheet: View {
         .onChange(of: identityFile) { _, _ in pendingTofu = nil }
         .onChange(of: moshServer) { _, _ in pendingTofu = nil }
         .onChange(of: moshPorts) { _, _ in pendingTofu = nil }
+    }
+
+    private func triggerDiscovery() {
+        remotes.discoverTailnet(
+            includeNonThurm: includeNonThurmPeers,
+            includeOffline: false,
+            includePlain: true
+        )
+    }
+
+    @ViewBuilder
+    private var tailnetDiscoverySection: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("Tailnet Peers")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(theme.primaryText)
+                if remotes.discoveringTailnet {
+                    ProgressView()
+                        .controlSize(.small)
+                }
+                Spacer()
+                Toggle("Show all peers", isOn: $includeNonThurmPeers)
+                    .toggleStyle(.checkbox)
+                    .font(.caption)
+                    .foregroundStyle(theme.secondaryText)
+                    .onChange(of: includeNonThurmPeers) { _, _ in
+                        triggerDiscovery()
+                    }
+                Button(remotes.discoveringTailnet ? "Scanning\u{2026}" : "Refresh") {
+                    triggerDiscovery()
+                }
+                .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                .disabled(remotes.discoveringTailnet || connecting)
+            }
+
+            if let discoveryError = remotes.discoveryError, remotes.discoveredPeers.isEmpty {
+                SettingsCard(padding: 10) {
+                    Text(discoveryError)
+                        .font(.caption)
+                        .foregroundStyle(theme.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else if remotes.discoveredPeers.isEmpty {
+                SettingsCard(padding: 10) {
+                    Text(remotes.discoveringTailnet
+                        ? "Scanning Tailscale peers for Thurm daemons\u{2026}"
+                        : "No reachable Thurm daemons found on your tailnet yet. Enter an address below or click Refresh.")
+                        .font(.caption)
+                        .foregroundStyle(theme.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                SettingsCard {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 0) {
+                            ForEach(Array(remotes.discoveredPeers.enumerated()), id: \.element.id) { idx, peer in
+                                if idx > 0 {
+                                    ThemedHairline()
+                                        .padding(.leading, 12)
+                                }
+                                discoveredPeerRow(peer)
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 8)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 168)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func discoveredPeerRow(_ peer: DiscoveredTailnetPeer) -> some View {
+        HStack(spacing: 10) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(peer.name.isEmpty ? peer.dnsName : peer.name)
+                        .font(.callout.weight(.medium))
+                        .foregroundStyle(theme.primaryText)
+                        .lineLimit(1)
+                    peerBadge(peer)
+                }
+                let subtitle = [
+                    peer.dnsName.isEmpty ? nil : peer.dnsName,
+                    peer.via.map { "via \($0)" },
+                    peer.build,
+                    peer.status == .protocolMismatch ? peer.detail : nil,
+                ].compactMap { $0 }.joined(separator: " · ")
+                if !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.caption)
+                        .foregroundStyle(theme.secondaryText)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            Spacer(minLength: 8)
+            if peer.alreadySaved {
+                Text("Saved")
+                    .font(.caption)
+                    .foregroundStyle(theme.secondaryText)
+            } else if peer.status == .ready && !peer.connectAddress.isEmpty {
+                Button("Add") {
+                    addDiscoveredPeer(peer)
+                }
+                .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
+                .disabled(connecting)
+            } else if peer.status == .protocolMismatch {
+                Text("Update Thurm")
+                    .font(.caption)
+                    .foregroundStyle(theme.warningOnSoft)
+                    .help(peer.detail ?? "Protocol version mismatch")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func peerBadge(_ peer: DiscoveredTailnetPeer) -> some View {
+        if peer.alreadySaved {
+            badgePill("Already Saved", fg: theme.secondaryText, bg: theme.controlFill)
+        } else {
+            switch peer.status {
+            case .ready:
+                badgePill("Ready", fg: theme.success, bg: theme.success.opacity(0.15))
+            case .protocolMismatch:
+                badgePill("Protocol Mismatch", fg: theme.warningOnSoft, bg: theme.warningSoft)
+            case .notThurm:
+                badgePill("Not Thurm", fg: theme.secondaryText, bg: theme.controlFill)
+            case .offline:
+                badgePill("Offline", fg: theme.tertiaryText, bg: theme.controlFill)
+            }
+        }
+    }
+
+    private func badgePill(_ text: String, fg: Color, bg: Color) -> some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .medium))
+            .foregroundStyle(fg)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(Capsule(style: .continuous).fill(bg))
+    }
+
+    private func addDiscoveredPeer(_ peer: DiscoveredTailnetPeer) {
+        let targetAddr = peer.connectAddress
+        guard !targetAddr.isEmpty else { return }
+        let targetName = RemoteHostAdoption.uniqueSuggestedName(
+            for: peer.suggestedHostName,
+            existingNames: existingRemoteNames
+        )
+        connecting = true
+        failure = nil
+        failureDetail = nil
+        remotes.add(name: targetName, address: targetAddr, wireguard: nil) { error, detail in
+            connecting = false
+            if let error {
+                failure = error
+                failureDetail = detail
+            } else {
+                remotes.showDetails(targetName)
+            }
+        }
     }
 
     private func formRow<Content: View>(_ label: String, @ViewBuilder content: () -> Content) -> some View {

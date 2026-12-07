@@ -1258,6 +1258,11 @@ pub struct Client {
     pub todo: AtomicBool,
     /// Desktop UI capable of browser preview surfaces ([`thurm_proto::CAP_BROWSER`]).
     pub browser: AtomicBool,
+    /// Subscribed to synchronized host-book updates ([`thurm_proto::CAP_HOST_BOOK_SYNC`]).
+    pub host_book_sync: AtomicBool,
+    /// Tailnet caller is the tailnet's own owner (only set true by authenticated
+    /// `thurm-tailnet` helper ingress; fails closed to `false`).
+    pub tailnet_owner: AtomicBool,
     /// The plugin this client is the daemon's connection for.
     pub plugin: Mutex<Option<String>>,
     /// Removed from the daemon: nothing it asks takes effect any more.
@@ -1355,6 +1360,8 @@ impl Client {
             port_events: AtomicBool::new(false),
             todo: AtomicBool::new(false),
             browser: AtomicBool::new(false),
+            host_book_sync: AtomicBool::new(false),
+            tailnet_owner: AtomicBool::new(false),
             plugin: Mutex::new(None),
             gone: AtomicBool::new(false),
             exit: parking_lot::ReentrantMutex::new(()),
@@ -1516,6 +1523,19 @@ impl Client {
                 || !self.ui.load(Ordering::Relaxed)
                 || self.mobile.load(Ordering::Relaxed)
                 || !self.is_verified_local_peer())
+        {
+            return;
+        }
+        // Host book updates are restricted to owner-authorized clients that advertised CAP_HOST_BOOK_SYNC.
+        if matches!(&msg, ServerMessage::Event(Event::HostBookUpdated(_)))
+            && (!self.host_book_sync.load(Ordering::Relaxed)
+                || (!self.is_verified_local_peer()
+                    && !(self
+                        .principal
+                        .lock()
+                        .as_ref()
+                        .is_some_and(|p| p.kind == thurm_proto::PrincipalKind::Tailscale)
+                        && self.tailnet_owner.load(Ordering::Acquire))))
         {
             return;
         }
@@ -1705,6 +1725,24 @@ impl Client {
             && !self.mobile.load(Ordering::Relaxed)
             && !self.passive_ui.load(Ordering::Relaxed)
             && self.ext_ui.load(Ordering::Relaxed)
+    }
+
+    /// Strict fail-closed authorization for reading or syncing the shared Host Book:
+    /// - authenticated local peer / same-user SSH daemon tunnel (`is_verified_local_peer()`), OR
+    /// - tailnet connection admitted by this daemon's `thurm-tailnet` helper whose Tailscale
+    ///   user is the tailnet owner (`self.tailnet_owner.load(Ordering::Acquire)`).
+    ///
+    /// Non-owner tailnet members (`allow_tailnet_members = true` / `AllowAll`), unverified
+    /// ingress harnesses without helper PID, and `None` principals all fail closed.
+    pub(super) fn is_host_book_authorized(
+        &self,
+        is_tailnet_helper: impl FnOnce(u32) -> bool,
+    ) -> bool {
+        if self.is_verified_local_peer() {
+            return true;
+        }
+        self.came_through_tailnet_helper_with(is_tailnet_helper)
+            && self.tailnet_owner.load(Ordering::Acquire)
     }
 
     /// Whether this is the `thurm` CLI of this user on this machine: a local peer whose
@@ -1999,6 +2037,7 @@ fn is_droppable_event(msg: &ServerMessage) -> bool {
             | Event::LayoutChanged
             | Event::ConfigReloaded
             | Event::TailscaleStatusChanged(_)
+            | Event::HostBookUpdated(_)
             | Event::ClipboardStore { .. }
             | Event::ClipboardSpoolReady { .. } => true,
             Event::Ext { name, .. } => matches!(
@@ -2076,6 +2115,9 @@ fn classify_outbound(
                         | Response::PanesWithActivity(_)
                         | Response::PanesWithTitles(_)
                         | Response::UndoRestored { .. }
+                        | Response::TailnetDiscovered(_)
+                        | Response::HostBook(_)
+                        | Response::HostBookWriters(_)
                         | Response::Text(_)
                 )
             {
@@ -2099,7 +2141,8 @@ fn classify_outbound(
             | Event::ClipboardRequest { .. }
             | Event::Ext { .. }
             | Event::PortsChanged { .. }
-            | Event::TodoChanged { .. } => Lane::High,
+            | Event::TodoChanged { .. }
+            | Event::HostBookUpdated(_) => Lane::High,
             Event::EventDropped { .. } => Lane::Normal,
             Event::ClipboardSpoolReady { .. } => Lane::Normal,
             Event::AgentStream(_)
@@ -2230,6 +2273,7 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
             Event::TodoChanged { state, .. } => {
                 (false, state.as_ref().map_or(256, todo_list_weight))
             }
+            Event::HostBookUpdated(book) => (false, signed_host_book_weight(book)),
             Event::Resized { .. }
             | Event::PaneExited { .. }
             | Event::PaneClosed { .. }
@@ -2414,10 +2458,62 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                         .saturating_add(p.policy_rule.as_ref().map_or(0, String::len))
                         .max(256)
                 }),
+                Response::TailnetDiscovered(peers) => peers
+                    .iter()
+                    .map(|p| {
+                        let addrs: usize = p.addrs.iter().map(String::len).sum();
+                        96usize
+                            .saturating_add(p.name.len())
+                            .saturating_add(p.dns_name.len())
+                            .saturating_add(addrs)
+                            .saturating_add(p.url.as_ref().map_or(0, String::len))
+                            .saturating_add(p.via.as_ref().map_or(0, String::len))
+                            .saturating_add(p.build.as_ref().map_or(0, String::len))
+                            .saturating_add(p.daemon_id.as_ref().map_or(0, String::len))
+                            .saturating_add(p.detail.as_ref().map_or(0, String::len))
+                    })
+                    .sum::<usize>()
+                    .max(256),
+                Response::HostBook(book) => signed_host_book_weight(book),
+                Response::HostBookWriters(writers) => writers
+                    .iter()
+                    .map(|w| 64usize.saturating_add(w.name.len()).saturating_add(w.pubkey.len()))
+                    .sum::<usize>()
+                    .max(256),
             };
             (false, w)
         }
     }
+}
+
+fn signed_host_book_weight(book: &thurm_proto::SignedHostBook) -> usize {
+    let recs: usize = book
+        .records
+        .iter()
+        .map(|r| {
+            let host_keys: usize = r.ssh_host_keys.iter().map(String::len).sum();
+            let plain_urls: usize = r.plain_urls.iter().map(String::len).sum();
+            160usize
+                .saturating_add(r.id.len())
+                .saturating_add(r.name.len())
+                .saturating_add(r.ssh_host.as_ref().map_or(0, String::len))
+                .saturating_add(r.ssh_user.as_ref().map_or(0, String::len))
+                .saturating_add(r.ssh_target.as_ref().map_or(0, String::len))
+                .saturating_add(r.ssh_socket.as_ref().map_or(0, String::len))
+                .saturating_add(host_keys)
+                .saturating_add(r.tailnet_url.as_ref().map_or(0, String::len))
+                .saturating_add(plain_urls)
+                .saturating_add(r.daemon_id.as_ref().map_or(0, String::len))
+                .saturating_add(r.icon.as_ref().map_or(0, String::len))
+                .saturating_add(r.writer_id.len())
+        })
+        .sum();
+    160usize
+        .saturating_add(book.book_id.len())
+        .saturating_add(book.signing_pubkey.len())
+        .saturating_add(book.signature.len())
+        .saturating_add(recs)
+        .max(256)
 }
 
 fn policy_audit_entry_weight(entry: &thurm_proto::PolicyAuditEntry) -> usize {
@@ -3394,6 +3490,12 @@ pub struct Daemon {
     policy_audit_save_pending: AtomicBool,
     policy_audit_save_scheduled: AtomicBool,
     policy_audit_save_lock: Mutex<()>,
+    pub(super) host_book: Mutex<crate::host_book::HostBookStore>,
+    host_book_save_pending: AtomicBool,
+    host_book_save_scheduled: AtomicBool,
+    host_book_save_lock: Mutex<()>,
+    host_book_config_synced: AtomicBool,
+    host_book_sync_lock: Mutex<()>,
     pub(super) next_pane: AtomicU64,
     pub(super) next_client: AtomicU64,
     pub(super) next_layout: AtomicU64,
@@ -3808,6 +3910,12 @@ impl Daemon {
             policy_audit_save_pending: AtomicBool::new(false),
             policy_audit_save_scheduled: AtomicBool::new(false),
             policy_audit_save_lock: Mutex::new(()),
+            host_book: Mutex::new(crate::host_book::HostBookStore::load(&state_dir)),
+            host_book_save_pending: AtomicBool::new(false),
+            host_book_save_scheduled: AtomicBool::new(false),
+            host_book_save_lock: Mutex::new(()),
+            host_book_config_synced: AtomicBool::new(false),
+            host_book_sync_lock: Mutex::new(()),
             next_pane: AtomicU64::new(1),
             next_client: AtomicU64::new(1),
             next_layout: AtomicU64::new(1),
@@ -3920,6 +4028,7 @@ impl Daemon {
             self.wipe_persistent_scrollback_dir();
         }
         self.flush_policy_audit();
+        self.flush_host_book_best_effort();
         self.wake_shutdown_waiters();
         self.state_notify.notify();
     }
@@ -4204,6 +4313,7 @@ impl Daemon {
             _ => None,
         };
         let is_policy_audit = matches!(event, Event::PolicyAuditAdded(_));
+        let is_host_book_updated = matches!(event, Event::HostBookUpdated(_));
         let pane_titles_only = matches!(event, Event::PaneTitles(_));
         let verifies = is_clipboard && ext::verifies_its_app();
         for c in clients {
@@ -4216,6 +4326,12 @@ impl Daemon {
                     || !c.agent_policy.load(Ordering::Relaxed)
                     || !c.is_verified_local_peer())
             {
+                continue;
+            }
+            if is_host_book_updated {
+                if c.host_book_sync.load(Ordering::Relaxed) && self.is_host_book_authorized(&c) {
+                    c.send(ServerMessage::Event(event.clone()));
+                }
                 continue;
             }
             let mobile = c.mobile.load(Ordering::Relaxed);
@@ -4263,6 +4379,99 @@ impl Daemon {
         client.is_trusted_remote_desktop_ui_with(ext::unverified_ui_allowed(), |pid| {
             self.tailnet.is_helper_pid(pid)
         })
+    }
+
+    pub(super) fn is_host_book_authorized(&self, client: &Client) -> bool {
+        client.is_host_book_authorized(|pid| self.tailnet.is_helper_pid(pid))
+    }
+
+    pub(super) fn broadcast_host_book_updated(&self, book: thurm_proto::SignedHostBook) {
+        self.broadcast(Event::HostBookUpdated(book), false);
+    }
+
+    pub(super) fn schedule_host_book_save(self: &Arc<Self>) {
+        self.host_book_save_pending.store(true, Ordering::Release);
+        if self
+            .host_book_save_scheduled
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let d = Arc::clone(self);
+        if let Err(e) = self.save_pool.try_submit(move || d.drain_host_book_saves()) {
+            self.host_book_save_scheduled
+                .store(false, Ordering::Release);
+            log::debug!("host-book save queue full: {e}");
+        }
+    }
+
+    fn drain_host_book_saves(&self) {
+        loop {
+            self.host_book_save_pending.store(false, Ordering::Release);
+            self.flush_host_book_best_effort();
+            self.host_book_save_scheduled
+                .store(false, Ordering::Release);
+            if !self.host_book_save_pending.load(Ordering::Acquire)
+                || self
+                    .host_book_save_scheduled
+                    .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                    .is_err()
+            {
+                break;
+            }
+        }
+    }
+
+    pub(super) fn flush_host_book(&self) -> Result<(), String> {
+        self.host_book_save_pending.store(false, Ordering::Release);
+        let _guard = self.host_book_save_lock.lock();
+        let batch = self.host_book.lock().take_dirty_write_batch()?;
+        if let Some(batch) = batch {
+            crate::host_book::write_batch(&batch)
+                .map_err(|e| format!("persist host book: {e}"))?;
+            self.host_book.lock().mark_batch_flushed(&batch);
+        }
+        Ok(())
+    }
+
+    pub(super) fn flush_host_book_best_effort(&self) {
+        if let Err(e) = self.flush_host_book() {
+            log::warn!("host-book flush failed: {e}");
+        }
+    }
+
+    pub(super) fn ensure_host_book_synced(self: &Arc<Self>) {
+        if !self.host_book_config_synced.load(Ordering::Acquire) {
+            self.sync_host_book_from_config(false);
+        }
+    }
+
+    pub fn schedule_host_book_sync(self: &Arc<Self>) {
+        self.host_book_config_synced.store(false, Ordering::Release);
+        let d = Arc::clone(self);
+        if let Err(e) = self
+            .request_pool
+            .try_submit(move || d.sync_host_book_from_config(true))
+        {
+            log::debug!("host-book sync queue full: {e}");
+        }
+    }
+
+    fn sync_host_book_from_config(self: &Arc<Self>, force: bool) {
+        let _sync = self.host_book_sync_lock.lock();
+        if !force && self.host_book_config_synced.load(Ordering::Acquire) {
+            return;
+        }
+        let remotes = self.config.read().remote.clone();
+        let book_id = self.host_book.lock().book_id().to_owned();
+        let resolved = crate::host_book::resolve_mac_remotes(&remotes, &book_id);
+        let updated = self.host_book.lock().sync_local_records(resolved);
+        self.host_book_config_synced.store(true, Ordering::Release);
+        self.schedule_host_book_save();
+        if let Some(signed) = updated {
+            self.broadcast_host_book_updated(signed);
+        }
     }
 
     pub(super) fn came_through_tailnet_helper(&self, client: &Client) -> bool {
@@ -4606,6 +4815,7 @@ impl Daemon {
             self.policy_audit_save_pending
                 .store(true, Ordering::Release);
         }
+        self.host_book_config_synced.store(false, Ordering::Release);
         self.ext_config_applied();
         let engine = self.engine.read().clone();
         let mut stale_persistent_files = Vec::new();
@@ -5224,6 +5434,415 @@ mod policy_tests {
         assert_eq!(pp.policy_rule.as_deref(), Some("escalate-rm"));
 
         daemon.close_pane(pane);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod host_book_tests {
+    use super::*;
+    use base64::Engine;
+    use p256::ecdsa::{SigningKey, signature::Signer};
+    use thurm_proto::{HostBookPatch, Principal, PrincipalKind, SyncedHostRecord, TrustedWriter};
+
+    fn test_temp_dir(name: &str) -> PathBuf {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_millis());
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-hb-daemon-{name}-{}-{now}",
+            std::process::id(),
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn local_principal() -> Principal {
+        Principal {
+            kind: PrincipalKind::Peer,
+            uid: Some(unsafe { libc::getuid() }),
+            display: "local".into(),
+            ..Default::default()
+        }
+    }
+
+    fn tailscale_principal(name: &str) -> Principal {
+        Principal {
+            kind: PrincipalKind::Tailscale,
+            display: name.into(),
+            via: Some("node".into()),
+            ..Default::default()
+        }
+    }
+
+    fn sign_patch(
+        signing: &SigningKey,
+        book_id: &str,
+        base_revision: u64,
+        records: Vec<SyncedHostRecord>,
+    ) -> (HostBookPatch, String) {
+        let sec1 = signing.verifying_key().to_sec1_point(false);
+        let pubkey_b64 = base64::engine::general_purpose::STANDARD.encode(sec1.as_bytes());
+        let mut patch = HostBookPatch {
+            book_id: book_id.to_owned(),
+            writer_pubkey: pubkey_b64.clone(),
+            base_revision,
+            records,
+            signature: String::new(),
+        };
+        let canonical = thurm_proto::canonical_host_book_patch_bytes(&patch).unwrap();
+        let sig: p256::ecdsa::Signature = signing.sign(&canonical);
+        patch.signature = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
+        (patch, pubkey_b64)
+    }
+
+    #[test]
+    fn host_book_owner_only_authorization_denies_non_owner_tailnet_and_none_principal() {
+        let dir = test_temp_dir("auth");
+        let mut cfg = Config::default();
+        cfg.tailscale.allow_tailnet_members = true;
+        cfg.tailscale.host_allow_identified = true;
+        let daemon = Daemon::new(
+            cfg,
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let helper_pid = std::process::id();
+        daemon.tailnet.set_test_helper_pid(helper_pid as i32);
+
+        let (anon, anon_rx) = daemon.add_client();
+        anon.host_book_sync.store(true, Ordering::Relaxed);
+
+        let (non_owner, non_owner_rx) = daemon.add_client();
+        *non_owner.principal.lock() = Some(tailscale_principal("coworker@tailnet"));
+        *non_owner.peer_pid.lock() = Some(helper_pid);
+        non_owner.mobile.store(true, Ordering::Relaxed);
+        non_owner.host_book_sync.store(true, Ordering::Relaxed);
+        non_owner.tailnet_owner.store(false, Ordering::Release);
+
+        let (spoofed_owner, spoofed_rx) = daemon.add_client();
+        *spoofed_owner.principal.lock() = Some(tailscale_principal("spoof@tailnet"));
+        *spoofed_owner.peer_pid.lock() = Some(helper_pid.saturating_add(9999));
+        spoofed_owner.mobile.store(true, Ordering::Relaxed);
+        spoofed_owner.host_book_sync.store(true, Ordering::Relaxed);
+        spoofed_owner.tailnet_owner.store(true, Ordering::Release);
+
+        let (owner_mobile, owner_rx) = daemon.add_client();
+        *owner_mobile.principal.lock() = Some(tailscale_principal("me@tailnet"));
+        *owner_mobile.peer_pid.lock() = Some(helper_pid);
+        owner_mobile.mobile.store(true, Ordering::Relaxed);
+        owner_mobile.host_book_sync.store(true, Ordering::Relaxed);
+        owner_mobile.tailnet_owner.store(true, Ordering::Release);
+
+        let (local, local_rx) = daemon.add_client();
+        *local.principal.lock() = Some(local_principal());
+        local.ui.store(true, Ordering::Relaxed);
+        local.host_book_sync.store(true, Ordering::Relaxed);
+
+        let writer = TrustedWriter {
+            label: "iPhone".into(),
+            pubkey: "AAAA".into(),
+            added_at_ms: 1,
+        };
+        let empty_patch = HostBookPatch {
+            book_id: "b".into(),
+            writer_pubkey: "AAAA".into(),
+            base_revision: 0,
+            records: vec![],
+            signature: "BBBB".into(),
+        };
+
+        // Anonymous & non-owner & non-helper-spoofed clients fail closed on everything.
+        for c in [&anon, &non_owner, &spoofed_owner] {
+            assert!(daemon.dispatch(c, Request::HostBookGet).is_err());
+            assert!(daemon.dispatch(c, Request::HostBookSyncPush(empty_patch.clone())).is_err());
+            assert!(
+                daemon
+                    .dispatch(c, Request::HostBookTrustWriter { writer: writer.clone() })
+                    .is_err()
+            );
+            assert!(
+                daemon
+                    .dispatch(c, Request::HostBookUntrustWriter { pubkey: "AAAA".into() })
+                    .is_err()
+            );
+            assert!(
+                daemon
+                    .dispatch(c, Request::TailnetDiscover(Default::default()))
+                    .is_err()
+            );
+        }
+
+        // Tailnet owner mobile gets HostBookGet, cannot call local-only trust/untrust/discover.
+        assert!(matches!(
+            daemon.dispatch(&owner_mobile, Request::HostBookGet),
+            Ok(Response::HostBook(_))
+        ));
+        assert!(
+            daemon
+                .dispatch(&owner_mobile, Request::HostBookTrustWriter { writer: writer.clone() })
+                .is_err()
+        );
+        assert!(
+            daemon
+                .dispatch(&owner_mobile, Request::HostBookUntrustWriter { pubkey: "AAAA".into() })
+                .is_err()
+        );
+        assert!(
+            daemon
+                .dispatch(&owner_mobile, Request::TailnetDiscover(Default::default()))
+                .is_err()
+        );
+
+        // Verified local client succeeds on HostBookGet and broadcasts reach ONLY owner_mobile + local.
+        let Response::HostBook(book) = daemon.dispatch(&local, Request::HostBookGet).unwrap() else {
+            panic!("expected Response::HostBook");
+        };
+        daemon.broadcast_host_book_updated(book);
+        assert!(anon_rx.try_recv().is_err());
+        assert!(non_owner_rx.try_recv().is_err());
+        assert!(spoofed_rx.try_recv().is_err());
+        assert!(matches!(
+            owner_rx.try_recv(),
+            Ok(ServerMessage::Event(Event::HostBookUpdated(_)))
+        ));
+        assert!(matches!(
+            local_rx.try_recv(),
+            Ok(ServerMessage::Event(Event::HostBookUpdated(_)))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_book_sync_push_and_revoke_phone_atomically() {
+        let dir = test_temp_dir("sync-revoke");
+        let mut cfg = Config::default();
+        cfg.remote.push(thurm_config::RemoteConfig {
+            name: "prod".into(),
+            mode: thurm_config::RemoteMode::Thurmd,
+            host: "ssh://alice@prod.internal:2222".into(),
+            user: Some("alice".into()),
+            socket: None,
+            enabled: true,
+            clipboard_read: Default::default(),
+            tailnet: None,
+            daemon_id: None,
+            forward_links: true,
+            icon: None,
+            wireguard: None,
+            transport: None,
+            identity_file: None,
+            host_keys: vec![],
+            mosh_server: None,
+            mosh_ports: None,
+        });
+        let daemon = Daemon::new(
+            cfg,
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let helper_pid = std::process::id();
+        daemon.tailnet.set_test_helper_pid(helper_pid as i32);
+
+        let (local, _) = daemon.add_client();
+        *local.principal.lock() = Some(local_principal());
+        let (owner_mobile, _) = daemon.add_client();
+        *owner_mobile.principal.lock() = Some(tailscale_principal("me@tailnet"));
+        *owner_mobile.peer_pid.lock() = Some(helper_pid);
+        owner_mobile.mobile.store(true, Ordering::Relaxed);
+        owner_mobile.tailnet_owner.store(true, Ordering::Release);
+
+        let Response::HostBook(initial) = daemon.dispatch(&local, Request::HostBookGet).unwrap()
+        else {
+            panic!("expected HostBook");
+        };
+        assert_eq!(initial.records.len(), 1);
+        assert_eq!(initial.records[0].name, "prod");
+
+        // Trust an iOS P-256 writer labeled "iPhone 16".
+        let mut seed = [0u8; 32];
+        seed[31] = 7;
+        let signing = SigningKey::from_slice(&seed).unwrap();
+        let sec1_b64 = base64::engine::general_purpose::STANDARD
+            .encode(signing.verifying_key().to_sec1_point(false).as_bytes());
+        daemon
+            .dispatch(
+                &local,
+                Request::HostBookTrustWriter {
+                    writer: TrustedWriter {
+                        label: "iPhone 16".into(),
+                        pubkey: sec1_b64.clone(),
+                        added_at_ms: 100,
+                    },
+                },
+            )
+            .unwrap();
+
+        let rec = SyncedHostRecord {
+            id: "rec-phone-1".into(),
+            name: "staging".into(),
+            ssh_host: Some("staging.ts.net".into()),
+            ssh_port: Some(22),
+            ssh_user: Some("deploy".into()),
+            ssh_target: Some("deploy@staging.ts.net".into()),
+            ssh_socket: None,
+            ssh_host_keys: vec![],
+            tailnet_url: Some("wss://staging.ts.net/v1/connect".into()),
+            plain_urls: vec!["ws://100.64.0.22:7297/v1/connect".into()],
+            daemon_id: None,
+            icon: None,
+            forward_links: false,
+            enabled: true,
+            rev: 1,
+            updated_at_ms: 200,
+            writer_id: sec1_b64.clone(),
+            deleted: false,
+        };
+        let (patch, _) = sign_patch(&signing, &initial.book_id, initial.revision, vec![rec]);
+        let Response::HostBook(merged) = daemon
+            .dispatch(&owner_mobile, Request::HostBookSyncPush(patch))
+            .unwrap()
+        else {
+            panic!("expected merged HostBook");
+        };
+        assert_eq!(merged.records.len(), 2);
+        // Mac [[remote]] config was NEVER overwritten or extended by HostBookSyncPush!
+        assert_eq!(daemon.config.read().remote.len(), 1);
+        assert_eq!(daemon.config.read().remote[0].name, "prod");
+
+        // Revoking "iPhone 16" atomically removes its trusted writer and persists.
+        daemon
+            .dispatch(&local, Request::RevokePhone { name: "iPhone 16".into() })
+            .unwrap();
+        let reloaded = crate::host_book::HostBookStore::load(&dir.join("state"));
+        assert!(reloaded.writers().is_empty());
+
+        let rec2 = SyncedHostRecord {
+            id: "rec-phone-2".into(),
+            name: "rogue".into(),
+            ssh_host: Some("rogue.ts.net".into()),
+            ssh_port: Some(22),
+            ssh_user: Some("root".into()),
+            ssh_target: None,
+            ssh_socket: None,
+            ssh_host_keys: vec![],
+            tailnet_url: None,
+            plain_urls: vec![],
+            daemon_id: None,
+            icon: None,
+            forward_links: false,
+            enabled: true,
+            rev: 1,
+            updated_at_ms: 300,
+            writer_id: sec1_b64,
+            deleted: false,
+        };
+        let (patch2, _) = sign_patch(&signing, &initial.book_id, merged.revision, vec![rec2]);
+        assert!(
+            daemon
+                .dispatch(&owner_mobile, Request::HostBookSyncPush(patch2))
+                .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_book_list_writers_and_unavailable_signing_key_gates() {
+        let dir = test_temp_dir("list-writers");
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let helper_pid = std::process::id();
+        daemon.tailnet.set_test_helper_pid(helper_pid as i32);
+
+        let (anon, _) = daemon.add_client();
+        let (owner_mobile, _) = daemon.add_client();
+        *owner_mobile.principal.lock() = Some(tailscale_principal("me@tailnet"));
+        *owner_mobile.peer_pid.lock() = Some(helper_pid);
+        owner_mobile.mobile.store(true, Ordering::Relaxed);
+        owner_mobile.tailnet_owner.store(true, Ordering::Release);
+        let (local, _) = daemon.add_client();
+        *local.principal.lock() = Some(local_principal());
+
+        let mut seed = [0u8; 32];
+        seed[31] = 13;
+        let signing = SigningKey::from_slice(&seed).unwrap();
+        let sec1_b64 = base64::engine::general_purpose::STANDARD
+            .encode(signing.verifying_key().to_sec1_point(false).as_bytes());
+        daemon
+            .dispatch(
+                &local,
+                Request::HostBookTrustWriter {
+                    writer: TrustedWriter {
+                        label: "iPad Pro".into(),
+                        pubkey: sec1_b64.clone(),
+                        added_at_ms: 4242,
+                    },
+                },
+            )
+            .unwrap();
+
+        // Non-local callers (including tailnet owner mobile!) cannot list writers.
+        assert!(daemon.dispatch(&anon, Request::HostBookListWriters).is_err());
+        assert!(
+            daemon
+                .dispatch(&owner_mobile, Request::HostBookListWriters)
+                .is_err()
+        );
+
+        let Response::HostBookWriters(writers) =
+            daemon.dispatch(&local, Request::HostBookListWriters).unwrap()
+        else {
+            panic!("expected HostBookWriters");
+        };
+        assert_eq!(writers.len(), 1);
+        assert_eq!(writers[0].name, "iPad Pro");
+        assert_eq!(writers[0].pubkey, sec1_b64);
+        assert_eq!(writers[0].added_at_ms, 4242);
+
+        // If signing key is unavailable, both HostBookGet and HostBookSyncPush fail closed.
+        let book_id = daemon.host_book.lock().book_id().to_owned();
+        daemon.host_book.lock().clear_signing_key_for_test();
+        assert_eq!(
+            daemon.dispatch(&local, Request::HostBookGet).unwrap_err(),
+            "host-book signing key unavailable"
+        );
+        let rec = SyncedHostRecord {
+            id: "rec-nokey".into(),
+            name: "box".into(),
+            ssh_host: Some("box.ts.net".into()),
+            ssh_port: Some(22),
+            ssh_user: Some("alice".into()),
+            ssh_target: None,
+            ssh_socket: None,
+            ssh_host_keys: vec![],
+            tailnet_url: None,
+            plain_urls: vec![],
+            daemon_id: None,
+            icon: None,
+            forward_links: false,
+            enabled: true,
+            rev: 1,
+            updated_at_ms: 500,
+            writer_id: sec1_b64,
+            deleted: false,
+        };
+        let (patch, _) = sign_patch(&signing, &book_id, 0, vec![rec]);
+        assert_eq!(
+            daemon
+                .dispatch(&owner_mobile, Request::HostBookSyncPush(patch))
+                .unwrap_err(),
+            "host-book signing key unavailable"
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

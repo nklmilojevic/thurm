@@ -9,6 +9,7 @@
 pub mod bytes;
 pub mod codec;
 pub mod ext;
+pub mod host_book;
 pub mod layout;
 pub mod stream;
 pub mod tailnet;
@@ -17,6 +18,15 @@ pub mod todo;
 
 use serde::{Deserialize, Serialize};
 
+pub use host_book::{
+    DISCOVER_MAX_PEERS, DiscoveredPeer, HOST_BOOK_ID_MAX_BYTES, HOST_BOOK_MAX_HOST_KEYS,
+    HOST_BOOK_MAX_RECORDS, HOST_BOOK_MAX_TAILNET_URLS, HOST_BOOK_NAME_MAX_BYTES,
+    HOST_BOOK_PATCH_SIGN_DOMAIN, HOST_BOOK_SIGN_DOMAIN, HostBookPatch, HostBookWriterInfo,
+    PeerProbeStatus, SignedHostBook, SyncedHostRecord, TailnetDiscoverOptions, TrustedWriter,
+    canonical_host_book_bytes, canonical_host_book_patch_bytes, normalize_record,
+    validate_host_book_patch, validate_signed_host_book, validate_synced_host_record,
+    validate_trusted_writer,
+};
 pub use layout::{
     FloatingBrowser, FloatingPane, Layout, LayoutNode, SplitDir, TabLayout, WallOrigin,
     WindowLayout,
@@ -116,6 +126,8 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_PROGRAM_RESUME_V2,
     CAP_AGENT_MEDIA,
     CAP_AGENT_POLICY,
+    CAP_TAILNET_DISCOVER,
+    CAP_HOST_BOOK_SYNC,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -295,6 +307,15 @@ pub const CAP_ACTIVE_SIZE: &str = "active-size";
 /// The daemon serves over Tailscale (see [`tailnet`]): it answers the `Tailscale*` requests and
 /// `Whoami`, and reports `TailscaleStatusChanged`.
 pub const CAP_TAILSCALE: &str = "tailscale";
+
+/// The daemon answers [`Request::TailnetDiscover`] with [`Response::TailnetDiscovered`] to
+/// enumerate and safely probe netmap peers on the tailnet.
+pub const CAP_TAILNET_DISCOVER: &str = "tailnet-discover";
+
+/// The daemon supports signed host-book synchronization: [`Request::HostBookGet`],
+/// [`Request::HostBookSyncPush`], [`Request::HostBookTrustWriter`],
+/// [`Request::HostBookUntrustWriter`], [`Response::HostBook`], and [`Event::HostBookUpdated`].
+pub const CAP_HOST_BOOK_SYNC: &str = "host-book-sync";
 
 /// The UI carries out [`UiCommand::Open`], [`UiCommand::Zoom`], [`UiCommand::MovePane`] and
 /// [`UiCommand::SwapPanes`]; the daemon refuses them with [`UI_TOO_OLD`] when no open UI does.
@@ -1280,6 +1301,28 @@ pub enum Request {
     GetPendingPromptV2 {
         pane: PaneId,
     },
+    /// Enumerate and safely probe tailnet peers for Thurm daemons (local peer only).
+    /// Answers [`Response::TailnetDiscovered`]. Requires [`CAP_TAILNET_DISCOVER`].
+    TailnetDiscover(TailnetDiscoverOptions),
+    /// Return the daemon's signed host-book snapshot (authorized local/SSH/owner connections only).
+    /// Answers [`Response::HostBook`]. Requires [`CAP_HOST_BOOK_SYNC`].
+    HostBookGet,
+    /// Apply a signed patch from a trusted writer device to the daemon's host book.
+    /// Answers [`Response::HostBook`]. Requires [`CAP_HOST_BOOK_SYNC`].
+    HostBookSyncPush(HostBookPatch),
+    /// Authorize a paired device's P-256 public key to push host-book patches (local peer only).
+    /// Answers [`Response::Ok`]. Requires [`CAP_HOST_BOOK_SYNC`].
+    HostBookTrustWriter {
+        writer: TrustedWriter,
+    },
+    /// Revoke a paired device's P-256 public key from pushing host-book patches (local peer only).
+    /// Answers [`Response::Ok`]. Requires [`CAP_HOST_BOOK_SYNC`].
+    HostBookUntrustWriter {
+        pubkey: String,
+    },
+    /// List currently trusted paired device host-book writers (local peer only).
+    /// Answers [`Response::HostBookWriters`]. Requires [`CAP_HOST_BOOK_SYNC`].
+    HostBookListWriters,
 }
 
 /// Extended action for [`Request::AnswerPermissionWith`].
@@ -1579,6 +1622,12 @@ pub enum Response {
     /// The answer to [`Request::GetPendingPromptV2`]: the pane's active untouched permission
     /// prompt with escalation/rule metadata, or `None` when none is waiting.
     PendingPromptV2(Option<PendingPromptV2>),
+    /// Discovered netmap peers and their Thurm probe status ([`Request::TailnetDiscover`]).
+    TailnetDiscovered(Vec<DiscoveredPeer>),
+    /// Signed host-book snapshot ([`Request::HostBookGet`], [`Request::HostBookSyncPush`]).
+    HostBook(SignedHostBook),
+    /// Currently trusted host-book writer keys ([`Request::HostBookListWriters`]).
+    HostBookWriters(Vec<HostBookWriterInfo>),
 }
 
 /// An agent's untouched permission prompt in a pane, as returned by [`Request::GetPendingPrompt`].
@@ -1966,6 +2015,9 @@ pub enum Event {
     /// A new `[agents.policy]` audit entry was recorded. Sent only to local UI clients with
     /// [`CAP_AGENT_POLICY`].
     PolicyAuditAdded(PolicyAuditEntry),
+    /// The daemon's signed host book was updated. Sent only to host-book-authorized clients with
+    /// [`CAP_HOST_BOOK_SYNC`].
+    HostBookUpdated(SignedHostBook),
 }
 
 /// An extended pane snapshot carrying the raw terminal/shell title separately from
@@ -4690,5 +4742,176 @@ mod tests {
         assert!(close_cmd.needs_browser());
         assert!(close_cmd.needs_ui_layout());
         assert_eq!(postcard::to_allocvec(&close_cmd).unwrap()[0], todo_idx + 3);
+    }
+
+    #[test]
+    fn tailnet_discover_and_host_book_postcard_indices_and_wire_compat() {
+        assert_eq!(PROTOCOL_VERSION, 18);
+        assert_eq!(MIN_COMPATIBLE_PROTOCOL, 18);
+        assert_eq!(CAP_TAILNET_DISCOVER, "tailnet-discover");
+        assert_eq!(CAP_HOST_BOOK_SYNC, "host-book-sync");
+        assert!(CAPABILITIES.contains(&CAP_TAILNET_DISCOVER));
+        assert!(CAPABILITIES.contains(&CAP_HOST_BOOK_SYNC));
+
+        // Existing boundary indices stay frozen.
+        assert_eq!(
+            postcard::to_allocvec(&Request::GetPendingPromptV2 { pane: 1 }).unwrap()[0],
+            115
+        );
+        assert_eq!(
+            postcard::to_allocvec(&Response::PendingPromptV2(None)).unwrap()[0],
+            46
+        );
+        assert_eq!(
+            postcard::to_allocvec(&Event::PolicyAuditAdded(PolicyAuditEntry {
+                id: 1,
+                timestamp_ms: 0,
+                pane: 1,
+                agent: "claude".into(),
+                workspace: None,
+                repo_root: None,
+                tool: None,
+                verbatim_request: None,
+                decision: PolicyDecisionKind::Allow,
+                rule_name: None,
+                safety_override: None,
+                escalated: false,
+            }))
+            .unwrap()[0],
+            32
+        );
+
+        let record = SyncedHostRecord {
+            id: "daemon-abc".into(),
+            name: "devbox".into(),
+            ssh_host: Some("devbox.tail1234.ts.net".into()),
+            ssh_port: Some(22),
+            ssh_user: Some("alice".into()),
+            ssh_target: Some("devbox".into()),
+            ssh_socket: None,
+            ssh_host_keys: vec!["SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU".into()],
+            tailnet_url: Some("wss://devbox.tail1234.ts.net/v1/connect".into()),
+            plain_urls: vec!["ws://100.64.0.1:7297/v1/connect".into()],
+            daemon_id: Some("daemon-abc".into()),
+            icon: Some("server".into()),
+            forward_links: true,
+            enabled: true,
+            rev: 1,
+            updated_at_ms: 1_700_000_000_000,
+            writer_id: "local".into(),
+            deleted: false,
+        };
+        let book = SignedHostBook {
+            book_id: "book-1".into(),
+            revision: 2,
+            updated_at_ms: 1_700_000_000_000,
+            signing_pubkey: "BKPub==".into(),
+            signature: "BKSig==".into(),
+            records: vec![record.clone()],
+        };
+        let patch = HostBookPatch {
+            book_id: "book-1".into(),
+            writer_pubkey: "BKWriter==".into(),
+            base_revision: 2,
+            records: vec![record],
+            signature: "BKSig==".into(),
+        };
+        let writer = TrustedWriter {
+            label: "iPhone".into(),
+            pubkey: "BKWriter==".into(),
+            added_at_ms: 1_700_000_000_000,
+        };
+
+        // Request indices 116..=120.
+        let reqs = [
+            (
+                116u8,
+                Request::TailnetDiscover(TailnetDiscoverOptions {
+                    include_non_thurm: true,
+                    include_offline: false,
+                    include_plain: true,
+                    timeout_ms: Some(2500),
+                }),
+            ),
+            (117u8, Request::HostBookGet),
+            (118u8, Request::HostBookSyncPush(patch)),
+            (119u8, Request::HostBookTrustWriter { writer }),
+            (
+                120u8,
+                Request::HostBookUntrustWriter {
+                    pubkey: "BKWriter==".into(),
+                },
+            ),
+        ];
+        for (idx, req) in reqs {
+            let env_bytes = postcard::to_allocvec(&Envelope {
+                id: 99,
+                request: req.clone(),
+            })
+            .unwrap();
+            assert_eq!(env_bytes[1], idx);
+            let back: Envelope = postcard::from_bytes(&env_bytes).unwrap();
+            assert_eq!(to_json(&back.request), to_json(&req));
+            let json = serde_json::to_string(&req).unwrap();
+            let parsed: Request = serde_json::from_str(&json).unwrap();
+            assert_eq!(to_json(&parsed), json);
+        }
+
+        // Response indices 47..=48.
+        let discovered = Response::TailnetDiscovered(vec![DiscoveredPeer {
+            name: "devbox".into(),
+            dns_name: "devbox.tail1234.ts.net".into(),
+            addrs: vec!["100.64.0.1".into()],
+            online: true,
+            status: PeerProbeStatus::Ready,
+            url: Some("wss://devbox.tail1234.ts.net/v1/connect".into()),
+            via: Some("node".into()),
+            protocol: Some(PROTOCOL_VERSION),
+            build: Some("0.37.0".into()),
+            daemon_id: Some("daemon-abc".into()),
+            already_saved: false,
+            detail: None,
+        }]);
+        let disc_bytes = postcard::to_allocvec(&discovered).unwrap();
+        assert_eq!(disc_bytes[0], 47);
+        assert_eq!(
+            to_json(&postcard::from_bytes::<Response>(&disc_bytes).unwrap()),
+            to_json(&discovered)
+        );
+
+        let resp_book = Response::HostBook(book.clone());
+        let book_bytes = postcard::to_allocvec(&resp_book).unwrap();
+        assert_eq!(book_bytes[0], 48);
+        assert_eq!(
+            to_json(&postcard::from_bytes::<Response>(&book_bytes).unwrap()),
+            to_json(&resp_book)
+        );
+
+        // Event index 33.
+        let ev_book = Event::HostBookUpdated(book);
+        let ev_bytes = postcard::to_allocvec(&ev_book).unwrap();
+        assert_eq!(ev_bytes[0], 33);
+        assert_eq!(
+            to_json(&postcard::from_bytes::<Event>(&ev_bytes).unwrap()),
+            to_json(&ev_book)
+        );
+
+        // Principal (`Response::Whoami(Principal)`) stays unchanged.
+        let who = Response::Whoami(Principal {
+            kind: PrincipalKind::Tailscale,
+            display: "me@example.com".into(),
+            uid: None,
+            user_id: Some(7),
+            login_name: Some("me@example.com".into()),
+            node: Some("iphone".into()),
+            tags: vec![],
+            remote_addr: Some("100.64.0.2:1234".into()),
+            via: Some("node".into()),
+        });
+        let who_bytes = postcard::to_allocvec(&who).unwrap();
+        assert_eq!(
+            to_json(&postcard::from_bytes::<Response>(&who_bytes).unwrap()),
+            to_json(&who)
+        );
     }
 }

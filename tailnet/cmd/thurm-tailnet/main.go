@@ -92,9 +92,13 @@ func main() {
 	state := flag.String("state", "", "the embedded node's state directory")
 	serveSocket := flag.String("serve-socket", "", "the socket offered to tailscale serve")
 	dialSocket := flag.String("dial-socket", "", "the socket this machine's processes dial tailnet peers through")
+	systemPeers := flag.Bool("system-peers", false, "print the system Tailscale's peers as JSON and exit")
 	flag.Parse()
 	log.SetFlags(0)
 	log.SetPrefix("thurm-tailnet: ")
+	if *systemPeers {
+		os.Exit(runSystemPeers())
+	}
 	if *controlFD < 0 || *socket == "" || *state == "" || *serveSocket == "" {
 		log.Fatal("usage: thurm-tailnet --control-fd N --socket PATH --state DIR --serve-socket PATH")
 	}
@@ -111,7 +115,14 @@ func main() {
 	h.node = &node.Node{Dir: *state, Dial: dial, Logf: log.Printf, OnChange: h.publish}
 	h.host = &host.Host{ServePath: *serveSocket, Dial: dial, Logf: log.Printf}
 	if *dialSocket != "" {
-		h.dial = &dialer.Server{Path: *dialSocket, Peers: h.node.Peers, Dial: h.node.DialPeer, PeerOK: dialer.SameUser, Logf: log.Printf}
+		h.dial = &dialer.Server{
+			Path:        *dialSocket,
+			Peers:       h.node.Peers,
+			SystemPeers: host.SystemPeers,
+			Dial:        h.node.DialPeer,
+			PeerOK:      dialer.SameUser,
+			Logf:        log.Printf,
+		}
 		if err := h.dial.Start(); err != nil {
 			log.Printf("dial socket: %v", err)
 			h.dial = nil
@@ -275,4 +286,35 @@ func fileBuild(path string) (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(sum.Sum(nil)), nil
+}
+
+func runSystemPeers() int {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	peers, err := host.SystemPeers(ctx)
+	if err != nil {
+		code := dialer.CodeUnreachable
+		if errors.Is(err, dialer.ErrNodeOff) {
+			code = dialer.CodeNodeOff
+		} else if errors.Is(err, context.DeadlineExceeded) {
+			code = dialer.CodeTimeout
+		}
+		_ = json.NewEncoder(os.Stdout).Encode(struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+			Code  string `json:"code"`
+		}{OK: false, Error: err.Error(), Code: code})
+		return 1
+	}
+	if peers == nil {
+		peers = []dialer.Peer{}
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(struct {
+		OK    bool          `json:"ok"`
+		Peers []dialer.Peer `json:"peers"`
+	}{OK: true, Peers: peers}); err != nil {
+		log.Printf("system-peers: %v", err)
+		return 1
+	}
+	return 0
 }

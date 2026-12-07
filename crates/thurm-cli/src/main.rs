@@ -281,6 +281,27 @@ enum RemoteCmd {
         #[arg(long)]
         ssh_agent: bool,
     },
+    /// Discover peers on the tailnet and probe their Thurm daemons
+    Discover {
+        /// Show all netmap peers, including ones without a reachable Thurm daemon.
+        #[arg(long)]
+        all: bool,
+        /// Also probe plain ws://...:7297 over the embedded tailnet node when available.
+        #[arg(long)]
+        include_plain: bool,
+        /// Per-peer probe timeout in milliseconds (default 3000, clamped 500..=8000).
+        #[arg(long, value_name = "MS")]
+        timeout_ms: Option<u32>,
+        /// Add discovered ready peers to config (specify HOST to add one peer, or omit to add all new ready peers).
+        #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "HOST")]
+        add: Option<String>,
+        /// Answer yes to confirmation prompts when adding discovered peers.
+        #[arg(long, conflicts_with = "no")]
+        yes: bool,
+        /// Answer no to confirmation prompts when adding discovered peers.
+        #[arg(long)]
+        no: bool,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -1389,6 +1410,21 @@ fn run(cli: Cli) -> R {
                     remote::forward_cmd(&name, &target, local, !no_open, json)
                 }
             }
+            RemoteCmd::Discover {
+                all,
+                include_plain,
+                timeout_ms,
+                add,
+                yes,
+                no,
+            } => remote::discover_cmd(remote::DiscoverOptions {
+                all,
+                include_plain,
+                timeout_ms,
+                add,
+                assume: if yes { Some(true) } else { no.then_some(false) },
+                json,
+            }),
         },
         Cmd::Handoff {
             preset,
@@ -3849,6 +3885,84 @@ mod tests {
                 "--host-key",
                 "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU",
                 "--clear-host-keys",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn remote_discover_cli_flags_parse() {
+        let basic = Cli::try_parse_from(["thurm", "remote", "discover"]).unwrap();
+        assert!(matches!(
+            basic.cmd,
+            Cmd::Remote {
+                action: RemoteCmd::Discover {
+                    all: false,
+                    include_plain: false,
+                    timeout_ms: None,
+                    add: None,
+                    yes: false,
+                    no: false,
+                }
+            }
+        ));
+
+        let with_add_no_host = Cli::try_parse_from([
+            "thurm",
+            "--json",
+            "remote",
+            "discover",
+            "--all",
+            "--include-plain",
+            "--timeout-ms",
+            "1500",
+            "--add",
+            "--yes",
+        ])
+        .unwrap();
+        assert!(with_add_no_host.json);
+        assert!(matches!(
+            with_add_no_host.cmd,
+            Cmd::Remote {
+                action: RemoteCmd::Discover {
+                    all: true,
+                    include_plain: true,
+                    timeout_ms: Some(1500),
+                    add: Some(ref host),
+                    yes: true,
+                    no: false,
+                }
+            } if host.is_empty()
+        ));
+
+        let with_add_host = Cli::try_parse_from([
+            "thurm",
+            "remote",
+            "discover",
+            "--add",
+            "mini.tail1234.ts.net",
+            "--no",
+        ])
+        .unwrap();
+        assert!(matches!(
+            with_add_host.cmd,
+            Cmd::Remote {
+                action: RemoteCmd::Discover {
+                    add: Some(ref host),
+                    no: true,
+                    ..
+                }
+            } if host == "mini.tail1234.ts.net"
+        ));
+
+        assert!(
+            Cli::try_parse_from([
+                "thurm",
+                "remote",
+                "discover",
+                "--add",
+                "--yes",
+                "--no",
             ])
             .is_err()
         );

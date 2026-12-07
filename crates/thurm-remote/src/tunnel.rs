@@ -262,6 +262,48 @@ pub fn hello_stream(
     hello_stream_reusable(stream, timeout, identify).map(|(_, hello)| hello)
 }
 
+const MAX_HELLO_SKIP_FRAMES: usize = 64;
+
+struct DeadlineStream<'a> {
+    stream: &'a mut UnixStream,
+    deadline: Instant,
+}
+
+impl DeadlineStream<'_> {
+    fn remaining(&self) -> std::io::Result<Duration> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "handshake timed out",
+            ));
+        }
+        Ok(self.deadline.saturating_duration_since(now))
+    }
+}
+
+impl std::io::Read for DeadlineStream<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let rem = self.remaining()?;
+        let _ = self.stream.set_read_timeout(Some(rem));
+        self.stream.read(buf)
+    }
+}
+
+impl std::io::Write for DeadlineStream<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let rem = self.remaining()?;
+        let _ = self.stream.set_write_timeout(Some(rem));
+        self.stream.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let rem = self.remaining()?;
+        let _ = self.stream.set_write_timeout(Some(rem));
+        self.stream.flush()
+    }
+}
+
 /// Like [`hello_stream`], reading directly from `stream` without a `BufReader` and clearing
 /// read/write timeouts before returning `(Some(stream), Hello)` so the stream can be spliced
 /// cleanly. If the optional `Request::DaemonId` exchange fails or times out, returns `(None, Hello)`
@@ -271,10 +313,15 @@ fn hello_stream_reusable(
     timeout: Duration,
     identify: bool,
 ) -> Result<(Option<UnixStream>, Hello), PingError> {
-    stream.set_read_timeout(Some(timeout)).ok();
-    stream.set_write_timeout(Some(timeout)).ok();
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
+    let mut io = DeadlineStream {
+        stream: &mut stream,
+        deadline,
+    };
     codec::write_message(
-        &mut stream,
+        &mut io,
         &Envelope {
             id: 1,
             request: Request::Hello {
@@ -286,8 +333,9 @@ fn hello_stream_reusable(
         },
     )
     .map_err(|e| PingError::Unreachable(e.to_string()))?;
+    let mut skipped = 0usize;
     let (version, build, capabilities) = loop {
-        match codec::read_message::<_, ServerMessage>(&mut stream) {
+        match codec::read_message::<_, ServerMessage>(&mut io) {
             Ok(Some(ServerMessage::Response { id: 1, result })) => {
                 break match result {
                     Ok(Response::Hello {
@@ -310,7 +358,14 @@ fn hello_stream_reusable(
                     },
                 };
             }
-            Ok(Some(_)) => continue,
+            Ok(Some(_)) => {
+                skipped += 1;
+                if skipped >= MAX_HELLO_SKIP_FRAMES {
+                    return Err(PingError::Unreachable(
+                        "too many non-matching frames during handshake".into(),
+                    ));
+                }
+            }
             Ok(None) => return Err(PingError::Unreachable("connection closed".into())),
             Err(e) => return Err(PingError::Unreachable(e.to_string())),
         }
@@ -326,15 +381,16 @@ fn hello_stream_reusable(
         // Answered or not, the daemon is there: an identifier it can't give is an unknown one.
         reusable = false;
         let asked = codec::write_message(
-            &mut stream,
+            &mut io,
             &Envelope {
                 id: 2,
                 request: Request::DaemonId,
             },
         );
         if asked.is_ok() {
+            let mut did_skipped = 0usize;
             loop {
-                match codec::read_message::<_, ServerMessage>(&mut stream) {
+                match codec::read_message::<_, ServerMessage>(&mut io) {
                     Ok(Some(ServerMessage::Response { id: 2, result })) => {
                         if let Ok(Response::Text(id)) = result {
                             hello.daemon_id = Some(id).filter(|i| !i.trim().is_empty());
@@ -342,7 +398,12 @@ fn hello_stream_reusable(
                         reusable = true;
                         break;
                     }
-                    Ok(Some(_)) => continue,
+                    Ok(Some(_)) => {
+                        did_skipped += 1;
+                        if did_skipped >= MAX_HELLO_SKIP_FRAMES {
+                            break;
+                        }
+                    }
                     _ => break,
                 }
             }
@@ -2332,6 +2393,97 @@ mod tests {
 
         let _ = stop_tx.send(());
         server.join().unwrap();
+    }
+
+    #[test]
+    fn hello_stream_tarpit_byte_drip_and_event_flood_fail_within_deadline() {
+        // 1. Slowloris byte-drip tarpit: peer declares a 128-byte frame then drips 1 byte every 25ms.
+        // Without a total wall-clock deadline, each read would reset SO_RCVTIMEO forever.
+        {
+            let (client, mut peer) = UnixStream::pair().unwrap();
+            let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+            let server = std::thread::spawn(move || {
+                use std::io::Write;
+                let _ = codec::read_message::<_, Envelope>(&mut peer);
+                let _ = peer.write_all(&128u32.to_le_bytes());
+                for _ in 0..30 {
+                    if stop_rx.try_recv().is_ok() {
+                        break;
+                    }
+                    if peer.write_all(&[0u8]).is_err() {
+                        break;
+                    }
+                    let _ = peer.flush();
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+            });
+            let timeout = Duration::from_millis(120);
+            let started = Instant::now();
+            let res = hello_stream_reusable(client, timeout, true);
+            let elapsed = started.elapsed();
+            let _ = stop_tx.send(());
+            let _ = server.join();
+            assert!(matches!(res, Err(PingError::Unreachable(_))), "{res:?}");
+            assert!(
+                elapsed <= Duration::from_millis(400),
+                "slowloris tarpit bypassed handshake deadline: {elapsed:?}"
+            );
+        }
+
+        // 2. Streaming non-matching Event frames every 20ms: must hit the wall-clock deadline.
+        {
+            let (client, mut peer) = UnixStream::pair().unwrap();
+            let (stop_tx, stop_rx) = std::sync::mpsc::channel();
+            let server = std::thread::spawn(move || {
+                let _ = codec::read_message::<_, Envelope>(&mut peer);
+                for _ in 0..30 {
+                    if stop_rx.try_recv().is_ok() {
+                        break;
+                    }
+                    if codec::write_message(
+                        &mut peer,
+                        &ServerMessage::Event(thurm_proto::Event::ConfigReloaded),
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            });
+            let timeout = Duration::from_millis(120);
+            let started = Instant::now();
+            let res = hello_stream_reusable(client, timeout, true);
+            let elapsed = started.elapsed();
+            let _ = stop_tx.send(());
+            let _ = server.join();
+            assert!(matches!(res, Err(PingError::Unreachable(_))), "{res:?}");
+            assert!(
+                elapsed <= Duration::from_millis(400),
+                "event flood tarpit bypassed handshake deadline: {elapsed:?}"
+            );
+        }
+
+        // 3. Immediate burst of > MAX_HELLO_SKIP_FRAMES events before Hello -> rejected by frame cap.
+        {
+            let (client, mut peer) = UnixStream::pair().unwrap();
+            let server = std::thread::spawn(move || {
+                let _ = codec::read_message::<_, Envelope>(&mut peer);
+                for _ in 0..(MAX_HELLO_SKIP_FRAMES + 5) {
+                    if codec::write_message(
+                        &mut peer,
+                        &ServerMessage::Event(thurm_proto::Event::ConfigReloaded),
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+            let res = hello_stream_reusable(client, Duration::from_secs(2), true);
+            let _ = server.join();
+            assert!(matches!(res, Err(PingError::Unreachable(_))), "{res:?}");
+        }
     }
 
     #[test]

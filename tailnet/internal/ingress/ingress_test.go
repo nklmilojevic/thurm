@@ -72,3 +72,35 @@ func TestWriteFailsWhenNothingIsWritten(t *testing.T) {
 		t.Fatalf("got %v", err)
 	}
 }
+
+func TestWriteOwnerFlag(t *testing.T) {
+	p := FromCaller(admit.Caller{UserID: 7, LoginName: "me@example.com"}, "node")
+	if p.IsOwner {
+		t.Fatal("FromCaller must default IsOwner to false")
+	}
+
+	var bufNo bytes.Buffer
+	if err := Write(&bufNo, p); err != nil {
+		t.Fatal(err)
+	}
+	var noMap map[string]any
+	if err := json.Unmarshal(bufNo.Bytes()[8:], &noMap); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := noMap["is_owner"]; ok {
+		t.Fatalf("expected omitted is_owner when false, got %v", noMap["is_owner"])
+	}
+
+	p.IsOwner = true
+	var bufYes bytes.Buffer
+	if err := Write(&bufYes, p); err != nil {
+		t.Fatal(err)
+	}
+	var yesMap map[string]any
+	if err := json.Unmarshal(bufYes.Bytes()[8:], &yesMap); err != nil {
+		t.Fatal(err)
+	}
+	if yesMap["is_owner"] != true {
+		t.Fatalf("expected is_owner=true, got %v", yesMap["is_owner"])
+	}
+}

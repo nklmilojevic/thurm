@@ -68,8 +68,9 @@ pub use programs::{CATEGORIES, ProgramDef, builtin_programs, executable_name, id
 pub use remote::{
     ClipboardRead, DirectTransport, LOCAL_HOST, RemoteConfig, RemoteMode, TailnetTarget,
     edit_remotes, parse_remote_tailnet, validate_host_key_fingerprint, validate_identity_file_str,
-    validate_mosh_ports, validate_mosh_server, validate_remote_icon, validate_remote_name,
-    validate_remote_user, with_remote_added, with_remote_removed, with_remote_setting,
+    validate_mosh_ports, validate_mosh_server, validate_new_remote_name, validate_remote_icon,
+    validate_remote_name, validate_remote_user, with_remote_added, with_remote_removed,
+    with_remote_setting,
 };
 pub use resume::{
     FlagArity, FlagPiece, MAX_ENV_ALLOWLIST, MAX_ENV_NAME_LEN, MAX_ENV_TOTAL_BYTES,

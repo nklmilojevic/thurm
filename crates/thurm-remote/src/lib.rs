@@ -18,6 +18,7 @@
 
 pub mod add;
 pub mod direct;
+pub mod discover;
 pub mod doctor;
 pub mod forward;
 pub mod git_safety;

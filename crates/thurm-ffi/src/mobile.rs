@@ -1253,6 +1253,340 @@ unsafe fn tailnet_connect_fd(
     }
 }
 
+fn has_unsafe_probe_scalar(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_control()
+            || matches!(
+                c,
+                '\u{0600}'..='\u{0605}'
+                    | '\u{061C}'
+                    | '\u{200B}'..='\u{200F}'
+                    | '\u{2028}'..='\u{202E}'
+                    | '\u{2060}'..='\u{206F}'
+                    | '\u{FEFF}'
+            )
+    })
+}
+
+fn is_forbidden_probe_hostname(host: &str) -> bool {
+    let lower = host.to_ascii_lowercase();
+    lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower.starts_with("localhost.")
+        || lower == "local"
+        || lower.ends_with(".local")
+}
+
+fn is_numeric_ipv4_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if let Some(hex) = label.strip_prefix("0x").or_else(|| label.strip_prefix("0X")) {
+        return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    label.bytes().all(|b| b.is_ascii_digit())
+}
+
+fn is_valid_probe_dns_hostname(host: &str) -> bool {
+    if host.is_empty()
+        || host.len() > 253
+        || !host.contains('.')
+        || host.parse::<std::net::IpAddr>().is_ok()
+        || is_forbidden_probe_hostname(host)
+    {
+        return false;
+    }
+    let labels: Vec<&str> = host.split('.').collect();
+    if labels.len() < 2 || !labels.iter().all(|l| thurm_proto::tailnet::valid_hostname(l)) {
+        return false;
+    }
+    let tld = labels[labels.len() - 1];
+    if is_numeric_ipv4_label(tld) {
+        return false;
+    }
+    if labels.iter().all(|l| is_numeric_ipv4_label(l)) {
+        return false;
+    }
+    if labels.iter().any(|l| {
+        l.starts_with("0x")
+            || l.starts_with("0X")
+            || (l.len() > 1 && l.starts_with('0') && l.bytes().all(|b| b.is_ascii_digit()))
+    }) {
+        // Reject octal/hex IPv4-like numeric labels alongside numeric siblings (e.g. 0177.0.0.1,
+        // 0x7f.1, 0177.example.invalid when purely octal/hex); allow ordinary labels like node-01.
+        if labels
+            .iter()
+            .filter(|l| is_numeric_ipv4_label(l))
+            .count()
+            >= 2
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_tailnet_v4_probe(ip: std::net::Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 100 && (64..=127).contains(&b)
+}
+
+fn is_tailnet_v6_probe(ip: std::net::Ipv6Addr) -> bool {
+    let s = ip.segments();
+    s[0] == 0xfd7a && s[1] == 0x115c && s[2] == 0xa1e0
+}
+
+/// Validates a tailnet daemon probe URL before dialing or using a pre-dialed socket FD.
+///
+/// Enforces exact `/v1/connect` path, rejects userinfo (`@`), query (`?`), fragment (`#`),
+/// backslashes, whitespace, and control/bidi scalars. When `allow_plain` is false
+/// (`thurm_tailnet_probe`), strictly permits `wss://` on port 443 with a valid non-local DNS
+/// hostname (never an IP literal). When `allow_plain` is true (`thurm_tailnet_probe_fd`),
+/// permits `wss://` on port 443 or `ws://` on explicit port `7297` (Tailscale CGNAT/ULA IP or
+/// non-local DNS hostname).
+fn validate_tailnet_probe_url(raw: &str, allow_plain: bool) -> Result<String, String> {
+    if raw.is_empty() || raw.len() > 512 {
+        return Err("probe URL length out of range".into());
+    }
+    if raw.chars().any(char::is_whitespace) || has_unsafe_probe_scalar(raw) || raw.contains('\\') {
+        return Err("probe URL contains unsafe or whitespace characters".into());
+    }
+    let (is_plain, rest) = if let Some(rest) = raw.strip_prefix("wss://") {
+        (false, rest)
+    } else if let Some(rest) = raw.strip_prefix("ws://") {
+        if !allow_plain {
+            return Err("only wss:// URLs are permitted for direct probe".into());
+        }
+        (true, rest)
+    } else {
+        return Err("probe URL must start with wss://".into());
+    };
+    if rest.contains(['@', '?', '#']) {
+        return Err("probe URL must not contain userinfo, query, or fragment".into());
+    }
+    let (authority, path_rest) = rest
+        .split_once('/')
+        .ok_or_else(|| "probe URL must specify /v1/connect".to_owned())?;
+    let expected_path = thurm_proto::tailnet::CONNECT_PATH
+        .strip_prefix('/')
+        .unwrap_or("v1/connect");
+    if path_rest != expected_path {
+        return Err(format!(
+            "probe URL path must be exact {}",
+            thurm_proto::tailnet::CONNECT_PATH
+        ));
+    }
+
+    if is_plain {
+        if let Some(after_open) = authority.strip_prefix('[') {
+            let (ip_str, tail) = after_open
+                .split_once(']')
+                .ok_or_else(|| "malformed bracketed IPv6 host".to_owned())?;
+            if tail != ":7297" {
+                return Err("plain ws:// FD probe requires explicit port 7297".into());
+            }
+            let ip: std::net::Ipv6Addr = ip_str
+                .parse()
+                .map_err(|_| "invalid IPv6 address in probe URL".to_owned())?;
+            if !is_tailnet_v6_probe(ip) {
+                return Err("IPv6 address must be within tailnet ULA fd7a:115c:a1e0::/48".into());
+            }
+            return Ok(format!(
+                "ws://[{ip}]:7297{}",
+                thurm_proto::tailnet::CONNECT_PATH
+            ));
+        }
+        let (host, port_str) = authority
+            .rsplit_once(':')
+            .ok_or_else(|| "plain ws:// FD probe requires explicit port 7297".to_owned())?;
+        if port_str != "7297" {
+            return Err("plain ws:// FD probe requires explicit port 7297".into());
+        }
+        if host.is_empty() || host.contains(':') {
+            return Err("invalid host in plain ws:// probe URL".into());
+        }
+        if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+            match ip {
+                std::net::IpAddr::V4(v4) if is_tailnet_v4_probe(v4) => {
+                    return Ok(format!(
+                        "ws://{v4}:7297{}",
+                        thurm_proto::tailnet::CONNECT_PATH
+                    ));
+                }
+                _ => {
+                    return Err("IP literal in ws:// probe URL must be a tailnet IP".into());
+                }
+            }
+        }
+        let host = host.trim_end_matches('.');
+        if !is_valid_probe_dns_hostname(host) {
+            return Err("invalid hostname in ws:// probe URL".into());
+        }
+        return Ok(format!(
+            "ws://{host}:7297{}",
+            thurm_proto::tailnet::CONNECT_PATH
+        ));
+    }
+
+    if authority.starts_with('[') {
+        return Err("wss:// probe requires a DNS hostname, not an IPv6 literal".into());
+    }
+    let host = match authority.rsplit_once(':') {
+        Some((h, "443")) => h,
+        Some(_) => return Err("wss:// probe only allows port 443".into()),
+        None => authority,
+    };
+    if host.contains(':') {
+        return Err("wss:// probe requires a DNS hostname, not an IP literal".into());
+    }
+    let host = host.trim_end_matches('.');
+    if !is_valid_probe_dns_hostname(host) {
+        return Err("wss:// probe requires a valid non-local DNS hostname".into());
+    }
+    Ok(format!("wss://{host}{}", thurm_proto::tailnet::CONNECT_PATH))
+}
+
+fn probe_status_json(status: &str, url: Option<&str>, detail: &str, error: bool) -> String {
+    let mut obj = serde_json::json!({
+        "status": status,
+        "detail": detail,
+    });
+    if let Some(u) = url {
+        obj["url"] = serde_json::json!(u);
+    }
+    if error {
+        obj["error"] = serde_json::json!(detail);
+    }
+    obj.to_string()
+}
+
+fn probe_opened_tailnet(
+    opened: Result<(UnixStream, thurm_tailnet_client::Session), thurm_tailnet_client::ConnectError>,
+    url: &str,
+    timeout: Duration,
+) -> String {
+    use thurm_remote::tunnel::{PingError, hello_stream};
+    use thurm_tailnet_client::ConnectError;
+
+    let (stream, session) = match opened {
+        Ok(pair) => pair,
+        Err(ConnectError::Unreachable(detail)) => {
+            return probe_status_json("unreachable", Some(url), &detail, false);
+        }
+        Err(ConnectError::DaemonUnavailable) => {
+            return probe_status_json("unreachable", Some(url), "daemon unavailable", false);
+        }
+        Err(ConnectError::Forbidden(detail))
+        | Err(ConnectError::Protocol(detail))
+        | Err(ConnectError::BadUrl(detail)) => {
+            return probe_status_json("not_thurm", Some(url), &detail, false);
+        }
+        Err(ConnectError::Daemon(e)) => {
+            return probe_status_json("not_thurm", Some(url), &e.to_string(), false);
+        }
+    };
+
+    let pinged = hello_stream(stream, timeout, true);
+    drop(session);
+    match pinged {
+        Ok(h) => {
+            let mut obj = serde_json::json!({
+                "status": "ready",
+                "url": url,
+                "protocol": h.version,
+                "build": h.build,
+                "capabilities": h.capabilities,
+            });
+            if let Some(id) = h.daemon_id {
+                obj["daemon_id"] = serde_json::json!(id);
+            }
+            obj.to_string()
+        }
+        Err(PingError::Protocol(v)) => serde_json::json!({
+            "status": "protocol_mismatch",
+            "url": url,
+            "protocol": v,
+            "detail": format!("protocol v{v}, need v{}", thurm_proto::PROTOCOL_VERSION),
+        })
+        .to_string(),
+        Err(PingError::Unreachable(detail)) => {
+            let status = if detail.contains("timed out") || detail.contains("WouldBlock") {
+                "unreachable"
+            } else {
+                "not_thurm"
+            };
+            probe_status_json(status, Some(url), &detail, false)
+        }
+    }
+}
+
+/// Probe a remote tailnet Thurm daemon over `wss://.../v1/connect` without retaining any
+/// persistent client connection or background threads. Rejects non-`wss://`, non-443 ports, IP
+/// literals, localhost/local hosts, userinfo/query/fragment, and non-`/v1/connect` paths.
+/// `timeout_ms == 0` uses the default (3000 ms; clamped 500..=8000 ms). Blocks; call off the main
+/// thread. Returns heap-allocated JSON freed with `thurm_string_free()`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_tailnet_probe(url: *const c_char, timeout_ms: u32) -> *mut c_char {
+    let Some(raw_url) = (unsafe { opt_str(url) }) else {
+        return into_c(probe_status_json("not_thurm", None, "no address", true));
+    };
+    let validated = match validate_tailnet_probe_url(raw_url, false) {
+        Ok(u) => u,
+        Err(e) => return into_c(probe_status_json("not_thurm", None, &e, true)),
+    };
+    let effective_ms = thurm_proto::TailnetDiscoverOptions {
+        timeout_ms: (timeout_ms > 0).then_some(timeout_ms),
+        ..Default::default()
+    }
+    .effective_timeout_ms();
+    let timeout = Duration::from_millis(effective_ms as u64);
+    let opened = thurm_tailnet_client::open(&validated, timeout);
+    into_c(probe_opened_tailnet(opened, &validated, timeout))
+}
+
+/// Like `thurm_tailnet_probe`, over an already-dialed embedded-tsnet stream `fd` (`wss://` on
+/// port 443 or `ws://` on explicit port 7297, exact path `/v1/connect`). Takes ownership of `fd`
+/// and always closes it before returning. Blocks; call off the main thread. Returns heap-allocated
+/// JSON freed with `thurm_string_free()`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_tailnet_probe_fd(
+    fd: c_int,
+    url: *const c_char,
+    timeout_ms: u32,
+) -> *mut c_char {
+    if fd < 0 {
+        return into_c(probe_status_json("not_thurm", None, "no socket", true));
+    }
+    if let Err(e) = validate_open_fd(fd) {
+        if e.raw_os_error() != Some(libc::EBADF) {
+            drop(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+        return into_c(probe_status_json(
+            "not_thurm",
+            None,
+            &format!("invalid socket: {e}"),
+            true,
+        ));
+    }
+    // SAFETY: caller hands over an open stream socket fd validated above via `F_GETFD`/`getsockopt`.
+    let owned_fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    let Some(raw_url) = (unsafe { opt_str(url) }) else {
+        return into_c(probe_status_json("not_thurm", None, "no address", true));
+    };
+    let validated = match validate_tailnet_probe_url(raw_url, true) {
+        Ok(u) => u,
+        Err(e) => return into_c(probe_status_json("not_thurm", None, &e, true)),
+    };
+    let effective_ms = thurm_proto::TailnetDiscoverOptions {
+        timeout_ms: (timeout_ms > 0).then_some(timeout_ms),
+        ..Default::default()
+    }
+    .effective_timeout_ms();
+    let timeout = Duration::from_millis(effective_ms as u64);
+    let opened = thurm_tailnet_client::open_tailnet_fd(owned_fd, &validated, timeout);
+    into_c(probe_opened_tailnet(opened, &validated, timeout))
+}
+
 /// Connects to a host without Thurm, whose shells become this client's panes (`CreatePane`
 /// opens one). `target_json`: `{"host","port","user","host_keys":["SHA256:…"],"mode",
 /// "mosh_server"?,"mosh_ports"?}`, `mode` being `"mosh"` (falls back to ssh), `"mosh_only"` or
@@ -4011,5 +4345,162 @@ mod tests {
         assert!(!APP_CAPABILITIES.contains(&thurm_proto::CAP_BROWSER));
         assert!(!REMOTE_CAPABILITIES.contains(&thurm_proto::CAP_BROWSER));
         assert!(!REMOTE_CAPABILITIES_NO_PORTS.contains(&thurm_proto::CAP_BROWSER));
+    }
+
+    #[test]
+    fn mobile_capabilities_do_not_duplicate_protocol_discover_or_host_book_caps() {
+        for cap in [
+            thurm_proto::CAP_TAILNET_DISCOVER,
+            thurm_proto::CAP_HOST_BOOK_SYNC,
+        ] {
+            assert!(thurm_proto::CAPABILITIES.contains(&cap));
+            assert!(!APP_CAPABILITIES.contains(&cap));
+            assert!(!REMOTE_CAPABILITIES.contains(&cap));
+            assert!(!REMOTE_CAPABILITIES_NO_PORTS.contains(&cap));
+        }
+    }
+
+    #[test]
+    fn tailnet_probe_url_validation_and_fd_probe() {
+        use std::ffi::{CStr, CString};
+        use std::os::fd::IntoRawFd as _;
+
+        // Valid wss:// URLs (allow_plain = false and true).
+        for (raw, allow_plain, expected) in [
+            (
+                "wss://mac.tail1234.ts.net/v1/connect",
+                false,
+                "wss://mac.tail1234.ts.net/v1/connect",
+            ),
+            (
+                "wss://mac.tail1234.ts.net:443/v1/connect",
+                false,
+                "wss://mac.tail1234.ts.net/v1/connect",
+            ),
+            (
+                "wss://mac.tail1234.ts.net./v1/connect",
+                true,
+                "wss://mac.tail1234.ts.net/v1/connect",
+            ),
+            (
+                "ws://100.64.0.10:7297/v1/connect",
+                true,
+                "ws://100.64.0.10:7297/v1/connect",
+            ),
+            (
+                "ws://[fd7a:115c:a1e0::1]:7297/v1/connect",
+                true,
+                "ws://[fd7a:115c:a1e0::1]:7297/v1/connect",
+            ),
+            (
+                "ws://mac.tail1234.ts.net:7297/v1/connect",
+                true,
+                "ws://mac.tail1234.ts.net:7297/v1/connect",
+            ),
+        ] {
+            assert_eq!(
+                validate_tailnet_probe_url(raw, allow_plain).unwrap(),
+                expected,
+                "{raw}"
+            );
+        }
+
+        // Rejected SSRF / malformed URLs for both direct probe and fd probe.
+        for bad in [
+            "",
+            "http://mac.tail1234.ts.net/v1/connect",
+            "https://mac.tail1234.ts.net/v1/connect",
+            "wss://user@mac.tail1234.ts.net/v1/connect",
+            "wss://mac.tail1234.ts.net/v1/connect?token=secret",
+            "wss://mac.tail1234.ts.net/v1/connect#frag",
+            "wss://mac.tail1234.ts.net/other",
+            "wss://mac.tail1234.ts.net/v1/connect/",
+            "wss://mac.tail1234.ts.net:8443/v1/connect",
+            "wss://100.64.0.10/v1/connect",
+            "wss://127.0.0.1/v1/connect",
+            "wss://2130706433/v1/connect",
+            "wss://0x7f000001/v1/connect",
+            "wss://0177.0.0.1/v1/connect",
+            "wss://0177.0000.0000.0001/v1/connect",
+            "wss://0x7f.0.0.1/v1/connect",
+            "wss://127.1/v1/connect",
+            "wss://0x7f.1/v1/connect",
+            "wss://singlelabel/v1/connect",
+            "wss://[::1]/v1/connect",
+            "wss://localhost/v1/connect",
+            "wss://sub.localhost/v1/connect",
+            "wss://printer.local/v1/connect",
+            "wss://mac.tail1234.ts.net\\@evil.example/v1/connect",
+            "wss://mac\u{202E}.tail1234.ts.net/v1/connect",
+        ] {
+            assert!(
+                validate_tailnet_probe_url(bad, false).is_err(),
+                "probe must reject {bad:?}"
+            );
+            assert!(
+                validate_tailnet_probe_url(bad, true).is_err(),
+                "fd probe must reject {bad:?}"
+            );
+        }
+
+        // Direct probe rejects ws:// even with valid tailnet IP + :7297; fd probe rejects non-tailnet IPs and wrong ports.
+        assert!(validate_tailnet_probe_url("ws://100.64.0.10:7297/v1/connect", false).is_err());
+        for bad_fd in [
+            "ws://100.64.0.10/v1/connect",
+            "ws://100.64.0.10:8080/v1/connect",
+            "ws://127.0.0.1:7297/v1/connect",
+            "ws://169.254.169.254:7297/v1/connect",
+            "ws://192.168.1.1:7297/v1/connect",
+            "ws://[::1]:7297/v1/connect",
+            "ws://localhost:7297/v1/connect",
+        ] {
+            assert!(
+                validate_tailnet_probe_url(bad_fd, true).is_err(),
+                "fd probe must reject {bad_fd:?}"
+            );
+        }
+
+        // Direct FFI rejection closes invalid-URL fd without leaking and returns JSON error/not_thurm.
+        let (ours_bad, _theirs_bad) = UnixStream::pair().unwrap();
+        let raw_bad = ours_bad.into_raw_fd();
+        let bad_ptr = unsafe {
+            thurm_tailnet_probe_fd(raw_bad, c"http://127.0.0.1:7297/v1/connect".as_ptr(), 0)
+        };
+        assert!(!bad_ptr.is_null());
+        let bad_s = unsafe { CStr::from_ptr(bad_ptr) }.to_str().unwrap().to_owned();
+        unsafe { crate::thurm_string_free(bad_ptr) };
+        let bad_v: serde_json::Value = serde_json::from_str(&bad_s).unwrap();
+        assert_eq!(bad_v["status"], "not_thurm", "{bad_v}");
+        assert!(bad_v["error"].is_string(), "{bad_v}");
+        assert!(
+            validate_open_fd(raw_bad).is_err(),
+            "thurm_tailnet_probe_fd must close rejected fd"
+        );
+
+        let direct_bad_ptr =
+            unsafe { thurm_tailnet_probe(c"wss://127.0.0.1/v1/connect".as_ptr(), 0) };
+        let direct_bad_s = unsafe { CStr::from_ptr(direct_bad_ptr) }
+            .to_str()
+            .unwrap()
+            .to_owned();
+        unsafe { crate::thurm_string_free(direct_bad_ptr) };
+        let direct_bad_v: serde_json::Value = serde_json::from_str(&direct_bad_s).unwrap();
+        assert_eq!(direct_bad_v["status"], "not_thurm", "{direct_bad_v}");
+        assert!(direct_bad_v["error"].is_string(), "{direct_bad_v}");
+
+        // End-to-end ws:// probe over pre-dialed FD returns ready + protocol + build.
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let uploaded = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let bridge = spawn_ws_daemon_bridge(theirs, uploaded, Vec::new());
+        let url_c = CString::new("ws://100.64.0.10:7297/v1/connect").unwrap();
+        let ok_ptr = unsafe { thurm_tailnet_probe_fd(ours.into_raw_fd(), url_c.as_ptr(), 1500) };
+        assert!(!ok_ptr.is_null());
+        let ok_s = unsafe { CStr::from_ptr(ok_ptr) }.to_str().unwrap().to_owned();
+        unsafe { crate::thurm_string_free(ok_ptr) };
+        let ok_v: serde_json::Value = serde_json::from_str(&ok_s).unwrap();
+        assert_eq!(ok_v["status"], "ready", "{ok_v}");
+        assert_eq!(ok_v["protocol"], thurm_proto::PROTOCOL_VERSION, "{ok_v}");
+        assert_eq!(ok_v["url"], "ws://100.64.0.10:7297/v1/connect", "{ok_v}");
+        let _ = bridge.join();
     }
 }

@@ -285,6 +285,8 @@ final class Remotes {
     private var activeObserver: NSObjectProtocol?
     private var sleepCheckTimer: Timer?
     private var sleepGapDetector = SleepGapDetector()
+    private var hostBookDelegateProxy: HostBookEventDelegateProxy?
+    private var localConnectionObserver: NSObjectProtocol?
 
     private init() {}
 
@@ -299,6 +301,25 @@ final class Remotes {
         reloadHandoffs()
         Core.shared.refreshDirectHostsFromConfig()
         thurm_remotes_start(remoteStatusCallback, nil)
+        if !(Core.shared.delegate is HostBookEventDelegateProxy) {
+            let proxy = HostBookEventDelegateProxy(upstream: Core.shared.delegate)
+            hostBookDelegateProxy = proxy
+            Core.shared.delegate = proxy
+        }
+        localConnectionObserver = NotificationCenter.default.addObserver(
+            forName: Core.localDaemonConnectionDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated {
+                if Core.shared.isConnected, Core.shared.hasCapability(localHost, "host-book-sync") {
+                    RemoteHosts.shared.refreshHostBook(syncFromConfig: false)
+                }
+            }
+        }
+        if Core.shared.isConnected, Core.shared.hasCapability(localHost, "host-book-sync") {
+            RemoteHosts.shared.refreshHostBook(syncFromConfig: false)
+        }
         // After sleep or on another network, a tunnel may look alive and be dead: check now
         // rather than after ssh's keepalive gives up.
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -385,6 +406,16 @@ final class Remotes {
 
     func stop() {
         started = false
+        if let proxy = hostBookDelegateProxy {
+            if Core.shared.delegate === proxy {
+                Core.shared.delegate = proxy.upstream
+            }
+            hostBookDelegateProxy = nil
+        }
+        if let obs = localConnectionObserver {
+            NotificationCenter.default.removeObserver(obs)
+            localConnectionObserver = nil
+        }
         if let obs = wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             wakeObserver = nil
@@ -421,6 +452,7 @@ final class Remotes {
         }
         syncCountdown()
         syncSleepCheckTimer()
+        RemoteHosts.shared.handleLocalConfigChanged()
         RemoteHosts.shared.reload()
         Notices.shared.refresh()
     }
@@ -1878,6 +1910,465 @@ extension SessionManager {
     }
 }
 
+// MARK: - Tailnet Discovery & Host-Book Sync
+
+/// Error returned by `RemoteHosts` tailnet discovery / host-book RPC helpers.
+struct RemoteCallError: LocalizedError, Equatable, Sendable {
+    let message: String
+    init(_ message: String) { self.message = message }
+    var errorDescription: String? { message }
+}
+
+/// A tailnet machine discovered via `Call::DiscoverTailnet` (`thurm_proto::DiscoveredPeer`).
+struct DiscoveredTailnetPeer: Identifiable, Equatable, Codable, Sendable {
+    enum Status: String, Codable, Equatable, Sendable {
+        case ready = "ready"
+        case protocolMismatch = "protocol_mismatch"
+        case notThurm = "not_thurm"
+        case offline = "offline"
+    }
+
+    var name: String
+    var dnsName: String
+    var addrs: [String]
+    var online: Bool
+    var status: Status
+    var url: String?
+    var via: String?
+    var protocolVersion: UInt32?
+    var build: String?
+    var daemonId: String?
+    var alreadySaved: Bool
+    var detail: String?
+
+    enum CodingKeys: String, CodingKey {
+        case name
+        case dnsName = "dns_name"
+        case addrs
+        case online
+        case status
+        case url
+        case via
+        case protocolVersion = "protocol"
+        case build
+        case daemonId = "daemon_id"
+        case alreadySaved = "already_saved"
+        case detail
+    }
+
+    var id: String {
+        if let daemonId, !daemonId.isEmpty { return daemonId }
+        if !dnsName.isEmpty { return dnsName }
+        return name
+    }
+
+    var connectAddress: String {
+        if let url, !url.isEmpty { return url }
+        let trimmed = dnsName.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        return trimmed.isEmpty ? "" : "wss://\(trimmed)/v1/connect"
+    }
+
+    var suggestedHostName: String {
+        let base = !dnsName.isEmpty ? dnsName : name
+        let fromHost = RemoteHostAdoption.sanitizeRemoteName(
+            String(base.split(separator: ".").first ?? Substring(base))
+        )
+        return fromHost
+    }
+}
+
+/// Secret-free host-book record synced across paired devices (`thurm_proto::SyncedHostRecord`).
+struct SyncedHostRecord: Codable, Equatable, Identifiable, Sendable {
+    var id: String
+    var name: String
+    var sshHost: String?
+    var sshPort: UInt16?
+    var sshUser: String?
+    var sshTarget: String?
+    var sshSocket: String?
+    var sshHostKeys: [String]
+    var tailnetUrl: String?
+    var plainUrls: [String]
+    var daemonId: String?
+    var icon: String?
+    var forwardLinks: Bool
+    var enabled: Bool
+    var rev: UInt64
+    var updatedAtMs: UInt64
+    var writerId: String
+    var deleted: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case name
+        case sshHost = "ssh_host"
+        case sshPort = "ssh_port"
+        case sshUser = "ssh_user"
+        case sshTarget = "ssh_target"
+        case sshSocket = "ssh_socket"
+        case sshHostKeys = "ssh_host_keys"
+        case tailnetUrl = "tailnet_url"
+        case plainUrls = "plain_urls"
+        case daemonId = "daemon_id"
+        case icon
+        case forwardLinks = "forward_links"
+        case enabled
+        case rev
+        case updatedAtMs = "updated_at_ms"
+        case writerId = "writer_id"
+        case deleted
+    }
+
+    init(
+        id: String,
+        name: String,
+        sshHost: String? = nil,
+        sshPort: UInt16? = nil,
+        sshUser: String? = nil,
+        sshTarget: String? = nil,
+        sshSocket: String? = nil,
+        sshHostKeys: [String] = [],
+        tailnetUrl: String? = nil,
+        plainUrls: [String] = [],
+        daemonId: String? = nil,
+        icon: String? = nil,
+        forwardLinks: Bool = false,
+        enabled: Bool = true,
+        rev: UInt64 = 1,
+        updatedAtMs: UInt64 = 0,
+        writerId: String = "local",
+        deleted: Bool = false
+    ) {
+        self.id = id
+        self.name = name
+        self.sshHost = sshHost
+        self.sshPort = sshPort
+        self.sshUser = sshUser
+        self.sshTarget = sshTarget
+        self.sshSocket = sshSocket
+        self.sshHostKeys = sshHostKeys
+        self.tailnetUrl = tailnetUrl
+        self.plainUrls = plainUrls
+        self.daemonId = daemonId
+        self.icon = icon
+        self.forwardLinks = forwardLinks
+        self.enabled = enabled
+        self.rev = rev
+        self.updatedAtMs = updatedAtMs
+        self.writerId = writerId
+        self.deleted = deleted
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        sshHost = try c.decodeIfPresent(String.self, forKey: .sshHost)
+        sshPort = try c.decodeIfPresent(UInt16.self, forKey: .sshPort)
+        sshUser = try c.decodeIfPresent(String.self, forKey: .sshUser)
+        sshTarget = try c.decodeIfPresent(String.self, forKey: .sshTarget)
+        sshSocket = try c.decodeIfPresent(String.self, forKey: .sshSocket)
+        sshHostKeys = try c.decodeIfPresent([String].self, forKey: .sshHostKeys) ?? []
+        tailnetUrl = try c.decodeIfPresent(String.self, forKey: .tailnetUrl)
+        plainUrls = try c.decodeIfPresent([String].self, forKey: .plainUrls) ?? []
+        daemonId = try c.decodeIfPresent(String.self, forKey: .daemonId)
+        icon = try c.decodeIfPresent(String.self, forKey: .icon)
+        forwardLinks = try c.decodeIfPresent(Bool.self, forKey: .forwardLinks) ?? false
+        enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        rev = try c.decode(UInt64.self, forKey: .rev)
+        updatedAtMs = try c.decode(UInt64.self, forKey: .updatedAtMs)
+        writerId = try c.decode(String.self, forKey: .writerId)
+        deleted = try c.decodeIfPresent(Bool.self, forKey: .deleted) ?? false
+    }
+}
+
+/// Signed host-book payload returned by `HostBookGet`, `HostBookSyncFromConfig`, and `HostBookUpdated`.
+struct SignedHostBook: Codable, Equatable, Sendable {
+    var bookId: String
+    var revision: UInt64
+    var updatedAtMs: UInt64
+    var signingPubkey: String
+    var signature: String
+    var records: [SyncedHostRecord]
+
+    enum CodingKeys: String, CodingKey {
+        case bookId = "book_id"
+        case revision
+        case updatedAtMs = "updated_at_ms"
+        case signingPubkey = "signing_pubkey"
+        case signature
+        case records
+    }
+}
+
+/// A non-local host-book record ready for explicit user adoption into Mac `[[remote]]`.
+struct HostBookAdoptionCandidate: Identifiable, Equatable, Sendable {
+    let record: SyncedHostRecord
+    let nameCollision: Bool
+    let isDirectCollision: Bool
+    let invalidMacName: Bool
+    let defaultAdoptedName: String
+
+    var id: String { record.id }
+    var needsRename: Bool { nameCollision || invalidMacName }
+    var dismissalKey: String { "\(record.id)@\(record.rev)" }
+
+    var destinationSummary: String {
+        if let tailnet = record.tailnetUrl, !tailnet.isEmpty { return tailnet }
+        if let plain = record.plainUrls.first, !plain.isEmpty { return plain }
+        if let target = record.sshTarget, !target.isEmpty { return target }
+        if let host = record.sshHost, !host.isEmpty {
+            if let user = record.sshUser, !user.isEmpty {
+                if let port = record.sshPort, port != 22 { return "\(user)@\(host):\(port)" }
+                return "\(user)@\(host)"
+            }
+            if let port = record.sshPort, port != 22 { return "\(host):\(port)" }
+            return host
+        }
+        return ""
+    }
+}
+
+/// Validation, sanitization, and collision-protection rules for adopting synced hosts onto Mac.
+enum RemoteHostAdoption {
+    /// Validates a `[[remote]]` name strictly over `unicodeScalars` matching
+    /// `thurm_config::remote::validate_remote_name`.
+    static func validateMacRemoteName(_ name: String) -> String? {
+        if name.isEmpty || name.utf8.count > 32 {
+            return "Remote name must be 1–32 characters."
+        }
+        for scalar in name.unicodeScalars {
+            let v = scalar.value
+            let ok = (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || (v >= 0x30 && v <= 0x39)
+                || scalar == "-" || scalar == "_"
+            if !ok {
+                return "Remote name may only contain ASCII letters, digits, '-' and '_'."
+            }
+        }
+        if name.lowercased() == "local" {
+            return "\"local\" is reserved for this Mac."
+        }
+        return nil
+    }
+
+    /// Mirrors `RemoteConfig::suggest_name` over `unicodeScalars`.
+    static func sanitizeRemoteName(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        var scalars: [UnicodeScalar] = []
+        scalars.reserveCapacity(min(trimmed.unicodeScalars.count, 32))
+        var prevDash = false
+        for scalar in trimmed.unicodeScalars {
+            if scalars.count >= 32 { break }
+            let v = scalar.value
+            let isAllowed = (v >= 0x41 && v <= 0x5A)
+                || (v >= 0x61 && v <= 0x7A)
+                || (v >= 0x30 && v <= 0x39)
+                || scalar == "-" || scalar == "_"
+            if isAllowed {
+                scalars.append(scalar)
+                prevDash = false
+            } else if !scalars.isEmpty && !prevDash {
+                scalars.append("-")
+                prevDash = true
+            }
+        }
+        while let last = scalars.last, last == "-" || last == "_" {
+            scalars.removeLast()
+        }
+        let out = String(String.UnicodeScalarView(scalars))
+        if out.isEmpty || out.lowercased() == "local" {
+            return "remote-host"
+        }
+        return out
+    }
+
+    /// Produces a valid, non-colliding remote name (case-insensitively distinct from `existingNames`).
+    static func uniqueSuggestedName(for raw: String, existingNames: Set<String>) -> String {
+        let existingLower = Set(existingNames.map { $0.lowercased() })
+        let base = sanitizeRemoteName(raw)
+        if !existingLower.contains(base.lowercased()) {
+            return base
+        }
+        for suffix in 2...999 {
+            let tag = "-\(suffix)"
+            let prefixMax = max(1, 32 - tag.count)
+            let truncated = String(base.prefix(prefixMax))
+                .trimmingCharacters(in: CharacterSet(charactersIn: "-_"))
+            let stem = truncated.isEmpty ? "host" : truncated
+            let candidate = stem + tag
+            if !existingLower.contains(candidate.lowercased()) && validateMacRemoteName(candidate) == nil {
+                return candidate
+            }
+        }
+        return base
+    }
+
+    private static func normalizedTailnetKey(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    private static func normalizedSSHUserAndHost(_ raw: String?) -> (user: String?, host: String)? {
+        guard let raw else { return nil }
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return nil }
+        if s.lowercased().hasPrefix("ssh://") {
+            s = String(s.dropFirst("ssh://".count))
+            if let slash = s.firstIndex(of: "/") {
+                s = String(s[..<slash])
+            }
+        }
+        var user: String?
+        if let at = s.lastIndex(of: "@") {
+            let rawUser = String(s[..<at]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if !rawUser.isEmpty { user = rawUser }
+            s = String(s[s.index(after: at)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let host: String
+        if s.hasPrefix("["), let close = s.firstIndex(of: "]") {
+            host = String(s[s.index(after: s.startIndex)..<close])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+        } else if let firstColon = s.firstIndex(of: ":"),
+                  firstColon == s.lastIndex(of: ":") {
+            let portPart = s[s.index(after: firstColon)...]
+            if portPart.isEmpty || portPart.allSatisfy(\.isNumber) {
+                host = String(s[..<firstColon]).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            } else {
+                host = s.lowercased()
+            }
+        } else {
+            host = s.lowercased()
+        }
+        guard !host.isEmpty else { return nil }
+        return (user: user, host: host)
+    }
+
+    private static func sshUsersCompatible(_ lhs: String?, _ rhs: String?) -> Bool {
+        if let lhs, !lhs.isEmpty, let rhs, !rhs.isEmpty {
+            return lhs == rhs
+        }
+        return true
+    }
+
+    private static func hasDestinationMatch(_ record: SyncedHostRecord, entry: RemoteHostEntry) -> Bool {
+        if let cfgTailnet = normalizedTailnetKey(entry.tailnet) {
+            if normalizedTailnetKey(record.tailnetUrl) == cfgTailnet {
+                return true
+            }
+            if record.plainUrls.contains(where: { normalizedTailnetKey($0) == cfgTailnet }) {
+                return true
+            }
+        }
+        let cfgTarget = entry.target.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !cfgTarget.isEmpty {
+            if let recTarget = record.sshTarget?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !recTarget.isEmpty, recTarget.lowercased() == cfgTarget.lowercased() {
+                return true
+            }
+            if let cfgParsed = normalizedSSHUserAndHost(cfgTarget) {
+                let entryUser = cfgParsed.user ?? entry.user?
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                let cfgUser = (entryUser?.isEmpty == false) ? entryUser : nil
+
+                if let recTargetParsed = normalizedSSHUserAndHost(record.sshTarget),
+                   recTargetParsed.host == cfgParsed.host,
+                   sshUsersCompatible(recTargetParsed.user, cfgUser) {
+                    return true
+                }
+                if let recHost = normalizedSSHUserAndHost(record.sshHost)?.host,
+                   recHost == cfgParsed.host {
+                    let recUserTrimmed = record.sshUser?
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                        .lowercased()
+                    let recUser = (recUserTrimmed?.isEmpty == false) ? recUserTrimmed : nil
+                    if sshUsersCompatible(recUser, cfgUser) {
+                        return true
+                    }
+                }
+            }
+        }
+        return false
+    }
+
+    static func pendingAdoptions(
+        from book: SignedHostBook,
+        configuredHosts: [RemoteHostEntry],
+        configuredDaemonIds: Set<String> = [],
+        dismissedKeys: Set<String> = []
+    ) -> [HostBookAdoptionCandidate] {
+        let existingNames = Set(configuredHosts.map(\.name))
+        let existingLowerMap = Dictionary(
+            configuredHosts.map { ($0.name.lowercased(), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        var out: [HostBookAdoptionCandidate] = []
+        for record in book.records {
+            guard !record.deleted,
+                  record.writerId != "local",
+                  !dismissedKeys.contains("\(record.id)@\(record.rev)")
+            else { continue }
+
+            if let did = record.daemonId?.trimmingCharacters(in: .whitespacesAndNewlines), !did.isEmpty {
+                if did == book.bookId || configuredDaemonIds.contains(did) {
+                    continue
+                }
+            }
+
+            let hasEndpoint = !(record.tailnetUrl ?? "").isEmpty
+                || !record.plainUrls.isEmpty
+                || !(record.sshTarget ?? "").isEmpty
+                || !(record.sshHost ?? "").isEmpty
+            guard hasEndpoint else { continue }
+
+            let matchingDaemonHost = configuredHosts.first { entry in
+                !entry.isDirect && hasDestinationMatch(record, entry: entry)
+            }
+            if matchingDaemonHost != nil {
+                continue
+            }
+
+            let colliding = existingLowerMap[record.name.lowercased()]
+            let nameCollision = colliding != nil
+            let isDirectCollision = colliding?.isDirect == true
+            let invalidMacName = validateMacRemoteName(record.name) != nil
+            let defaultName = uniqueSuggestedName(for: record.name, existingNames: existingNames)
+
+            out.append(HostBookAdoptionCandidate(
+                record: record,
+                nameCollision: nameCollision,
+                isDirectCollision: isDirectCollision,
+                invalidMacName: invalidMacName,
+                defaultAdoptedName: defaultName
+            ))
+        }
+        return out
+    }
+}
+
+/// Forwards `CoreDelegate` events to `SessionManager` while intercepting `HostBookUpdated`.
+@MainActor
+private final class HostBookEventDelegateProxy: CoreDelegate {
+    weak var upstream: CoreDelegate?
+
+    init(upstream: CoreDelegate?) {
+        self.upstream = upstream
+    }
+
+    func coreDidReceiveEvent(_ name: String, payload: Any?, host: HostId) {
+        upstream?.coreDidReceiveEvent(name, payload: payload, host: host)
+        if name == "HostBookUpdated" && host == localHost {
+            RemoteHosts.shared.handleHostBookUpdatedEvent(payload)
+        }
+    }
+}
+
 // MARK: - Remote hosts
 
 /// A sheet of Settings › Remotes.
@@ -1907,6 +2398,75 @@ final class RemoteHosts: ObservableObject {
     @Published private(set) var fixing: [HostId: String] = [:]
     /// The sheet open over the settings window.
     @Published var sheet: RemoteHostSheet?
+
+    /// Tailnet auto-discovery state for `AddHostSheet`.
+    @Published private(set) var discoveredPeers: [DiscoveredTailnetPeer] = []
+    @Published private(set) var discoveringTailnet = false
+    @Published private(set) var discoveryError: String?
+
+    /// Signed host book and explicit non-local adoption candidates.
+    @Published private(set) var hostBook: SignedHostBook?
+    @Published private(set) var pendingHostBookAdoptions: [HostBookAdoptionCandidate] = []
+    @Published private(set) var adoptingHostIds: Set<String> = []
+    @Published var hostBookError: String?
+
+    private final class RemoteWorkerPool: @unchecked Sendable {
+        private let lock = NSCondition()
+        private var queue: [@Sendable () -> Void] = []
+        private var activeWorkers = 0
+        private let maxWorkers: Int
+
+        init(maxWorkers: Int) {
+            self.maxWorkers = max(1, maxWorkers)
+        }
+
+        func async(_ work: @escaping @Sendable () -> Void) {
+            lock.lock()
+            queue.append(work)
+            if activeWorkers < maxWorkers {
+                activeWorkers += 1
+                lock.unlock()
+                Thread.detachNewThread { [self] in
+                    self.workerLoop()
+                }
+                return
+            }
+            lock.signal()
+            lock.unlock()
+        }
+
+        private func workerLoop() {
+            while true {
+                lock.lock()
+                while queue.isEmpty {
+                    let deadline = Date(timeIntervalSinceNow: 15)
+                    if !lock.wait(until: deadline), queue.isEmpty {
+                        activeWorkers -= 1
+                        lock.unlock()
+                        return
+                    }
+                }
+                let job = queue.removeFirst()
+                lock.unlock()
+                job()
+            }
+        }
+    }
+
+    private static let remoteWorkerQueue = RemoteWorkerPool(maxWorkers: 6)
+
+    private var discoveryGeneration: UInt64 = 0
+    private var hostBookGeneration: UInt64 = 0
+    private var configStateGeneration: UInt64 = 0
+    private var configuredRemoteEntries: [RemoteHostEntry] = []
+    private var configuredDaemonIds: Set<String> = []
+    private var dismissedAdoptionKeys: Set<String> = []
+
+    typealias RemoteCallRunner = @Sendable (_ requestJSON: String) -> String?
+    typealias ConfiguredRemoteStateLoader = @Sendable () -> (entries: [RemoteHostEntry], daemonIds: Set<String>)
+    var remoteCallRunnerForTesting: RemoteCallRunner?
+    var configuredRemoteStateLoaderForTesting: ConfiguredRemoteStateLoader?
+    var reloadConfigAfterAdoptForTesting: (() -> Void)?
 
     func show() {
         SettingsWindow.shared.show(section: "remotes")
@@ -2205,6 +2765,347 @@ final class RemoteHosts: ObservableObject {
                         SettingsWindow.shared.reload()
                     }
                     done(error)
+                }
+            }
+        }
+    }
+
+    // MARK: Tailnet Peer Discovery & Host-Book Sync
+
+    nonisolated static func loadConfiguredRemoteState() -> (entries: [RemoteHostEntry], daemonIds: Set<String>) {
+        guard let raw = thurm_config_json(false) else { return ([], []) }
+        defer { thurm_string_free(raw) }
+        let text = String(cString: raw)
+        guard let root = JSON.decode(text) as? [String: Any],
+              let cfg = root["config"] as? [String: Any] else { return ([], []) }
+        let entries = RemoteHostEntry.entries(cfg["remote"])
+        let rawRemotes = cfg["remote"] as? [[String: Any]] ?? []
+        var daemonIds: Set<String> = []
+        for item in rawRemotes {
+            if let did = jsonString(item["daemon_id"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !did.isEmpty {
+                daemonIds.insert(did)
+            }
+        }
+        return (entries, daemonIds)
+    }
+
+    /// Parses a `DiscoverTailnet` JSON response string (`[DiscoveredPeer]` or `{"error": ...}`).
+    nonisolated static func parseDiscoveredPeersResponse(_ responseJSON: String?) -> Result<[DiscoveredTailnetPeer], RemoteCallError> {
+        guard let responseJSON, let data = responseJSON.data(using: .utf8) else {
+            return .failure(RemoteCallError("Thurm's core did not answer."))
+        }
+        if let errObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let err = jsonString(errObj["error"]) {
+            return .failure(RemoteCallError(err))
+        }
+        do {
+            let peers = try JSONDecoder().decode([DiscoveredTailnetPeer].self, from: data)
+            return .success(peers)
+        } catch {
+            return .failure(RemoteCallError("Could not decode tailnet discovery response."))
+        }
+    }
+
+    /// Parses a `HostBookGet` / `HostBookSyncFromConfig` JSON response string.
+    nonisolated static func parseSignedHostBookResponse(_ responseJSON: String?) -> Result<SignedHostBook, RemoteCallError> {
+        guard let responseJSON, let data = responseJSON.data(using: .utf8) else {
+            return .failure(RemoteCallError("Thurm's core did not answer."))
+        }
+        if let errObj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+           let err = jsonString(errObj["error"]) {
+            return .failure(RemoteCallError(err))
+        }
+        do {
+            let book = try JSONDecoder().decode(SignedHostBook.self, from: data)
+            return .success(book)
+        } catch {
+            return .failure(RemoteCallError("Could not decode host book response."))
+        }
+    }
+
+    private var shouldLoadConfiguredRemoteState: Bool {
+        remoteCallRunnerForTesting == nil || configuredRemoteStateLoaderForTesting != nil
+    }
+
+    private func currentConfigStateLoader() -> ConfiguredRemoteStateLoader {
+        configuredRemoteStateLoaderForTesting ?? { Self.loadConfiguredRemoteState() }
+    }
+
+    /// Discovers tailnet peers off the main thread via `Call::DiscoverTailnet`.
+    func discoverTailnet(
+        includeNonThurm: Bool = false,
+        includeOffline: Bool = false,
+        includePlain: Bool = true,
+        timeoutMs: UInt32? = nil,
+        completion: (@MainActor @Sendable (Result<[DiscoveredTailnetPeer], RemoteCallError>) -> Void)? = nil
+    ) {
+        discoveryGeneration &+= 1
+        let gen = discoveryGeneration
+        discoveringTailnet = true
+        discoveryError = nil
+
+        var payload: [String: Any] = [
+            "op": "discover_tailnet",
+            "include_non_thurm": includeNonThurm,
+            "include_offline": includeOffline,
+            "include_plain": includePlain,
+        ]
+        if let timeoutMs {
+            payload["timeout_ms"] = NSNumber(value: timeoutMs)
+        }
+        let requestJSON = JSON.encode(payload)
+        let runner: RemoteCallRunner = remoteCallRunnerForTesting ?? { Core.shared.remoteCallRaw($0) }
+
+        Self.remoteWorkerQueue.async {
+            let responseJSON = runner(requestJSON)
+            let result = Self.parseDiscoveredPeersResponse(responseJSON)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    guard self.discoveryGeneration == gen else { return }
+                    self.discoveringTailnet = false
+                    switch result {
+                    case .success(let peers):
+                        self.discoveredPeers = peers
+                        self.discoveryError = nil
+                    case .failure(let err):
+                        self.discoveredPeers = []
+                        self.discoveryError = err.message
+                    }
+                    completion?(result)
+                }
+            }
+        }
+    }
+
+    /// Fetches `SignedHostBook` (`host_book_get` or `host_book_sync_from_config`) off the main thread.
+    func refreshHostBook(
+        syncFromConfig: Bool = false,
+        completion: (@MainActor @Sendable (Result<SignedHostBook, RemoteCallError>) -> Void)? = nil
+    ) {
+        hostBookGeneration &+= 1
+        let gen = hostBookGeneration
+        let loadConfig = shouldLoadConfiguredRemoteState
+        let cfgGen: UInt64
+        if loadConfig {
+            configStateGeneration &+= 1
+            cfgGen = configStateGeneration
+        } else {
+            cfgGen = 0
+        }
+        let op = syncFromConfig ? "host_book_sync_from_config" : "host_book_get"
+        let requestJSON = JSON.encode(["op": op])
+        let runner: RemoteCallRunner = remoteCallRunnerForTesting ?? { Core.shared.remoteCallRaw($0) }
+        let configLoader = currentConfigStateLoader()
+
+        Self.remoteWorkerQueue.async {
+            let responseJSON = runner(requestJSON)
+            let result = Self.parseSignedHostBookResponse(responseJSON)
+            let cfgState = loadConfig ? configLoader() : (entries: [], daemonIds: Set<String>())
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    if loadConfig, self.configStateGeneration == cfgGen {
+                        self.configuredRemoteEntries = cfgState.entries
+                        self.configuredDaemonIds = cfgState.daemonIds
+                        self.recomputePendingAdoptions()
+                    }
+                    guard self.hostBookGeneration == gen else {
+                        completion?(result)
+                        return
+                    }
+                    switch result {
+                    case .success(let book):
+                        if let current = self.hostBook,
+                           current.bookId == book.bookId,
+                           book.revision < current.revision {
+                            // Ignore stale snapshot superseded by a newer HostBookUpdated event.
+                        } else {
+                            self.applyHostBookSnapshot(book)
+                        }
+                        self.hostBookError = nil
+                    case .failure(let err):
+                        self.hostBookError = err.message
+                    }
+                    completion?(result)
+                }
+            }
+        }
+    }
+
+    /// Handles a pushed `Event::HostBookUpdated` payload from `CoreDelegate`.
+    func handleHostBookUpdatedEvent(_ payload: Any?) {
+        guard let payload,
+              JSONSerialization.isValidJSONObject(payload),
+              let data = try? JSONSerialization.data(withJSONObject: payload),
+              let book = try? JSONDecoder().decode(SignedHostBook.self, from: data)
+        else { return }
+        if let current = hostBook, current.bookId == book.bookId, book.revision < current.revision {
+            return
+        }
+        applyHostBookSnapshot(book)
+        if shouldLoadConfiguredRemoteState {
+            configStateGeneration &+= 1
+            let cfgGen = configStateGeneration
+            let configLoader = currentConfigStateLoader()
+            Self.remoteWorkerQueue.async {
+                let cfgState = configLoader()
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard self.configStateGeneration == cfgGen else { return }
+                        self.configuredRemoteEntries = cfgState.entries
+                        self.configuredDaemonIds = cfgState.daemonIds
+                        self.recomputePendingAdoptions()
+                    }
+                }
+            }
+        }
+    }
+
+    func handleLocalConfigChanged() {
+        if shouldLoadConfiguredRemoteState {
+            configStateGeneration &+= 1
+            let cfgGen = configStateGeneration
+            let configLoader = currentConfigStateLoader()
+            Self.remoteWorkerQueue.async {
+                let cfgState = configLoader()
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        guard self.configStateGeneration == cfgGen else { return }
+                        self.configuredRemoteEntries = cfgState.entries
+                        self.configuredDaemonIds = cfgState.daemonIds
+                        self.recomputePendingAdoptions()
+                    }
+                }
+            }
+        }
+        if Core.shared.isConnected, Core.shared.hasCapability(localHost, "host-book-sync") {
+            refreshHostBook(syncFromConfig: false)
+        }
+    }
+
+    /// Updates the configured hosts snapshot (for tests or immediate UI updates) and recomputes adoptions.
+    func updateConfiguredHostsForTesting(_ entries: [RemoteHostEntry], daemonIds: Set<String> = []) {
+        configStateGeneration &+= 1
+        configuredRemoteEntries = entries
+        configuredDaemonIds = daemonIds
+        recomputePendingAdoptions()
+    }
+
+    func resetHostBookStateForTesting() {
+        hostBookGeneration &+= 1
+        configStateGeneration &+= 1
+        discoveryGeneration &+= 1
+        hostBook = nil
+        hostBookError = nil
+        pendingHostBookAdoptions = []
+        adoptingHostIds = []
+        dismissedAdoptionKeys = []
+        discoveredPeers = []
+        discoveringTailnet = false
+        discoveryError = nil
+        configuredRemoteEntries = []
+        configuredDaemonIds = []
+    }
+
+    private func applyHostBookSnapshot(_ book: SignedHostBook) {
+        hostBook = book
+        recomputePendingAdoptions()
+    }
+
+    func recomputePendingAdoptions() {
+        guard let book = hostBook else {
+            pendingHostBookAdoptions = []
+            return
+        }
+        pendingHostBookAdoptions = RemoteHostAdoption.pendingAdoptions(
+            from: book,
+            configuredHosts: configuredRemoteEntries,
+            configuredDaemonIds: configuredDaemonIds,
+            dismissedKeys: dismissedAdoptionKeys
+        )
+    }
+
+    func dismissHostBookAdoption(_ candidate: HostBookAdoptionCandidate) {
+        dismissedAdoptionKeys.insert(candidate.dismissalKey)
+        recomputePendingAdoptions()
+    }
+
+    /// Explicitly adopts a `SyncedHostRecord` into Mac `[[remote]]` via `Call::HostBookAdopt`.
+    /// Validates target name and checks collisions before touching config, never overwriting
+    /// existing `[[remote]]` or `Direct` hosts.
+    func adoptHostBookRecord(
+        _ record: SyncedHostRecord,
+        asName customName: String? = nil,
+        done: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        var finalRecord = record
+        let targetName = (customName ?? record.name).trimmingCharacters(in: .whitespacesAndNewlines)
+        if let nameErr = RemoteHostAdoption.validateMacRemoteName(targetName) {
+            hostBookError = nameErr
+            done(nameErr)
+            return
+        }
+        if let existing = configuredRemoteEntries.first(where: { $0.name.lowercased() == targetName.lowercased() }) {
+            let msg = existing.isDirect
+                ? "A Direct SSH/Mosh host named \"\(existing.name)\" exists already; choose another name."
+                : "A remote host named \"\(existing.name)\" exists already; choose another name."
+            hostBookError = msg
+            done(msg)
+            return
+        }
+        finalRecord.name = targetName
+
+        guard let encodedData = try? JSONEncoder().encode(finalRecord),
+              let recordObj = try? JSONSerialization.jsonObject(with: encodedData)
+        else {
+            let msg = "Could not encode synced host record."
+            hostBookError = msg
+            done(msg)
+            return
+        }
+
+        adoptingHostIds.insert(record.id)
+        hostBookError = nil
+        let requestJSON = JSON.encode(["op": "host_book_adopt", "record": recordObj])
+        let runner: RemoteCallRunner = remoteCallRunnerForTesting ?? { Core.shared.remoteCallRaw($0) }
+        let loadConfig = shouldLoadConfiguredRemoteState
+        let cfgGen: UInt64
+        if loadConfig {
+            configStateGeneration &+= 1
+            cfgGen = configStateGeneration
+        } else {
+            cfgGen = 0
+        }
+        let configLoader = currentConfigStateLoader()
+
+        Self.remoteWorkerQueue.async {
+            let responseJSON = runner(requestJSON)
+            let cfgState = loadConfig ? configLoader() : (entries: [], daemonIds: Set<String>())
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self.adoptingHostIds.remove(record.id)
+                    let r = responseJSON.flatMap(JSON.decode)
+                    let error = (r as? [String: Any])?["error"] as? String
+                        ?? (r == nil ? "Thurm's core did not answer." : nil)
+                    if let error {
+                        self.hostBookError = error
+                        done(error)
+                        return
+                    }
+                    if loadConfig, self.configStateGeneration == cfgGen {
+                        self.configuredRemoteEntries = cfgState.entries
+                        self.configuredDaemonIds = cfgState.daemonIds
+                    }
+                    self.dismissedAdoptionKeys.insert("\(record.id)@\(record.rev)")
+                    self.recomputePendingAdoptions()
+                    if let reloadForTesting = self.reloadConfigAfterAdoptForTesting {
+                        reloadForTesting()
+                    } else {
+                        SessionManager.shared.reloadConfig(notifyDaemon: false)
+                        SettingsWindow.shared.reload()
+                        self.refreshHostBook(syncFromConfig: false)
+                    }
+                    done(nil)
                 }
             }
         }

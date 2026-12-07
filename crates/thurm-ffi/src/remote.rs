@@ -1002,6 +1002,27 @@ enum Call {
     },
     /// Every enabled `[[remote]]` as the iOS pairing code describes it, or why it can't be in it.
     PairingHosts,
+    /// Discovers peers on the tailnet, probing their Thurm daemon availability.
+    DiscoverTailnet {
+        #[serde(default)]
+        include_non_thurm: bool,
+        #[serde(default)]
+        include_offline: bool,
+        #[serde(default)]
+        include_plain: bool,
+        #[serde(default)]
+        timeout_ms: Option<u32>,
+    },
+    /// Returns the local Mac daemon's signed host book (`SignedHostBook`).
+    HostBookGet,
+    /// Reloads local Mac config, forces host-book sync from `[[remote]]`, and returns the updated
+    /// `SignedHostBook`.
+    HostBookSyncFromConfig,
+    /// Validates and adopts a synced host record from the host book into local `config.toml`
+    /// without overwriting colliding names, destinations, or `daemon_id`s.
+    HostBookAdopt {
+        record: thurm_proto::SyncedHostRecord,
+    },
     /// Puts the iOS device key line `key` (`ecdsa-sha2-nistp256 … thurm-ios:<device>`) in
     /// `name`'s authorized_keys.
     AuthorizeDevice {
@@ -1640,29 +1661,178 @@ fn call(c: Call) -> Result<Value, String> {
         Call::PairingHosts => {
             thurm_remote::ssh::prepare_dir().map_err(|e| e.to_string())?;
             let cfg = Config::load().map_err(|e| e.to_string())?;
-            let entries: Vec<_> = cfg
+            let local_book = try_local_host_book();
+            let entries: Vec<Value> = cfg
                 .remote
                 .iter()
                 .filter(|r| r.enabled && r.mode != thurm_config::RemoteMode::Direct)
-                .map(|r| match thurm_remote::ssh_for(r) {
-                    Ok(ssh) => pairing::host_entry(r, &ssh),
-                    // The phone reaches it over the tailnet, as this Mac does.
-                    Err(_) if r.ssh_target().is_none() => pairing::HostEntry {
-                        name: r.name.clone(),
-                        error: Some(format!(
-                            "{} is reached over the tailnet only: the iPhone connects to it there",
-                            r.name
-                        )),
-                        ..Default::default()
-                    },
-                    Err(e) => pairing::HostEntry {
-                        name: r.name.clone(),
-                        error: Some(e),
-                        ..Default::default()
-                    },
+                .map(|r| {
+                    let entry = match thurm_remote::ssh_for(r) {
+                        Ok(ssh) => pairing::host_entry(r, &ssh),
+                        // The phone reaches it over the tailnet, as this Mac does.
+                        Err(_) if r.ssh_target().is_none() => pairing::HostEntry {
+                            name: r.name.clone(),
+                            error: Some(format!(
+                                "{} is reached over the tailnet only: the iPhone connects to it there",
+                                r.name
+                            )),
+                            ..Default::default()
+                        },
+                        Err(e) => pairing::HostEntry {
+                            name: r.name.clone(),
+                            error: Some(e),
+                            ..Default::default()
+                        },
+                    };
+                    let mut val = serde_json::to_value(&entry).map_err(|e| e.to_string())?;
+                    let daemon_id = r.daemon_id.clone().or_else(|| {
+                        local_book.as_ref().and_then(|b| {
+                            b.records
+                                .iter()
+                                .find(|rec| !rec.deleted && rec.name == r.name)
+                                .and_then(|rec| rec.daemon_id.clone())
+                        })
+                    });
+                    if let Some(ref did) = daemon_id {
+                        val["daemon_id"] = json!(did);
+                        if let Some(ref book) = local_book
+                            && did == &book.book_id
+                        {
+                            val["sync_key"] = json!(book.signing_pubkey);
+                        }
+                    }
+                    Ok(val)
                 })
-                .collect();
+                .collect::<Result<Vec<_>, String>>()?;
             json!(entries)
+        }
+        Call::DiscoverTailnet {
+            include_non_thurm,
+            include_offline,
+            include_plain,
+            timeout_ms,
+        } => {
+            let opts = thurm_proto::TailnetDiscoverOptions {
+                include_non_thurm,
+                include_offline,
+                include_plain,
+                timeout_ms,
+            };
+            let peers = if let Ok(c) = connect_local_daemon()
+                && c.has_capability(thurm_proto::CAP_TAILNET_DISCOVER)
+            {
+                match c.request_timeout(
+                    thurm_proto::Request::TailnetDiscover(opts.clone()),
+                    Some(std::time::Duration::from_secs(60)),
+                ) {
+                    Ok(thurm_proto::Response::TailnetDiscovered(peers)) => peers,
+                    Ok(other) => {
+                        return Err(format!("unexpected daemon response: {other:?}"));
+                    }
+                    Err(thurm_client::ClientError::Daemon(msg)) => return Err(msg),
+                    Err(_) => {
+                        let cfg = Config::load().map_err(|e| e.to_string())?;
+                        thurm_remote::discover::discover(
+                            &thurm_config::tailnet_dial_socket_path(),
+                            &cfg.remote,
+                            &opts,
+                        )?
+                    }
+                }
+            } else {
+                let cfg = Config::load().map_err(|e| e.to_string())?;
+                thurm_remote::discover::discover(
+                    &thurm_config::tailnet_dial_socket_path(),
+                    &cfg.remote,
+                    &opts,
+                )?
+            };
+            json!(peers)
+        }
+        Call::HostBookGet => {
+            let c = connect_local_daemon()?;
+            if !c.has_capability(thurm_proto::CAP_HOST_BOOK_SYNC) {
+                return Err("this daemon does not support host-book sync".into());
+            }
+            match c
+                .request_timeout(
+                    thurm_proto::Request::HostBookGet,
+                    Some(std::time::Duration::from_secs(10)),
+                )
+                .map_err(|e| e.to_string())?
+            {
+                thurm_proto::Response::HostBook(book) => json!(book),
+                other => return Err(format!("unexpected daemon response: {other:?}")),
+            }
+        }
+        Call::HostBookSyncFromConfig => {
+            let c = connect_local_daemon()?;
+            if !c.has_capability(thurm_proto::CAP_HOST_BOOK_SYNC) {
+                return Err("this daemon does not support host-book sync".into());
+            }
+            match c
+                .request_timeout(
+                    thurm_proto::Request::ReloadConfig,
+                    Some(std::time::Duration::from_secs(10)),
+                )
+                .map_err(|e| e.to_string())?
+            {
+                thurm_proto::Response::Ok => {}
+                other => return Err(format!("unexpected daemon response: {other:?}")),
+            }
+            match c
+                .request_timeout(
+                    thurm_proto::Request::HostBookGet,
+                    Some(std::time::Duration::from_secs(10)),
+                )
+                .map_err(|e| e.to_string())?
+            {
+                thurm_proto::Response::HostBook(book) => json!(book),
+                other => return Err(format!("unexpected daemon response: {other:?}")),
+            }
+        }
+        Call::HostBookAdopt { record } => {
+            thurm_config::validate_new_remote_name(&record.name)?;
+            let entry = thurm_config::RemoteConfig::from_synced_record(&record)?;
+            if !entry.host.is_empty() {
+                thurm_remote::ssh::validate_target(&entry.host)?;
+            }
+            entry.validate()?;
+            let cfg = Config::load().map_err(|e| e.to_string())?;
+            if let Some(existing) = cfg
+                .remote
+                .iter()
+                .find(|r| r.name.eq_ignore_ascii_case(&entry.name))
+            {
+                return Err(if existing.mode == thurm_config::RemoteMode::Direct {
+                    format!(
+                        "a direct host named {:?} exists already; rename before adopting",
+                        existing.name
+                    )
+                } else {
+                    format!("a remote named {:?} exists already", existing.name)
+                });
+            }
+            let candidate = add::Candidate {
+                ssh_target: entry.ssh_target().map(str::to_owned),
+                tailnet: entry.tailnet.clone(),
+                daemon_id: entry.daemon_id.clone(),
+            };
+            add::check_new(&entry.name, &candidate, &cfg.remote).map_err(|e| e.to_string())?;
+            save_added(&entry)?;
+            if let Ok(c) = connect_local_daemon()
+                && c.has_capability(thurm_proto::CAP_HOST_BOOK_SYNC)
+            {
+                let _ = c.request_timeout(
+                    thurm_proto::Request::ReloadConfig,
+                    Some(std::time::Duration::from_secs(3)),
+                );
+            }
+            json!({
+                "name": entry.name,
+                "adopted": true,
+                "daemon_id": entry.daemon_id,
+            })
         }
         Call::AuthorizeDevice { name, key } => {
             let key = pairing::DeviceKey::parse(&key)?;
@@ -1884,6 +2054,37 @@ impl From<String> for Refused {
 impl From<add::AddError> for Refused {
     fn from(e: add::AddError) -> Self {
         Refused::Add(e)
+    }
+}
+
+/// Connects to the local `thurmd` daemon socket with a short timeout.
+fn connect_local_daemon() -> Result<Arc<thurm_client::Client>, String> {
+    thurm_client::Client::connect_with_timeout(
+        thurm_client::ConnectOptions {
+            socket: thurm_config::socket_path(),
+            spawn_daemon: None,
+            client_name: "thurm-ffi-remote",
+            ui: false,
+        },
+        &[],
+        Some(std::time::Duration::from_secs(2)),
+        |_| {},
+        || {},
+    )
+    .map_err(|e| format!("local daemon unavailable: {e}"))
+}
+
+fn try_local_host_book() -> Option<thurm_proto::SignedHostBook> {
+    let c = connect_local_daemon().ok()?;
+    if !c.has_capability(thurm_proto::CAP_HOST_BOOK_SYNC) {
+        return None;
+    }
+    match c.request_timeout(
+        thurm_proto::Request::HostBookGet,
+        Some(std::time::Duration::from_secs(3)),
+    ) {
+        Ok(thurm_proto::Response::HostBook(book)) => Some(book),
+        _ => None,
     }
 }
 
@@ -2883,6 +3084,11 @@ mod tests {
             r#"{"op":"remove","name":"pi"}"#,
             r#"{"op":"set","name":"pi","key":"enabled","value":false}"#,
             r#"{"op":"pairing_hosts"}"#,
+            r#"{"op":"discover_tailnet"}"#,
+            r#"{"op":"discover_tailnet","include_non_thurm":true,"include_plain":true,"timeout_ms":1500}"#,
+            r#"{"op":"host_book_get"}"#,
+            r#"{"op":"host_book_sync_from_config"}"#,
+            r#"{"op":"host_book_adopt","record":{"id":"id-1","name":"mini","ssh_host":"mini.tail.ts.net","ssh_port":22,"ssh_user":"nkl","ssh_host_keys":[],"tailnet_url":"wss://mini.tail.ts.net/v1/connect","plain_urls":[],"forward_links":false,"enabled":true,"rev":1,"updated_at_ms":100,"writer_id":"mac","deleted":false}}"#,
             r#"{"op":"authorize_device","name":"pi","key":"ecdsa-sha2-nistp256 AAAA thurm-ios:iPhone"}"#,
             r#"{"op":"revoke_device","name":"pi","device":"iPhone"}"#,
             r#"{"op":"paired_devices","name":"pi"}"#,
@@ -4404,6 +4610,170 @@ mod tests {
         reg.put(&linked).unwrap();
         assert!(reg.remove_by_handoff_id("devbox/r1/s1").unwrap());
         assert!(reg.list().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn host_book_adopt_validates_and_never_overwrites_collisions() {
+        let _lock = REMOTE_CB_TEST_LOCK.lock();
+        struct EnvGuard {
+            cfg: Option<std::ffi::OsString>,
+            state: Option<std::ffi::OsString>,
+            socket: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.cfg {
+                        Some(v) => std::env::set_var("THURM_CONFIG_DIR", v),
+                        None => std::env::remove_var("THURM_CONFIG_DIR"),
+                    }
+                    match &self.state {
+                        Some(v) => std::env::set_var("THURM_STATE_DIR", v),
+                        None => std::env::remove_var("THURM_STATE_DIR"),
+                    }
+                    match &self.socket {
+                        Some(v) => std::env::set_var("THURM_SOCKET", v),
+                        None => std::env::remove_var("THURM_SOCKET"),
+                    }
+                }
+            }
+        }
+        let _env = EnvGuard {
+            cfg: std::env::var_os("THURM_CONFIG_DIR"),
+            state: std::env::var_os("THURM_STATE_DIR"),
+            socket: std::env::var_os("THURM_SOCKET"),
+        };
+        let dir = std::env::temp_dir().join(format!("thurm-adopt-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_dir = dir.join("config");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        unsafe {
+            std::env::set_var("THURM_CONFIG_DIR", &cfg_dir);
+            std::env::set_var("THURM_STATE_DIR", &state_dir);
+            std::env::set_var("THURM_SOCKET", state_dir.join("nonexistent.sock"));
+        }
+        std::fs::write(
+            cfg_dir.join("config.toml"),
+            r#"
+[[remote]]
+name = "existing"
+host = "me@existing.example"
+daemon_id = "daemon-existing"
+
+[[remote]]
+name = "lab"
+mode = "direct"
+host = "me@lab.example"
+"#,
+        )
+        .unwrap();
+
+        let mk_record = |id: &str, name: &str, url: Option<&str>, did: Option<&str>| {
+            thurm_proto::SyncedHostRecord {
+                id: id.into(),
+                name: name.into(),
+                daemon_id: did.map(str::to_owned),
+                ssh_host: None,
+                ssh_target: None,
+                ssh_socket: None,
+                ssh_port: None,
+                ssh_user: None,
+                ssh_host_keys: Vec::new(),
+                tailnet_url: url.map(str::to_owned),
+                plain_urls: Vec::new(),
+                icon: None,
+                forward_links: false,
+                enabled: true,
+                rev: 1,
+                updated_at_ms: 100,
+                writer_id: "iphone".into(),
+                deleted: false,
+            }
+        };
+
+        // Colliding remote name must be rejected cleanly.
+        let err = call(Call::HostBookAdopt {
+            record: mk_record(
+                "r1",
+                "existing",
+                Some("wss://other.tail1234.ts.net/v1/connect"),
+                None,
+            ),
+        })
+        .unwrap_err();
+        assert!(err.contains("exists already"), "{err}");
+
+        // Colliding Direct host name must not be overwritten (including case-insensitively).
+        let err = call(Call::HostBookAdopt {
+            record: mk_record(
+                "r2",
+                "lab",
+                Some("wss://lab.tail1234.ts.net/v1/connect"),
+                None,
+            ),
+        })
+        .unwrap_err();
+        assert!(err.contains("direct host"), "{err}");
+
+        let err = call(Call::HostBookAdopt {
+            record: mk_record(
+                "r2-case",
+                "Lab",
+                Some("wss://lab-upper.tail1234.ts.net/v1/connect"),
+                None,
+            ),
+        })
+        .unwrap_err();
+        assert!(err.contains("direct host"), "{err}");
+        assert!(err.contains("lab"), "{err}");
+
+        let err = call(Call::HostBookAdopt {
+            record: mk_record(
+                "r2-local",
+                "Local",
+                Some("wss://local-box.tail1234.ts.net/v1/connect"),
+                None,
+            ),
+        })
+        .unwrap_err();
+        assert!(err.contains("reserved"), "{err}");
+
+        // Colliding daemon_id under a different name must be rejected.
+        let err = call(Call::HostBookAdopt {
+            record: mk_record(
+                "r3",
+                "renamed",
+                Some("wss://existing.tail1234.ts.net/v1/connect"),
+                Some("daemon-existing"),
+            ),
+        })
+        .unwrap_err();
+        assert!(err.contains("existing"), "{err}");
+
+        // Valid new tailnet record is adopted and persisted.
+        let res = call(Call::HostBookAdopt {
+            record: mk_record(
+                "r4",
+                "studio",
+                Some("wss://studio.tail1234.ts.net/v1/connect"),
+                Some("daemon-studio"),
+            ),
+        })
+        .unwrap();
+        assert_eq!(res["name"], "studio");
+        assert_eq!(res["adopted"], true);
+        let _ = thurm_config::take_remote_added("studio");
+
+        let cfg = Config::load().unwrap();
+        let studio = cfg.remote("studio").unwrap();
+        assert_eq!(
+            studio.tailnet.as_deref(),
+            Some("wss://studio.tail1234.ts.net/v1/connect")
+        );
+        assert_eq!(studio.daemon_id.as_deref(), Some("daemon-studio"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

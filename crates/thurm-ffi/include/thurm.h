@@ -910,8 +910,15 @@ void thurm_remote_kick(const char *name, bool restart);
  *        "defer_on_offline":bool}                         CleanupOutcome
  *   {"op":"handoff_bundle_build","input":{...}}           HandoffBundleOutput
  *   {"op":"pairing_hosts"}                                [{"name","host","port","user",
- *        "host_keys":["SHA256:..."],"socket"|null,"proxy"?,"error"?}, ...] (enabled hosts; an
- *        entry with "error" can't go in the iOS pairing code)
+ *        "host_keys":["SHA256:..."],"socket"|null,"proxy"?,"error"?,"daemon_id"?,"sync_key"?}, ...]
+ *        (enabled hosts; an entry with "error" can't go in the iOS pairing code)
+ *   {"op":"discover_tailnet","include_non_thurm"?:bool,"include_offline"?:bool,"include_plain"?:bool,"timeout_ms"?:u32}
+ *        [{"name","dns_name","addrs":[...],"online":bool,"status":"ready"|"protocol_mismatch"|"not_thurm"|"offline",
+ *          "url":string|null,"via":"node"|"system"|null,"protocol":u32|null,"build":string|null,
+ *          "daemon_id":string|null,"already_saved":bool,"detail":string|null}, ...]
+ *   {"op":"host_book_get"}                                SignedHostBook JSON (local Mac daemon)
+ *   {"op":"host_book_sync_from_config"}                   SignedHostBook JSON after ReloadConfig
+ *   {"op":"host_book_adopt","record":<SyncedHostRecord>}  {"name","adopted":true,"daemon_id"?}
  *   {"op":"authorize_device","name":"devbox","key":"ecdsa-sha2-nistp256 ... thurm-ios:iPhone"}
  *        {"device":"iPhone"}, or {"error":...,"not_writable":true,"line":"<to add by hand>",
  *        "nixos":"<snippet>"|null}
@@ -1163,6 +1170,21 @@ thurm_client *thurm_tailnet_connect_plain_fd_with_dialer(
     int fd, const char *url, thurm_tailnet_dial_fd_cb dial_fd, void *dial_ctx,
     thurm_tailnet_dial_drop_cb dial_drop, const char *client_name, thurm_event_cb on_event,
     thurm_frame_cb on_frame, void *ctx, char **err);
+
+/* Probe a remote tailnet Thurm daemon over `wss://.../v1/connect` without retaining any
+ * persistent client connection or background threads. Rejects non-`wss://`, non-443 ports,
+ * IP literals, localhost/local hosts, userinfo/query/fragment, and non-`/v1/connect` paths.
+ * `timeout_ms == 0` uses the default (3000 ms; clamped 500..=8000 ms). Blocks while probing;
+ * call off the main thread. Returns heap-allocated JSON
+ * `{"status":"ready"|"protocol_mismatch"|"not_thurm"|"unreachable",...}` (free with
+ * `thurm_string_free()`). */
+char *thurm_tailnet_probe(const char *url, uint32_t timeout_ms);
+
+/* Like `thurm_tailnet_probe`, over an already-dialed embedded-tsnet stream `fd` (`wss://` on
+ * port 443 or `ws://` on explicit port 7297, exact path `/v1/connect`). Takes ownership of `fd`
+ * and always closes it before returning. Blocks while probing; call off the main thread.
+ * Returns heap-allocated JSON freed with `thurm_string_free()`. */
+char *thurm_tailnet_probe_fd(int fd, const char *url, uint32_t timeout_ms);
 
 /* Connect to a host without Thurm: a daemon in the app serves it, whose panes are shells on
  * the host (CreatePane opens one), over mosh or ssh. `target_json`:

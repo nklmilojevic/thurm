@@ -48,6 +48,21 @@ func (p Policy) Validate() error {
 	return nil
 }
 
+// IsOwner reports whether c is the node or host's own owner (never a tagged caller, never on a
+// tagged node/host, and never merely because AllowAll admitted them).
+func (p Policy) IsOwner(c Caller) bool {
+	if len(p.OwnerTags) > 0 || c.Tagged() {
+		return false
+	}
+	if p.OwnerID != 0 {
+		return c.UserID == p.OwnerID
+	}
+	if p.OwnerLogin != "" {
+		return strings.EqualFold(c.LoginName, p.OwnerLogin)
+	}
+	return false
+}
+
 // Check admits or refuses a caller.
 func (p Policy) Check(c Caller) error {
 	if p.AllowAll {
