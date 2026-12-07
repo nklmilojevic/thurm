@@ -547,7 +547,7 @@ local function restore_rescued()
         vim.bo[item.buf].bufhidden = 'hide'
         table.insert(bufs_to_restore, { buf = item.buf, bufhidden = item.bufhidden })
       end
-      if api.nvim_win_is_valid(item.win) then
+      if api.nvim_win_is_valid(item.win) and item.tab and api.nvim_tabpage_is_valid(item.tab) then
         if item.buf and api.nvim_buf_is_valid(item.buf) and api.nvim_win_get_buf(item.win) ~= item.buf then
           pcall(api.nvim_win_set_buf, item.win, item.buf)
           if item.view then
@@ -574,6 +574,10 @@ local function restore_rescued()
         if item.was_cur then focus_win = new_win end
         vim.rpcnotify(chan, 'thurm_reopen_to', item.win, new_win, item.tab)
       else
+        if api.nvim_win_is_valid(item.win) then
+          win_tabs[item.win] = nil
+          pcall(api.nvim_win_close, item.win, true)
+        end
         if item.discard_if_closed and item.buf and api.nvim_buf_is_valid(item.buf) then
           table.insert(discard_candidates, item.buf)
         end
@@ -760,7 +764,7 @@ api.nvim_create_autocmd('TabClosed', {
     -- curtab: close them so only surviving logical tabs' windows remain.
     rescuing_tabs = true
     for _, w in ipairs(api.nvim_list_wins()) do
-      if shown(w) and not rescued_closing[w] then
+      if shown(w) then
         local t = win_tabs[w]
         if t and not api.nvim_tabpage_is_valid(t) then
           win_tabs[w] = nil

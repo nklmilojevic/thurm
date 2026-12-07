@@ -1634,3 +1634,118 @@ fn background_tab_close_does_not_steal_focus_in_active_tab() {
         Some(w1b)
     );
 }
+
+#[test]
+fn tabonly_e37_preserves_dirty_background_tab_and_bang_closes_without_ghost_split() {
+    let Some(mut live) = Live::start() else {
+        eprintln!("no nvim on PATH: skipped");
+        return;
+    };
+    let (first, _) = setup(&mut live);
+    let t1 = nvim::handle(
+        &live
+            .lua("return thurm_nvim.tab_of(...)", vec![first.into()])
+            .unwrap(),
+    )
+    .unwrap();
+    live.call("nvim_command", vec!["set nohidden".into()])
+        .unwrap();
+    live.call(
+        "nvim_buf_set_lines",
+        vec![
+            0.into(),
+            0.into(),
+            (-1).into(),
+            false.into(),
+            Value::Array(vec!["tab1_clean".into()]),
+        ],
+    )
+    .unwrap();
+    live.call("nvim_set_option_value", vec![
+        "modified".into(),
+        false.into(),
+        Value::Map(vec![("buf".into(), 0.into())]),
+    ])
+    .unwrap();
+
+    // Background Tab 2 has a dirty nohidden buffer.
+    live.call("nvim_command", vec!["tabnew".into()]).unwrap();
+    live.settle();
+    let w2 = nvim::handle(&live.note("thurm_win_tab").unwrap()[0]).unwrap();
+    live.lua(
+        "thurm_nvim.adopt(...)",
+        vec![w2.into(), 40.into(), 10.into()],
+    )
+    .unwrap();
+    live.settle();
+    live.call(
+        "nvim_buf_set_lines",
+        vec![
+            0.into(),
+            0.into(),
+            (-1).into(),
+            false.into(),
+            Value::Array(vec!["tab2_dirty".into()]),
+        ],
+    )
+    .unwrap();
+    let b2 = nvim::handle(&live.lua("return vim.api.nvim_get_current_buf()", vec![]).unwrap())
+        .unwrap();
+
+    // Focus Tab 1 (`first`), then run `:tabonly`: must abort cleanly with E37 and preserve both tabs.
+    live.lua("thurm_nvim.focus_win(...)", vec![first.into()])
+        .unwrap();
+    live.settle();
+    let err = live
+        .call("nvim_command", vec!["tabonly".into()])
+        .expect_err("plain :tabonly on dirty nohidden background tab must fail with E37");
+    assert!(err.contains("E37"), "expected E37, got: {err}");
+    live.settle();
+    let mode = live.call("nvim_get_mode", vec![]).unwrap();
+    assert_eq!(mode["blocking"].as_bool(), Some(false));
+    assert_eq!(
+        live.lua("return #vim.api.nvim_list_tabpages()", vec![])
+            .unwrap()
+            .as_i64(),
+        Some(2)
+    );
+    assert_eq!(live.kind(first), Some(WinKind::External));
+    assert_eq!(live.kind(w2), Some(WinKind::External));
+
+    // `:tabonly!` force-closes background Tab 2 cleanly with NO ghost split left in Tab 1.
+    live.call("nvim_command", vec!["tabonly!".into()]).unwrap();
+    live.settle();
+    assert_eq!(
+        live.lua("return #vim.api.nvim_list_tabpages()", vec![])
+            .unwrap()
+            .as_i64(),
+        Some(1)
+    );
+    assert_eq!(live.kind(w2), None);
+    let ext_wins = live
+        .lua(
+            "local out = {}
+             for _, w in ipairs(vim.api.nvim_list_wins()) do
+               if vim.api.nvim_win_get_config(w).external then
+                 local b = vim.api.nvim_win_get_buf(w)
+                 local l = vim.api.nvim_buf_get_lines(b, 0, 1, false)[1] or ''
+                 table.insert(out, {w, l, thurm_nvim.tab_of(w)})
+               end
+             end
+             return out",
+            vec![],
+        )
+        .unwrap();
+    let rows = ext_wins.as_array().unwrap();
+    assert_eq!(rows.len(), 1, "no ghost split may remain in Tab 1: {rows:?}");
+    let row = rows[0].as_array().unwrap();
+    assert_eq!(nvim::handle(&row[0]), Some(first));
+    assert_eq!(row[1].as_str(), Some("tab1_clean"));
+    assert_eq!(nvim::handle(&row[2]), Some(t1));
+    assert_eq!(
+        live.lua("return vim.api.nvim_buf_is_valid(...)", vec![b2.into()])
+            .unwrap()
+            .as_bool(),
+        Some(false)
+    );
+}
