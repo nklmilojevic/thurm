@@ -14,14 +14,19 @@ use thurm_proto::{
     CAP_GIT_DIFF,
     CAP_GIT_DIFF_SCOPES, CAP_HOST_BOOK_SYNC, CAP_MOBILE, CAP_MOBILE_EXT_FORWARDS,
     CAP_MOBILE_EXT_UI, CAP_PANE_TITLES, CAP_PENDING_PROMPT, CAP_PERMISSION_ACTIONS,
-    CAP_PUSH_RULES, CAP_PUSH_START, CAP_REMOTE_EXT_UI, CAP_TAILNET_DISCOVER, CAPABILITIES,
-    DiscoveredPeer, Envelope, Event, GitCommitInfo, GitDiff, GitDiffFile, GitDiffScope,
-    GitFileStatus, GitInfo, HostBookPatch, HostBookWriterInfo, MIN_COMPATIBLE_PROTOCOL,
-    PROTOCOL_VERSION, PaneActivity, PaneInfo, PaneSize, PaneTitles, PeerProbeStatus,
-    PermissionAction, Principal, PrincipalKind, ProcessInfo, ProgramMatch, ProgramRecord,
-    ProgramState, Progress, ProgressState, PushRules, Request, Response, ServerMessage,
-    SignedHostBook, SyncedHostRecord, TailnetDiscoverOptions, TrustedWriter,
-    canonical_host_book_bytes, canonical_host_book_patch_bytes, codec, ext, tailnet,
+    CAP_PRESENCE, CAP_PUSH_RULES, CAP_PUSH_START, CAP_REMOTE_EXT_UI, CAP_SHARE,
+    CAP_TAILNET_DISCOVER, CAPABILITIES, DEFAULT_SHARE_TTL_SECS, DiscoveredPeer, Envelope, Event,
+    GitCommitInfo, GitDiff, GitDiffFile, GitDiffScope, GitFileStatus, GitInfo, HostBookPatch,
+    HostBookWriterInfo, IngressPreamble, MAX_ACTIVE_SHARES, MAX_CONTROL_REASON_BYTES,
+    MAX_PEERS_PER_SHARE, MAX_PRESENCE_PER_PANE, MAX_SHARE_LABEL_BYTES, MAX_SHARE_TTL_SECS,
+    MIN_COMPATIBLE_PROTOCOL, MIN_SHARE_TTL_SECS, PROTOCOL_VERSION, PaneActivity, PaneInfo,
+    PaneSize, PaneTitles, PeerPresence, PeerProbeStatus, PermissionAction, Principal,
+    PrincipalKind, ProcessInfo, ProgramMatch, ProgramRecord, ProgramState, Progress,
+    ProgressState, PushRules, Request, Response, SHARE_ID_LEN, SHARE_SECRET_LEN, ServerMessage,
+    ShareControlRequest, ShareInfo, ShareMode, ShareScope, ShareSessionState, SignedHostBook,
+    SyncedHostRecord, TailnetDiscoverOptions, TrustedWriter, canonical_host_book_bytes,
+    canonical_host_book_patch_bytes, codec, ct_eq_32, ext, tailnet, validate_control_reason,
+    validate_share_id, validate_share_label, validate_share_secret, validate_share_ttl,
 };
 
 fn assert_keys(value: &Value, expected: &[&str], context: &str) {
@@ -2406,4 +2411,348 @@ fn replay_export_wire_and_capability_contract() {
         49
     );
     assert_eq!(codec::encode(&resp).unwrap()[4], 50);
+}
+
+#[test]
+fn share_presence_and_ingress_preamble_wire_contracts_and_frozen_indices() {
+    assert_eq!(PROTOCOL_VERSION, 18);
+    assert_eq!(MIN_COMPATIBLE_PROTOCOL, 18);
+    assert_eq!(CAP_SHARE, "share");
+    assert_eq!(CAP_PRESENCE, "presence");
+    assert!(CAPABILITIES.contains(&CAP_SHARE));
+    assert!(CAPABILITIES.contains(&CAP_PRESENCE));
+
+    assert_eq!(MIN_SHARE_TTL_SECS, 10);
+    assert_eq!(DEFAULT_SHARE_TTL_SECS, 1800);
+    assert_eq!(MAX_SHARE_TTL_SECS, 86_400);
+    assert_eq!(MAX_ACTIVE_SHARES, 64);
+    assert_eq!(MAX_PEERS_PER_SHARE, 16);
+    assert_eq!(MAX_PRESENCE_PER_PANE, 32);
+    assert_eq!(MAX_SHARE_LABEL_BYTES, 128);
+    assert_eq!(MAX_CONTROL_REASON_BYTES, 160);
+    assert_eq!(SHARE_ID_LEN, 22);
+    assert_eq!(SHARE_SECRET_LEN, 43);
+
+    let share_id = "AbCdEf0123456789_-abcd".to_owned();
+    let secret = "0123456789abcdefghijklmnopqrstuvwxyz_-ABCDE".to_owned();
+    assert!(validate_share_id(&share_id).is_ok());
+    assert!(validate_share_secret(&secret).is_ok());
+    assert_eq!(validate_share_ttl(1800).unwrap(), 1800);
+    assert_eq!(validate_share_label("  Pair  ").unwrap(), "Pair");
+    assert_eq!(
+        validate_control_reason("  let me\nrun tests ").unwrap(),
+        "let me run tests"
+    );
+    assert!(ct_eq_32(&[7u8; 32], &[7u8; 32]));
+    assert!(!ct_eq_32(&[7u8; 32], &[8u8; 32]));
+
+    // Principal postcard stability + IngressPreamble share_id / is_owner fail-closed semantics.
+    let principal = Principal {
+        kind: PrincipalKind::Tailscale,
+        display: "guest@example.ts.net".into(),
+        uid: None,
+        user_id: Some(77),
+        login_name: Some("guest@example.ts.net".into()),
+        node: Some("guestbook".into()),
+        tags: vec![],
+        remote_addr: Some("100.64.0.99:4321".into()),
+        via: Some("node".into()),
+    };
+    let whoami = Response::Whoami(principal.clone());
+    let whoami_back = postcard_roundtrip(&whoami);
+    assert_eq!(
+        serde_json::to_value(&whoami_back).unwrap(),
+        serde_json::to_value(&whoami).unwrap()
+    );
+
+    let preamble = IngressPreamble {
+        principal: principal.clone(),
+        share_id: Some(share_id.clone()),
+    };
+    let mut wire = Vec::new();
+    tailnet::write_ingress_with_share(&mut wire, &preamble).unwrap();
+    let magic = u32::from_le_bytes(wire[..4].try_into().unwrap());
+    assert_eq!(magic, tailnet::INGRESS_MAGIC);
+    let (decoded_preamble, decoded_owner) =
+        tailnet::read_ingress_with_share(&mut &wire[4..]).unwrap();
+    assert_eq!(decoded_preamble, preamble);
+    assert!(!decoded_owner);
+    assert_eq!(
+        tailnet::read_ingress(&mut &wire[4..]).unwrap(),
+        principal
+    );
+
+    // Even when a gateway JSON preamble carries is_owner: true alongside share_id, is_owner fails closed.
+    let owner_plus_share = format!(
+        r#"{{"kind":"peer","uid":0,"display":"owner","is_owner":true,"share_id":"{share_id}","via":"node"}}"#
+    );
+    let mut frame = (owner_plus_share.len() as u32).to_le_bytes().to_vec();
+    frame.extend_from_slice(owner_plus_share.as_bytes());
+    let (spoof_preamble, spoof_owner) =
+        tailnet::read_ingress_with_share(&mut &frame[..]).unwrap();
+    assert!(!spoof_owner);
+    assert_eq!(spoof_preamble.principal.kind, PrincipalKind::Tailscale);
+    assert_eq!(spoof_preamble.principal.uid, None);
+    assert_eq!(spoof_preamble.share_id.as_deref(), Some(share_id.as_str()));
+
+    // Frozen boundary indices before Share / Presence variants.
+    assert_eq!(codec::encode(&Request::ExportReplay { pane: 1 }).unwrap()[4], 125);
+    assert_eq!(
+        codec::encode(&Response::ReplayCast(thurm_proto::ReplayCast {
+            pane: 1,
+            cast: String::new(),
+            truncated: false,
+        }))
+        .unwrap()[4],
+        50
+    );
+    assert_eq!(
+        codec::encode(&Event::NvimOpen {
+            pane: 1,
+            path: "a".into(),
+            line: None,
+            dir: thurm_proto::SplitDir::Right,
+            cwd: None,
+        })
+        .unwrap()[4],
+        35
+    );
+
+    // ShareScope / ShareMode JSON shapes.
+    assert_eq!(
+        serde_json::to_value(ShareScope::Pane(7)).unwrap(),
+        serde_json::json!({ "pane": 7 })
+    );
+    assert_eq!(
+        serde_json::to_value(ShareScope::Workspace(3)).unwrap(),
+        serde_json::json!({ "workspace": 3 })
+    );
+    assert_eq!(
+        serde_json::to_value(ShareMode::ReadOnly).unwrap(),
+        serde_json::json!("read_only")
+    );
+    assert_eq!(
+        serde_json::to_value(ShareMode::Interactive).unwrap(),
+        serde_json::json!("interactive")
+    );
+
+    let ctrl_req = ShareControlRequest {
+        request_id: 42,
+        share_id: share_id.clone(),
+        peer_id: 9,
+        peer_display: "guest@example.ts.net".into(),
+        peer_node: Some("guestbook".into()),
+        reason: Some("run cargo test".into()),
+        scope: ShareScope::Workspace(3),
+        requested_at_ms: 1_700_000_000_000,
+    };
+    assert_keys(
+        &serde_json::to_value(&ctrl_req).unwrap(),
+        &[
+            "request_id",
+            "share_id",
+            "peer_id",
+            "peer_display",
+            "peer_node",
+            "reason",
+            "scope",
+            "requested_at_ms",
+        ],
+        "ShareControlRequest",
+    );
+
+    let share_info = ShareInfo {
+        id: share_id.clone(),
+        scope: ShareScope::Pane(7),
+        mode: ShareMode::ReadOnly,
+        label: Some("pair".into()),
+        created_at_ms: 1_700_000_000_000,
+        expires_at_ms: 1_700_001_800_000,
+        peer_count: 1,
+        pending_control_requests: vec![ctrl_req.clone()],
+    };
+    assert_keys(
+        &serde_json::to_value(&share_info).unwrap(),
+        &[
+            "id",
+            "scope",
+            "mode",
+            "label",
+            "created_at_ms",
+            "expires_at_ms",
+            "peer_count",
+            "pending_control_requests",
+        ],
+        "ShareInfo",
+    );
+
+    let session_state = ShareSessionState {
+        is_share: true,
+        share_id: Some(share_id.clone()),
+        peer_id: 9,
+        scope: Some(ShareScope::Pane(7)),
+        interactive: false,
+        can_edit_layout: false,
+        expires_at_ms: Some(1_700_001_800_000),
+        control_requested: true,
+    };
+    assert_keys(
+        &serde_json::to_value(&session_state).unwrap(),
+        &[
+            "is_share",
+            "share_id",
+            "peer_id",
+            "scope",
+            "interactive",
+            "can_edit_layout",
+            "expires_at_ms",
+            "control_requested",
+        ],
+        "ShareSessionState",
+    );
+
+    let peer_presence = PeerPresence {
+        peer_id: 9,
+        label: "guest@example.ts.net".into(),
+        color_index: 2,
+        interactive: false,
+        is_share: true,
+        col: Some(12),
+        row: Some(4),
+    };
+    assert_keys(
+        &serde_json::to_value(&peer_presence).unwrap(),
+        &[
+            "peer_id",
+            "label",
+            "color_index",
+            "interactive",
+            "is_share",
+            "col",
+            "row",
+        ],
+        "PeerPresence",
+    );
+
+    // Request indices 126..=133.
+    for (req, expected_idx) in [
+        (
+            Request::CreateShare {
+                scope: ShareScope::Pane(7),
+                mode: ShareMode::ReadOnly,
+                ttl_secs: DEFAULT_SHARE_TTL_SECS,
+                label: Some("pair".into()),
+            },
+            126u8,
+        ),
+        (Request::ListShares, 127u8),
+        (
+            Request::RevokeShare {
+                share_id: Some(share_id.clone()),
+            },
+            128u8,
+        ),
+        (
+            Request::AuthenticateShare {
+                share_id: share_id.clone(),
+                secret: secret.clone(),
+            },
+            129u8,
+        ),
+        (
+            Request::RequestShareControl {
+                reason: Some("run tests".into()),
+            },
+            130u8,
+        ),
+        (
+            Request::AnswerShareControl {
+                request_id: 42,
+                allow: true,
+            },
+            131u8,
+        ),
+        (Request::ShareStatus, 132u8),
+        (
+            Request::UpdatePresence {
+                pane: 7,
+                col: Some(12),
+                row: Some(4),
+            },
+            133u8,
+        ),
+    ] {
+        assert_eq!(codec::encode(&req).unwrap()[4], expected_idx);
+        let back = postcard_roundtrip(&Envelope {
+            id: 55,
+            request: req.clone(),
+        });
+        assert_eq!(
+            serde_json::to_value(&back.request).unwrap(),
+            serde_json::to_value(&req).unwrap()
+        );
+    }
+
+    // Response indices 51..=53.
+    for (resp, expected_idx) in [
+        (
+            Response::ShareCreated {
+                share: share_info.clone(),
+                secret,
+            },
+            51u8,
+        ),
+        (Response::Shares(vec![share_info]), 52u8),
+        (Response::ShareSession(session_state), 53u8),
+    ] {
+        assert_eq!(codec::encode(&resp).unwrap()[4], expected_idx);
+        let back = postcard_roundtrip(&ServerMessage::Response {
+            id: 55,
+            result: Ok(resp.clone()),
+        });
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&ServerMessage::Response {
+                id: 55,
+                result: Ok(resp),
+            })
+            .unwrap()
+        );
+    }
+
+    // Event indices 36..=39.
+    for (ev, expected_idx) in [
+        (Event::ShareControlRequested(ctrl_req), 36u8),
+        (
+            Event::ShareControlUpdated {
+                share_id: share_id.clone(),
+                peer_id: 9,
+                interactive: true,
+                approved_by_host: true,
+            },
+            37u8,
+        ),
+        (
+            Event::ShareRevoked {
+                share_id,
+                reason: "revoked by host".into(),
+            },
+            38u8,
+        ),
+        (
+            Event::PanePresence {
+                pane: 7,
+                peers: vec![peer_presence],
+            },
+            39u8,
+        ),
+    ] {
+        assert_eq!(codec::encode(&ev).unwrap()[4], expected_idx);
+        let msg = ServerMessage::Event(ev);
+        let back = postcard_roundtrip(&msg);
+        assert_eq!(
+            serde_json::to_value(&back).unwrap(),
+            serde_json::to_value(&msg).unwrap()
+        );
+    }
 }

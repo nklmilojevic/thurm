@@ -11,6 +11,7 @@ pub mod codec;
 pub mod ext;
 pub mod host_book;
 pub mod layout;
+pub mod share;
 pub mod stream;
 pub mod tailnet;
 pub mod template;
@@ -31,7 +32,14 @@ pub use layout::{
     FloatingBrowser, FloatingPane, Layout, LayoutNode, SplitDir, TabLayout, WallOrigin,
     WindowLayout,
 };
-pub use tailnet::{Principal, PrincipalKind, TailscaleStatus};
+pub use share::{
+    DEFAULT_SHARE_TTL_SECS, MAX_ACTIVE_SHARES, MAX_CONTROL_REASON_BYTES, MAX_PEERS_PER_SHARE,
+    MAX_PRESENCE_PER_PANE, MAX_SHARE_LABEL_BYTES, MAX_SHARE_TTL_SECS, MIN_SHARE_TTL_SECS,
+    PeerPresence, SHARE_ID_LEN, SHARE_SECRET_LEN, ShareControlRequest, ShareInfo, ShareMode,
+    ShareScope, ShareSessionState, ct_eq_32, validate_control_reason, validate_share_id,
+    validate_share_label, validate_share_secret, validate_share_ttl,
+};
+pub use tailnet::{IngressPreamble, Principal, PrincipalKind, TailscaleStatus};
 pub use todo::{
     TODO_MAX_GROUPS, TODO_MAX_ITEMS, TODO_MAX_LISTS, TODO_MAX_NAME_BYTES, TODO_MAX_TEXT_BYTES,
     TODO_MAX_TITLE_BYTES, TodoGroup, TodoItem, TodoList, TodoListKey, TodoOp, TodoStatus,
@@ -131,6 +139,8 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_NVIM_LAYOUT,
     CAP_NVIM_OPEN,
     CAP_REPLAY,
+    CAP_SHARE,
+    CAP_PRESENCE,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -323,6 +333,17 @@ pub const CAP_HOST_BOOK_SYNC: &str = "host-book-sync";
 /// The daemon records bounded, secret-redacted per-pane terminal replays and answers
 /// [`Request::ExportReplay`] with [`Response::ReplayCast`].
 pub const CAP_REPLAY: &str = "replay";
+
+/// The daemon supports scoped ephemeral pane/workspace sharing: [`Request::CreateShare`],
+/// [`Request::ListShares`], [`Request::RevokeShare`], [`Request::AuthenticateShare`],
+/// [`Request::RequestShareControl`], [`Request::AnswerShareControl`], [`Request::ShareStatus`],
+/// [`Response::ShareCreated`], [`Response::Shares`], [`Response::ShareSession`],
+/// [`Event::ShareControlRequested`], [`Event::ShareControlUpdated`], and [`Event::ShareRevoked`].
+pub const CAP_SHARE: &str = "share";
+
+/// The daemon tracks and broadcasts per-pane peer presence cursors via
+/// [`Request::UpdatePresence`] and [`Event::PanePresence`].
+pub const CAP_PRESENCE: &str = "presence";
 
 /// The UI carries out [`UiCommand::Open`], [`UiCommand::Zoom`], [`UiCommand::MovePane`] and
 /// [`UiCommand::SwapPanes`]; the daemon refuses them with [`UI_TOO_OLD`] when no open UI does.
@@ -1430,6 +1451,54 @@ pub enum Request {
     ExportReplay {
         pane: PaneId,
     },
+    /// Create a scoped ephemeral share token (local peer only).
+    /// Answers [`Response::ShareCreated`]. Requires [`CAP_SHARE`].
+    CreateShare {
+        scope: ShareScope,
+        mode: ShareMode,
+        ttl_secs: u32,
+        #[serde(default)]
+        label: Option<String>,
+    },
+    /// List active shares and their pending control requests (local peer only).
+    /// Answers [`Response::Shares`]. Requires [`CAP_SHARE`].
+    ListShares,
+    /// Revoke one active share by `share_id`, or all active shares when `None` (local peer only).
+    /// Answers [`Response::Ok`]. Requires [`CAP_SHARE`].
+    RevokeShare {
+        #[serde(default)]
+        share_id: Option<String>,
+    },
+    /// Authenticate a share connection using its `share_id` and raw `secret`.
+    /// Answers [`Response::ShareSession`]. Requires [`CAP_SHARE`].
+    AuthenticateShare {
+        share_id: String,
+        secret: String,
+    },
+    /// Request a per-connection keyboard control upgrade on a read-only share.
+    /// Answers [`Response::ShareSession`]. Requires [`CAP_SHARE`].
+    RequestShareControl {
+        #[serde(default)]
+        reason: Option<String>,
+    },
+    /// Approve or deny a pending guest keyboard-control request (local peer only).
+    /// Answers [`Response::Ok`]. Requires [`CAP_SHARE`].
+    AnswerShareControl {
+        request_id: u64,
+        allow: bool,
+    },
+    /// Query this connection's share session state.
+    /// Answers [`Response::ShareSession`]. Requires [`CAP_SHARE`].
+    ShareStatus,
+    /// Report this client's active cursor position in `pane` (`col`/`row` `None` clears cursor).
+    /// Answers [`Response::Ok`]. Requires [`CAP_PRESENCE`].
+    UpdatePresence {
+        pane: PaneId,
+        #[serde(default)]
+        col: Option<u16>,
+        #[serde(default)]
+        row: Option<u16>,
+    },
 }
 
 /// Extended action for [`Request::AnswerPermissionWith`].
@@ -1737,6 +1806,16 @@ pub enum Response {
     HostBookWriters(Vec<HostBookWriterInfo>),
     /// Redacted asciicast v2 (`.cast`) recording returned by [`Request::ExportReplay`].
     ReplayCast(ReplayCast),
+    /// Newly created share metadata and one-time raw `secret` ([`Request::CreateShare`]).
+    ShareCreated {
+        share: ShareInfo,
+        secret: String,
+    },
+    /// Active shares on this daemon ([`Request::ListShares`]).
+    Shares(Vec<ShareInfo>),
+    /// Current connection's share session state ([`Request::AuthenticateShare`],
+    /// [`Request::RequestShareControl`], [`Request::ShareStatus`]).
+    ShareSession(ShareSessionState),
 }
 
 /// Redacted asciicast v2 (`.cast`) session recording returned by [`Request::ExportReplay`]
@@ -2150,6 +2229,25 @@ pub enum Event {
         line: Option<u32>,
         dir: SplitDir,
         cwd: Option<String>,
+    },
+    /// A guest peer on a read-only share requested keyboard control (local peers only).
+    ShareControlRequested(ShareControlRequest),
+    /// A share peer's keyboard control state was updated.
+    ShareControlUpdated {
+        share_id: String,
+        peer_id: u64,
+        interactive: bool,
+        approved_by_host: bool,
+    },
+    /// An active share was revoked or expired.
+    ShareRevoked {
+        share_id: String,
+        reason: String,
+    },
+    /// Updated live peer presence list for `pane` ([`CAP_PRESENCE`]).
+    PanePresence {
+        pane: PaneId,
+        peers: Vec<PeerPresence>,
     },
 }
 
@@ -5329,5 +5427,196 @@ mod tests {
             to_json(&serde_json::from_str::<Response>(&resp_json).unwrap()),
             resp_json
         );
+    }
+
+    #[test]
+    fn share_and_presence_postcard_indices_and_wire_compat() {
+        assert_eq!(PROTOCOL_VERSION, 18);
+        assert_eq!(MIN_COMPATIBLE_PROTOCOL, 18);
+        assert_eq!(CAP_SHARE, "share");
+        assert_eq!(CAP_PRESENCE, "presence");
+        assert!(CAPABILITIES.contains(&CAP_SHARE));
+        assert!(CAPABILITIES.contains(&CAP_PRESENCE));
+
+        // Existing boundary indices stay frozen.
+        assert_eq!(
+            postcard::to_allocvec(&Request::ExportReplay { pane: 1 }).unwrap()[0],
+            125
+        );
+        assert_eq!(
+            postcard::to_allocvec(&Response::ReplayCast(ReplayCast {
+                pane: 1,
+                cast: String::new(),
+                truncated: false,
+            }))
+            .unwrap()[0],
+            50
+        );
+        assert_eq!(
+            postcard::to_allocvec(&Event::NvimOpen {
+                pane: 1,
+                path: "a".into(),
+                line: None,
+                dir: SplitDir::Right,
+                cwd: None,
+            })
+            .unwrap()[0],
+            35
+        );
+
+        let share_id = "AbCdEf0123456789_-abcd".to_owned();
+        let secret = "0123456789abcdefghijklmnopqrstuvwxyz_-ABCDE".to_owned();
+
+        // Request indices 126..=133.
+        let reqs = [
+            (
+                126u8,
+                Request::CreateShare {
+                    scope: ShareScope::Pane(7),
+                    mode: ShareMode::ReadOnly,
+                    ttl_secs: DEFAULT_SHARE_TTL_SECS,
+                    label: Some("pair".into()),
+                },
+            ),
+            (127u8, Request::ListShares),
+            (
+                128u8,
+                Request::RevokeShare {
+                    share_id: Some(share_id.clone()),
+                },
+            ),
+            (
+                129u8,
+                Request::AuthenticateShare {
+                    share_id: share_id.clone(),
+                    secret: secret.clone(),
+                },
+            ),
+            (
+                130u8,
+                Request::RequestShareControl {
+                    reason: Some("run cargo test".into()),
+                },
+            ),
+            (
+                131u8,
+                Request::AnswerShareControl {
+                    request_id: 42,
+                    allow: true,
+                },
+            ),
+            (132u8, Request::ShareStatus),
+            (
+                133u8,
+                Request::UpdatePresence {
+                    pane: 7,
+                    col: Some(12),
+                    row: Some(4),
+                },
+            ),
+        ];
+        for (idx, req) in reqs {
+            let env_bytes = postcard::to_allocvec(&Envelope {
+                id: 10,
+                request: req.clone(),
+            })
+            .unwrap();
+            assert_eq!(env_bytes[1], idx);
+            let back: Envelope = postcard::from_bytes(&env_bytes).unwrap();
+            assert_eq!(to_json(&back.request), to_json(&req));
+            let json = serde_json::to_string(&req).unwrap();
+            let parsed: Request = serde_json::from_str(&json).unwrap();
+            assert_eq!(to_json(&parsed), json);
+        }
+
+        let ctrl_req = ShareControlRequest {
+            request_id: 42,
+            share_id: share_id.clone(),
+            peer_id: 9,
+            peer_display: "guest@example.com".into(),
+            peer_node: Some("laptop".into()),
+            reason: Some("run cargo test".into()),
+            scope: ShareScope::Workspace(3),
+            requested_at_ms: 1_700_000_000_000,
+        };
+        let info = ShareInfo {
+            id: share_id.clone(),
+            scope: ShareScope::Pane(7),
+            mode: ShareMode::ReadOnly,
+            label: Some("pair".into()),
+            created_at_ms: 1_700_000_000_000,
+            expires_at_ms: 1_700_001_800_000,
+            peer_count: 1,
+            pending_control_requests: vec![ctrl_req.clone()],
+        };
+        let session = ShareSessionState {
+            is_share: true,
+            share_id: Some(share_id.clone()),
+            peer_id: 9,
+            scope: Some(ShareScope::Pane(7)),
+            interactive: false,
+            can_edit_layout: false,
+            expires_at_ms: Some(1_700_001_800_000),
+            control_requested: true,
+        };
+
+        // Response indices 51..=53.
+        for (idx, resp) in [
+            (
+                51u8,
+                Response::ShareCreated {
+                    share: info.clone(),
+                    secret,
+                },
+            ),
+            (52u8, Response::Shares(vec![info])),
+            (53u8, Response::ShareSession(session)),
+        ] {
+            let bytes = postcard::to_allocvec(&resp).unwrap();
+            assert_eq!(bytes[0], idx);
+            let back: Response = postcard::from_bytes(&bytes).unwrap();
+            assert_eq!(to_json(&back), to_json(&resp));
+        }
+
+        // Event indices 36..=39.
+        for (idx, ev) in [
+            (36u8, Event::ShareControlRequested(ctrl_req)),
+            (
+                37u8,
+                Event::ShareControlUpdated {
+                    share_id: share_id.clone(),
+                    peer_id: 9,
+                    interactive: true,
+                    approved_by_host: true,
+                },
+            ),
+            (
+                38u8,
+                Event::ShareRevoked {
+                    share_id,
+                    reason: "revoked by host".into(),
+                },
+            ),
+            (
+                39u8,
+                Event::PanePresence {
+                    pane: 7,
+                    peers: vec![PeerPresence {
+                        peer_id: 9,
+                        label: "guest@example.com".into(),
+                        color_index: 2,
+                        interactive: false,
+                        is_share: true,
+                        col: Some(12),
+                        row: Some(4),
+                    }],
+                },
+            ),
+        ] {
+            let bytes = postcard::to_allocvec(&ev).unwrap();
+            assert_eq!(bytes[0], idx);
+            let back: Event = postcard::from_bytes(&bytes).unwrap();
+            assert_eq!(to_json(&back), to_json(&ev));
+        }
     }
 }
