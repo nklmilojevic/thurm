@@ -128,8 +128,12 @@ final class CompareArenaModel: ObservableObject {
 
     @Published private(set) var candidates: [TaskRecord] = []
     @Published private(set) var diffsByTaskID: [String: TaskDiffResult] = [:]
+    @Published private(set) var diffRevision: UInt64 = 0
     @Published private(set) var loadingTaskIDs: Set<String> = []
     @Published private(set) var errorsByTaskID: [String: String] = [:]
+
+    private(set) var unifiedFiles: [ArenaUnifiedFileEntry] = []
+    private(set) var multiCandidateFileCount: Int = 0
 
     @Published var selectedFilePath: String?
     @Published var fileFilter: String = ""
@@ -178,28 +182,6 @@ final class CompareArenaModel: ObservableObject {
         }
     }
 
-    var unifiedFiles: [ArenaUnifiedFileEntry] {
-        var byPath: [String: [String: GitDiffFile]] = [:]
-        for task in candidates {
-            guard let files = diffsByTaskID[task.id]?.gitDiff.files else { continue }
-            for file in files {
-                byPath[file.path, default: [:]][task.id] = file
-            }
-        }
-        return byPath.map { path, deltas in
-            ArenaUnifiedFileEntry(path: path, candidateDeltas: deltas)
-        }
-        .sorted { lhs, rhs in
-            if lhs.isMultiCandidate != rhs.isMultiCandidate {
-                return lhs.isMultiCandidate && !rhs.isMultiCandidate
-            }
-            if lhs.candidateCount != rhs.candidateCount {
-                return lhs.candidateCount > rhs.candidateCount
-            }
-            return lhs.path.localizedStandardCompare(rhs.path) == .orderedAscending
-        }
-    }
-
     var filteredUnifiedFiles: [ArenaUnifiedFileEntry] {
         let query = fileFilter.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return unifiedFiles.filter { entry in
@@ -213,8 +195,29 @@ final class CompareArenaModel: ObservableObject {
         }
     }
 
-    var multiCandidateFileCount: Int {
-        unifiedFiles.filter(\.isMultiCandidate).count
+    private func rebuildUnifiedFiles() {
+        var byPath: [String: [String: GitDiffFile]] = [:]
+        for task in candidates {
+            guard let files = diffsByTaskID[task.id]?.gitDiff.files else { continue }
+            for file in files {
+                byPath[file.path, default: [:]][task.id] = file
+            }
+        }
+        let built = byPath.map { path, deltas in
+            ArenaUnifiedFileEntry(path: path, candidateDeltas: deltas)
+        }
+        .sorted { lhs, rhs in
+            if lhs.isMultiCandidate != rhs.isMultiCandidate {
+                return lhs.isMultiCandidate && !rhs.isMultiCandidate
+            }
+            if lhs.candidateCount != rhs.candidateCount {
+                return lhs.candidateCount > rhs.candidateCount
+            }
+            return lhs.path.localizedStandardCompare(rhs.path) == .orderedAscending
+        }
+        unifiedFiles = built
+        multiCandidateFileCount = built.filter(\.isMultiCandidate).count
+        diffRevision &+= 1
     }
 
     var canMergeWinner: Bool {
@@ -244,6 +247,7 @@ final class CompareArenaModel: ObservableObject {
         diffsByTaskID = diffsByTaskID.filter { currentIDs.contains($0.key) }
         errorsByTaskID = errorsByTaskID.filter { currentIDs.contains($0.key) }
         loadingTaskIDs = currentIDs
+        rebuildUnifiedFiles()
 
         await withTaskGroup(of: (String, Result<TaskDiffResult, Error>).self) { groupTask in
             for task in candidates {
@@ -266,6 +270,7 @@ final class CompareArenaModel: ObservableObject {
                 case .success(let diff):
                     diffsByTaskID[taskID] = diff
                     errorsByTaskID.removeValue(forKey: taskID)
+                    rebuildUnifiedFiles()
                 case .failure(let error):
                     errorsByTaskID[taskID] = error.localizedDescription
                 }
@@ -287,6 +292,7 @@ final class CompareArenaModel: ObservableObject {
         if selectedWinnerTaskID == nil {
             selectedWinnerTaskID = diff.task.id
         }
+        rebuildUnifiedFiles()
         ensureSelectedFile()
     }
 
@@ -369,6 +375,7 @@ final class CompareArenaModel: ObservableObject {
             if let currentWinner = selectedWinnerTaskID, !candidates.contains(where: { $0.id == currentWinner }) {
                 selectedWinnerTaskID = candidates.first?.id
             }
+            rebuildUnifiedFiles()
             ensureSelectedFile()
         }
 
@@ -393,12 +400,16 @@ struct CompareArenaView: View {
     let onClose: () -> Void
 
     @Environment(\.settingsTheme) private var theme
+    @State private var scrollSyncCoordinator = DiffScrollSyncCoordinator()
+    @State private var themeRevision: UInt64 = 0
 
     private var chrome: ChromePalette {
-        SessionManager.shared.config.chrome
+        _ = themeRevision
+        return SessionManager.shared.config.chrome
     }
 
     private var chromeColors: ChromeColors {
+        _ = themeRevision
         let t = SessionManager.shared.config.theme
         return ChromeColors(
             background: t.background,
@@ -408,6 +419,11 @@ struct CompareArenaView: View {
             isDark: t.isDark,
             p3: SessionManager.shared.config.displayP3
         )
+    }
+
+    private var fontSize: CGFloat {
+        _ = themeRevision
+        return SessionManager.shared.effectiveFontSize
     }
 
     var body: some View {
@@ -434,6 +450,15 @@ struct CompareArenaView: View {
         .frame(minWidth: 840, idealWidth: 1080, minHeight: 540, idealHeight: 740)
         .background(theme.windowBackground)
         .foregroundStyle(theme.primaryText)
+        .onReceive(TodoStore.shared.$themeRevision.dropFirst().removeDuplicates()) { _ in
+            themeRevision &+= 1
+        }
+        .onReceive(AgentStreamStore.shared.$themeRevision.dropFirst().removeDuplicates()) { _ in
+            themeRevision &+= 1
+        }
+        .onChange(of: model.selectedFilePath) { _, _ in
+            scrollSyncCoordinator.resetVerticalOffset()
+        }
         .task {
             await model.reloadAll()
         }
@@ -606,16 +631,13 @@ struct CompareArenaView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let selectedPath {
-                // Single vertical ScrollView ensures synchronized vertical scrolling across all 2-3 columns.
-                ScrollView(.vertical) {
-                    HStack(alignment: .top, spacing: 1) {
-                        ForEach(summaries) { summary in
-                            candidateDiffColumn(summary: summary, filePath: selectedPath)
-                                .frame(maxWidth: .infinity, alignment: .topLeading)
-                        }
+                HStack(alignment: .top, spacing: 1) {
+                    ForEach(summaries) { summary in
+                        candidateDiffColumn(summary: summary, filePath: selectedPath)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                     }
-                    .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .background(Color(nsColor: chrome.canvas))
             } else {
                 VStack(spacing: 8) {
@@ -765,20 +787,24 @@ struct CompareArenaView: View {
                         .font(.system(size: 12))
                         .foregroundStyle(theme.secondaryText)
                         .padding(16)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 } else if file.patch.isEmpty {
                     Text("\(file.status.label) (no textual diff hunks)")
                         .font(.system(size: 12))
                         .foregroundStyle(theme.secondaryText)
                         .padding(16)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 } else {
-                    ArenaSynchronizedDiffBody(
-                        lines: DiffLine.parse(file.patch),
-                        filePath: file.path,
+                    ArenaCandidateDiffColumnBody(
+                        taskID: summary.id,
+                        file: file,
+                        diffRevision: model.diffRevision,
                         chrome: chrome,
-                        chromeColors: chromeColors
+                        chromeColors: chromeColors,
+                        fontSize: fontSize,
+                        scrollSyncCoordinator: scrollSyncCoordinator
                     )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 }
             }
             .background(Color(nsColor: chrome.canvas))
@@ -790,7 +816,7 @@ struct CompareArenaView: View {
                     .padding(16)
                 Spacer(minLength: 0)
             }
-            .frame(maxWidth: .infinity, minHeight: 160, alignment: .topLeading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(Color(nsColor: chrome.canvas).opacity(0.65))
         }
     }
@@ -919,165 +945,67 @@ struct CompareArenaView: View {
     }
 }
 
-// MARK: - Syntax-Highlighted Diff Column Body (Synchronized Vertically by Parent ScrollView)
+// MARK: - Virtualized Synchronized Diff Column Body
 
-private struct ArenaSynchronizedDiffBody: View {
-    let lines: [DiffLine]
-    let filePath: String
+private struct ArenaCandidateDiffColumnBody: View {
+    let taskID: String
+    let file: GitDiffFile
+    let diffRevision: UInt64
     let chrome: ChromePalette
     let chromeColors: ChromeColors
+    let fontSize: CGFloat
+    let scrollSyncCoordinator: DiffScrollSyncCoordinator
 
-    private let totalCodeBytes: Int
-    private let contentHash: Int
-    private let hasLineNumbers: Bool
-    private let gutterDigits: Int
-
-    @State private var asyncTokens: KeyedHighlightState<[Int: [SyntaxHighlighter.Token]]>? = nil
-
-    init(lines: [DiffLine], filePath: String, chrome: ChromePalette, chromeColors: ChromeColors) {
-        self.lines = lines
-        self.filePath = filePath
-        self.chrome = chrome
-        self.chromeColors = chromeColors
-
-        var bytes = 0
-        var maxLineNum = 0
-        var anyLineNum = false
-        var hasher = Hasher()
-        for line in lines {
-            bytes += line.text.utf8.count
-            hasher.combine(line.id)
-            hasher.combine(line.text)
-            if let o = line.oldLine {
-                anyLineNum = true
-                maxLineNum = max(maxLineNum, o)
-            }
-            if let n = line.newLine {
-                anyLineNum = true
-                maxLineNum = max(maxLineNum, n)
-            }
-        }
-        self.totalCodeBytes = bytes
-        self.contentHash = hasher.finalize()
-        self.hasLineNumbers = anyLineNum
-        self.gutterDigits = max(2, String(maxLineNum).count)
-    }
-
-    private var language: SyntaxHighlighter.Language {
-        SyntaxHighlighter.Language.detect(forPath: filePath)
-    }
-
-    private var isLargeBlock: Bool {
-        totalCodeBytes > SyntaxHighlighter.asyncHighlightThresholdBytes
-    }
+    @State private var loadedDoc: KeyedHighlightState<ParsedDiffDocument>? = nil
 
     private var taskKey: String {
-        MacUnifiedDiffView.makeTaskKey(
-            language: language,
-            lineCount: lines.count,
-            totalCodeBytes: totalCodeBytes,
-            contentHash: contentHash
-        )
+        "\(diffRevision)|\(taskID)|\(file.path)|\(file.patch.utf8.count)"
+    }
+
+    private var resolvedDocument: ParsedDiffDocument? {
+        if file.patch.utf8.count <= DiffLineCache.asyncParseThresholdBytes {
+            return DiffLineCache.shared.document(for: file.patch)
+        }
+        return loadedDoc?.value(for: taskKey) ?? DiffLineCache.shared.cachedDocument(for: file.patch)
     }
 
     var body: some View {
-        let lang = language
-        let palette = SyntaxHighlighter.Palette(chrome: chromeColors, background: chromeColors.canvas)
-        let gutterWidth = CGFloat(gutterDigits) * 7.0 + 4
-
-        ScrollView(.horizontal, showsIndicators: true) {
-            LazyVStack(alignment: .leading, spacing: 0) {
-                ForEach(lines) { line in
-                    let tokens = MacUnifiedDiffView.resolvedTokens(
-                        for: line,
-                        language: lang,
-                        isLargeBlock: isLargeBlock,
-                        taskKey: taskKey,
-                        asyncState: asyncTokens
-                    )
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        if hasLineNumbers {
-                            HStack(spacing: 3) {
-                                Text(line.oldLine.map(String.init) ?? "")
-                                    .frame(width: gutterWidth, alignment: .trailing)
-                                Text(line.newLine.map(String.init) ?? "")
-                                    .frame(width: gutterWidth, alignment: .trailing)
-                            }
-                            .font(.system(size: 10, design: .monospaced).monospacedDigit())
-                            .foregroundStyle(Color(nsColor: chrome.contentTertiary))
-                        }
-
-                        if let tokens {
-                            let split = line.splitMarkerAndCode
-                            Text(renderedCode(marker: split.marker, tokens: tokens, kind: line.kind, palette: palette))
-                                .font(.system(size: 11, design: .monospaced))
-                        } else {
-                            Text(line.text.isEmpty ? " " : line.text)
-                                .font(.system(size: 11, design: .monospaced))
-                                .foregroundStyle(foregroundColor(for: line.kind))
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 1.5)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(backgroundColor(for: line.kind))
+        Group {
+            if let document = resolvedDocument {
+                MacVirtualizedDiffView(
+                    document: document,
+                    filePath: file.path,
+                    chrome: chrome,
+                    chromeColors: chromeColors,
+                    fontSize: fontSize,
+                    showLineNumbers: true,
+                    maxEmbeddedHeight: nil,
+                    scrollSyncCoordinator: scrollSyncCoordinator
+                )
+            } else {
+                VStack(spacing: 8) {
+                    Spacer()
+                    ProgressView().controlSize(.small)
+                    Text("Parsing diff…")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                    Spacer()
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(Color(nsColor: chrome.canvas))
             }
-            .textSelection(.enabled)
-            .padding(.vertical, 4)
         }
         .task(id: taskKey) {
-            asyncTokens = nil
-            guard lang != .plain, isLargeBlock else { return }
+            guard file.patch.utf8.count > DiffLineCache.asyncParseThresholdBytes else { return }
+            if let cached = DiffLineCache.shared.cachedDocument(for: file.patch) {
+                loadedDoc = KeyedHighlightState(key: taskKey, value: cached)
+                return
+            }
             let key = taskKey
-            let snapshot = lines
-            let precomputed = await Task.detached(priority: .utility) {
-                var result: [Int: [SyntaxHighlighter.Token]] = [:]
-                result.reserveCapacity(snapshot.count)
-                for line in snapshot where line.kind == .added || line.kind == .removed || line.kind == .context {
-                    let code = line.splitMarkerAndCode.code
-                    guard !code.isEmpty else { continue }
-                    result[line.id] = SyntaxHighlightCache.shared.tokens(for: code, language: lang)
-                }
-                return result
-            }.value
+            let patch = file.patch
+            let doc = await DiffLineCache.shared.documentAsync(for: patch)
             guard !Task.isCancelled, key == taskKey else { return }
-            asyncTokens = KeyedHighlightState(key: key, value: precomputed)
-        }
-    }
-
-    private func renderedCode(
-        marker: String,
-        tokens: [SyntaxHighlighter.Token],
-        kind: DiffLine.Kind,
-        palette: SyntaxHighlighter.Palette
-    ) -> AttributedString {
-        var result = AttributedString()
-        if !marker.isEmpty {
-            var markerAttr = AttributedString(marker)
-            markerAttr[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = foregroundColor(for: kind)
-            result.append(markerAttr)
-        }
-        result.append(SyntaxHighlighter.attributedString(tokens: tokens, palette: palette))
-        return result
-    }
-
-    private func foregroundColor(for kind: DiffLine.Kind) -> Color {
-        switch kind {
-        case .added: return Color(nsColor: chrome.success)
-        case .removed: return Color(nsColor: chrome.danger)
-        case .hunk: return Color(nsColor: chrome.info)
-        case .meta: return Color(nsColor: chrome.contentTertiary)
-        case .context: return Color(nsColor: chrome.contentPrimary)
-        }
-    }
-
-    private func backgroundColor(for kind: DiffLine.Kind) -> Color {
-        switch kind {
-        case .added: return Color(nsColor: chrome.success).opacity(0.12)
-        case .removed: return Color(nsColor: chrome.danger).opacity(0.12)
-        case .hunk: return Color(nsColor: chrome.info).opacity(0.08)
-        case .meta, .context: return .clear
+            loadedDoc = KeyedHighlightState(key: key, value: doc)
         }
     }
 }

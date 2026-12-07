@@ -2279,6 +2279,34 @@ final class Core {
         return thurm_supports_git_diff_scopes(c)
     }
 
+    nonisolated static func decodeGitDiffResponse(_ text: String?, host: HostId) -> Result<GitDiff, Error> {
+        guard let text else {
+            return .failure(GitDiffError.notConnected(host))
+        }
+        let decoded = JSON.decode(text)
+        if let d = decoded as? [String: Any], let err = jsonString(d["error"]) {
+            return .failure(GitDiffError.daemon(err))
+        }
+        if let diff = GitDiff(json: decoded) {
+            return .success(diff)
+        }
+        return .failure(GitDiffError.invalidResponse)
+    }
+
+    nonisolated static func decodeGitCommitsResponse(_ text: String?, host: HostId) -> Result<[GitCommitInfo], Error> {
+        guard let text else {
+            return .failure(GitDiffError.notConnected(host))
+        }
+        let decoded = JSON.decode(text)
+        if let d = decoded as? [String: Any], let err = jsonString(d["error"]) {
+            return .failure(GitDiffError.daemon(err))
+        }
+        if let commits = GitCommitInfo.decodeList(from: decoded) {
+            return .success(commits)
+        }
+        return .failure(GitDiffError.invalidResponse)
+    }
+
     func fetchGitDiffAsync(
         _ pane: PaneKey,
         scope: GitDiffScope = .working,
@@ -2306,29 +2334,22 @@ final class Core {
             }
             return
         }
-        let box = Unmanaged.passRetained(ResponseBox { resp in
-            if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
-                completion(.failure(GitDiffError.daemon(err)))
-            } else if let diff = GitDiff(json: resp) {
-                completion(.success(diff))
-            } else if resp == nil {
-                completion(.failure(GitDiffError.notConnected(pane.host)))
-            } else {
-                completion(.failure(GitDiffError.invalidResponse))
-            }
-        }).toOpaque()
+        let box = Unmanaged.passRetained(GitDiffResponseBox(host: pane.host, completion)).toOpaque()
         let effectiveTimeout = timeoutMs == 0 ? 12_000 : timeoutMs
         scope.wireJSONString.withCString { scopePtr in
             thurm_git_diff_scoped_async(c, pane.id, scopePtr, effectiveTimeout, { ctx, raw in
                 guard let ctx else { return }
-                let box = Unmanaged<ResponseBox>.fromOpaque(ctx).takeRetainedValue()
+                let box = Unmanaged<GitDiffResponseBox>.fromOpaque(ctx).takeRetainedValue()
                 let text: String? = raw.map { ptr in
                     defer { thurm_string_free(ptr) }
                     return String(cString: ptr)
                 }
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        box.completion(text.flatMap(JSON.decode))
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let result = Core.decodeGitDiffResponse(text, host: box.host)
+                    DispatchQueue.main.async {
+                        MainActor.assumeIsolated {
+                            box.completion(result)
+                        }
                     }
                 }
             }, box)
@@ -2358,27 +2379,20 @@ final class Core {
         }
         let clampedLimit = UInt32(min(50, max(1, limit)))
         let effectiveTimeout = timeoutMs == 0 ? 12_000 : timeoutMs
-        let box = Unmanaged.passRetained(ResponseBox { resp in
-            if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
-                completion(.failure(GitDiffError.daemon(err)))
-            } else if let commits = GitCommitInfo.decodeList(from: resp) {
-                completion(.success(commits))
-            } else if resp == nil {
-                completion(.failure(GitDiffError.notConnected(pane.host)))
-            } else {
-                completion(.failure(GitDiffError.invalidResponse))
-            }
-        }).toOpaque()
+        let box = Unmanaged.passRetained(GitCommitsResponseBox(host: pane.host, completion)).toOpaque()
         thurm_git_commits_async(c, pane.id, clampedLimit, effectiveTimeout, { ctx, raw in
             guard let ctx else { return }
-            let box = Unmanaged<ResponseBox>.fromOpaque(ctx).takeRetainedValue()
+            let box = Unmanaged<GitCommitsResponseBox>.fromOpaque(ctx).takeRetainedValue()
             let text: String? = raw.map { ptr in
                 defer { thurm_string_free(ptr) }
                 return String(cString: ptr)
             }
-            DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    box.completion(text.flatMap(JSON.decode))
+            DispatchQueue.global(qos: .userInitiated).async {
+                let result = Core.decodeGitCommitsResponse(text, host: box.host)
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        box.completion(result)
+                    }
                 }
             }
         }, box)
@@ -2493,6 +2507,26 @@ final class Core {
 private final class ResponseBox: Sendable {
     let completion: @MainActor @Sendable (Any?) -> Void
     init(_ completion: @escaping @MainActor @Sendable (Any?) -> Void) { self.completion = completion }
+}
+
+private final class GitDiffResponseBox: Sendable {
+    let host: HostId
+    let completion: @MainActor @Sendable (Result<GitDiff, Error>) -> Void
+
+    init(host: HostId, _ completion: @escaping @MainActor @Sendable (Result<GitDiff, Error>) -> Void) {
+        self.host = host
+        self.completion = completion
+    }
+}
+
+private final class GitCommitsResponseBox: Sendable {
+    let host: HostId
+    let completion: @MainActor @Sendable (Result<[GitCommitInfo], Error>) -> Void
+
+    init(host: HostId, _ completion: @escaping @MainActor @Sendable (Result<[GitCommitInfo], Error>) -> Void) {
+        self.host = host
+        self.completion = completion
+    }
 }
 
 /// Carries a `writeTempFileAsync` completion through the C callback.

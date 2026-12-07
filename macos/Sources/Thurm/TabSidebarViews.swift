@@ -48,8 +48,12 @@ final class TabSplitViewController: NSSplitViewController {
     /// Preferred right-side inspector width (preserved across open/close).
     private var inspectorWidth: CGFloat
     private var togglingInspector = false
-    // KVO token invalidated synchronously in `deinit`.
+    private var inspectorToggleGeneration: UInt64 = 0
+    private var inspectorToggleFallback: DispatchWorkItem?
+    private var pendingInspectorToggle: (generation: UInt64, collapse: Bool)?
+    // KVO tokens invalidated synchronously in `deinit`.
     private nonisolated(unsafe) var collapseObservation: NSKeyValueObservation?
+    private nonisolated(unsafe) var inspectorCollapseObservation: NSKeyValueObservation?
 
     init(content: TabContentView, width: CGFloat, inspector: InspectorController? = nil) {
         configuredWidth = width
@@ -89,6 +93,13 @@ final class TabSplitViewController: NSSplitViewController {
         addSplitViewItem(main)
         if let inspectorItem {
             addSplitViewItem(inspectorItem)
+            inspector?.setVisible(false)
+            inspectorCollapseObservation = inspectorItem.observe(\.isCollapsed) { [weak self] _, _ in
+                MainActor.assumeIsolated {
+                    guard let self, !self.togglingInspector, let item = self.inspectorItem else { return }
+                    self.inspector?.setVisible(!item.isCollapsed)
+                }
+            }
         }
         setContent(content)
         // Also follows divider gestures and the state copied when switching tabs/workspaces.
@@ -102,6 +113,7 @@ final class TabSplitViewController: NSSplitViewController {
 
     deinit {
         collapseObservation?.invalidate()
+        inspectorCollapseObservation?.invalidate()
     }
 
     /// Mounts `newContent` into the main split pane, replacing the previous tab's content in place.
@@ -189,34 +201,69 @@ final class TabSplitViewController: NSSplitViewController {
 
     var isInspectorOpen: Bool {
         guard let inspectorItem else { return false }
+        if let pending = pendingInspectorToggle {
+            return !pending.collapse
+        }
         return !inspectorItem.isCollapsed
     }
 
     func setInspectorOpen(_ open: Bool, animated: Bool = true) {
         guard let inspectorItem else { return }
         let collapse = !open
-        guard inspectorItem.isCollapsed != collapse else { return }
-        let duration = animated ? Motion.duration(Motion.standard) : 0
-        togglingInspector = true
-        if duration == 0 {
-            inspectorItem.isCollapsed = collapse
-            if !collapse { placeInspectorDivider() }
-            togglingInspector = false
-            view.layoutSubtreeIfNeeded()
+        if inspectorItem.isCollapsed == collapse && pendingInspectorToggle == nil {
+            inspector?.setVisible(open)
             return
         }
+        inspectorToggleGeneration &+= 1
+        let generation = inspectorToggleGeneration
+        inspectorToggleFallback?.cancel()
+        inspectorToggleFallback = nil
+        pendingInspectorToggle = (generation: generation, collapse: collapse)
+        togglingInspector = true
+
+        // Sync visibility immediately so opening mounts & loads right away, and closing
+        // pauses diff fetches/renders immediately.
+        inspector?.setVisible(open)
+
+        let duration = animated ? Motion.duration(Motion.standard) : 0
+        if duration == 0 {
+            inspectorItem.isCollapsed = collapse
+            completeInspectorToggle(generation: generation, stalled: false)
+            return
+        }
+        let fallback = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.completeInspectorToggle(generation: generation, stalled: true)
+            }
+        }
+        inspectorToggleFallback = fallback
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.15, execute: fallback)
         NSAnimationContext.runAnimationGroup({ ctx in
             ctx.duration = duration
             ctx.timingFunction = Motion.timingFunction
             inspectorItem.animator().isCollapsed = collapse
         }, completionHandler: { [weak self] in
             MainActor.assumeIsolated {
-                guard let self else { return }
-                if !collapse { self.placeInspectorDivider() }
-                self.togglingInspector = false
-                self.view.layoutSubtreeIfNeeded()
+                self?.completeInspectorToggle(generation: generation, stalled: false)
             }
         })
+    }
+
+    private func completeInspectorToggle(generation: UInt64, stalled: Bool) {
+        guard let pending = pendingInspectorToggle, pending.generation == generation else { return }
+        pendingInspectorToggle = nil
+        inspectorToggleFallback?.cancel()
+        inspectorToggleFallback = nil
+        if stalled, let inspectorItem {
+            inspectorItem.isCollapsed = !pending.collapse
+            inspectorItem.isCollapsed = pending.collapse
+        }
+        if !pending.collapse { placeInspectorDivider() }
+        togglingInspector = false
+        if let inspectorItem {
+            inspector?.setVisible(!inspectorItem.isCollapsed)
+        }
+        view.layoutSubtreeIfNeeded()
     }
 
     func toggleInspectorAnimated() {

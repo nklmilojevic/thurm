@@ -1,4 +1,5 @@
 import Foundation
+import os
 import SwiftUI
 
 // MARK: - Git Diff Models & Protocol Decoding
@@ -361,6 +362,10 @@ struct DiffLine: Identifiable, Equatable, Sendable {
     }
 
     static func hunkHeaderAtCount(_ line: String) -> Int? {
+        hunkHeaderAtCount(Substring(line))
+    }
+
+    fileprivate static func hunkHeaderAtCount(_ line: Substring) -> Int? {
         guard line.hasPrefix("@@") else { return nil }
         let atCount = line.prefix(while: { $0 == "@" }).count
         guard atCount >= 2 else { return nil }
@@ -370,6 +375,10 @@ struct DiffLine: Identifiable, Equatable, Sendable {
     }
 
     static func parseHunkHeaderStarts(_ line: String) -> (oldStart: Int?, newStart: Int)? {
+        parseHunkHeaderStarts(Substring(line))
+    }
+
+    fileprivate static func parseHunkHeaderStarts(_ line: Substring) -> (oldStart: Int?, newStart: Int)? {
         guard let atCount = hunkHeaderAtCount(line) else { return nil }
         let afterAt = line.dropFirst(atCount).drop(while: { $0 == " " || $0 == "\t" })
         let closingToken = String(repeating: "@", count: atCount)
@@ -491,11 +500,62 @@ struct DiffLine: Identifiable, Equatable, Sendable {
     }
 
     static func parse(_ patch: String) -> [DiffLine] {
-        guard !patch.isEmpty else { return [] }
-        let normalized = patch.replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-        var rawLines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
-        if rawLines.last == "" {
+        ParsedDiffDocument.parse(patch).lines
+    }
+}
+
+struct ParsedDiffDocument: Sendable {
+    let contentFingerprint: UInt64
+    let patchByteCount: Int
+    let lines: [DiffLine]
+    let totalCodeBytes: Int
+    let hasLineNumbers: Bool
+    let gutterDigits: Int
+    let longestLineIndex: Int?
+    let maxLineUTF16Length: Int
+    let maxExpandedColumns: Int
+    let hunkHeaderIndices: [Int]
+
+    static let empty = ParsedDiffDocument.parse("")
+
+    static func parse(_ patch: String) -> ParsedDiffDocument {
+        var hash: UInt64 = 0xcbf29ce484222325
+        let fnvPrime: UInt64 = 0x100000001b3
+        var patchByteCount = 0
+        var hasCarriageReturn = false
+        for byte in patch.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= fnvPrime
+            patchByteCount += 1
+            if byte == 0x0D {
+                hasCarriageReturn = true
+            }
+        }
+
+        guard !patch.isEmpty else {
+            return ParsedDiffDocument(
+                contentFingerprint: hash,
+                patchByteCount: 0,
+                lines: [],
+                totalCodeBytes: 0,
+                hasLineNumbers: false,
+                gutterDigits: 2,
+                longestLineIndex: nil,
+                maxLineUTF16Length: 0,
+                maxExpandedColumns: 0,
+                hunkHeaderIndices: []
+            )
+        }
+
+        let normalized: String
+        if hasCarriageReturn {
+            normalized = patch.replacingOccurrences(of: "\r\n", with: "\n")
+                .replacingOccurrences(of: "\r", with: "\n")
+        } else {
+            normalized = patch
+        }
+        var rawLines = normalized.split(separator: "\n", omittingEmptySubsequences: false)
+        if rawLines.last?.isEmpty == true {
             rawLines.removeLast()
         }
 
@@ -505,6 +565,15 @@ struct DiffLine: Identifiable, Equatable, Sendable {
         var prefixWidth = 1
         var nextOldLine: Int? = nil
         var nextNewLine: Int? = nil
+
+        var totalCodeBytes = 0
+        var hasLineNumbers = false
+        var maxLineNum = 0
+        var longestLineIndex: Int? = nil
+        var longestLineUTF16 = 0
+        var maxLineUTF16Length = 0
+        var maxExpandedColumns = 0
+        var hunkHeaderIndices: [Int] = []
 
         for (idx, line) in rawLines.enumerated() {
             let isFileBoundary = line.hasPrefix("diff --git ")
@@ -521,7 +590,7 @@ struct DiffLine: Identifiable, Equatable, Sendable {
                     && idx + 1 < rawLines.count
                     && (rawLines[idx + 1].hasPrefix("+++ b/") || rawLines[idx + 1] == "+++ /dev/null"))
 
-            let kind: Kind
+            let kind: DiffLine.Kind
             var lineOld: Int? = nil
             var lineNew: Int? = nil
             var markerLen = 0
@@ -532,13 +601,14 @@ struct DiffLine: Identifiable, Equatable, Sendable {
                 nextOldLine = nil
                 nextNewLine = nil
                 kind = .meta
-            } else if let atCount = hunkHeaderAtCount(line) {
+            } else if let atCount = DiffLine.hunkHeaderAtCount(line) {
                 inHunk = true
                 prefixWidth = max(1, atCount - 1)
-                let starts = parseHunkHeaderStarts(line)
+                let starts = DiffLine.parseHunkHeaderStarts(line)
                 nextOldLine = starts?.oldStart
                 nextNewLine = starts?.newStart
                 kind = .hunk
+                hunkHeaderIndices.append(idx)
             } else if inHunk {
                 if line.hasPrefix("\\ ") || line == "\\" {
                     kind = .meta
@@ -600,32 +670,166 @@ struct DiffLine: Identifiable, Equatable, Sendable {
                 kind = .meta
             }
 
+            let lineString = String(line)
+            totalCodeBytes += lineString.utf8.count
+            if let o = lineOld {
+                hasLineNumbers = true
+                if o > maxLineNum { maxLineNum = o }
+            }
+            if let n = lineNew {
+                hasLineNumbers = true
+                if n > maxLineNum { maxLineNum = n }
+            }
+
+            let utf16Len = lineString.utf16.count
+            if utf16Len > maxLineUTF16Length {
+                maxLineUTF16Length = utf16Len
+            }
+            let expandedCols = expandedColumnWidth(lineString)
+            if longestLineIndex == nil
+                || expandedCols > maxExpandedColumns
+                || (expandedCols == maxExpandedColumns && utf16Len > longestLineUTF16) {
+                maxExpandedColumns = expandedCols
+                longestLineIndex = idx
+                longestLineUTF16 = utf16Len
+            }
+
             result.append(DiffLine(
                 id: idx,
                 kind: kind,
-                text: line,
+                text: lineString,
                 oldLine: lineOld,
                 newLine: lineNew,
                 markerLength: markerLen
             ))
         }
-        return result
+
+        return ParsedDiffDocument(
+            contentFingerprint: hash,
+            patchByteCount: patchByteCount,
+            lines: result,
+            totalCodeBytes: totalCodeBytes,
+            hasLineNumbers: hasLineNumbers,
+            gutterDigits: max(2, String(maxLineNum).count),
+            longestLineIndex: longestLineIndex,
+            maxLineUTF16Length: maxLineUTF16Length,
+            maxExpandedColumns: maxExpandedColumns,
+            hunkHeaderIndices: hunkHeaderIndices
+        )
+    }
+
+    static func expandedColumnWidth(_ line: String) -> Int {
+        var hasTab = false
+        var hasNonASCII = false
+        var utf8Count = 0
+        for byte in line.utf8 {
+            utf8Count += 1
+            if byte == 0x09 {
+                hasTab = true
+            } else if byte >= 0x80 {
+                hasNonASCII = true
+            }
+        }
+        if !hasTab && !hasNonASCII {
+            return utf8Count
+        }
+        var column = 0
+        for ch in line {
+            if ch == "\t" {
+                column += 4 - (column % 4)
+            } else {
+                column += 1
+            }
+        }
+        return column
     }
 }
 
 final class DiffLineCache: Sendable {
     static let shared = DiffLineCache()
     static let maxEntries = 128
+    static let asyncParseThresholdBytes = 8_192
+    static let maxTotalPatchBytes = 64 * 1024 * 1024
 
-    private let cache: BoundedValueCache<String, [DiffLine]>
+    private struct State: Sendable {
+        var entries: [String: ParsedDiffDocument] = [:]
+        var order: [String] = []
+        var totalCachedBytes: Int = 0
+    }
 
-    init(maxEntries: Int = DiffLineCache.maxEntries) {
-        self.cache = BoundedValueCache<String, [DiffLine]>(maxEntries: maxEntries)
+    let maxEntries: Int
+    let maxTotalPatchBytes: Int
+    private let lock = OSAllocatedUnfairLock<State>(initialState: State())
+
+    init(
+        maxEntries: Int = DiffLineCache.maxEntries,
+        maxTotalPatchBytes: Int = DiffLineCache.maxTotalPatchBytes
+    ) {
+        self.maxEntries = max(1, maxEntries)
+        self.maxTotalPatchBytes = max(1, maxTotalPatchBytes)
+    }
+
+    var entryCount: Int {
+        lock.withLock { $0.entries.count }
+    }
+
+    var totalCachedBytes: Int {
+        lock.withLock { $0.totalCachedBytes }
+    }
+
+    func removeAll() {
+        lock.withLock { state in
+            state.entries.removeAll()
+            state.order.removeAll()
+            state.totalCachedBytes = 0
+        }
     }
 
     func lines(for patch: String) -> [DiffLine] {
-        cache.getOrCompute(patch) {
-            DiffLine.parse(patch)
+        document(for: patch).lines
+    }
+
+    func cachedDocument(for patch: String) -> ParsedDiffDocument? {
+        lock.withLock { $0.entries[patch] }
+    }
+
+    func document(for patch: String) -> ParsedDiffDocument {
+        if let cached = cachedDocument(for: patch) {
+            return cached
+        }
+        let parsed = ParsedDiffDocument.parse(patch)
+        return store(parsed, for: patch)
+    }
+
+    func documentAsync(for patch: String) async -> ParsedDiffDocument {
+        if let cached = cachedDocument(for: patch) {
+            return cached
+        }
+        if patch.utf8.count <= Self.asyncParseThresholdBytes {
+            return document(for: patch)
+        }
+        let parsed = await Task.detached(priority: .userInitiated) {
+            ParsedDiffDocument.parse(patch)
+        }.value
+        return store(parsed, for: patch)
+    }
+
+    private func store(_ document: ParsedDiffDocument, for patch: String) -> ParsedDiffDocument {
+        lock.withLock { state in
+            if let existing = state.entries[patch] {
+                return existing
+            }
+            state.entries[patch] = document
+            state.order.append(patch)
+            state.totalCachedBytes += document.patchByteCount
+            while state.entries.count > 1
+                    && (state.entries.count > maxEntries || state.totalCachedBytes > maxTotalPatchBytes) {
+                let oldest = state.order.removeFirst()
+                if let removed = state.entries.removeValue(forKey: oldest) {
+                    state.totalCachedBytes -= removed.patchByteCount
+                }
+            }
+            return document
         }
     }
 }

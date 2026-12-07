@@ -1135,7 +1135,7 @@ final class TasksStore: ObservableObject {
         }
     }
 
-    private func invoke<Req: Encodable, Resp: Decodable>(_ request: Req) async throws -> Resp {
+    private func invoke<Req: Encodable, Resp: Decodable & Sendable>(_ request: Req) async throws -> Resp {
         let encoder = JSONEncoder()
         let payloadData: Data
         do {
@@ -1148,18 +1148,23 @@ final class TasksStore: ObservableObject {
         }
 
         let call = remoteCallRaw
-        let rawResponse: String = try await withCheckedThrowingContinuation { continuation in
-            // Run on a dedicated Foundation thread rather than libdispatch's global pool, which
-            // can saturate under AppKit NSAnimation bursts in tests and UI sessions.
+        return try await withCheckedThrowingContinuation { continuation in
+            // Run both the blocking FFI call and JSON decoding on a dedicated Foundation thread
+            // rather than libdispatch's global pool or `@MainActor`, avoiding main-thread stalls
+            // on multi-MB `TaskDiffResult` payloads and pool saturation under AppKit animations.
             Thread.detachNewThread {
-                if let raw = call(payloadJSON) {
-                    continuation.resume(returning: raw)
-                } else {
+                guard let raw = call(payloadJSON) else {
                     continuation.resume(throwing: TaskStoreError.ffiUnavailable)
+                    return
+                }
+                do {
+                    let decoded: Resp = try Self.decodeResponse(raw)
+                    continuation.resume(returning: decoded)
+                } catch {
+                    continuation.resume(throwing: error)
                 }
             }
         }
-        return try Self.decodeResponse(rawResponse)
     }
 
     nonisolated static func decodeResponse<Resp: Decodable>(_ raw: String) throws -> Resp {

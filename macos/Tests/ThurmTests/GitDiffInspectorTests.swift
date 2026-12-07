@@ -1233,4 +1233,530 @@ final class GitDiffInspectorTests: XCTestCase {
         session.removePaneFromUI(pane)
         XCTAssertFalse(fired, "removePaneFromUI must cancel early-exit watch without firing failure toast")
     }
+
+    // MARK: - Large Diff Performance & Isolation Regression Tests (§6)
+
+    private func makeLargePatch(lineCount: Int, includeLongLine: Bool = false) -> String {
+        var lines: [String] = []
+        lines.reserveCapacity(lineCount + 8)
+        lines.append("diff --git a/Sources/Big.swift b/Sources/Big.swift")
+        lines.append("--- a/Sources/Big.swift")
+        lines.append("+++ b/Sources/Big.swift")
+        lines.append("@@ -1,\(lineCount) +1,\(lineCount) @@ func bigDemo() {")
+        for idx in 0..<lineCount {
+            if includeLongLine && idx == 3 {
+                let tail = String(repeating: "x", count: 4_500)
+                lines.append("+\tlet\tlongValue = \"\(tail)END\"")
+            } else if idx % 500 == 0 && idx > 0 {
+                lines.append("@@ -\(idx),10 +\(idx),10 @@ func section\(idx)() {")
+            } else if idx % 3 == 0 {
+                lines.append("+\tlet item\(idx): Int = \(idx)")
+            } else if idx % 5 == 0 {
+                lines.append("-let old\(idx) = \(idx)")
+            } else {
+                lines.append(" let keep\(idx) = \(idx)")
+            }
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    func testDecodeGitDiffResponseOffMainActorMultiMB() async throws {
+        let patch = makeLargePatch(lineCount: 20_000)
+        XCTAssertGreaterThan(patch.utf8.count, 400_000)
+        let payloadObj: [String: Any] = [
+            "GitDiff": [
+                "root": "/tmp/big-repo",
+                "branch": "perf/diff",
+                "truncated": false,
+                "files": [
+                    [
+                        "path": "Sources/Big.swift",
+                        "status": "modified",
+                        "added": 6_667,
+                        "removed": 2_666,
+                        "patch": patch,
+                        "binary": false,
+                        "truncated": false,
+                    ],
+                ],
+            ],
+        ]
+        let data = try JSONSerialization.data(withJSONObject: payloadObj)
+        let text = try XCTUnwrap(String(data: data, encoding: .utf8))
+
+        let decoded: GitDiff = try await Task.detached(priority: .userInitiated) {
+            XCTAssertFalse(Thread.isMainThread)
+            return try Core.decodeGitDiffResponse(text, host: localHost).get()
+        }.value
+
+        XCTAssertEqual(decoded.root, "/tmp/big-repo")
+        XCTAssertEqual(decoded.branch, "perf/diff")
+        XCTAssertEqual(decoded.files.count, 1)
+        XCTAssertEqual(decoded.files[0].patch, patch)
+
+        let nilResult = Core.decodeGitDiffResponse(nil, host: localHost)
+        if case .success = nilResult { XCTFail("Expected failure on nil response") }
+
+        let errResult = Core.decodeGitDiffResponse("{\"error\":\"boom\"}", host: localHost)
+        if case .success = errResult { XCTFail("Expected failure on daemon error") }
+    }
+
+    func testTasksStoreInvokeDecodesTaskDiffResultOffMainThread() async throws {
+        let patch = makeLargePatch(lineCount: 10_000)
+        let task = TaskRecord(
+            id: "local/r1/big",
+            host: localHost,
+            repo: "/tmp/repo",
+            repoId: "r1",
+            slug: "big",
+            branch: "agent/big",
+            worktree: "/tmp/wt/big",
+            base: "HEAD",
+            wip: false,
+            backend: .apfsCow,
+            preset: "claude",
+            prompt: nil,
+            pane: nil,
+            compareGroup: nil,
+            handoffId: nil,
+            created: 1,
+            status: .active,
+            pendingCleanup: false
+        )
+        let expected = TaskDiffResult(
+            task: task,
+            diff: WireGitDiff(
+                root: "/tmp/wt/big",
+                branch: "agent/big",
+                files: [
+                    WireGitDiffFile(
+                        path: "Sources/Big.swift",
+                        status: .modified,
+                        added: 3_334,
+                        removed: 1_333,
+                        patch: patch
+                    ),
+                ]
+            ),
+            commits: [],
+            dirty: false,
+            ahead: 1
+        )
+        let jsonData = try JSONEncoder().encode(expected)
+        let jsonString = try XCTUnwrap(String(data: jsonData, encoding: .utf8))
+
+        let store = TasksStore { _ in
+            XCTAssertFalse(Thread.isMainThread)
+            return jsonString
+        }
+        let decoded = try await store.diff(id: task.id)
+        XCTAssertEqual(decoded.task.id, task.id)
+        XCTAssertEqual(decoded.diff.files.first?.patch, patch)
+    }
+
+    func testDiffLineCacheDocumentAsyncLargePatchAndEvictionBounds() async throws {
+        let patch = makeLargePatch(lineCount: 20_000)
+        let cache = DiffLineCache(maxEntries: 3)
+
+        let doc = await Task.detached(priority: .userInitiated) {
+            await cache.documentAsync(for: patch)
+        }.value
+
+        XCTAssertGreaterThanOrEqual(doc.lines.count, 20_000)
+        XCTAssertGreaterThanOrEqual(doc.gutterDigits, 5)
+        XCTAssertNotNil(doc.longestLineIndex)
+        XCTAssertGreaterThan(doc.maxExpandedColumns, 20)
+        XCTAssertGreaterThan(doc.totalCodeBytes, 300_000)
+        XCTAssertFalse(doc.hunkHeaderIndices.isEmpty)
+        XCTAssertNotNil(cache.cachedDocument(for: patch))
+
+        // Verify FIFO eviction bound when maxEntries is exceeded.
+        let p1 = "@@ -1 +1 @@\n+one\n"
+        let p2 = "@@ -1 +1 @@\n+two\n"
+        let p3 = "@@ -1 +1 @@\n+three\n"
+        _ = cache.document(for: p1)
+        _ = cache.document(for: p2)
+        _ = cache.document(for: p3)
+        XCTAssertNil(cache.cachedDocument(for: patch), "Oldest entry must be evicted when exceeding maxEntries")
+        XCTAssertNotNil(cache.cachedDocument(for: p3))
+    }
+
+    func testDiffContentViewVirtualizesLargeDiffDrawSelectionCopyTapAndHunkReview() throws {
+        let patch = makeLargePatch(lineCount: 20_000, includeLongLine: true)
+        let doc = ParsedDiffDocument.parse(patch)
+        let chrome = SessionManager.shared.config.chrome
+        let theme = SessionManager.shared.config.theme
+        let chromeColors = ChromeColors(
+            background: theme.background,
+            foreground: theme.foreground,
+            cursor: theme.cursor,
+            palette: theme.palette,
+            isDark: theme.isDark,
+            p3: false
+        )
+
+        var tapped: [(Int, Bool)] = []
+        var reviewedHunks: [DiffLine.HunkHeaderInfo] = []
+
+        let scrollView = DiffScrollView(frame: NSRect(x: 0, y: 0, width: 400, height: 500))
+        let contentView = scrollView.diffContentView
+        contentView.configure(
+            document: doc,
+            filePath: "Sources/Big.swift",
+            chrome: chrome,
+            chromeColors: chromeColors,
+            fontSize: 16,
+            showLineNumbers: true,
+            selectedLineIndices: nil,
+            hasRangeAnchor: false,
+            onReviewHunk: { reviewedHunks.append($0) },
+            onTapLine: { row, extend in tapped.append((row, extend)) }
+        )
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 400, height: 500),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.isReleasedWhenClosed = false
+        window.contentView = scrollView
+        scrollView.frame = NSRect(x: 0, y: 0, width: 400, height: 500)
+        defer {
+            window.orderOut(nil)
+            window.close()
+        }
+
+        func forceSynchronizedDraw() throws {
+            scrollView.layoutSubtreeIfNeeded()
+            let vis = contentView.visibleRect
+            XCTAssertFalse(vis.isEmpty)
+            contentView.setNeedsDisplay(contentView.bounds)
+            let rep = try XCTUnwrap(contentView.bitmapImageRepForCachingDisplay(in: vis))
+            contentView.cacheDisplay(in: vis, to: rep)
+        }
+
+        try forceSynchronizedDraw()
+
+        XCTAssertGreaterThan(contentView.lastDrawnRowCountForTesting, 0)
+        XCTAssertLessThanOrEqual(contentView.lastDrawnRowCountForTesting, 60,
+                                 "Virtualization must draw only visible rows, not all 20,000")
+
+        // Scroll to mid-file (~row 10,000) and redraw.
+        let midY = CGFloat(10_000) * contentView.rowHeight
+        scrollView.contentView.setBoundsOrigin(NSPoint(x: 0, y: midY))
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        try forceSynchronizedDraw()
+
+        XCTAssertLessThanOrEqual(contentView.lastDrawnRowCountForTesting, 60)
+        let visibleRange = try XCTUnwrap(contentView.lastVisibleRowRangeForTesting)
+        XCTAssertTrue(visibleRange.contains(10_000), "Visible window should track scrolled offset around row 10,000")
+
+        // Scroll back near top to test selection, copy, line tap, and hunk pill review.
+        scrollView.contentView.setBoundsOrigin(.zero)
+        scrollView.reflectScrolledClipView(scrollView.contentView)
+        try forceSynchronizedDraw()
+
+        // Select and copy the >4096 char line and verify full text without gutter numbers.
+        let longRow = try XCTUnwrap(doc.lines.firstIndex { $0.text.contains("END\"") })
+        let longLineText = doc.lines[longRow].text
+        XCTAssertGreaterThan(longLineText.utf16.count, 4_096)
+
+        contentView.setTextSelectionForTesting(
+            startRow: longRow,
+            startUTF16: 0,
+            endRow: longRow,
+            endUTF16: longLineText.utf16.count
+        )
+        contentView.copy(nil)
+        let copied = NSPasteboard.general.string(forType: .string)
+        XCTAssertEqual(copied, longLineText, "Copy must preserve complete line text past 4096 char render clamp without gutter numbers")
+
+        // Single-line tap & Shift-range tap callbacks via real NSEvents.
+        func sendMouseClick(at contentPoint: NSPoint, modifiers: NSEvent.ModifierFlags = []) throws {
+            let winPoint = contentView.convert(contentPoint, to: nil)
+            let down = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseDown,
+                location: winPoint,
+                modifierFlags: modifiers,
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 1
+            ))
+            let up = try XCTUnwrap(NSEvent.mouseEvent(
+                with: .leftMouseUp,
+                location: winPoint,
+                modifierFlags: modifiers,
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                eventNumber: 0,
+                clickCount: 1,
+                pressure: 0
+            ))
+            contentView.mouseDown(with: down)
+            contentView.mouseUp(with: up)
+        }
+
+        let rowY1 = DiffContentView.verticalPadding + (CGFloat(longRow) + 0.5) * contentView.rowHeight
+        try sendMouseClick(at: NSPoint(x: contentView.codeStartX + 12, y: rowY1), modifiers: [])
+        let rowY2 = DiffContentView.verticalPadding + (CGFloat(longRow + 1) + 0.5) * contentView.rowHeight
+        try sendMouseClick(at: NSPoint(x: contentView.codeStartX + 12, y: rowY2), modifiers: [.shift])
+        XCTAssertEqual(tapped.count, 2)
+        XCTAssertEqual(tapped[0].0, longRow)
+        XCTAssertFalse(tapped[0].1)
+        XCTAssertEqual(tapped[1].0, longRow + 1)
+        XCTAssertTrue(tapped[1].1)
+
+        // Review Hunk pill click via real NSEvent.
+        let firstHunkRow = try XCTUnwrap(doc.hunkHeaderIndices.first)
+        let pillRect = try XCTUnwrap(contentView.hunkPillRectForTesting(row: firstHunkRow))
+        try sendMouseClick(at: NSPoint(x: pillRect.midX, y: pillRect.midY))
+        XCTAssertEqual(reviewedHunks.count, 1)
+        XCTAssertEqual(reviewedHunks[0].headerIndex, firstHunkRow)
+    }
+
+    func testGitDiffInspectorStateAutoExpandThresholdsAndOverflowSafety() {
+        let small = GitDiffFile(path: "small.swift", status: .modified, added: 5, removed: 2, patch: "@@ -1 +1 @@\n+a\n")
+        let hugeBytes = GitDiffFile(
+            path: "hugeBytes.swift",
+            status: .modified,
+            added: 10,
+            removed: 5,
+            patch: String(repeating: "+a\n", count: 50_000)
+        )
+        let hugeLines = GitDiffFile(path: "hugeLines.swift", status: .modified, added: 1_500, removed: 501, patch: "+a\n")
+        let overflowLines = GitDiffFile(path: "overflow.swift", status: .modified, added: UInt32.max, removed: 1, patch: "+a\n")
+
+        XCTAssertFalse(GitDiffInspectorState.shouldSkipAutoExpand(small))
+        XCTAssertTrue(GitDiffInspectorState.shouldSkipAutoExpand(hugeBytes))
+        XCTAssertTrue(GitDiffInspectorState.shouldSkipAutoExpand(hugeLines))
+        XCTAssertTrue(GitDiffInspectorState.shouldSkipAutoExpand(overflowLines),
+                      "added + removed must use UInt64 addition so UInt32 overflow cannot wrap")
+
+        let pane = PaneKey.local(601)
+        let state = GitDiffInspectorState(focusedPane: pane)
+        state.isConnected = { _ in true }
+        state.supportsGitDiff = { _ in true }
+        state.supportsGitDiffScopes = { _ in true }
+
+        let diff = GitDiff(root: "/repo", branch: "main", files: [small, hugeBytes, overflowLines])
+        state.fetchDiff = { _, _, completion in
+            completion(.success(diff))
+        }
+        let info = makePaneInfo(id: 601, git: GitInfo(root: "/repo", branch: "main", added: 1, removed: 0))
+        state.reloadIfNeeded(paneInfo: info, force: true)
+
+        XCTAssertEqual(state.expandedFiles, Set(["small.swift"]),
+                       "Huge files must stay collapsed by default even within first 2-5 files")
+
+        // User explicitly expands hugeBytes.swift; same-scope refresh preserves it.
+        state.toggleFileExpanded("hugeBytes.swift")
+        XCTAssertEqual(state.expandedFiles, Set(["small.swift", "hugeBytes.swift"]))
+        state.reloadIfNeeded(paneInfo: info, force: true)
+        XCTAssertEqual(state.expandedFiles, Set(["small.swift", "hugeBytes.swift"]))
+    }
+
+    func testGitDiffReviewCoordinatorCommentDraftAndTransferProgressDoNotFireObjectWillChange() {
+        let coordinator = GitDiffReviewCoordinator()
+        var coordinatorChanges = 0
+        var draftChanges = 0
+        var transferChanges = 0
+
+        let c1 = coordinator.objectWillChange.sink { coordinatorChanges += 1 }
+        let c2 = coordinator.draftState.objectWillChange.sink { draftChanges += 1 }
+        let c3 = coordinator.transferProgressState.objectWillChange.sink { transferChanges += 1 }
+        defer {
+            c1.cancel()
+            c2.cancel()
+            c3.cancel()
+        }
+
+        coordinator.commentDraft = "First"
+        coordinator.commentDraft = "Second"
+        coordinator.transferProgressText = "Fetching 10%"
+        coordinator.transferProgressText = "Fetching 50%"
+
+        XCTAssertEqual(coordinatorChanges, 0,
+                       "Draft and transfer progress ticks must not fire GitDiffReviewCoordinator.objectWillChange")
+        XCTAssertEqual(draftChanges, 2)
+        XCTAssertEqual(transferChanges, 2)
+        XCTAssertEqual(coordinator.commentDraft, "Second")
+        XCTAssertEqual(coordinator.transferProgressText, "Fetching 50%")
+    }
+
+    func testInspectorControllerCollapsedVisibilityLifecycleAndDraftPreservation() async throws {
+        let p1 = PaneKey.local(701)
+        let p2 = PaneKey.local(702)
+        let controller = InspectorController(focusedPane: p1, mode: .diff)
+        var fetchCount = 0
+
+        controller.diffState.isConnected = { _ in true }
+        controller.diffState.supportsGitDiff = { _ in true }
+        controller.diffState.supportsGitDiffScopes = { _ in true }
+        controller.diffState.fetchDiff = { pane, _, completion in
+            fetchCount += 1
+            let file = GitDiffFile(path: "Sources/A.swift", status: .modified, added: 1, removed: 0, patch: "@@ -1 +1 @@\n+x\n")
+            completion(.success(GitDiff(root: "/repo/\(pane.id)", branch: "main", files: [file])))
+        }
+
+        let info2 = makePaneInfo(id: 702, git: GitInfo(root: "/repo/702", branch: "main", added: 1, removed: 0))
+        SessionManager.shared.panes[p2] = info2
+        defer { SessionManager.shared.panes.removeValue(forKey: p2) }
+
+        // Starts collapsed (`isVisible == false`): updateFocus & scheduleReloadIfActive must not fetch.
+        XCTAssertFalse(controller.state.isVisible)
+        XCTAssertFalse(controller.diffState.isActive)
+        controller.updateFocus(p2)
+        controller.diffState.scheduleReloadIfActive(paneInfo: info2, delayNs: 5_000_000)
+        try await Task.sleep(nanoseconds: 25_000_000)
+        XCTAssertEqual(fetchCount, 0, "Collapsed inspector must not fetch diffs")
+
+        // Transitioning isVisible false -> true resumes & triggers reloadIfNeeded.
+        controller.setVisible(true)
+        XCTAssertTrue(controller.diffState.isActive)
+        XCTAssertEqual(fetchCount, 1)
+        XCTAssertEqual(controller.diffState.diff?.root, "/repo/702")
+
+        // Populate review draft, target, and scroll offset; collapse & switch mode -> all must survive.
+        controller.diffState.reviewCoordinator.beginFileReview(
+            file: GitDiffFile(path: "Sources/A.swift", status: .modified),
+            diffState: controller.diffState
+        )
+        controller.diffState.reviewCoordinator.commentDraft = "Keep this draft"
+        controller.diffState.setScrollOffset(CGPoint(x: 12, y: 340), for: "Sources/A.swift")
+
+        controller.mode = .tasks
+        XCTAssertFalse(controller.diffState.isActive)
+        controller.setVisible(false)
+        controller.setVisible(true)
+        controller.mode = .diff
+        XCTAssertTrue(controller.diffState.isActive)
+        XCTAssertEqual(controller.diffState.reviewCoordinator.commentDraft, "Keep this draft")
+        XCTAssertEqual(controller.diffState.reviewCoordinator.activeTarget, .file(path: "Sources/A.swift"))
+        XCTAssertEqual(controller.diffState.scrollOffset(for: "Sources/A.swift"), CGPoint(x: 12, y: 340))
+
+        // Verify TabSplitViewController syncs isVisible on init, setInspectorOpen, and KVO collapse changes.
+        try requireMetal()
+        let content = TabContentView(root: .leaf(p1), focused: p1, zoomed: nil)
+        defer { content.detachAll() }
+        let split = TabSplitViewController(content: content, width: 220, inspector: controller)
+        XCTAssertFalse(split.isInspectorOpen)
+        XCTAssertFalse(controller.state.isVisible)
+
+        split.setInspectorOpen(true, animated: false)
+        XCTAssertTrue(split.isInspectorOpen)
+        XCTAssertTrue(controller.state.isVisible)
+
+        split.setInspectorOpen(false, animated: false)
+        XCTAssertFalse(split.isInspectorOpen)
+        XCTAssertFalse(controller.state.isVisible)
+    }
+
+    func testGitDiffInspectorIsolationIgnoresUnrelatedStreamTodoAndDraftUpdates() async throws {
+        let pFocused = PaneKey.local(801)
+        let pOther = PaneKey.local(802)
+        let savedFocused = SessionManager.shared.panes[pFocused]
+        let savedOther = SessionManager.shared.panes[pOther]
+        defer {
+            if let savedFocused { SessionManager.shared.panes[pFocused] = savedFocused }
+            else { SessionManager.shared.panes.removeValue(forKey: pFocused) }
+            if let savedOther { SessionManager.shared.panes[pOther] = savedOther }
+            else { SessionManager.shared.panes.removeValue(forKey: pOther) }
+            TodoStore.shared.applyEvent(["list": ["pane": 802]], host: localHost)
+        }
+
+        SessionManager.shared.panes[pFocused] = makePaneInfo(
+            id: 801,
+            git: GitInfo(root: "/repo", branch: "main", added: 1, removed: 0)
+        )
+        SessionManager.shared.panes[pOther] = makePaneInfo(
+            id: 802,
+            git: GitInfo(root: "/other", branch: "feat", added: 2, removed: 1)
+        )
+
+        let controller = InspectorController(focusedPane: pFocused, mode: .diff)
+        var fetchCount = 0
+        controller.diffState.isConnected = { _ in true }
+        controller.diffState.supportsGitDiff = { _ in true }
+        controller.diffState.supportsGitDiffScopes = { _ in true }
+        controller.diffState.fetchDiff = { _, _, completion in
+            fetchCount += 1
+            let file = GitDiffFile(path: "Sources/App.swift", status: .modified, added: 1, removed: 0, patch: "@@ -1 +1 @@\n+x\n")
+            completion(.success(GitDiff(root: "/repo", branch: "main", files: [file])))
+        }
+
+        controller.setVisible(true)
+        controller.loadViewIfNeeded()
+        controller.view.frame = NSRect(x: 0, y: 0, width: 360, height: 600)
+        controller.view.layoutSubtreeIfNeeded()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        let baselineFetches = fetchCount
+        XCTAssertGreaterThanOrEqual(baselineFetches, 1)
+
+        // Mutate unrelated pane stream, TodoStore, and commentDraft -> must NOT re-trigger diff fetches.
+        AgentStreamStore.shared.notePaneInfoUpdated(
+            makePaneInfo(id: 802, agent: makeAgent(status: .working), git: GitInfo(root: "/other", branch: "feat", added: 99, removed: 0))
+        )
+        TodoStore.shared.applyUpdatedList(
+            TodoList(
+                list: .pane(802),
+                groups: [TodoGroup(title: "Other", progress: nil, items: [TodoItem(id: 1, text: "Task", status: .pending)])],
+                nextID: 2,
+                rev: 1,
+                updatedAtMs: 1
+            ),
+            host: localHost
+        )
+        controller.diffState.reviewCoordinator.commentDraft = "Typing in composer..."
+
+        // Also update focused pane with unchanged git/cwd -> key unchanged -> must NOT re-fetch.
+        let sameGitFocused = makePaneInfo(
+            id: 801,
+            agent: makeAgent(status: .working),
+            git: GitInfo(root: "/repo", branch: "main", added: 1, removed: 0)
+        )
+        SessionManager.shared.panes[pFocused] = sameGitFocused
+        AgentStreamStore.shared.notePaneInfoUpdated(sameGitFocused)
+
+        try await Task.sleep(nanoseconds: 220_000_000)
+        XCTAssertEqual(fetchCount, baselineFetches,
+                       "Unrelated pane updates, todo updates, draft edits, and non-git focused updates must not re-fetch diff")
+
+        // Rapid burst of git changes on focused pane -> debounced into 1 fetch after 150 ms.
+        for added in UInt32(2)...UInt32(5) {
+            let changed = makePaneInfo(
+                id: 801,
+                git: GitInfo(root: "/repo", branch: "main", added: added, removed: 0)
+            )
+            SessionManager.shared.panes[pFocused] = changed
+            AgentStreamStore.shared.notePaneInfoUpdated(changed)
+        }
+        let deadline = Date().addingTimeInterval(2.0)
+        while fetchCount < baselineFetches + 1 && Date() < deadline {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(fetchCount, baselineFetches + 1, "Rapid git count bursts should coalesce into a single debounced reload")
+
+        // Verify InspectorModeBar and DiffSubHeaderAndScopeSection stay reactive after switching focusedPane!
+        controller.updateFocus(pOther)
+        let afterSwitchFetches = fetchCount
+        let updatedOtherGit = GitInfo(root: "/other", branch: "feat", added: 105, removed: 2)
+        let updatedOtherInfo = makePaneInfo(id: 802, git: updatedOtherGit)
+        SessionManager.shared.panes[pOther] = updatedOtherInfo
+        AgentStreamStore.shared.notePaneInfoUpdated(updatedOtherInfo)
+
+        let switchDeadline = Date().addingTimeInterval(2.0)
+        while (fetchCount < afterSwitchFetches + 1 || controller.state.modeBarGitSummaryForTesting != updatedOtherGit)
+                && Date() < switchDeadline {
+            try await Task.sleep(nanoseconds: 25_000_000)
+        }
+        XCTAssertEqual(controller.state.modeBarGitSummaryForTesting, updatedOtherGit,
+                       "InspectorModeBar must update git badge when focusedPane switches and receives $paneInfoRevision updates")
+        XCTAssertEqual(fetchCount, afterSwitchFetches + 1,
+                       "DiffSubHeaderAndScopeSection must observe $paneInfoRevision on the newly focused pane")
+    }
 }
