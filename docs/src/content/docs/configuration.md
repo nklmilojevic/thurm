@@ -134,6 +134,8 @@ the defaults alone.
 | `quit` | Thurm > Quit Thurm |
 | `new_tab` | Shell > New Tab |
 | `new_workspace` | Shell > New Workspace |
+| `new_agent_task` | Shell > New Agent Task… |
+| `compare_arena` | Shell > Compare Agents in Arena… |
 | `switch_workspace` | Shell > Switch Workspace… |
 | `switch_agent` | Shell > Switch to Agent… |
 | `agent_attention_inbox` | Shell > Agent Attention Inbox… |
