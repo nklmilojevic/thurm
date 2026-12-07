@@ -1377,12 +1377,14 @@ final class GridSnapshot: MacOSMainActor {
         let clusters = row < rowClusters.count ? rowClusters[row] : [:]
         for c in 0..<cols {
             let cell = cells[row * cols + c]
-            if cell.flags & CellFlag.wideSpacer != 0 { continue }
+            if (cell.flags & CellFlag.wideSpacer) != 0 { continue }
             var text = " "
-            if let cl = clusters[c] {
-                text = cl
-            } else if cell.ch > 32, let us = Unicode.Scalar(cell.ch) {
-                text = String(Character(us))
+            if (cell.flags & CellFlag.hidden) == 0 {
+                if let cl = clusters[c] {
+                    text = cl
+                } else if cell.ch > 32, let us = Unicode.Scalar(cell.ch) {
+                    text = String(Character(us))
+                }
             }
             for u in text.utf16 {
                 units.append(u)
@@ -1653,6 +1655,250 @@ struct RenderParams: MacOSMainActor {
     #else
     var onSubmit: ((_ commands: MTLCommandBuffer, _ drawable: any CAMetalDrawable) -> Void)? = nil
     #endif
+    /// Semantic command blocks (OSC 133/633) for gutter rails, duration badges, and fold summaries.
+    var commandBlocks: [CommandBlockInfo] = []
+    /// Command block currently hovered in the gutter/summary row, if any.
+    var hoveredBlockId: UInt64? = nil
+}
+
+/// Pure, platform-agnostic geometry & layout helpers for non-invasive command block rendering.
+/// Grid cell origins (`padX + col * fcw`) are never altered; gutter rails live inside left padding
+/// (or the leftmost 2-2.5px edge when `padX` is narrow) and right-aligned duration/exit pills
+/// never overlap prompt or RPROMPT text.
+enum CommandBlockRenderLayout {
+    struct GutterGeometry: Equatable, Sendable {
+        let railX: Float
+        let railWidth: Float
+        let badgeX: Float
+        let badgeWidth: Float
+    }
+
+    struct PillPlacement: Equatable, Sendable {
+        let rect: SIMD4<Float>
+        let textX: Float
+        let cornerRadius: Float
+    }
+
+    struct FoldSummaryLayout: Equatable, Sendable {
+        let stripRect: SIMD4<Float>
+        let stripRadius: Float
+        let pillRect: SIMD4<Float>?
+        let textX: Float
+        let pillRadius: Float
+        let label: String
+    }
+
+    nonisolated static func gutterGeometry(padX: Int, cellWidth: Float, viewportWidth: Int) -> GutterGeometry {
+        let vw = max(0, Float(viewportWidth))
+        let px = Float(padX)
+        let railW: Float = padX >= 8 ? 2.5 : 2.0
+        let rawRailX: Float
+        if padX >= 8 {
+            rawRailX = max(1.0, px - railW - 3.0)
+        } else if padX >= 3 {
+            rawRailX = max(0.0, px - railW)
+        } else {
+            rawRailX = 0.0
+        }
+        let rx0 = max(0.0, min(vw, rawRailX))
+        let rx1 = max(rx0, min(vw, rawRailX + railW))
+
+        let badgeW: Float
+        let badgeX: Float
+        if padX >= 6 {
+            let maxW = min(max(4.0, px - 2.0), max(8.0, cellWidth * 0.75))
+            let rawX = max(1.0, px - maxW - 1.5)
+            let bx0 = max(0.0, min(vw, rawX))
+            let bx1 = max(bx0, min(vw, min(px - 1.0, rawX + maxW)))
+            badgeX = bx0
+            badgeW = bx1 - bx0
+        } else {
+            badgeX = 0
+            badgeW = 0
+        }
+
+        return GutterGeometry(railX: rx0, railWidth: rx1 - rx0, badgeX: badgeX, badgeWidth: badgeW)
+    }
+
+    nonisolated static func shouldShowGutter(block: CommandBlockInfo, hoveredBlockId: UInt64?) -> Bool {
+        if hoveredBlockId == block.id { return true }
+        if block.folded && block.hiddenOutputLines > 0 { return true }
+        if block.phase == .running { return true }
+        if let code = block.exitCode, code != 0 { return true }
+        if (block.durationMs ?? 0) >= CommandBlockDurationFormatter.minimumDisplayMilliseconds { return true }
+        return block.totalOutputLines >= 2
+    }
+
+    nonisolated static func visibleRowRange(block: CommandBlockInfo, rows: Int, hasPeek: Bool) -> ClosedRange<Int>? {
+        guard rows > 0 else { return nil }
+        guard block.viewportPromptRow != nil || block.viewportEndRow != nil else { return nil }
+        let minRow = hasPeek ? -1 : 0
+        if let s = block.viewportPromptRow, s >= rows { return nil }
+        if let e = block.viewportEndRow, e < minRow { return nil }
+        let visStart = max(minRow, block.viewportPromptRow ?? minRow)
+        let visEnd = min(rows - 1, block.viewportEndRow ?? (rows - 1))
+        guard visStart <= visEnd else { return nil }
+        return visStart...visEnd
+    }
+
+    /// Exclusive end column (`0...cols`) of visible text or custom-background cells on `row`.
+    /// Uses `snapshot.rowText(row)` so SGR 8 `CellFlag.hidden` cells are blanked before measuring.
+    #if os(macOS)
+    @MainActor
+    #endif
+    static func occupiedEndColumn(snapshot: GridSnapshot, row: Int) -> Int {
+        guard snapshot.valid, row >= 0, row < snapshot.rows, snapshot.cols > 0 else {
+            return snapshot.cols
+        }
+        let cols = snapshot.cols
+        let (text, colMap) = snapshot.rowText(row)
+        let utf16 = Array(text.utf16)
+        let count = min(utf16.count, colMap.count)
+        var lastCol = -1
+        for i in stride(from: count - 1, through: 0, by: -1) {
+            let u = utf16[i]
+            if u != 32 && u != 9 && u != 0 {
+                lastCol = colMap[i]
+                break
+            }
+        }
+        var occupiedEnd = 0
+        if lastCol >= 0 {
+            let cell = snapshot.cell(col: lastCol, row: row)
+            let isWide = (cell.map { ($0.flags & CellFlag.wide) != 0 }) ?? false
+            occupiedEnd = min(cols, lastCol + (isWide ? 2 : 1))
+        }
+        for c in stride(from: cols - 1, through: occupiedEnd, by: -1) {
+            if let cell = snapshot.cell(col: c, row: row),
+               (cell.flags & CellFlag.defaultBackground) == 0 {
+                occupiedEnd = max(occupiedEnd, c + 1)
+                break
+            }
+        }
+        for placement in snapshot.images {
+            let startRow = Int(placement.row)
+            let spanRows = max(1, Int(placement.rows))
+            if row >= startRow && row < startRow + spanRows {
+                let endCol = min(cols, Int(placement.col) + max(1, Int(placement.cols)))
+                occupiedEnd = max(occupiedEnd, endCol)
+            }
+        }
+        return occupiedEnd
+    }
+
+    nonisolated static func rightBadgePlacement(
+        promptRow: Int,
+        labelScalarCount: Int,
+        occupiedEndCol: Int,
+        cols: Int,
+        rows: Int,
+        padX: Float,
+        padY: Float,
+        cellWidth: Float,
+        cellHeight: Float,
+        scrollY: Float,
+        anchorY: Float,
+        viewportWidth: Float
+    ) -> PillPlacement? {
+        guard promptRow >= 0, promptRow < rows, cols > 0, labelScalarCount > 0,
+              cellWidth > 0, cellHeight > 0, viewportWidth > 0 else {
+            return nil
+        }
+        let horizPad = max(4.0, (cellWidth * 0.55).rounded())
+        let rightMargin = max(2.0, (cellWidth * 0.4).rounded())
+        let pillW = Float(labelScalarCount) * cellWidth + horizPad * 2.0
+        let pillH = max(4.0, cellHeight - 2.0)
+        let gridRight = min(viewportWidth, padX + Float(cols) * cellWidth)
+        let pillX = gridRight - rightMargin - pillW
+        let minAllowedX = padX + Float(occupiedEndCol) * cellWidth + max(4.0, cellWidth * 0.5)
+        guard pillX >= minAllowedX, pillX >= padX, pillX + pillW <= viewportWidth else {
+            return nil
+        }
+        let rowY = padY + Float(promptRow) * cellHeight + scrollY + anchorY
+        let pillY = rowY + (cellHeight - pillH) * 0.5
+        let radius = min(pillH * 0.5, min(cellWidth, cellHeight) * 0.45)
+        return PillPlacement(
+            rect: SIMD4<Float>(pillX, pillY, pillW, pillH),
+            textX: pillX + horizPad,
+            cornerRadius: radius
+        )
+    }
+
+    nonisolated static func foldSummaryLabel(hiddenLines: UInt32, maxCols: Int) -> String {
+        let full = "▸ \(hiddenLines) \(hiddenLines == 1 ? "line" : "lines") folded"
+        if maxCols >= full.unicodeScalars.count {
+            return full
+        }
+        let medium = "▸ \(hiddenLines) folded"
+        if maxCols >= medium.unicodeScalars.count {
+            return medium
+        }
+        let compact = "▸ \(hiddenLines)L"
+        if maxCols >= compact.unicodeScalars.count {
+            return compact
+        }
+        return String(compact.unicodeScalars.prefix(max(0, maxCols)).map(Character.init))
+    }
+
+    nonisolated static func foldSummaryLayout(
+        summaryRow: Int,
+        hiddenLines: UInt32,
+        cols: Int,
+        rows: Int,
+        hasPeek: Bool,
+        padX: Float,
+        padY: Float,
+        cellWidth: Float,
+        cellHeight: Float,
+        scrollY: Float,
+        anchorY: Float,
+        viewportWidth: Float
+    ) -> FoldSummaryLayout? {
+        let minRow = hasPeek ? -1 : 0
+        guard summaryRow >= minRow, summaryRow < rows, cols > 0, hiddenLines > 0,
+              cellWidth > 0, cellHeight > 0, viewportWidth > 0 else {
+            return nil
+        }
+        let gridLeft = max(0.0, padX)
+        let gridRight = min(viewportWidth, padX + Float(cols) * cellWidth)
+        let gridW = gridRight - gridLeft
+        guard gridW > 0 else { return nil }
+
+        let rowY = padY + Float(summaryRow) * cellHeight + scrollY + anchorY
+        let stripH = max(1.0, cellHeight - 1.0)
+        let stripRect = SIMD4<Float>(gridLeft, rowY + 0.5, gridW, stripH)
+        let stripRadius = min(4.0, min(cellWidth, cellHeight) * 0.25)
+
+        let horizPad = max(4.0, (cellWidth * 0.5).rounded())
+        let leftMargin = max(2.0, (cellWidth * 0.4).rounded())
+        let maxBadgeCols = max(0, Int(((gridW - leftMargin - horizPad * 2.0) / cellWidth).rounded(.down)))
+        if maxBadgeCols >= 4 {
+            let label = foldSummaryLabel(hiddenLines: hiddenLines, maxCols: maxBadgeCols)
+            if !label.isEmpty {
+                let pillW = min(gridW - leftMargin, Float(label.unicodeScalars.count) * cellWidth + horizPad * 2.0)
+                let pillH = max(4.0, cellHeight - 2.0)
+                let pillX = gridLeft + leftMargin
+                let pillY = rowY + (cellHeight - pillH) * 0.5
+                let pillRadius = min(pillH * 0.5, min(cellWidth, cellHeight) * 0.45)
+                return FoldSummaryLayout(
+                    stripRect: stripRect,
+                    stripRadius: stripRadius,
+                    pillRect: SIMD4<Float>(pillX, pillY, pillW, pillH),
+                    textX: pillX + horizPad,
+                    pillRadius: pillRadius,
+                    label: label
+                )
+            }
+        }
+        return FoldSummaryLayout(
+            stripRect: stripRect,
+            stripRadius: stripRadius,
+            pillRect: nil,
+            textX: gridLeft,
+            pillRadius: 0,
+            label: ""
+        )
+    }
 }
 
 private enum DrawClip {
@@ -2176,7 +2422,11 @@ final class TerminalRenderer: MacOSMainActor {
     private var bandGlyphQuads: [QuadInstance] = []
     private var bandDecorations: [QuadInstance] = []
     private var bandCursorOver: [QuadInstance] = []
+    private var blockBackgrounds: [QuadInstance] = []
+    private var blockGlyphs: [QuadInstance] = []
     private var overlay: [QuadInstance] = []
+    var commandBlockBackgroundQuadsForTesting: [QuadInstance] { blockBackgrounds }
+    var commandBlockGlyphQuadsForTesting: [QuadInstance] { blockGlyphs }
     private var activeCursorRect: SIMD4<Float> = .zero
     private var activeCursorInBand = false
     private var activeCursorTextColor: SIMD4<Float> = .zero
@@ -2322,6 +2572,8 @@ final class TerminalRenderer: MacOSMainActor {
         bandGlyphQuads.removeAll(keepingCapacity: true)
         bandDecorations.removeAll(keepingCapacity: true)
         bandCursorOver.removeAll(keepingCapacity: true)
+        blockBackgrounds.removeAll(keepingCapacity: true)
+        blockGlyphs.removeAll(keepingCapacity: true)
         overlay.removeAll(keepingCapacity: true)
         activeCursorRect = .zero
         activeCursorInBand = false
@@ -2597,6 +2849,8 @@ final class TerminalRenderer: MacOSMainActor {
             for (quad, tex) in imgs.bandAbove { append([quad], texture: tex, clip: .band) }
             append(bandCursorOver, clip: .band)
         }
+        append(blockBackgrounds, clip: .grid)
+        append(blockGlyphs, clip: .grid)
         let overlayStart = segments.count
         append(overlay, clip: .full)
 
@@ -3084,6 +3338,8 @@ final class TerminalRenderer: MacOSMainActor {
         bandGlyphQuads.removeAll(keepingCapacity: true)
         bandDecorations.removeAll(keepingCapacity: true)
         bandCursorOver.removeAll(keepingCapacity: true)
+        blockBackgrounds.removeAll(keepingCapacity: true)
+        blockGlyphs.removeAll(keepingCapacity: true)
         overlay.removeAll(keepingCapacity: true)
         activeCursorRect = .zero
         activeCursorInBand = false
@@ -3097,6 +3353,9 @@ final class TerminalRenderer: MacOSMainActor {
         colors.set(p.colors)
         if snapshot.valid {
             buildGrid(p)
+            // Emitted outside `cachedRows`'s dirty-row skip path so completion, duration updates,
+            // hover highlights, and fold changes render even when VT cells did not dirty.
+            buildCommandBlockQuads(p)
         }
 
         // Unfocused split dimming and bell flash.
@@ -3657,6 +3916,271 @@ final class TerminalRenderer: MacOSMainActor {
                     bandCursorOver.append(contentsOf: quads)
                 } else {
                     cursorOver.append(contentsOf: quads)
+                }
+            }
+        }
+    }
+
+    private func emitSyntheticPillText(_ text: String,
+                                       atX startX: Float,
+                                       baselineY: Float,
+                                       color: SIMD4<Float>,
+                                       shaper: FontShaper,
+                                       into out: inout [QuadInstance]) {
+        let scalars = Array(text.unicodeScalars)
+        guard !scalars.isEmpty else { return }
+        var cells: [thurm_cell] = []
+        cells.reserveCapacity(scalars.count)
+        for us in scalars {
+            var c = thurm_cell()
+            c.ch = us.value
+            c.fg = 0xFFFFFF
+            c.bg = 0
+            c.ul = kNoColor
+            c.flags = CellFlag.defaultBackground
+            cells.append(c)
+        }
+        let cw = shaper.cellWidth
+        let ch = shaper.cellHeight
+        let fcw = Float(cw)
+        let shaped = cells.withUnsafeBufferPointer { shaper.shapeRow($0, clusters: [:]) }
+        for g in shaped {
+            guard g.col < cells.count else { continue }
+            guard let entry = shaper.glyphs.lookup(
+                for: GlyphKey(font: g.font, glyph: g.glyph, span: g.span),
+                font: shaper.font(g.font),
+                isColor: g.color,
+                cell: CellBox(width: cw, height: ch, baseline: shaper.baseline)
+            ) else {
+                // Transient GlyphAtlas allocation failure: retry on next scheduled frame.
+                retryLater(nowProvider())
+                continue
+            }
+            if entry.isEmpty { continue }
+            let gx = (startX + Float(g.col) * fcw + g.x.rounded() + entry.left).rounded()
+            let gy = (baselineY - g.y.rounded() - entry.top).rounded()
+            out.append(QuadInstance(
+                rect: SIMD4<Float>(gx, gy, entry.w, entry.h),
+                uv: SIMD4<Float>(entry.x, entry.y, entry.x + entry.w, entry.y + entry.h),
+                color: entry.color ? SIMD4<Float>(1, 1, 1, color.w) : color,
+                kind: entry.color ? QuadKind.colorGlyph : QuadKind.grayGlyph
+            ))
+        }
+    }
+
+    private func buildCommandBlockQuads(_ p: RenderParams) {
+        guard snapshot.valid, !p.commandBlocks.isEmpty else { return }
+        let info = snapshot.info
+        guard (info.modes & TermMode.altScreen) == 0 else { return }
+        let cols = snapshot.cols
+        let rows = snapshot.rows
+        guard cols > 0, rows > 0, p.viewportWidth > 0, p.viewportHeight > 0 else { return }
+
+        let shaper = p.shaper
+        let fcw = Float(shaper.cellWidth)
+        let fch = Float(shaper.cellHeight)
+        guard fcw > 0, fch > 0 else { return }
+
+        let vw = Float(p.viewportWidth)
+        let padX = Float(p.padX)
+        let padY = Float(p.padY)
+        let anchorY = anchorOffsetY(p)
+        let hasPeek = p.scrollY > 0 && snapshot.peekCells.count == cols
+        // Scale alpha with p.opacity when Metal owns the background alpha; when macOS draws
+        // translucent backdrop in CALayer (`backgroundInLayer == true`), keep crisp straight alpha
+        // so `coverPipeline` (`overlay`) dims/flashes consistently.
+        let alphaScale: Float = p.backgroundInLayer ? 1.0 : min(1.0, max(0.0, p.opacity))
+        guard alphaScale > 0 else { return }
+
+        let isDark = ColorAdjuster.luminance(info.background, p3: p.colors.displayP3) < 0.5
+        let failRGB: UInt32 = isDark ? 0xF87171 : 0xCF222E
+        let runningRGB: UInt32 = isDark ? 0x58A6FF : 0x0969DA
+        let foldRGB: UInt32 = isDark ? 0x7AA2F7 : 0x2563EB
+        let neutralRGB: UInt32 = info.foreground
+
+        let gridTopY = padY + anchorY
+        let gridBottomY = padY + anchorY + Float(rows) * fch
+        let gutter = CommandBlockRenderLayout.gutterGeometry(
+            padX: p.padX,
+            cellWidth: fcw,
+            viewportWidth: p.viewportWidth
+        )
+        let cursorOnViewport = (info.modes & TermMode.showCursor) != 0
+            && info.cursor_shape != CursorShapeCode.hidden
+            && info.display_offset == 0
+
+        for block in p.commandBlocks {
+            let isHovered = p.hoveredBlockId == block.id
+            let isFailed = (block.exitCode ?? 0) != 0
+            let isRunning = block.phase == .running
+            let isFolded = block.folded && block.hiddenOutputLines > 0
+
+            let accentRGB: UInt32
+            if isFailed {
+                accentRGB = failRGB
+            } else if isRunning {
+                accentRGB = runningRGB
+            } else if isFolded || isHovered {
+                accentRGB = foldRGB
+            } else {
+                accentRGB = neutralRGB
+            }
+
+            // 1. Folded summary row strip + "▸ N lines folded" pill.
+            if isFolded,
+               let summaryRow = block.viewportEndRow ?? block.viewportPromptRow.map({
+                   $0 + max(0, block.outputAbsRow - block.promptAbsRow)
+               }),
+               let foldLayout = CommandBlockRenderLayout.foldSummaryLayout(
+                   summaryRow: summaryRow,
+                   hiddenLines: block.hiddenOutputLines,
+                   cols: cols,
+                   rows: rows,
+                   hasPeek: hasPeek,
+                   padX: padX,
+                   padY: padY,
+                   cellWidth: fcw,
+                   cellHeight: fch,
+                   scrollY: p.scrollY,
+                   anchorY: anchorY,
+                   viewportWidth: vw
+               ) {
+                let sr = foldLayout.stripRadius
+                let stripAlpha: Float = (isHovered ? 0.14 : 0.08) * alphaScale
+                blockBackgrounds.append(QuadInstance(
+                    rect: foldLayout.stripRect,
+                    uv: SIMD4<Float>(sr, sr, sr, sr),
+                    color: rgba(accentRGB, stripAlpha),
+                    kind: QuadKind.roundedRect
+                ))
+                if let pillRect = foldLayout.pillRect, !foldLayout.label.isEmpty {
+                    let pr = foldLayout.pillRadius
+                    let pillAlpha: Float = (isHovered ? 0.28 : 0.18) * alphaScale
+                    blockBackgrounds.append(QuadInstance(
+                        rect: pillRect,
+                        uv: SIMD4<Float>(pr, pr, pr, pr),
+                        color: rgba(accentRGB, pillAlpha),
+                        kind: QuadKind.roundedRect
+                    ))
+                    let textRGB = ColorAdjuster.contrasted(info.foreground, over: info.background, minimum: 4.5, p3: p.colors.displayP3)
+                    let baselineY = padY + Float(summaryRow) * fch + p.scrollY + anchorY + Float(shaper.baseline)
+                    emitSyntheticPillText(
+                        foldLayout.label,
+                        atX: foldLayout.textX,
+                        baselineY: baselineY,
+                        color: rgba(textRGB, 0.92 * alphaScale),
+                        shaper: shaper,
+                        into: &blockGlyphs
+                    )
+                }
+            }
+
+            // 2. Left gutter rail & prompt status/fold indicator.
+            if CommandBlockRenderLayout.shouldShowGutter(block: block, hoveredBlockId: p.hoveredBlockId),
+               let visRange = CommandBlockRenderLayout.visibleRowRange(block: block, rows: rows, hasPeek: hasPeek),
+               gutter.railWidth > 0 {
+                let rawTop = padY + anchorY + p.scrollY + Float(visRange.lowerBound) * fch + 1.0
+                let rawBot = padY + anchorY + p.scrollY + Float(visRange.upperBound + 1) * fch - 1.0
+                let railTop = max(gridTopY, rawTop)
+                let railBot = min(gridBottomY, rawBot)
+                if railBot > railTop {
+                    let rw = gutter.railWidth
+                    let rh = railBot - railTop
+                    let rr = min(rw * 0.5, rh * 0.5)
+                    let railAlpha: Float
+                    if isHovered {
+                        railAlpha = 0.85 * alphaScale
+                    } else if isFailed || isRunning || isFolded {
+                        railAlpha = 0.65 * alphaScale
+                    } else {
+                        railAlpha = 0.24 * alphaScale
+                    }
+                    blockBackgrounds.append(QuadInstance(
+                        rect: SIMD4<Float>(gutter.railX, railTop, rw, rh),
+                        uv: SIMD4<Float>(rr, rr, rr, rr),
+                        color: rgba(accentRGB, railAlpha),
+                        kind: QuadKind.roundedRect
+                    ))
+                }
+
+                if gutter.badgeWidth >= 4,
+                   let promptRow = block.viewportPromptRow,
+                   promptRow >= (hasPeek ? -1 : 0),
+                   promptRow < rows {
+                    let rowTop = padY + anchorY + p.scrollY + Float(promptRow) * fch
+                    let bh = min(max(6.0, fch * 0.42), max(4.0, fch - 2.0))
+                    let by = rowTop + (fch - bh) * 0.5
+                    let clippedTop = max(gridTopY, by)
+                    let clippedBot = min(gridBottomY, by + bh)
+                    if clippedBot > clippedTop {
+                        let bw = gutter.badgeWidth
+                        let ch = clippedBot - clippedTop
+                        let br = min(min(bw, ch) * 0.4, 3.0)
+                        let pillAlpha: Float = (isHovered ? 0.34 : (isFailed || isFolded ? 0.24 : 0.16)) * alphaScale
+                        blockBackgrounds.append(QuadInstance(
+                            rect: SIMD4<Float>(gutter.badgeX, clippedTop, bw, ch),
+                            uv: SIMD4<Float>(br, br, br, br),
+                            color: rgba(accentRGB, pillAlpha),
+                            kind: QuadKind.roundedRect
+                        ))
+                        // Crisp inner indicator bar (wider horizontal accent when folded, compact dot otherwise).
+                        let dotW = isFolded ? max(2.0, bw * 0.55) : min(bw * 0.45, ch * 0.45)
+                        let dotH = isFolded ? max(1.5, ch * 0.24) : dotW
+                        let dotX = gutter.badgeX + (bw - dotW) * 0.5
+                        let dotY = clippedTop + (ch - dotH) * 0.5
+                        let dr = min(dotW, dotH) * 0.5
+                        blockBackgrounds.append(QuadInstance(
+                            rect: SIMD4<Float>(dotX, dotY, dotW, dotH),
+                            uv: SIMD4<Float>(dr, dr, dr, dr),
+                            color: rgba(accentRGB, (isHovered ? 0.95 : 0.85) * alphaScale),
+                            kind: QuadKind.roundedRect
+                        ))
+                    }
+                }
+            }
+
+            // 3. Right-aligned duration & exit badge on finished prompt row (non-overlapping).
+            if let badgeText = CommandBlockDurationFormatter.badgeText(for: block),
+               let promptRow = block.viewportPromptRow,
+               promptRow >= 0, promptRow < rows {
+                var occupiedEnd = CommandBlockRenderLayout.occupiedEndColumn(snapshot: snapshot, row: promptRow)
+                if cursorOnViewport && Int(info.cursor_row) == promptRow {
+                    let cursorEnd = min(cols, Int(info.cursor_col) + (info.cursor_wide ? 2 : 1))
+                    occupiedEnd = max(occupiedEnd, cursorEnd)
+                }
+                if let placement = CommandBlockRenderLayout.rightBadgePlacement(
+                    promptRow: promptRow,
+                    labelScalarCount: badgeText.unicodeScalars.count,
+                    occupiedEndCol: occupiedEnd,
+                    cols: cols,
+                    rows: rows,
+                    padX: padX,
+                    padY: padY,
+                    cellWidth: fcw,
+                    cellHeight: fch,
+                    scrollY: p.scrollY,
+                    anchorY: anchorY,
+                    viewportWidth: vw
+                ) {
+                    let pr = placement.cornerRadius
+                    let bgAlpha: Float = (isFailed ? (isHovered ? 0.28 : 0.18) : (isHovered ? 0.22 : 0.13)) * alphaScale
+                    blockBackgrounds.append(QuadInstance(
+                        rect: placement.rect,
+                        uv: SIMD4<Float>(pr, pr, pr, pr),
+                        color: rgba(accentRGB, bgAlpha),
+                        kind: QuadKind.roundedRect
+                    ))
+                    let rawTextRGB = isFailed ? failRGB : info.foreground
+                    let textRGB = ColorAdjuster.contrasted(rawTextRGB, over: info.background, minimum: 4.5, p3: p.colors.displayP3)
+                    let baselineY = padY + Float(promptRow) * fch + p.scrollY + anchorY + Float(shaper.baseline)
+                    emitSyntheticPillText(
+                        badgeText,
+                        atX: placement.textX,
+                        baselineY: baselineY,
+                        color: rgba(textRGB, (isFailed ? 0.95 : 0.82) * alphaScale),
+                        shaper: shaper,
+                        into: &blockGlyphs
+                    )
                 }
             }
         }
