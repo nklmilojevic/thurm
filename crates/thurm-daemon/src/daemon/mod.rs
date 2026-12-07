@@ -2026,6 +2026,52 @@ impl Drop for Client {
     }
 }
 
+fn is_nixos_openssh_store_executable(canonical_exe: &Path) -> bool {
+    use std::path::Component;
+    let mut comps = canonical_exe.components();
+    let (
+        Some(Component::RootDir),
+        Some(Component::Normal(nix)),
+        Some(Component::Normal(store)),
+        Some(Component::Normal(pkg)),
+        Some(Component::Normal(subdir)),
+        Some(Component::Normal(bin)),
+        None,
+    ) = (
+        comps.next(),
+        comps.next(),
+        comps.next(),
+        comps.next(),
+        comps.next(),
+        comps.next(),
+        comps.next(),
+    )
+    else {
+        return false;
+    };
+    if nix != "nix" || store != "store" {
+        return false;
+    }
+    let (Some(pkg), Some(subdir), Some(bin)) = (pkg.to_str(), subdir.to_str(), bin.to_str()) else {
+        return false;
+    };
+    let Some((hash, rest)) = pkg.split_once('-') else {
+        return false;
+    };
+    if hash.len() != 32
+        || !hash
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+    {
+        return false;
+    }
+    if rest != "openssh" && !rest.strip_prefix("openssh-").is_some_and(|s| !s.is_empty()) {
+        return false;
+    }
+    (matches!(subdir, "bin" | "sbin") && bin == "sshd")
+        || (subdir == "libexec" && bin == "sshd-session")
+}
+
 pub(super) fn is_ssh_daemon_executable_for(canonical_exe: &Path, is_macos: bool) -> bool {
     if !canonical_exe.is_absolute()
         || canonical_exe.components().any(|c| {
@@ -2040,6 +2086,9 @@ pub(super) fn is_ssh_daemon_executable_for(canonical_exe: &Path, is_macos: bool)
     let Some(raw) = canonical_exe.to_str() else {
         return false;
     };
+    if raw.contains("//") {
+        return false;
+    }
     if is_macos {
         matches!(raw, "/usr/sbin/sshd" | "/usr/libexec/sshd-session")
     } else {
@@ -2051,7 +2100,7 @@ pub(super) fn is_ssh_daemon_executable_for(canonical_exe: &Path, is_macos: bool)
                 | "/usr/libexec/openssh/sshd-session"
                 | "/usr/lib/ssh/sshd-session"
                 | "/usr/libexec/sshd-session"
-        )
+        ) || is_nixos_openssh_store_executable(canonical_exe)
     }
 }
 
@@ -2068,8 +2117,9 @@ pub(super) struct RootBinaryMeta {
     pub(super) is_file: bool,
 }
 
-pub(super) fn is_trusted_root_binary_with(
+pub(super) fn is_trusted_root_binary_for(
     canonical_exe: &Path,
+    allow_nix_store_sticky: bool,
     meta: impl Fn(&Path) -> Option<RootBinaryMeta>,
 ) -> bool {
     if !canonical_exe.is_absolute()
@@ -2094,16 +2144,29 @@ pub(super) fn is_trusted_root_binary_with(
         let Some(m) = meta(dir) else {
             return false;
         };
-        if !m.is_dir || m.uid != 0 || (m.mode & 0o022) != 0 {
+        if !m.is_dir || m.uid != 0 || (m.mode & 0o002) != 0 {
+            return false;
+        }
+        if (m.mode & 0o020) != 0
+            && !(allow_nix_store_sticky && dir == Path::new("/nix/store") && (m.mode & 0o1000) != 0)
+        {
             return false;
         }
     }
     has_ancestor
 }
 
+#[cfg(test)]
+pub(super) fn is_trusted_root_binary_with(
+    canonical_exe: &Path,
+    meta: impl Fn(&Path) -> Option<RootBinaryMeta>,
+) -> bool {
+    is_trusted_root_binary_for(canonical_exe, !cfg!(target_os = "macos"), meta)
+}
+
 fn is_trusted_root_binary(canonical_exe: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    is_trusted_root_binary_with(canonical_exe, |p| {
+    is_trusted_root_binary_for(canonical_exe, !cfg!(target_os = "macos"), |p| {
         std::fs::symlink_metadata(p).ok().map(|m| RootBinaryMeta {
             uid: m.uid(),
             mode: m.mode(),

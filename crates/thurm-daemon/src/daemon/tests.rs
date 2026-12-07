@@ -5483,7 +5483,7 @@ fn is_ssh_daemon_peer_hardening_rejects_spoofs_and_requires_root_origin() {
         );
     }
 
-    // Linux system allowlist vs rejections.
+    // Linux system allowlist (including NixOS store OpenSSH) vs rejections.
     for path in [
         "/usr/sbin/sshd",
         "/usr/bin/sshd",
@@ -5491,6 +5491,10 @@ fn is_ssh_daemon_peer_hardening_rejects_spoofs_and_requires_root_origin() {
         "/usr/libexec/openssh/sshd-session",
         "/usr/lib/ssh/sshd-session",
         "/usr/libexec/sshd-session",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh/bin/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/bin/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/sbin/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/libexec/sshd-session",
     ] {
         assert!(
             is_ssh_daemon_executable_for(Path::new(path), false),
@@ -5502,7 +5506,16 @@ fn is_ssh_daemon_peer_hardening_rejects_spoofs_and_requires_root_origin() {
         "/tmp/sshd-session",
         "/home/user/.local/bin/sshd-session",
         "/usr/local/bin/sshd",
-        "/nix/store/00000000000000000000000000000000-openssh/bin/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-evil/bin/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh2/bin/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-/bin/sshd",
+        "/nix/store/short-openssh/bin/sshd",
+        "/nix/store/0123456789ABCDFGHIJKLMNPQRSVWXYZ-openssh/bin/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/bin/sshd-session",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/libexec/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/bin/sub/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/bin/bash",
+        "/nix//store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/bin/sshd",
         "/usr/sbin/sshd (deleted)",
         "/usr/sbin/./sshd",
         "/usr/sbin/../sbin/sshd",
@@ -5632,10 +5645,12 @@ fn is_ssh_daemon_peer_hardening_rejects_spoofs_and_requires_root_origin() {
     std::fs::create_dir_all(&tmp_dir).unwrap();
     let fake_sshd = tmp_dir.join("sshd");
     std::fs::write(&fake_sshd, b"#!/bin/sh\n").unwrap();
-    assert!(!is_trusted_root_binary(&fake_sshd));
+    if let Ok(canonical_fake) = std::fs::canonicalize(&fake_sshd) {
+        assert!(!is_trusted_root_binary(&canonical_fake));
+    }
     let _ = std::fs::remove_dir_all(&tmp_dir);
-    if Path::new("/usr/sbin/sshd").is_file() {
-        assert!(is_trusted_root_binary(Path::new("/usr/sbin/sshd")));
+    if let Ok(p) = std::fs::canonicalize("/usr/sbin/sshd") {
+        assert!(is_trusted_root_binary(&p));
     }
 
     // Full is_ssh_daemon_peer_with checks: parent origin, orphan rejection, symlink spoofs.
@@ -5764,6 +5779,156 @@ fn is_ssh_daemon_peer_hardening_rejects_spoofs_and_requires_root_origin() {
         |_| Some(200),
         |_| Some((0, 0)),
     ));
+}
+
+#[test]
+fn is_ssh_daemon_peer_supports_nixos_linux_sticky_store_and_rejects_mac_and_spoofs() {
+    let root_dir = RootBinaryMeta {
+        uid: 0,
+        mode: 0o040_755,
+        is_dir: true,
+        is_file: false,
+    };
+    let root_bin = RootBinaryMeta {
+        uid: 0,
+        mode: 0o100_555,
+        is_dir: false,
+        is_file: true,
+    };
+    let nix_store_sticky = RootBinaryMeta {
+        uid: 0,
+        mode: 0o041_775,
+        is_dir: true,
+        is_file: false,
+    };
+    let pkg = Path::new("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1");
+
+    for exe in [
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/bin/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/sbin/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/libexec/sshd-session",
+    ] {
+        let exe_path = PathBuf::from(exe);
+        assert!(
+            is_ssh_daemon_peer_with(
+                Some(4242),
+                false,
+                1000,
+                |_| Some(exe_path.clone()),
+                |p| Some(p.to_path_buf()),
+                |p| {
+                    is_trusted_root_binary_for(p, true, |q| {
+                        Some(if q == p {
+                            root_bin
+                        } else if q == Path::new("/nix/store") {
+                            nix_store_sticky
+                        } else {
+                            root_dir
+                        })
+                    })
+                },
+                |_| Some(300),
+                |ppid| (ppid == 300).then_some((0, 0)),
+            ),
+            "Linux NixOS store binary {exe} with 0o1775 root /nix/store must be accepted"
+        );
+
+        // macOS never accepts /nix/store OpenSSH binaries or sticky /nix/store.
+        assert!(!is_trusted_root_binary_for(&exe_path, false, |q| {
+            Some(if q == exe_path {
+                root_bin
+            } else if q == Path::new("/nix/store") {
+                nix_store_sticky
+            } else {
+                root_dir
+            })
+        }));
+        assert!(!is_ssh_daemon_peer_with(
+            Some(4242),
+            true,
+            501,
+            |_| Some(exe_path.clone()),
+            |p| Some(p.to_path_buf()),
+            |_| true,
+            |_| Some(200),
+            |_| Some((0, 0)),
+        ));
+    }
+
+    let sshd = pkg.join("bin/sshd");
+    // Non-sticky /nix/store (0o0775) is rejected.
+    assert!(!is_trusted_root_binary_for(&sshd, true, |q| {
+        Some(if q == sshd {
+            root_bin
+        } else if q == Path::new("/nix/store") {
+            RootBinaryMeta {
+                mode: 0o040_775,
+                ..nix_store_sticky
+            }
+        } else {
+            root_dir
+        })
+    }));
+    // Non-root /nix/store (single-user Nix, uid 1000) is rejected.
+    assert!(!is_trusted_root_binary_for(&sshd, true, |q| {
+        Some(if q == sshd {
+            root_bin
+        } else if q == Path::new("/nix/store") {
+            RootBinaryMeta {
+                uid: 1000,
+                ..nix_store_sticky
+            }
+        } else {
+            root_dir
+        })
+    }));
+    // World-writable /nix/store (0o1777) is rejected.
+    assert!(!is_trusted_root_binary_for(&sshd, true, |q| {
+        Some(if q == sshd {
+            root_bin
+        } else if q == Path::new("/nix/store") {
+            RootBinaryMeta {
+                mode: 0o041_777,
+                ..nix_store_sticky
+            }
+        } else {
+            root_dir
+        })
+    }));
+    // Group-writable package dir (0o0775 or 0o1775) inside /nix/store is rejected.
+    assert!(!is_trusted_root_binary_for(&sshd, true, |q| {
+        Some(if q == sshd {
+            root_bin
+        } else if q == Path::new("/nix/store") {
+            nix_store_sticky
+        } else if q == pkg {
+            RootBinaryMeta {
+                mode: 0o041_775,
+                ..root_dir
+            }
+        } else {
+            root_dir
+        })
+    }));
+
+    // Non-openssh packages, wrong hash length, and nested/non-sshd paths fail is_ssh_daemon_peer_with.
+    for bad_exe in [
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-evil/bin/sshd",
+        "/nix/store/tooshort-openssh-9.9p1/bin/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/bin/nested/sshd",
+        "/nix/store/0123456789abcdfghijklmnpqrsvwxyz-openssh-9.9p1/bin/nc",
+    ] {
+        assert!(!is_ssh_daemon_peer_with(
+            Some(4242),
+            false,
+            1000,
+            |_| Some(PathBuf::from(bad_exe)),
+            |p| Some(p.to_path_buf()),
+            |_| true,
+            |_| Some(300),
+            |_| Some((0, 0)),
+        ));
+    }
 }
 
 #[test]
