@@ -81,7 +81,7 @@ export class Input {
     const a = this.area;
     a.addEventListener("keydown", (e) => this.keydown(e));
     a.addEventListener("keyup", (e) => {
-      if (e.key === "Meta") {
+      if (e.key === "Meta" && !e.metaKey) {
         this.forwardedCopyKeys.clear();
       }
       const t = this.cb.target();

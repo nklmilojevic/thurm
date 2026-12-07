@@ -496,6 +496,18 @@ test("Input forwards Cmd+C with SUPER when no terminal or DOM selection is activ
     expect(activity).toBe(1);
 
     area.emit("keyup", {
+      code: "MetaRight",
+      key: "Meta",
+      keyCode: 93,
+      repeat: false,
+      ctrlKey: false,
+      altKey: false,
+      metaKey: true,
+      shiftKey: false,
+      isComposing: false,
+      preventDefault: () => {},
+    });
+    area.emit("keyup", {
       code: "KeyC",
       key: "c",
       keyCode: 67,
@@ -509,6 +521,7 @@ test("Input forwards Cmd+C with SUPER when no terminal or DOM selection is activ
     });
     expect(keys).toEqual([
       { method: "key_if_encoded", pane: 7, code: "KeyC", key: "c", mods: 8, action: 0 },
+      { method: "key", pane: 7, code: "MetaRight", key: "Meta", mods: 0, action: 2 },
       { method: "key", pane: 7, code: "KeyC", key: "c", mods: 8, action: 2 },
     ]);
 
