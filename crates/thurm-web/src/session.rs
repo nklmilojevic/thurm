@@ -169,6 +169,8 @@ impl Session {
                 thurm_proto::CAP_AGENT_STREAM.into(),
                 thurm_proto::CAP_AGENT_MEDIA.into(),
                 thurm_proto::CAP_PENDING_PROMPT.into(),
+                thurm_proto::CAP_EXT.into(),
+                thurm_proto::CAP_WIDGET_ACTIONS.into(),
             ],
         });
         s
@@ -1020,6 +1022,8 @@ mod tests {
                         thurm_proto::CAP_AGENT_STREAM.to_owned(),
                         thurm_proto::CAP_AGENT_MEDIA.to_owned(),
                         thurm_proto::CAP_PENDING_PROMPT.to_owned(),
+                        thurm_proto::CAP_EXT.to_owned(),
+                        thurm_proto::CAP_WIDGET_ACTIONS.to_owned(),
                     ]
                 );
             }
