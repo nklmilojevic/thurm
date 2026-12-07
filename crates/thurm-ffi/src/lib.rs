@@ -922,8 +922,10 @@ pub struct thurm_client {
     ctx: Arc<CallbackCtx>,
     /// Transport-agnostic opener for secondary streams (`StreamOpen` / transfers / forwards).
     opener: Option<Arc<dyn ::thurm_client::stream::StreamOpener>>,
-    /// What carries the connection when it is not a plain socket (the iOS app's ssh session);
-    /// dropped after `client`.
+    #[cfg(feature = "desktop")]
+    direct_host_name: Option<String>,
+    /// What carries the connection when it is not a plain socket (the SSH/Mosh `Direct` server
+    /// or iOS SSH/tailnet session); dropped after `client`.
     _transport: Option<Box<dyn std::any::Any + Send>>,
 }
 
@@ -933,6 +935,10 @@ impl Drop for thurm_client {
         self.shared.stash_retained();
         warm_worker().cancel_client(self.shared.id);
         sync_timer_worker().cancel_client(self.shared.id);
+        #[cfg(feature = "desktop")]
+        if let Some(name) = self.direct_host_name.take() {
+            remote::direct_disconnected(&name, self.shared.id);
+        }
     }
 }
 
@@ -999,6 +1005,48 @@ pub(crate) fn into_c(s: String) -> *mut c_char {
     CString::new(s.replace('\0', ""))
         .unwrap_or_default()
         .into_raw()
+}
+
+pub(crate) fn direct_failure_json(
+    kind: &str,
+    message: impl std::fmt::Display,
+    fingerprint: Option<&str>,
+    url: Option<&str>,
+) -> String {
+    let mut obj = serde_json::json!({
+        "kind": kind,
+        "message": message.to_string(),
+        "fingerprint": fingerprint,
+    });
+    if let Some(u) = url {
+        obj["url"] = serde_json::Value::String(u.to_owned());
+    }
+    obj.to_string()
+}
+
+pub(crate) fn map_direct_connect_error(e: &thurm_direct::DirectError) -> String {
+    let (kind, fingerprint, url) = match e {
+        thurm_direct::DirectError::UnknownHostKey(k) => ("unknown_host_key", Some(k.as_str()), None),
+        thurm_direct::DirectError::HostKeyChanged(k) => ("host_key_changed", Some(k.as_str()), None),
+        thurm_direct::DirectError::UnsupportedHostCertificate
+        | thurm_direct::DirectError::UnsupportedHostKey(_) => ("unsupported_host_key", None, None),
+        thurm_direct::DirectError::KeyRejected => ("key_rejected", None, None),
+        thurm_direct::DirectError::PasswordRejected => ("password_rejected", None, None),
+        thurm_direct::DirectError::ImportedKeyRejected => ("imported_key_rejected", None, None),
+        thurm_direct::DirectError::PassphraseRequired => ("passphrase_required", None, None),
+        thurm_direct::DirectError::BadPassphrase => ("bad_passphrase", None, None),
+        thurm_direct::DirectError::UnsupportedKey(_) => ("unsupported_key", None, None),
+        thurm_direct::DirectError::InvalidKey(_) => ("invalid_key", None, None),
+        thurm_direct::DirectError::UnsafeAgentSocket(_) => ("unsafe_agent_socket", None, None),
+        thurm_direct::DirectError::AgentUnavailable(_) => ("agent_unavailable", None, None),
+        thurm_direct::DirectError::AuthCancelled => ("auth_cancelled", None, None),
+        thurm_direct::DirectError::AuthFailed(_) => ("auth_failed", None, None),
+        thurm_direct::DirectError::Failed(_) => ("failed", None, None),
+        thurm_direct::DirectError::TailscaleCheckRequired(u) => {
+            ("tailscale_check_required", None, Some(u.as_str()))
+        }
+    };
+    direct_failure_json(kind, e, fingerprint, url)
 }
 
 pub(crate) fn error_json(e: impl std::fmt::Display) -> String {
@@ -1169,6 +1217,95 @@ fn new_connection(
         Box<dyn FnOnce() + Send>,
     ) -> Result<(Arc<Client>, Transport), String>,
 ) -> Result<*mut thurm_client, String> {
+    new_connection_impl(on_event, on_frame, ctx, None, connect)
+}
+
+#[cfg(feature = "desktop")]
+pub(crate) fn new_direct_host_connection(
+    host_name: String,
+    on_event: thurm_event_cb,
+    on_frame: thurm_frame_cb,
+    ctx: *mut c_void,
+    connect: impl FnOnce(
+        u64,
+        Box<dyn Fn(Event) + Send>,
+        Box<dyn FnOnce() + Send>,
+    ) -> Result<(Arc<Client>, Transport), String>,
+) -> Result<*mut thurm_client, String> {
+    let shared = Arc::new(Shared::default());
+    let conn_id = shared.id;
+    let ctx = CallbackCtx::new(ctx);
+    let events_shared = shared.clone();
+    let ev_ctx = ctx.clone();
+    let on_ev = move |ev: Event| {
+        let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            handle_event(&events_shared, ev, on_event, on_frame, &ev_ctx)
+        }));
+        if handled.is_err() {
+            log::error!("an event from the daemon panicked the app's handler");
+        }
+    };
+    let disc_shared = shared.clone();
+    let disc_ctx = ctx.clone();
+    let disc_host = host_name.clone();
+    let on_disc = move || {
+        disc_shared.warm_cancelled.store(true, Ordering::Release);
+        disc_shared.subs.lock().clear();
+        disc_shared.pending_replays.lock().clear();
+        disc_shared.pending_replays_cv.notify_all();
+        disc_shared.pending_attach_chunks.lock().clear();
+        disc_shared.stash_retained();
+        warm_worker().cancel_client(disc_shared.id);
+        sync_timer_worker().cancel_client(disc_shared.id);
+        remote::direct_disconnected(&disc_host, disc_shared.id);
+        emit_json(on_event, &disc_ctx, "\"Disconnected\"");
+    };
+    let (client, transport) = match connect(conn_id, Box::new(on_ev), Box::new(on_disc)) {
+        Ok(pair) => pair,
+        Err(e) => {
+            ctx.detach();
+            return Err(e);
+        }
+    };
+    let _ = shared.client.set(Arc::downgrade(&client));
+    shared.delta_attach.store(
+        client.has_capability(thurm_proto::CAP_DELTA_ATTACH),
+        Ordering::Release,
+    );
+    let daemon_pid = client
+        .hello
+        .lock()
+        .as_ref()
+        .and_then(|r| match r {
+            Response::Hello { daemon_pid, .. } => Some(*daemon_pid),
+            _ => None,
+        })
+        .unwrap_or(0);
+    shared.daemon_pid.store(daemon_pid, Ordering::Release);
+    Ok(Box::into_raw(Box::new(thurm_client {
+        client,
+        shared,
+        on_event,
+        on_frame,
+        ctx,
+        opener: None,
+        direct_host_name: Some(host_name),
+        _transport: transport,
+    })))
+}
+
+fn new_connection_impl(
+    on_event: thurm_event_cb,
+    on_frame: thurm_frame_cb,
+    ctx: *mut c_void,
+    direct_host_name: Option<String>,
+    connect: impl FnOnce(
+        Box<dyn Fn(Event) + Send>,
+        Box<dyn FnOnce() + Send>,
+    ) -> Result<(Arc<Client>, Transport), String>,
+) -> Result<*mut thurm_client, String> {
+    #[cfg(not(feature = "desktop"))]
+    let _ = direct_host_name;
     let shared = Arc::new(Shared::default());
     let ctx = CallbackCtx::new(ctx);
     let events_shared = shared.clone();
@@ -1224,6 +1361,8 @@ fn new_connection(
         on_frame,
         ctx,
         opener: None,
+        #[cfg(feature = "desktop")]
+        direct_host_name,
         _transport: transport,
     })))
 }
@@ -3279,6 +3418,48 @@ pub unsafe extern "C" fn thurm_disconnect(client: *mut thurm_client) {
     }
 }
 
+/// Disconnects `client` and, when backed by an in-process `Direct` host server, waits up to
+/// `timeout_ms` (clamped to 5000 ms) for creating panes, remote `kill`, SSH disconnect, and Mosh
+/// close datagrams to finish. Do not call from `@MainActor`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_disconnect_and_wait(client: *mut thurm_client, timeout_ms: u64) {
+    if client.is_null() {
+        return;
+    }
+    let mut boxed = unsafe { Box::from_raw(client) };
+    let transport = boxed._transport.take();
+    drop(boxed);
+    if let Some(direct) = transport
+        .as_ref()
+        .and_then(|t| t.downcast_ref::<thurm_direct::Direct>())
+    {
+        direct.shutdown_and_wait(Duration::from_millis(timeout_ms.min(5_000)));
+    }
+}
+
+/// Returns `true` when `client` is backed by an in-process `Direct` host (`thurm_direct_connect`
+/// or `thurm_direct_connect_host`), `false` otherwise (including when `client` is NULL).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_is_direct_host(client: *const thurm_client) -> bool {
+    unsafe { client.as_ref() }.is_some_and(direct_host)
+}
+
+/// The network changed or the app came back to the foreground: a client backed by
+/// `thurm-direct` moves its mosh sessions to new sockets at once. Does nothing for other clients.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_direct_wake(client: *mut thurm_client) {
+    let Some(c) = (unsafe { client_ref(client) }) else {
+        return;
+    };
+    if let Some(direct) = c
+        ._transport
+        .as_ref()
+        .and_then(|t| t.downcast_ref::<thurm_direct::Direct>())
+    {
+        direct.wake();
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_client_set_ctx_drop(
     client: *mut thurm_client,
@@ -3660,17 +3841,12 @@ unsafe fn parse_request(json: *const c_char, caps: RequestCaps) -> Result<Reques
     parse_request_str(json, caps).map_err(error_json)
 }
 
-/// Whether `c` is a host without Thurm (`thurm_direct_connect`), whose daemon is in the app.
-#[cfg(feature = "mobile")]
+/// Whether `c` is a host without Thurm (`thurm_direct_connect` / `thurm_direct_connect_host`),
+/// whose daemon is in the app.
 fn direct_host(c: &thurm_client) -> bool {
     c._transport
         .as_ref()
         .is_some_and(|t| t.is::<thurm_direct::Direct>())
-}
-
-#[cfg(not(feature = "mobile"))]
-fn direct_host(_: &thurm_client) -> bool {
-    false
 }
 
 fn evict_local_pane_cache(shared: &Shared, pane: PaneId) {

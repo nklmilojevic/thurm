@@ -61,8 +61,18 @@ thurm_client *thurm_connect_socket(const char *socket, const char *daemon_path,
                                    const char *client_name, thurm_event_cb on_event,
                                    thurm_frame_cb on_frame, void *ctx, char **err);
 
-/* Close the connection. Panes keep running inside the daemon. */
+/* Close the connection. Strictly non-blocking (`@MainActor`-safe); panes keep running inside
+ * remote daemons, while in-process direct hosts are signalled to cancel and end their shells. */
 void thurm_disconnect(thurm_client *client);
+
+/* Close the connection and, when `client` is an in-process direct host (`thurm_direct_connect*`
+ * or `thurm_direct_connect_host`), wait up to `timeout_ms` (clamped to 5000 ms) for creating
+ * panes, remote `kill`, SSH disconnect, and Mosh close datagrams. Do not call from `@MainActor`. */
+void thurm_disconnect_and_wait(thurm_client *client, uint64_t timeout_ms);
+
+/* Returns `true` when `client` is backed by an in-process `Direct` host (`thurm_direct_connect*`
+ * or `thurm_direct_connect_host`), `false` otherwise (including when `client` is NULL). */
+bool thurm_is_direct_host(const thurm_client *client);
 
 /* Optional teardown hook for `ctx`, invoked once when the last reference holding `ctx`
  * (including background reader and sync-flush tasks) drops. Safe to call with NULL.
@@ -803,9 +813,12 @@ void thurm_remote_kick(const char *name, bool restart);
  *   {"op":"add","name":"bastion","target":"bastion","tailnet":"<peer|url>"|""}
  *        {"name":...,"tailnet":{"url","via":"node"|"system","protocol","build"}} (checks the
  *        daemon over the tailnet, not ssh; "" reaches the target's host by name)
+ *   {"op":"add_direct","name":"lab","address":"me@lab:2222","transport":"mosh"}
+ *        {"name":"lab","mode":"direct"} (adds a `mode = "direct"` SSH/Mosh host without daemon)
  *   {"op":"remove","name":"devbox"}                       "Ok" (removes the [[remote]])
  *   {"op":"set","name":"devbox","key":"enabled","value":false}   "Ok" (key: "host", "enabled",
- *        "clipboard_read", "forward_links", "tailnet", "icon" or "wireguard")
+ *        "clipboard_read", "forward_links", "tailnet", "icon", "wireguard", "mode", "transport",
+ *        "user", "identity_file", "mosh_server", "mosh_ports", or "host_keys")
  *   {"op":"doctor","name":"devbox","bins":"..."}          {"plan":{...},"checks":[{"id":...,
  *        "title":...,"state":"ok"|"warn"|"fail"|"skip","detail":...,"fix":{"label":...,
  *        "confirm":...|null}|null,"terminal":"<script>"|null}, ...]}
@@ -842,6 +855,23 @@ char *thurm_remote_call(const char *json);
  * `thurm_string_free()`). */
 char *thurm_remote_add_with_wireguard(const char *name, const char *address,
                                       const char *wireguard);
+
+/* Connect in-process over SSH/Mosh to a configured `mode = "direct"` `[[remote]]` named
+ * `host_name` (`passphrase` may be NULL). Blocks while resolving and handshaking; call off the
+ * main thread. On failure returns NULL with `*err` set to JSON `{"kind","message","fingerprint"?}`
+ * (free with `thurm_string_free()`). */
+thurm_client *thurm_direct_connect_host(const char *host_name, const char *client_name,
+                                        const char *passphrase, thurm_event_cb on_event,
+                                        thurm_frame_cb on_frame, void *ctx, char **err);
+
+/* Probe the SSH host key of `address` (`user`, `wireguard_profile`, `host_keys_json` may be
+ * NULL) during KEX without running userauth. Blocks; call off the main thread. Returns heap-
+ * allocated JSON `{"algorithm","fingerprint","host","port","user","trusted",
+ * "known_hosts_fingerprints"}` (free with `thurm_string_free()`), or NULL with `*err` set to
+ * JSON `{"kind","message","fingerprint"?}`. */
+char *thurm_direct_probe_host_json(const char *address, const char *user,
+                                   const char *wireguard_profile, const char *host_keys_json,
+                                   char **err);
 
 /* Create or update `[wireguard.<name>]` in `settings.toml` (enforcing 0600 permissions via
  * `fchmod` before `fsync` + atomic rename when inline secrets are present) and resync remote
@@ -1106,8 +1136,8 @@ thurm_client *thurm_direct_connect_fd_with_auth(int fd, const char *target_json,
                                                 const char *client_name, thurm_event_cb on_event,
                                                 thurm_frame_cb on_frame, void *ctx, char **err);
 
-/* The network changed or the app came back to the foreground: a client of
- * thurm_direct_connect moves its mosh sessions to new sockets at once. Does nothing for other
+/* The network changed or the app came back to the foreground: a client backed by
+ * `thurm-direct` moves its mosh sessions to new sockets at once. Does nothing for other
  * clients. */
 void thurm_direct_wake(thurm_client *client);
 

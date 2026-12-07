@@ -2904,6 +2904,7 @@ dependencies = [
  "russh",
  "serde",
  "thurm-client",
+ "thurm-config",
  "thurm-proto",
  "thurm-remote",
  "thurm-wg",

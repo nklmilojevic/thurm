@@ -2180,3 +2180,233 @@ fn ssh_connects_over_real_wireguard_tunnel_and_enforces_host_keys_and_allowed_ip
     drop(peer_b);
     let _ = bridge_thread.join();
 }
+
+#[cfg(all(unix, not(target_os = "ios")))]
+fn spawn_mock_agent(
+    sock_path: &std::path::Path,
+    blobs: Vec<(Vec<u8>, Option<p256::ecdsa::SigningKey>)>,
+) -> Arc<AtomicBool> {
+    use std::io::Read as _;
+    use p256::ecdsa::signature::Signer as _;
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let listener = UnixListener::bind(sock_path).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let stop_flag = Arc::clone(&stop);
+    std::thread::spawn(move || {
+        while !stop_flag.load(Ordering::Acquire) {
+            let mut stream = match listener.accept() {
+                Ok((s, _)) => s,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                Err(_) => break,
+            };
+            let _ = stream.set_nonblocking(false);
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            loop {
+                let mut len_buf = [0u8; 4];
+                if stream.read_exact(&mut len_buf).is_err() {
+                    break;
+                }
+                let len = u32::from_be_bytes(len_buf) as usize;
+                let mut req = vec![0u8; len];
+                if stream.read_exact(&mut req).is_err() || req.is_empty() {
+                    break;
+                }
+                let mut reply = Vec::new();
+                match req[0] {
+                    11 => {
+                        // SSH_AGENTC_REQUEST_IDENTITIES -> SSH_AGENT_IDENTITIES_ANSWER (12)
+                        reply.push(12);
+                        reply.extend_from_slice(&(blobs.len() as u32).to_be_bytes());
+                        for (blob, _) in &blobs {
+                            put_string(&mut reply, blob);
+                            put_string(&mut reply, b"test-agent-key");
+                        }
+                    }
+                    13 => {
+                        // SSH_AGENTC_SIGN_REQUEST -> key_blob + data + flags
+                        let mut pos = 1usize;
+                        let read_bytes = |buf: &[u8], pos: &mut usize| -> Option<Vec<u8>> {
+                            if *pos + 4 > buf.len() {
+                                return None;
+                            }
+                            let n = u32::from_be_bytes(buf[*pos..*pos + 4].try_into().ok()?)
+                                as usize;
+                            *pos += 4;
+                            if *pos + n > buf.len() {
+                                return None;
+                            }
+                            let out = buf[*pos..*pos + n].to_vec();
+                            *pos += n;
+                            Some(out)
+                        };
+                        let key_blob = read_bytes(&req, &mut pos).unwrap();
+                        let data = read_bytes(&req, &mut pos).unwrap();
+                        if let Some((_, Some(sk))) = blobs.iter().find(|(b, _)| *b == key_blob) {
+                            let sig: p256::ecdsa::Signature = sk.sign(&data);
+                            reply.push(14); // SSH_AGENT_SIGN_RESPONSE
+                            append_signature(&mut reply, &sig.to_bytes()).unwrap();
+                        } else {
+                            reply.push(5); // SSH_AGENT_FAILURE
+                        }
+                    }
+                    _ => reply.push(5),
+                }
+                let mut frame = (reply.len() as u32).to_be_bytes().to_vec();
+                frame.extend_from_slice(&reply);
+                if stream.write_all(&frame).is_err() {
+                    break;
+                }
+            }
+        }
+    });
+    stop
+}
+
+#[cfg(all(unix, not(target_os = "ios")))]
+#[test]
+fn agent_auth_filters_rsa_validates_socket_permissions_and_supports_launchd_style() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use russh::keys::ssh_key::private::{EcdsaKeypair, Ed25519Keypair, KeypairData};
+
+    let dir = temp_dir("agent-auth");
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Build RSA-2048 public blob (to verify RSA identities are skipped cleanly without signing),
+    // an unaccepted Ed25519 identity, and an authorized ECDSA P-256 identity.
+    let mut rsa_blob = Vec::new();
+    put_string(&mut rsa_blob, b"ssh-rsa");
+    put_mpint(&mut rsa_blob, &[0x01, 0x00, 0x01]);
+    let mut rsa_mod = vec![0x81u8; 256];
+    rsa_mod[255] = 0x01;
+    put_mpint(&mut rsa_blob, &rsa_mod);
+
+    let ed_pk = PrivateKey::new(
+        KeypairData::Ed25519(Ed25519Keypair::from_seed(&[11u8; 32])),
+        "ed25519",
+    )
+    .unwrap();
+    let ed_blob = ed_pk.public_key().to_bytes().unwrap();
+
+    let p256_sk = p256::SecretKey::from_slice(&[9u8; 32]).unwrap();
+    let p256_signing = p256::ecdsa::SigningKey::from(p256_sk.clone());
+    let p256_pk = PrivateKey::new(
+        KeypairData::Ecdsa(EcdsaKeypair::NistP256 {
+            public: p256_sk.public_key().into(),
+            private: p256_sk.into(),
+        }),
+        "ecdsa",
+    )
+    .unwrap();
+    let p256_blob = p256_pk.public_key().to_bytes().unwrap();
+
+    let server = serve_with(
+        &TestKey::new(99),
+        Options {
+            allowed_public_keys: vec![p256_pk.public_key().clone()],
+            ..Default::default()
+        },
+    );
+    let target = target(&server);
+
+    // 1. Safe 0o600 socket works and skips RSA + unaccepted Ed25519 to authenticate with ECDSA.
+    let sock_ok = dir.join("agent-ok.sock");
+    let stop_ok = spawn_mock_agent(
+        &sock_ok,
+        vec![
+            (rsa_blob, None),
+            (ed_blob, None),
+            (p256_blob, Some(p256_signing)),
+        ],
+    );
+    std::fs::set_permissions(&sock_ok, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let session = Session::connect_direct_with(
+        &target,
+        DirectAuth {
+            agent_socket: Some(sock_ok.clone()),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        true,
+    )
+    .expect("ECDSA agent key should authenticate while skipping RSA");
+    assert_eq!(
+        session
+            .run("printf agent-ok", &[], None, Duration::from_secs(5))
+            .unwrap(),
+        "agent-ok"
+    );
+    drop(session);
+
+    // 2. launchd-style 0o666 socket inside private 0o700 user-owned directory succeeds.
+    std::fs::set_permissions(&sock_ok, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let session = Session::connect_direct_with(
+        &target,
+        DirectAuth {
+            agent_socket: Some(sock_ok.clone()),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        true,
+    )
+    .expect("launchd 0o666 inside 0o700 dir should be permitted");
+    drop(session);
+    stop_ok.store(true, Ordering::Release);
+
+    // 3. Managed `.ssh` transport boundary (`direct_enabled = false`) must reject agent_socket.
+    assert!(matches!(
+        Session::connect_transport(
+            ConnectTransport::Tcp((target.host.clone(), target.port)),
+            &target,
+            DirectAuth {
+                agent_socket: Some(sock_ok),
+                ..Default::default()
+            },
+            false,
+            Duration::from_secs(5),
+            false,
+        ),
+        Err(SessionError::AuthFailed(_))
+    ));
+
+    // 4. Unsafe 0o666 socket inside 0o755 dir fails closed with UnsafeAgentSocket without connecting.
+    let public_dir = dir.join("public");
+    std::fs::create_dir_all(&public_dir).unwrap();
+    std::fs::set_permissions(&public_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let bad_sock = public_dir.join("unsafe.sock");
+    let _bad_listener = UnixListener::bind(&bad_sock).unwrap();
+    std::fs::set_permissions(&bad_sock, std::fs::Permissions::from_mode(0o666)).unwrap();
+    let err = Session::connect_direct_with(
+        &target,
+        DirectAuth {
+            agent_socket: Some(bad_sock),
+            ..Default::default()
+        },
+        Duration::from_secs(5),
+        true,
+    )
+    .err()
+    .expect("0o666 socket in 0o755 dir must fail closed");
+    assert!(matches!(err, SessionError::UnsafeAgentSocket(_)), "{err:?}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn probe_host_key_captures_key_without_authenticating() {
+    let key = TestKey::new(44);
+    let server = serve(&key);
+    let mut t = target(&server);
+    let expected_fp = t.host_keys[0].clone();
+    // Probe works even with no pinned host keys and no credentials/DeviceKey.
+    t.host_keys.clear();
+    let probe = Session::probe_host_key(&t, Duration::from_secs(5), None)
+        .expect("host key probe must succeed without auth");
+    assert_eq!(probe.algorithm, "ssh-ed25519");
+    assert_eq!(probe.fingerprint, expected_fp);
+}

@@ -70,8 +70,27 @@ impl std::error::Error for BootstrapError {}
 
 fn plain(s: &str, extra: &str) -> bool {
     !s.is_empty()
+        && !s.starts_with('-')
+        && !s.split('/').any(|seg| seg == "..")
         && s.chars()
             .all(|c| c.is_ascii_alphanumeric() || "_.-/+".contains(c) || extra.contains(c))
+}
+
+fn valid_ports(s: &str) -> bool {
+    let parse_port = |part: &str| -> Option<u16> {
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse::<u16>().ok().filter(|&p| p > 0)
+    };
+    if let Some((start, end)) = s.split_once(':') {
+        match (parse_port(start), parse_port(end)) {
+            (Some(a), Some(b)) => a <= b,
+            _ => false,
+        }
+    } else {
+        parse_port(s).is_some()
+    }
 }
 
 /// The command line that starts `server` (a path or a bare name) with `ports`.
@@ -171,7 +190,7 @@ pub type ExecResult = Result<(Option<u32>, String), String>;
 /// Starts a session with `exec`, which runs a command line over ssh.
 pub fn start(exec: &dyn Fn(&str) -> ExecResult, opts: &Options) -> Result<Connect, BootstrapError> {
     if let Some(p) = &opts.ports
-        && !plain(p, ":")
+        && !valid_ports(p)
     {
         return Err(BootstrapError::Invalid(format!(
             "the mosh port range '{p}' is not a port or a range like 60000:61000"
@@ -215,4 +234,71 @@ pub fn start(exec: &dyn Fn(&str) -> ExecResult, opts: &Options) -> Result<Connec
             install_hint(uname, rest)
         });
     Err(BootstrapError::NotFound { hint })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn start_rejects_traversal_leading_dash_and_invalid_ports() {
+        let never_exec = |_: &str| -> ExecResult { panic!("invalid options must fail before exec") };
+
+        for bad_server in [
+            "../mosh-server",
+            "/usr/local/bin/../bin/mosh-server",
+            "mosh-server/..",
+            "-oProxyCommand=id",
+            "-mosh-server",
+            "mosh-server;id",
+        ] {
+            let err = start(
+                &never_exec,
+                &Options {
+                    server: Some(bad_server.into()),
+                    ports: None,
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(err, BootstrapError::Invalid(_)), "{bad_server}: {err:?}");
+        }
+
+        for bad_ports in [
+            "",
+            "0",
+            "65536",
+            "61000:60000",
+            "0:60000",
+            "60000:65536",
+            "1:2:3",
+            "-1",
+            "60000:",
+            ":60000",
+            "abc",
+        ] {
+            let err = start(
+                &never_exec,
+                &Options {
+                    server: None,
+                    ports: Some(bad_ports.into()),
+                },
+            )
+            .unwrap_err();
+            assert!(matches!(err, BootstrapError::Invalid(_)), "{bad_ports}: {err:?}");
+        }
+
+        for good_ports in ["60001", "60000:61000", "1:65535"] {
+            let ok_exec = |_: &str| -> ExecResult {
+                Ok((Some(0), "MOSH CONNECT 60001 4+m5V9hS6B4h0Q3pX8j1Kw".into()))
+            };
+            let res = start(
+                &ok_exec,
+                &Options {
+                    server: Some("/opt/homebrew/bin/mosh-server".into()),
+                    ports: Some(good_ports.into()),
+                },
+            );
+            assert!(res.is_ok(), "{good_ports}: {res:?}");
+        }
+    }
 }

@@ -26,10 +26,98 @@ struct ManagedSupervisor {
     stopped: Arc<AtomicBool>,
 }
 
+/// Capabilities sent in `Hello` when connecting to an in-process `thurm-direct` host on desktop:
+/// intentionally empty (desktop has no mobile pager/relay capabilities and no plugin-UI/forwards).
+const DIRECT_DESKTOP_CAPABILITIES: &[&str] = &[];
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectHostPhase {
+    Ready,
+    Connecting,
+    Connected,
+    Offline,
+    NeedsAttention,
+}
+
+impl DirectHostPhase {
+    fn to_tunnel_phase(self) -> thurm_remote::tunnel::Phase {
+        match self {
+            DirectHostPhase::Ready | DirectHostPhase::Connected => {
+                thurm_remote::tunnel::Phase::Connected
+            }
+            DirectHostPhase::Connecting => thurm_remote::tunnel::Phase::Connecting,
+            DirectHostPhase::Offline => thurm_remote::tunnel::Phase::Reconnecting,
+            DirectHostPhase::NeedsAttention => thurm_remote::tunnel::Phase::NeedsAttention,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct DirectDestination {
+    host: String,
+    user: Option<String>,
+    host_keys: Vec<String>,
+    identity_file: Option<String>,
+    wireguard: Option<String>,
+    wg_cfg: Option<thurm_config::WireGuardConfig>,
+    transport: thurm_config::DirectTransport,
+    mosh_server: Option<String>,
+    mosh_ports: Option<String>,
+}
+
+impl DirectDestination {
+    fn from_config(r: &thurm_config::RemoteConfig, cfg: &Config) -> Self {
+        Self {
+            host: r.host.clone(),
+            user: r.user.clone(),
+            host_keys: r.host_keys.clone(),
+            identity_file: r.identity_file.clone(),
+            wireguard: r.wireguard.clone(),
+            wg_cfg: r
+                .wireguard
+                .as_deref()
+                .and_then(|name| cfg.wireguard(name).cloned()),
+            transport: r.effective_transport(),
+            mosh_server: r.mosh_server.clone(),
+            mosh_ports: r.mosh_ports.clone(),
+        }
+    }
+}
+
+struct DirectHostState {
+    name: String,
+    phase: DirectHostPhase,
+    attention_kind: Option<String>,
+    message: Option<String>,
+    connection_id: Option<u64>,
+    settings: u64,
+    destination: DirectDestination,
+}
+
+impl DirectHostState {
+    fn to_status(&self) -> thurm_remote::tunnel::Status {
+        let dummy = thurm_config::RemoteConfig {
+            name: self.name.clone(),
+            host: self.destination.host.clone(),
+            mode: thurm_config::RemoteMode::Direct,
+            enabled: true,
+            ..Default::default()
+        };
+        let mut status = thurm_remote::tunnel::Status::new_direct(
+            &dummy,
+            self.phase.to_tunnel_phase(),
+            self.message.clone(),
+        );
+        status.settings = self.settings;
+        status
+    }
+}
+
 struct Manager {
     supervisors: HashMap<String, ManagedSupervisor>,
+    direct_hosts: HashMap<String, DirectHostState>,
     cb_gen: u64,
-    /// Where each `[[remote]]` pointed at the last sync.
+    /// Where each paired `[[remote]]` pointed at the last sync.
     destinations: HashMap<String, Destination>,
 }
 
@@ -56,10 +144,11 @@ fn destination(r: &thurm_config::RemoteConfig, cfg: &Config) -> Destination {
     )
 }
 
-/// The hosts of `cfg` that point elsewhere than they did in `before`.
+/// The paired hosts of `cfg` that point elsewhere than they did in `before`.
 fn moved(before: &HashMap<String, Destination>, cfg: &Config) -> Vec<String> {
     cfg.remote
         .iter()
+        .filter(|r| r.mode != thurm_config::RemoteMode::Direct)
         .filter(|r| before.get(&r.name).is_some_and(|d| *d != destination(r, cfg)))
         .map(|r| r.name.clone())
         .collect()
@@ -184,19 +273,20 @@ fn reconcile_forwards(
         }
     };
     // Before the supervisors move their tunnels: a forward opened for the old destination must
-    // not start reaching the new one.
+    // not start reaching the new one. Direct hosts never participate in forwards.
     for name in moved(destinations, cfg) {
         f.host_moved(&name);
     }
     *destinations = cfg
         .remote
         .iter()
+        .filter(|r| r.mode != thurm_config::RemoteMode::Direct)
         .map(|r| (r.name.clone(), destination(r, cfg)))
         .collect();
     let enabled: Vec<&str> = cfg
         .remote
         .iter()
-        .filter(|r| r.enabled)
+        .filter(|r| r.enabled && r.mode != thurm_config::RemoteMode::Direct)
         .map(|r| r.name.as_str())
         .collect();
     f.retain_hosts(&enabled);
@@ -205,6 +295,9 @@ fn reconcile_forwards(
 struct SyncResult {
     removed: Vec<ManagedSupervisor>,
     retain_wg: Option<Vec<String>>,
+    direct_updates: Vec<thurm_remote::tunnel::Status>,
+    direct_removed: Vec<String>,
+    cb_gen: u64,
 }
 
 /// Starts or stops supervisors so they match the config's enabled remotes; updates changed
@@ -223,6 +316,9 @@ fn sync_with(m: &mut Manager, loaded: Result<Config, String>) -> SyncResult {
             return SyncResult {
                 removed: Vec::new(),
                 retain_wg: None,
+                direct_updates: Vec::new(),
+                direct_removed: Vec::new(),
+                cb_gen: m.cb_gen,
             };
         }
     };
@@ -233,15 +329,33 @@ fn sync_with(m: &mut Manager, loaded: Result<Config, String>) -> SyncResult {
         .filter(|r| r.enabled)
         .filter_map(|r| r.wireguard.clone())
         .collect();
-    let wanted: HashMap<String, thurm_config::RemoteConfig> = cfg
+    let wanted_paired: HashMap<String, thurm_config::RemoteConfig> = cfg
         .remote
         .iter()
+        .filter(|r| r.mode != thurm_config::RemoteMode::Direct)
         .map(|r| (r.name.clone(), r.clone()))
         .collect();
+    let wanted_direct: HashMap<String, thurm_config::RemoteConfig> = cfg
+        .remote
+        .iter()
+        .filter(|r| r.enabled && r.mode == thurm_config::RemoteMode::Direct)
+        .map(|r| (r.name.clone(), r.clone()))
+        .collect();
+
+    let gone_direct: Vec<String> = m
+        .direct_hosts
+        .keys()
+        .filter(|name| !wanted_direct.contains_key(*name))
+        .cloned()
+        .collect();
+    for name in &gone_direct {
+        m.direct_hosts.remove(name);
+    }
+
     let gone: Vec<String> = m
         .supervisors
         .keys()
-        .filter(|name| !wanted.contains_key(*name))
+        .filter(|name| !wanted_paired.contains_key(*name))
         .cloned()
         .collect();
     let removed: Vec<ManagedSupervisor> = gone
@@ -251,11 +365,44 @@ fn sync_with(m: &mut Manager, loaded: Result<Config, String>) -> SyncResult {
     for s in &removed {
         s.stopped.store(true, Ordering::Release);
     }
+
+    let mut direct_updates = Vec::new();
+    for (name, r) in &wanted_direct {
+        let dest = DirectDestination::from_config(r, &cfg);
+        match m.direct_hosts.get_mut(name) {
+            Some(existing) => {
+                if existing.destination != dest {
+                    existing.destination = dest;
+                    existing.settings = existing.settings.saturating_add(1);
+                    if existing.phase != DirectHostPhase::Connected {
+                        existing.phase = DirectHostPhase::Ready;
+                        existing.attention_kind = None;
+                        existing.message = None;
+                    }
+                    direct_updates.push(existing.to_status());
+                }
+            }
+            None => {
+                let state = DirectHostState {
+                    name: name.clone(),
+                    phase: DirectHostPhase::Ready,
+                    attention_kind: None,
+                    message: None,
+                    connection_id: None,
+                    settings: 0,
+                    destination: dest,
+                };
+                direct_updates.push(state.to_status());
+                m.direct_hosts.insert(name.clone(), state);
+            }
+        }
+    }
+
     let ssh_agent = thurm_remote::SshAgentConfig {
         agent: cfg.ssh_agent,
         custom_socket: cfg.ssh_agent_socket.clone(),
     };
-    for (name, r) in wanted {
+    for (name, r) in wanted_paired {
         let wg_cfg = r
             .wireguard
             .as_deref()
@@ -326,10 +473,31 @@ fn sync_with(m: &mut Manager, loaded: Result<Config, String>) -> SyncResult {
     SyncResult {
         removed,
         retain_wg: Some(retain_wg),
+        direct_updates,
+        direct_removed: gone_direct,
+        cb_gen: m.cb_gen,
+    }
+}
+
+fn emit_direct_status(cb_gen: u64, status: &thurm_remote::tunnel::Status) {
+    thurm_remote::tunnel::write_state_file(status);
+    if let Ok(j) = serde_json::to_string(status) {
+        let guard = FORWARD_CB.read();
+        if let Some(target) = *guard
+            && target.generation == cb_gen
+        {
+            emit(target.cb, target.ctx, &j);
+        }
     }
 }
 
 fn finish_sync(result: SyncResult) {
+    for name in result.direct_removed {
+        thurm_remote::tunnel::remove_state_file(&name);
+    }
+    for status in &result.direct_updates {
+        emit_direct_status(result.cb_gen, status);
+    }
     let evicted_wg = result
         .retain_wg
         .map(|keep| {
@@ -423,6 +591,9 @@ fn sync_manager() {
         g.as_mut().map(sync).unwrap_or(SyncResult {
             removed: Vec::new(),
             retain_wg: None,
+            direct_updates: Vec::new(),
+            direct_removed: Vec::new(),
+            cb_gen: 0,
         })
     };
     finish_sync(result);
@@ -454,6 +625,7 @@ fn start_with_config(
         } else {
             let mut m = Manager {
                 supervisors: HashMap::new(),
+                direct_hosts: HashMap::new(),
                 cb_gen: my_gen,
                 destinations: HashMap::new(),
             };
@@ -482,13 +654,18 @@ pub extern "C" fn thurm_remotes_sync() {
 #[unsafe(no_mangle)]
 pub extern "C" fn thurm_remotes_stop() {
     let taken = MANAGER.lock().take();
+    let mut direct_names = Vec::new();
     if let Some(m) = &taken {
         for s in m.supervisors.values() {
             s.stopped.store(true, Ordering::Release);
         }
+        direct_names.extend(m.direct_hosts.keys().cloned());
     }
     *FORWARD_CB.write() = None;
     drop(taken);
+    for name in direct_names {
+        thurm_remote::tunnel::remove_state_file(&name);
+    }
     clear_terminal_bridges();
     thurm_remote::wireguard::WgPool::shared().clear();
 }
@@ -498,12 +675,95 @@ pub extern "C" fn thurm_remotes_stop() {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_remote_kick(name: *const c_char, restart: bool) {
     let name = unsafe { opt_str(name) };
-    if let Some(m) = MANAGER.lock().as_ref() {
+    let (cb_gen, updates) = {
+        let mut g = MANAGER.lock();
+        let Some(m) = g.as_mut() else {
+            return;
+        };
         for (n, s) in &m.supervisors {
             if name.is_none_or(|x| x == n) {
                 s.supervisor.kick(restart);
             }
         }
+        let mut updates = Vec::new();
+        for (n, d) in &mut m.direct_hosts {
+            if !name.is_none_or(|x| x == n) {
+                continue;
+            }
+            if d.phase == DirectHostPhase::Connected {
+                continue;
+            }
+            let should_reset = match d.phase {
+                DirectHostPhase::NeedsAttention => name.is_some() && restart,
+                DirectHostPhase::Offline => true,
+                DirectHostPhase::Ready => name.is_some(),
+                DirectHostPhase::Connecting | DirectHostPhase::Connected => false,
+            };
+            if should_reset {
+                d.phase = DirectHostPhase::Ready;
+                d.attention_kind = None;
+                d.message = None;
+                updates.push(d.to_status());
+            }
+        }
+        (m.cb_gen, updates)
+    };
+    for status in updates {
+        emit_direct_status(cb_gen, &status);
+    }
+}
+
+pub(crate) fn direct_disconnected(name: &str, connection_id: u64) {
+    let update = {
+        let mut g = MANAGER.lock();
+        let Some(m) = g.as_mut() else {
+            return;
+        };
+        let Some(d) = m.direct_hosts.get_mut(name) else {
+            return;
+        };
+        if d.connection_id != Some(connection_id) {
+            return;
+        }
+        d.connection_id = None;
+        if d.phase != DirectHostPhase::NeedsAttention {
+            d.phase = DirectHostPhase::Offline;
+            d.message = None;
+        }
+        Some((m.cb_gen, d.to_status()))
+    };
+    if let Some((cb_gen, status)) = update {
+        emit_direct_status(cb_gen, &status);
+    }
+}
+
+fn update_direct_host_state(
+    name: &str,
+    phase: DirectHostPhase,
+    attention_kind: Option<String>,
+    message: Option<String>,
+    connection_id: Option<u64>,
+) {
+    let update = {
+        let mut g = MANAGER.lock();
+        let Some(m) = g.as_mut() else {
+            return;
+        };
+        let Some(d) = m.direct_hosts.get_mut(name) else {
+            return;
+        };
+        d.phase = phase;
+        d.attention_kind = attention_kind;
+        d.message = message;
+        if let Some(cid) = connection_id {
+            d.connection_id = Some(cid);
+        } else if phase != DirectHostPhase::Connected {
+            d.connection_id = None;
+        }
+        Some((m.cb_gen, d.to_status()))
+    };
+    if let Some((cb_gen, status)) = update {
+        emit_direct_status(cb_gen, &status);
     }
 }
 
@@ -535,6 +795,27 @@ enum Call {
         address: String,
         #[serde(default)]
         wireguard: Option<String>,
+    },
+    /// Adds a direct SSH/Mosh `[[remote]]` (`mode = "direct"`, no remote thurm daemon).
+    AddDirect {
+        name: String,
+        address: String,
+        #[serde(default)]
+        transport: Option<thurm_config::DirectTransport>,
+        #[serde(default)]
+        port: Option<u16>,
+        #[serde(default)]
+        user: Option<String>,
+        #[serde(default)]
+        identity_file: Option<String>,
+        #[serde(default)]
+        mosh_server: Option<String>,
+        #[serde(default)]
+        mosh_ports: Option<String>,
+        #[serde(default)]
+        wireguard: Option<String>,
+        #[serde(default)]
+        host_keys: Vec<String>,
     },
     /// Whether `name` was just added, so the app opens a first workspace on it; the mark stays
     /// until `take_added`.
@@ -688,6 +969,9 @@ fn forward_port(
     let r = cfg
         .remote(host)
         .ok_or_else(|| format!("no remote named {host:?}"))?;
+    if r.mode == thurm_config::RemoteMode::Direct {
+        return Err(format!("{host:?} is a direct host without a thurm daemon"));
+    }
     forward::forwardable(r)?;
     let from_url = url
         .map(|u| {
@@ -743,11 +1027,23 @@ struct HandoffEndpoint {
 
 fn ssh_for(name: &str) -> Result<thurm_remote::wireguard::SshEndpoint, String> {
     let cfg = Config::load().map_err(|e| e.to_string())?;
+    if cfg
+        .remote(name)
+        .is_some_and(|r| r.mode == thurm_config::RemoteMode::Direct)
+    {
+        return Err(format!("{name:?} is a direct host without a thurm daemon"));
+    }
     thurm_remote::wireguard::ssh_endpoint_for_config(&cfg, name)
 }
 
 fn ssh_for_terminal(name: &str) -> Result<thurm_remote::wireguard::SshEndpoint, String> {
     let cfg = Config::load().map_err(|e| e.to_string())?;
+    if cfg
+        .remote(name)
+        .is_some_and(|r| r.mode == thurm_config::RemoteMode::Direct)
+    {
+        return Err(format!("{name:?} is a direct host without a thurm daemon"));
+    }
     thurm_remote::wireguard::ssh_endpoint_for_config_with_options(
         &cfg,
         name,
@@ -786,6 +1082,7 @@ fn call(c: Call) -> Result<Value, String> {
                     m.supervisors
                         .values()
                         .map(|s| s.supervisor.status())
+                        .chain(m.direct_hosts.values().map(DirectHostState::to_status))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -871,6 +1168,111 @@ fn call(c: Call) -> Result<Value, String> {
                 Err(Refused::Other(e)) => return Err(e),
             }
         }
+        Call::AddDirect {
+            name,
+            address,
+            transport,
+            port,
+            user,
+            identity_file,
+            mosh_server,
+            mosh_ports,
+            wireguard,
+            host_keys,
+        } => {
+            thurm_config::validate_remote_name(&name)?;
+            let cfg = Config::load().map_err(|e| e.to_string())?;
+            if cfg.remote(&name).is_some() {
+                return Err(format!("a remote named {name:?} exists already"));
+            }
+            let parsed = add::parse_direct_address(&address).map_err(|e| e.to_string())?;
+            let final_user = match user.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                Some(u) => {
+                    thurm_config::validate_remote_user(u)?;
+                    Some(u.to_owned())
+                }
+                None => parsed.user.clone(),
+            };
+            let final_port = port.or(parsed.port);
+            if final_port == Some(0) {
+                return Err("port must be 1..=65535".into());
+            }
+            let final_id = match identity_file
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(id) => {
+                    thurm_config::validate_identity_file_str(id)?;
+                    Some(id.to_owned())
+                }
+                None => None,
+            };
+            let final_mosh_server = match mosh_server
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(ms) => {
+                    thurm_config::validate_mosh_server(ms)?;
+                    Some(ms.to_owned())
+                }
+                None => None,
+            };
+            let final_mosh_ports = match mosh_ports
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(mp) => {
+                    thurm_config::validate_mosh_ports(mp)?;
+                    Some(mp.to_owned())
+                }
+                None => None,
+            };
+            let wg_name = wireguard
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            if let Some(ref wg) = wg_name {
+                thurm_config::validate_wireguard_name(wg)?;
+                if cfg.wireguard(wg).is_none() {
+                    return Err(format!("unknown wireguard profile {wg:?}"));
+                }
+            }
+            let mut validated_keys = Vec::with_capacity(host_keys.len());
+            for fk in host_keys {
+                let fk_t = fk.trim();
+                if fk_t.is_empty() {
+                    continue;
+                }
+                thurm_config::validate_host_key_fingerprint(fk_t)?;
+                if !validated_keys.iter().any(|k| k == fk_t) {
+                    validated_keys.push(fk_t.to_owned());
+                }
+            }
+            let host_str = match final_port {
+                Some(p) if parsed.host.contains(':') => format!("[{}]:{p}", parsed.host),
+                Some(p) => format!("{}:{p}", parsed.host),
+                None => parsed.host,
+            };
+            let entry = thurm_config::RemoteConfig {
+                name: name.clone(),
+                host: host_str,
+                mode: thurm_config::RemoteMode::Direct,
+                transport: Some(transport.unwrap_or_default()),
+                user: final_user,
+                identity_file: final_id,
+                mosh_server: final_mosh_server,
+                mosh_ports: final_mosh_ports,
+                wireguard: wg_name,
+                host_keys: validated_keys,
+                ..Default::default()
+            };
+            save_added(&entry)?;
+            json!({ "name": name, "mode": "direct" })
+        }
         Call::Added { name } => json!(thurm_config::remote_added(&name)),
         Call::TakeAdded { name } => json!(thurm_config::take_remote_added(&name)),
         Call::Remove { name } => {
@@ -884,7 +1286,12 @@ fn call(c: Call) -> Result<Value, String> {
             let literal = remote_setting_literal(&key, &value)?;
             if let Some(candidate) = destination_candidate(&key, &value) {
                 let cfg = Config::load().map_err(|e| e.to_string())?;
-                add::check_edit(&name, &candidate, &cfg.remote).map_err(|e| e.to_string())?;
+                if cfg
+                    .remote(&name)
+                    .is_some_and(|r| r.mode != thurm_config::RemoteMode::Direct)
+                {
+                    add::check_edit(&name, &candidate, &cfg.remote).map_err(|e| e.to_string())?;
+                }
             }
             thurm_config::edit_remotes(|t| {
                 thurm_config::with_remote_setting(t, &name, &key, &literal)
@@ -1004,7 +1411,7 @@ fn call(c: Call) -> Result<Value, String> {
             let entries: Vec<_> = cfg
                 .remote
                 .iter()
-                .filter(|r| r.enabled)
+                .filter(|r| r.enabled && r.mode != thurm_config::RemoteMode::Direct)
                 .map(|r| match thurm_remote::ssh_for(r) {
                     Ok(ssh) => pairing::host_entry(r, &ssh),
                     // The phone reaches it over the tailnet, as this Mac does.
@@ -1159,6 +1566,56 @@ fn remote_setting_literal(key: &str, value: &serde_json::Value) -> Result<String
             }
             Ok(json!(trimmed).to_string())
         }
+        ("mode", serde_json::Value::String(s)) if matches!(s.as_str(), "thurmd" | "direct") => {
+            Ok(value.to_string())
+        }
+        ("transport", serde_json::Value::String(s))
+            if matches!(s.trim(), "" | "mosh" | "mosh_only" | "ssh") =>
+        {
+            Ok(json!(s.trim()).to_string())
+        }
+        ("user", serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                thurm_config::validate_remote_user(trimmed)?;
+            }
+            Ok(json!(trimmed).to_string())
+        }
+        ("identity_file", serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                thurm_config::validate_identity_file_str(trimmed)?;
+            }
+            Ok(json!(trimmed).to_string())
+        }
+        ("mosh_server", serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                thurm_config::validate_mosh_server(trimmed)?;
+            }
+            Ok(json!(trimmed).to_string())
+        }
+        ("mosh_ports", serde_json::Value::String(s)) => {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                thurm_config::validate_mosh_ports(trimmed)?;
+            }
+            Ok(json!(trimmed).to_string())
+        }
+        ("host_keys", serde_json::Value::Array(items)) => {
+            let mut validated = Vec::with_capacity(items.len());
+            for item in items {
+                let Some(s) = item.as_str() else {
+                    return Err("host_keys entries must be strings".into());
+                };
+                let trimmed = s.trim();
+                thurm_config::validate_host_key_fingerprint(trimmed)?;
+                if !validated.iter().any(|k| k == trimmed) {
+                    validated.push(trimmed.to_owned());
+                }
+            }
+            Ok(json!(validated).to_string())
+        }
         _ => Err(format!("{key} can't be set to {value}")),
     }
 }
@@ -1306,6 +1763,555 @@ fn add_tailnet(
         ..Default::default()
     })?;
     Ok(json!({ "name": name, "tailnet": checked }))
+}
+
+fn set_direct_err(err: *mut *mut c_char, json: String) {
+    if !err.is_null() {
+        unsafe { *err = into_c(json) };
+    }
+}
+
+fn direct_mode_of(t: thurm_config::DirectTransport) -> thurm_direct::Mode {
+    match t {
+        thurm_config::DirectTransport::Mosh => thurm_direct::Mode::Mosh,
+        thurm_config::DirectTransport::MoshOnly => thurm_direct::Mode::MoshOnly,
+        thurm_config::DirectTransport::Ssh => thurm_direct::Mode::Ssh,
+    }
+}
+
+fn map_direct_resolve_error(e: &thurm_remote::direct::DirectResolveError) -> (String, bool) {
+    use thurm_remote::direct::DirectResolveError as E;
+    let (kind, attention) = match e {
+        E::HostKeyRevoked { .. } => ("host_key_revoked", true),
+        E::UnsupportedProxyConfig(_) => ("unsupported_proxy_config", true),
+        E::UnsafeAgentSocket(_) => ("unsafe_agent_socket", true),
+        E::UnsafeIdentityFile(_) => ("unsafe_identity_file", true),
+        E::IdentityFileReadFailed(_) => ("identity_file_read_failed", true),
+        E::InvalidConfig(_) | E::InvalidAddress(_) => ("failed", true),
+        E::SshConfigLookupFailed(_) | E::WireGuard(_) | E::Other(_) => ("failed", false),
+    };
+    (crate::direct_failure_json(kind, e, None, None), attention)
+}
+
+fn direct_error_kind(json_err: &str) -> (&'static str, String) {
+    let parsed: serde_json::Value =
+        serde_json::from_str(json_err).unwrap_or_else(|_| json!({ "kind": "failed", "message": json_err }));
+    let kind = parsed
+        .get("kind")
+        .and_then(|v| v.as_str())
+        .unwrap_or("failed");
+    let msg = parsed
+        .get("message")
+        .and_then(|v| v.as_str())
+        .unwrap_or(json_err)
+        .to_owned();
+    let static_kind = match kind {
+        "unknown_host_key" => "unknown_host_key",
+        "host_key_changed" => "host_key_changed",
+        "host_key_revoked" => "host_key_revoked",
+        "unsupported_host_key" => "unsupported_host_key",
+        "key_rejected" => "key_rejected",
+        "password_rejected" => "password_rejected",
+        "imported_key_rejected" => "imported_key_rejected",
+        "passphrase_required" => "passphrase_required",
+        "bad_passphrase" => "bad_passphrase",
+        "unsupported_key" => "unsupported_key",
+        "invalid_key" => "invalid_key",
+        "unsafe_agent_socket" => "unsafe_agent_socket",
+        "agent_unavailable" => "agent_unavailable",
+        "unsafe_identity_file" => "unsafe_identity_file",
+        "identity_file_read_failed" => "identity_file_read_failed",
+        "unsupported_proxy_config" => "unsupported_proxy_config",
+        "tailscale_check_required" => "tailscale_check_required",
+        "auth_cancelled" => "auth_cancelled",
+        "auth_failed" => "auth_failed",
+        _ => "failed",
+    };
+    (static_kind, msg)
+}
+
+/// Connects to configured `mode = "direct"` remote `host_name` in-process over SSH/Mosh.
+/// Blocks while resolving/handshaking; call off `@MainActor`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_direct_connect_host(
+    host_name: *const c_char,
+    client_name: *const c_char,
+    passphrase: *const c_char,
+    on_event: crate::thurm_event_cb,
+    on_frame: crate::thurm_frame_cb,
+    ctx: *mut c_void,
+    err: *mut *mut c_char,
+) -> *mut crate::thurm_client {
+    let Some(name) = (unsafe { opt_str(host_name) }).map(str::to_owned) else {
+        set_direct_err(
+            err,
+            crate::direct_failure_json("failed", "invalid host_name", None, None),
+        );
+        return std::ptr::null_mut();
+    };
+    let client_name = unsafe { opt_str(client_name) }.unwrap_or("Thurm").to_owned();
+    let passphrase_secret = unsafe { opt_str(passphrase) }
+        .filter(|s| !s.is_empty())
+        .map(|s| thurm_direct::SecretString::new(s.to_owned()));
+
+    let cfg = match Config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            set_direct_err(err, crate::direct_failure_json("failed", e, None, None));
+            return std::ptr::null_mut();
+        }
+    };
+    let Some(remote_cfg) = cfg.remote(&name) else {
+        set_direct_err(
+            err,
+            crate::direct_failure_json(
+                "failed",
+                format!("no remote named {name:?}"),
+                None,
+                None,
+            ),
+        );
+        return std::ptr::null_mut();
+    };
+    if !remote_cfg.enabled {
+        set_direct_err(
+            err,
+            crate::direct_failure_json(
+                "failed",
+                format!("remote {name:?} is disabled"),
+                None,
+                None,
+            ),
+        );
+        return std::ptr::null_mut();
+    }
+    if remote_cfg.mode != thurm_config::RemoteMode::Direct {
+        set_direct_err(
+            err,
+            crate::direct_failure_json(
+                "failed",
+                format!("remote {name:?} is not configured with mode = \"direct\""),
+                None,
+                None,
+            ),
+        );
+        return std::ptr::null_mut();
+    }
+
+    update_direct_host_state(&name, DirectHostPhase::Connecting, None, None, None);
+
+    let resolved = match thurm_remote::direct::resolve_direct_target(&cfg, remote_cfg) {
+        Ok(r) => r,
+        Err(e) => {
+            let (json_err, is_attn) = map_direct_resolve_error(&e);
+            let (kind, msg) = direct_error_kind(&json_err);
+            let phase = if is_attn {
+                DirectHostPhase::NeedsAttention
+            } else {
+                DirectHostPhase::Offline
+            };
+            update_direct_host_state(
+                &name,
+                phase,
+                is_attn.then(|| kind.to_owned()),
+                Some(msg),
+                None,
+            );
+            set_direct_err(err, json_err);
+            return std::ptr::null_mut();
+        }
+    };
+
+    match resolved.known_hosts_status {
+        thurm_remote::direct::HostKeyTrustStatus::Revoked => {
+            let msg = format!(
+                "host key for {} is marked @revoked in known_hosts",
+                resolved.host
+            );
+            update_direct_host_state(
+                &name,
+                DirectHostPhase::NeedsAttention,
+                Some("host_key_revoked".into()),
+                Some(msg.clone()),
+                None,
+            );
+            set_direct_err(
+                err,
+                crate::direct_failure_json("host_key_revoked", msg, None, None),
+            );
+            return std::ptr::null_mut();
+        }
+        thurm_remote::direct::HostKeyTrustStatus::UnsupportedAlgorithmOnly => {
+            let msg = format!(
+                "known_hosts for {} contains only unsupported SSH host key algorithms (Ed25519 or ECDSA required)",
+                resolved.host
+            );
+            update_direct_host_state(
+                &name,
+                DirectHostPhase::NeedsAttention,
+                Some("unsupported_host_key".into()),
+                Some(msg.clone()),
+                None,
+            );
+            set_direct_err(
+                err,
+                crate::direct_failure_json("unsupported_host_key", msg, None, None),
+            );
+            return std::ptr::null_mut();
+        }
+        _ => {}
+    }
+
+    let explicit_identity = remote_cfg
+        .identity_file
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    let pass_bytes = passphrase_secret.as_ref().map(|p| p.expose().as_bytes());
+    let mut private_key = None;
+    let mut deferred_passphrase_required = false;
+
+    for id_path in &resolved.identity_files {
+        let loaded = match thurm_remote::direct::load_identity_file(id_path) {
+            Ok(bytes) => bytes,
+            Err(thurm_remote::direct::DirectResolveError::IdentityFileReadFailed(_))
+                if !explicit_identity && !id_path.exists() =>
+            {
+                continue;
+            }
+            Err(e) => {
+                let (json_err, is_attn) = map_direct_resolve_error(&e);
+                let (kind, msg) = direct_error_kind(&json_err);
+                update_direct_host_state(
+                    &name,
+                    if is_attn {
+                        DirectHostPhase::NeedsAttention
+                    } else {
+                        DirectHostPhase::Offline
+                    },
+                    is_attn.then(|| kind.to_owned()),
+                    Some(msg),
+                    None,
+                );
+                set_direct_err(err, json_err);
+                return std::ptr::null_mut();
+            }
+        };
+        match thurm_ssh::resolve_direct_private_key_with_cancel(
+            loaded.expose(),
+            pass_bytes,
+            None,
+            None,
+            std::time::Duration::from_secs(20),
+        ) {
+            Ok(pk) => {
+                private_key = Some(pk);
+                break;
+            }
+            Err(thurm_ssh::SessionError::UnsupportedKey(_)) if !explicit_identity => {
+                continue;
+            }
+            Err(thurm_ssh::SessionError::PassphraseRequired)
+                if !explicit_identity && resolved.identity_agent.is_some() =>
+            {
+                deferred_passphrase_required = true;
+                continue;
+            }
+            Err(se) => {
+                let de: thurm_direct::DirectError = se.into();
+                let json_err = crate::map_direct_connect_error(&de);
+                let (kind, msg) = direct_error_kind(&json_err);
+                update_direct_host_state(
+                    &name,
+                    DirectHostPhase::NeedsAttention,
+                    Some(kind.to_owned()),
+                    Some(msg),
+                    None,
+                );
+                set_direct_err(err, json_err);
+                return std::ptr::null_mut();
+            }
+        }
+    }
+
+    if private_key.is_none() && deferred_passphrase_required && resolved.identity_agent.is_none() {
+        let json_err = crate::map_direct_connect_error(&thurm_direct::DirectError::PassphraseRequired);
+        update_direct_host_state(
+            &name,
+            DirectHostPhase::NeedsAttention,
+            Some("passphrase_required".into()),
+            Some("private key is encrypted and requires a passphrase".into()),
+            None,
+        );
+        set_direct_err(err, json_err);
+        return std::ptr::null_mut();
+    }
+
+    let target = thurm_direct::DirectTarget {
+        host: resolved.host.clone(),
+        port: resolved.port,
+        user: resolved.user.clone(),
+        host_keys: resolved.host_keys.clone(),
+        mode: direct_mode_of(resolved.transport),
+        mosh_server: resolved.mosh_server.clone(),
+        mosh_ports: resolved.mosh_ports.clone(),
+        allow_tailscale_ssh: resolved.allow_tailscale_ssh,
+        ssh_compression: resolved.ssh_compression,
+        wireguard: resolved.wireguard.clone(),
+    };
+    let auth = thurm_direct::DirectAuth {
+        base: thurm_direct::AuthOptions {
+            device_key: None,
+            allow_tailscale_ssh: resolved.allow_tailscale_ssh,
+            skip_device_key: true,
+            callback: None,
+            cancel: None,
+            check_timeout: None,
+        },
+        password: None,
+        private_key,
+        private_key_pem: None,
+        key_passphrase: None,
+        agent_socket: resolved.identity_agent.clone(),
+    };
+
+    let mut connected_id: Option<u64> = None;
+    let res = crate::new_direct_host_connection(
+        name.clone(),
+        on_event,
+        on_frame,
+        ctx,
+        |conn_id, on_ev, on_disc| {
+            let (stream, direct) = thurm_direct::serve_with_auth(target, auth).map_err(|e| {
+                if deferred_passphrase_required
+                    && matches!(
+                        e,
+                        thurm_direct::DirectError::AuthFailed(_)
+                            | thurm_direct::DirectError::AgentUnavailable(_)
+                            | thurm_direct::DirectError::ImportedKeyRejected
+                            | thurm_direct::DirectError::KeyRejected
+                    )
+                {
+                    crate::map_direct_connect_error(&thurm_direct::DirectError::PassphraseRequired)
+                } else {
+                    crate::map_direct_connect_error(&e)
+                }
+            })?;
+            let client = ::thurm_client::Client::from_stream_timeout(
+                stream,
+                &client_name,
+                false,
+                DIRECT_DESKTOP_CAPABILITIES,
+                Some(std::time::Duration::from_secs(20)),
+                on_ev,
+                on_disc,
+            )
+            .map_err(|e| crate::direct_failure_json("failed", e, None, None))?;
+            connected_id = Some(conn_id);
+            Ok((client, Some(Box::new(direct) as Box<dyn std::any::Any + Send>)))
+        },
+    );
+
+    match res {
+        Ok(ptr) => {
+            update_direct_host_state(
+                &name,
+                DirectHostPhase::Connected,
+                None,
+                None,
+                connected_id,
+            );
+            ptr
+        }
+        Err(json_err) => {
+            let (kind, msg) = direct_error_kind(&json_err);
+            let is_attn = !matches!(kind, "failed" | "auth_cancelled");
+            let phase = if is_attn {
+                DirectHostPhase::NeedsAttention
+            } else {
+                DirectHostPhase::Offline
+            };
+            update_direct_host_state(
+                &name,
+                phase,
+                is_attn.then(|| kind.to_owned()),
+                Some(msg),
+                None,
+            );
+            set_direct_err(err, json_err);
+            std::ptr::null_mut()
+        }
+    }
+}
+
+/// Probes the SSH host key of `address` (without running user authentication). Returns heap-
+/// allocated JSON `{"algorithm","fingerprint","host","port","user","trusted","known_hosts_fingerprints"}`
+/// (free with `thurm_string_free()`), or NULL with `err` set to structured JSON
+/// `{"kind","message","fingerprint"?}` (free with `thurm_string_free()`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_direct_probe_host_json(
+    address: *const c_char,
+    user: *const c_char,
+    wireguard_profile: *const c_char,
+    host_keys_json: *const c_char,
+    err: *mut *mut c_char,
+) -> *mut c_char {
+    let Some(address) = (unsafe { opt_str(address) })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        set_direct_err(
+            err,
+            crate::direct_failure_json("failed", "address must not be empty", None, None),
+        );
+        return std::ptr::null_mut();
+    };
+    let parsed = match add::parse_direct_address(address) {
+        Ok(p) => p,
+        Err(e) => {
+            set_direct_err(err, crate::direct_failure_json("failed", e, None, None));
+            return std::ptr::null_mut();
+        }
+    };
+    let user_override = match unsafe { opt_str(user) } {
+        Some(u) if !u.trim().is_empty() => {
+            let trimmed = u.trim();
+            if let Err(e) = thurm_config::validate_remote_user(trimmed) {
+                set_direct_err(err, crate::direct_failure_json("failed", e, None, None));
+                return std::ptr::null_mut();
+            }
+            Some(trimmed.to_owned())
+        }
+        _ => parsed.user.clone(),
+    };
+    let wg_profile = unsafe { opt_str(wireguard_profile) }
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if let Some(ref wg) = wg_profile
+        && let Err(e) = thurm_config::validate_wireguard_name(wg)
+    {
+        set_direct_err(err, crate::direct_failure_json("failed", e, None, None));
+        return std::ptr::null_mut();
+    }
+    let host_keys: Vec<String> = match unsafe { opt_str(host_keys_json) }
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => match serde_json::from_str::<Vec<String>>(raw) {
+            Ok(list) => {
+                for fk in &list {
+                    if let Err(e) = thurm_config::validate_host_key_fingerprint(fk) {
+                        set_direct_err(err, crate::direct_failure_json("failed", e, None, None));
+                        return std::ptr::null_mut();
+                    }
+                }
+                list
+            }
+            Err(e) => {
+                set_direct_err(
+                    err,
+                    crate::direct_failure_json("failed", format!("invalid host_keys_json: {e}"), None, None),
+                );
+                return std::ptr::null_mut();
+            }
+        },
+        None => Vec::new(),
+    };
+    let cfg = match Config::load() {
+        Ok(c) => c,
+        Err(e) => {
+            set_direct_err(err, crate::direct_failure_json("failed", e, None, None));
+            return std::ptr::null_mut();
+        }
+    };
+    let host_str = match parsed.port {
+        Some(p) if parsed.host.contains(':') => format!("[{}]:{p}", parsed.host),
+        Some(p) => format!("{}:{p}", parsed.host),
+        None => parsed.host,
+    };
+    let temp = thurm_config::RemoteConfig {
+        name: "probe".into(),
+        host: host_str,
+        user: user_override,
+        mode: thurm_config::RemoteMode::Direct,
+        wireguard: wg_profile,
+        host_keys,
+        ..Default::default()
+    };
+    let resolved = match thurm_remote::direct::resolve_direct_target(&cfg, &temp) {
+        Ok(r) => r,
+        Err(e) => {
+            let (json_err, _) = map_direct_resolve_error(&e);
+            set_direct_err(err, json_err);
+            return std::ptr::null_mut();
+        }
+    };
+    match resolved.known_hosts_status {
+        thurm_remote::direct::HostKeyTrustStatus::Revoked => {
+            set_direct_err(
+                err,
+                crate::direct_failure_json(
+                    "host_key_revoked",
+                    format!(
+                        "host key for {} is marked @revoked in known_hosts",
+                        resolved.host
+                    ),
+                    None,
+                    None,
+                ),
+            );
+            return std::ptr::null_mut();
+        }
+        thurm_remote::direct::HostKeyTrustStatus::UnsupportedAlgorithmOnly => {
+            set_direct_err(
+                err,
+                crate::direct_failure_json(
+                    "unsupported_host_key",
+                    format!(
+                        "known_hosts for {} contains only unsupported SSH host key algorithms",
+                        resolved.host
+                    ),
+                    None,
+                    None,
+                ),
+            );
+            return std::ptr::null_mut();
+        }
+        _ => {}
+    }
+    let target = thurm_direct::DirectTarget {
+        host: resolved.host.clone(),
+        port: resolved.port,
+        user: resolved.user.clone(),
+        host_keys: Vec::new(),
+        mode: direct_mode_of(resolved.transport),
+        mosh_server: resolved.mosh_server.clone(),
+        mosh_ports: resolved.mosh_ports.clone(),
+        allow_tailscale_ssh: resolved.allow_tailscale_ssh,
+        ssh_compression: resolved.ssh_compression,
+        wireguard: resolved.wireguard.clone(),
+    };
+    match thurm_direct::probe_host_key(&target, None) {
+        Ok(probe) => {
+            let trusted = resolved.host_keys.contains(&probe.fingerprint);
+            into_c(
+                json!({
+                    "algorithm": probe.algorithm,
+                    "fingerprint": probe.fingerprint,
+                    "host": resolved.host,
+                    "port": resolved.port,
+                    "user": resolved.user,
+                    "trusted": trusted,
+                    "known_hosts_fingerprints": resolved.host_keys,
+                })
+                .to_string(),
+            )
+        }
+        Err(e) => {
+            set_direct_err(err, crate::map_direct_connect_error(&e));
+            std::ptr::null_mut()
+        }
+    }
 }
 
 /// One remote operation: `json` is {"op": "...", ...} (see `Call`); answers the result as
@@ -1688,6 +2694,7 @@ mod tests {
                     stopped: Arc::new(AtomicBool::new(false)),
                 },
             )]),
+            direct_hosts: HashMap::new(),
             cb_gen: 0,
             destinations: HashMap::new(),
         };
@@ -1733,6 +2740,7 @@ mod tests {
                     stopped: Arc::new(AtomicBool::new(false)),
                 },
             )]),
+            direct_hosts: HashMap::new(),
             cb_gen: 0,
             destinations: HashMap::new(),
         };
@@ -2022,6 +3030,7 @@ mod tests {
 
         let mut m = Manager {
             supervisors: HashMap::new(),
+            direct_hosts: HashMap::new(),
             cb_gen: 0,
             destinations: HashMap::new(),
         };
@@ -2552,6 +3561,349 @@ mod tests {
         .unwrap();
         assert!(null_addr_add.contains("error"), "{null_addr_add}");
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_hosts_manager_lifecycle_kick_state_files_and_exclusions() {
+        use std::ffi::CString;
+
+        struct EnvGuard {
+            prev_cfg: Option<std::ffi::OsString>,
+            prev_state: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.prev_cfg {
+                        Some(v) => std::env::set_var("THURM_CONFIG_DIR", v),
+                        None => std::env::remove_var("THURM_CONFIG_DIR"),
+                    }
+                    match &self.prev_state {
+                        Some(v) => std::env::set_var("THURM_STATE_DIR", v),
+                        None => std::env::remove_var("THURM_STATE_DIR"),
+                    }
+                }
+            }
+        }
+
+        let _serial = REMOTE_CB_TEST_LOCK.lock();
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/thurm-ffi-direct-mgr-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_dir = dir.join("cfg");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let _env = EnvGuard {
+            prev_cfg: std::env::var_os("THURM_CONFIG_DIR"),
+            prev_state: std::env::var_os("THURM_STATE_DIR"),
+        };
+        unsafe {
+            std::env::set_var("THURM_CONFIG_DIR", &cfg_dir);
+            std::env::set_var("THURM_STATE_DIR", &state_dir);
+        }
+        std::fs::write(cfg_dir.join("config.toml"), "").unwrap();
+
+        extern "C" fn noop_status(_ctx: *mut c_void, _json: *const c_char) {}
+        unsafe { thurm_remotes_start(Some(noop_status), std::ptr::null_mut()) };
+
+        // 1. AddDirect creates mode = "direct" remote without spawning any Supervisor.
+        let add_res = call(serde_json::from_value(json!({
+            "op": "add_direct",
+            "name": "lab",
+            "address": "me@lab.example:2222",
+            "transport": "mosh",
+            "mosh_ports": "60000:60100",
+        }))
+        .unwrap())
+        .unwrap();
+        assert_eq!(add_res["name"], "lab");
+        assert_eq!(add_res["mode"], "direct");
+        let _ = thurm_config::take_remote_added("lab");
+
+        {
+            let g = MANAGER.lock();
+            let m = g.as_ref().unwrap();
+            assert!(!m.supervisors.contains_key("lab"), "must not spawn Supervisor");
+            assert!(m.direct_hosts.contains_key("lab"));
+            assert!(!m.destinations.contains_key("lab"), "forwards must exclude direct host");
+        }
+
+        // State file must exist with Transport::Direct.
+        let state_path = thurm_config::remote_state_path("lab");
+        let raw_state = std::fs::read_to_string(&state_path).expect("direct .state file must be written");
+        let st: thurm_remote::tunnel::Status = serde_json::from_str(&raw_state).unwrap();
+        assert_eq!(st.transport, thurm_remote::tunnel::Transport::Direct);
+        assert_eq!(st.phase, thurm_remote::tunnel::Phase::Connected);
+
+        // Call::Status includes `lab`.
+        let status_list = call(Call::Status).unwrap();
+        let arr = status_list.as_array().unwrap();
+        assert!(arr.iter().any(|s| s["name"] == "lab" && s["transport"] == "direct"), "{status_list}");
+
+        // 2. Direct host is excluded from Forwards, PairingHosts, and daemon-only Call ops.
+        let cfg = Config::load().unwrap();
+        let fwd_err = forward_port(&cfg, "lab", Some(8080), None).unwrap_err();
+        assert!(fwd_err.contains("direct host"), "{fwd_err}");
+        let pairing = call(Call::PairingHosts).unwrap();
+        assert!(!pairing.as_array().unwrap().iter().any(|e| e["name"] == "lab"));
+        for op_json in [
+            json!({"op":"plan","name":"lab"}),
+            json!({"op":"doctor","name":"lab"}),
+            json!({"op":"terminal_argv","name":"lab","script":"echo hi"}),
+            json!({"op":"paired_devices","name":"lab"}),
+            json!({"op":"revoke_device","name":"lab","device":"iPhone"}),
+        ] {
+            let parsed: Call = serde_json::from_value(op_json).unwrap();
+            let err = call(parsed).unwrap_err();
+            assert!(err.contains("direct host"), "{err}");
+        }
+
+        // 3. Call::Set accepts direct keys and updates manager destination.
+        call(Call::Set {
+            name: "lab".into(),
+            key: "transport".into(),
+            value: json!("mosh_only"),
+        })
+        .unwrap();
+        assert_eq!(
+            Config::load().unwrap().remote("lab").unwrap().effective_transport(),
+            thurm_config::DirectTransport::MoshOnly
+        );
+        call(Call::Set {
+            name: "lab".into(),
+            key: "mosh_ports".into(),
+            value: json!(""),
+        })
+        .unwrap();
+        call(Call::Set {
+            name: "lab".into(),
+            key: "transport".into(),
+            value: json!("ssh"),
+        })
+        .unwrap();
+        assert_eq!(
+            Config::load().unwrap().remote("lab").unwrap().effective_transport(),
+            thurm_config::DirectTransport::Ssh
+        );
+
+        // 4. thurm_remote_kick preserves NeedsAttention on global kick, clears on explicit retry,
+        //    and leaves Connected untouched.
+        update_direct_host_state(
+            "lab",
+            DirectHostPhase::NeedsAttention,
+            Some("passphrase_required".into()),
+            Some("needs passphrase".into()),
+            None,
+        );
+        unsafe { thurm_remote_kick(std::ptr::null(), true) };
+        assert_eq!(
+            MANAGER.lock().as_ref().unwrap().direct_hosts["lab"].phase,
+            DirectHostPhase::NeedsAttention
+        );
+        let c_lab = CString::new("lab").unwrap();
+        unsafe { thurm_remote_kick(c_lab.as_ptr(), true) };
+        assert_eq!(
+            MANAGER.lock().as_ref().unwrap().direct_hosts["lab"].phase,
+            DirectHostPhase::Ready
+        );
+        update_direct_host_state("lab", DirectHostPhase::Connected, None, None, Some(42));
+        unsafe { thurm_remote_kick(c_lab.as_ptr(), true) };
+        assert_eq!(
+            MANAGER.lock().as_ref().unwrap().direct_hosts["lab"].phase,
+            DirectHostPhase::Connected
+        );
+
+        // 5. Disabling or thurm_remotes_stop removes <name>.state.
+        call(Call::Set {
+            name: "lab".into(),
+            key: "enabled".into(),
+            value: json!(false),
+        })
+        .unwrap();
+        assert!(!state_path.exists(), "disabling direct host must remove .state file");
+
+        call(Call::Set {
+            name: "lab".into(),
+            key: "enabled".into(),
+            value: json!(true),
+        })
+        .unwrap();
+        assert!(state_path.exists());
+        thurm_remotes_stop();
+        assert!(!state_path.exists(), "thurm_remotes_stop must remove direct .state files");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn direct_desktop_probe_connect_host_and_disconnect_and_wait() {
+        use std::ffi::{CStr, CString};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct EnvGuard {
+            prev_cfg: Option<std::ffi::OsString>,
+            prev_state: Option<std::ffi::OsString>,
+            prev_home: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.prev_cfg {
+                        Some(v) => std::env::set_var("THURM_CONFIG_DIR", v),
+                        None => std::env::remove_var("THURM_CONFIG_DIR"),
+                    }
+                    match &self.prev_state {
+                        Some(v) => std::env::set_var("THURM_STATE_DIR", v),
+                        None => std::env::remove_var("THURM_STATE_DIR"),
+                    }
+                    match &self.prev_home {
+                        Some(v) => std::env::set_var("HOME", v),
+                        None => std::env::remove_var("HOME"),
+                    }
+                }
+            }
+        }
+
+        let _serial = REMOTE_CB_TEST_LOCK.lock();
+        let dir = std::path::PathBuf::from(format!(
+            "/tmp/thurm-ffi-direct-conn-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_dir = dir.join("cfg");
+        let state_dir = dir.join("state");
+        let home_dir = dir.join("home");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        std::fs::create_dir_all(home_dir.join(".ssh")).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(home_dir.join(".ssh"), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+
+        let _env = EnvGuard {
+            prev_cfg: std::env::var_os("THURM_CONFIG_DIR"),
+            prev_state: std::env::var_os("THURM_STATE_DIR"),
+            prev_home: std::env::var_os("HOME"),
+        };
+        unsafe {
+            std::env::set_var("THURM_CONFIG_DIR", &cfg_dir);
+            std::env::set_var("THURM_STATE_DIR", &state_dir);
+            std::env::set_var("HOME", &home_dir);
+        }
+        std::fs::write(cfg_dir.join("config.toml"), "").unwrap();
+
+        let (id_pub, id_pem) = thurm_ssh::testing::ed25519_keypair([55u8; 32]);
+        let id_path = home_dir.join(".ssh/id_ed25519_test");
+        std::fs::write(&id_path, &id_pem).unwrap();
+        std::fs::set_permissions(&id_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let server = thurm_ssh::testing::serve_with(
+            &thurm_ssh::testing::TestKey::new(88),
+            thurm_ssh::testing::Options {
+                allowed_public_keys: vec![id_pub],
+                ..Default::default()
+            },
+        );
+        let target = thurm_ssh::testing::target(&server);
+        let addr = format!("{}@{}:{}", target.user, target.host, target.port);
+        let expected_fp = target.host_keys[0].clone();
+
+        // 1. thurm_direct_probe_host_json discovers host key without authenticating.
+        let c_addr = CString::new(addr.clone()).unwrap();
+        let mut err_ptr: *mut c_char = std::ptr::null_mut();
+        let probed_ptr = unsafe {
+            thurm_direct_probe_host_json(
+                c_addr.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                std::ptr::null(),
+                &mut err_ptr,
+            )
+        };
+        assert!(err_ptr.is_null(), "unexpected probe error");
+        assert!(!probed_ptr.is_null());
+        let probed_json: Value = serde_json::from_str(
+            unsafe { CStr::from_ptr(probed_ptr) }.to_str().unwrap(),
+        )
+        .unwrap();
+        unsafe { crate::thurm_string_free(probed_ptr) };
+        assert_eq!(probed_json["algorithm"], "ssh-ed25519");
+        assert_eq!(probed_json["fingerprint"], expected_fp);
+        assert_eq!(probed_json["trusted"], false);
+
+        // 2. Register direct host without pinned host_keys -> unknown_host_key fails closed.
+        extern "C" fn noop_status(_ctx: *mut c_void, _json: *const c_char) {}
+        unsafe { thurm_remotes_start(Some(noop_status), std::ptr::null_mut()) };
+        call(serde_json::from_value(json!({
+            "op": "add_direct",
+            "name": "box",
+            "address": addr,
+            "transport": "ssh",
+            "identity_file": id_path.to_str().unwrap(),
+        }))
+        .unwrap())
+        .unwrap();
+        let c_name = CString::new("box").unwrap();
+        let c_client_name = CString::new("ThurmTest").unwrap();
+        let client_unpinned = unsafe {
+            thurm_direct_connect_host(
+                c_name.as_ptr(),
+                c_client_name.as_ptr(),
+                std::ptr::null(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err_ptr,
+            )
+        };
+        assert!(client_unpinned.is_null());
+        let err_str = unsafe { CStr::from_ptr(err_ptr) }.to_str().unwrap().to_owned();
+        unsafe { crate::thurm_string_free(err_ptr) };
+        err_ptr = std::ptr::null_mut();
+        let err_v: Value = serde_json::from_str(&err_str).unwrap();
+        assert_eq!(err_v["kind"], "unknown_host_key", "{err_v}");
+        assert_eq!(err_v["fingerprint"], expected_fp);
+
+        // 3. Pin host_keys -> thurm_direct_connect_host succeeds, sets Connected,
+        //    thurm_is_direct_host == true, and thurm_disconnect_and_wait cleans up cleanly.
+        call(Call::Set {
+            name: "box".into(),
+            key: "host_keys".into(),
+            value: json!([expected_fp]),
+        })
+        .unwrap();
+        assert!(!unsafe { crate::thurm_is_direct_host(std::ptr::null()) });
+
+        let client = unsafe {
+            thurm_direct_connect_host(
+                c_name.as_ptr(),
+                c_client_name.as_ptr(),
+                std::ptr::null(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err_ptr,
+            )
+        };
+        assert!(err_ptr.is_null());
+        assert!(!client.is_null());
+        assert!(unsafe { crate::thurm_is_direct_host(client) });
+        assert_eq!(
+            MANAGER.lock().as_ref().unwrap().direct_hosts["box"].phase,
+            DirectHostPhase::Connected
+        );
+        unsafe { crate::thurm_direct_wake(client) };
+        unsafe { crate::thurm_disconnect_and_wait(client, 500) };
+        assert_eq!(
+            MANAGER.lock().as_ref().unwrap().direct_hosts["box"].phase,
+            DirectHostPhase::Offline
+        );
+
+        thurm_remotes_stop();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

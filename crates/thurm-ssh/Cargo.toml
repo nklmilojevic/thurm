@@ -11,6 +11,7 @@ thurm-proto.workspace = true
 thurm-client.workspace = true
 thurm-remote.workspace = true
 thurm-wg.workspace = true
+thurm-config.workspace = true
 log.workspace = true
 serde.workspace = true
 russh = { version = "0.66", default-features = false, features = [

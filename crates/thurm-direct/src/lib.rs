@@ -26,8 +26,8 @@ use thurm_proto::{
     validate_idempotency_key,
 };
 pub use thurm_ssh::{
-    AuthCallback, AuthOptions, CancelToken, DirectAuth, PromptItem, PromptKind, PromptOutcome,
-    PromptRequest, SecretBytes, SecretString,
+    AuthCallback, AuthOptions, CancelToken, DirectAuth, HostKeyProbe, PromptItem, PromptKind,
+    PromptOutcome, PromptRequest, SecretBytes, SecretString,
 };
 use thurm_ssh::{
     DeviceKey, Session, SessionError, Shell, ShellEvent, Target,
@@ -84,6 +84,8 @@ pub enum DirectError {
     UnknownHostKey(String),
     /// The host showed this key, not a trusted one.
     HostKeyChanged(String),
+    /// The host only presented unsupported host key algorithms (e.g. RSA).
+    UnsupportedHostKey(String),
     /// The host presented an OpenSSH host certificate, which is not supported.
     UnsupportedHostCertificate,
     /// The host does not accept the device's key.
@@ -100,6 +102,10 @@ pub enum DirectError {
     UnsupportedKey(String),
     /// The imported private key is malformed.
     InvalidKey(String),
+    /// The local SSH agent socket failed safety checks.
+    UnsafeAgentSocket(String),
+    /// The local SSH agent socket could not be reached or read.
+    AgentUnavailable(String),
     /// Tailscale SSH check mode requires interactive browser approval at this `https://` URL.
     TailscaleCheckRequired(String),
     /// Authentication was cancelled before completing.
@@ -119,6 +125,7 @@ impl std::fmt::Display for DirectError {
                     "the host's key changed to {k}; it may have been reinstalled"
                 )
             }
+            DirectError::UnsupportedHostKey(m) => f.write_str(m),
             DirectError::UnsupportedHostCertificate => f.write_str(
                 "the host presented an OpenSSH host certificate, which is not supported",
             ),
@@ -133,7 +140,10 @@ impl std::fmt::Display for DirectError {
                 f.write_str("private key is encrypted and requires a passphrase")
             }
             DirectError::BadPassphrase => f.write_str("incorrect private key passphrase"),
-            DirectError::UnsupportedKey(m) | DirectError::InvalidKey(m) => f.write_str(m),
+            DirectError::UnsupportedKey(m)
+            | DirectError::InvalidKey(m)
+            | DirectError::UnsafeAgentSocket(m)
+            | DirectError::AgentUnavailable(m) => f.write_str(m),
             DirectError::TailscaleCheckRequired(url) => {
                 write!(f, "tailscale ssh approval required: {url}")
             }
@@ -150,6 +160,7 @@ impl From<SessionError> for DirectError {
         match e {
             SessionError::UnknownHostKey(k) => DirectError::UnknownHostKey(k),
             SessionError::HostKeyChanged(k) => DirectError::HostKeyChanged(k),
+            SessionError::UnsupportedHostKey(m) => DirectError::UnsupportedHostKey(m),
             SessionError::UnsupportedHostCertificate => DirectError::UnsupportedHostCertificate,
             SessionError::KeyRejected => DirectError::KeyRejected,
             SessionError::PasswordRejected => DirectError::PasswordRejected,
@@ -158,6 +169,8 @@ impl From<SessionError> for DirectError {
             SessionError::BadPassphrase => DirectError::BadPassphrase,
             SessionError::UnsupportedKey(m) => DirectError::UnsupportedKey(m),
             SessionError::InvalidKey(m) => DirectError::InvalidKey(m),
+            SessionError::UnsafeAgentSocket(m) => DirectError::UnsafeAgentSocket(m),
+            SessionError::AgentUnavailable(m) => DirectError::AgentUnavailable(m),
             SessionError::TailscaleCheckRequired(url) => DirectError::TailscaleCheckRequired(url),
             SessionError::AuthCancelled => DirectError::AuthCancelled,
             SessionError::AuthFailed(m) => DirectError::AuthFailed(m),
@@ -220,7 +233,7 @@ fn spawn_wake_lookup_locked(
     resolve: Arc<WakeResolver>,
     timeout: Duration,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    let Some(rt) = inner.mosh_rt.as_ref() else {
+    let Some(rt) = inner.mosh_rt.lock().as_ref().map(|r| r.handle().clone()) else {
         dns.in_flight = dns.in_flight.saturating_sub(1);
         return None;
     };
@@ -312,6 +325,42 @@ fn spawn_wake_lookup_locked(
 }
 
 impl Direct {
+    /// Cancels in-flight work, closes the internal socket, and waits up to `timeout` (shared
+    /// across creating-pane settle, remote `kill`, SSH disconnect, and Mosh close flush) so
+    /// teardown is bounded for callers like `@MainActor` exit paths.
+    pub fn shutdown_and_wait(&self, timeout: Duration) {
+        let deadline = Instant::now().checked_add(timeout).unwrap_or_else(Instant::now);
+        {
+            let mut dl = self.inner.shutdown_deadline.lock();
+            *dl = Some(match *dl {
+                Some(existing) => existing.min(deadline),
+                None => deadline,
+            });
+        }
+        self.inner.cancel();
+        self.inner.created.notify_all();
+        if self.inner.has_server_thread.load(Ordering::Acquire) {
+            let mut done = self.inner.shutdown_done.lock();
+            while !*done {
+                if Instant::now() >= deadline {
+                    break;
+                }
+                if self.inner.shutdown_cv.wait_until(&mut done, deadline).timed_out() {
+                    break;
+                }
+            }
+        } else {
+            self.inner.shutdown();
+        }
+        if let Some(rt) = self.inner.mosh_rt.lock().take() {
+            while rt.metrics().num_alive_tasks() > 0 && Instant::now() < deadline {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(rem.min(Duration::from_millis(20)));
+            }
+            rt.shutdown_background();
+        }
+    }
+
     /// Every mosh session moves to a new socket at once (the network changed, or the app came
     /// back from the background). Existing sessions wake immediately so a stalled or failing DNS
     /// lookup never delays UDP recovery; for hostnames, a deadline-bounded, generation-gated
@@ -375,6 +424,82 @@ impl Direct {
             None
         }
     }
+}
+
+/// Probes `target`'s SSH host key during KEX without running userauth (supports Happy Eyeballs
+/// and `WireGuardSpec`).
+pub fn probe_host_key(
+    target: &DirectTarget,
+    cancel: Option<&CancelToken>,
+) -> Result<HostKeyProbe, DirectError> {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(DirectError::AuthCancelled);
+    }
+    if let Some(spec) = &target.wireguard {
+        let t = Target {
+            host: target.host.clone(),
+            port: target.port,
+            user: target.user.clone(),
+            host_keys: Vec::new(),
+            socket: None,
+            allow_tailscale_ssh: target.allow_tailscale_ssh,
+            ssh_compression: target.ssh_compression,
+            wireguard: Some(spec.clone()),
+        };
+        return Session::probe_host_key(&t, CONNECT_TIMEOUT, cancel).map_err(Into::into);
+    }
+    let addrs = resolve_addrs(&target.host, target.port)?;
+    if addrs.is_empty() {
+        return Err(DirectError::Failed(format!("{}: no address", target.host)));
+    }
+    if addrs.len() == 1 {
+        let addr = addrs[0];
+        let t = Target {
+            host: addr.ip().to_string(),
+            port: addr.port(),
+            user: target.user.clone(),
+            host_keys: Vec::new(),
+            socket: None,
+            allow_tailscale_ssh: target.allow_tailscale_ssh,
+            ssh_compression: target.ssh_compression,
+            wireguard: None,
+        };
+        return Session::probe_host_key_addr(addr, &t, CONNECT_TIMEOUT, cancel).map_err(Into::into);
+    }
+    let won = Arc::new(AtomicBool::new(false));
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    if let Some(tok) = cancel {
+        // Poll-bridge only until dials finish; individual dials also select on CancelToken.
+        if tok.is_cancelled() {
+            return Err(DirectError::AuthCancelled);
+        }
+    }
+    let gate = Arc::new(AuthGate::new_with_cancel(cancel_flag.clone()));
+    let target_cloned = target.clone();
+    let cancel_token = cancel.cloned();
+    race_candidates_with_cancel(
+        &target.host,
+        &addrs,
+        HAPPY_EYEBALLS_DELAY,
+        won,
+        gate,
+        Some(cancel_flag),
+        move |addr| {
+            let t = Target {
+                host: addr.ip().to_string(),
+                port: addr.port(),
+                user: target_cloned.user.clone(),
+                host_keys: Vec::new(),
+                socket: None,
+                allow_tailscale_ssh: target_cloned.allow_tailscale_ssh,
+                ssh_compression: target_cloned.ssh_compression,
+                wireguard: None,
+            };
+            Session::probe_host_key_addr(addr, &t, CONNECT_TIMEOUT, cancel_token.as_ref())
+        },
+        |_| {},
+    )
+    .map(|(probe, _)| probe)
 }
 
 /// Connects to `target` with the device key and serves it; returns the app's end of the socket.
@@ -579,7 +704,11 @@ fn serve_with_session(
             DIRECT_IDEMPOTENCY_MAX_ENTRIES,
             DIRECT_IDEMPOTENCY_TTL,
         ),
-        mosh_rt,
+        has_server_thread: AtomicBool::new(true),
+        shutdown_deadline: Mutex::new(None),
+        shutdown_done: Mutex::new(false),
+        shutdown_cv: Condvar::new(),
+        mosh_rt: Mutex::new(mosh_rt),
     });
     let server = inner.clone();
     std::thread::Builder::new()
@@ -1537,11 +1666,15 @@ fn end_backend(backend: Backend) -> Option<(u32, u64)> {
 
 /// Ends mosh-servers on the host over `session`, when it is still connected.
 fn kill(session: &Session, pids: &[u32]) {
-    if pids.is_empty() || session.is_closed() {
+    kill_with_timeout(session, pids, EXEC_TIMEOUT);
+}
+
+fn kill_with_timeout(session: &Session, pids: &[u32], timeout: Duration) {
+    if pids.is_empty() || session.is_closed() || timeout.is_zero() {
         return;
     }
     let list: Vec<String> = pids.iter().map(u32::to_string).collect();
-    let _ = session.exec(&format!("kill {}", list.join(" ")), EXEC_TIMEOUT);
+    let _ = session.exec(&format!("kill {}", list.join(" ")), timeout);
 }
 
 fn new_terminal(size: PaneSize) -> Terminal {
@@ -1986,15 +2119,19 @@ struct Inner {
     /// Generation-gated, bounded-concurrency state for hostname DNS lookups on `Direct::wake`.
     wake_dns: Mutex<WakeDnsState>,
     idempotency: DirectIdempotencyCache,
-    /// Always set; taken on drop.
-    mosh_rt: Option<tokio::runtime::Runtime>,
+    has_server_thread: AtomicBool,
+    shutdown_deadline: Mutex<Option<Instant>>,
+    shutdown_done: Mutex<bool>,
+    shutdown_cv: Condvar,
+    /// Always set (unless `fd_backed` or WireGuard); taken on drop or bounded shutdown.
+    mosh_rt: Mutex<Option<tokio::runtime::Runtime>>,
 }
 
 impl Drop for Inner {
     fn drop(&mut self) {
         // The last reference may be a mosh callback's, on the runtime itself: dropping it
         // there would block (and panic).
-        if let Some(rt) = self.mosh_rt.take() {
+        if let Some(rt) = self.mosh_rt.lock().take() {
             // Closed mosh sessions are still asking their hosts to end (`CLOSE_WAIT` at most):
             // with the ssh session gone (or a newer one that never started them), that is the
             // only way their shells end. Let the runtime finish them off this thread.
@@ -2287,10 +2424,16 @@ impl Inner {
             gate.cancel();
         }
         self.session_ready.notify_all();
+        let deadline = self
+            .shutdown_deadline
+            .lock()
+            .unwrap_or_else(|| Instant::now() + CREATING_TIMEOUT);
         {
-            let deadline = Instant::now() + CREATING_TIMEOUT;
             let mut creating = self.creating.lock();
             while *creating > 0 {
+                if Instant::now() >= deadline {
+                    break;
+                }
                 if self.created.wait_until(&mut creating, deadline).timed_out() {
                     break;
                 }
@@ -2311,10 +2454,18 @@ impl Inner {
                 .into_iter()
                 .filter_map(|(pid, origin_id)| (origin_id == session_id).then_some(pid))
                 .collect();
-            kill(&session, &matching);
-            session.disconnect();
+            let kill_timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .min(EXEC_TIMEOUT);
+            kill_with_timeout(&session, &matching, kill_timeout);
+            let disc_timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(250));
+            session.disconnect_timeout(disc_timeout);
         }
         *self.wg_tunnel.lock() = None;
+        *self.shutdown_done.lock() = true;
+        self.shutdown_cv.notify_all();
     }
 
     fn handle(self: &Arc<Self>, req: Request) -> Result<Response, String> {
@@ -2616,8 +2767,15 @@ impl Inner {
         let (answered, answer) = std::sync::mpsc::sync_channel(1);
         let mut p = pane.lock();
         let initial = p.term.serialize_state();
+        let rt_handle = self
+            .mosh_rt
+            .lock()
+            .as_ref()
+            .expect("the mosh runtime")
+            .handle()
+            .clone();
         let started = MoshSession::start(
-            self.mosh_rt.as_ref().expect("the mosh runtime").handle(),
+            &rt_handle,
             SocketAddr::new(ip, connect.port),
             connect.key,
             (size.cols, size.rows),
@@ -2911,7 +3069,11 @@ mod unit_tests {
                 DIRECT_IDEMPOTENCY_MAX_ENTRIES,
                 DIRECT_IDEMPOTENCY_TTL,
             ),
-            mosh_rt: None,
+            has_server_thread: AtomicBool::new(false),
+            shutdown_deadline: Mutex::new(None),
+            shutdown_done: Mutex::new(false),
+            shutdown_cv: Condvar::new(),
+            mosh_rt: Mutex::new(None),
         });
         let _keep_ours = ours;
         let direct = Direct {
