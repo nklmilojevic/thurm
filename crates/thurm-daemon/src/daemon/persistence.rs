@@ -182,6 +182,7 @@ impl Daemon {
                     .map(str::to_owned),
                 agent_resume: st.agent.resume_argv().map(<[String]>::to_vec),
                 program_resume,
+                sealed_scrollback: None,
                 size: st.info.size.into(),
             });
         }

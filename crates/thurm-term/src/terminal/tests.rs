@@ -4555,3 +4555,94 @@ fn command_blocks_strip_8bit_c1_escape_sequences() {
     let fail = t.block_failure_context(b.id).unwrap();
     assert_eq!(fail.command, "ls");
 }
+
+#[test]
+fn persistent_scrollback_snapshot_captures_trimmed_screen_copy_mode_kitty_alt_and_preserves_sgr8() {
+    // 1. Completely empty terminal returns None.
+    let mut empty = term(40, 6);
+    assert!(empty.capture_persistent_scrollback_snapshot().is_none());
+
+    // 2. Primary screen with zero scrollback history still captures trimmed non-empty rows.
+    let mut short = term(40, 6);
+    short.advance(b"line-a\r\nline-b");
+    let snap = short
+        .capture_persistent_scrollback_snapshot()
+        .expect("non-empty primary screen should capture");
+    assert_eq!(snap.row_count(), 2);
+    let serialized = snap.serialize();
+    let mut restored_short = term(40, 6);
+    restored_short.restore_scrollback(&serialized).unwrap();
+    let captured = restored_short.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    assert!(captured.contains("line-a\nline-b"), "{captured:?}");
+
+    // 3. Captures even with Copy Mode, Kitty graphics, and alt-screen active, and preserves SGR 8.
+    let mut t = term(40, 5);
+    for i in 0..10 {
+        t.advance(format!("hist-{i:02}\r\n").as_bytes());
+    }
+    t.advance(b"pw: \x1b[8mhunter2\x1b[28m ok\r\nprompt> ");
+    let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [255u8, 0, 0]);
+    t.advance(format!("\x1b_Ga=T,f=24,s=1,v=1,i=7;{b64}\x1b\\").as_bytes());
+    t.enter_copy_mode();
+    assert!(t.is_copy_mode());
+    assert!(t.capture_scrollback_snapshot(1).is_none());
+    let snap_cm = t
+        .capture_persistent_scrollback_snapshot()
+        .expect("persistent capture must succeed during Copy Mode and Kitty graphics");
+    assert!(snap_cm.row_count() >= 12);
+    t.exit_copy_mode();
+
+    // Alt-screen active does not lose primary scrollback or disturb alt-screen content.
+    t.advance(b"\x1b[?1049h\x1b[2;2HALT-SCREEN");
+    let snap_alt = t
+        .capture_persistent_scrollback_snapshot()
+        .expect("persistent capture must succeed while on alt screen");
+    assert!(t.is_alt_screen());
+    assert!(t.screen_text().contains("ALT-SCREEN"));
+    let serialized_alt = snap_alt.serialize();
+
+    // Restore into a fresh post-reboot terminal and verify SGR 8 (A_HIDDEN) stays concealed across
+    // capture(), selection_text(), and CopyMode!
+    let mut rebooted = term(40, 5);
+    rebooted.restore_scrollback(&serialized_alt).unwrap();
+    let plain = rebooted.capture(&CaptureOpts {
+        lines: None,
+        scrollback: true,
+        ansi: false,
+    });
+    assert!(plain.contains("hist-00"), "{plain:?}");
+    assert!(plain.contains("prompt>"), "{plain:?}");
+    assert!(!plain.contains("hunter2"), "SGR 8 leaked into capture: {plain:?}");
+    assert!(plain.contains("pw:         ok"), "{plain:?}");
+
+    // Also verify selection_text() and CopyMode on the restored scrollback blank SGR 8.
+    let history = rebooted.scrollback_rows();
+    let pw_abs_row = (0..history)
+        .find(|&r| {
+            let row = rebooted.read_row(r as i32 - history as i32);
+            let s: String = row.cells.iter().map(|c| c.ch).collect();
+            s.contains("pw:") && s.contains("ok")
+        })
+        .expect("restored pw row");
+    rebooted.selection(SelectionOp::Start {
+        col: 0,
+        row: 0,
+        right_half: false,
+        kind: SelectionKind::Simple,
+    });
+    rebooted.selection(SelectionOp::SelectAll);
+    let sel = rebooted.selection_text();
+    assert!(!sel.contains("hunter2"), "SGR 8 leaked into selection_text: {sel:?}");
+    assert!(sel.contains("pw:         ok"), "{sel:?}");
+
+    let cm_snap = rebooted.enter_copy_mode();
+    assert!(pw_abs_row < cm_snap.total_rows);
+    let cm_row = rebooted.copy_row(pw_abs_row);
+    let cm_text: String = cm_row.cells.iter().map(|c| c.ch).collect();
+    assert!(!cm_text.contains("hunter2"), "SGR 8 leaked into CopyMode: {cm_text:?}");
+    assert!(cm_text.contains("pw:         ok"), "{cm_text:?}");
+}
