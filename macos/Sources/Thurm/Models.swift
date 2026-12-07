@@ -653,6 +653,266 @@ struct PaneInfo: Sendable {
 
 // MARK: - Layout (mirrors crates/thurm-proto/src/layout.rs)
 
+enum SurfaceKey: Hashable, Equatable, Sendable {
+    case pane(PaneKey)
+    case browser(String)
+
+    var paneKey: PaneKey? {
+        if case .pane(let key) = self { return key }
+        return nil
+    }
+
+    var browserID: String? {
+        if case .browser(let id) = self { return id }
+        return nil
+    }
+
+    var isBrowser: Bool { browserID != nil }
+    var isPane: Bool { paneKey != nil }
+}
+
+/// Mirrors `LayoutNode::Browser` in `crates/thurm-proto/src/layout.rs`.
+struct BrowserSurfaceSpec: Codable, Equatable, Hashable, Sendable {
+    var id: String
+    var url: String
+    var title: String?
+    var host: HostId?
+    var pane: UInt64?
+
+    init(id: String, url: String, title: String? = nil, host: HostId? = nil, pane: UInt64? = nil) {
+        self.id = id
+        self.url = url
+        self.title = title
+        self.host = host
+        self.pane = pane
+    }
+
+    var effectiveHost: HostId { host ?? localHost }
+
+    var pairedPaneKey: PaneKey? {
+        pane.map { PaneKey(effectiveHost, $0) }
+    }
+}
+
+/// Pure Foundation-only URL & ID validator matching `thurm_proto::validate_browser_url` /
+/// `validate_browser_id` (shared with `thurm-ios`).
+enum BrowserURLValidator {
+    static let maxURLBytes = 8192
+    static let maxIDBytes = 64
+
+    static func isValidBrowserID(_ id: String) -> Bool {
+        let utf8 = Array(id.utf8)
+        guard !utf8.isEmpty, utf8.count <= maxIDBytes else { return false }
+        return utf8.allSatisfy { b in
+            (b >= 0x41 && b <= 0x5A)
+                || (b >= 0x61 && b <= 0x7A)
+                || (b >= 0x30 && b <= 0x39)
+                || b == 0x5F
+                || b == 0x2D
+        }
+    }
+
+    static func hasUnsafeScalars(_ text: String) -> Bool {
+        text.unicodeScalars.contains(where: isUnsafeScalar)
+    }
+
+    private static func isUnsafeScalar(_ scalar: UnicodeScalar) -> Bool {
+        let v = scalar.value
+        if v <= 0x1F || v == 0x7F || (0x80...0x9F).contains(v) {
+            return true
+        }
+        if (0x0600...0x0605).contains(v)
+            || v == 0x061C
+            || (0x200B...0x200F).contains(v)
+            || (0x2028...0x202E).contains(v)
+            || (0x2060...0x206F).contains(v)
+            || v == 0xFEFF {
+            return true
+        }
+        switch scalar.properties.generalCategory {
+        case .control, .format, .lineSeparator, .paragraphSeparator:
+            return true
+        default:
+            return false
+        }
+    }
+
+    private static func hexNibble(_ byte: UInt8) -> UInt8? {
+        switch byte {
+        case 0x30...0x39: return byte - 0x30
+        case 0x41...0x46: return byte - 0x41 + 10
+        case 0x61...0x66: return byte - 0x61 + 10
+        default: return nil
+        }
+    }
+
+    private static func isIPv4NumericPart(_ part: Substring) -> Bool {
+        if part.hasPrefix("0x") || part.hasPrefix("0X") {
+            let hex = part.dropFirst(2)
+            return !hex.isEmpty && hex.utf8.allSatisfy { b in
+                (b >= 0x30 && b <= 0x39) || (b >= 0x41 && b <= 0x46) || (b >= 0x61 && b <= 0x66)
+            }
+        }
+        return !part.isEmpty && part.utf8.allSatisfy { $0 >= 0x30 && $0 <= 0x39 }
+    }
+
+    private static func isCanonicalIPv4Part(_ part: Substring) -> Bool {
+        guard !part.isEmpty else { return false }
+        if part != "0" && part.hasPrefix("0") { return false }
+        guard part.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+              let value = Int(part), (0...255).contains(value) else {
+            return false
+        }
+        return true
+    }
+
+    private static func isValidIPv6Address(_ inner: String) -> Bool {
+        guard !inner.isEmpty, !inner.contains("%") else { return false }
+        let halves = inner.components(separatedBy: "::")
+        guard halves.count <= 2 else { return false }
+
+        func parseSide(_ side: String, allowTrailingIPv4: Bool) -> Int? {
+            if side.isEmpty { return 0 }
+            let parts = side.split(separator: ":", omittingEmptySubsequences: false)
+            if parts.contains(where: \.isEmpty) { return nil }
+            var groups = 0
+            for (idx, part) in parts.enumerated() {
+                if allowTrailingIPv4 && idx == parts.count - 1 && part.contains(".") {
+                    let octets = part.split(separator: ".", omittingEmptySubsequences: false)
+                    guard octets.count == 4 && octets.allSatisfy(isCanonicalIPv4Part) else { return nil }
+                    groups += 2
+                } else {
+                    guard (1...4).contains(part.count),
+                          part.utf8.allSatisfy({ hexNibble($0) != nil }) else { return nil }
+                    groups += 1
+                }
+            }
+            return groups
+        }
+
+        if halves.count == 1 {
+            return parseSide(halves[0], allowTrailingIPv4: true) == 8
+        }
+        guard let left = parseSide(halves[0], allowTrailingIPv4: false),
+              let right = parseSide(halves[1], allowTrailingIPv4: true) else {
+            return false
+        }
+        return left + right < 8
+    }
+
+    private static func validateAuthority(_ authority: String) -> Bool {
+        guard !authority.isEmpty else { return false }
+        if authority.contains("@") || authority.contains("\\") || authority.contains("%") {
+            return false
+        }
+        let host: String
+        let portStr: String?
+        if authority.hasPrefix("[") {
+            guard let closeIdx = authority.firstIndex(of: "]") else { return false }
+            let inner = String(authority[authority.index(after: authority.startIndex)..<closeIdx])
+            guard isValidIPv6Address(inner) else { return false }
+            let rest = authority[authority.index(after: closeIdx)...]
+            if rest.isEmpty {
+                portStr = nil
+            } else {
+                guard rest.hasPrefix(":") else { return false }
+                portStr = String(rest.dropFirst())
+            }
+            host = "[\(inner)]"
+        } else {
+            if authority.contains("[") || authority.contains("]") { return false }
+            if let colon = authority.firstIndex(of: ":") {
+                let h = String(authority[..<colon])
+                let p = String(authority[authority.index(after: colon)...])
+                if p.contains(":") { return false }
+                host = h
+                portStr = p
+            } else {
+                host = authority
+                portStr = nil
+            }
+        }
+
+        if let portStr {
+            guard !portStr.isEmpty,
+                  portStr.utf8.allSatisfy({ $0 >= 0x30 && $0 <= 0x39 }),
+                  let port = Int(portStr),
+                  (1...65535).contains(port) else {
+                return false
+            }
+        }
+
+        guard !host.isEmpty else { return false }
+        if !authority.hasPrefix("[") {
+            let trimmed = host.hasSuffix(".") ? String(host.dropLast()) : host
+            guard !trimmed.isEmpty else { return false }
+            let parts = trimmed.split(separator: ".", omittingEmptySubsequences: false)
+            if parts.contains(where: \.isEmpty) { return false }
+            let invalidBytes: Set<UInt8> = [0x3C, 0x3E, 0x22, 0x60, 0x5E, 0x7B, 0x7D, 0x7C, 0x3B, 0x2C]
+            if trimmed.utf8.contains(where: { invalidBytes.contains($0) }) { return false }
+            if (1...4).contains(parts.count) && parts.allSatisfy(isIPv4NumericPart) {
+                let isCanonical = !host.hasSuffix(".")
+                    && parts.count == 4
+                    && parts.allSatisfy(isCanonicalIPv4Part)
+                if !isCanonical { return false }
+            }
+        }
+        return true
+    }
+
+    static func validate(_ raw: String) -> String? {
+        guard !raw.isEmpty, raw.utf8.count <= maxURLBytes else { return nil }
+        for scalar in raw.unicodeScalars {
+            if isUnsafeScalar(scalar) || scalar.properties.isWhitespace {
+                return nil
+            }
+        }
+
+        let bytes = Array(raw.utf8)
+        var decoded: [UInt8] = []
+        decoded.reserveCapacity(bytes.count)
+        var i = 0
+        while i < bytes.count {
+            if bytes[i] == 0x25, i + 2 < bytes.count,
+               let hi = hexNibble(bytes[i + 1]),
+               let lo = hexNibble(bytes[i + 2]) {
+                let val = (hi << 4) | lo
+                if val < 0x20 || val == 0x7F {
+                    return nil
+                }
+                decoded.append(val)
+                i += 3
+            } else {
+                decoded.append(bytes[i])
+                i += 1
+            }
+        }
+        let decodedString = String(decoding: decoded, as: UTF8.self)
+        if hasUnsafeScalars(decodedString) {
+            return nil
+        }
+
+        guard let schemeRange = raw.range(of: "://") else { return nil }
+        let scheme = String(raw[..<schemeRange.lowerBound])
+        let after = String(raw[schemeRange.upperBound...])
+        let lowerScheme = scheme.lowercased()
+        guard lowerScheme == "http" || lowerScheme == "https" else { return nil }
+
+        let endIdx = after.firstIndex(where: { $0 == "/" || $0 == "?" || $0 == "#" }) ?? after.endIndex
+        let authority = String(after[..<endIdx])
+        guard validateAuthority(authority) else { return nil }
+
+        let normalized = "\(lowerScheme)://\(after)"
+        guard let url = URL(string: normalized),
+              let urlScheme = url.scheme?.lowercased(),
+              urlScheme == "http" || urlScheme == "https",
+              let urlHost = url.host, !urlHost.isEmpty else {
+            return nil
+        }
+        return normalized
+    }
+}
+
 enum SplitDirName: String, Codable, Sendable {
     case right, down, left, up
 }
@@ -660,10 +920,12 @@ enum SplitDirName: String, Codable, Sendable {
 indirect enum LayoutNode: Codable, Equatable, Sendable {
     /// A pane of this Mac's daemon, or (with `host`) of a remote one's.
     case pane(PaneKey)
+    /// A native `WKWebView` browser preview surface.
+    case browser(BrowserSurfaceSpec)
     case split(dir: SplitDirName, ratio: Double, first: LayoutNode, second: LayoutNode)
 
     private enum CodingKeys: String, CodingKey {
-        case type, id, host, dir, ratio, first, second
+        case type, id, host, dir, ratio, first, second, url, title, pane
     }
 
     init(from decoder: Decoder) throws {
@@ -673,6 +935,13 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
         case "pane":
             let host = try c.decodeIfPresent(String.self, forKey: .host) ?? localHost
             self = .pane(PaneKey(host, try c.decode(UInt64.self, forKey: .id)))
+        case "browser":
+            let id = try c.decode(String.self, forKey: .id)
+            let url = try c.decode(String.self, forKey: .url)
+            let title = try c.decodeIfPresent(String.self, forKey: .title)
+            let host = try c.decodeIfPresent(String.self, forKey: .host)
+            let pane = try c.decodeIfPresent(UInt64.self, forKey: .pane)
+            self = .browser(BrowserSurfaceSpec(id: id, url: url, title: title, host: host, pane: pane))
         case "split":
             let dir = try c.decode(SplitDirName.self, forKey: .dir)
             let ratio = try c.decodeIfPresent(Double.self, forKey: .ratio) ?? 0.5
@@ -692,6 +961,13 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
             try c.encode("pane", forKey: .type)
             try c.encode(key.id, forKey: .id)
             if key.isRemote { try c.encode(key.host, forKey: .host) }
+        case .browser(let spec):
+            try c.encode("browser", forKey: .type)
+            try c.encode(spec.id, forKey: .id)
+            try c.encode(spec.url, forKey: .url)
+            try c.encodeIfPresent(spec.title, forKey: .title)
+            try c.encodeIfPresent(spec.host, forKey: .host)
+            try c.encodeIfPresent(spec.pane, forKey: .pane)
         case .split(let dir, let ratio, let first, let second):
             try c.encode("split", forKey: .type)
             try c.encode(dir, forKey: .dir)
@@ -705,23 +981,144 @@ indirect enum LayoutNode: Codable, Equatable, Sendable {
         switch self {
         case .pane(let key):
             return [key]
+        case .browser:
+            return []
         case .split(_, _, let first, let second):
             return first.panes + second.panes
         }
     }
 
-    /// Drops panes for which `keep` is false, collapsing splits. Nil when nothing is left.
-    func retaining(_ keep: (PaneKey) -> Bool) -> LayoutNode? {
+    var browsers: [BrowserSurfaceSpec] {
+        switch self {
+        case .pane:
+            return []
+        case .browser(let spec):
+            return [spec]
+        case .split(_, _, let first, let second):
+            return first.browsers + second.browsers
+        }
+    }
+
+    var browserIDs: [String] {
+        browsers.map(\.id)
+    }
+
+    var surfaces: [SurfaceKey] {
+        switch self {
+        case .pane(let key):
+            return [.pane(key)]
+        case .browser(let spec):
+            return [.browser(spec.id)]
+        case .split(_, _, let first, let second):
+            return first.surfaces + second.surfaces
+        }
+    }
+
+    /// Drops panes (or browsers) for which the predicate is false, collapsing splits. Nil when nothing is left.
+    func retaining(retainingBrowsers keepBrowser: (String) -> Bool = { _ in true }, _ keep: (PaneKey) -> Bool) -> LayoutNode? {
         switch self {
         case .pane(let key):
             return keep(key) ? self : nil
+        case .browser(let spec):
+            return keepBrowser(spec.id) ? self : nil
         case .split(let dir, let ratio, let first, let second):
-            let a = first.retaining(keep)
-            let b = second.retaining(keep)
+            let a = first.retaining(retainingBrowsers: keepBrowser, keep)
+            let b = second.retaining(retainingBrowsers: keepBrowser, keep)
             if let a = a, let b = b { return .split(dir: dir, ratio: ratio, first: a, second: b) }
             return a ?? b
         }
     }
+
+    func sanitizingBrowsers() -> LayoutNode? {
+        switch self {
+        case .pane:
+            return self
+        case .browser(var spec):
+            guard BrowserURLValidator.isValidBrowserID(spec.id),
+                  let normalized = BrowserURLValidator.validate(spec.url) else {
+                return nil
+            }
+            spec.url = normalized
+            return .browser(spec)
+        case .split(let dir, let ratio, let first, let second):
+            let a = first.sanitizingBrowsers()
+            let b = second.sanitizingBrowsers()
+            if let a, let b { return .split(dir: dir, ratio: ratio, first: a, second: b) }
+            return a ?? b
+        }
+    }
+}
+
+/// `thurm_proto::FloatingBrowser`: a browser preview surface floating above `root`.
+struct FloatingBrowser: Codable, Equatable, Sendable {
+    var id: String
+    var url: String
+    var title: String? = nil
+    var host: HostId? = nil
+    var pane: UInt64? = nil
+    /// `[x, y, width, height]` as fractions of the tab's area, from its top left corner.
+    var frame: [Double]
+    var zoomed = false
+    var minimized = false
+    var chip: [Double]? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case id, url, title, host, pane, frame, zoomed, minimized, chip
+    }
+
+    init(
+        id: String,
+        url: String,
+        title: String? = nil,
+        host: HostId? = nil,
+        pane: UInt64? = nil,
+        frame: [Double],
+        zoomed: Bool = false,
+        minimized: Bool = false,
+        chip: [Double]? = nil
+    ) {
+        self.id = id
+        self.url = url
+        self.title = title
+        self.host = host
+        self.pane = pane
+        self.frame = frame
+        self.zoomed = zoomed
+        self.minimized = minimized
+        self.chip = chip
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        url = try c.decode(String.self, forKey: .url)
+        title = try c.decodeIfPresent(String.self, forKey: .title)
+        host = try c.decodeIfPresent(String.self, forKey: .host)
+        pane = try c.decodeIfPresent(UInt64.self, forKey: .pane)
+        frame = try c.decode([Double].self, forKey: .frame)
+        zoomed = try c.decodeIfPresent(Bool.self, forKey: .zoomed) ?? false
+        minimized = try c.decodeIfPresent(Bool.self, forKey: .minimized) ?? false
+        chip = try c.decodeIfPresent([Double].self, forKey: .chip).flatMap { $0.count == 2 ? $0 : nil }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(id, forKey: .id)
+        try c.encode(url, forKey: .url)
+        try c.encodeIfPresent(title, forKey: .title)
+        try c.encodeIfPresent(host, forKey: .host)
+        try c.encodeIfPresent(pane, forKey: .pane)
+        try c.encode(frame, forKey: .frame)
+        if zoomed { try c.encode(true, forKey: .zoomed) }
+        if minimized { try c.encode(true, forKey: .minimized) }
+        if let chip { try c.encode(chip, forKey: .chip) }
+    }
+
+    var spec: BrowserSurfaceSpec {
+        BrowserSurfaceSpec(id: id, url: url, title: title, host: host, pane: pane)
+    }
+
+    var effectiveHost: HostId { host ?? localHost }
 }
 
 struct TabLayout: Codable, Equatable, Sendable {
@@ -738,20 +1135,44 @@ struct TabLayout: Codable, Equatable, Sendable {
     /// Panes floating above `root`, back to front (see FloatingPanes.swift). Nil rather than
     /// empty, so a tab without them is stored as before.
     var floating: [FloatingPane]? = nil
+    /// Browser surfaces floating above `root`, back to front.
+    var floatingBrowsers: [FloatingBrowser]? = nil
     /// The floating panes are hidden (their programs keep running); nil when shown.
     var floatingHidden: Bool? = nil
+    /// When set, names the focused browser surface in this tab (takes precedence over `focused`).
+    var focusedBrowser: String? = nil
+    /// Browser surface of `root` shown zoomed within the tab.
+    var zoomedBrowser: String? = nil
     var pinned: Bool? = nil
     var muted: Bool? = nil
     var unread: Bool? = nil
 
     private enum CodingKeys: String, CodingKey {
         case title, root, focused, zoomed, handoff, wall, floating, pinned, muted, unread
+        case floatingBrowsers = "floating_browsers"
         case floatingHidden = "floating_hidden"
+        case focusedBrowser = "focused_browser"
+        case zoomedBrowser = "zoomed_browser"
     }
 
     /// The tab's panes: those of `root`, then the floating ones.
     var panes: [PaneKey] {
         root.panes + (floating ?? []).map(\.pane)
+    }
+
+    /// All browser surfaces in this tab (`root`, then `floatingBrowsers`).
+    var allBrowsers: [BrowserSurfaceSpec] {
+        root.browsers + (floatingBrowsers ?? []).map(\.spec)
+    }
+
+    /// All browser surface IDs in this tab.
+    var browserIDs: [String] {
+        allBrowsers.map(\.id)
+    }
+
+    /// All surfaces in this tab (tiled + floating panes + floating browsers).
+    var surfaces: [SurfaceKey] {
+        root.surfaces + (floating ?? []).map { .pane($0.pane) } + (floatingBrowsers ?? []).map { .browser($0.id) }
     }
 
     /// The panes that `focused` and `zoomed` name.
@@ -762,6 +1183,62 @@ struct TabLayout: Codable, Equatable, Sendable {
 
     var zoomedKey: PaneKey? {
         zoomed.flatMap { z in root.panes.first { $0.id == z } }
+    }
+
+    var focusedSurface: SurfaceKey {
+        if let fb = focusedBrowser, browserIDs.contains(fb) {
+            return .browser(fb)
+        }
+        return .pane(focusedKey)
+    }
+
+    var zoomedSurface: SurfaceKey? {
+        if let zb = zoomedBrowser, root.browserIDs.contains(zb) {
+            return .browser(zb)
+        }
+        return zoomedKey.map { .pane($0) }
+    }
+
+    func sanitizingBrowsers() -> TabLayout? {
+        var tab = self
+        var validFloatingBrowsers: [FloatingBrowser] = (tab.floatingBrowsers ?? []).compactMap { fb in
+            guard BrowserURLValidator.isValidBrowserID(fb.id),
+                  let normalized = BrowserURLValidator.validate(fb.url),
+                  fb.frame.count == 4,
+                  fb.frame.allSatisfy({ $0.isFinite && (0.0...1.0).contains($0) }),
+                  fb.frame[2] > 0, fb.frame[3] > 0 else {
+                return nil
+            }
+            var copy = fb
+            copy.url = normalized
+            return copy
+        }
+        var floatingPanes = tab.floating ?? []
+        let sanitizedRoot = tab.root.sanitizingBrowsers()
+            ?? floatingPanes.popLast().map { .pane($0.pane) }
+            ?? validFloatingBrowsers.popLast().map { .browser($0.spec) }
+        guard let root = sanitizedRoot else { return nil }
+
+        let tiledPanes = root.panes.map(\.id)
+        if !tiledPanes.contains(tab.focused) && !floatingPanes.contains(where: { $0.pane.id == tab.focused }) {
+            tab.focused = tiledPanes.first ?? floatingPanes.first?.pane.id ?? 0
+        }
+        if let z = tab.zoomed, !tiledPanes.contains(z) { tab.zoomed = nil }
+
+        let allBIDs = Set(root.browserIDs + validFloatingBrowsers.map(\.id))
+        if let fb = tab.focusedBrowser, !allBIDs.contains(fb) { tab.focusedBrowser = nil }
+        if let zb = tab.zoomedBrowser, !root.browserIDs.contains(zb) { tab.zoomedBrowser = nil }
+
+        tab.root = root
+        tab.floating = floatingPanes.isEmpty ? nil : floatingPanes
+        tab.floatingBrowsers = validFloatingBrowsers.isEmpty ? nil : validFloatingBrowsers
+        if floatingPanes.isEmpty && validFloatingBrowsers.isEmpty { tab.floatingHidden = nil }
+        tab.wall = tab.wall.map { origins in
+            origins.compactMap { o in
+                o.tab.sanitizingBrowsers().map { WallOrigin(index: o.index, after: o.after, tab: $0) }
+            }
+        }
+        return tab
     }
 }
 
@@ -964,24 +1441,34 @@ struct WorkspaceLayout: Codable, Equatable, Sendable {
 }
 
 /// Same semantics as `retain_tabs` on the Rust side.
-func retainTabs(_ tabs: [TabLayout], _ keep: (PaneKey) -> Bool) -> [TabLayout] {
+func retainTabs(_ tabs: [TabLayout], retainingBrowsers keepBrowser: (String) -> Bool = { _ in true },
+                _ keep: (PaneKey) -> Bool) -> [TabLayout] {
     tabs.compactMap { tab in
         var tab = tab
         var floating = (tab.floating ?? []).filter { keep($0.pane) }
-        // The splits gone, the frontmost floating pane takes their place.
-        guard let root = tab.root.retaining(keep) ?? floating.popLast().map({ .pane($0.pane) }) else { return nil }
+        var floatingBrowsers = (tab.floatingBrowsers ?? []).filter { keepBrowser($0.id) }
+        // The splits gone, the frontmost floating pane (or floating browser) takes their place.
+        guard let root = tab.root.retaining(retainingBrowsers: keepBrowser, keep)
+            ?? floating.popLast().map({ .pane($0.pane) })
+            ?? floatingBrowsers.popLast().map({ .browser($0.spec) })
+        else { return nil }
         let ids = root.panes.map(\.id)
-        if !ids.contains(tab.focused), !floating.contains(where: { $0.pane.id == tab.focused }),
-           let first = ids.first {
-            tab.focused = first
+        if !ids.contains(tab.focused), !floating.contains(where: { $0.pane.id == tab.focused }) {
+            tab.focused = ids.first ?? floating.first?.pane.id ?? 0
         }
         if let z = tab.zoomed, !ids.contains(z) { tab.zoomed = nil }
+        let browserIDs = Set(root.browserIDs + floatingBrowsers.map(\.id))
+        if let fb = tab.focusedBrowser, !browserIDs.contains(fb) { tab.focusedBrowser = nil }
+        if let zb = tab.zoomedBrowser, !root.browserIDs.contains(zb) { tab.zoomedBrowser = nil }
         tab.root = root
         tab.floating = floating.isEmpty ? nil : floating
-        if floating.isEmpty { tab.floatingHidden = nil }
+        tab.floatingBrowsers = floatingBrowsers.isEmpty ? nil : floatingBrowsers
+        if floating.isEmpty && floatingBrowsers.isEmpty { tab.floatingHidden = nil }
         tab.wall = tab.wall.map { origins in
             origins.compactMap { o in
-                retainTabs([o.tab], keep).first.map { WallOrigin(index: o.index, after: o.after, tab: $0) }
+                retainTabs([o.tab], retainingBrowsers: keepBrowser, keep).first.map {
+                    WallOrigin(index: o.index, after: o.after, tab: $0)
+                }
             }
         }
         return tab
@@ -1021,6 +1508,30 @@ struct Layout: Codable, Equatable, Sendable {
     var panes: [PaneKey] {
         (windows.flatMap { $0.tabs } + workspaces.flatMap { $0.tabs } + (quick.map { [$0] } ?? []))
             .flatMap { $0.panes }
+    }
+
+    var allBrowsers: [BrowserSurfaceSpec] {
+        (windows.flatMap { $0.tabs } + workspaces.flatMap { $0.tabs } + (quick.map { [$0] } ?? []))
+            .flatMap { $0.allBrowsers }
+    }
+
+    mutating func sanitizeBrowsers() {
+        for wi in windows.indices {
+            windows[wi].tabs = windows[wi].tabs.compactMap { $0.sanitizingBrowsers() }
+            if windows[wi].selectedTab >= windows[wi].tabs.count {
+                windows[wi].selectedTab = max(0, windows[wi].tabs.count - 1)
+            }
+        }
+        windows.removeAll { $0.tabs.isEmpty }
+        for i in workspaces.indices {
+            workspaces[i].tabs = workspaces[i].tabs.compactMap { $0.sanitizingBrowsers() }
+            if workspaces[i].selectedTab >= workspaces[i].tabs.count {
+                workspaces[i].selectedTab = max(0, workspaces[i].tabs.count - 1)
+            }
+        }
+        let shown = Set(windows.map { $0.workspace })
+        workspaces.removeAll { $0.tabs.isEmpty && !shown.contains($0.id) }
+        quick = quick?.sanitizingBrowsers()
     }
 
     /// Same semantics as `Layout::retain_panes` on the Rust side (which only sees its own).

@@ -121,6 +121,28 @@ pub mod method {
     pub const FORWARDS_CLOSE: &str = "forwards.close";
     /// `{key}`: returns `{value}` for a configuration setting (local-only).
     pub const SETTINGS_GET: &str = "settings.get";
+    /// [`super::BrowserOpen`]: open or focus a native `WKWebView` browser preview surface.
+    pub const BROWSER_OPEN: &str = "browser.open";
+    /// [`super::BrowserNavigate`]: navigate a browser preview surface to a new `http`/`https` URL.
+    pub const BROWSER_NAVIGATE: &str = "browser.navigate";
+    /// [`super::BrowserReload`]: reload a browser preview surface.
+    pub const BROWSER_RELOAD: &str = "browser.reload";
+    /// [`super::BrowserTarget`]: close a browser preview surface.
+    pub const BROWSER_CLOSE: &str = "browser.close";
+    /// List open browser preview surfaces.
+    pub const BROWSER_LIST: &str = "browser.list";
+    /// [`super::BrowserScreenshot`]: capture a PNG screenshot of a browser preview surface.
+    pub const BROWSER_SCREENSHOT: &str = "browser.screenshot";
+    /// [`super::BrowserConsole`]: read/clear captured console entries from a browser surface.
+    pub const BROWSER_CONSOLE: &str = "browser.console";
+    /// [`super::BrowserNetwork`]: read/clear captured network entries from a browser surface.
+    pub const BROWSER_NETWORK: &str = "browser.network";
+    /// [`super::BrowserEval`]: evaluate JavaScript inside a browser preview surface.
+    pub const BROWSER_EVAL: &str = "browser.eval";
+    /// [`super::BrowserClick`]: click a DOM element matching a CSS selector in a browser surface.
+    pub const BROWSER_CLICK: &str = "browser.click";
+    /// [`super::BrowserWait`]: wait for a selector/text/load/URL condition in a browser surface.
+    pub const BROWSER_WAIT: &str = "browser.wait";
 }
 
 /// What the daemon sends on its own: the `name` of an [`crate::Event::Ext`], or the method of
@@ -458,6 +480,58 @@ pub enum UiRequest {
     },
     /// Close forward `forward` ([`method::FORWARDS_CLOSE`]); answered with its [`ForwardInfo`].
     ForwardClose { id: u64, forward: u64 },
+    /// Open or focus a browser preview surface ([`method::BROWSER_OPEN`]).
+    BrowserOpen {
+        id: u64,
+        params: BrowserOpen,
+    },
+    /// Navigate a browser preview surface ([`method::BROWSER_NAVIGATE`]).
+    BrowserNavigate {
+        id: u64,
+        params: BrowserNavigate,
+    },
+    /// Reload a browser preview surface ([`method::BROWSER_RELOAD`]).
+    BrowserReload {
+        id: u64,
+        params: BrowserReload,
+    },
+    /// Close a browser preview surface ([`method::BROWSER_CLOSE`]).
+    BrowserClose {
+        id: u64,
+        params: BrowserTarget,
+    },
+    /// List browser preview surfaces ([`method::BROWSER_LIST`]).
+    BrowserList { id: u64 },
+    /// Capture a screenshot of a browser preview surface ([`method::BROWSER_SCREENSHOT`]).
+    BrowserScreenshot {
+        id: u64,
+        params: BrowserScreenshot,
+    },
+    /// Read/clear console entries from a browser preview surface ([`method::BROWSER_CONSOLE`]).
+    BrowserConsole {
+        id: u64,
+        params: BrowserConsole,
+    },
+    /// Read/clear network entries from a browser preview surface ([`method::BROWSER_NETWORK`]).
+    BrowserNetwork {
+        id: u64,
+        params: BrowserNetwork,
+    },
+    /// Evaluate JavaScript in a browser preview surface ([`method::BROWSER_EVAL`]).
+    BrowserEval {
+        id: u64,
+        params: BrowserEval,
+    },
+    /// Click a DOM element in a browser preview surface ([`method::BROWSER_CLICK`]).
+    BrowserClick {
+        id: u64,
+        params: BrowserClick,
+    },
+    /// Wait for a condition in a browser preview surface ([`method::BROWSER_WAIT`]).
+    BrowserWait {
+        id: u64,
+        params: BrowserWait,
+    },
 }
 
 /// A remote host's TCP port opened on this Mac's loopback by the app.
@@ -563,6 +637,160 @@ pub struct Open {
     pub leaf: bool,
 }
 
+/// Parameters of [`method::BROWSER_OPEN`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct BrowserOpen {
+    pub url: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane: Option<crate::PaneId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub split: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub float: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame: Option<[f64; 4]>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub minimized: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub tab: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub reuse: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+}
+
+/// Parameters of [`method::BROWSER_NAVIGATE`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct BrowserNavigate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane: Option<crate::PaneId>,
+    pub url: String,
+}
+
+/// Parameters of [`method::BROWSER_RELOAD`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct BrowserReload {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane: Option<crate::PaneId>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub hard: bool,
+}
+
+/// Parameters of [`method::BROWSER_CLOSE`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct BrowserTarget {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane: Option<crate::PaneId>,
+}
+
+/// Parameters of [`method::BROWSER_SCREENSHOT`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct BrowserScreenshot {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane: Option<crate::PaneId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub full_page: bool,
+}
+
+/// Parameters of [`method::BROWSER_CONSOLE`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct BrowserConsole {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane: Option<crate::PaneId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub level: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clear: bool,
+}
+
+/// Parameters of [`method::BROWSER_NETWORK`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct BrowserNetwork {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane: Option<crate::PaneId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub failed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub limit: Option<u32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub clear: bool,
+}
+
+/// Parameters of [`method::BROWSER_EVAL`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct BrowserEval {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane: Option<crate::PaneId>,
+    pub script: String,
+}
+
+/// Parameters of [`method::BROWSER_CLICK`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct BrowserClick {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane: Option<crate::PaneId>,
+    pub selector: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Parameters of [`method::BROWSER_WAIT`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct BrowserWait {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pane: Option<crate::PaneId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub visible: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub load: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub timeout_ms: Option<u64>,
+}
+
 /// Parameters of [`method::EXEC`].
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
@@ -648,6 +876,17 @@ pub fn method_blocks(method: &str) -> bool {
             | method::PORTS_LIST
             | method::FORWARDS_OPEN
             | method::FORWARDS_CLOSE
+            | method::BROWSER_OPEN
+            | method::BROWSER_NAVIGATE
+            | method::BROWSER_RELOAD
+            | method::BROWSER_CLOSE
+            | method::BROWSER_LIST
+            | method::BROWSER_SCREENSHOT
+            | method::BROWSER_CONSOLE
+            | method::BROWSER_NETWORK
+            | method::BROWSER_EVAL
+            | method::BROWSER_CLICK
+            | method::BROWSER_WAIT
     )
 }
 
@@ -771,5 +1010,125 @@ mod tests {
         assert!(valid_plugin_name("git-worktrees"));
         assert!(!valid_plugin_name("../x"));
         assert!(!valid_plugin_name("-x"));
+    }
+
+    #[test]
+    fn browser_ui_requests_and_methods_block() {
+        for m in [
+            method::BROWSER_OPEN,
+            method::BROWSER_NAVIGATE,
+            method::BROWSER_RELOAD,
+            method::BROWSER_CLOSE,
+            method::BROWSER_LIST,
+            method::BROWSER_SCREENSHOT,
+            method::BROWSER_CONSOLE,
+            method::BROWSER_NETWORK,
+            method::BROWSER_EVAL,
+            method::BROWSER_CLICK,
+            method::BROWSER_WAIT,
+        ] {
+            assert!(method_blocks(m), "{m} should block");
+        }
+        let reqs = [
+            UiRequest::BrowserOpen {
+                id: 10,
+                params: BrowserOpen {
+                    url: "http://localhost:5173".into(),
+                    id: Some("b1".into()),
+                    pane: Some(4),
+                    split: Some("right".into()),
+                    reuse: true,
+                    ..Default::default()
+                },
+            },
+            UiRequest::BrowserNavigate {
+                id: 11,
+                params: BrowserNavigate {
+                    id: Some("b1".into()),
+                    pane: None,
+                    url: "https://example.com".into(),
+                },
+            },
+            UiRequest::BrowserReload {
+                id: 12,
+                params: BrowserReload {
+                    id: Some("b1".into()),
+                    pane: None,
+                    hard: true,
+                },
+            },
+            UiRequest::BrowserClose {
+                id: 13,
+                params: BrowserTarget {
+                    id: Some("b1".into()),
+                    pane: None,
+                },
+            },
+            UiRequest::BrowserList { id: 14 },
+            UiRequest::BrowserScreenshot {
+                id: 15,
+                params: BrowserScreenshot {
+                    id: Some("b1".into()),
+                    pane: None,
+                    selector: Some("#app".into()),
+                    full_page: true,
+                },
+            },
+            UiRequest::BrowserConsole {
+                id: 16,
+                params: BrowserConsole {
+                    id: None,
+                    pane: Some(4),
+                    level: Some("error".into()),
+                    limit: Some(50),
+                    clear: true,
+                },
+            },
+            UiRequest::BrowserNetwork {
+                id: 17,
+                params: BrowserNetwork {
+                    id: None,
+                    pane: Some(4),
+                    status: Some("500".into()),
+                    failed: true,
+                    limit: Some(20),
+                    clear: false,
+                },
+            },
+            UiRequest::BrowserEval {
+                id: 18,
+                params: BrowserEval {
+                    id: Some("b1".into()),
+                    pane: None,
+                    script: "document.title".into(),
+                },
+            },
+            UiRequest::BrowserClick {
+                id: 19,
+                params: BrowserClick {
+                    id: Some("b1".into()),
+                    pane: None,
+                    selector: "button.save".into(),
+                    timeout_ms: Some(5000),
+                },
+            },
+            UiRequest::BrowserWait {
+                id: 20,
+                params: BrowserWait {
+                    id: Some("b1".into()),
+                    pane: None,
+                    selector: Some(".ready".into()),
+                    visible: true,
+                    text: None,
+                    load: false,
+                    url: None,
+                    timeout_ms: Some(15000),
+                },
+            },
+        ];
+        for r in reqs {
+            let v = serde_json::to_value(&r).unwrap();
+            assert_eq!(serde_json::from_value::<UiRequest>(v).unwrap(), r);
+        }
     }
 }

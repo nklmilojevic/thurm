@@ -212,6 +212,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         HandoffCoordinator.shared.invalidate()
         DiagnosticsWindowController.shared.stopTimersForTermination()
         SecureInput.shared.releaseAll()
+        BrowserManager.shared.cancelAllExtRequests()
+        for id in Array(BrowserManager.shared.controllers.keys) {
+            BrowserManager.shared.closeSurface(id: id)
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -474,6 +478,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         SessionManager.shared.resetFontSize()
     }
 
+    @objc func newBrowserPreview(_ sender: Any?) {
+        SessionManager.shared.showNewBrowserPreviewPicker(in: SessionManager.shared.currentController)
+    }
+
     // MARK: NSMenuItemValidation
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
@@ -549,6 +557,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         if let action = menuItem.action, let provider = usage[action] {
             menuItem.state = SessionManager.shared.config.sidebarUsage.contains(provider) ? .on : .off
             return SessionManager.shared.config.sidebarTabs
+        }
+        if menuItem.action == #selector(newBrowserPreview(_:)) {
+            return SessionManager.shared.currentController?.isQuick != true
         }
         return true
     }

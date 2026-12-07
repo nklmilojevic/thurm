@@ -22,7 +22,8 @@ extension AgentStatus {
 final class PaneHeader: NSView {
     nonisolated static let height: CGFloat = 30
 
-    let pane: PaneKey
+    let surface: SurfaceKey
+    var pane: PaneKey? { surface.paneKey }
     weak var content: TabContentView?
 
     private let icon = NSImageView()
@@ -63,8 +64,12 @@ final class PaneHeader: NSView {
         set { if iconLeading.constant != newValue { iconLeading.constant = newValue } }
     }
 
-    init(pane: PaneKey) {
-        self.pane = pane
+    convenience init(pane: PaneKey) {
+        self.init(surface: .pane(pane))
+    }
+
+    init(surface: SurfaceKey) {
+        self.surface = surface
         super.init(frame: .zero)
         icon.imageScaling = .scaleProportionallyDown
         icon.setContentCompressionResistancePriority(.required, for: .horizontal)
@@ -228,10 +233,68 @@ final class PaneHeader: NSView {
         toggleChat()
     }
 
-    /// Refreshes the icon, title and colors from the pane's info and the theme.
+    /// Refreshes the icon, title and colors from the surface's info and the theme.
     func update(focused: Bool, copyMode: CopyModeState? = nil) {
         self.focused = focused
         let cfg = SessionManager.shared.config
+        let floats = content?.isFloatingSurface(surface) ?? false
+
+        guard case .pane(let pane) = surface else {
+            let id = surface.browserID ?? ""
+            let ctrl = BrowserManager.shared.controllers[id]
+            let spec = BrowserManager.shared.specs[id]
+            let text = MinimizedCardChip.title(for: surface)
+            let logicalURL = ctrl?.logicalURLString ?? spec?.url ?? ""
+            iconKind = nil
+            if icon.image == nil || icon.image?.name() != "globe" {
+                icon.image = NSImage(systemSymbolName: "globe", accessibilityDescription: "Browser Preview")
+            }
+            if title.stringValue != text { title.stringValue = text }
+            let summary: String? = (logicalURL.isEmpty || logicalURL == text) ? nil : logicalURL
+            if statusLabel.stringValue != (summary ?? "") { statusLabel.stringValue = summary ?? "" }
+            let hideStatus = summary == nil
+            if statusLabel.isHidden != hideStatus { statusLabel.isHidden = hideStatus }
+            setAccessibilityValue(summary)
+            let tipParts = [text, summary].compactMap { $0 }
+            toolTip = tipParts.joined(separator: "\n")
+            if floats || content?.canMoveSplitSurface(surface) == true {
+                toolTip = (toolTip ?? "") + "\nHold Command + Option and drag inside the pane to move it."
+            }
+
+            let fg = colorFromRGB(cfg.theme.foreground)
+            title.textColor = focused ? cfg.chrome.contentPrimary : cfg.chrome.contentSecondary
+            statusLabel.textColor = cfg.chrome.contentTertiary
+            icon.contentTintColor = fg.withAlphaComponent(focused ? 0.9 : 0.55)
+            updateHeaderChromeSurface(cfg: cfg, prog: nil, floats: floats)
+
+            for case let b as HeaderButton in buttons.arrangedSubviews {
+                if b === chatButton {
+                    if !b.isHidden { b.isHidden = true }
+                    continue
+                }
+                b.tint = fg.withAlphaComponent(focused ? 0.45 : 0.3)
+                b.hoverTint = fg.withAlphaComponent(0.9)
+                b.hoverFill = fg.withAlphaComponent(0.1)
+            }
+            dot.isHidden = true
+            if !copyBadgeContainer.isHidden { copyBadgeContainer.isHidden = true }
+            hasDiffStats = false
+            if !diffButton.isHidden { diffButton.isHidden = true }
+            if !todoButton.isHidden { todoButton.isHidden = true }
+            for b in splitButtons where b.isHidden != floats { b.isHidden = floats }
+            if let b = minimizeButton, b.isHidden == floats { b.isHidden = !floats }
+            if let b = floatButton {
+                let symbol = floats ? "pip.enter" : "pip.exit"
+                if b.toolTip != (floats ? "Dock Pane" : "Float Pane") {
+                    b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: floats ? "Dock Pane" : "Float Pane")
+                    b.toolTip = floats ? "Dock Pane" : "Float Pane"
+                }
+                let hidden = !floats && !(content?.canFloatSurface(surface) ?? false)
+                if b.isHidden != hidden { b.isHidden = hidden }
+            }
+            return
+        }
+
         let info = SessionManager.shared.panes[pane]
         let kind = PaneIcon(info)
         if kind != iconKind {
@@ -247,7 +310,7 @@ final class PaneHeader: NSView {
         setAccessibilityValue(summary)
         let tipLines = [text, info?.cwd] + Self.programTooltipLines(info: info).map { Optional($0) }
         toolTip = tipLines.compactMap { $0 }.joined(separator: "\n")
-        if content?.isFloating(pane) == true || content?.canMoveSplit(pane) == true {
+        if floats || content?.canMoveSplitSurface(surface) == true {
             toolTip = (toolTip ?? "") + "\nHold Command + Option and drag inside the pane to move it."
         }
 
@@ -264,41 +327,7 @@ final class PaneHeader: NSView {
             title.textColor = focused ? cfg.chrome.contentPrimary : cfg.chrome.contentSecondary
             statusLabel.textColor = info?.blockedKind == .permission ? cfg.chrome.warning : cfg.chrome.contentTertiary
         }
-        let floats = content?.isFloating(pane) ?? false
-        if isHoverOverlay && !floats {
-            if !wantsLayer { wantsLayer = true }
-            let surface = prog?.color ?? cfg.chrome.surfaceRaised.withAlphaComponent(0.96)
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            layer?.cornerRadius = 0
-            layer?.masksToBounds = false
-            layer?.backgroundColor = surface.cgColor
-            layer?.borderWidth = 0
-            layer?.shadowColor = NSColor.black.cgColor
-            layer?.shadowOpacity = cfg.chrome.isDark ? 0.3 : 0.14
-            layer?.shadowRadius = 4
-            layer?.shadowOffset = NSSize(width: 0, height: -1)
-            CATransaction.commit()
-        } else if let prog, floats {
-            if !wantsLayer { wantsLayer = true }
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            layer?.cornerRadius = TabContentView.cardRadius - 1
-            layer?.cornerCurve = .continuous
-            layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
-            layer?.masksToBounds = true
-            layer?.backgroundColor = prog.color.withAlphaComponent(1).cgColor
-            layer?.shadowOpacity = 0
-            CATransaction.commit()
-        } else if layer?.backgroundColor != nil || (layer?.shadowOpacity ?? 0) != 0 {
-            CATransaction.begin()
-            CATransaction.setDisableActions(true)
-            layer?.backgroundColor = nil
-            layer?.cornerRadius = 0
-            layer?.masksToBounds = false
-            layer?.shadowOpacity = 0
-            CATransaction.commit()
-        }
+        updateHeaderChromeSurface(cfg: cfg, prog: prog, floats: floats)
         icon.contentTintColor = fg.withAlphaComponent(focused ? 0.9 : 0.55)
         let chatActive = content?.isChatActive(pane) ?? false
         let showChatToggle = chatActive || SessionManager.shared.supportsAgentChat(for: pane)
@@ -411,8 +440,45 @@ final class PaneHeader: NSView {
                 b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: floats ? "Dock Pane" : "Float Pane")
                 b.toolTip = floats ? "Dock Pane" : "Float Pane"
             }
-            let hidden = !floats && !(content?.canFloat(pane) ?? false)
+            let hidden = !floats && !(content?.canFloatSurface(surface) ?? false)
             if b.isHidden != hidden { b.isHidden = hidden }
+        }
+    }
+
+    private func updateHeaderChromeSurface(cfg: AppConfig, prog: ProgramBackground?, floats: Bool) {
+        if isHoverOverlay && !floats {
+            if !wantsLayer { wantsLayer = true }
+            let surface = prog?.color ?? cfg.chrome.surfaceRaised.withAlphaComponent(0.96)
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer?.cornerRadius = 0
+            layer?.masksToBounds = false
+            layer?.backgroundColor = surface.cgColor
+            layer?.borderWidth = 0
+            layer?.shadowColor = NSColor.black.cgColor
+            layer?.shadowOpacity = cfg.chrome.isDark ? 0.3 : 0.14
+            layer?.shadowRadius = 4
+            layer?.shadowOffset = NSSize(width: 0, height: -1)
+            CATransaction.commit()
+        } else if let prog, floats {
+            if !wantsLayer { wantsLayer = true }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer?.cornerRadius = TabContentView.cardRadius - 1
+            layer?.cornerCurve = .continuous
+            layer?.maskedCorners = [.layerMinXMinYCorner, .layerMaxXMinYCorner]
+            layer?.masksToBounds = true
+            layer?.backgroundColor = prog.color.withAlphaComponent(1).cgColor
+            layer?.shadowOpacity = 0
+            CATransaction.commit()
+        } else if layer?.backgroundColor != nil || (layer?.shadowOpacity ?? 0) != 0 {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            layer?.backgroundColor = nil
+            layer?.cornerRadius = 0
+            layer?.masksToBounds = false
+            layer?.shadowOpacity = 0
+            CATransaction.commit()
         }
     }
 
@@ -477,20 +543,20 @@ final class PaneHeader: NSView {
     override func mouseDown(with event: NSEvent) {
         guard let content else { return }
         if event.clickCount == 2 {
-            content.focus(pane)
+            content.focusSurface(surface)
             content.toggleZoom()
         } else {
-            content.focus(pane)
-            if content.isFloating(pane) {
-                content.trackCardDrag(pane, from: event)
+            content.focusSurface(surface)
+            if content.isFloatingSurface(surface) {
+                content.trackCardDragSurface(surface, from: event)
             }
         }
     }
 
-    /// Header buttons act on their own pane, which the window's actions take as the focused one.
+    /// Header buttons act on their own surface, which the window's actions take as the focused one.
     private func act(_ action: (TerminalWindowController) -> Void) {
         guard let content, let controller = content.controller else { return }
-        content.focus(pane)
+        content.focusSurface(surface)
         action(controller)
     }
 

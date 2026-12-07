@@ -1063,6 +1063,7 @@ extension SessionManager {
             view.setOffline(nil)
             view.resubscribe()
         }
+        BrowserManager.shared.remoteReconnected(host)
         for t in liveTabs {
             for pane in t.content.chatPanes where pane.host == host {
                 AgentStreamStore.shared.subscribe(pane)

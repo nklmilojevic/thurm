@@ -23,6 +23,8 @@ const VALID_ACTIONS: &[&str] = &[
     "close_workspace",
     "split_right",
     "split_down",
+    "new_browser",
+    "browser_pick_element",
     "copy_pane_id",
     "command_palette",
     "processes",

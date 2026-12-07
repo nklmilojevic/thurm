@@ -143,6 +143,8 @@ the defaults alone.
 | `close_workspace` | Shell > Close Workspace… |
 | `split_right` | Shell > Split Right |
 | `split_down` | Shell > Split Down |
+| `new_browser` | Shell > New Browser Preview… |
+| `browser_pick_element` | Shell > Pick Browser Element |
 | `copy_pane_id` | Shell > Copy Pane ID |
 | `command_palette` | Shell > Command Palette… |
 | `processes` | Shell > Processes & Ports… |

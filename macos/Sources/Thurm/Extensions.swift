@@ -249,6 +249,7 @@ final class Extensions {
         }
         if host == localHost {
             forwardRequests.cancelAll()
+            BrowserManager.shared.cancelAllExtRequests()
         }
         if let s = shown, s.host == host {
             shown = nil
@@ -603,9 +604,19 @@ final class Extensions {
             guard host == localHost else { return }
             onModeChange?(jsonString(payload["mode"]))
         case "ui.request":
-            if jsonString(payload["kind"])?.hasPrefix("forward_") == true {
+            let kind = jsonString(payload["kind"])
+            if kind?.hasPrefix("forward_") == true {
                 guard host == localHost else { return }
                 forwardRequest(payload)
+            } else if kind?.hasPrefix("browser_") == true {
+                let id = jsonUInt64(payload["id"])
+                let conn = hostConnection(host)
+                BrowserManager.shared.handleExtRequest(payload, sourceHost: host, connection: conn) { [weak self] result, error in
+                    guard let self, self.hostConnection(host) == conn, let id else { return }
+                    var reply: [String: Any] = ["id": id, "result": result ?? NSNull()]
+                    if let error { reply["error"] = error }
+                    self.sendUiReply(host, reply)
+                }
             } else {
                 show(payload, host: host)
             }
@@ -618,9 +629,12 @@ final class Extensions {
                jsonUInt64(p.req["id"]) == id {
                 pending = nil
             }
-            if host == localHost, let id = jsonUInt64(payload["id"]) {
-                let conn = hosts[localHost]?.connection ?? 0
-                forwardRequests.cancel(.init(connection: conn, id: id))
+            if let id = jsonUInt64(payload["id"]) {
+                let conn = hostConnection(host)
+                if host == localHost {
+                    forwardRequests.cancel(.init(connection: conn, id: id))
+                }
+                BrowserManager.shared.cancelExtRequest(key: .init(connection: conn, id: id))
             }
         default:
             break

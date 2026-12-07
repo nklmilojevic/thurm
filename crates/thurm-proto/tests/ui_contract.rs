@@ -26,5 +26,9 @@ fn the_daemon_takes_the_replies_the_app_sends() {
     assert!(replies[3].result.is_null());
     assert_eq!(replies[4].result["text"], "https://example.com");
     assert_eq!(replies[5].result["opened"], true);
+    assert_eq!(replies[6].result["id"], "preview-1");
+    assert_eq!(replies[6].result["mode"], "split");
+    assert_eq!(replies[7].result["satisfied"], true);
+    assert_eq!(replies[7].result["title"], "Dev App");
     assert!(replies.iter().all(|r| r.error.is_none()));
 }

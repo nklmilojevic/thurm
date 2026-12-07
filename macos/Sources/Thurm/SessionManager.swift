@@ -33,6 +33,7 @@ final class SessionManager: NSObject, CoreDelegate {
         didSet { invalidateLiveTabIndex() }
     }
     private var liveTabByPane: [PaneKey: TabItem] = [:]
+    private var liveTabByBrowser: [String: TabItem] = [:]
     private var liveTabIndexDirty = true
     /// Every workspace (see Workspaces.swift).
     var workspaces: [Workspace] = []
@@ -143,6 +144,7 @@ final class SessionManager: NSObject, CoreDelegate {
 
     private override init() {
         super.init()
+        wireBrowserManager()
     }
 
     func withWorkspaceSwitchBatch<T>(_ body: @MainActor () -> T) -> T {
@@ -578,14 +580,19 @@ final class SessionManager: NSObject, CoreDelegate {
     func invalidateLiveTabIndex() {
         liveTabIndexDirty = true
         liveTabByPane.removeAll(keepingCapacity: true)
+        liveTabByBrowser.removeAll(keepingCapacity: true)
     }
 
     private func ensureLiveTabIndex() -> [PaneKey: TabItem] {
         if liveTabIndexDirty {
             liveTabByPane.removeAll(keepingCapacity: true)
+            liveTabByBrowser.removeAll(keepingCapacity: true)
             for tab in liveTabs {
                 for pane in tab.content.paneIds where liveTabByPane[pane] == nil {
                     liveTabByPane[pane] = tab
+                }
+                for bid in tab.content.browserIds where liveTabByBrowser[bid] == nil {
+                    liveTabByBrowser[bid] = tab
                 }
             }
             liveTabIndexDirty = false
@@ -595,6 +602,11 @@ final class SessionManager: NSObject, CoreDelegate {
 
     func tab(for pane: PaneKey) -> TabItem? {
         ensureLiveTabIndex()[pane]
+    }
+
+    func tab(forBrowser id: String) -> TabItem? {
+        _ = ensureLiveTabIndex()
+        return liveTabByBrowser[id]
     }
 
     func controller(for pane: PaneKey) -> TerminalWindowController? {
@@ -627,10 +639,14 @@ final class SessionManager: NSObject, CoreDelegate {
 
     func makeController(root: SplitNode, focused: PaneKey, zoomed: PaneKey?, title: String?,
                         frame: NSRect?, quick: Bool = false, floating: [FloatingPane]? = nil,
-                        floatingHidden: Bool? = nil) -> TerminalWindowController {
+                        floatingBrowsers: [FloatingBrowser]? = nil, floatingHidden: Bool? = nil,
+                        focusedBrowser: String? = nil, zoomedBrowser: String? = nil) -> TerminalWindowController {
         let c = TerminalWindowController(root: root, focused: focused, zoomed: zoomed, floating: floating ?? [],
-                                         floatingHidden: floatingHidden ?? false, title: title,
-                                         contentSize: defaultContentSize(), quick: quick)
+                                         floatingBrowsers: floatingBrowsers ?? [],
+                                         floatingHidden: floatingHidden ?? false,
+                                         focusedBrowser: focusedBrowser,
+                                         zoomedBrowser: zoomedBrowser,
+                                         title: title, contentSize: defaultContentSize(), quick: quick)
         if let frame = frame {
             c.window?.setFrame(frame, display: false)
         }
@@ -786,7 +802,11 @@ final class SessionManager: NSObject, CoreDelegate {
                         var previous = c
                         for tab in ws.hiddenTabs {
                             let t = makeController(root: SplitNode(layout: tab.root), focused: tab.focusedKey,
-                                                   zoomed: tab.zoomedKey, title: tab.title, frame: nil, floating: tab.floating)
+                                                   zoomed: tab.zoomedKey, title: tab.title, frame: nil,
+                                                   floating: tab.floating, floatingBrowsers: tab.floatingBrowsers,
+                                                   floatingHidden: tab.floatingHidden,
+                                                   focusedBrowser: tab.focusedBrowser,
+                                                   zoomedBrowser: tab.zoomedBrowser)
                             t.adopt(tab)
                             attachAsTab(t, to: previous)
                             previous = t
@@ -930,6 +950,7 @@ final class SessionManager: NSObject, CoreDelegate {
 
     func controllerDidClose(_ c: TerminalWindowController) {
         c.isClosed = true
+        pruneClosedBrowsers(c.tabs.flatMap(\.content.browserIds))
         if c.isQuick { QuickTerminal.shared.controllerClosed(c) }
         if !isTerminating && !isSwitchingWorkspace && !c.isQuick && !regularControllers.isEmpty,
            c.workspaceID != 0,
@@ -1089,8 +1110,270 @@ final class SessionManager: NSObject, CoreDelegate {
         updateDockBadge()
         currentController?.syncTodoInspectorFocus()
         refreshSidebars()
-        Extensions.shared.setActiveHost(currentController?.focusedPane.host ?? currentController?.host ?? localHost)
+        let activeHost: HostId = {
+            if let focusedBrowser = currentController?.content.focusedSurface.browserID,
+               let spec = BrowserManager.shared.specs[focusedBrowser] {
+                return spec.effectiveHost
+            }
+            return currentController?.focusedPane.host ?? currentController?.host ?? localHost
+        }()
+        Extensions.shared.setActiveHost(activeHost)
         HandoffCoordinator.shared.refreshFromSession()
+    }
+
+    // MARK: - Browser Surface Integration
+
+    private func wireBrowserManager() {
+        let bm = BrowserManager.shared
+        bm.onOpenSurface = { [weak self] spec, placement in
+            self?.openBrowserSurface(spec, placement: placement) ?? false
+        }
+        bm.onCloseSurface = { [weak self] id in
+            self?.removeBrowserFromUI(id)
+        }
+        bm.onFocusSurface = { [weak self] id in
+            self?.focusBrowserSurface(id)
+        }
+        bm.onSurfaceUpdated = { [weak self] spec in
+            self?.tab(forBrowser: spec.id)?.content.updateBrowserSpec(spec)
+            self?.refreshSidebars()
+            self?.scheduleLayoutSave()
+        }
+        bm.isSurfaceMinimized = { [weak self] id in
+            self?.tab(forBrowser: id)?.content.isMinimizedSurface(.browser(id)) ?? false
+        }
+        bm.setSurfaceMinimized = { [weak self] id, on in
+            self?.tab(forBrowser: id)?.content.setMinimizedSurface(.browser(id), on)
+        }
+        bm.resolvePaneHost = { [weak self] rawID in
+            guard let self else { return nil }
+            let matchingHosts = Set(self.panes.keys.filter { $0.id == rawID }.map(\.host))
+            if let focused = self.currentController?.focusedPane,
+               focused.id == rawID,
+               matchingHosts.contains(focused.host) {
+                return focused.host
+            }
+            if matchingHosts.count == 1 {
+                return matchingHosts.first
+            }
+            return nil
+        }
+        bm.listAvailablePanes = { [weak self] in
+            guard let self else { return [] }
+            return self.panes.values
+                .sorted { a, b in
+                    if a.key.id != b.key.id { return a.key.id < b.key.id }
+                    return a.key.host < b.key.host
+                }
+                .map { (key: $0.key, title: $0.displayTitle, isAgent: $0.agent != nil) }
+        }
+    }
+
+    @discardableResult
+    func openBrowserSurface(_ spec: BrowserSurfaceSpec, placement: BrowserPlacement) -> Bool {
+        if let existingTab = tab(forBrowser: spec.id) {
+            existingTab.content.updateBrowserSpec(spec)
+            if !placement.background && !placement.minimized {
+                focusBrowserSurface(spec.id)
+            }
+            return true
+        }
+        let targetPaneKey: PaneKey? = spec.pane.flatMap { pid in
+            let preferred = PaneKey(spec.effectiveHost, pid)
+            if tab(for: preferred) != nil { return preferred }
+            return liveTabs.flatMap(\.content.paneIds).first(where: { $0.id == pid })
+        }
+        let anchorTab = targetPaneKey.flatMap { tab(for: $0) }
+            ?? currentRegularController?.selectedTab
+            ?? controllers.first(where: { !$0.isQuick })?.selectedTab
+        let anchorController = anchorTab?.windowController
+            ?? currentRegularController
+            ?? controllers.first(where: { !$0.isQuick })
+
+        if placement.tab || anchorTab == nil || anchorController == nil {
+            if let c = anchorController {
+                if c.usesSingleWindowTabs && group(of: c).count == 1 {
+                    let tabItem = TabItem(root: .browser(spec), focused: .local(0), zoomed: nil, focusedBrowser: spec.id)
+                    let anchorIdx = anchorTab.flatMap { t in c.tabs.firstIndex { $0 === t } } ?? c.selectedTabIndex
+                    c.insertTab(tabItem, at: anchorIdx + 1, select: !placement.background)
+                    if !placement.background {
+                        c.window?.makeKeyAndOrderFront(nil)
+                        tabItem.content.focusSurface(.browser(spec.id))
+                    }
+                } else {
+                    let next = makeController(root: .browser(spec), focused: .local(0), zoomed: nil,
+                                              title: nil, frame: nil, focusedBrowser: spec.id)
+                    if placement.background {
+                        let selected = c.window?.tabGroup?.selectedWindow ?? c.window
+                        attachAsTab(next, to: c, ordered: .above)
+                        if let selected { selected.tabGroup?.selectedWindow = selected }
+                    } else {
+                        attachAsTab(next, to: c, ordered: .above)
+                        next.window?.makeKeyAndOrderFront(nil)
+                        next.content.focusSurface(.browser(spec.id))
+                    }
+                }
+            } else {
+                let ws = workspacesByRecency.first(where: { $0.host == spec.effectiveHost && !isShown($0) })
+                    ?? makeWorkspace(host: spec.effectiveHost)
+                let c = makeController(root: .browser(spec), focused: .local(0), zoomed: nil,
+                                       title: nil, frame: nil, focusedBrowser: spec.id)
+                c.workspaceID = ws.id
+                ws.lastActive = Date()
+                showAsNewWindow(c, frame: nil)
+                c.content.focusSurface(.browser(spec.id))
+            }
+            scheduleLayoutSave()
+            return true
+        }
+
+        guard let tab = anchorTab else { return false }
+        if placement.float || placement.frame != nil || placement.minimized {
+            let place: FloatPlace? = placement.frame.flatMap { f in
+                guard f.count == 4 else { return nil }
+                return .fraction(CGRect(x: f[0], y: f[1], width: f[2], height: f[3]))
+            }
+            tab.content.addNewFloatingBrowser(spec, place: place,
+                                              takeFocus: !placement.background && !placement.minimized,
+                                              minimized: placement.minimized)
+            if !placement.background && !placement.minimized {
+                focusBrowserSurface(spec.id)
+            }
+            scheduleLayoutSave()
+            return true
+        }
+
+        let targetSurface: SurfaceKey? = targetPaneKey.flatMap { pk in
+            tab.content.root.contains(pk) ? .pane(pk) : nil
+        } ?? tab.content.tiledSurfaceFocus
+        tab.content.splitSurface(target: targetSurface, newNode: .browser(spec),
+                                 direction: placement.split ?? .right,
+                                 takeFocus: !placement.background)
+        if !placement.background {
+            focusBrowserSurface(spec.id)
+        }
+        scheduleLayoutSave()
+        return true
+    }
+
+    func focusBrowserSurface(_ id: String) {
+        guard let t = tab(forBrowser: id), let c = t.windowController else { return }
+        if c.isQuick {
+            QuickTerminal.shared.show()
+        } else {
+            if c.usesSingleWindowTabs && !t.isSelected {
+                c.selectTab(t, focus: false)
+            } else if let w = c.window, w.tabGroup?.selectedWindow !== w {
+                w.tabGroup?.selectedWindow = w
+            }
+            if c.window?.isMiniaturized == true { c.window?.deminiaturize(nil) }
+            c.window?.makeKeyAndOrderFront(nil)
+        }
+        t.content.focusSurface(.browser(id))
+        c.updateTitle()
+        c.sidebar?.reload()
+    }
+
+    func userCloseBrowser(_ id: String) {
+        BrowserManager.shared.closeSurface(id: id)
+        removeBrowserFromUI(id)
+    }
+
+    func removeBrowserFromUI(_ id: String) {
+        let matchingTabs = liveTabs.filter { $0.content.containsBrowser(id) }
+        for t in matchingTabs {
+            guard let c = t.windowController else { continue }
+            let empty = t.content.removeSurface(.browser(id), teardownBrowser: false)
+            if empty {
+                if c.usesSingleWindowTabs && c.tabs.count > 1 {
+                    _ = c.removeTab(t, detach: true)
+                } else {
+                    guard !showNextWorkspace(closing: c) else { continue }
+                    c.closingWithoutConfirmation = true
+                    c.window?.close()
+                }
+            } else if t.isSelected {
+                c.updateTitle()
+            } else {
+                refreshSidebars()
+            }
+        }
+        var hiddenChanged = false
+        for ws in workspaces where !isShown(ws) {
+            let next = retainTabs(ws.hiddenTabs, retainingBrowsers: { $0 != id }) { _ in true }
+            if next != ws.hiddenTabs {
+                ws.hiddenTabs = next
+                hiddenChanged = true
+            }
+        }
+        if hiddenChanged {
+            workspaces.removeAll { !isShown($0) && $0.hiddenTabs.isEmpty }
+            refreshSidebars()
+        }
+        if !matchingTabs.isEmpty || hiddenChanged {
+            focusChanged()
+            scheduleLayoutSave()
+        }
+    }
+
+    func pruneClosedBrowsers(_ candidates: [String]) {
+        guard !candidates.isEmpty else { return }
+        let live = Set(liveTabs.flatMap(\.content.browserIds))
+        let cached = Set(workspaces.compactMap(\.cachedTabs).joined().flatMap(\.content.browserIds))
+        let hidden = Set(workspaces.flatMap(\.hiddenTabs).flatMap { $0.allBrowsers.map(\.id) })
+        let kept = live.union(cached).union(hidden)
+        for id in Set(candidates) where !kept.contains(id) {
+            BrowserManager.shared.closeSurface(id: id)
+        }
+    }
+
+    func showNewBrowserPreviewPicker(in controller: TerminalWindowController? = nil) {
+        let targetController = (controller?.isQuick == true ? nil : controller)
+            ?? currentRegularController
+            ?? controllers.first(where: { !$0.isQuick })
+        let alert = NSAlert()
+        alert.messageText = "New Browser Preview"
+        alert.informativeText = "Enter an http:// or https:// URL to open inside Thurm."
+        alert.addButton(withTitle: "Open")
+        alert.addButton(withTitle: "Cancel")
+
+        let stack = NSStackView()
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 8
+        stack.frame = NSRect(x: 0, y: 0, width: 320, height: 56)
+
+        let urlField = NSTextField(string: "http://localhost:3000")
+        urlField.placeholderString = "http://localhost:3000"
+        urlField.translatesAutoresizingMaskIntoConstraints = false
+        urlField.widthAnchor.constraint(equalToConstant: 320).isActive = true
+
+        let placementPopup = NSPopUpButton(frame: .zero, pullsDown: false)
+        placementPopup.addItems(withTitles: ["Split Right", "Split Down", "Floating Card", "New Tab"])
+        placementPopup.translatesAutoresizingMaskIntoConstraints = false
+        placementPopup.widthAnchor.constraint(equalToConstant: 180).isActive = true
+
+        stack.addArrangedSubview(urlField)
+        stack.addArrangedSubview(placementPopup)
+        alert.accessoryView = stack
+        alert.window.initialFirstResponder = urlField
+
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        let rawURL = urlField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let validURL = BrowserURLPolicy.validateWebURLString(rawURL) else {
+            targetController?.content.focusedView?.showToast("Enter a valid http:// or https:// URL")
+            return
+        }
+        let placement: BrowserPlacement
+        switch placementPopup.indexOfSelectedItem {
+        case 1: placement = BrowserPlacement(split: .down)
+        case 2: placement = BrowserPlacement(float: true)
+        case 3: placement = BrowserPlacement(tab: true)
+        default: placement = BrowserPlacement(split: .right)
+        }
+        let focused = targetController?.focusedPane
+        let host = focused?.host ?? targetController?.host ?? localHost
+        BrowserManager.shared.openPreview(url: validURL, host: host, pane: focused?.id, placement: placement)
     }
 
     /// On screen in the active window's tab counts as read, as for the Dock badge: those

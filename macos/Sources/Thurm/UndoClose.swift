@@ -13,11 +13,12 @@ struct UndoPanePlacement: Equatable, Sendable {
 
     @MainActor
     static func capture(pane: PaneKey, in content: TabContentView) -> UndoPanePlacement {
-        if let card = content.floating.first(where: { $0.pane == pane }) {
+        if let card = content.floating.first(where: { $0.target.paneKey == pane }),
+           let saved = card.savedPane {
             return UndoPanePlacement(
                 pane: pane,
                 wasFloating: true,
-                floatingCard: card.saved,
+                floatingCard: saved,
                 siblingAnchor: nil,
                 splitDirection: nil,
                 splitShare: nil,
@@ -291,6 +292,7 @@ enum UndoCloseRestorer {
             : (allPanes.first?.id ?? primary.id)
         let zoomedID = original.zoomedKey.flatMap { finalRoot.panes.contains($0) ? $0.id : nil }
 
+        let noFloating = survivingFloating.isEmpty && (original.floatingBrowsers?.isEmpty ?? true)
         return TabLayout(
             title: original.title,
             root: finalRoot,
@@ -299,7 +301,10 @@ enum UndoCloseRestorer {
             handoff: original.handoff,
             wall: original.wall,
             floating: survivingFloating.isEmpty ? nil : survivingFloating,
-            floatingHidden: survivingFloating.isEmpty ? nil : original.floatingHidden,
+            floatingBrowsers: original.floatingBrowsers,
+            floatingHidden: noFloating ? nil : original.floatingHidden,
+            focusedBrowser: original.focusedBrowser,
+            zoomedBrowser: original.zoomedBrowser,
             pinned: original.pinned,
             muted: original.muted,
             unread: original.unread

@@ -2450,3 +2450,232 @@ fn lua_git_diff_and_commits_validate_and_send_expected_wire_payloads() {
         ]
     );
 }
+
+#[test]
+fn lua_browser_api_validates_suspends_and_passes_invocation() {
+    struct BrowserHost {
+        calls: Mutex<Vec<(String, Value)>>,
+        events: crossbeam_channel::Sender<(String, Value)>,
+    }
+
+    impl Host for BrowserHost {
+        fn call(&self, _instance: u64, method: &str, params: Value) -> Result<Value, String> {
+            self.calls
+                .lock()
+                .unwrap()
+                .push((method.to_owned(), params.clone()));
+            if method == "actions.result" {
+                let _ = self.events.send((method.to_owned(), params));
+                return Ok(Value::Null);
+            }
+            match method {
+                "browser.open" => Ok(json!({
+                    "id": params.get("id").and_then(Value::as_str).unwrap_or("b-1"),
+                    "url": params["url"],
+                    "logical_url": params["url"],
+                    "mode": if params.get("float") == Some(&json!(true)) { "float" } else { "split" },
+                    "minimized": false,
+                    "pane": params["pane"]
+                })),
+                "browser.navigate" => Ok(json!({ "id": params["id"], "url": params["url"] })),
+                "browser.reload" => Ok(json!({ "id": params["id"], "reloaded": true })),
+                "browser.close" => Ok(json!({ "closed": true })),
+                "browser.list" => Ok(json!([{ "id": "b-1", "url": "http://localhost:5173" }])),
+                "browser.screenshot" => Ok(json!({
+                    "png_base64": "ZmFrZQ==",
+                    "width": 800,
+                    "height": 600,
+                    "id": "b-1",
+                    "url": "http://localhost:5173"
+                })),
+                "browser.console" => Ok(json!({
+                    "entries": [{ "level": "warn", "message": "deprecated", "source": "app.js", "line": 4 }]
+                })),
+                "browser.network" => Ok(json!({
+                    "entries": [{ "method": "GET", "status": 200, "durationMs": 12, "resourceType": "fetch", "url": "http://localhost:5173/data" }]
+                })),
+                "browser.eval" => {
+                    if params["script"] == "null" {
+                        Ok(json!({ "value": null, "type": "null" }))
+                    } else {
+                        Ok(json!({ "value": { "sum": 42 }, "type": "object" }))
+                    }
+                }
+                "browser.click" => Ok(json!({ "clicked": true, "tag": "BUTTON", "selector": params["selector"] })),
+                "browser.wait" => {
+                    if params.get("text") == Some(&json!("slow")) {
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                    Ok(json!({ "satisfied": true, "url": "http://localhost:5173", "title": "Ready" }))
+                }
+                _ => Ok(Value::Null),
+            }
+        }
+
+        fn report(&self, _instance: u64, error: &str) {
+            panic!("unexpected plugin error: {error}");
+        }
+    }
+
+    let (tx, rx) = unbounded();
+    let host = Arc::new(BrowserHost {
+        calls: Mutex::new(Vec::new()),
+        events: tx,
+    });
+    let rt = Runtime::start(host.clone()).unwrap();
+
+    // 1. Validation failures must fail before calling Host.
+    let done_val = rt.load(Spec {
+        instance: 90,
+        name: "browser-script".into(),
+        source: r##"
+            assert(not pcall(thurm.browser.open, ""))
+            assert(not pcall(thurm.browser.open, 123))
+            assert(not pcall(thurm.browser.open, "http://localhost:3000", { split = "right", float = true }))
+            assert(not pcall(thurm.browser.open, "http://localhost:3000", { tab = true, minimized = true }))
+            assert(not pcall(thurm.browser.open, "http://localhost:3000", { frame = { 0, 0, 0, 0.5 } }))
+            assert(not pcall(thurm.browser.open, "http://localhost:3000", { frame = { 0, 0, 1.5, 0.5 } }))
+            assert(not pcall(thurm.browser.open, "http://localhost:3000", { split = "diagonal" }))
+            assert(not pcall(thurm.browser.console, { level = "fatal" }))
+            assert(not pcall(thurm.browser.console, { limit = 0 }))
+            assert(not pcall(thurm.browser.network, { status = "" }))
+            assert(not pcall(thurm.browser.eval, ""))
+            assert(not pcall(thurm.browser.eval, string.rep("x", 65537)))
+            assert(not pcall(thurm.browser.click, ""))
+            assert(not pcall(thurm.browser.click, "#go", { timeout = -1 }))
+            assert(not pcall(thurm.browser.click, "#go", { timeout = 1, timeout_ms = 1000 }))
+            assert(not pcall(thurm.browser.wait, {}))
+            assert(not pcall(thurm.browser.wait, { visible = true }))
+            assert(not pcall(thurm.browser.wait, { load = true, timeout = 0 }))
+
+            local info = thurm.browser.open("http://localhost:5173", { split = "right", reuse = true })
+            local nav1 = thurm.browser.navigate("http://localhost:5173/a")
+            local nav2 = thurm.browser.navigate("b-1", "http://localhost:5173/b")
+            local rel = thurm.browser.reload("b-1", { hard = true })
+            local lst = thurm.browser.list()
+            local shot = thurm.browser.screenshot("b-1", { selector = "#app", full_page = true })
+            local con = thurm.browser.console({ level = "warn", limit = 20, clear = true })
+            local net = thurm.browser.network("b-1", { status = "2xx", failed = false, limit = 5 })
+            local ev1 = thurm.browser.eval("b-1", "1+1")
+            local ev2 = thurm.browser.eval("null")
+            local clk = thurm.browser.click("b-1", "#btn", { timeout = 2.5 })
+            local wt = thurm.browser.wait("b-1", { selector = "#ready", visible = true, timeout = 1.5 })
+            local cls = thurm.browser.close("b-1")
+            return {
+                id = info.id,
+                nav1 = nav1.url,
+                nav2 = nav2.id,
+                reloaded = rel.reloaded,
+                list_n = #lst,
+                shot_w = shot.width,
+                con_msg = con[1].message,
+                net_status = net[1].status,
+                ev_sum = ev1.sum,
+                ev2_is_nil = ev2 == nil,
+                clk_tag = clk.tag,
+                wt_ok = wt.satisfied,
+                closed = cls.closed,
+            }
+        "##
+        .into(),
+        file: "browser.lua".into(),
+        dir: None,
+        modules: Default::default(),
+        settings: json!({}),
+        args: Vec::new(),
+        pane: Some(5),
+        log: None,
+        script: true,
+    });
+    let res = done_val.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    assert_eq!(
+        res,
+        json!({
+            "id": "b-1",
+            "nav1": "http://localhost:5173/a",
+            "nav2": "b-1",
+            "reloaded": true,
+            "list_n": 1,
+            "shot_w": 800,
+            "con_msg": "deprecated",
+            "net_status": 200,
+            "ev_sum": 42,
+            "ev2_is_nil": true,
+            "clk_tag": "BUTTON",
+            "wt_ok": true,
+            "closed": true,
+        })
+    );
+
+    let calls = host.calls.lock().unwrap().clone();
+    assert_eq!(calls.len(), 13, "all validation errors should fail before RPC: {calls:?}");
+    assert_eq!(calls[0].0, "browser.open");
+    assert_eq!(calls[0].1["pane"], 5);
+    assert_eq!(calls[0].1["split"], "right");
+    assert_eq!(calls[0].1["reuse"], true);
+    assert_eq!(calls[1].0, "browser.navigate");
+    assert_eq!(calls[1].1["pane"], 5);
+    assert_eq!(calls[2].0, "browser.navigate");
+    assert_eq!(calls[2].1["id"], "b-1");
+    assert_eq!(calls[10].0, "browser.click");
+    assert_eq!(calls[10].1["timeout_ms"], 2500);
+    assert_eq!(calls[11].0, "browser.wait");
+    assert_eq!(calls[11].1["timeout_ms"], 1500);
+
+    // 2. Coroutine suspension & invocation forwarding: slow browser.wait does not block fast action.
+    host.calls.lock().unwrap().clear();
+    let done_plugin = rt.load(Spec {
+        instance: 91,
+        name: "browser-plugin".into(),
+        source: r#"
+            thurm.action{
+                name = "b.slow_wait",
+                run = function()
+                    return thurm.browser.wait("b-1", { text = "slow", timeout_ms = 5000 })
+                end
+            }
+            thurm.action{
+                name = "b.fast",
+                run = function() return "fast" end
+            }
+        "#
+        .into(),
+        file: "plugin.lua".into(),
+        dir: None,
+        modules: Default::default(),
+        settings: json!({}),
+        args: Vec::new(),
+        pane: None,
+        log: None,
+        script: false,
+    });
+    assert_eq!(
+        done_plugin.recv_timeout(Duration::from_secs(5)).unwrap(),
+        Ok(Value::Null)
+    );
+    rt.notice(
+        91,
+        notice::ACTION_INVOKE,
+        json!({ "id": 77, "name": "b.slow_wait", "ctx": {} }),
+    );
+    rt.notice(
+        91,
+        notice::ACTION_INVOKE,
+        json!({ "id": 78, "name": "b.fast", "ctx": {} }),
+    );
+    let (_, first) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    let (_, second) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(first, json!({ "id": 78, "result": "fast" }));
+    assert_eq!(second["id"], 77);
+    assert_eq!(second["result"]["satisfied"], true);
+
+    let wait_call = host
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(m, _)| m == "browser.wait")
+        .map(|(_, p)| p.clone())
+        .unwrap();
+    assert_eq!(wait_call["invocation"], 77);
+}

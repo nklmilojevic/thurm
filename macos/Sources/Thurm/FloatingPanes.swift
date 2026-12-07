@@ -1,9 +1,32 @@
 import AppKit
 
-/// A pane lifted out of a tab's splits: a card above them that the user moves and resizes.
-/// Its frame is kept as fractions of the tab's area, so cards scale with the window.
+/// A pane or browser preview lifted out of a tab's splits: a card above them that the user
+/// moves and resizes. Its frame is kept as fractions of the tab's area, so cards scale with
+/// the window.
 struct FloatingCard: Equatable, Sendable {
-    var pane: PaneKey
+    enum Target: Equatable, Sendable {
+        case pane(PaneKey)
+        case browser(BrowserSurfaceSpec)
+
+        var surfaceKey: SurfaceKey {
+            switch self {
+            case .pane(let key): return .pane(key)
+            case .browser(let spec): return .browser(spec.id)
+            }
+        }
+
+        var paneKey: PaneKey? {
+            if case .pane(let key) = self { return key }
+            return nil
+        }
+
+        var browserSpec: BrowserSurfaceSpec? {
+            if case .browser(let spec) = self { return spec }
+            return nil
+        }
+    }
+
+    var target: Target
     var frame: CGRect
     /// Shown over the whole tab.
     var zoomed = false
@@ -14,12 +37,27 @@ struct FloatingCard: Equatable, Sendable {
     /// corner as fractions of the tab's area. `nil` in the row.
     var chip: CGPoint?
 
+    var surfaceKey: SurfaceKey { target.surfaceKey }
+    var browserSpec: BrowserSurfaceSpec? { target.browserSpec }
+
+    var pane: PaneKey? { target.paneKey }
+
     init(pane: PaneKey, frame: CGRect, zoomed: Bool = false, cells: CardCells? = nil, minimized: Bool = false,
          chip: CGPoint? = nil) {
-        self.pane = pane
+        self.target = .pane(pane)
         self.frame = frame
         self.zoomed = zoomed
         self.cells = cells
+        self.minimized = minimized
+        self.chip = chip
+    }
+
+    init(browser: BrowserSurfaceSpec, frame: CGRect, zoomed: Bool = false, minimized: Bool = false,
+         chip: CGPoint? = nil) {
+        self.target = .browser(browser)
+        self.frame = frame
+        self.zoomed = zoomed
+        self.cells = nil
         self.minimized = minimized
         self.chip = chip
     }
@@ -36,10 +74,38 @@ struct FloatingCard: Equatable, Sendable {
                   chip: saved.chip.map { CGPoint(x: $0[0], y: $0[1]) })
     }
 
-    var saved: FloatingPane {
-        FloatingPane(pane: pane, frame: [frame.minX, frame.minY, frame.width, frame.height].map(Double.init),
-                     zoomed: zoomed, cells: cells, minimized: minimized,
-                     chip: chip.map { [Double($0.x), Double($0.y)] })
+    init(_ saved: FloatingBrowser) {
+        let f = saved.frame.count == 4 ? saved.frame.map { CGFloat($0) } : {
+            let d = FloatingGeometry.defaultFraction(index: 0)
+            return [d.minX, d.minY, d.width, d.height]
+        }()
+        self.init(browser: saved.spec, frame: CGRect(x: f[0], y: f[1], width: f[2], height: f[3]), zoomed: saved.zoomed,
+                  minimized: saved.minimized,
+                  chip: saved.chip.map { CGPoint(x: $0[0], y: $0[1]) })
+    }
+
+    var saved: FloatingPane? { savedPane }
+
+    var savedPane: FloatingPane? {
+        guard case .pane(let key) = target else { return nil }
+        return FloatingPane(pane: key, frame: [frame.minX, frame.minY, frame.width, frame.height].map(Double.init),
+                            zoomed: zoomed, cells: cells, minimized: minimized,
+                            chip: chip.map { [Double($0.x), Double($0.y)] })
+    }
+
+    var savedBrowser: FloatingBrowser? {
+        guard case .browser(let spec) = target else { return nil }
+        return FloatingBrowser(
+            id: spec.id,
+            url: spec.url,
+            title: spec.title,
+            host: spec.host,
+            pane: spec.pane,
+            frame: [frame.minX, frame.minY, frame.width, frame.height].map(Double.init),
+            zoomed: zoomed,
+            minimized: minimized,
+            chip: chip.map { [Double($0.x), Double($0.y)] }
+        )
     }
 }
 
@@ -349,14 +415,21 @@ final class MinimizedCardsBar: NSView {
     static let spacing: CGFloat = 6
 
     var onRestore: ((PaneKey) -> Void)?
+    var onRestoreSurface: ((SurfaceKey) -> Void)?
     /// A press on a chip (see `MinimizedCardChip.onPress`).
     var onPress: ((PaneKey, NSEvent) -> Bool)?
-    var panes: [PaneKey] = [] {
-        didSet { if panes != oldValue { rebuild() } }
+    var onPressSurface: ((SurfaceKey, NSEvent) -> Bool)?
+    var surfaces: [SurfaceKey] = [] {
+        didSet { if surfaces != oldValue { rebuild() } }
+    }
+    var panes: [PaneKey] {
+        get { surfaces.compactMap(\.paneKey) }
+        set { surfaces = newValue.map { .pane($0) } }
     }
     private(set) var chips: [MinimizedCardChip] = []
     let overflow = NSButton(title: "", target: nil, action: nil)
-    private(set) var overflowPanes: [PaneKey] = []
+    private(set) var overflowSurfaces: [SurfaceKey] = []
+    var overflowPanes: [PaneKey] { overflowSurfaces.compactMap(\.paneKey) }
 
     override init(frame: NSRect) {
         super.init(frame: frame)
@@ -377,10 +450,24 @@ final class MinimizedCardsBar: NSView {
 
     private func rebuild() {
         chips.forEach { $0.removeFromSuperview() }
-        chips = panes.map { pane in
-            let chip = MinimizedCardChip(pane: pane)
-            chip.onClick = { [weak self] in self?.onRestore?(pane) }
-            chip.onPress = { [weak self] event in self?.onPress?(pane, event) ?? false }
+        chips = surfaces.map { surface in
+            let chip = MinimizedCardChip(surface: surface)
+            chip.onClick = { [weak self] in
+                if let onRestoreSurface = self?.onRestoreSurface {
+                    onRestoreSurface(surface)
+                } else if case .pane(let pane) = surface {
+                    self?.onRestore?(pane)
+                }
+            }
+            chip.onPress = { [weak self] event in
+                if let onPressSurface = self?.onPressSurface {
+                    return onPressSurface(surface, event)
+                }
+                if case .pane(let pane) = surface {
+                    return self?.onPress?(pane, event) ?? false
+                }
+                return false
+            }
             addSubview(chip)
             return chip
         }
@@ -404,10 +491,10 @@ final class MinimizedCardsBar: NSView {
             let more = min(overflow.fittingSize.width + 8, maxWidth)
             visibleWidths = Array(widths.prefix(shown)) + [more]
         }
-        overflowPanes = chips[shown...].map(\.pane)
-        overflow.isHidden = overflowPanes.isEmpty
-        overflow.setAccessibilityLabel("\(overflowPanes.count) more minimized panes")
-        let views: [NSView] = Array(chips.prefix(shown)) + (overflowPanes.isEmpty ? [] : [overflow])
+        overflowSurfaces = chips[shown...].map(\.surface)
+        overflow.isHidden = overflowSurfaces.isEmpty
+        overflow.setAccessibilityLabel("\(overflowSurfaces.count) more minimized panes")
+        let views: [NSView] = Array(chips.prefix(shown)) + (overflowSurfaces.isEmpty ? [] : [overflow])
         for chip in chips[shown...] { chip.isHidden = true }
         for chip in chips.prefix(shown) { chip.isHidden = false }
         var x: CGFloat = 0
@@ -420,11 +507,11 @@ final class MinimizedCardsBar: NSView {
 
     func overflowMenu() -> NSMenu {
         let menu = NSMenu()
-        for pane in overflowPanes {
-            let item = NSMenuItem(title: PaneHeader.title(of: pane, info: SessionManager.shared.panes[pane]),
+        for surface in overflowSurfaces {
+            let item = NSMenuItem(title: MinimizedCardChip.title(for: surface),
                                   action: #selector(restoreFromMenu(_:)), keyEquivalent: "")
             item.target = self
-            item.representedObject = pane
+            item.representedObject = surface
             menu.addItem(item)
         }
         return menu
@@ -435,7 +522,12 @@ final class MinimizedCardsBar: NSView {
     }
 
     @objc func restoreFromMenu(_ sender: NSMenuItem) {
-        if let pane = sender.representedObject as? PaneKey { onRestore?(pane) }
+        guard let surface = sender.representedObject as? SurfaceKey else { return }
+        if let onRestoreSurface {
+            onRestoreSurface(surface)
+        } else if case .pane(let pane) = surface {
+            onRestore?(pane)
+        }
     }
 }
 
@@ -444,7 +536,8 @@ final class MinimizedCardChip: NSView {
     static let height: CGFloat = 26
     static let maxTitleWidth: CGFloat = 180
 
-    let pane: PaneKey
+    let surface: SurfaceKey
+    var pane: PaneKey? { surface.paneKey }
     var onClick: (() -> Void)?
     /// Tracks a press until the button is released; true when it moved the chip (or was
     /// cancelled), false for a click.
@@ -458,8 +551,12 @@ final class MinimizedCardChip: NSView {
         didSet { if hovering != oldValue { refresh() } }
     }
 
-    init(pane: PaneKey) {
-        self.pane = pane
+    convenience init(pane: PaneKey) {
+        self.init(surface: .pane(pane))
+    }
+
+    init(surface: SurfaceKey) {
+        self.surface = surface
         super.init(frame: .zero)
         wantsLayer = true
         layer?.cornerRadius = Self.height / 2
@@ -499,24 +596,51 @@ final class MinimizedCardChip: NSView {
         fatalError("init(coder:) is not supported")
     }
 
+    static func title(for surface: SurfaceKey) -> String {
+        switch surface {
+        case .pane(let pane):
+            return PaneHeader.title(of: pane, info: SessionManager.shared.panes[pane])
+        case .browser(let id):
+            let ctrl = BrowserManager.shared.controllers[id]
+            let spec = BrowserManager.shared.specs[id]
+            let rawTitle = (ctrl?.currentTitle).flatMap { $0.isEmpty ? nil : $0 }
+                ?? spec?.title.flatMap { $0.isEmpty ? nil : $0 }
+            let rawURL = ctrl?.logicalURLString ?? spec?.url ?? "Browser"
+            let host = ctrl?.host ?? spec?.effectiveHost ?? localHost
+            let base = rawTitle ?? URL(string: rawURL)?.host ?? rawURL
+            return host == localHost ? base : "\(host) · \(base)"
+        }
+    }
+
     func refresh() {
         let chrome = SessionManager.shared.config.chrome
-        let info = SessionManager.shared.panes[pane]
-        let kind = PaneIcon(info)
-        if kind != iconKind {
-            iconKind = kind
-            icon.image = kind.glyph(size: 13)
-        }
-        let text = PaneHeader.title(of: pane, info: info)
+        let text = Self.title(for: surface)
         if title.stringValue != text { title.stringValue = text }
         toolTip = "\(text)\nClick to restore, drag to move"
         title.textColor = hovering ? chrome.contentPrimary : chrome.contentSecondary
         icon.contentTintColor = hovering ? chrome.contentPrimary : chrome.contentSecondary
         layer?.backgroundColor = chrome.surfaceRaised.cgColor
         layer?.borderColor = (hovering ? chrome.strokeStrong : chrome.stroke).cgColor
-        status = info?.agent?.status
-        dot.isHidden = status == nil || status == .idle
-        dot.layer?.backgroundColor = status?.color.cgColor
+
+        switch surface {
+        case .pane(let pane):
+            let info = SessionManager.shared.panes[pane]
+            let kind = PaneIcon(info)
+            if kind != iconKind {
+                iconKind = kind
+                icon.image = kind.glyph(size: 13)
+            }
+            status = info?.agent?.status
+            dot.isHidden = status == nil || status == .idle
+            dot.layer?.backgroundColor = status?.color.cgColor
+        case .browser:
+            iconKind = nil
+            if icon.image == nil {
+                icon.image = NSImage(systemSymbolName: "globe", accessibilityDescription: "Browser Preview")
+            }
+            status = nil
+            dot.isHidden = true
+        }
     }
 
     override func isAccessibilityElement() -> Bool { true }

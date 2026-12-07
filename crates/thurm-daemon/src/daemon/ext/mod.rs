@@ -286,7 +286,8 @@ impl Daemon {
                             .into(),
                     );
                 }
-                let resp = if let Request::Ui(cmd) = req {
+                let resp = if let Request::Ui(mut cmd) = req {
+                    super::dispatch::validate_browser_ui_cmd(&mut cmd)?;
                     let origin = self
                         .ext_origin_client(client, invocation)
                         .filter(|c| !c.gone.load(Ordering::Relaxed));
@@ -665,6 +666,217 @@ impl Daemon {
                 let cfg = self.config.read().clone();
                 let value = thurm_config::settings::value_of(&cfg, key)?;
                 Ok(json!({ "value": value }))
+            }
+            method::BROWSER_OPEN => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let mut open: ext::BrowserOpen = params(p)?;
+                open.url = thurm_proto::validate_browser_url(&open.url)?;
+                if let Some(ref id) = open.id {
+                    thurm_proto::validate_browser_id(id)?;
+                }
+                if let Some(ref split) = open.split
+                    && !matches!(split.as_str(), "right" | "down" | "left" | "up")
+                {
+                    return Err(format!("split {split:?}: use right, down, left or up"));
+                }
+                if let Some(f) = open.frame {
+                    let [_, _, w, h] = f;
+                    if f.iter().any(|v| !v.is_finite() || !(0.0..=1.0).contains(v))
+                        || w <= 0.0
+                        || h <= 0.0
+                    {
+                        return Err(
+                            "frame: fractions go from 0 to 1, and the width and height can't be 0"
+                                .into(),
+                        );
+                    }
+                }
+                if open.split.is_some()
+                    && (open.float || open.minimized || open.frame.is_some() || open.tab)
+                {
+                    return Err("cannot combine split with float, minimized, frame, or tab".into());
+                }
+                if open.tab && (open.float || open.minimized || open.frame.is_some()) {
+                    return Err("cannot combine tab with float, minimized, or frame".into());
+                }
+                open.pane = open.pane.or_else(|| self.focused_pane());
+                let pane = open.pane;
+                self.ask_browser(client, invocation, pane, REPLY_TIMEOUT, |id| {
+                    ext::UiRequest::BrowserOpen { id, params: open }
+                })
+            }
+            method::BROWSER_NAVIGATE => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let mut nav: ext::BrowserNavigate = params(p)?;
+                nav.url = thurm_proto::validate_browser_url(&nav.url)?;
+                if let Some(ref id) = nav.id {
+                    thurm_proto::validate_browser_id(id)?;
+                }
+                let pane = nav.pane.or_else(|| self.focused_pane());
+                self.ask_browser(client, invocation, pane, REPLY_TIMEOUT, |id| {
+                    ext::UiRequest::BrowserNavigate { id, params: nav }
+                })
+            }
+            method::BROWSER_RELOAD => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let reload: ext::BrowserReload = params(p)?;
+                if let Some(ref id) = reload.id {
+                    thurm_proto::validate_browser_id(id)?;
+                }
+                let pane = reload.pane.or_else(|| self.focused_pane());
+                self.ask_browser(client, invocation, pane, REPLY_TIMEOUT, |id| {
+                    ext::UiRequest::BrowserReload { id, params: reload }
+                })
+            }
+            method::BROWSER_CLOSE => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let target: ext::BrowserTarget = params(p)?;
+                if let Some(ref id) = target.id {
+                    thurm_proto::validate_browser_id(id)?;
+                }
+                let pane = target.pane.or_else(|| self.focused_pane());
+                self.ask_browser(client, invocation, pane, REPLY_TIMEOUT, |id| {
+                    ext::UiRequest::BrowserClose { id, params: target }
+                })
+            }
+            method::BROWSER_LIST => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let pane = self.focused_pane();
+                self.ask_browser(client, invocation, pane, REPLY_TIMEOUT, |id| {
+                    ext::UiRequest::BrowserList { id }
+                })
+            }
+            method::BROWSER_SCREENSHOT => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let screenshot: ext::BrowserScreenshot = params(p)?;
+                if let Some(ref id) = screenshot.id {
+                    thurm_proto::validate_browser_id(id)?;
+                }
+                if let Some(ref selector) = screenshot.selector {
+                    validate_browser_selector(selector)?;
+                }
+                let pane = screenshot.pane.or_else(|| self.focused_pane());
+                self.ask_browser(client, invocation, pane, REPLY_TIMEOUT, |id| {
+                    ext::UiRequest::BrowserScreenshot {
+                        id,
+                        params: screenshot,
+                    }
+                })
+            }
+            method::BROWSER_CONSOLE => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let mut console: ext::BrowserConsole = params(p)?;
+                if let Some(ref id) = console.id {
+                    thurm_proto::validate_browser_id(id)?;
+                }
+                if let Some(ref level) = console.level
+                    && !matches!(
+                        level.as_str(),
+                        "all" | "log" | "info" | "warn" | "error" | "debug"
+                    )
+                {
+                    return Err(
+                        "console level must be one of: all, log, info, warn, error, debug".into(),
+                    );
+                }
+                console.limit = console.limit.map(|l| l.clamp(1, 500));
+                let pane = console.pane.or_else(|| self.focused_pane());
+                self.ask_browser(client, invocation, pane, REPLY_TIMEOUT, |id| {
+                    ext::UiRequest::BrowserConsole {
+                        id,
+                        params: console,
+                    }
+                })
+            }
+            method::BROWSER_NETWORK => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let mut network: ext::BrowserNetwork = params(p)?;
+                if let Some(ref id) = network.id {
+                    thurm_proto::validate_browser_id(id)?;
+                }
+                if let Some(ref status) = network.status
+                    && (status.is_empty()
+                        || status.len() > 32
+                        || status.chars().any(char::is_control))
+                {
+                    return Err("invalid network status filter".into());
+                }
+                network.limit = network.limit.map(|l| l.clamp(1, 500));
+                let pane = network.pane.or_else(|| self.focused_pane());
+                self.ask_browser(client, invocation, pane, REPLY_TIMEOUT, |id| {
+                    ext::UiRequest::BrowserNetwork {
+                        id,
+                        params: network,
+                    }
+                })
+            }
+            method::BROWSER_EVAL => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let eval: ext::BrowserEval = params(p)?;
+                if let Some(ref id) = eval.id {
+                    thurm_proto::validate_browser_id(id)?;
+                }
+                if eval.script.is_empty() || eval.script.len() > 65_536 {
+                    return Err("browser eval script must be 1..=65536 bytes".into());
+                }
+                let pane = eval.pane.or_else(|| self.focused_pane());
+                self.ask_browser(client, invocation, pane, REPLY_TIMEOUT, |id| {
+                    ext::UiRequest::BrowserEval { id, params: eval }
+                })
+            }
+            method::BROWSER_CLICK => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let mut click: ext::BrowserClick = params(p)?;
+                if let Some(ref id) = click.id {
+                    thurm_proto::validate_browser_id(id)?;
+                }
+                validate_browser_selector(&click.selector)?;
+                let timeout_ms = click.timeout_ms.map(|t| t.min(120_000));
+                click.timeout_ms = timeout_ms;
+                let wait_dur =
+                    Duration::from_millis(timeout_ms.unwrap_or(10_000).saturating_add(5_000))
+                        .min(REPLY_TIMEOUT);
+                let pane = click.pane.or_else(|| self.focused_pane());
+                self.ask_browser(client, invocation, pane, wait_dur, |id| {
+                    ext::UiRequest::BrowserClick { id, params: click }
+                })
+            }
+            method::BROWSER_WAIT => {
+                let invocation = opt_u64(&p, "invocation")?;
+                let mut wait: ext::BrowserWait = params(p)?;
+                if let Some(ref id) = wait.id {
+                    thurm_proto::validate_browser_id(id)?;
+                }
+                if wait.selector.is_none()
+                    && wait.text.is_none()
+                    && !wait.load
+                    && wait.url.is_none()
+                {
+                    return Err(
+                        "browser.wait requires at least one of selector, text, load, or url".into(),
+                    );
+                }
+                if let Some(ref selector) = wait.selector {
+                    validate_browser_selector(selector)?;
+                }
+                if let Some(ref text) = wait.text
+                    && (text.is_empty() || text.len() > 4096)
+                {
+                    return Err("browser wait text must be 1..=4096 bytes".into());
+                }
+                if let Some(ref url) = wait.url
+                    && (url.is_empty() || url.len() > 4096 || url.chars().any(char::is_control))
+                {
+                    return Err("browser wait url must be 1..=4096 bytes without control chars".into());
+                }
+                let timeout_ms = wait.timeout_ms.unwrap_or(30_000).clamp(1, 120_000);
+                wait.timeout_ms = Some(timeout_ms);
+                let wait_dur =
+                    Duration::from_millis(timeout_ms.saturating_add(5_000)).min(REPLY_TIMEOUT);
+                let pane = wait.pane.or_else(|| self.focused_pane());
+                self.ask_browser(client, invocation, pane, wait_dur, |id| {
+                    ext::UiRequest::BrowserWait { id, params: wait }
+                })
             }
             other => self.plugin_method(client, other, p),
         }
@@ -1182,7 +1394,19 @@ impl Daemon {
         who: &str,
         caller: &Client,
     ) -> Result<Value, (String, bool)> {
-        let deadline = std::time::Instant::now() + REPLY_TIMEOUT;
+        self.ext_wait_with_timeout(id, rx, who, caller, REPLY_TIMEOUT)
+    }
+
+    /// Waits up to `timeout` for the answer to question `id`; gives up when `caller` leaves.
+    fn ext_wait_with_timeout(
+        &self,
+        id: u64,
+        rx: &Receiver<ext::Reply>,
+        who: &str,
+        caller: &Client,
+        timeout: Duration,
+    ) -> Result<Value, (String, bool)> {
+        let deadline = std::time::Instant::now() + timeout.min(REPLY_TIMEOUT);
         let reply = loop {
             let step = deadline
                 .saturating_duration_since(std::time::Instant::now())
@@ -1740,6 +1964,74 @@ impl Daemon {
         Self::pick_ui_client(clients, &focused)
     }
 
+    fn is_browser_ui_client(c: &Client) -> bool {
+        !c.gone.load(Ordering::Relaxed)
+            && !c.mobile.load(Ordering::Relaxed)
+            && c.browser.load(Ordering::Relaxed)
+            && (c.ext_ui.load(Ordering::Relaxed) || c.remote_ext_ui.load(Ordering::Relaxed))
+    }
+
+    /// The trusted desktop UI app that carries out `browser.*` extension requests.
+    /// Never routes to mobile clients or clients without [`thurm_proto::CAP_BROWSER`].
+    pub(super) fn browser_ui_client(
+        &self,
+        caller: &Client,
+        invocation: Option<u64>,
+        pane: Option<PaneId>,
+    ) -> Option<Arc<Client>> {
+        if let Some(origin) = self
+            .ext_origin_ui_client(caller, invocation)
+            .filter(|c| Self::is_browser_ui_client(c))
+        {
+            return Some(origin);
+        }
+        let clients: Vec<Arc<Client>> = self
+            .clients
+            .lock()
+            .values()
+            .filter(|c| Self::is_browser_ui_client(c))
+            .cloned()
+            .collect();
+        if let Some(p) = pane {
+            let last = self.focus.lock().last_client(p);
+            if let Some(id) = last
+                && let Some(c) = clients.iter().find(|c| c.id == id)
+            {
+                return Some(c.clone());
+            }
+            if let Some(target) = clients
+                .iter()
+                .filter(|c| c.active_panes.lock().focused == Some(p))
+                .min_by_key(|c| (Self::ui_client_rank(c), c.id))
+                .cloned()
+            {
+                return Some(target);
+            }
+        }
+        let focused = self.focus.lock().focused_clients();
+        Self::pick_ui_client(clients, &focused)
+    }
+
+    fn ask_browser(
+        &self,
+        caller: &Client,
+        invocation: Option<u64>,
+        pane: Option<PaneId>,
+        timeout: Duration,
+        make: impl FnOnce(u64) -> ext::UiRequest,
+    ) -> Result<Value, String> {
+        let app = self
+            .browser_ui_client(caller, invocation, pane)
+            .ok_or("no Thurm window with browser support is open (update Thurm)")?;
+        let answer = self.ask_with_timeout(&app, caller, false, timeout, make)?;
+        if answer.is_null() {
+            return Err(
+                "the connected Thurm app does not support browser preview (update Thurm)".into(),
+            );
+        }
+        Ok(answer)
+    }
+
     /// Validates `raw` and converts a host file path (no URI scheme) into a percent-encoded
     /// `file://` URL, resolving relative paths against `pane`'s working directory.
     fn normalize_open_target(&self, raw: &str, pane: Option<PaneId>) -> Result<String, String> {
@@ -1758,6 +2050,18 @@ impl Daemon {
         is_forward: bool,
         make: impl FnOnce(u64) -> ext::UiRequest,
     ) -> Result<Value, String> {
+        self.ask_with_timeout(app, caller, is_forward, REPLY_TIMEOUT, make)
+    }
+
+    /// Sends `make(id)` to `app` and waits up to `timeout` for its answer.
+    fn ask_with_timeout(
+        &self,
+        app: &Arc<Client>,
+        caller: &Client,
+        is_forward: bool,
+        timeout: Duration,
+        make: impl FnOnce(u64) -> ext::UiRequest,
+    ) -> Result<Value, String> {
         // Nothing is asked for a caller that went: the app would act for no one.
         if caller.gone.load(Ordering::SeqCst) {
             return Err("the caller went away".into());
@@ -1768,7 +2072,7 @@ impl Daemon {
             return Err("the app went away".into());
         }
         send_ext(app, notice::UI_REQUEST, &json!(make(id)));
-        match self.ext_wait(id, &rx, "the app", caller) {
+        match self.ext_wait_with_timeout(id, &rx, "the app", caller, timeout) {
             Ok(v) => Ok(v),
             Err((e, needs_cancel)) => {
                 if needs_cancel {
@@ -1907,6 +2211,19 @@ fn float_place(
             }))
         }
     }
+}
+
+fn validate_browser_selector(selector: &str) -> Result<(), String> {
+    if selector.is_empty() || selector.len() > 4096 {
+        return Err("browser selector must be 1..=4096 bytes".into());
+    }
+    if selector
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("browser selector must not contain control characters".into());
+    }
+    Ok(())
 }
 
 /// Whether `s` begins with a valid RFC 3986 URI scheme (`ALPHA *(ALPHA / DIGIT / "+" / "-" / ".") ":"`).

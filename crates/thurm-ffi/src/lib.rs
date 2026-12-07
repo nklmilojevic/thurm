@@ -1016,10 +1016,18 @@ pub unsafe extern "C" fn thurm_connect(
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
     let socket = thurm_config::socket_path();
+    #[cfg(feature = "desktop")]
+    let caps: &[&str] = &[
+        thurm_proto::CAP_EXT_UI,
+        thurm_proto::CAP_EXT_FORWARDS,
+        thurm_proto::CAP_BROWSER,
+    ];
+    #[cfg(not(feature = "desktop"))]
+    let caps: &[&str] = &[thurm_proto::CAP_EXT_UI, thurm_proto::CAP_EXT_FORWARDS];
     unsafe {
         // This Mac's daemon only: what a remote host's plugins ask goes to its own users.
         connect_to(
-            &[thurm_proto::CAP_EXT_UI, thurm_proto::CAP_EXT_FORWARDS],
+            caps,
             socket,
             daemon_path,
             client_name,
@@ -1082,6 +1090,7 @@ fn remote_capabilities() -> &'static [&'static str] {
             thurm_proto::CAP_PORT_EVENTS,
             thurm_proto::CAP_PASSIVE_UI,
             thurm_proto::CAP_REMOTE_EXT_UI,
+            thurm_proto::CAP_BROWSER,
         ]
     }
     #[cfg(not(feature = "desktop"))]
@@ -8595,6 +8604,11 @@ mod tests {
             assert!(caps.contains(&thurm_proto::CAP_PORT_EVENTS));
             assert!(caps.contains(&thurm_proto::CAP_PASSIVE_UI));
             assert!(caps.contains(&thurm_proto::CAP_REMOTE_EXT_UI));
+            assert!(caps.contains(&thurm_proto::CAP_BROWSER));
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            assert!(!remote_capabilities().contains(&thurm_proto::CAP_BROWSER));
         }
 
         let dir = std::env::temp_dir().join(format!("thurm-ffi-rcaps-{}", std::process::id()));
@@ -8667,6 +8681,17 @@ mod tests {
             );
             assert!(
                 seen.iter().any(|c| c == thurm_proto::CAP_REMOTE_EXT_UI),
+                "{seen:?}"
+            );
+            assert!(
+                seen.iter().any(|c| c == thurm_proto::CAP_BROWSER),
+                "{seen:?}"
+            );
+        }
+        #[cfg(not(feature = "desktop"))]
+        {
+            assert!(
+                !seen.iter().any(|c| c == thurm_proto::CAP_BROWSER),
                 "{seen:?}"
             );
         }

@@ -4052,4 +4052,11 @@ mod tests {
         unsafe { crate::thurm_string_free(err2) };
         assert!(err_s2.contains("fd connection"), "{err_s2}");
     }
+
+    #[test]
+    fn mobile_capabilities_omit_cap_browser() {
+        assert!(!APP_CAPABILITIES.contains(&thurm_proto::CAP_BROWSER));
+        assert!(!REMOTE_CAPABILITIES.contains(&thurm_proto::CAP_BROWSER));
+        assert!(!REMOTE_CAPABILITIES_NO_PORTS.contains(&thurm_proto::CAP_BROWSER));
+    }
 }

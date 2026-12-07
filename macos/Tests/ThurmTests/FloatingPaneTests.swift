@@ -124,7 +124,7 @@ final class FloatingPaneTests: XCTestCase {
         XCTAssertEqual(FloatingGeometry.rect(small, in: area).size, FloatingGeometry.minSize)
         let saved = FloatingCard(FloatingPane(pane: key(3), frame: [0.1, 0.1, 0.1, 0.1], cells: CardCells(cols: 2, rows: 1)))
         XCTAssertEqual(saved.minSize, FloatingGeometry.exactMinSize)
-        XCTAssertEqual(saved.saved.cells, CardCells(cols: 2, rows: 1))
+        XCTAssertEqual(saved.saved?.cells, CardCells(cols: 2, rows: 1))
         // The terminal is at least 2 columns.
         XCTAssertNil(CardCells(cols: 1, rows: 5))
         // With a small font, the smallest card is smaller than the one for unknown metrics, and

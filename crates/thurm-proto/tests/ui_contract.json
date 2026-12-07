@@ -29,6 +29,27 @@
       "target": "https://example.com/guide",
       "pane": 4,
       "leaf": true
+    },
+    {
+      "kind": "browser_open",
+      "id": 7,
+      "params": {
+        "url": "http://localhost:5173/app",
+        "id": "preview-1",
+        "pane": 4,
+        "split": "right",
+        "reuse": true
+      }
+    },
+    {
+      "kind": "browser_wait",
+      "id": 8,
+      "params": {
+        "id": "preview-1",
+        "selector": "#ready",
+        "visible": true,
+        "timeout_ms": 15000
+      }
     }
   ],
   "replies": [
@@ -37,6 +58,24 @@
     { "id": 4, "result": true },
     { "id": 3, "result": null },
     { "id": 5, "result": { "text": "https://example.com" } },
-    { "id": 6, "result": { "opened": true } }
+    { "id": 6, "result": { "opened": true } },
+    {
+      "id": 7,
+      "result": {
+        "id": "preview-1",
+        "url": "http://localhost:5173/app",
+        "logical_url": "http://localhost:5173/app",
+        "mode": "split",
+        "minimized": false
+      }
+    },
+    {
+      "id": 8,
+      "result": {
+        "satisfied": true,
+        "url": "http://localhost:5173/app",
+        "title": "Dev App"
+      }
+    }
   ]
 }

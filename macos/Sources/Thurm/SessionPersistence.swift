@@ -38,7 +38,9 @@ extension SessionManager {
         // earlier window of the layout claimed (a layout saved after a double restore lists
         // them twice).
         var placed = Set(liveTabs.flatMap { $0.content.paneIds })
+        var placedBrowsers = Set(liveTabs.flatMap { $0.content.browserIds })
         var layout = saved
+        layout.sanitizeBrowsers()
         layout.retainPanes { key in
             !placed.contains(key) && (key.isRemote ? remotes.contains(key.host) : listed.contains(key))
         }
@@ -46,6 +48,7 @@ extension SessionManager {
         if let quick = layout.quick {
             QuickTerminal.shared.restore(quick)
             placed.formUnion(quick.panes)
+            placedBrowsers.formUnion(quick.allBrowsers.map(\.id))
         }
 
         // Hidden workspaces' panes are in use too (they run until a window shows them), and
@@ -54,9 +57,14 @@ extension SessionManager {
         used.formUnion(layout.quick?.panes ?? [])
         var frontWindow: NSWindow?
         for var w in layout.windows {
-            w.tabs = w.tabs.filter { tab in tab.panes.allSatisfy { !placed.contains($0) } }
+            w.tabs = w.tabs.filter { tab in
+                !tab.surfaces.isEmpty
+                    && tab.panes.allSatisfy { !placed.contains($0) }
+                    && tab.allBrowsers.allSatisfy { !placedBrowsers.contains($0.id) }
+            }
             guard !w.tabs.isEmpty else { continue }
             placed.formUnion(w.tabs.flatMap { $0.panes })
+            placedBrowsers.formUnion(w.tabs.flatMap { $0.allBrowsers.map(\.id) })
             let restored = restoreWindow(w)
             if frontWindow == nil {
                 frontWindow = restored
@@ -98,8 +106,11 @@ extension SessionManager {
         }
         // Older layouts have no workspaces, and two windows can't show the same one.
         var ws = workspace(w.workspace)
+        let firstHost = w.tabs.first.flatMap { tab in
+            tab.panes.first?.host ?? tab.allBrowsers.first?.effectiveHost
+        } ?? localHost
         if ws == nil || (ws.map { isShown($0) } ?? false) {
-            ws = makeWorkspace(host: w.tabs.first?.focusedKey.host ?? localHost)
+            ws = makeWorkspace(host: firstHost)
         }
         if config.sidebarTabs {
             let items = w.tabs.map { TabItem(layout: $0) }
@@ -119,7 +130,8 @@ extension SessionManager {
             for tab in w.tabs {
                 let c = makeController(root: SplitNode(layout: tab.root), focused: tab.focusedKey, zoomed: tab.zoomedKey,
                                        title: tab.title, frame: frame, floating: tab.floating,
-                                       floatingHidden: tab.floatingHidden)
+                                       floatingBrowsers: tab.floatingBrowsers, floatingHidden: tab.floatingHidden,
+                                       focusedBrowser: tab.focusedBrowser, zoomedBrowser: tab.zoomedBrowser)
                 c.workspaceID = ws?.id ?? 0
                 c.adopt(tab)
                 if let prev = created.last {
@@ -471,8 +483,9 @@ extension SessionManager {
     static func preservingLocalFlags(_ incomingTabs: [TabLayout], from existingTabs: [TabLayout]) -> [TabLayout] {
         incomingTabs.map { tab in
             guard tab.muted == nil || tab.unread == nil else { return tab }
-            let paneSet = Set(tab.panes)
-            guard let match = existingTabs.first(where: { !Set($0.panes).isDisjoint(with: paneSet) }) else {
+            let surfaceSet = Set(tab.surfaces)
+            guard !surfaceSet.isEmpty,
+                  let match = existingTabs.first(where: { !Set($0.surfaces).isDisjoint(with: surfaceSet) }) else {
                 return tab
             }
             var next = tab
@@ -499,23 +512,25 @@ extension SessionManager {
         preserveExistingHandoff: Bool = false
     ) {
         let oldTabs = c.tabs
+        let oldBrowserIDs = Set(oldTabs.flatMap(\.content.browserIds))
         var usedOld = Set<Int>()
         var matches: [Int?] = Array(repeating: nil, count: windowLayout.tabs.count)
-        // First pass: exact pane-set match.
+        // First pass: exact surface-set match.
         for (ni, newTab) in windowLayout.tabs.enumerated() {
-            let newSet = Set(newTab.panes)
-            if let oi = oldTabs.indices.first(where: { !usedOld.contains($0) && Set(oldTabs[$0].content.paneIds) == newSet }) {
+            let newSet = Set(newTab.surfaces)
+            guard !newSet.isEmpty else { continue }
+            if let oi = oldTabs.indices.first(where: { !usedOld.contains($0) && Set(oldTabs[$0].content.surfaceIds) == newSet }) {
                 usedOld.insert(oi)
                 matches[ni] = oi
             }
         }
-        // Second pass: overlapping panes (splits added or removed).
+        // Second pass: overlapping surfaces (splits added or removed).
         for (ni, newTab) in windowLayout.tabs.enumerated() where matches[ni] == nil {
-            let newSet = Set(newTab.panes)
+            let newSet = Set(newTab.surfaces)
             let best = oldTabs.indices
                 .filter { !usedOld.contains($0) }
                 .compactMap { oi -> (Int, Int)? in
-                    let overlap = Set(oldTabs[oi].content.paneIds).intersection(newSet).count
+                    let overlap = Set(oldTabs[oi].content.surfaceIds).intersection(newSet).count
                     return overlap > 0 ? (oi, overlap) : nil
                 }
                 .max { $0.1 < $1.1 }
@@ -551,6 +566,10 @@ extension SessionManager {
                 reconciled.append(TabItem(layout: newTab))
             }
         }
+        let liveBrowsers = Set(reconciled.flatMap(\.content.browserIds))
+        for orphan in oldBrowserIDs.subtracting(liveBrowsers) {
+            BrowserManager.shared.closeSurface(id: orphan)
+        }
         guard !reconciled.isEmpty else { return }
         let selIdx = min(max(0, windowLayout.selectedTab), reconciled.count - 1)
         let sameOrder = reconciled.count == oldTabs.count
@@ -572,24 +591,26 @@ extension SessionManager {
     ) {
         guard let anchor = controllers.first else { return }
         var used = Set<Int>()
+        let oldBrowserIDs = Set(controllers.flatMap(\.selectedTab.content.browserIds))
         var matches: [Int?] = Array(repeating: nil, count: windowLayout.tabs.count)
-        // First pass: exact pane-set match.
+        // First pass: exact surface-set match.
         for (ni, newTab) in windowLayout.tabs.enumerated() {
-            let newSet = Set(newTab.panes)
+            let newSet = Set(newTab.surfaces)
+            guard !newSet.isEmpty else { continue }
             if let ci = controllers.indices.first(where: {
-                !used.contains($0) && Set(controllers[$0].selectedTab.content.paneIds) == newSet
+                !used.contains($0) && Set(controllers[$0].selectedTab.content.surfaceIds) == newSet
             }) {
                 used.insert(ci)
                 matches[ni] = ci
             }
         }
-        // Second pass: overlapping panes.
+        // Second pass: overlapping surfaces.
         for (ni, newTab) in windowLayout.tabs.enumerated() where matches[ni] == nil {
-            let newSet = Set(newTab.panes)
+            let newSet = Set(newTab.surfaces)
             let best = controllers.indices
                 .filter { !used.contains($0) }
                 .compactMap { ci -> (Int, Int)? in
-                    let overlap = Set(controllers[ci].selectedTab.content.paneIds).intersection(newSet).count
+                    let overlap = Set(controllers[ci].selectedTab.content.surfaceIds).intersection(newSet).count
                     return overlap > 0 ? (ci, overlap) : nil
                 }
                 .max { $0.1 < $1.1 }
@@ -635,7 +656,10 @@ extension SessionManager {
                         title: newTab.title,
                         frame: nil,
                         floating: newTab.floating,
-                        floatingHidden: newTab.floatingHidden
+                        floatingBrowsers: newTab.floatingBrowsers,
+                        floatingHidden: newTab.floatingHidden,
+                        focusedBrowser: newTab.focusedBrowser,
+                        zoomedBrowser: newTab.zoomedBrowser
                     )
                     created.workspaceID = wsID
                     created.adopt(newTab)
@@ -644,6 +668,10 @@ extension SessionManager {
                     reconciled.append(created)
                     previous = created
                 }
+            }
+            let liveBrowsers = Set(reconciled.flatMap(\.selectedTab.content.browserIds))
+            for orphan in oldBrowserIDs.subtracting(liveBrowsers) {
+                BrowserManager.shared.closeSurface(id: orphan)
             }
             if !reconciled.isEmpty {
                 for ci in controllers.indices where !used.contains(ci) {
@@ -1135,11 +1163,48 @@ extension SessionManager {
         cachedSettingsDocGeneration = .max
     }
 
+    static func browserPaletteItems(in content: TabContentView) -> [CommandPalette.Item] {
+        let targets: [BrowserPaneController]
+        if let focused = content.focusedBrowserController {
+            targets = [focused]
+        } else {
+            targets = content.browserIds.compactMap { content.browserControllers[$0] }
+        }
+        let multi = targets.count > 1
+        var items: [CommandPalette.Item] = []
+        for browser in targets {
+            let sid = browser.surfaceID
+            let label = multi ? "Browser (\(sid))" : "Browser"
+            let urlDetail = multi ? "\(sid) · \(browser.logicalURLString)" : browser.logicalURLString
+            items.append(CommandPalette.Item(title: "\(label): Reload", detail: urlDetail) {
+                browser.reload(hard: false)
+            })
+            items.append(CommandPalette.Item(title: "\(label): Hard Reload", detail: urlDetail) {
+                browser.reload(hard: true)
+            })
+            items.append(CommandPalette.Item(title: "\(label): Focus Address Bar", detail: sid) {
+                content.focusSurface(.browser(sid))
+                browser.focusAddressBar()
+            })
+            items.append(CommandPalette.Item(title: "\(label): Toggle Console & Network", detail: sid) {
+                content.focusSurface(.browser(sid))
+                browser.toggleConsolePopover()
+            })
+            items.append(CommandPalette.Item(title: "\(label): Close Preview", detail: sid) {
+                SessionManager.shared.userCloseBrowser(sid)
+            })
+        }
+        return items
+    }
+
     /// ⌘⇧P: every command of the main menu (as enabled for the front window, with its
     /// shortcut), action-unified Settings toggles/pickers, live Theme Tweaker, plus agent launch
     /// presets and forking the focused agent's session.
     func showCommandPalette() {
         var items = CommandPalette.menuCommands(NSApp.mainMenu)
+        if let c = currentController {
+            items.append(contentsOf: Self.browserPaletteItems(in: c.content))
+        }
         if let c = currentController, let agent = panes[c.focusedPane]?.agent, agent.sessionId != nil {
             items.append(CommandPalette.Item(title: "Fork \(agent.name) Session", detail: "in a split") {
                 SessionManager.shared.splitFocused(in: c, direction: .right, fork: true)

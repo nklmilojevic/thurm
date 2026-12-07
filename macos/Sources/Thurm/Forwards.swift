@@ -351,6 +351,7 @@ extension Remotes {
         forwards = list.compactMap { ForwardInfo(json: $0) }
         Extensions.shared.forwardsNow(Set(forwards.map(\.id)))
         Extensions.shared.reportForwards(list, change: change)
+        BrowserManager.shared.forwardsUpdated(forwards)
         if jsonString(change?["change"]) == "closed", jsonString(change?["why"]) == "gone",
            let f = ForwardInfo(json: change?["forward"]) {
             tlog("forward \(f.host):\(f.remotePort) closed: the port went away")

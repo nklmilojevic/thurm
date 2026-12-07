@@ -109,8 +109,11 @@ impl Daemon {
 
     pub(super) fn sanitize_layout_raw(&self, raw: &str, keep: &[Arc<Pane>]) -> Option<String> {
         let mut layout: Layout = serde_json::from_str(raw).ok()?;
-        let panes = self.panes.lock();
-        layout.retain_panes(&|id| panes.contains_key(&id) || keep.iter().any(|p| p.id == id));
+        {
+            let panes = self.panes.lock();
+            layout.retain_panes(&|id| panes.contains_key(&id) || keep.iter().any(|p| p.id == id));
+        }
+        layout.sanitize_browsers();
         serde_json::to_string(&layout).ok()
     }
 

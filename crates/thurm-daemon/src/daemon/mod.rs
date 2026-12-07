@@ -1251,6 +1251,8 @@ pub struct Client {
     /// Understands native todo checklists (`Event::TodoChanged`, `UiCommand::TodoInspector`,
     /// [`thurm_proto::CAP_TODO`]).
     pub todo: AtomicBool,
+    /// Desktop UI capable of browser preview surfaces ([`thurm_proto::CAP_BROWSER`]).
+    pub browser: AtomicBool,
     /// The plugin this client is the daemon's connection for.
     pub plugin: Mutex<Option<String>>,
     /// Removed from the daemon: nothing it asks takes effect any more.
@@ -1345,6 +1347,7 @@ impl Client {
             mobile_ext_forwards: AtomicBool::new(false),
             port_events: AtomicBool::new(false),
             todo: AtomicBool::new(false),
+            browser: AtomicBool::new(false),
             plugin: Mutex::new(None),
             gone: AtomicBool::new(false),
             exit: parking_lot::ReentrantMutex::new(()),
@@ -1767,6 +1770,7 @@ impl Client {
         let floating_place = cmd.needs_floating_place();
         let floating_minimize = cmd.needs_floating_minimize();
         let todo = cmd.needs_todo();
+        let browser = cmd.needs_browser();
         self.ui_layout.load(Ordering::Relaxed)
             && (!wall || self.agent_wall.load(Ordering::Relaxed))
             && (!floating || self.floating.load(Ordering::Relaxed))
@@ -1774,6 +1778,7 @@ impl Client {
             && (!floating_place || self.floating_place.load(Ordering::Relaxed))
             && (!floating_minimize || self.floating_minimize.load(Ordering::Relaxed))
             && (!todo || self.todo.load(Ordering::Relaxed))
+            && (!browser || self.browser.load(Ordering::Relaxed))
     }
 
     /// Whether this mobile client is a trusted remote/UI connection rather than an arbitrary local

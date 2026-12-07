@@ -45,6 +45,11 @@ enum RemoteLayoutTransform {
         case .pane(let key):
             guard key.host == expectedHost else { return nil }
             return .pane(PaneKey(targetHost, key.id))
+        case .browser(let spec):
+            guard spec.effectiveHost == expectedHost else { return nil }
+            var next = spec
+            next.host = targetHost == localHost ? nil : targetHost
+            return .browser(next)
         case .split(let dir, let ratio, let first, let second):
             let a = rewriteNode(first, onlyHost: expectedHost, to: targetHost)
             let b = rewriteNode(second, onlyHost: expectedHost, to: targetHost)
@@ -55,8 +60,8 @@ enum RemoteLayoutTransform {
         }
     }
 
-    /// Rewrites `tab` to keep only panes on `expectedHost`, retargeting them to `targetHost`.
-    /// Returns nil when no panes on `expectedHost` survive.
+    /// Rewrites `tab` to keep only surfaces on `expectedHost`, retargeting them to `targetHost`.
+    /// Returns nil when no surfaces on `expectedHost` survive.
     static func rewriteTab(
         _ tab: TabLayout,
         onlyHost expectedHost: HostId,
@@ -69,17 +74,27 @@ enum RemoteLayoutTransform {
             next.pane = PaneKey(targetHost, card.pane.id)
             return next
         }
+        var floatingBrowsers: [FloatingBrowser] = (tab.floatingBrowsers ?? []).compactMap { card in
+            guard card.spec.effectiveHost == expectedHost else { return nil }
+            var next = card
+            next.host = targetHost == localHost ? nil : targetHost
+            return next
+        }
         guard let root = rewriteNode(tab.root, onlyHost: expectedHost, to: targetHost)
             ?? floating.popLast().map({ .pane($0.pane) })
+            ?? floatingBrowsers.popLast().map({ .browser($0.spec) })
         else { return nil }
 
         let tiledIDs = root.panes.map(\.id)
         var focused = tab.focused
-        if !tiledIDs.contains(focused), !floating.contains(where: { $0.pane.id == focused }),
-           let first = tiledIDs.first {
-            focused = first
+        if !tiledIDs.contains(focused), !floating.contains(where: { $0.pane.id == focused }) {
+            focused = tiledIDs.first ?? floating.first?.pane.id ?? 0
         }
         let zoomed = tab.zoomed.flatMap { tiledIDs.contains($0) ? $0 : nil }
+        let tiledBrowserIDs = Set(root.browserIDs)
+        let allBrowserIDs = tiledBrowserIDs.union(floatingBrowsers.map(\.id))
+        let focusedBrowser = tab.focusedBrowser.flatMap { allBrowserIDs.contains($0) ? $0 : nil }
+        let zoomedBrowser = tab.zoomedBrowser.flatMap { tiledBrowserIDs.contains($0) ? $0 : nil }
         let wall: [WallOrigin]? = tab.wall.map { origins in
             origins.compactMap { origin in
                 rewriteTab(origin.tab, onlyHost: expectedHost, to: targetHost, stripHandoff: stripHandoff).map {
@@ -87,6 +102,7 @@ enum RemoteLayoutTransform {
                 }
             }
         }
+        let noFloating = floating.isEmpty && floatingBrowsers.isEmpty
         return TabLayout(
             title: tab.title,
             root: root,
@@ -95,7 +111,10 @@ enum RemoteLayoutTransform {
             handoff: stripHandoff ? nil : tab.handoff,
             wall: wall?.isEmpty == true ? nil : wall,
             floating: floating.isEmpty ? nil : floating,
-            floatingHidden: floating.isEmpty ? nil : tab.floatingHidden,
+            floatingBrowsers: floatingBrowsers.isEmpty ? nil : floatingBrowsers,
+            floatingHidden: noFloating ? nil : tab.floatingHidden,
+            focusedBrowser: focusedBrowser,
+            zoomedBrowser: zoomedBrowser,
             pinned: tab.pinned,
             muted: tab.muted,
             unread: tab.unread
@@ -226,7 +245,11 @@ enum RemoteLayoutTransform {
 
         for bw in base?.windows ?? [] {
             let isThirdPartyRemoteWindow = (bw.workspace != 0 && otherRemoteIDs.contains(bw.workspace))
-                || (!bw.tabs.isEmpty && bw.tabs.allSatisfy { $0.panes.allSatisfy(\.isRemote) })
+                || (!bw.tabs.isEmpty && bw.tabs.allSatisfy {
+                    !$0.surfaces.isEmpty
+                        && $0.panes.allSatisfy(\.isRemote)
+                        && $0.allBrowsers.allSatisfy { $0.host != nil && $0.host != localHost }
+                })
             if isThirdPartyRemoteWindow {
                 outWindows.append(bw)
                 continue

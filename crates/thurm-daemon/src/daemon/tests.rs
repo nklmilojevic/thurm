@@ -5885,6 +5885,9 @@ fn passive_ui_and_windowless_ui_are_ignored_for_layout_routing_but_still_receive
         pinned: false,
         muted: false,
         unread: false,
+        floating_browsers: Vec::new(),
+        focused_browser: None,
+        zoomed_browser: None,
     })
     .unwrap();
     let Response::LayoutResult(res) = daemon
@@ -6090,6 +6093,9 @@ fn versioned_layout_cas_and_self_echo_suppression() {
                 pinned: false,
                 muted: false,
                 unread: false,
+                floating_browsers: Vec::new(),
+                focused_browser: None,
+                zoomed_browser: None,
             }],
             workspace: 1,
             ..Default::default()
@@ -6149,6 +6155,9 @@ fn versioned_layout_cas_and_self_echo_suppression() {
                 pinned: false,
                 muted: false,
                 unread: false,
+                floating_browsers: Vec::new(),
+                focused_browser: None,
+                zoomed_browser: None,
             }],
             workspace: 1,
             ..Default::default()
@@ -6207,6 +6216,9 @@ fn versioned_layout_cas_and_self_echo_suppression() {
                 pinned: false,
                 muted: false,
                 unread: false,
+                floating_browsers: Vec::new(),
+                focused_browser: None,
+                zoomed_browser: None,
             }],
             workspace: 1,
             ..Default::default()
@@ -11502,5 +11514,397 @@ fn agent_stream_v2_isolates_v1_subscribers_and_reads_inline_and_path_media() {
     assert_eq!(path_chunk.data, png);
 
     daemon.close_pane(pane);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn browser_capability_local_guard_layout_validation_and_ext_routing() {
+    let dir = test_dir("browser-m1");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    // 1. Daemon Response::Hello advertises CAP_BROWSER; mobile peer claiming CAP_BROWSER is ignored.
+    let (mobile, _rx_mobile) = daemon.add_client();
+    let Response::Hello { capabilities, .. } = daemon
+        .dispatch(
+            &mobile,
+            Request::Hello {
+                client: "iOS".into(),
+                version: thurm_proto::PROTOCOL_VERSION,
+                ui: false,
+                capabilities: vec![
+                    thurm_proto::CAP_MOBILE.into(),
+                    thurm_proto::CAP_BROWSER.into(),
+                ],
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected Hello");
+    };
+    assert!(capabilities.iter().any(|c| c == thurm_proto::CAP_BROWSER));
+    assert!(mobile.mobile.load(Ordering::Relaxed));
+    assert!(
+        !mobile.browser.load(Ordering::Relaxed),
+        "mobile peer must not receive browser capability"
+    );
+
+    // Desktop UI without CAP_BROWSER cannot carry out BrowserOpen.
+    let (old_desktop, rx_old) = daemon.add_client();
+    old_desktop.ui.store(true, Ordering::Relaxed);
+    old_desktop.ui_layout.store(true, Ordering::Relaxed);
+    old_desktop.ext.store(true, Ordering::Relaxed);
+    old_desktop.ext_ui.store(true, Ordering::Relaxed);
+
+    let (caller, _rx_caller) = daemon.add_client();
+    caller.ext.store(true, Ordering::Relaxed);
+
+    let err = daemon
+        .ext_call(
+            &caller,
+            thurm_proto::ext::method::BROWSER_OPEN,
+            serde_json::json!({ "url": "http://localhost:5173" }),
+        )
+        .unwrap_err();
+    assert!(err.contains("browser support"), "{err}");
+
+    let err_ui = daemon
+        .dispatch(
+            &caller,
+            Request::Ui(thurm_proto::UiCommand::BrowserOpen {
+                id: "b1".into(),
+                url: "http://localhost:5173".into(),
+                target: None,
+                split: None,
+                float: false,
+                place: None,
+                minimized: false,
+                background: false,
+                host: None,
+                pane: None,
+            }),
+        )
+        .unwrap_err();
+    assert_eq!(err_ui, thurm_proto::UI_TOO_OLD);
+
+    // 2. Desktop UI WITH CAP_BROWSER receives UiCommand::BrowserOpen and UiRequest::Browser*.
+    let (desktop, rx_desktop) = daemon.add_client();
+    daemon
+        .dispatch(
+            &desktop,
+            Request::Hello {
+                client: "Thurm.app".into(),
+                version: thurm_proto::PROTOCOL_VERSION,
+                ui: true,
+                capabilities: vec![
+                    thurm_proto::CAP_UI_LAYOUT.into(),
+                    thurm_proto::CAP_BROWSER.into(),
+                ],
+            },
+        )
+        .unwrap();
+    desktop.ext.store(true, Ordering::Relaxed);
+    desktop.ext_ui.store(true, Ordering::Relaxed);
+    assert!(desktop.browser.load(Ordering::Relaxed));
+
+    // Invalid URLs and IDs are rejected before reaching desktop.
+    for bad_url in [
+        "javascript:alert(1)",
+        "file:///etc/passwd",
+        "http://user:pass@localhost:5173",
+        "http://0177.0.0.1:5173",
+        "http://localhost:5173/%E2%80%AE",
+    ] {
+        let e = daemon
+            .dispatch(
+                &caller,
+                Request::Ui(thurm_proto::UiCommand::BrowserNavigate {
+                    id: "b1".into(),
+                    url: bad_url.into(),
+                }),
+            )
+            .unwrap_err();
+        assert!(!e.is_empty(), "{bad_url} should fail");
+        let e_ext = daemon
+            .ext_call(
+                &caller,
+                thurm_proto::ext::method::BROWSER_OPEN,
+                serde_json::json!({ "url": bad_url }),
+            )
+            .unwrap_err();
+        assert!(!e_ext.is_empty(), "ext {bad_url} should fail");
+    }
+
+    // Conflicting placement flags rejected.
+    assert!(
+        daemon
+            .ext_call(
+                &caller,
+                thurm_proto::ext::method::BROWSER_OPEN,
+                serde_json::json!({
+                    "url": "http://localhost:5173",
+                    "split": "right",
+                    "float": true
+                }),
+            )
+            .is_err()
+    );
+    assert!(
+        daemon
+            .ext_call(
+                &caller,
+                thurm_proto::ext::method::BROWSER_OPEN,
+                serde_json::json!({
+                    "url": "http://localhost:5173",
+                    "tab": true,
+                    "minimized": true
+                }),
+            )
+            .is_err()
+    );
+
+    // Tailnet caller blocked on both Request::Ui(Browser*) and ext browser.*.
+    let (tailnet, _rx_tailnet) = daemon.add_client();
+    *tailnet.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Tailscale,
+        display: "user@example.com".into(),
+        ..Default::default()
+    });
+    let err_tn_ui = daemon
+        .dispatch(
+            &tailnet,
+            Request::Ui(thurm_proto::UiCommand::BrowserClose { id: "b1".into() }),
+        )
+        .unwrap_err();
+    assert!(err_tn_ui.contains("tailnet"), "{err_tn_ui}");
+    let err_tn_ext = daemon
+        .ext_call(
+            &tailnet,
+            thurm_proto::ext::method::BROWSER_LIST,
+            serde_json::json!({}),
+        )
+        .unwrap_err();
+    assert!(err_tn_ext.contains("tailnet"), "{err_tn_ext}");
+
+    // SetLayout / SetLayoutIfMatch reject non-http/https browser URLs; sanitize_layout_raw strips them.
+    let bad_layout = serde_json::json!({
+        "windows": [{
+            "tabs": [{
+                "root": { "type": "browser", "id": "b1", "url": "javascript:alert(1)" },
+                "focused": 0,
+                "focused_browser": "b1"
+            }]
+        }]
+    })
+    .to_string();
+    assert!(
+        daemon
+            .dispatch(&caller, Request::SetLayout { json: bad_layout.clone() })
+            .is_err()
+    );
+    assert!(
+        daemon
+            .dispatch(
+                &caller,
+                Request::SetLayoutIfMatch {
+                    json: bad_layout.clone(),
+                    expected_rev: 0,
+                },
+            )
+            .is_err()
+    );
+    let sanitized = daemon.sanitize_layout_raw(&bad_layout, &[]).unwrap();
+    let sanitized_layout: Layout = serde_json::from_str(&sanitized).unwrap();
+    assert!(sanitized_layout.windows.is_empty());
+    assert!(!sanitized.contains("javascript:"));
+
+    // Valid BrowserOpen UiCommand routes ONLY to CAP_BROWSER desktop (not old_desktop).
+    daemon
+        .dispatch(
+            &caller,
+            Request::Ui(thurm_proto::UiCommand::BrowserOpen {
+                id: "b1".into(),
+                url: "HTTPS://localhost:5173/app".into(),
+                target: None,
+                split: None,
+                float: false,
+                place: None,
+                minimized: false,
+                background: false,
+                host: None,
+                pane: None,
+            }),
+        )
+        .unwrap();
+    assert!(rx_old.try_recv().is_err());
+    let msg = rx_desktop.recv_timeout(Duration::from_secs(2)).unwrap();
+    assert!(matches!(
+        msg,
+        ServerMessage::Event(Event::Ui(thurm_proto::UiCommand::BrowserOpen { ref id, ref url, .. }))
+            if id == "b1" && url == "https://localhost:5173/app"
+    ));
+
+    // Full ext browser.wait round-trip to CAP_BROWSER desktop.
+    let d1 = daemon.clone();
+    let c1 = caller.clone();
+    let t = std::thread::spawn(move || {
+        d1.ext_call(
+            &c1,
+            thurm_proto::ext::method::BROWSER_WAIT,
+            serde_json::json!({
+                "id": "b1",
+                "selector": "#ready",
+                "visible": true,
+                "timeout_ms": 5000
+            }),
+        )
+    });
+    let req_msg = rx_desktop.recv_timeout(Duration::from_secs(2)).unwrap();
+    let ServerMessage::Event(Event::Ext { name, payload }) = req_msg else {
+        panic!("expected Ext event, got {req_msg:?}");
+    };
+    assert_eq!(name, thurm_proto::ext::notice::UI_REQUEST);
+    let req_v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(req_v["kind"], "browser_wait");
+    assert_eq!(req_v["params"]["id"], "b1");
+    assert_eq!(req_v["params"]["selector"], "#ready");
+    daemon
+        .ext_call(
+            &desktop,
+            thurm_proto::ext::method::UI_REPLY,
+            serde_json::json!({
+                "id": req_v["id"],
+                "result": { "satisfied": true, "url": "http://localhost:5173/app", "title": "App" }
+            }),
+        )
+        .unwrap();
+    let res = t.join().unwrap().unwrap();
+    assert_eq!(res["satisfied"], true);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn browser_ext_routes_to_remote_desktop_excludes_mobile_and_bounds_inputs() {
+    let dir = test_dir("browser-ext-routing");
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("s.sock"),
+        dir.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let (mobile, _rx_m) = daemon.add_client();
+    mobile.mobile.store(true, Ordering::Relaxed);
+    mobile.mobile_ext_ui.store(true, Ordering::Relaxed);
+    mobile.browser.store(true, Ordering::Relaxed); // Even if somehow flipped, mobile must never be picked.
+
+    let (local_desktop, _rx_l) = daemon.add_client();
+    local_desktop.ui.store(true, Ordering::Relaxed);
+    local_desktop.ext.store(true, Ordering::Relaxed);
+    local_desktop.ext_ui.store(true, Ordering::Relaxed);
+    local_desktop.browser.store(true, Ordering::Relaxed);
+
+    let (remote_desktop, rx_r) = daemon.add_client();
+    remote_desktop.ui.store(true, Ordering::Relaxed);
+    remote_desktop.passive_ui.store(true, Ordering::Relaxed);
+    remote_desktop.ext.store(true, Ordering::Relaxed);
+    remote_desktop.remote_ext_ui.store(true, Ordering::Relaxed);
+    remote_desktop.browser.store(true, Ordering::Relaxed);
+
+    daemon.focus.lock().shown_by(local_desktop.id, 42);
+    daemon.focus.lock().shown_by(remote_desktop.id, 42);
+
+    let (caller, _rx_c) = daemon.add_client();
+    caller.ext.store(true, Ordering::Relaxed);
+
+    assert_eq!(
+        daemon.browser_ui_client(&caller, None, Some(42)).unwrap().id,
+        remote_desktop.id
+    );
+
+    // Input bounds checks.
+    assert!(
+        daemon
+            .ext_call(
+                &caller,
+                thurm_proto::ext::method::BROWSER_EVAL,
+                serde_json::json!({ "script": "" }),
+            )
+            .is_err()
+    );
+    assert!(
+        daemon
+            .ext_call(
+                &caller,
+                thurm_proto::ext::method::BROWSER_EVAL,
+                serde_json::json!({ "script": "a".repeat(65_537) }),
+            )
+            .is_err()
+    );
+    assert!(
+        daemon
+            .ext_call(
+                &caller,
+                thurm_proto::ext::method::BROWSER_CLICK,
+                serde_json::json!({ "selector": "div\nspan" }),
+            )
+            .is_err()
+    );
+    assert!(
+        daemon
+            .ext_call(
+                &caller,
+                thurm_proto::ext::method::BROWSER_WAIT,
+                serde_json::json!({ "id": "b1" }),
+            )
+            .is_err()
+    );
+    assert!(
+        daemon
+            .ext_call(
+                &caller,
+                thurm_proto::ext::method::BROWSER_CONSOLE,
+                serde_json::json!({ "level": "bogus" }),
+            )
+            .is_err()
+    );
+
+    // Limit clamping and timeout clamping verified on delivered UiRequest.
+    let d1 = daemon.clone();
+    let c1 = caller.clone();
+    let t = std::thread::spawn(move || {
+        d1.ext_call(
+            &c1,
+            thurm_proto::ext::method::BROWSER_CONSOLE,
+            serde_json::json!({ "pane": 42, "limit": 9999 }),
+        )
+    });
+    let ServerMessage::Event(Event::Ext { payload, .. }) =
+        rx_r.recv_timeout(Duration::from_secs(2)).unwrap()
+    else {
+        panic!("expected Ext");
+    };
+    let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(v["kind"], "browser_console");
+    assert_eq!(v["params"]["limit"], 500);
+    daemon
+        .ext_call(
+            &remote_desktop,
+            thurm_proto::ext::method::UI_REPLY,
+            serde_json::json!({ "id": v["id"], "result": { "entries": [] } }),
+        )
+        .unwrap();
+    assert_eq!(t.join().unwrap().unwrap(), serde_json::json!({ "entries": [] }));
+
+    // If only mobile client exists, browser_ui_client fails closed.
+    local_desktop.gone.store(true, Ordering::Relaxed);
+    remote_desktop.gone.store(true, Ordering::Relaxed);
+    assert!(daemon.browser_ui_client(&caller, None, None).is_none());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

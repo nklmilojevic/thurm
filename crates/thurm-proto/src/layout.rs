@@ -90,6 +90,38 @@ pub struct TabLayout {
     pub muted: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub unread: bool,
+    /// Browser surfaces floating above `root`, back to front.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub floating_browsers: Vec<FloatingBrowser>,
+    /// When set, names the focused browser surface in this tab (takes precedence over `focused`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_browser: Option<String>,
+    /// Browser surface of `root` shown zoomed within the tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zoomed_browser: Option<String>,
+}
+
+/// A browser preview surface lifted out of a tab's splits, shown as a card above them.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct FloatingBrowser {
+    pub id: String,
+    pub url: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Logical `[[remote]]` host for automatic `localhost` tunneling (`None` = local Mac).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
+    /// Paired terminal/agent pane id for "Pick Element -> Send to Agent".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pane: Option<PaneId>,
+    /// `[x, y, width, height]` as fractions of the tab's area, from its top left corner.
+    pub frame: [f64; 4],
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub zoomed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub minimized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chip: Option<[f64; 2]>,
 }
 
 /// A pane lifted out of a tab's splits, shown as a card above them.
@@ -128,6 +160,14 @@ impl TabLayout {
                 .map(|f| f.id),
         );
     }
+
+    /// All browser surface IDs in this tab (tiled then floating).
+    pub fn browser_ids(&self) -> Vec<&str> {
+        let mut out = Vec::new();
+        self.root.browsers(&mut out);
+        out.extend(self.floating_browsers.iter().map(|b| b.id.as_str()));
+        out
+    }
 }
 
 /// A tab the agent wall took agents from: its place among the window's tabs and how it looked.
@@ -149,6 +189,18 @@ pub enum LayoutNode {
         /// The `[[remote]]` host whose daemon runs the pane; `None` for this daemon's.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         host: Option<String>,
+    },
+    Browser {
+        id: String,
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// Logical `[[remote]]` host for automatic `localhost` tunneling (`None` = local Mac).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        host: Option<String>,
+        /// Paired terminal/agent pane id for "Pick Element -> Send to Agent".
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pane: Option<PaneId>,
     },
     Split {
         dir: SplitDir,
@@ -179,7 +231,7 @@ impl LayoutNode {
     pub fn panes(&self, out: &mut Vec<PaneId>) {
         match self {
             LayoutNode::Pane { id, host: None } => out.push(*id),
-            LayoutNode::Pane { .. } => {}
+            LayoutNode::Pane { .. } | LayoutNode::Browser { .. } => {}
             LayoutNode::Split { first, second, .. } => {
                 first.panes(out);
                 second.panes(out);
@@ -187,10 +239,11 @@ impl LayoutNode {
         }
     }
 
-    /// Every leaf as (host, id).
+    /// Every pane leaf as (host, id).
     pub fn leaves<'a>(&'a self, out: &mut Vec<(Option<&'a str>, PaneId)>) {
         match self {
             LayoutNode::Pane { id, host } => out.push((host.as_deref(), *id)),
+            LayoutNode::Browser { .. } => {}
             LayoutNode::Split { first, second, .. } => {
                 first.leaves(out);
                 second.leaves(out);
@@ -198,18 +251,84 @@ impl LayoutNode {
         }
     }
 
+    /// Every browser surface ID in this subtree.
+    pub fn browsers<'a>(&'a self, out: &mut Vec<&'a str>) {
+        match self {
+            LayoutNode::Browser { id, .. } => out.push(id.as_str()),
+            LayoutNode::Pane { .. } => {}
+            LayoutNode::Split { first, second, .. } => {
+                first.browsers(out);
+                second.browsers(out);
+            }
+        }
+    }
+
+    /// Whether `id` appears as a tiled browser surface in this subtree.
+    pub fn contains_browser(&self, target: &str) -> bool {
+        match self {
+            LayoutNode::Browser { id, .. } => id == target,
+            LayoutNode::Pane { .. } => false,
+            LayoutNode::Split { first, second, .. } => {
+                first.contains_browser(target) || second.contains_browser(target)
+            }
+        }
+    }
+
     /// Replace this daemon's pane ids according to `map`, dropping panes that map to `None`;
-    /// remote leaves stay. Returns `None` if the whole subtree disappears.
+    /// remote leaves and browser surfaces stay. Returns `None` if the whole subtree disappears.
     pub fn remap(self, map: &dyn Fn(PaneId) -> Option<PaneId>) -> Option<LayoutNode> {
         match self {
             LayoutNode::Pane { id, host: None } => map(id).map(LayoutNode::local),
             remote @ LayoutNode::Pane { .. } => Some(remote),
+            browser @ LayoutNode::Browser { .. } => Some(browser),
             LayoutNode::Split {
                 dir,
                 ratio,
                 first,
                 second,
             } => match (first.remap(map), second.remap(map)) {
+                (Some(a), Some(b)) => Some(LayoutNode::Split {
+                    dir,
+                    ratio,
+                    first: Box::new(a),
+                    second: Box::new(b),
+                }),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            },
+        }
+    }
+
+    fn retain_valid_browsers(self) -> Option<LayoutNode> {
+        match self {
+            pane @ LayoutNode::Pane { .. } => Some(pane),
+            LayoutNode::Browser {
+                id,
+                url,
+                title,
+                host,
+                pane,
+            } => {
+                crate::validate_browser_id(&id).ok()?;
+                let normalized_url = crate::validate_browser_url(&url).ok()?;
+                Some(LayoutNode::Browser {
+                    id,
+                    url: normalized_url,
+                    title,
+                    host,
+                    pane,
+                })
+            }
+            LayoutNode::Split {
+                dir,
+                ratio,
+                first,
+                second,
+            } => match (
+                first.retain_valid_browsers(),
+                second.retain_valid_browsers(),
+            ) {
                 (Some(a), Some(b)) => Some(LayoutNode::Split {
                     dir,
                     ratio,
@@ -271,6 +390,159 @@ impl Layout {
             .retain(|ws| !ws.tabs.is_empty() || shown.contains(&ws.id));
         self.quick = retain_tabs(self.quick.take().into_iter().collect(), keep).pop();
     }
+
+    /// Validates every browser surface in the layout (rejecting invalid IDs, frames, or
+    /// non-`http`/`https` URLs).
+    pub fn validate_browsers(&self) -> Result<(), String> {
+        fn check_node(node: &LayoutNode) -> Result<(), String> {
+            match node {
+                LayoutNode::Pane { .. } => Ok(()),
+                LayoutNode::Browser { id, url, .. } => {
+                    crate::validate_browser_id(id)?;
+                    crate::validate_browser_url(url)?;
+                    Ok(())
+                }
+                LayoutNode::Split { first, second, .. } => {
+                    check_node(first)?;
+                    check_node(second)
+                }
+            }
+        }
+        fn check_tab(tab: &TabLayout) -> Result<(), String> {
+            check_node(&tab.root)?;
+            for b in &tab.floating_browsers {
+                crate::validate_browser_id(&b.id)?;
+                crate::validate_browser_url(&b.url)?;
+                let [_, _, w, h] = b.frame;
+                if !b.frame.iter().all(|v| v.is_finite())
+                    || w <= 0.0
+                    || h <= 0.0
+                    || b.chip.is_some_and(|c| !c.iter().all(|v| v.is_finite()))
+                {
+                    return Err("floating browsers need a finite, non-empty frame".into());
+                }
+            }
+            if let Some(origins) = &tab.wall {
+                for o in origins {
+                    check_tab(&o.tab)?;
+                }
+            }
+            Ok(())
+        }
+        for w in &self.windows {
+            for t in &w.tabs {
+                check_tab(t)?;
+            }
+        }
+        for ws in &self.workspaces {
+            for t in &ws.tabs {
+                check_tab(t)?;
+            }
+        }
+        if let Some(q) = &self.quick {
+            check_tab(q)?;
+        }
+        Ok(())
+    }
+
+    /// Removes any browser surface with an invalid ID, invalid frame, or invalid/non-`http`/`https`
+    /// URL (and drops tabs that become empty).
+    pub fn sanitize_browsers(&mut self) {
+        for w in &mut self.windows {
+            w.tabs = sanitize_browser_tabs(std::mem::take(&mut w.tabs));
+            if w.selected_tab >= w.tabs.len() {
+                w.selected_tab = w.tabs.len().saturating_sub(1);
+            }
+        }
+        self.windows.retain(|w| !w.tabs.is_empty());
+        for ws in &mut self.workspaces {
+            ws.tabs = sanitize_browser_tabs(std::mem::take(&mut ws.tabs));
+            if ws.selected_tab >= ws.tabs.len() {
+                ws.selected_tab = ws.tabs.len().saturating_sub(1);
+            }
+        }
+        let shown: Vec<u64> = self.windows.iter().map(|w| w.workspace).collect();
+        self.workspaces
+            .retain(|ws| !ws.tabs.is_empty() || shown.contains(&ws.id));
+        self.quick = sanitize_browser_tabs(self.quick.take().into_iter().collect()).pop();
+    }
+}
+
+fn valid_floating_browser(b: &mut FloatingBrowser) -> bool {
+    if crate::validate_browser_id(&b.id).is_err() {
+        return false;
+    }
+    let Ok(normalized) = crate::validate_browser_url(&b.url) else {
+        return false;
+    };
+    b.url = normalized;
+    let [_, _, w, h] = b.frame;
+    b.frame.iter().all(|v| v.is_finite())
+        && w > 0.0
+        && h > 0.0
+        && b.chip.is_none_or(|c| c.iter().all(|v| v.is_finite()))
+}
+
+fn sanitize_browser_tabs(tabs: Vec<TabLayout>) -> Vec<TabLayout> {
+    tabs.into_iter()
+        .filter_map(|mut t| {
+            t.floating_browsers.retain_mut(valid_floating_browser);
+            let root = match t.root.retain_valid_browsers() {
+                Some(root) => root,
+                None => {
+                    if let Some(f) = t.floating.pop() {
+                        LayoutNode::Pane {
+                            id: f.id,
+                            host: f.host,
+                        }
+                    } else {
+                        let b = t.floating_browsers.pop()?;
+                        LayoutNode::Browser {
+                            id: b.id,
+                            url: b.url,
+                            title: b.title,
+                            host: b.host,
+                            pane: b.pane,
+                        }
+                    }
+                }
+            };
+            let mut leaves = Vec::new();
+            root.leaves(&mut leaves);
+            let tiled: Vec<PaneId> = leaves.iter().map(|(_, id)| *id).collect();
+            if !tiled.contains(&t.focused) && !t.floating.iter().any(|f| f.id == t.focused) {
+                t.focused = tiled.first().copied().unwrap_or(0);
+            }
+            if t.zoomed.is_some_and(|z| !tiled.contains(&z)) {
+                t.zoomed = None;
+            }
+            let mut tiled_browsers = Vec::new();
+            root.browsers(&mut tiled_browsers);
+            if let Some(fb) = t.focused_browser.as_deref()
+                && !tiled_browsers.contains(&fb)
+                && !t.floating_browsers.iter().any(|b| b.id == fb)
+            {
+                t.focused_browser = None;
+            }
+            if let Some(zb) = t.zoomed_browser.as_deref()
+                && !tiled_browsers.contains(&zb)
+            {
+                t.zoomed_browser = None;
+            }
+            t.root = root;
+            t.floating_hidden &= !(t.floating.is_empty() && t.floating_browsers.is_empty());
+            t.wall = t.wall.take().map(|origins| {
+                origins
+                    .into_iter()
+                    .filter_map(|o| {
+                        let tab = sanitize_browser_tabs(vec![o.tab]).pop()?;
+                        Some(WallOrigin { tab, ..o })
+                    })
+                    .collect()
+            });
+            Some(t)
+        })
+        .collect()
 }
 
 fn retain_tabs(tabs: Vec<TabLayout>, keep: &dyn Fn(PaneId) -> bool) -> Vec<TabLayout> {
@@ -279,12 +551,23 @@ fn retain_tabs(tabs: Vec<TabLayout>, keep: &dyn Fn(PaneId) -> bool) -> Vec<TabLa
             t.floating.retain(|f| f.host.is_some() || keep(f.id));
             let root = match t.root.remap(&|id| keep(id).then_some(id)) {
                 Some(root) => root,
-                // The splits are gone: the frontmost floating pane takes their place.
+                // The splits are gone: the frontmost floating pane (or floating browser) takes
+                // their place.
                 None => {
-                    let f = t.floating.pop()?;
-                    LayoutNode::Pane {
-                        id: f.id,
-                        host: f.host,
+                    if let Some(f) = t.floating.pop() {
+                        LayoutNode::Pane {
+                            id: f.id,
+                            host: f.host,
+                        }
+                    } else {
+                        let b = t.floating_browsers.pop()?;
+                        LayoutNode::Browser {
+                            id: b.id,
+                            url: b.url,
+                            title: b.title,
+                            host: b.host,
+                            pane: b.pane,
+                        }
                     }
                 }
             };
@@ -292,13 +575,26 @@ fn retain_tabs(tabs: Vec<TabLayout>, keep: &dyn Fn(PaneId) -> bool) -> Vec<TabLa
             root.leaves(&mut leaves);
             let tiled: Vec<PaneId> = leaves.iter().map(|(_, id)| *id).collect();
             if !tiled.contains(&t.focused) && !t.floating.iter().any(|f| f.id == t.focused) {
-                t.focused = tiled[0];
+                t.focused = tiled.first().copied().unwrap_or(0);
             }
             if t.zoomed.is_some_and(|z| !tiled.contains(&z)) {
                 t.zoomed = None;
             }
+            let mut tiled_browsers = Vec::new();
+            root.browsers(&mut tiled_browsers);
+            if let Some(fb) = t.focused_browser.as_deref()
+                && !tiled_browsers.contains(&fb)
+                && !t.floating_browsers.iter().any(|b| b.id == fb)
+            {
+                t.focused_browser = None;
+            }
+            if let Some(zb) = t.zoomed_browser.as_deref()
+                && !tiled_browsers.contains(&zb)
+            {
+                t.zoomed_browser = None;
+            }
             t.root = root;
-            t.floating_hidden &= !t.floating.is_empty();
+            t.floating_hidden &= !(t.floating.is_empty() && t.floating_browsers.is_empty());
             t.wall = t.wall.take().map(|origins| {
                 origins
                     .into_iter()
@@ -339,6 +635,9 @@ mod tests {
                         pinned: false,
                         muted: false,
                         unread: false,
+                        floating_browsers: Vec::new(),
+                        focused_browser: None,
+                        zoomed_browser: None,
                     },
                     TabLayout {
                         title: Some("logs".into()),
@@ -352,6 +651,9 @@ mod tests {
                         pinned: false,
                         muted: false,
                         unread: false,
+                        floating_browsers: Vec::new(),
+                        focused_browser: None,
+                        zoomed_browser: None,
                     },
                 ],
                 selected_tab: 1,
@@ -380,6 +682,9 @@ mod tests {
                         pinned: false,
                         muted: false,
                         unread: false,
+                        floating_browsers: Vec::new(),
+                        focused_browser: None,
+                        zoomed_browser: None,
                     }],
                     selected_tab: 0,
                     host: None,
@@ -397,6 +702,9 @@ mod tests {
                 pinned: false,
                 muted: false,
                 unread: false,
+                floating_browsers: Vec::new(),
+                focused_browser: None,
+                zoomed_browser: None,
             }),
         }
     }
@@ -474,6 +782,9 @@ mod tests {
             pinned: false,
             muted: false,
             unread: false,
+            floating_browsers: Vec::new(),
+            focused_browser: None,
+            zoomed_browser: None,
         });
         l.workspaces[0].host = Some("devbox".into());
         let json = serde_json::to_string(&l).unwrap();
@@ -510,6 +821,9 @@ mod tests {
             pinned: false,
             muted: false,
             unread: false,
+            floating_browsers: Vec::new(),
+            focused_browser: None,
+            zoomed_browser: None,
         };
         let split = |a, b| LayoutNode::Split {
             dir: SplitDir::Down,
@@ -732,5 +1046,139 @@ mod tests {
                 .unwrap()
                 .contains(r#""cells":[40,10]"#)
         );
+    }
+
+    #[test]
+    fn browser_surfaces_roundtrip_and_survive_pane_pruning() {
+        let mut l = sample();
+        l.windows[0].tabs.push(TabLayout {
+            title: Some("Preview".into()),
+            root: LayoutNode::Split {
+                dir: SplitDir::Right,
+                ratio: 0.5,
+                first: Box::new(LayoutNode::local(9)),
+                second: Box::new(LayoutNode::Browser {
+                    id: "b-1".into(),
+                    url: "http://localhost:5173/app".into(),
+                    title: Some("Dev".into()),
+                    host: Some("devbox".into()),
+                    pane: Some(9),
+                }),
+            },
+            focused: 9,
+            zoomed: None,
+            handoff: None,
+            wall: None,
+            floating: Vec::new(),
+            floating_hidden: false,
+            pinned: false,
+            muted: false,
+            unread: false,
+            floating_browsers: vec![FloatingBrowser {
+                id: "fb-1".into(),
+                url: "https://example.com".into(),
+                title: None,
+                host: None,
+                pane: None,
+                frame: [0.1, 0.1, 0.5, 0.5],
+                zoomed: false,
+                minimized: true,
+                chip: Some([0.2, 0.8]),
+            }],
+            focused_browser: Some("b-1".into()),
+            zoomed_browser: Some("b-1".into()),
+        });
+
+        let json = serde_json::to_string(&l).unwrap();
+        assert!(json.contains(r#""type":"browser""#));
+        assert!(json.contains(r#""floating_browsers""#));
+        assert_eq!(serde_json::from_str::<Layout>(&json).unwrap(), l);
+
+        // Legacy JSON without browser fields still decodes cleanly.
+        let legacy: TabLayout =
+            serde_json::from_str(r#"{"root":{"type":"pane","id":1},"focused":1}"#).unwrap();
+        assert!(legacy.floating_browsers.is_empty());
+        assert_eq!(legacy.focused_browser, None);
+        assert_eq!(legacy.zoomed_browser, None);
+
+        // Pruning pane 9 leaves a browser-only tab without panicking on tiled[0].
+        l.retain_panes(&|id| id != 9);
+        let tab = l
+            .windows
+            .iter()
+            .flat_map(|w| &w.tabs)
+            .find(|t| t.title.as_deref() == Some("Preview"))
+            .unwrap();
+        assert_eq!(tab.focused, 0);
+        assert_eq!(tab.focused_browser.as_deref(), Some("b-1"));
+        assert_eq!(tab.zoomed_browser.as_deref(), Some("b-1"));
+        assert_eq!(tab.browser_ids(), vec!["b-1", "fb-1"]);
+    }
+
+    #[test]
+    fn floating_browser_promotes_when_tiled_panes_vanish_and_sanitize_drops_bad_urls() {
+        let mut l = Layout {
+            windows: vec![WindowLayout {
+                tabs: vec![TabLayout {
+                    title: None,
+                    root: LayoutNode::local(1),
+                    focused: 1,
+                    zoomed: None,
+                    handoff: None,
+                    wall: None,
+                    floating: Vec::new(),
+                    floating_hidden: true,
+                    pinned: false,
+                    muted: false,
+                    unread: false,
+                    floating_browsers: vec![FloatingBrowser {
+                        id: "fb-keep".into(),
+                        url: "HTTPS://EXAMPLE.COM/path".into(),
+                        title: Some("App".into()),
+                        host: None,
+                        pane: None,
+                        frame: [0.1, 0.1, 0.5, 0.5],
+                        zoomed: false,
+                        minimized: false,
+                        chip: None,
+                    }],
+                    focused_browser: Some("fb-keep".into()),
+                    zoomed_browser: None,
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        l.retain_panes(&|_| false);
+        assert_eq!(l.windows.len(), 1);
+        let tab = &l.windows[0].tabs[0];
+        assert!(matches!(
+            &tab.root,
+            LayoutNode::Browser { id, url, .. } if id == "fb-keep" && url == "HTTPS://EXAMPLE.COM/path"
+        ));
+        assert!(tab.floating_browsers.is_empty());
+        assert!(!tab.floating_hidden);
+        assert_eq!(tab.focused_browser.as_deref(), Some("fb-keep"));
+
+        // Sanitization normalizes valid URLs and drops malicious/invalid browser nodes.
+        l.windows[0].tabs[0].floating_browsers.push(FloatingBrowser {
+            id: "fb-bad".into(),
+            url: "javascript:alert(1)".into(),
+            title: None,
+            host: None,
+            pane: None,
+            frame: [0.1, 0.1, 0.5, 0.5],
+            zoomed: false,
+            minimized: false,
+            chip: None,
+        });
+        assert!(l.validate_browsers().is_err());
+        l.sanitize_browsers();
+        assert!(l.validate_browsers().is_ok());
+        assert_eq!(l.windows[0].tabs[0].floating_browsers.len(), 0);
+        assert!(matches!(
+            &l.windows[0].tabs[0].root,
+            LayoutNode::Browser { url, .. } if url == "https://EXAMPLE.COM/path"
+        ));
     }
 }

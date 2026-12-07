@@ -12,10 +12,11 @@ final class TabContentView: NSView {
     }
 
     var root: SplitNode {
-        didSet { panesChanged(from: oldValue.panes + floating.map(\.pane)) }
+        didSet { surfacesChanged(from: oldValue.surfaces + floating.map(\.surfaceKey)) }
     }
     private(set) var views: [PaneKey: TerminalView] = [:]
-    private var headers: [PaneKey: PaneHeader] = [:]
+    private(set) var browserControllers: [String: BrowserPaneController] = [:]
+    private var headers: [SurfaceKey: PaneHeader] = [:]
     private(set) var chatPanes: Set<PaneKey> = []
     private(set) var explicitTerminalPanes: Set<PaneKey> = []
     private var chatControllers: [PaneKey: AgentChatPaneController] = [:]
@@ -24,33 +25,53 @@ final class TabContentView: NSView {
     /// `window.active_pane_border` without pane headers: the ring around the focused pane (the
     /// cards draw their own).
     private let focusRing = FocusRing()
-    private(set) var focusedPane: PaneKey
+    private(set) var focusedSurface: SurfaceKey
+    var focusedPane: PaneKey {
+        if case .pane(let key) = focusedSurface { return key }
+        if let tiled = root.panes.first { return tiled }
+        if let floatingPane = floating.compactMap(\.target.paneKey).first { return floatingPane }
+        if let bid = focusedSurface.browserID, let paired = BrowserManager.shared.specs[bid]?.pairedPaneKey {
+            return paired
+        }
+        return .local(0)
+    }
     /// How many times the focus went to another pane.
     private(set) var focusMoves = 0
-    var zoomedPane: PaneKey?
-    /// Panes floating above the splits, back to front (see FloatingPanes.swift).
+    var zoomedSurface: SurfaceKey?
+    var zoomedPane: PaneKey? {
+        get { zoomedSurface?.paneKey }
+        set { zoomedSurface = newValue.map { .pane($0) } }
+    }
+    /// Panes and browser surfaces floating above the splits, back to front (see FloatingPanes.swift).
     var floating: [FloatingCard] = [] {
-        didSet { panesChanged(from: root.panes + oldValue.map(\.pane)) }
+        didSet { surfacesChanged(from: root.surfaces + oldValue.map(\.surfaceKey)) }
     }
     /// The cards are hidden (their programs keep running) until shown again.
     var floatingHidden = false
     /// The cards on screen: none while hidden, and never the minimized ones.
     var shownCards: [FloatingCard] { floatingHidden ? [] : floating.filter { !$0.minimized } }
     let minimizedBar = MinimizedCardsBar()
-    /// The chips of minimized cards dragged out of the row, by pane.
-    var placedChips: [PaneKey: MinimizedCardChip] = [:]
-    /// Each card's fill and outline, by pane.
-    private var cardParts: [PaneKey: (back: FloatingCardBack, rim: FloatingCardRim)] = [:]
-    /// The pane of the splits focused last: where they split while a card has the focus.
-    private var lastTiledFocus: PaneKey?
-    /// Where docked panes floated, for when they float again.
-    var floatedFrames: [PaneKey: CGRect] = [:]
-    /// Closing panes that were cards: they shrink in place instead of into a split edge.
-    private var leavingCards: Set<PaneKey> = []
+    /// The chips of minimized cards dragged out of the row, by surface.
+    var placedSurfaceChips: [SurfaceKey: MinimizedCardChip] = [:]
+    var placedChips: [PaneKey: MinimizedCardChip] {
+        var out: [PaneKey: MinimizedCardChip] = [:]
+        for (k, v) in placedSurfaceChips {
+            if case .pane(let pk) = k { out[pk] = v }
+        }
+        return out
+    }
+    /// Each card's fill and outline, by surface.
+    private var cardParts: [SurfaceKey: (back: FloatingCardBack, rim: FloatingCardRim)] = [:]
+    /// The surface of the splits focused last: where they split while a card has the focus.
+    private var lastTiledSurfaceFocus: SurfaceKey?
+    /// Where docked surfaces floated, for when they float again.
+    var floatedFrames: [SurfaceKey: CGRect] = [:]
+    /// Closing surfaces that were cards: they shrink in place instead of into a split edge.
+    private var leavingCards: Set<SurfaceKey> = []
     let dockIndicator = DockIndicator()
     /// A card whose edges a drag is moving: the edges, and its rectangle and the pointer at the
     /// start.
-    var resizing: (pane: PaneKey, edges: FloatingEdges, start: CGRect, from: NSPoint)?
+    var resizing: (surface: SurfaceKey, edges: FloatingEdges, start: CGRect, from: NSPoint)?
 
     private(set) var findBar: FindBar?
     private var noticeBadges: [NoticeBadge] = []
@@ -58,27 +79,28 @@ final class TabContentView: NSView {
     private var pinnedOutputViews: [UUID: PinnedOutputCardView] = [:]
     var dragging: SplitDivider?
     var isInteractivelyResizing: Bool { dragging != nil || resizing != nil }
-    /// Pane rectangles where a layout move (zoom, a pane opening or closing) started;
+    /// Surface rectangles where a layout move (zoom, a surface opening or closing) started;
     /// `layoutProgress` eases them to the layout.
-    private var motionFrom: [PaneKey: CGRect] = [:]
+    private var motionFrom: [SurfaceKey: CGRect] = [:]
     private var layoutProgress = Tween(1)
     /// The time `layoutPanes` lays out for while a move is recorded (see `playMove`).
     private var layoutClock: CFTimeInterval?
     /// Layers playing the move's frames, and which move that is.
     private var movingLayers: [CALayer] = []
     private var moveGeneration = 0
-    /// Panes opening in the current move, from the split edge they grow out of.
-    private var entering: [PaneKey: CGRect] = [:]
-    /// Panes closing in the current move: their views (detached, showing their last frame) and
+    /// Surfaces opening in the current move, from the split edge they grow out of.
+    private var entering: [SurfaceKey: CGRect] = [:]
+    /// Surfaces closing in the current move: their views (detached, showing their last frame) and
     /// headers, and the split edge they shrink into. They go once the move settles.
-    private var leaving: [PaneKey: (view: TerminalView, header: PaneHeader?, to: CGRect)] = [:]
+    private var leaving: [SurfaceKey: (view: NSView, header: PaneHeader?, to: CGRect)] = [:]
     /// Path of the divider under the pointer or being dragged, and how far its highlight has
     /// eased in.
     /// Highlighted divider & hover header reveal state.
     private var highlightedPath: [Bool]?
     private var dividerEmphasis = Tween(0)
     private let dividerMotion = MotionDriver()
-    private(set) var hoveredHeaderPane: PaneKey?
+    private(set) var hoveredHeaderSurface: SurfaceKey?
+    var hoveredHeaderPane: PaneKey? { hoveredHeaderSurface?.paneKey }
     var lastHoverPointerPoint: NSPoint?
 
     static let gap: CGFloat = 1
@@ -94,11 +116,11 @@ final class TabContentView: NSView {
         return cfg.paneHeaders == .always && controller?.tabSplit != nil
     }
 
-    /// Persistent pane headers show while more than one pane is on screen (`window.pane_headers == "always"`),
+    /// Persistent pane headers show while more than one surface is on screen (`window.pane_headers == "always"`),
     /// and always in `fullHeight` mode or under the horizontal tab strip.
     var showsHeaders: Bool {
         SessionManager.shared.config.paneHeaders == .always
-            && ((zoomedPane == nil && root.panes.count > 1) || fullHeight
+            && ((zoomedSurface == nil && root.surfaces.count > 1) || fullHeight
                 || (window as? TerminalWindow)?.tabStrip != nil)
     }
 
@@ -128,29 +150,35 @@ final class TabContentView: NSView {
         return layoutProgress.isFinished(at: now) ? now : layoutProgress.end
     }
 
-    var visibleFrames: [(PaneKey, CGRect)] { frames(at: layoutTime) }
+    var visibleSurfaceFrames: [(SurfaceKey, CGRect)] { frames(at: layoutTime) }
+    var visibleFrames: [(PaneKey, CGRect)] {
+        visibleSurfaceFrames.compactMap { id, rect in
+            guard case .pane(let pk) = id else { return nil }
+            return (pk, rect)
+        }
+    }
 
-    /// Each visible pane's rectangle at `now`: its card with headers, else its whole view. During
-    /// a layout move, the rectangles on the way from where the panes were.
-    private func frames(at now: CFTimeInterval) -> [(PaneKey, CGRect)] {
+    /// Each visible surface's rectangle at `now`: its card with headers, else its whole view. During
+    /// a layout move, the rectangles on the way from where the surfaces were.
+    private func frames(at now: CFTimeInterval) -> [(SurfaceKey, CGRect)] {
         let targets = targetFrames
         guard !layoutProgress.isFinished(at: now) else { return targets }
         let t = CGFloat(layoutProgress.value(at: now))
         let moving = targets.map { id, rect in
             (id, SplitLayoutGeometry.blend(motionFrom[id] ?? entering[id] ?? motionFrom.values.first ?? rect, rect, t))
         }
-        // Panes hidden by a zoom hold their old rectangles until it settles; closing ones
+        // Surfaces hidden by a zoom hold their old rectangles until it settles; closing ones
         // shrink into their split edge.
         let held = motionFrom.filter { id, _ in leaving[id] == nil && !targets.contains { $0.0 == id } }
-        let closing = leaving.compactMap { id, pane in
-            motionFrom[id].map { (id, SplitLayoutGeometry.blend($0, pane.to, t)) }
+        let closing = leaving.compactMap { id, item in
+            motionFrom[id].map { (id, SplitLayoutGeometry.blend($0, item.to, t)) }
         }
         return moving + held.map { ($0.key, $0.value) } + closing
     }
 
-    /// How much of a pane's content shows during a layout move: opening panes fade in, closing
+    /// How much of a surface's content shows during a layout move: opening surfaces fade in, closing
     /// ones fade out (see `Motion.crossFade`).
-    private func contentOpacity(_ id: PaneKey, at now: CFTimeInterval) -> CGFloat {
+    private func contentOpacity(_ id: SurfaceKey, at now: CFTimeInterval) -> CGFloat {
         guard !layoutProgress.isFinished(at: now) else { return 1 }
         let t = layoutProgress.value(at: now)
         if entering[id] != nil { return CGFloat(Motion.crossFade(t, appearing: true)) }
@@ -158,10 +186,10 @@ final class TabContentView: NSView {
         return 1
     }
 
-    var targetFrames: [(PaneKey, CGRect)] {
-        let tiled = zoomedPane.map { [($0, showsHeaders ? splitArea : paneArea)] }
-            ?? root.frames(in: splitArea, gap: splitGap)
-        return tiled + shownCards.map { ($0.pane, cardRect($0)) }
+    var targetFrames: [(SurfaceKey, CGRect)] {
+        let tiled = zoomedSurface.map { [($0, showsHeaders ? splitArea : paneArea)] }
+            ?? root.surfaceFrames(in: splitArea, gap: splitGap)
+        return tiled + shownCards.map { ($0.surfaceKey, cardRect($0)) }
     }
 
     /// Where cards go: the tab below the titlebar, clear of its edges.
@@ -197,24 +225,39 @@ final class TabContentView: NSView {
     }
 
     /// The cards' rectangles as laid out now, back to front.
-    var cardFrames: [(PaneKey, CGRect)] {
-        let frames = Dictionary(visibleFrames, uniquingKeysWith: { first, _ in first })
-        return shownCards.compactMap { card in frames[card.pane].map { (card.pane, $0) } }
+    var cardFrames: [(SurfaceKey, CGRect)] {
+        let frames = Dictionary(visibleSurfaceFrames, uniquingKeysWith: { first, _ in first })
+        return shownCards.compactMap { card in frames[card.surfaceKey].map { (card.surfaceKey, $0) } }
     }
 
     init(root: SplitNode, focused: PaneKey, zoomed: PaneKey?, floating: [FloatingPane] = [],
-         floatingHidden: Bool = false) {
+         floatingBrowsers: [FloatingBrowser] = [], floatingHidden: Bool = false,
+         focusedBrowser: String? = nil, zoomedBrowser: String? = nil) {
         self.root = root
-        let panes = root.panes
-        var seen = Set(panes)
-        self.floating = floating.filter { seen.insert($0.pane).inserted }.map(FloatingCard.init)
+        let tiledSurfaces = root.surfaces
+        var seen = Set(tiledSurfaces)
+        let paneCards = floating.filter { seen.insert(.pane($0.pane)).inserted }.map(FloatingCard.init)
+        let browserCards = floatingBrowsers.filter { seen.insert(.browser($0.id)).inserted }.map(FloatingCard.init)
+        self.floating = paneCards + browserCards
         self.floatingHidden = floatingHidden && !self.floating.isEmpty
         // Hidden and minimized cards don't take the focus.
-        if self.floatingHidden { seen = Set(panes) }
-        for card in self.floating where card.minimized { seen.remove(card.pane) }
-        self.focusedPane = seen.contains(focused) ? focused : (panes.first ?? focused)
-        self.lastTiledFocus = panes.contains(focused) ? focused : panes.first
-        if let z = zoomed, panes.contains(z) { self.zoomedPane = z } else { self.zoomedPane = nil }
+        if self.floatingHidden { seen = Set(tiledSurfaces) }
+        for card in self.floating where card.minimized { seen.remove(card.surfaceKey) }
+        if let fb = focusedBrowser, seen.contains(.browser(fb)) {
+            self.focusedSurface = .browser(fb)
+        } else if seen.contains(.pane(focused)) {
+            self.focusedSurface = .pane(focused)
+        } else {
+            self.focusedSurface = tiledSurfaces.first ?? .pane(focused)
+        }
+        self.lastTiledSurfaceFocus = tiledSurfaces.contains(self.focusedSurface) ? self.focusedSurface : tiledSurfaces.first
+        if let zb = zoomedBrowser, root.containsBrowser(zb) {
+            self.zoomedSurface = .browser(zb)
+        } else if let z = zoomed, root.contains(z) {
+            self.zoomedSurface = .pane(z)
+        } else {
+            self.zoomedSurface = nil
+        }
         super.init(frame: NSRect(x: 0, y: 0, width: 800, height: 600))
         autoresizingMask = [.width, .height]
         addSubview(backdrop)
@@ -222,8 +265,8 @@ final class TabContentView: NSView {
         addSubview(focusRing)
         addSubview(dockIndicator)
         addSubview(minimizedBar)
-        minimizedBar.onRestore = { [weak self] pane in self?.focus(pane) }
-        minimizedBar.onPress = { [weak self] pane, event in self?.trackChipDrag(pane, from: event) ?? false }
+        minimizedBar.onRestoreSurface = { [weak self] surface in self?.focusSurface(surface) }
+        minimizedBar.onPressSurface = { [weak self] surface, event in self?.trackChipDragSurface(surface, from: event) ?? false }
         registerForDraggedTypes([TabSidebarViewController.dragType])
         syncViews()
         setNotices(Notices.shared.current)
@@ -236,36 +279,61 @@ final class TabContentView: NSView {
     override var isFlipped: Bool { true }
 
     /// The tab's panes: those of the splits, then the floating ones.
-    var paneIds: [PaneKey] { root.panes + floating.map(\.pane) }
+    var paneIds: [PaneKey] { root.panes + floating.compactMap(\.target.paneKey) }
+    /// The tab's browser surface IDs: those of the splits, then the floating ones.
+    var browserIds: [String] { root.browsers.map(\.id) + floating.compactMap(\.browserSpec?.id) }
+    /// All surfaces in this tab: splits, then floating cards.
+    var surfaceIds: [SurfaceKey] { root.surfaces + floating.map(\.surfaceKey) }
 
-    private func panesChanged(from old: [PaneKey]) {
-        let now = paneIds
-        if Set(old) != Set(now) {
-            SessionManager.shared.tabHistory.tabChanged(from: old, to: now)
+    private func surfacesChanged(from old: [SurfaceKey]) {
+        let oldPanes = old.compactMap(\.paneKey)
+        let nowPanes = paneIds
+        if Set(oldPanes) != Set(nowPanes) {
+            SessionManager.shared.tabHistory.tabChanged(from: oldPanes, to: nowPanes)
+            SessionManager.shared.invalidateLiveTabIndex()
+        } else if Set(old) != Set(surfaceIds) {
             SessionManager.shared.invalidateLiveTabIndex()
         }
     }
-    var isEmpty: Bool { views.isEmpty }
-    var focusedView: TerminalView? { views[focusedPane] }
+    var isEmpty: Bool { views.isEmpty && browserControllers.isEmpty }
+    var focusedView: TerminalView? {
+        if case .pane(let key) = focusedSurface { return views[key] }
+        return nil
+    }
+    var focusedBrowserController: BrowserPaneController? {
+        if case .browser(let id) = focusedSurface { return browserControllers[id] }
+        return nil
+    }
 
-    func isFloating(_ pane: PaneKey) -> Bool { floating.contains { $0.pane == pane } }
-    func isMinimized(_ pane: PaneKey) -> Bool { floating.contains { $0.pane == pane && $0.minimized } }
-    func isCardHidden(_ pane: PaneKey) -> Bool { isFloating(pane) && (floatingHidden || isMinimized(pane)) }
-    func contains(_ pane: PaneKey) -> Bool { root.contains(pane) || isFloating(pane) }
-    /// Whether `pane` can float: a pane of the splits, which keep another.
-    func canFloat(_ pane: PaneKey) -> Bool { root.contains(pane) && root.panes.count > 1 }
+    func isFloatingSurface(_ surface: SurfaceKey) -> Bool { floating.contains { $0.surfaceKey == surface } }
+    func isFloating(_ pane: PaneKey) -> Bool { isFloatingSurface(.pane(pane)) }
+    func isMinimizedSurface(_ surface: SurfaceKey) -> Bool { floating.contains { $0.surfaceKey == surface && $0.minimized } }
+    func isMinimized(_ pane: PaneKey) -> Bool { isMinimizedSurface(.pane(pane)) }
+    func isCardHiddenSurface(_ surface: SurfaceKey) -> Bool { isFloatingSurface(surface) && (floatingHidden || isMinimizedSurface(surface)) }
+    func isCardHidden(_ pane: PaneKey) -> Bool { isCardHiddenSurface(.pane(pane)) }
+    func containsSurface(_ surface: SurfaceKey) -> Bool { root.containsSurface(surface) || isFloatingSurface(surface) }
+    func contains(_ pane: PaneKey) -> Bool { containsSurface(.pane(pane)) }
+    func containsBrowser(_ id: String) -> Bool { containsSurface(.browser(id)) }
+    /// Whether `surface` can float: a surface of the splits, which keep another.
+    func canFloatSurface(_ surface: SurfaceKey) -> Bool { root.containsSurface(surface) && root.surfaces.count > 1 }
+    func canFloat(_ pane: PaneKey) -> Bool { canFloatSurface(.pane(pane)) }
 
     /// Panes currently on screen (all panes, or only the zoomed one and the floating ones).
     var visiblePaneIds: [PaneKey] {
-        (zoomedPane.map { [$0] } ?? root.panes) + shownCards.map(\.pane)
+        visibleSurfaceIds.compactMap(\.paneKey)
     }
 
-    var hasMultipleVisiblePanes: Bool { visiblePaneIds.count > 1 }
+    /// Surfaces currently on screen (all tiled, or only zoomed, plus shown floating cards).
+    var visibleSurfaceIds: [SurfaceKey] {
+        (zoomedSurface.map { [$0] } ?? root.surfaces) + shownCards.map(\.surfaceKey)
+    }
+
+    var hasMultipleVisiblePanes: Bool { visibleSurfaceIds.count > 1 }
 
     // MARK: View management
 
-    /// Creates views for new panes and removes views of panes no longer in the tree. With
-    /// `keepingClosed`, the views of removed panes stay on screen in `leaving` for a layout move
+    /// Creates views for new surfaces and removes views of surfaces no longer in the tree. With
+    /// `keepingClosed`, the views of removed surfaces stay on screen in `leaving` for a layout move
     /// to close (the move fills in where they shrink to).
     private func syncViews(keepingClosed: Bool = false) {
         let ids = Set(paneIds)
@@ -273,9 +341,10 @@ final class TabContentView: NSView {
             teardownChat(for: id, clearExplicit: true)
             view.detach()
             views.removeValue(forKey: id)
-            let header = headers.removeValue(forKey: id)
+            let surface = SurfaceKey.pane(id)
+            let header = headers.removeValue(forKey: surface)
             if keepingClosed {
-                leaving[id] = (view, header, .zero)
+                leaving[surface] = (view, header, .zero)
             } else {
                 view.removeFromSuperview()
                 header?.removeFromSuperview()
@@ -290,31 +359,62 @@ final class TabContentView: NSView {
             views[id] = view
             addSubview(view, positioned: .below, relativeTo: chrome)
         }
-        for (id, parts) in cardParts where !isFloating(id) && !(keepingClosed && leaving[id] != nil) {
+
+        let allBrowserSpecs = root.browsers + floating.compactMap(\.browserSpec)
+        let activeBrowserIDs = Set(allBrowserSpecs.map(\.id))
+        for (bid, ctrl) in browserControllers where !activeBrowserIDs.contains(bid) {
+            browserControllers.removeValue(forKey: bid)
+            let surface = SurfaceKey.browser(bid)
+            let header = headers.removeValue(forKey: surface)
+            if keepingClosed {
+                leaving[surface] = (ctrl.view, header, .zero)
+            } else {
+                ctrl.view.removeFromSuperview()
+                header?.removeFromSuperview()
+            }
+        }
+        for spec in allBrowserSpecs where browserControllers[spec.id] == nil {
+            let ctrl = BrowserManager.shared.ensureController(for: spec)
+            browserControllers[spec.id] = ctrl
+            if ctrl.view.superview !== self {
+                ctrl.view.removeFromSuperview()
+                addSubview(ctrl.view, positioned: .below, relativeTo: chrome)
+            }
+        }
+
+        for (id, parts) in cardParts where !isFloatingSurface(id) && !(keepingClosed && leaving[id] != nil) {
             parts.back.removeFromSuperview()
             parts.rim.removeFromSuperview()
             cardParts.removeValue(forKey: id)
         }
-        for card in floating where cardParts[card.pane] == nil {
+        for card in floating where cardParts[card.surfaceKey] == nil {
             let parts = (back: FloatingCardBack(), rim: FloatingCardRim())
             addSubview(parts.back)
             addSubview(parts.rim)
-            cardParts[card.pane] = parts
+            cardParts[card.surfaceKey] = parts
         }
         restack()
         needsLayout = true
         updateBackdrop()
     }
 
+    private func surfaceView(for surface: SurfaceKey) -> NSView? {
+        switch surface {
+        case .pane(let key): return views[key]
+        case .browser(let id): return browserControllers[id]?.view
+        }
+    }
+
     /// Orders the subviews: the splits under their chrome, then the cards back to front (each
-    /// its fill, terminal, header and outline), the dock indicator, and overlays (find bar,
+    /// its fill, terminal/browser, header and outline), the dock indicator, and overlays (find bar,
     /// notices) on top. Sorted in place: a view being clicked is never taken out of the window.
     func restack() {
         var rank: [ObjectIdentifier: Int] = [:]
         func set(_ view: NSView?, _ r: Int) { if let view { rank[ObjectIdentifier(view)] = r } }
         for (i, view) in subviews.enumerated() { rank[ObjectIdentifier(view)] = 100_000 + i }
         set(backdrop, 0)
-        for (i, view) in subviews.enumerated() where view is TerminalView {
+        let browserViewSet = Set(browserControllers.values.map { ObjectIdentifier($0.view) })
+        for (i, view) in subviews.enumerated() where view is TerminalView || browserViewSet.contains(ObjectIdentifier(view)) {
             set(view, 100 + i)
         }
         for (i, view) in subviews.enumerated() where view is AgentChatHostView {
@@ -325,12 +425,22 @@ final class TabContentView: NSView {
         }
         set(chrome, 10_000)
         set(focusRing, 10_001)
-        let cards = floating.map(\.pane) + leavingCards.sorted { $0.id < $1.id }
+        let sortedLeaving = leavingCards.sorted {
+            switch ($0, $1) {
+            case (.pane(let a), .pane(let b)): return a.id < b.id
+            case (.browser(let a), .browser(let b)): return a < b
+            case (.pane, .browser): return true
+            case (.browser, .pane): return false
+            }
+        }
+        let cards = floating.map(\.surfaceKey) + sortedLeaving
         for (i, id) in cards.enumerated() {
             let base = 20_000 + i * 5
             set(cardParts[id]?.back, base)
-            set(views[id] ?? leaving[id]?.view, base + 1)
-            set(chatControllers[id]?.view, base + 2)
+            set(surfaceView(for: id) ?? leaving[id]?.view, base + 1)
+            if case .pane(let pk) = id {
+                set(chatControllers[pk]?.view, base + 2)
+            }
             set(headers[id] ?? leaving[id]?.header, base + 3)
             set(cardParts[id]?.rim, base + 4)
         }
@@ -338,7 +448,7 @@ final class TabContentView: NSView {
             set(pinnedOutputViews[card.id], 25_000 + i)
         }
         set(minimizedBar, 40_000)
-        for chip in placedChips.values { set(chip, 40_001) }
+        for chip in placedSurfaceChips.values { set(chip, 40_001) }
         if let overlay = controller?.cursorEffectOverlayIfLoaded, overlay.superview === self {
             set(overlay, 49_000)
         }
@@ -376,7 +486,7 @@ final class TabContentView: NSView {
     /// Consistent single-pane rule matching `showsHeaders`: hover headers appear on split panes,
     /// sidebar-tab windows, or native tab-strip windows.
     var allowsHoverHeaders: Bool {
-        (zoomedPane == nil && root.panes.count > 1)
+        (zoomedSurface == nil && root.surfaces.count > 1)
             || controller?.tabSplit != nil
             || (window as? TerminalWindow)?.tabStrip != nil
     }
@@ -385,18 +495,18 @@ final class TabContentView: NSView {
     func updateHeaderHover(at localPoint: CGPoint?) {
         let mode = SessionManager.shared.config.paneHeaders
         guard mode == .hover else {
-            if hoveredHeaderPane != nil {
-                hoveredHeaderPane = nil
+            if hoveredHeaderSurface != nil {
+                hoveredHeaderSurface = nil
                 layoutPanes()
             }
             return
         }
-        let frames = visibleFrames
+        let frames = visibleSurfaceFrames
         let tiled = frames.filter { cardParts[$0.0] == nil }
         var occluding = frames.filter { cardParts[$0.0] != nil }.map(\.1)
         if let bar = findBar, !bar.isHidden { occluding.append(bar.frame) }
         if !minimizedBar.isHidden { occluding.append(minimizedBar.frame) }
-        for chip in placedChips.values where !chip.isHidden { occluding.append(chip.frame) }
+        for chip in placedSurfaceChips.values where !chip.isHidden { occluding.append(chip.frame) }
         for card in pinnedOutputCards {
             if let view = pinnedOutputViews[card.id], !view.isHidden {
                 occluding.append(view.frame)
@@ -408,19 +518,24 @@ final class TabContentView: NSView {
             point: localPoint,
             tiledFrames: tiled,
             occludingFrames: occluding,
-            currentHovered: hoveredHeaderPane,
+            currentHovered: hoveredHeaderSurface,
             headerHeight: PaneHeader.height,
             allowsHover: allowsHoverHeaders,
             isSuppressed: suppressed
         )
-        guard next != hoveredHeaderPane else { return }
-        hoveredHeaderPane = next
+        guard next != hoveredHeaderSurface else { return }
+        hoveredHeaderSurface = next
         layoutPanes()
     }
 
     /// Test helper: the active header view for `pane` if visible on screen.
     func headerForTesting(_ pane: PaneKey) -> PaneHeader? {
-        guard let h = headers[pane], !h.isHidden else { return nil }
+        guard let h = headers[.pane(pane)], !h.isHidden else { return nil }
+        return h
+    }
+
+    func headerForTesting(surface: SurfaceKey) -> PaneHeader? {
+        guard let h = headers[surface], !h.isHidden else { return nil }
         return h
     }
 
@@ -432,7 +547,7 @@ final class TabContentView: NSView {
         if !minimizedBar.isHidden, minimizedBar.frame.contains(local) {
             return super.hitTest(point)
         }
-        if placedChips.values.contains(where: { !$0.isHidden && $0.frame.contains(local) }) {
+        if placedSurfaceChips.values.contains(where: { !$0.isHidden && $0.frame.contains(local) }) {
             return super.hitTest(point)
         }
         if pinnedOutputCards.contains(where: { card in
@@ -467,25 +582,34 @@ final class TabContentView: NSView {
     func layoutPanes() {
         let full = paneArea
         let cards = showsHeaders
-        let frames = visibleFrames
+        let frames = visibleSurfaceFrames
         let controls = titlebarControlsMaxX
         let visible = Set(frames.map(\.0))
-        if let hovered = hoveredHeaderPane,
-           !visible.contains(hovered) || isFloating(hovered) || !allowsHoverHeaders {
-            hoveredHeaderPane = nil
+        if let hovered = hoveredHeaderSurface,
+           !visible.contains(hovered) || isFloatingSurface(hovered) || !allowsHoverHeaders {
+            hoveredHeaderSurface = nil
         }
         for (id, view) in views {
-            let isVisible = visible.contains(id)
+            let surface = SurfaceKey.pane(id)
+            let isVisible = visible.contains(surface)
             let inChat = chatPanes.contains(id)
             let shouldHideTerminal = !isVisible || inChat
             if view.isHidden != shouldHideTerminal {
                 view.isHidden = shouldHideTerminal
                 view.visibilityChanged()
             }
-            headers[id]?.isHidden = !isVisible
+            headers[surface]?.isHidden = !isVisible
             if let chat = chatControllers[id] {
                 chat.view.isHidden = !isVisible || !inChat
             }
+        }
+        for (bid, ctrl) in browserControllers {
+            let surface = SurfaceKey.browser(bid)
+            let isVisible = visible.contains(surface)
+            if ctrl.view.isHidden != !isVisible {
+                ctrl.view.isHidden = !isVisible
+            }
+            headers[surface]?.isHidden = !isVisible
         }
         for (id, parts) in cardParts {
             parts.back.isHidden = !visible.contains(id)
@@ -494,16 +618,22 @@ final class TabContentView: NSView {
         updateDimming()
         let now = layoutTime
         for (id, rect) in frames {
-            guard let view = views[id] ?? leaving[id]?.view else { continue }
+            guard let view = surfaceView(for: id) ?? leaving[id]?.view else { continue }
             let opacity = contentOpacity(id, at: now)
             let cornerRadius: CGFloat = cardParts[id] == nil ? 0 : Self.cardRadius - 1
             view.alphaValue = opacity
             view.layer?.cornerRadius = cornerRadius
-            let chat = leaving[id] == nil && chatPanes.contains(id) ? chatControllers[id] : nil
+            if id.isBrowser {
+                view.layer?.masksToBounds = cornerRadius > 0
+            }
+            let chat: AgentChatPaneController? = {
+                guard case .pane(let pk) = id, leaving[id] == nil, chatPanes.contains(pk) else { return nil }
+                return chatControllers[pk]
+            }()
             if let chat {
                 chat.view.alphaValue = opacity
                 chat.view.layer?.cornerRadius = cornerRadius
-                chat.setShowsFloatingTerminalPill(!cards && !isFloating(id))
+                chat.setShowsFloatingTerminalPill(!cards && !isFloatingSurface(id))
             }
             if let parts = cardParts[id] {
                 layoutCard(id, rect: rect, view: view, parts: parts, opacity: opacity)
@@ -513,7 +643,7 @@ final class TabContentView: NSView {
                 leaving[id]?.header?.isHidden = true
                 view.frame = rect
                 chat?.view.frame = rect
-                if SessionManager.shared.config.paneHeaders == .hover, id == hoveredHeaderPane, leaving[id] == nil {
+                if SessionManager.shared.config.paneHeaders == .hover, id == hoveredHeaderSurface, leaving[id] == nil {
                     let h = header(for: id)
                     h.isHoverOverlay = true
                     h.isHidden = false
@@ -521,14 +651,14 @@ final class TabContentView: NSView {
                     let height = min(PaneHeader.height, rect.height)
                     h.frame = NSRect(x: rect.minX, y: rect.minY, width: rect.width, height: height)
                     h.leadingInset = PaneHeader.leading
-                    h.update(focused: id == focusedPane)
+                    h.update(focused: id == focusedSurface)
                 } else {
                     headers[id]?.isHoverOverlay = false
                     headers[id]?.isHidden = true
                 }
                 continue
             }
-            // Inside the card's 1pt border: the header, then the terminal. Not `insetBy`: a
+            // Inside the card's 1pt border: the header, then the surface. Not `insetBy`: a
             // card opening or closing gets thinner than its border, and that inset is null.
             let inner = CGRect(x: rect.minX + 1, y: rect.minY + 1, width: max(0, rect.width - 2),
                                height: max(0, rect.height - 2))
@@ -553,7 +683,7 @@ final class TabContentView: NSView {
             chrome.scale = window?.backingScaleFactor ?? 2
             chrome.area = full
             chrome.cards = tiled.map {
-                (rect: $0.1, focused: $0.0 == focusedPane && tiled.count > 1)
+                (rect: $0.1, focused: $0.0 == focusedSurface && tiled.count > 1)
             }
             chrome.accentsFocused = SessionManager.shared.config.activePaneBorder
             chrome.opacity = controller?.opacity ?? SessionManager.shared.config.opacity
@@ -567,10 +697,10 @@ final class TabContentView: NSView {
             } ?? []
             syncDividerHighlight()
             for (id, header) in headers {
-                header.update(focused: id == focusedPane)
+                header.update(focused: id == focusedSurface)
             }
         } else {
-            let keepHover = SessionManager.shared.config.paneHeaders == .hover ? hoveredHeaderPane : nil
+            let keepHover = SessionManager.shared.config.paneHeaders == .hover ? hoveredHeaderSurface : nil
             for (id, header) in headers where cardParts[id] == nil && id != keepHover {
                 header.removeFromSuperview()
                 headers.removeValue(forKey: id)
@@ -601,8 +731,8 @@ final class TabContentView: NSView {
         var bottom = full.maxY - 10
         layoutPlacedChips(in: full)
         // Chips show while the cards are hidden too: they take no room, and are the way back.
-        let chips = floating.filter { $0.minimized && $0.chip == nil }.map(\.pane)
-        minimizedBar.panes = chips
+        let chips = floating.filter { $0.minimized && $0.chip == nil }.map(\.surfaceKey)
+        minimizedBar.surfaces = chips
         minimizedBar.isHidden = chips.isEmpty
         if !chips.isEmpty {
             let size = minimizedBar.fit(maxWidth: max(0, full.width - 24))
@@ -627,9 +757,9 @@ final class TabContentView: NSView {
     }
 
     /// The header of `id`, made on first use.
-    private func header(for id: PaneKey) -> PaneHeader {
+    private func header(for id: SurfaceKey) -> PaneHeader {
         if let header = headers[id] ?? leaving[id]?.header { return header }
-        let h = PaneHeader(pane: id)
+        let h = PaneHeader(surface: id)
         h.content = self
         headers[id] = h
         addSubview(h, positioned: .below, relativeTo: chrome)
@@ -637,15 +767,15 @@ final class TabContentView: NSView {
         return h
     }
 
-    /// A card in `rect`: its fill and shadow, the header across the top, the terminal below,
+    /// A card in `rect`: its fill and shadow, the header across the top, the terminal/browser below,
     /// and the outline over both.
-    private func layoutCard(_ id: PaneKey, rect: CGRect, view: TerminalView,
+    private func layoutCard(_ id: SurfaceKey, rect: CGRect, view: NSView,
                             parts: (back: FloatingCardBack, rim: FloatingCardRim), opacity: CGFloat) {
         parts.back.frame = rect
         parts.back.alphaValue = opacity
         parts.rim.frame = rect
         parts.rim.alphaValue = opacity
-        parts.rim.update(focused: id == focusedPane)
+        parts.rim.update(focused: id == focusedSurface)
         let header = header(for: id)
         header.isHidden = false
         header.alphaValue = opacity
@@ -653,10 +783,10 @@ final class TabContentView: NSView {
                            height: max(0, rect.height - 2))
         header.leadingInset = headerInset(inner: inner, rect: rect, controls: titlebarControlsMaxX)
         header.frame = NSRect(x: inner.minX, y: inner.minY, width: inner.width, height: PaneHeader.height)
-        header.update(focused: id == focusedPane)
+        header.update(focused: id == focusedSurface)
         let bodyFrame = terminalFrame(in: rect, cards: true)
         view.frame = bodyFrame
-        if chatPanes.contains(id), leaving[id] == nil, let chat = chatControllers[id] {
+        if case .pane(let pk) = id, chatPanes.contains(pk), leaving[id] == nil, let chat = chatControllers[pk] {
             chat.view.frame = bodyFrame
             chat.setShowsFloatingTerminalPill(false)
         }
@@ -694,14 +824,14 @@ final class TabContentView: NSView {
     }
 
     var currentDividers: [SplitDivider] {
-        if zoomedPane != nil { return [] }
+        if zoomedSurface != nil { return [] }
         return root.dividers(in: splitArea, gap: splitGap)
     }
 
-    /// Places the ring around the focused pane, shown with `window.active_pane_border` while the
-    /// tab shows several panes and no cards (which outline the focused one themselves).
-    private func updateFocusRing(frames: [(PaneKey, CGRect)], cards: Bool) {
-        let rect = frames.first { $0.0 == focusedPane }?.1
+    /// Places the ring around the focused surface, shown with `window.active_pane_border` while the
+    /// tab shows several surfaces and no cards (which outline the focused one themselves).
+    private func updateFocusRing(frames: [(SurfaceKey, CGRect)], cards: Bool) {
+        let rect = frames.first { $0.0 == focusedSurface }?.1
         let on = SessionManager.shared.config.activePaneBorder && !cards && frames.count > 1
         focusRing.frame = bounds
         focusRing.ring = on ? rect : nil
@@ -712,7 +842,7 @@ final class TabContentView: NSView {
     private func updateDimming() {
         let multiple = hasMultipleVisiblePanes
         for (id, view) in views {
-            let dimmed = multiple && id != focusedPane
+            let dimmed = multiple && SurfaceKey.pane(id) != focusedSurface
             view.setDimmed(dimmed)
             chatControllers[id]?.setDimmed(dimmed)
         }
@@ -744,26 +874,26 @@ final class TabContentView: NSView {
         }
     }
 
-    /// Runs a zoom change as a move: the panes glide from where they were to the new layout.
+    /// Runs a zoom change as a move: the surfaces glide from where they were to the new layout.
     private func transitionZoom(_ change: () -> Void) {
         transitionLayout {
             change()
-            if let z = zoomedPane, let view = views[z] {
+            if let z = zoomedSurface, let view = surfaceView(for: z) {
                 addSubview(view, positioned: .below, relativeTo: chrome)
             }
         }
     }
 
-    /// Runs a layout change as a move: the panes glide from where they were to the new layout,
-    /// new panes grow out of their split edge and fade in, and closed ones shrink into theirs
+    /// Runs a layout change as a move: the surfaces glide from where they were to the new layout,
+    /// new surfaces grow out of their split edge and fade in, and closed ones shrink into theirs
     /// and fade out. Terminals hold their grid until it settles, so the text does not reflow
     /// per frame; a new pane sizes its grid for its place first, so it opens at its final size.
     func transitionLayout(_ change: () -> Void) {
         let duration = Motion.duration(Motion.paneSettle)
         let from = Dictionary(frames(at: CACurrentMediaTime()), uniquingKeysWith: { first, _ in first })
         let oldRoot = root
-        let oldCards = Set(floating.map(\.pane))
-        let before = Set(views.keys)
+        let oldCards = Set(floating.map(\.surfaceKey))
+        let before = Set(surfaceIds)
         finishLayoutMove()
         guard duration > 0 else {
             change()
@@ -776,19 +906,19 @@ final class TabContentView: NSView {
         syncViews(keepingClosed: true)
         let targets = Dictionary(targetFrames, uniquingKeysWith: { first, _ in first })
         let cards = showsHeaders
-        for id in Set(views.keys).subtracting(before) {
+        for id in Set(surfaceIds).subtracting(before) {
             guard let rect = targets[id] else { continue }
-            if isFloating(id) {
+            if isFloatingSurface(id) {
                 // A new card grows a little where it lands as it fades in.
                 entering[id] = rect.insetBy(dx: rect.width * 0.06, dy: rect.height * 0.06)
             } else {
-                guard let side = root.side(of: id) else { continue }
+                guard let side = root.sideOfSurface(id) else { continue }
                 entering[id] = SplitNode.collapsed(rect, axis: side.axis, second: side.second)
             }
-            // The new terminal takes its final grid size, unseen, before the move starts.
-            if let view = views[id] {
+            // The new surface takes its final size, unseen, before the move starts.
+            if let view = surfaceView(for: id) {
                 view.alphaValue = 0
-                view.frame = terminalFrame(in: rect, cards: cards || isFloating(id))
+                view.frame = terminalFrame(in: rect, cards: cards || isFloatingSurface(id))
             }
         }
         leavingCards = Set(leaving.keys).intersection(oldCards)
@@ -798,7 +928,7 @@ final class TabContentView: NSView {
                 leaving[id]?.to = rect.insetBy(dx: rect.width * 0.06, dy: rect.height * 0.06)
                 continue
             }
-            guard let side = oldRoot.side(of: id), let rect = from[id] else { continue }
+            guard let side = oldRoot.sideOfSurface(id), let rect = from[id] else { continue }
             leaving[id]?.to = SplitNode.collapsed(rect, axis: side.axis, second: side.second)
         }
         if !leavingCards.isEmpty { restack() }
@@ -879,7 +1009,7 @@ final class TabContentView: NSView {
         }
         leaving = [:]
         leavingCards = []
-        for (id, parts) in cardParts where !isFloating(id) {
+        for (id, parts) in cardParts where !isFloatingSurface(id) {
             parts.back.removeFromSuperview()
             parts.rim.removeFromSuperview()
             cardParts.removeValue(forKey: id)
@@ -900,12 +1030,17 @@ final class TabContentView: NSView {
         let area = paneArea
         let bg = colorFromRGB(cfg.theme.background, alpha: controller?.opacity ?? cfg.opacity)
         fills.append((NSRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: area.minY - bounds.minY), bg))
-        func surface(_ id: PaneKey) -> NSColor {
-            (views[id] ?? leaving[id]?.view)?.surfaceColorDrawn ?? bg
+        func surface(_ id: SurfaceKey) -> NSColor {
+            switch id {
+            case .pane(let pk):
+                return (views[pk] ?? (leaving[id]?.view as? TerminalView))?.surfaceColorDrawn ?? bg
+            case .browser:
+                return cfg.chrome.surface.withAlphaComponent(1)
+            }
         }
-        func headerTint(_ id: PaneKey) -> (rgb: UInt32, color: NSColor)? {
-            guard cfg.programHeaderColor else { return nil }
-            return (views[id] ?? leaving[id]?.view)?.programHeaderColorDrawn
+        func headerTint(_ id: SurfaceKey) -> (rgb: UInt32, color: NSColor)? {
+            guard cfg.programHeaderColor, case .pane(let pk) = id else { return nil }
+            return (views[pk] ?? (leaving[id]?.view as? TerminalView))?.programHeaderColorDrawn
         }
         for (id, header) in headers {
             let nextProg: PaneHeader.ProgramBackground? = headerTint(id).map {
@@ -913,21 +1048,21 @@ final class TabContentView: NSView {
             }
             if header.programBackground != nextProg {
                 header.programBackground = nextProg
-                header.update(focused: id == focusedPane)
+                header.update(focused: id == focusedSurface)
             }
         }
         // Cards are filled by their own back, which hides the splits under them.
         for (id, parts) in cardParts { parts.back.fill = surface(id) }
         // During a layout move, each pane's surface under its terminal: what shows where a held
         // grid does not reach and where content fades in or out.
-        let frames = visibleFrames.filter { cardParts[$0.0] == nil }
+        let frames = visibleSurfaceFrames.filter { cardParts[$0.0] == nil }
         if isMoving {
             for (id, rect) in frames {
                 fills.append((rect, surface(id)))
             }
         }
         guard showsHeaders else {
-            guard zoomedPane == nil, !isMoving else { return }
+            guard zoomedSurface == nil, !isMoving else { return }
             for d in currentDividers {
                 fills.append((d.rect, cfg.dividerColor))
             }
@@ -960,49 +1095,81 @@ final class TabContentView: NSView {
     /// part of the split (default: half, or even with auto-balance).
     func split(target: PaneKey? = nil, newPane: PaneKey, direction: SplitDirName, share: CGFloat? = nil,
                takeFocus: Bool = true) {
-        let t = target.flatMap { root.contains($0) ? $0 : nil } ?? tiledFocus
+        splitSurface(target: target.map { .pane($0) }, newNode: .leaf(newPane), direction: direction,
+                     share: share, takeFocus: takeFocus)
+    }
+
+    func splitSurface(target: SurfaceKey? = nil, newNode: SplitNode, direction: SplitDirName,
+                      share: CGFloat? = nil, takeFocus: Bool = true) {
+        guard let anchor = target.flatMap({ root.containsSurface($0) ? $0 : nil }) ?? tiledSurfaceFocus else { return }
         transitionLayout {
-            zoomedPane = nil
-            root = root.inserting(newPane, at: t, direction: direction, share: share ?? 0.5)
+            zoomedSurface = nil
+            root = root.insertingSurface(newNode, at: anchor, direction: direction, share: share ?? 0.5)
             if share == nil && SessionManager.shared.config.autoBalance { root = root.equalized() }
         }
-        if takeFocus { focus(newPane) }
+        if takeFocus, let newSurface = newNode.surfaces.first { focusSurface(newSurface) }
         window?.invalidateCursorRects(for: self)
     }
 
     /// The pane of the splits the splits act on: the focused one, or while a card has the focus,
     /// the one focused before it.
     var tiledFocus: PaneKey {
-        if root.contains(focusedPane) { return focusedPane }
-        return lastTiledFocus.flatMap { root.contains($0) ? $0 : nil } ?? root.panes[0]
+        if case .pane(let key) = tiledSurfaceFocus { return key }
+        return root.panes.first ?? .local(0)
+    }
+
+    /// The surface of the splits the splits act on: the focused one, or while a card has the focus,
+    /// the one focused before it.
+    var tiledSurfaceFocus: SurfaceKey? {
+        if root.containsSurface(focusedSurface) { return focusedSurface }
+        if let last = lastTiledSurfaceFocus, root.containsSurface(last) { return last }
+        return root.surfaces.first
     }
 
     /// Moves `pane` of this tab next to `target`, keeping its view.
     func move(_ pane: PaneKey, nextTo target: PaneKey, direction: SplitDirName, share: CGFloat?) {
-        if isFloating(pane) {
-            dock(pane, nextTo: target, direction: direction, share: share)
+        moveSurface(.pane(pane), nextTo: .pane(target), direction: direction, share: share)
+    }
+
+    func moveSurface(_ surface: SurfaceKey, nextTo target: SurfaceKey, direction: SplitDirName, share: CGFloat?) {
+        if isFloatingSurface(surface) {
+            dockSurface(surface, nextTo: target, direction: direction, share: share)
             return
         }
-        guard pane != target, root.contains(target), let rest = root.removing(pane), rest.contains(target) else {
+        guard surface != target, root.containsSurface(target),
+              let node = splitLeafNode(for: surface),
+              let rest = root.removingSurface(surface), rest.containsSurface(target) else {
             return
         }
         transitionLayout {
-            zoomedPane = nil
-            root = rest.inserting(pane, at: target, direction: direction, share: share ?? 0.5)
+            zoomedSurface = nil
+            root = rest.insertingSurface(node, at: target, direction: direction, share: share ?? 0.5)
             if share == nil && SessionManager.shared.config.autoBalance { root = root.equalized() }
         }
         window?.invalidateCursorRects(for: self)
+    }
+
+    func splitLeafNode(for surface: SurfaceKey) -> SplitNode? {
+        switch surface {
+        case .pane(let key):
+            return .leaf(key)
+        case .browser(let id):
+            let spec = root.browsers.first { $0.id == id }
+                ?? floating.compactMap(\.browserSpec).first { $0.id == id }
+                ?? BrowserManager.shared.specs[id]
+            return spec.map { .browser($0) }
+        }
     }
 
     /// Lays the tab out as `newRoot`, keeping the views of the panes it already shows. Panes of
     /// other tabs must have left them first.
     func setRoot(_ newRoot: SplitNode) {
         transitionLayout {
-            zoomedPane = nil
+            zoomedSurface = nil
             root = newRoot
-            floating.removeAll { newRoot.contains($0.pane) }
+            floating.removeAll { newRoot.containsSurface($0.surfaceKey) }
         }
-        if !contains(focusedPane), let first = root.panes.first { setFocusedPane(first) }
+        if !containsSurface(focusedSurface), let first = root.surfaces.first { setFocusedSurface(first) }
         window?.invalidateCursorRects(for: self)
     }
 
@@ -1016,39 +1183,61 @@ final class TabContentView: NSView {
     }
 
     /// Reconciles this tab's splits, floating cards, zoom, and focus against an external `TabLayout`
-    /// while preserving existing `TerminalView`s.
+    /// while preserving existing `TerminalView`s and `BrowserPaneController`s.
     func applyLayout(_ tab: TabLayout) {
         let newRoot = SplitNode(layout: tab.root)
         let newFloating = (tab.floating ?? []).map(FloatingCard.init)
+            + (tab.floatingBrowsers ?? []).map(FloatingCard.init)
         let newFloatingHidden = (tab.floatingHidden ?? false) && !newFloating.isEmpty
-        let newZoomed = tab.zoomedKey.flatMap { newRoot.contains($0) ? $0 : nil }
+        let newZoomed = tab.zoomedSurface.flatMap { newRoot.containsSurface($0) ? $0 : nil }
         let rootChanged = root.layoutNode != newRoot.layoutNode
         let floatingChanged = floating != newFloating || floatingHidden != newFloatingHidden
-        let zoomedChanged = zoomedPane != newZoomed
+        let zoomedChanged = zoomedSurface != newZoomed
         if rootChanged || floatingChanged || zoomedChanged {
             transitionLayout {
                 root = newRoot
                 floating = newFloating
                 floatingHidden = newFloatingHidden
-                zoomedPane = newZoomed
+                zoomedSurface = newZoomed
             }
             window?.invalidateCursorRects(for: self)
         }
-        let targetFocus = tab.focusedKey
-        if contains(targetFocus), focusedPane != targetFocus {
-            setFocusedPane(targetFocus)
-        } else if !contains(focusedPane), let first = root.panes.first {
-            setFocusedPane(first)
+        let targetFocus = tab.focusedSurface
+        if containsSurface(targetFocus), focusedSurface != targetFocus {
+            setFocusedSurface(targetFocus)
+        } else if !containsSurface(focusedSurface), let first = root.surfaces.first {
+            setFocusedSurface(first)
         }
     }
 
     /// Exchanges the places of two panes of this tab.
     func swap(_ a: PaneKey, _ b: PaneKey) {
-        guard contains(a), contains(b) else { return }
-        root = root.swapping(a, b)
-        // A card trades places too: with the pane of the splits, or with the other card.
-        for i in floating.indices {
-            if floating[i].pane == a { floating[i].pane = b } else if floating[i].pane == b { floating[i].pane = a }
+        swapSurfaces(.pane(a), .pane(b))
+    }
+
+    func swapSurfaces(_ a: SurfaceKey, _ b: SurfaceKey) {
+        guard containsSurface(a), containsSurface(b), a != b else { return }
+        root = root.swappingSurfaces(a, b)
+        // A card trades places too: with the surface of the splits, or with the other card.
+        if let ia = floating.firstIndex(where: { $0.surfaceKey == a }),
+           let ib = floating.firstIndex(where: { $0.surfaceKey == b }) {
+            let ta = floating[ia].target
+            floating[ia].target = floating[ib].target
+            floating[ib].target = ta
+        } else if let ia = floating.firstIndex(where: { $0.surfaceKey == a }),
+                  let nodeB = splitLeafNode(for: b) {
+            switch nodeB {
+            case .leaf(let pk): floating[ia].target = .pane(pk)
+            case .browser(let spec): floating[ia].target = .browser(spec)
+            case .split: break
+            }
+        } else if let ib = floating.firstIndex(where: { $0.surfaceKey == b }),
+                  let nodeA = splitLeafNode(for: a) {
+            switch nodeA {
+            case .leaf(let pk): floating[ib].target = .pane(pk)
+            case .browser(let spec): floating[ib].target = .browser(spec)
+            case .split: break
+            }
         }
         syncViews()
         layoutPanes()
@@ -1058,15 +1247,15 @@ final class TabContentView: NSView {
     /// Puts `new`, a pane of another tab, where `old` is; `old` leaves this tab.
     func replace(_ old: PaneKey, with new: PaneKey) {
         guard contains(old), !contains(new) else { return }
-        let wasFocused = focusedPane == old
-        if zoomedPane == old { zoomedPane = new }
+        let wasFocused = focusedSurface == .pane(old)
+        if zoomedSurface == .pane(old) { zoomedSurface = .pane(new) }
         root = root.swapping(old, new)
-        for i in floating.indices where floating[i].pane == old { floating[i].pane = new }
+        for i in floating.indices where floating[i].target == .pane(old) { floating[i].target = .pane(new) }
         teardownChat(for: old, clearExplicit: true)
         syncViews()
         if wasFocused {
-            focusedPane = new
-            if window?.isKeyWindow == true, let responder = activeResponder(for: new) {
+            focusedSurface = .pane(new)
+            if window?.isKeyWindow == true, let responder = activeResponder(for: .pane(new)) {
                 window?.makeFirstResponder(responder)
             }
             refreshHeaders()
@@ -1075,64 +1264,113 @@ final class TabContentView: NSView {
         window?.invalidateCursorRects(for: self)
     }
 
+    /// Updates a browser surface's metadata in place inside `root` or `floating` and refreshes chrome.
+    func updateBrowserSpec(_ spec: BrowserSurfaceSpec) {
+        let target = SurfaceKey.browser(spec.id)
+        guard containsSurface(target) else { return }
+        root = root.updatingBrowser(spec)
+        for i in floating.indices where floating[i].surfaceKey == target {
+            floating[i].target = .browser(spec)
+        }
+        refreshHeaders()
+        controller?.updateTitle()
+    }
+
     /// Removes a pane's view. Returns true when the tab became empty.
     @discardableResult
     func remove(pane: PaneKey) -> Bool {
-        guard contains(pane) else { return views.isEmpty }
-        let wasFocused = pane == focusedPane
-        if let i = floating.firstIndex(where: { $0.pane == pane }) {
-            floatedFrames[pane] = nil
+        removeSurface(.pane(pane), teardownBrowser: false)
+    }
+
+    /// Removes a surface (`pane` or `browser`). Returns true when the tab became empty.
+    @discardableResult
+    func removeSurface(_ surface: SurfaceKey, teardownBrowser: Bool = true) -> Bool {
+        guard containsSurface(surface) else { return isEmpty }
+        let wasFocused = surface == focusedSurface
+        if let i = floating.firstIndex(where: { $0.surfaceKey == surface }) {
+            floatedFrames[surface] = nil
             transitionLayout {
                 floating.remove(at: i)
                 if floating.isEmpty { floatingHidden = false }
             }
+            if teardownBrowser, case .browser(let bid) = surface {
+                BrowserManager.shared.closeSurface(id: bid)
+            }
             window?.invalidateCursorRects(for: self)
-            if wasFocused { focus(shownCards.last?.pane ?? tiledFocus) }
+            if wasFocused {
+                if let next = shownCards.last?.surfaceKey ?? tiledSurfaceFocus {
+                    focusSurface(next)
+                }
+            }
             return false
         }
-        if zoomedPane == pane { zoomedPane = nil }
-        // The splits' last pane closing: the frontmost card takes their place.
-        let promoted = root.panes == [pane] ? floating.last : nil
-        guard var newRoot = root.removing(pane) ?? promoted.map({ .leaf($0.pane) }) else {
+        if zoomedSurface == surface { zoomedSurface = nil }
+        // The splits' last surface closing: the frontmost card takes its place.
+        let promoted: SplitNode? = (root.surfaces == [surface]) ? floating.last.map { card in
+            switch card.target {
+            case .pane(let pk): return .leaf(pk)
+            case .browser(let spec): return .browser(spec)
+            }
+        } : nil
+        guard var newRoot = root.removingSurface(surface) ?? promoted else {
             finishLayoutMove()
-            teardownChat(for: pane, clearExplicit: true)
-            views[pane]?.detach()
-            views[pane]?.removeFromSuperview()
-            views.removeValue(forKey: pane)
+            switch surface {
+            case .pane(let pane):
+                teardownChat(for: pane, clearExplicit: true)
+                views[pane]?.detach()
+                views[pane]?.removeFromSuperview()
+                views.removeValue(forKey: pane)
+            case .browser(let bid):
+                if let ctrl = browserControllers.removeValue(forKey: bid) {
+                    ctrl.view.removeFromSuperview()
+                }
+                if teardownBrowser {
+                    BrowserManager.shared.closeSurface(id: bid)
+                }
+            }
+            headers.removeValue(forKey: surface)?.removeFromSuperview()
             SessionManager.shared.invalidateLiveTabIndex()
             return true
         }
         if SessionManager.shared.config.autoBalance { newRoot = newRoot.equalized() }
-        // Pick the spatially nearest pane as the new focus.
-        var nextFocus = focusedPane
+        // Pick the spatially nearest surface as the new focus.
+        var nextFocus = focusedSurface
         if wasFocused {
-            let oldFrame = views[pane]?.frame ?? .zero
+            let oldFrame = surfaceView(for: surface)?.frame ?? .zero
             let center = CGPoint(x: oldFrame.midX, y: oldFrame.midY)
-            let frames = newRoot.frames(in: splitArea, gap: splitGap)
+            let frames = newRoot.surfaceFrames(in: splitArea, gap: splitGap)
             nextFocus = SplitLayoutGeometry.nearestPane(to: center, among: frames)
-                ?? (newRoot.panes.first ?? pane)
+                ?? newRoot.surfaces.first
+                ?? surface
         }
         transitionLayout {
             root = newRoot
             if promoted != nil { floating.removeLast() }
             if floating.isEmpty { floatingHidden = false }
         }
+        if teardownBrowser, case .browser(let bid) = surface {
+            BrowserManager.shared.closeSurface(id: bid)
+        }
         window?.invalidateCursorRects(for: self)
-        if wasFocused { focus(nextFocus) }
+        if wasFocused { focusSurface(nextFocus) }
         return false
     }
 
     /// Makes `pane` the focused pane (and first responder when the window is visible).
     func focus(_ pane: PaneKey) {
-        guard let view = views[pane] else { return }
-        if floatingHidden && isFloating(pane) { setFloatingHidden(false, focusing: false) }
-        if isMinimized(pane) { setMinimized(pane, false) }
-        if let z = zoomedPane, z != pane, root.contains(pane) {
-            transitionZoom { zoomedPane = nil }
+        focusSurface(.pane(pane))
+    }
+
+    func focusSurface(_ surface: SurfaceKey) {
+        guard let view = surfaceView(for: surface) else { return }
+        if floatingHidden && isFloatingSurface(surface) { setFloatingHidden(false, focusing: false) }
+        if isMinimizedSurface(surface) { setMinimizedSurface(surface, false) }
+        if let z = zoomedSurface, z != surface, root.containsSurface(surface) {
+            transitionZoom { zoomedSurface = nil }
             SessionManager.shared.withdrawNotificationsOnScreen()
         }
-        setFocusedPane(pane)
-        if let responder = activeResponder(for: pane) ?? (view as NSView?),
+        setFocusedSurface(surface)
+        if let responder = activeResponder(for: surface) ?? (view as NSView?),
            !responder.isHiddenOrHasHiddenAncestor {
             window?.makeFirstResponder(responder)
         }
@@ -1157,10 +1395,19 @@ final class TabContentView: NSView {
     }
 
     func activeResponder(for pane: PaneKey) -> NSView? {
-        if isChatActive(pane), let chat = chatControllers[pane] {
-            return chat.preferredFirstResponder
+        activeResponder(for: .pane(pane))
+    }
+
+    func activeResponder(for surface: SurfaceKey) -> NSView? {
+        switch surface {
+        case .pane(let pane):
+            if isChatActive(pane), let chat = chatControllers[pane] {
+                return chat.preferredFirstResponder
+            }
+            return views[pane]
+        case .browser(let id):
+            return browserControllers[id]?.webView
         }
-        return views[pane]
     }
 
     func setChatActive(_ active: Bool, for pane: PaneKey, userInitiated: Bool) {
@@ -1255,13 +1502,20 @@ final class TabContentView: NSView {
     /// Records the focused pane without touching the responder chain (called by the view
     /// itself when it becomes first responder).
     func setFocusedPane(_ pane: PaneKey) {
-        guard views[pane] != nil else { return }
-        let changed = pane != focusedPane
+        setFocusedSurface(.pane(pane))
+    }
+
+    func setFocusedSurface(_ surface: SurfaceKey) {
+        guard surfaceView(for: surface) != nil else { return }
+        let changed = surface != focusedSurface
         if changed { focusMoves += 1 }
-        focusedPane = pane
-        if root.contains(pane) {
-            lastTiledFocus = pane
-        } else if let i = floating.firstIndex(where: { $0.pane == pane }), i != floating.count - 1 {
+        focusedSurface = surface
+        if case .browser(let bid) = surface {
+            BrowserManager.shared.noteFocused(bid)
+        }
+        if root.containsSurface(surface) {
+            lastTiledSurfaceFocus = surface
+        } else if let i = floating.firstIndex(where: { $0.surfaceKey == surface }), i != floating.count - 1 {
             // A card with the focus comes to the front.
             floating.append(floating.remove(at: i))
             restack()
@@ -1273,22 +1527,29 @@ final class TabContentView: NSView {
         if changed { updateDimming() }
         // Cards draw their focus in their outline, with or without the splits' headers.
         if changed && (showsHeaders || !floating.isEmpty) { layoutPanes() }
-        if changed && !showsHeaders { updateFocusRing(frames: visibleFrames, cards: false) }
+        if changed && !showsHeaders { updateFocusRing(frames: visibleSurfaceFrames, cards: false) }
         if changed {
             controller?.focusedPaneChanged(in: self)
         }
     }
 
     func moveFocus(_ direction: FocusDirection) {
-        guard zoomedPane == nil, let target = neighbor(of: focusedPane, direction, cards: true) else { return }
-        focus(target)
+        guard zoomedSurface == nil, let target = neighbor(of: focusedSurface, direction, cards: true) else { return }
+        focusSurface(target)
     }
 
-    /// The pane next to `pane` in `direction`, among the splits and, with `cards`, the cards.
-    private func neighbor(of pane: PaneKey, _ direction: FocusDirection, cards: Bool = false) -> PaneKey? {
-        guard let current = views[pane] else { return nil }
-        let candidates = views.filter { id, _ in id != pane && (root.contains(id) || (cards && !isCardHidden(id))) }
-        return Self.neighbor(of: current.frame, among: candidates.map { ($0.key, $0.value.frame) }, direction)
+    /// The surface next to `surface` in `direction`, among the splits and, with `cards`, the cards.
+    private func neighbor(of surface: SurfaceKey, _ direction: FocusDirection, cards: Bool = false) -> SurfaceKey? {
+        guard let current = surfaceView(for: surface) else { return nil }
+        let candidates = surfaceIds.compactMap { s -> (SurfaceKey, CGRect)? in
+            guard s != surface,
+                  root.containsSurface(s) || (cards && !isCardHiddenSurface(s)),
+                  let frame = surfaceView(for: s)?.frame else {
+                return nil
+            }
+            return (s, frame)
+        }
+        return SplitLayoutGeometry.neighbor(of: current.frame, among: candidates, direction)
     }
 
     /// The frame next to `cur` in `direction`: overlapping ones first, then the closest. A card
@@ -1298,12 +1559,13 @@ final class TabContentView: NSView {
         SplitLayoutGeometry.neighbor(of: cur, among: frames, direction)
     }
 
-    /// Swaps the focused pane with its neighbour in `direction`; the focus stays on it.
+    /// Swaps the focused surface with its neighbour in `direction`; the focus stays on it.
     func movePane(_ direction: FocusDirection) {
-        guard zoomedPane == nil, root.contains(focusedPane), let target = neighbor(of: focusedPane, direction) else {
+        guard zoomedSurface == nil, root.containsSurface(focusedSurface),
+              let target = neighbor(of: focusedSurface, direction) else {
             return
         }
-        root = root.swapping(focusedPane, target)
+        root = root.swappingSurfaces(focusedSurface, target)
         layoutPanes()
         window?.invalidateCursorRects(for: self)
         SessionManager.shared.scheduleLayoutSave()
@@ -1311,18 +1573,22 @@ final class TabContentView: NSView {
 
     /// Zooms `pane` (true), restores the splits (false), or toggles (nil).
     func zoom(_ pane: PaneKey, _ on: Bool?) {
-        if isFloating(pane) {
-            zoomCard(pane, on)
+        zoomSurface(.pane(pane), on)
+    }
+
+    func zoomSurface(_ surface: SurfaceKey, _ on: Bool?) {
+        if isFloatingSurface(surface) {
+            zoomCardSurface(surface, on)
             return
         }
-        guard root.contains(pane) else { return }
-        if on ?? (zoomedPane != pane) {
-            guard root.panes.count > 1 else { return }
-            if focusedPane != pane { focus(pane) }
-            transitionZoom { zoomedPane = pane }
+        guard root.containsSurface(surface) else { return }
+        if on ?? (zoomedSurface != surface) {
+            guard root.surfaces.count > 1 else { return }
+            if focusedSurface != surface { focusSurface(surface) }
+            transitionZoom { zoomedSurface = surface }
         } else {
-            guard zoomedPane != nil else { return }
-            transitionZoom { zoomedPane = nil }
+            guard zoomedSurface != nil else { return }
+            transitionZoom { zoomedSurface = nil }
         }
         window?.invalidateCursorRects(for: self)
         SessionManager.shared.withdrawNotificationsOnScreen()
@@ -1330,14 +1596,14 @@ final class TabContentView: NSView {
     }
 
     func toggleZoom() {
-        if isFloating(focusedPane) {
-            zoomCard(focusedPane, nil)
+        if isFloatingSurface(focusedSurface) {
+            zoomCardSurface(focusedSurface, nil)
             return
         }
-        guard root.panes.count > 1 || zoomedPane != nil else { return }
-        transitionZoom { zoomedPane = zoomedPane == nil ? focusedPane : nil }
+        guard root.surfaces.count > 1 || zoomedSurface != nil else { return }
+        transitionZoom { zoomedSurface = zoomedSurface == nil ? focusedSurface : nil }
         window?.invalidateCursorRects(for: self)
-        if let responder = activeResponder(for: focusedPane) { window?.makeFirstResponder(responder) }
+        if let responder = activeResponder(for: focusedSurface) { window?.makeFirstResponder(responder) }
         SessionManager.shared.withdrawNotificationsOnScreen()
         SessionManager.shared.scheduleLayoutSave()
     }
@@ -1350,7 +1616,7 @@ final class TabContentView: NSView {
     }
 
     func resizeFocused(axis: SplitAxis, delta: CGFloat) {
-        let (node, done) = root.resizing(focusedPane, axis: axis, delta: delta)
+        let (node, done) = root.resizingSurface(focusedSurface, axis: axis, delta: delta)
         guard done else { return }
         root = node
         layoutPanes()
@@ -1358,7 +1624,7 @@ final class TabContentView: NSView {
         SessionManager.shared.scheduleLayoutSave()
     }
 
-    /// Detaches every view (tab closing).
+    /// Detaches every view (tab closing or un-caching).
     func detachAll() {
         for pane in Array(chatControllers.keys) {
             teardownChat(for: pane, clearExplicit: true)
@@ -1366,6 +1632,10 @@ final class TabContentView: NSView {
         for view in views.values {
             view.detach()
         }
+        for ctrl in browserControllers.values {
+            ctrl.view.removeFromSuperview()
+        }
+        browserControllers.removeAll()
         for cardView in pinnedOutputViews.values {
             cardView.removeFromSuperview()
         }
@@ -1468,7 +1738,7 @@ final class TabContentView: NSView {
     func hideFindBar() {
         guard let bar = findBar, !bar.isHidden else { return }
         bar.isHidden = true
-        if let responder = activeResponder(for: focusedPane), !responder.isHiddenOrHasHiddenAncestor {
+        if let responder = activeResponder(for: focusedSurface), !responder.isHiddenOrHasHiddenAncestor {
             window?.makeFirstResponder(responder)
         }
     }
@@ -1494,30 +1764,31 @@ final class TabContentView: NSView {
 
     /// Re-reads titles and focus into the headers (pane info changed, focus moved, theme).
     func refreshHeaders() {
-        for (id, header) in headers { header.update(focused: id == focusedPane) }
+        for (id, header) in headers { header.update(focused: id == focusedSurface) }
         for view in views.values where view.isInCopyMode {
             view.updateCopyModeOverlay()
         }
         minimizedBar.refresh()
-        placedChips.values.forEach { $0.refresh() }
-        if !minimizedBar.isHidden || !placedChips.isEmpty { layoutBottomRight(in: paneArea) }
+        placedSurfaceChips.values.forEach { $0.refresh() }
+        if !minimizedBar.isHidden || !placedSurfaceChips.isEmpty { layoutBottomRight(in: paneArea) }
         if showsHeaders { updateBackdrop() }
     }
 
     /// After a config reload: headers turned on or off, or the theme changed.
     func applyConfig() {
         if SessionManager.shared.config.paneHeaders != .hover {
-            hoveredHeaderPane = nil
+            hoveredHeaderSurface = nil
         }
         for badge in noticeBadges { badge.applyTheme() }
         minimizedBar.refresh()
-        placedChips.values.forEach { $0.refresh() }
+        placedSurfaceChips.values.forEach { $0.refresh() }
         findBar?.applyTheme()
         pinnedOutputViews.values.forEach { $0.applyTheme() }
         views.values.forEach {
             $0.needsRender = true
             if $0.isInCopyMode { $0.updateCopyModeOverlay() }
         }
+        browserControllers.values.forEach { $0.applyTheme() }
         layoutPanes()
         refreshHeaders()
         window?.invalidateCursorRects(for: self)
@@ -1534,16 +1805,27 @@ final class TabContentView: NSView {
         let resolvedPinned = pinned ?? (tab != nil ? tab?.pinned : controller?.pinned)
         let resolvedMuted = muted ?? (tab != nil ? tab?.muted : controller?.muted)
         let resolvedUnread = unread ?? (tab != nil ? tab?.unread : controller?.unread)
+        let floatingPanes = floating.compactMap(\.savedPane)
+        let floatingBrowsers = floating.compactMap(\.savedBrowser)
         return TabLayout(title: title, root: root.layoutNode, focused: focusedPane.id, zoomed: zoomedPane?.id,
                          handoff: resolvedHandoff,
                          wall: resolvedWall,
-                         floating: floating.isEmpty ? nil : floating.map(\.saved),
+                         floating: floatingPanes.isEmpty ? nil : floatingPanes,
+                         floatingBrowsers: floatingBrowsers.isEmpty ? nil : floatingBrowsers,
                          floatingHidden: floatingHidden ? true : nil,
+                         focusedBrowser: focusedSurface.browserID,
+                         zoomedBrowser: zoomedSurface?.browserID,
                          pinned: resolvedPinned == true ? true : nil,
                          muted: resolvedMuted == true ? true : nil,
                          unread: resolvedUnread == true ? true : nil)
     }
 
-    /// The host of this tab's panes.
-    var host: HostId { root.panes.first?.host ?? localHost }
+    /// The host of this tab's panes (or browser surfaces when browser-only).
+    var host: HostId {
+        root.panes.first?.host
+            ?? floating.compactMap(\.target.paneKey).first?.host
+            ?? root.browsers.first?.effectiveHost
+            ?? floating.compactMap(\.browserSpec).first?.effectiveHost
+            ?? localHost
+    }
 }

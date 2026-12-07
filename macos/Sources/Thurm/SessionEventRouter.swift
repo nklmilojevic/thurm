@@ -251,11 +251,26 @@ extension SessionManager {
             func onHost(_ node: LayoutNode) -> LayoutNode {
                 switch node {
                 case .pane(let pane): return .pane(PaneKey(daemon, pane.id))
+                case .browser(var spec):
+                    if daemon != localHost && spec.host == nil { spec.host = daemon }
+                    return .browser(spec)
                 case .split(let dir, let ratio, let first, let second):
                     return .split(dir: dir, ratio: ratio, first: onHost(first), second: onHost(second))
                 }
             }
             tab.root = onHost(tab.root)
+            if daemon != localHost, let floatingBrowsers = tab.floatingBrowsers {
+                tab.floatingBrowsers = floatingBrowsers.map { card in
+                    var next = card
+                    if next.host == nil { next.host = daemon }
+                    return next
+                }
+            }
+            guard let sanitized = tab.sanitizingBrowsers() else {
+                failure = "invalid browser layout"
+                return
+            }
+            tab = sanitized
             let moved = Set(tab.root.panes)
             for pane in tab.root.panes {
                 guard let info = fetchPaneInfo(pane) else {
@@ -593,6 +608,8 @@ extension SessionManager {
                 controller.todoInspector.updateFocus(pane)
             }
             controller.setTodoInspector(open: open, list: list, host: list != nil ? daemon : nil)
+        case "BrowserOpen", "BrowserNavigate", "BrowserClose":
+            BrowserManager.shared.handleUiCommand(v.name, payload: d, sourceHost: daemon)
         default:
             tlog("unknown UI command \(v.name)")
         }

@@ -1048,6 +1048,91 @@ final class ExtensionsTests: XCTestCase {
         XCTAssertEqual(replies.first?.1["id"] as? UInt64, 11)
         XCTAssertEqual((replies.first?.1["result"] as? [String: Any])?["opened"] as? Bool, false)
     }
+
+    /// `ui_contract.json` browser requests (`browser_open`, `browser_wait`) and replies match the
+    /// daemon contract, dispatch directly via `Extensions.handle` even when backgrounded, and honor
+    /// `ui.cancel` without emitting stale replies.
+    func testBrowserUiContractMatchesDaemon() throws {
+        let url = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("crates/thurm-proto/tests/ui_contract.json")
+        let contract = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: url)) as? [String: Any])
+        let requests = try XCTUnwrap(contract["requests"] as? [[String: Any]])
+        let replies = try XCTUnwrap(contract["replies"] as? [[String: Any]])
+        XCTAssertGreaterThanOrEqual(requests.count, 8)
+        XCTAssertGreaterThanOrEqual(replies.count, 8)
+
+        let openContract = requests[6]
+        let waitContract = requests[7]
+        let openReplyContract = replies[6]
+        let waitReplyContract = replies[7]
+
+        XCTAssertEqual(jsonString(openContract["kind"]), "browser_open")
+        XCTAssertEqual(jsonUInt64(openContract["id"]), 7)
+        XCTAssertEqual(jsonString(waitContract["kind"]), "browser_wait")
+        XCTAssertEqual(jsonUInt64(waitContract["id"]), 8)
+
+        let mgr = BrowserManager.shared
+        let savedHooks = (mgr.onOpenSurface, mgr.onCloseSurface, mgr.onFocusSurface, mgr.resolvePaneHost)
+        let ext = Extensions.shared
+        let savedExt = (ext.uiHostReplies, ext.isAppActive)
+        defer {
+            mgr.onOpenSurface = savedHooks.0
+            mgr.onCloseSurface = savedHooks.1
+            mgr.onFocusSurface = savedHooks.2
+            mgr.resolvePaneHost = savedHooks.3
+            mgr.resetAllForTesting()
+            ext.uiHostReplies = savedExt.0
+            ext.isAppActive = savedExt.1
+        }
+        mgr.resetAllForTesting()
+        mgr.onOpenSurface = { _, _ in true }
+        mgr.resolvePaneHost = { _ in localHost }
+
+        var sentReplies: [(HostId, [String: Any])] = []
+        ext.uiHostReplies = { host, payload in sentReplies.append((host, payload)) }
+        // Browser requests bypass modal background queuing (`isAppActive == false`).
+        ext.isAppActive = { false }
+
+        ext.handle(["name": "ui.request", "payload": JSON.encode(openContract)], host: localHost)
+        XCTAssertEqual(sentReplies.count, 1)
+        XCTAssertEqual(sentReplies[0].0, localHost)
+        XCTAssertEqual(jsonUInt64(sentReplies[0].1["id"]), jsonUInt64(openReplyContract["id"]))
+        XCTAssertNil(sentReplies[0].1["error"])
+
+        let openResult = try XCTUnwrap(sentReplies[0].1["result"] as? [String: Any])
+        let expectedOpenResult = try XCTUnwrap(openReplyContract["result"] as? [String: Any])
+        XCTAssertEqual(jsonString(openResult["id"]), jsonString(expectedOpenResult["id"]))
+        XCTAssertEqual(jsonString(openResult["url"]), jsonString(expectedOpenResult["url"]))
+        XCTAssertEqual(jsonString(openResult["logical_url"]), jsonString(expectedOpenResult["logical_url"]))
+        XCTAssertEqual(jsonString(openResult["mode"]), jsonString(expectedOpenResult["mode"]))
+        XCTAssertEqual(jsonBool(openResult["minimized"]), jsonBool(expectedOpenResult["minimized"]))
+
+        // Verify expected wait reply contract schema & round-trip.
+        let expectedWaitResult = try XCTUnwrap(waitReplyContract["result"] as? [String: Any])
+        XCTAssertEqual(jsonUInt64(waitReplyContract["id"]), 8)
+        XCTAssertEqual(jsonBool(expectedWaitResult["satisfied"]), true)
+        XCTAssertEqual(jsonString(expectedWaitResult["url"]), "http://localhost:5173/app")
+        XCTAssertEqual(jsonString(expectedWaitResult["title"]), "Dev App")
+
+        // Sending `browser_wait` (15s timeout) and cancelling via `ui.cancel` aborts the wait immediately
+        // and suppresses any stale `ui.reply`.
+        sentReplies.removeAll()
+        ext.handle(["name": "ui.request", "payload": JSON.encode(waitContract)], host: localHost)
+        XCTAssertEqual(mgr.inFlightCancelCountForTesting, 1)
+        let waitCtrl = try XCTUnwrap(mgr.controllers["preview-1"])
+        XCTAssertEqual(waitCtrl.activeWaitCancelCountForTesting, 1)
+
+        ext.handle(["name": "ui.cancel", "payload": JSON.encode(["id": 8])], host: localHost)
+        XCTAssertEqual(mgr.inFlightCancelCountForTesting, 0)
+        XCTAssertEqual(waitCtrl.activeWaitCancelCountForTesting, 0)
+
+        RunLoop.main.run(until: Date().addingTimeInterval(0.15))
+        XCTAssertTrue(sentReplies.isEmpty, "ui.cancel must suppress ui.reply without emitting stale replies: \(sentReplies)")
+        XCTAssertEqual(mgr.inFlightCancelCountForTesting, 0)
+        XCTAssertEqual(waitCtrl.activeWaitCancelCountForTesting, 0)
+    }
 }
 
 private final class PaneActionView: NSView {

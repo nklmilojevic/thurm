@@ -3,6 +3,7 @@
 
 export type LayoutNode =
   | { type: "pane"; id: number; host?: string }
+  | { type: "browser"; id: string; url: string; title?: string; host?: string; pane?: number }
   | { type: "split"; dir: "right" | "down" | "left" | "up"; ratio: number; first: LayoutNode; second: LayoutNode };
 export type Tab = { workspace: string; title?: string; root: LayoutNode; focused: number };
 export type Rect = { x: number; y: number; w: number; h: number };
@@ -28,6 +29,7 @@ export function tabsOf(layout: any): Tab[] {
 /** This daemon's panes in a split tree (a remote host's are someone else's). */
 export function leaves(n: LayoutNode): number[] {
   if (n.type === "pane") return n.host ? [] : [n.id];
+  if (n.type === "browser") return [];
   return [...leaves(n.first), ...leaves(n.second)];
 }
 
@@ -40,6 +42,10 @@ export function place(n: LayoutNode, r: Rect, out: Map<number, Rect>, remote: Re
   if (n.type === "pane") {
     if (n.host) remote.push(r);
     else out.set(n.id, r);
+    return;
+  }
+  if (n.type === "browser") {
+    remote.push(r);
     return;
   }
   const horizontal = n.dir === "right" || n.dir === "left";
