@@ -278,6 +278,7 @@ impl Daemon {
         let size_owner = Arc::new(AtomicU64::new(0));
         let suspended_flag = Arc::new(AtomicBool::new(false));
         let typed_init = p.typed;
+        let initial_size = p.info.size;
         let pane = Arc::new(Pane {
             id,
             agent_stream: Mutex::new(None),
@@ -343,6 +344,7 @@ impl Daemon {
                 compress_done: false,
                 next_attach_gen: 0,
                 ring: OutputRing::new(),
+                replay: crate::replay::ReplayRing::new(initial_size),
                 last_activity: Instant::now(),
                 suspend_epoch: 0,
                 suspend: suspend::SuspendState::Active,
@@ -628,6 +630,8 @@ impl Daemon {
                     && st.term.has_kitty_graphics();
                 update_carry(&mut st.forwarded_carry, &data);
                 st.ring.push_output(&data);
+                let password_mode = st.pty.password_mode() || st.info.password_input;
+                st.replay.push_output(&data, password_mode);
                 let pending_attach = if !quiet && !st.subscribers.is_empty() {
                     self.forward_output(pane, &mut st, data)
                 } else {

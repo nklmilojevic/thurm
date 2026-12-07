@@ -69,6 +69,7 @@ impl Daemon {
             st.term.resize(size);
             st.info.size = size;
             st.ring.push_resize(size);
+            st.replay.push_resize(size);
             self.send_subscribers(st, Event::Resized { pane, size });
             client.add_attached(pane);
             let pending = st.prepare_attach(p, vec![(client.clone(), false)]);
@@ -95,6 +96,7 @@ impl Daemon {
             st.term.resize(size);
             st.info.size = size;
             st.ring.push_resize(size);
+            st.replay.push_resize(size);
             self.send_subscribers(
                 st,
                 Event::Resized {

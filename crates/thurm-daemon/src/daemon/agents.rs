@@ -299,7 +299,12 @@ impl Daemon {
         let Some(agent) = st.agent.state().map(|a| a.name.clone()) else {
             return;
         };
-        if st.info.password_input || self.ai.unavailable().is_some() {
+        if st.pty.password_mode()
+            || st.info.password_input
+            || st.term.has_concealed_cells()
+            || thurm_term::redact::looks_like_password_prompt(screen)
+            || self.ai.unavailable().is_some()
+        {
             return;
         }
         let tail = crate::agents::tail(screen, 20);
@@ -337,17 +342,50 @@ impl Daemon {
     pub(super) fn explain(&self, pane: PaneId) -> Result<String, String> {
         if !self.config.read().ai.explain() {
             return Err(
-                "explaining needs the on-device model: set `enabled = true` under [ai] \
+                "explaining needs an AI backend: set `enabled = true` under [ai] \
                  in the config (`thurm set ai.enabled true`)"
                     .into(),
             );
         }
-        let (output, exit) = self.with_awake_pane(pane, |_, st| {
-            (st.term.last_command(150), st.info.last_exit_status)
+        enum ExplainPrep {
+            Suppressed,
+            NoCommand,
+            Ready { output: String, exit: Option<i32> },
+        }
+        let prep = self.with_awake_pane(pane, |_, st| {
+            if st.pty.password_mode() || st.info.password_input || st.term.has_concealed_cells() {
+                return ExplainPrep::Suppressed;
+            }
+            let screen = st.term.screen_text();
+            if thurm_term::redact::looks_like_password_prompt(&screen) {
+                return ExplainPrep::Suppressed;
+            }
+            let Some(output) = st.term.last_command(150) else {
+                return ExplainPrep::NoCommand;
+            };
+            if thurm_term::redact::looks_like_password_prompt(&output) {
+                return ExplainPrep::Suppressed;
+            }
+            ExplainPrep::Ready {
+                output,
+                exit: st.info.last_exit_status,
+            }
         })?;
-        let output = output.ok_or(
-            "no finished command to explain (shell integration marks where commands start)",
-        )?;
+        let (output, exit) = match prep {
+            ExplainPrep::Suppressed => {
+                return Err(
+                    "cannot send terminal output to AI while a password or concealed prompt is active"
+                        .into(),
+                );
+            }
+            ExplainPrep::NoCommand => {
+                return Err(
+                    "no finished command to explain (shell integration marks where commands start)"
+                        .into(),
+                );
+            }
+            ExplainPrep::Ready { output, exit } => (output, exit),
+        };
         let text = self.ai.ask(&ai::explain(&output, exit))?;
         Ok(text.trim().to_owned())
     }
@@ -547,24 +585,29 @@ impl Daemon {
         if ai_cfg.notifications()
             && (done || matches!(state, NoticeState::Waiting | NoticeState::Blocked))
             && !st.agent.program_reported()
+            && !st.pty.password_mode()
             && !st.info.password_input
+            && !st.term.has_concealed_cells()
             && self.ai.unavailable().is_none()
         {
-            let job = AiJob::Detail {
-                pane,
-                episode: st.agent.episode(),
-                done,
-                agent: a.name.clone(),
-                hint: a.message.clone(),
-                screen: crate::agents::tail(&st.term.screen_text(), AI_SCREEN_LINES),
-                notify: notify.clone(),
-                sound: notice.sound.clone(),
-                push_kind,
-                escalated,
-                policy_rule: policy_rule.clone(),
-            };
-            if self.ai_tx.try_send(job).is_ok() {
-                return Vec::new();
+            let full_screen = st.term.screen_text();
+            if !thurm_term::redact::looks_like_password_prompt(&full_screen) {
+                let job = AiJob::Detail {
+                    pane,
+                    episode: st.agent.episode(),
+                    done,
+                    agent: a.name.clone(),
+                    hint: a.message.clone(),
+                    screen: crate::agents::tail(&full_screen, AI_SCREEN_LINES),
+                    notify: notify.clone(),
+                    sound: notice.sound.clone(),
+                    push_kind,
+                    escalated,
+                    policy_rule: policy_rule.clone(),
+                };
+                if self.ai_tx.try_send(job).is_ok() {
+                    return Vec::new();
+                }
             }
         }
         let permission = a.permission.filter(|_| !done);
