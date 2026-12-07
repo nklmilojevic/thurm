@@ -4,8 +4,9 @@ extension TabContentView {
     // MARK: Divider dragging & card edge resizing
 
     func dividerAt(_ point: NSPoint) -> SplitDivider? {
-        SplitLayoutGeometry.dividerAt(point, dividers: currentDividers, cardFrames: cardFrames,
-                                      band: FloatingGeometry.band)
+        if pinnedOutputCardFrames.contains(where: { $0.contains(point) }) { return nil }
+        return SplitLayoutGeometry.dividerAt(point, dividers: currentDividers, cardFrames: cardFrames,
+                                             band: FloatingGeometry.band)
     }
 
     /// The card whose edge is at `point`, and which edges: the frontmost card there, as a
@@ -83,7 +84,12 @@ extension TabContentView {
     }
 
     override func mouseMoved(with event: NSEvent) {
-        setDividerHighlight(dividerAt(convert(event.locationInWindow, from: nil))?.path)
+        let p = convert(event.locationInWindow, from: nil)
+        if pinnedOutputCardFrames.contains(where: { $0.contains(p) }) {
+            setDividerHighlight(nil)
+        } else {
+            setDividerHighlight(dividerAt(p)?.path)
+        }
         handlePointerMoved(inWindow: event.locationInWindow)
     }
 
@@ -101,18 +107,34 @@ extension TabContentView {
                                        owner: self))
     }
 
+    static func dividerCursorRects(
+        dividers: [SplitDivider],
+        cardFrames: [(PaneKey, CGRect)],
+        pinnedFrames: [CGRect],
+        band: CGFloat = FloatingGeometry.band
+    ) -> [(rect: CGRect, axis: SplitAxis)] {
+        let holes = (cardFrames.map(\.1) + pinnedFrames).map { $0.insetBy(dx: -band, dy: -band) }
+        var result: [(rect: CGRect, axis: SplitAxis)] = []
+        for d in dividers {
+            for rect in FloatingGeometry.uncovered(d.hitRect, axis: d.axis, by: holes) {
+                result.append((rect: rect, axis: d.axis))
+            }
+        }
+        return result
+    }
+
     override func resetCursorRects() {
         let band = FloatingGeometry.band
         let cards = cardFrames
+        let pinnedFrames = pinnedOutputCardFrames
         let holes = cards.map { $0.1.insetBy(dx: -band, dy: -band) }
-        for d in currentDividers {
-            for rect in FloatingGeometry.uncovered(d.hitRect, axis: d.axis, by: holes) {
-                addCursorRect(rect, cursor: d.axis == .horizontal ? .resizeLeftRight : .resizeUpDown)
-            }
+        let pinnedHoles = pinnedFrames.map { $0.insetBy(dx: -band, dy: -band) }
+        for entry in Self.dividerCursorRects(dividers: currentDividers, cardFrames: cards, pinnedFrames: pinnedFrames, band: band) {
+            addCursorRect(entry.rect, cursor: entry.axis == .horizontal ? .resizeLeftRight : .resizeUpDown)
         }
         for (i, (id, r)) in cards.enumerated() where floating.first(where: { $0.pane == id })?.zoomed == false {
-            // A card's edges under the cards in front of it don't resize it (see `cardEdges`).
-            let above = holes[(i + 1)...]
+            // A card's edges under the cards (or pinned output cards) in front of it don't resize it.
+            let above = Array(holes[(i + 1)...]) + pinnedHoles
             let b2 = band * 2
             let parts: [(CGRect, FloatingEdges)] = [
                 (CGRect(x: r.minX - band, y: r.minY + band, width: b2, height: r.height - b2), .left),

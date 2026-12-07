@@ -428,7 +428,9 @@ extension TerminalView {
             hoveredBlockId = nil
         } else {
             commandBlocks = commandBlocksFetcherForTesting?(pane) ?? Core.shared.commandBlocks(pane)
-            if let hovered = hoveredBlockId, !commandBlocks.contains(where: { $0.id == hovered }) {
+            if isInCopyMode {
+                hoveredBlockId = nil
+            } else if let hovered = hoveredBlockId, !commandBlocks.contains(where: { $0.id == hovered }) {
                 hoveredBlockId = nil
             }
         }
@@ -437,11 +439,12 @@ extension TerminalView {
 
     func updateStickyCommandHeader() {
         let altScreen = (renderer.snapshot.info.modes & TermMode.altScreen) != 0
-        guard !isDetached, !isOffline, !isHiddenOrHasHiddenAncestor,
+        guard !isDetached, !isOffline, !isHiddenOrHasHiddenAncestor, !isInCopyMode,
               let stickyBlock = CommandBlockUIState.stickyBlock(
                   in: commandBlocks,
                   altScreen: altScreen,
-                  displayOffset: renderer.snapshot.info.display_offset
+                  displayOffset: renderer.snapshot.info.display_offset,
+                  copyModeActive: isInCopyMode
               )
         else {
             stickyCommandHeader?.isHidden = true
@@ -488,6 +491,7 @@ extension TerminalView {
     }
 
     func updateCopyModeOverlay() {
+        defer { updateStickyCommandHeader() }
         guard let state = copyModeState else {
             copyModePill?.removeFromSuperview()
             copyModePill = nil

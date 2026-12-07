@@ -4305,3 +4305,237 @@ fn command_blocks_eviction_reset_clear_and_restore_scrollback() {
     t_res.restore_scrollback(&bytes).unwrap();
     assert!(t_res.command_blocks().is_empty());
 }
+
+#[test]
+fn command_block_partial_eviction_preserves_row_zero_and_col_zero() {
+    // 1. Multi-row surviving output after prompt_anchor & command_end_anchor are evicted:
+    // row 0 of surviving output must NOT be skipped.
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 40,
+            rows: 6,
+            cell_width: 10,
+            cell_height: 20,
+        },
+        EngineConfig {
+            scrollback: 20,
+            ..Default::default()
+        },
+    );
+    let mut big = String::new();
+    for i in 0..400 {
+        big.push_str(&format!("line-{i:03} {}\r\n", "a".repeat(25)));
+    }
+    run_shell_cmd(&mut t, "big", &big, 1, 1);
+    let id = t.command_blocks()[0].id;
+    // Simulate partial eviction directly if Ghostty evicted in page granularity, or verify
+    // anchor resolution when prompt_anchor & command_end_anchor are None while end_anchor survives:
+    if t.blocks[0]
+        .prompt_anchor
+        .as_ref()
+        .and_then(|a| a.screen_point())
+        .is_some()
+    {
+        // Force the exact partial-eviction anchor state (prompt & cmd_end evicted, output & end alive).
+        t.blocks[0].prompt_anchor = None;
+        t.blocks[0].command_end_anchor = None;
+        t.blocks[0].output_anchor = t.vt.track(0, 0);
+    }
+    let blocks = t.command_blocks();
+    assert_eq!(blocks.len(), 1);
+    let expected_row0 = t.extract_row_plain(-(t.vt.history() as i32), 0).0;
+    let extracted = t.block_output_text(id, 0).unwrap();
+    assert!(
+        extracted.starts_with(&expected_row0),
+        "row 0 missing from extracted output: {extracted:?} vs {expected_row0:?}"
+    );
+    assert!(blocks[0].total_output_lines >= 1);
+
+    // 2. Single surviving row at row 0 (output_anchor evicted, end_anchor survives at row 0):
+    // column 0 must NOT be sliced off!
+    let mut t2 = term(40, 6);
+    t2.advance(b"Z_FIRST_COL\r\n");
+    t2.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07one\r\n\x1b]633;E;one\x07\x1b]133;C\x07out\r\n\x1b]133;D;0\x07");
+    let id2 = t2.command_blocks()[0].id;
+    t2.blocks[0].prompt_anchor = None;
+    t2.blocks[0].command_end_anchor = None;
+    t2.blocks[0].output_anchor = None;
+    t2.blocks[0].end_anchor = t2.vt.track(10, 0);
+    let b2 = &t2.command_blocks()[0];
+    assert_eq!(b2.total_output_lines, 1);
+    assert_eq!(t2.block_output_text(id2, 0).as_deref(), Some("Z_FIRST_COL"));
+}
+
+#[test]
+fn command_block_narrowing_resize_preserves_wrapped_output_tail() {
+    let mut t = term(80, 10);
+    let line60 = format!("{}{}", "A".repeat(40), "B".repeat(20));
+    run_shell_cmd(&mut t, "long", &format!("{line60}\r\n"), 1, 1);
+    let id = t.command_blocks()[0].id;
+    assert_eq!(t.block_output_text(id, 0).as_deref(), Some(line60.as_str()));
+
+    t.resize(PaneSize {
+        cols: 40,
+        rows: 10,
+        cell_width: 10,
+        cell_height: 20,
+    });
+    t.resize_hold = None;
+    let blocks = t.command_blocks();
+    assert_eq!(blocks[0].total_output_lines, 2);
+    assert_eq!(t.block_output_text(id, 0).as_deref(), Some(line60.as_str()));
+    assert_eq!(t.block_failure_context(id).unwrap().output_tail, line60);
+    assert_eq!(t.toggle_block_fold(id), Some(true));
+    let mut view = ClientView::new();
+    let s = t.snapshot(1, &mut view).unwrap();
+    assert_eq!(row_text(&s.frame, 0), "$ long");
+    assert_eq!(row_text(&s.frame, 1), "");
+    assert_eq!(row_text(&s.frame, 2), "");
+}
+
+#[test]
+fn copy_mode_suspends_folded_ui_metadata_and_blocks_fold_mutation() {
+    let mut t = term(30, 8);
+    let out: String = (0..10).map(|i| format!("line-{i}\r\n")).collect();
+    run_shell_cmd(&mut t, "seq", &out, 0, 1);
+    let id = t.command_blocks()[0].id;
+    assert_eq!(t.toggle_block_fold(id), Some(true));
+
+    let _ = t.enter_copy_mode();
+    let cm_blocks = t.command_blocks();
+    assert!(!cm_blocks[0].folded);
+    assert_eq!(cm_blocks[0].hidden_output_lines, 0);
+    assert_eq!(t.toggle_block_fold(id), None);
+    assert!(!t.set_block_folded(id, false));
+
+    assert!(t.exit_copy_mode());
+    let resumed = t.command_blocks();
+    assert!(resumed[0].folded);
+    assert_eq!(resumed[0].hidden_output_lines, 10);
+}
+
+#[test]
+fn scrollback_zero_single_block_scrolled_off_screen_is_evicted() {
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 30,
+            rows: 4,
+            cell_width: 10,
+            cell_height: 20,
+        },
+        EngineConfig {
+            scrollback: 0,
+            ..Default::default()
+        },
+    );
+    run_shell_cmd(&mut t, "failcmd", "SECRET_ERR\r\n", 1, 1);
+    for i in 0..10 {
+        t.advance(format!("unrelated-{i}\r\n").as_bytes());
+    }
+    assert!(t.command_blocks().is_empty());
+
+    // Also verify single-advance bulk scroll off screen with scrollback: 0.
+    let mut t2 = Terminal::new(
+        PaneSize {
+            cols: 30,
+            rows: 4,
+            cell_width: 10,
+            cell_height: 20,
+        },
+        EngineConfig {
+            scrollback: 0,
+            ..Default::default()
+        },
+    );
+    t2.advance(
+        b"\x1b]133;A\x07$ \x1b]133;B\x07fail2\r\n\x1b]633;E;fail2\x07\x1b]133;C\x07SECRET2\r\n\x1b]133;D;1\x07u0\r\nu1\r\nu2\r\nu3\r\nu4\r\nu5\r\n",
+    );
+    assert!(t2.command_blocks().is_empty());
+}
+
+#[test]
+fn command_start_at_col_zero_or_before_newline_does_not_corrupt_output() {
+    let mut t = term(40, 6);
+    t.advance(b"\x1b]133;A\x07$ \x1b]133;B\x07true        RPROMPT\x1b[1;7H\x1b]633;E;true\x07\x1b]133;C\x07\r\n\x1b]133;D;0\x07");
+    let b0 = &t.command_blocks()[0];
+    assert_eq!(b0.total_output_lines, 0);
+    assert_eq!(t.block_output_text(b0.id, 0).as_deref(), Some(""));
+
+    let mut t2 = term(40, 6);
+    t2.advance(b"\x1b]133;A\x07\x1b]133;C\x07hello\r\n\x1b]133;D;0\x07");
+    let id2 = t2.command_blocks()[0].id;
+    assert_eq!(t2.command_blocks()[0].total_output_lines, 1);
+    assert_eq!(t2.block_output_text(id2, 0).as_deref(), Some("hello"));
+}
+
+#[test]
+fn evicting_folded_block_while_scrolled_up_preserves_viewport_offset() {
+    let mut t = Terminal::new(
+        PaneSize {
+            cols: 80,
+            rows: 6,
+            cell_width: 10,
+            cell_height: 20,
+        },
+        EngineConfig {
+            scrollback: 200,
+            ..Default::default()
+        },
+    );
+    let big: String = (0..400)
+        .map(|i| format!("row-{i:03} {}\r\n", "x".repeat(60)))
+        .collect();
+    run_shell_cmd(&mut t, "big", &big, 0, 1);
+    let big_id = t.command_blocks()[0].id;
+    assert_eq!(t.toggle_block_fold(big_id), Some(true));
+    let after: String = (0..20).map(|i| format!("after-{i}\r\n")).collect();
+    run_shell_cmd(&mut t, "b2", &after, 0, 1);
+    t.scroll(ScrollCmd::Offset(10));
+
+    let mut view = ClientView::new();
+    let _ = t.snapshot(1, &mut view).unwrap();
+    let mut checked = false;
+    for i in 0..500 {
+        t.advance(format!("pad-{i:04}\r\n").as_bytes());
+        if t.command_blocks().iter().all(|b| b.id != big_id) {
+            let s = t.snapshot(1, &mut view).unwrap();
+            assert!(s.frame.display_offset > 0, "viewport snapped to bottom");
+            checked = true;
+            break;
+        }
+    }
+    assert!(checked, "folded block should have evicted");
+}
+
+#[test]
+fn visible_matches_does_not_starve_past_folded_matches() {
+    let mut t = term(80, 10);
+    let spam = "foo foo foo foo foo foo foo foo foo foo\r\n".repeat(120);
+    run_shell_cmd(&mut t, "spam", &spam, 0, 1);
+    let b1 = t.command_blocks()[0].id;
+    run_shell_cmd(&mut t, "after", "foo visible\r\n", 0, 1);
+    assert_eq!(t.toggle_block_fold(b1), Some(true));
+    t.scroll(ScrollCmd::Top);
+    assert!(t.search(Some("foo"), SearchDirection::Backward));
+    assert!(t.command_blocks()[0].folded);
+    let mut view = ClientView::new();
+    let snap = t.snapshot(1, &mut view).unwrap();
+    let has_match = snap
+        .frame
+        .lines
+        .iter()
+        .any(|l| l.cells.iter().any(|c| c.flags & cf::SEARCH_MATCH != 0));
+    assert!(has_match);
+}
+
+#[test]
+fn command_blocks_strip_8bit_c1_escape_sequences() {
+    let mut t = term(60, 6);
+    // 8-bit C1 CSI (\u{009B}31m ... \u{009B}0m) and 8-bit C1 OSC (\u{009D}0;evil\u{009C})
+    // encoded via 633;E \xAB unescape.
+    t.advance(b"\x1b]133;A\x07$ \x1b]633;E;\\x9b31mls\\x9b0m \\x9d0;evil\\x9c\x07\r\n\x1b]133;C\x07out\r\n\x1b]133;D;1\x07");
+    let b = &t.command_blocks()[0];
+    assert_eq!(b.command, "ls");
+    let fail = t.block_failure_context(b.id).unwrap();
+    assert_eq!(fail.command, "ls");
+}

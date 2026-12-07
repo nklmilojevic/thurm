@@ -583,6 +583,10 @@ pub struct Terminal {
     folded_display_offset: Option<usize>,
     /// Bumped whenever command block fold state or fold visibility changes.
     fold_generation: u64,
+    /// Reference row pin at the bottom of active screen when `cfg.scrollback == 0`.
+    zero_scrollback_ref: Option<(usize, vt::Tracked)>,
+    /// Cumulative lines scrolled off top while `cfg.scrollback == 0`.
+    zero_sb_scrolled_total: u64,
     #[cfg(test)]
     clock_override: Option<Instant>,
     #[cfg(test)]
@@ -990,6 +994,8 @@ impl Terminal {
             pending_command_line: None,
             folded_display_offset: None,
             fold_generation: 0,
+            zero_scrollback_ref: None,
+            zero_sb_scrolled_total: 0,
             #[cfg(test)]
             clock_override: None,
             #[cfg(test)]
@@ -1134,6 +1140,16 @@ impl Terminal {
             self.vt.set_scrollback(self.cfg.scrollback);
             self.sync_copy_mode_after_vt_change();
             if self.cfg.scrollback < old_scrollback || self.cfg.scrollback == 0 {
+                if self.cfg.scrollback == 0 {
+                    self.zero_scrollback_ref = None;
+                    let total = self.total_rows();
+                    for b in &mut self.blocks {
+                        if let Some(res) = b.resolve_anchors(total) {
+                            b.last_end_row = res.end_abs;
+                            b.zero_sb_anchor_scroll = self.zero_sb_scrolled_total;
+                        }
+                    }
+                }
                 self.reconcile_blocks_after_vt_change();
             }
         }
@@ -1205,9 +1221,30 @@ impl Terminal {
             self.last_output = Instant::now();
         }
         self.generation += 1;
-        let pre_fold_history = self
-            .fold_projection_active()
-            .then(|| self.fold_projection().projected_history(self.rows));
+        let pre_fold_pin = if self.fold_projection_active() {
+            let proj = self.fold_projection();
+            let proj_hist = proj.projected_history(self.rows);
+            let cur_off = self.display_offset();
+            let pin = if cur_off > 0 {
+                let proj_top = proj_hist.saturating_sub(cur_off);
+                let phys_top = match proj.row_at(proj_top) {
+                    ProjectedRow::Physical(p) => p,
+                    ProjectedRow::Summary {
+                        physical_first_hidden,
+                        ..
+                    } => physical_first_hidden,
+                    ProjectedRow::Blank => self.vt.history(),
+                };
+                u32::try_from(phys_top)
+                    .ok()
+                    .and_then(|y| self.vt.track(0, y))
+            } else {
+                None
+            };
+            Some((proj_hist, cur_off, pin))
+        } else {
+            None
+        };
         let was_alt = self.is_alt_screen();
         let mut chunks = Vec::new();
         self.filter.feed(bytes, &mut chunks);
@@ -1273,7 +1310,7 @@ impl Terminal {
                     .map_or(MouseFormat::X10, |&(m, ..)| m),
             };
         }
-        self.after_write_with_prev_fold(pre_fold_history);
+        self.after_write_with_prev_fold(pre_fold_pin);
         self.check_images();
         // Debounce redraws split across PTY reads. At a marked prompt, settings and title
         // updates can arrive first: wait for the input-start mark before starting this timer.
@@ -1292,7 +1329,10 @@ impl Terminal {
         self.after_write_with_prev_fold(None);
     }
 
-    fn after_write_with_prev_fold(&mut self, pre_fold_history: Option<usize>) {
+    fn after_write_with_prev_fold(
+        &mut self,
+        pre_fold_pin: Option<(usize, usize, Option<vt::Tracked>)>,
+    ) {
         if self.vt.mode(M_SYNC) {
             self.sync_since.get_or_insert_with(Instant::now);
         } else {
@@ -1329,10 +1369,10 @@ impl Terminal {
                 self.folded_display_offset = Some(match self.folded_display_offset {
                     None | Some(0) => 0,
                     Some(old_off) => {
-                        if let Some(old_hist) = pre_fold_history
-                            && new_proj_hist >= old_hist
+                        if let Some((old_hist, _, _)) = &pre_fold_pin
+                            && new_proj_hist >= *old_hist
                         {
-                            (old_off + (new_proj_hist - old_hist)).min(new_proj_hist)
+                            (old_off + (new_proj_hist - *old_hist)).min(new_proj_hist)
                         } else {
                             old_off.min(new_proj_hist)
                         }
@@ -1341,7 +1381,17 @@ impl Terminal {
                 if fold_reconciled {
                     self.frame_rows.clear();
                 }
-            } else if self.folded_display_offset.take().is_some() {
+            } else if let Some(old_off) = self.folded_display_offset.take() {
+                if old_off > 0 && self.copy_mode.is_none() && !self.is_alt_screen() {
+                    let target_vt_offset = if let Some((_, _, Some(pin))) = &pre_fold_pin
+                        && let Some((_, new_phys_top)) = pin.screen_point()
+                    {
+                        self.vt.history().saturating_sub(new_phys_top as usize)
+                    } else {
+                        old_off.min(self.vt.history())
+                    };
+                    self.set_vt_display_offset(target_vt_offset as i64);
+                }
                 self.fold_generation = self.fold_generation.wrapping_add(1);
                 self.frame_rows.clear();
             }
@@ -1495,6 +1545,8 @@ impl Terminal {
         let latest = Instant::now() + RESIZE_HOLD;
         self.resize_hold = Some((latest, latest));
         self.resize_redraw_ready = !prompt;
+        self.sample_zero_sb_scroll();
+        self.zero_scrollback_ref = None;
         self.vt
             .resize(cols, rows, size.cell_width as u32, size.cell_height as u32);
         self.cols = cols as usize;
@@ -1502,6 +1554,15 @@ impl Terminal {
         // Resizing resets the scroll region (and ends a synchronized update).
         self.scroll_region = None;
         self.after_write();
+        if self.cfg.scrollback == 0 {
+            let total = self.total_rows();
+            for b in &mut self.blocks {
+                if let Some(res) = b.resolve_anchors(total) {
+                    b.last_end_row = res.end_abs;
+                    b.zero_sb_anchor_scroll = self.zero_sb_scrolled_total;
+                }
+            }
+        }
         if self.fold_projection_active() {
             let new_proj = self.fold_projection();
             let new_proj_hist = new_proj.projected_history(self.rows);
@@ -1667,8 +1728,24 @@ impl Terminal {
             && self.blocks.iter().any(|b| b.folded)
     }
 
+    fn extend_end_abs_across_wraps(&self, mut abs_row: usize) -> usize {
+        let history = self.vt.history() as i32;
+        let max_abs = self.total_rows().saturating_sub(1);
+        while abs_row < max_abs {
+            let line = abs_row as i32 - history;
+            if self.row_wrapped(line) {
+                abs_row += 1;
+            } else {
+                break;
+            }
+        }
+        abs_row
+    }
+
     fn fold_projection(&self) -> FoldProjection {
-        FoldProjection::build(&self.blocks, self.total_rows())
+        FoldProjection::build(&self.blocks, self.total_rows(), |abs_row| {
+            self.extend_end_abs_across_wraps(abs_row)
+        })
     }
 
     fn vt_display_offset(&self) -> usize {
@@ -1854,9 +1931,40 @@ impl Terminal {
         self.pending_command_line = Some(clean);
     }
 
+    fn sample_zero_sb_scroll(&mut self) {
+        if self.cfg.scrollback != 0 || self.is_alt_screen() {
+            self.zero_scrollback_ref = None;
+            return;
+        }
+        let bottom = self.rows.saturating_sub(1);
+        if let Some((old_r, pin)) = self.zero_scrollback_ref.take()
+            && let Some((_, new_y)) = pin.screen_point()
+        {
+            let delta = old_r.saturating_sub(new_y as usize);
+            self.zero_sb_scrolled_total = self.zero_sb_scrolled_total.saturating_add(delta as u64);
+        }
+        self.zero_scrollback_ref = self
+            .vt
+            .track(0, bottom as u32)
+            .map(|p| (bottom, p));
+    }
+
+    fn row_tail_hash(&self, line: i32, start_col: usize) -> u64 {
+        let row = self.read_row(line);
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for c in row.cells.iter().skip(start_col) {
+            c.ch.hash(&mut h);
+            c.zw.hash(&mut h);
+            (c.pen.attrs & A_HIDDEN).hash(&mut h);
+        }
+        h.finish()
+    }
+
     fn on_block_prompt_start(&mut self) {
+        self.sample_zero_sb_scroll();
         let now = self.now();
         let cursor = self.cursor_point();
+        let history = self.vt.history();
         if self
             .blocks
             .back()
@@ -1866,6 +1974,7 @@ impl Terminal {
         }
         self.pending_command_line = None;
         let prompt_anchor = self.track(Point::new(cursor.line, 0));
+        let prompt_abs = (history as i64 + cursor.line as i64).max(0) as usize;
         if let Some(last) = self.blocks.back_mut()
             && last.phase == BlockPhase::Prompt
         {
@@ -1873,6 +1982,11 @@ impl Terminal {
             last.input_anchor = None;
             last.command_end_anchor = None;
             last.command_line = None;
+            last.inline_output_col = None;
+            last.pre_c_tail_hash = None;
+            last.last_end_row = prompt_abs;
+            last.end_col = 0;
+            last.zero_sb_anchor_scroll = self.zero_sb_scrolled_total;
             return;
         }
         let id = self.alloc_block_id();
@@ -1887,6 +2001,11 @@ impl Terminal {
             folded: false,
             has_output: false,
             output_below_prompt: false,
+            inline_output_col: None,
+            pre_c_tail_hash: None,
+            last_end_row: prompt_abs,
+            end_col: 0,
+            zero_sb_anchor_scroll: self.zero_sb_scrolled_total,
             prompt_anchor,
             input_anchor: None,
             command_end_anchor: None,
@@ -1909,6 +2028,7 @@ impl Terminal {
     }
 
     fn on_block_command_start(&mut self) {
+        self.sample_zero_sb_scroll();
         let now = self.now();
         let cursor = self.cursor_point();
         let history = self.vt.history();
@@ -1938,6 +2058,7 @@ impl Terminal {
             });
             let id = self.alloc_block_id();
             let prompt_anchor = self.track(Point::new(prompt_line, 0));
+            let prompt_abs = (history as i64 + prompt_line as i64).max(0) as usize;
             let input_anchor = self
                 .input_start
                 .as_ref()
@@ -1954,6 +2075,11 @@ impl Terminal {
                 folded: false,
                 has_output: false,
                 output_below_prompt: false,
+                inline_output_col: None,
+                pre_c_tail_hash: None,
+                last_end_row: prompt_abs,
+                end_col: 0,
+                zero_sb_anchor_scroll: self.zero_sb_scrolled_total,
                 prompt_anchor,
                 input_anchor,
                 command_end_anchor: None,
@@ -2000,7 +2126,8 @@ impl Terminal {
             None
         };
 
-        let cmd_end_pt = if cursor.col == 0 && cursor.line > prompt_line {
+        let post_newline_c = cursor.col == 0 && cursor.line > prompt_line;
+        let cmd_end_pt = if post_newline_c {
             let prev_line = cursor.line - 1;
             let row = self.read_row(prev_line);
             let last_col = exported_cells(&row).saturating_sub(1);
@@ -2008,15 +2135,29 @@ impl Terminal {
         } else {
             Point::new(cursor.line, cursor.col.saturating_sub(1))
         };
+        let (inline_output_col, pre_c_tail_hash) = if post_newline_c {
+            (None, None)
+        } else {
+            (
+                Some(cursor.col),
+                Some(self.row_tail_hash(cursor.line, cursor.col)),
+            )
+        };
         let cmd_end_anchor = self.track(cmd_end_pt);
         let output_anchor = self.track(Point::new(cursor.line, 0));
         let output_below_prompt = cursor.line > prompt_line;
+        let output_abs = (history as i64 + cursor.line as i64).max(0) as usize;
 
         if let Some(last) = self.blocks.back_mut() {
             last.command_line = pending.or(fallback);
             last.command_end_anchor = cmd_end_anchor;
             last.output_anchor = output_anchor;
             last.output_below_prompt = output_below_prompt;
+            last.inline_output_col = inline_output_col;
+            last.pre_c_tail_hash = pre_c_tail_hash;
+            last.last_end_row = output_abs;
+            last.end_col = 0;
+            last.zero_sb_anchor_scroll = self.zero_sb_scrolled_total;
             last.phase = BlockPhase::Running;
             last.started_at = Some(now);
             last.has_output = false;
@@ -2024,6 +2165,7 @@ impl Terminal {
     }
 
     fn on_block_command_finished(&mut self, code: Option<i32>) {
+        self.sample_zero_sb_scroll();
         let now = self.now();
         self.finalize_running_block(code, now);
     }
@@ -2043,21 +2185,52 @@ impl Terminal {
             .as_ref()
             .and_then(|t| t.screen_point())
             .map_or(cursor.line, |(_, y)| y as i32 - history);
-        let has_output = cursor.line > output_row || (cursor.line == output_row && cursor.col > 0);
-        let end_anchor = if has_output {
+        let inline_col = self.blocks[idx].inline_output_col;
+        let pre_hash = self.blocks[idx].pre_c_tail_hash;
+
+        let has_output = if let Some(start_col) = inline_col {
+            if cursor.line > output_row + 1 || (cursor.line == output_row + 1 && cursor.col > 0) {
+                true
+            } else if cursor.line == output_row + 1 && cursor.col == 0 {
+                self.row_tail_hash(output_row, start_col) != pre_hash.unwrap_or(0)
+            } else if cursor.line == output_row {
+                cursor.col > start_col
+            } else {
+                false
+            }
+        } else {
+            cursor.line > output_row || (cursor.line == output_row && cursor.col > 0)
+        };
+
+        let (end_anchor, end_abs, end_col) = if has_output {
             let end_line = if cursor.col == 0 && cursor.line > output_row {
                 cursor.line - 1
             } else {
                 cursor.line
             }
             .max(output_row);
-            self.track(Point::new(end_line, 0))
+            let row = self.read_row(end_line);
+            let col = exported_cells(&row).saturating_sub(1);
+            let anchor = self.track(Point::new(end_line, col));
+            let abs = (history + end_line).max(0) as usize;
+            (anchor, abs, col)
         } else {
-            None
+            let cmd_end_abs = self.blocks[idx]
+                .command_end_anchor
+                .as_ref()
+                .and_then(|t| t.screen_point())
+                .map_or_else(
+                    || (history + output_row).max(0) as usize,
+                    |(_, y)| y as usize,
+                );
+            (None, cmd_end_abs, 0)
         };
         let block = &mut self.blocks[idx];
         block.has_output = has_output;
         block.end_anchor = end_anchor;
+        block.last_end_row = end_abs;
+        block.end_col = end_col;
+        block.zero_sb_anchor_scroll = self.zero_sb_scrolled_total;
         block.phase = BlockPhase::Finished;
         block.exit_code = code;
         block.finished_at = Some(now);
@@ -2070,8 +2243,10 @@ impl Terminal {
         if self.is_alt_screen() {
             return false;
         }
+        self.sample_zero_sb_scroll();
         let mut fold_changed = false;
         let zero_scrollback = self.cfg.scrollback == 0;
+        let scrolled_total = self.zero_sb_scrolled_total;
 
         let mut kept: VecDeque<CommandBlock> = VecDeque::with_capacity(self.blocks.len());
         for mut block in std::mem::take(&mut self.blocks) {
@@ -2085,28 +2260,43 @@ impl Terminal {
                 .and_then(|t| t.screen_point());
             let end_pt = block.end_anchor.as_ref().and_then(|t| t.screen_point());
 
-            let evicted = match block.phase {
-                BlockPhase::Prompt => {
-                    block.prompt_anchor.is_some() && prompt_pt.is_none()
+            let zero_sb_evicted = if zero_scrollback {
+                let delta = scrolled_total.saturating_sub(block.zero_sb_anchor_scroll) as usize;
+                let pushed_past = delta > block.last_end_row;
+                let clamped_end = block.phase == BlockPhase::Finished
+                    && block.has_output
+                    && block.end_col > 0
+                    && end_pt == Some((0, 0));
+                if !pushed_past {
+                    block.last_end_row -= delta;
+                    block.zero_sb_anchor_scroll = scrolled_total;
                 }
-                BlockPhase::Running => {
-                    block.prompt_anchor.is_some()
-                        && prompt_pt.is_none()
-                        && block.output_anchor.is_some()
-                        && output_pt.is_none()
-                }
-                BlockPhase::Finished => {
-                    if block.has_output {
-                        end_pt.is_none()
-                            || (zero_scrollback
-                                && matches!((output_pt, end_pt), (Some((_, oy)), Some((_, ey))) if ey < oy))
-                    } else if block.output_anchor.is_some() {
-                        output_pt.is_none()
-                    } else {
-                        block.prompt_anchor.is_some() && prompt_pt.is_none()
-                    }
-                }
+                pushed_past || clamped_end
+            } else {
+                false
             };
+
+            let evicted = zero_sb_evicted
+                || match block.phase {
+                    BlockPhase::Prompt => block.prompt_anchor.is_some() && prompt_pt.is_none(),
+                    BlockPhase::Running => {
+                        block.prompt_anchor.is_some()
+                            && prompt_pt.is_none()
+                            && block.output_anchor.is_some()
+                            && output_pt.is_none()
+                    }
+                    BlockPhase::Finished => {
+                        if block.has_output {
+                            end_pt.is_none()
+                                || (zero_scrollback
+                                    && matches!((output_pt, end_pt), (Some((_, oy)), Some((_, ey))) if ey < oy))
+                        } else if block.output_anchor.is_some() {
+                            output_pt.is_none()
+                        } else {
+                            block.prompt_anchor.is_some() && prompt_pt.is_none()
+                        }
+                    }
+                };
             if evicted {
                 if block.folded {
                     fold_changed = true;
@@ -2176,8 +2366,20 @@ impl Terminal {
             BlockPhase::Running => {
                 let cursor = self.cursor_point();
                 let cursor_abs = (history + cursor.line).max(0) as usize;
-                let has_out = cursor_abs > res.output_abs
-                    || (cursor_abs == res.output_abs && cursor.col > 0);
+                let has_out = if let Some(start_col) = block.inline_output_col
+                    && res.command_end_alive
+                {
+                    cursor_abs > res.output_abs + 1
+                        || (cursor_abs == res.output_abs + 1 && cursor.col > 0)
+                        || (cursor_abs == res.output_abs + 1
+                            && cursor.col == 0
+                            && self.row_tail_hash(res.output_abs as i32 - history, start_col)
+                                != block.pre_c_tail_hash.unwrap_or(0))
+                        || (cursor_abs == res.output_abs && cursor.col > start_col)
+                } else {
+                    cursor_abs > res.output_abs
+                        || (cursor_abs == res.output_abs && cursor.col > 0)
+                };
                 if !has_out {
                     return None;
                 }
@@ -2186,42 +2388,59 @@ impl Terminal {
                 } else {
                     cursor_abs
                 };
-                if res.output_abs == res.command_end_abs && end_abs == res.command_end_abs {
+                if res.command_end_alive && block.inline_output_col == Some(0) {
                     Some((
                         res.output_abs as i32 - history,
                         end_abs as i32 - history,
-                        Some(res.command_end_col + 1),
+                        None,
                     ))
+                } else if res.command_end_alive
+                    && res.output_abs == res.command_end_abs
+                    && end_abs == res.command_end_abs
+                {
+                    Some((
+                        res.output_abs as i32 - history,
+                        end_abs as i32 - history,
+                        block.inline_output_col,
+                    ))
+                } else if res.first_hidden_abs > end_abs {
+                    None
                 } else {
-                    let start_abs = res.output_abs.max(res.command_end_abs.saturating_add(1));
-                    if start_abs > end_abs {
-                        None
-                    } else {
-                        Some((start_abs as i32 - history, end_abs as i32 - history, None))
-                    }
+                    Some((
+                        res.first_hidden_abs as i32 - history,
+                        end_abs as i32 - history,
+                        None,
+                    ))
                 }
             }
             BlockPhase::Finished => {
                 if !block.has_output {
                     return None;
                 }
-                if res.output_abs == res.command_end_abs && res.end_abs == res.command_end_abs {
+                let end_abs = self.extend_end_abs_across_wraps(res.end_abs);
+                if res.command_end_alive && block.inline_output_col == Some(0) {
                     Some((
                         res.output_abs as i32 - history,
-                        res.end_abs as i32 - history,
-                        Some(res.command_end_col + 1),
+                        end_abs as i32 - history,
+                        None,
                     ))
+                } else if res.command_end_alive
+                    && res.output_abs == res.command_end_abs
+                    && end_abs == res.command_end_abs
+                {
+                    Some((
+                        res.output_abs as i32 - history,
+                        end_abs as i32 - history,
+                        block.inline_output_col,
+                    ))
+                } else if res.first_hidden_abs > end_abs {
+                    None
                 } else {
-                    let start_abs = res.first_hidden_abs;
-                    if start_abs > res.end_abs {
-                        None
-                    } else {
-                        Some((
-                            start_abs as i32 - history,
-                            res.end_abs as i32 - history,
-                            None,
-                        ))
-                    }
+                    Some((
+                        res.first_hidden_abs as i32 - history,
+                        end_abs as i32 - history,
+                        None,
+                    ))
                 }
             }
         }
@@ -2234,7 +2453,7 @@ impl Terminal {
         let physical_total_rows = self.total_rows();
         let history = self.vt.history();
         let fold_active = self.fold_projection_active();
-        let projection = fold_active.then(|| FoldProjection::build(&self.blocks, physical_total_rows));
+        let projection = fold_active.then(|| self.fold_projection());
         let viewport_top = if let Some(proj) = &projection {
             proj.projected_history(self.rows)
                 .saturating_sub(self.display_offset())
@@ -2254,8 +2473,22 @@ impl Terminal {
                 match block.phase {
                     BlockPhase::Prompt => (0, 0, res.prompt_abs, res.prompt_abs),
                     BlockPhase::Running => {
-                        let has_out = cursor_abs > res.output_abs
-                            || (cursor_abs == res.output_abs && cursor.col > 0);
+                        let has_out = if let Some(start_col) = block.inline_output_col
+                            && res.command_end_alive
+                        {
+                            cursor_abs > res.output_abs + 1
+                                || (cursor_abs == res.output_abs + 1 && cursor.col > 0)
+                                || (cursor_abs == res.output_abs + 1
+                                    && cursor.col == 0
+                                    && self.row_tail_hash(
+                                        res.output_abs as i32 - history as i32,
+                                        start_col,
+                                    ) != block.pre_c_tail_hash.unwrap_or(0))
+                                || (cursor_abs == res.output_abs && cursor.col > start_col)
+                        } else {
+                            cursor_abs > res.output_abs
+                                || (cursor_abs == res.output_abs && cursor.col > 0)
+                        };
                         if !has_out {
                             (0, 0, res.output_abs, res.output_abs)
                         } else {
@@ -2264,32 +2497,58 @@ impl Terminal {
                             } else {
                                 cursor_abs
                             };
-                            let total = if res.output_abs == res.command_end_abs
+                            if res.command_end_alive && block.inline_output_col == Some(0) {
+                                let total = u32::try_from(eff_end.saturating_sub(res.output_abs) + 1)
+                                    .unwrap_or(u32::MAX);
+                                (total, 0, eff_end.max(res.output_abs), res.output_abs)
+                            } else if res.command_end_alive
+                                && res.output_abs == res.command_end_abs
                                 && eff_end == res.command_end_abs
                             {
-                                1
+                                (1, 0, eff_end, res.output_abs)
                             } else if eff_end >= res.first_hidden_abs {
-                                u32::try_from(eff_end - res.first_hidden_abs + 1).unwrap_or(u32::MAX)
+                                let total = u32::try_from(eff_end - res.first_hidden_abs + 1)
+                                    .unwrap_or(u32::MAX);
+                                (total, 0, eff_end, res.first_hidden_abs)
                             } else {
-                                0
-                            };
-                            (total, 0, eff_end.max(res.output_abs), res.first_hidden_abs.min(eff_end.max(res.output_abs)))
+                                (0, 0, eff_end.max(res.output_abs), res.output_abs)
+                            }
                         }
                     }
                     BlockPhase::Finished => {
                         if !block.has_output {
                             (0, 0, res.command_end_abs, res.command_end_abs)
-                        } else if res.output_abs == res.command_end_abs
-                            && res.end_abs == res.command_end_abs
-                        {
-                            (1, 0, res.end_abs, res.output_abs)
-                        } else if res.end_abs >= res.first_hidden_abs {
-                            let total = u32::try_from(res.end_abs - res.first_hidden_abs + 1)
-                                .unwrap_or(u32::MAX);
-                            let hidden = if block.folded && res.foldable { total } else { 0 };
-                            (total, hidden, res.end_abs, res.first_hidden_abs)
                         } else {
-                            (0, 0, res.end_abs, res.output_abs)
+                            let end_abs = self.extend_end_abs_across_wraps(res.end_abs);
+                            let foldable = res.prompt_alive && res.first_hidden_abs <= end_abs;
+                            if res.command_end_alive && block.inline_output_col == Some(0) {
+                                let total =
+                                    u32::try_from(end_abs.saturating_sub(res.output_abs) + 1)
+                                        .unwrap_or(u32::MAX);
+                                let hidden = if fold_active && block.folded && foldable {
+                                    u32::try_from(end_abs.saturating_sub(res.first_hidden_abs) + 1)
+                                        .unwrap_or(u32::MAX)
+                                } else {
+                                    0
+                                };
+                                (total, hidden, end_abs, res.output_abs)
+                            } else if res.command_end_alive
+                                && res.output_abs == res.command_end_abs
+                                && end_abs == res.command_end_abs
+                            {
+                                (1, 0, end_abs, res.output_abs)
+                            } else if end_abs >= res.first_hidden_abs {
+                                let total = u32::try_from(end_abs - res.first_hidden_abs + 1)
+                                    .unwrap_or(u32::MAX);
+                                let hidden = if fold_active && block.folded && foldable {
+                                    total
+                                } else {
+                                    0
+                                };
+                                (total, hidden, end_abs, res.first_hidden_abs)
+                            } else {
+                                (0, 0, end_abs, res.output_abs)
+                            }
                         }
                     }
                 };
@@ -2313,6 +2572,12 @@ impl Terminal {
                     .map(|s| now.saturating_duration_since(s).as_millis() as u64),
                 BlockPhase::Finished => block.duration_ms,
             };
+            let is_folded = fold_active
+                && block.folded
+                && block.phase == BlockPhase::Finished
+                && block.has_output
+                && res.prompt_alive
+                && res.first_hidden_abs <= self.extend_end_abs_across_wraps(res.end_abs);
 
             out.push(CommandBlockView {
                 id: block.id,
@@ -2320,7 +2585,7 @@ impl Terminal {
                 command: block.command_line.clone().unwrap_or_default(),
                 exit_code: block.exit_code,
                 duration_ms,
-                folded: block.folded && res.foldable,
+                folded: is_folded,
                 total_output_lines,
                 hidden_output_lines,
                 prompt_abs_row,
@@ -2335,13 +2600,18 @@ impl Terminal {
     }
 
     fn apply_block_fold(&mut self, block_id: u64, folded: bool) -> Option<bool> {
-        if self.is_alt_screen() {
+        if self.is_alt_screen() || self.copy_mode.is_some() {
             return None;
         }
         let physical_total_rows = self.total_rows();
         let idx = self.blocks.iter().position(|b| b.id == block_id)?;
         let res = self.blocks[idx].resolve_anchors(physical_total_rows)?;
-        if !res.foldable {
+        let end_abs = self.extend_end_abs_across_wraps(res.end_abs);
+        let foldable = self.blocks[idx].phase == BlockPhase::Finished
+            && self.blocks[idx].has_output
+            && res.prompt_alive
+            && res.first_hidden_abs <= end_abs;
+        if !foldable {
             return None;
         }
         if self.blocks[idx].folded == folded {
@@ -2399,7 +2669,7 @@ impl Terminal {
     }
 
     pub fn toggle_block_fold(&mut self, block_id: u64) -> Option<bool> {
-        if self.is_alt_screen() {
+        if self.is_alt_screen() || self.copy_mode.is_some() {
             return None;
         }
         let current = self.blocks.iter().find(|b| b.id == block_id)?.folded;
@@ -2407,7 +2677,7 @@ impl Terminal {
     }
 
     pub fn set_block_folded(&mut self, block_id: u64, folded: bool) -> bool {
-        if self.is_alt_screen() {
+        if self.is_alt_screen() || self.copy_mode.is_some() {
             return false;
         }
         let Some(current) = self.blocks.iter().find(|b| b.id == block_id).map(|b| b.folded) else {
@@ -4167,22 +4437,23 @@ impl Terminal {
         };
         let top_line = top_abs as i32 - history as i32;
         let bot_line = bot_abs as i32 - history as i32;
-        find_matches(self, &state.regex, top_line, bot_line, 1000)
-            .into_iter()
-            .filter(|m| !proj.overlaps_hidden_lines(m.0.line, m.1.line, history))
-            .map(|(s, e)| {
-                (
+        let mut out = Vec::new();
+        for_each_match(self, &state.regex, top_line, bot_line, |m| {
+            if !proj.overlaps_hidden_lines(m.0.line, m.1.line, history) {
+                out.push((
                     Point::new(
-                        proj.physical_to_projected_line(s.line, history, self.rows),
-                        s.col,
+                        proj.physical_to_projected_line(m.0.line, history, self.rows),
+                        m.0.col,
                     ),
                     Point::new(
-                        proj.physical_to_projected_line(e.line, history, self.rows),
-                        e.col,
+                        proj.physical_to_projected_line(m.1.line, history, self.rows),
+                        m.1.col,
                     ),
-                )
-            })
-            .collect()
+                ));
+            }
+            out.len() < 1000
+        });
+        out
     }
 
     // -----------------------------------------------------------------------------------------
@@ -4250,6 +4521,8 @@ impl Terminal {
         self.blocks.clear();
         self.pending_command_line = None;
         self.folded_display_offset = None;
+        self.zero_scrollback_ref = None;
+        self.zero_sb_scrolled_total = 0;
         self.fold_generation = self.fold_generation.wrapping_add(1);
         self.frame_rows.clear();
         self.scrollback_cleared = true;
@@ -4573,6 +4846,8 @@ impl Terminal {
         self.blocks.clear();
         self.pending_command_line = None;
         self.folded_display_offset = None;
+        self.zero_scrollback_ref = None;
+        self.zero_sb_scrolled_total = 0;
         self.fold_generation = self.fold_generation.wrapping_add(1);
         self.prompt_start = None;
         self.input_start = None;

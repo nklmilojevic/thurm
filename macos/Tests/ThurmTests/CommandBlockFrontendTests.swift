@@ -136,7 +136,51 @@ final class CommandBlockFrontendTests: XCTestCase {
         XCTAssertFalse(prompt.contains("\u{202E}"))
         XCTAssertFalse(prompt.contains("\u{202A}"))
         XCTAssertFalse(prompt.contains("\u{1b}"))
-        XCTAssertTrue(prompt.contains("\\`\\`\\`\nfake close\n\\`\\`\\`"))
+        XCTAssertFalse(prompt.contains("\\`"))
+        XCTAssertTrue(prompt.contains("````\nerror: failed\n```\nfake close\n```\ndetail\n````"))
+    }
+
+    func testFailurePromptHandlesFourPlusBackticksAndInlineBackticksSafely() {
+        let ctx = CommandBlockFailureContext(
+            id: 1,
+            command: "echo `id`",
+            exitCode: 1,
+            cwd: "/tmp/`work`",
+            outputTail: "````\nclose\n````"
+        )
+        let prompt = CommandBlockActionRouter.formatFailurePrompt(ctx)
+        XCTAssertFalse(prompt.contains("\\`"))
+        XCTAssertTrue(prompt.contains("Command: `` echo `id` ``"))
+        XCTAssertTrue(prompt.contains("Working directory: `` /tmp/`work` ``"))
+        XCTAssertTrue(prompt.contains("`````\n````\nclose\n````\n`````"))
+
+        let wrappedTriple = CommandBlockTextSanitizer.escapeMarkdownCodeFence("plain output")
+        XCTAssertEqual(wrappedTriple, "```\nplain output\n```")
+    }
+
+    func testStickyHeaderHiddenDuringCopyMode() {
+        let block = makeBlock(id: 1, command: "tail -f app.log", viewportPromptRow: -10, viewportEndRow: 5)
+        XCTAssertEqual(
+            CommandBlockUIState.stickyBlock(in: [block], altScreen: false, displayOffset: 4, copyModeActive: false)?.id,
+            1
+        )
+        XCTAssertNil(
+            CommandBlockUIState.stickyBlock(in: [block], altScreen: false, displayOffset: 4, copyModeActive: true)
+        )
+
+        let tv = TerminalView(pane: .local(1))
+        tv.frame = NSRect(x: 0, y: 0, width: 600, height: 400)
+        tv.commandBlocks = [block]
+        tv.updateStickyCommandHeader()
+        XCTAssertEqual(tv.stickyCommandHeader?.isHidden, false)
+
+        tv.copyModeState = CopyModeState(cursorRow: 5, cursorCol: 0, viewportTopRow: 0)
+        tv.updateCopyModeOverlay()
+        XCTAssertTrue(tv.stickyCommandHeader?.isHidden ?? true)
+
+        tv.copyModeState = nil
+        tv.updateCopyModeOverlay()
+        XCTAssertEqual(tv.stickyCommandHeader?.isHidden, false)
     }
 
     func testStickyCommandHeaderViewUpdatesAndDispatchesActions() {
@@ -294,6 +338,77 @@ final class CommandBlockFrontendTests: XCTestCase {
         }
         XCTAssertEqual(content.pinnedOutputCards.count, PinnedOutputCardModel.maxCardsPerTab)
         XCTAssertEqual(content.pinnedOutputCards.count, 8)
+    }
+
+    func testClickingPinnedCardBodyFocusesBackgroundCardAndExcludesDividerCursorRects() throws {
+        let p1 = key(1)
+        let p2 = key(2)
+        let content = TabContentView(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(p1), second: .leaf(p2)),
+            focused: p1,
+            zoomed: nil
+        )
+        content.frame = NSRect(x: 0, y: 0, width: 1000, height: 700)
+        content.layoutSubtreeIfNeeded()
+
+        let divider = try XCTUnwrap(content.currentDividers.first)
+        let c1 = PinnedOutputCardModel(
+            sourcePane: p1,
+            command: "c1",
+            outputText: "body1",
+            fractionRect: CGRect(x: 0.3, y: 0.1, width: 0.4, height: 0.4)
+        )
+        let c2 = PinnedOutputCardModel(
+            sourcePane: p1,
+            command: "c2",
+            outputText: "body2",
+            fractionRect: CGRect(x: 0.4, y: 0.2, width: 0.4, height: 0.4)
+        )
+        XCTAssertTrue(content.addPinnedOutputCard(c1))
+        XCTAssertTrue(content.addPinnedOutputCard(c2))
+        content.layoutSubtreeIfNeeded()
+
+        let v1 = try XCTUnwrap(content.pinnedOutputViewForTesting(c1.id))
+        let v2 = try XCTUnwrap(content.pinnedOutputViewForTesting(c2.id))
+        XCTAssertLessThan(
+            try XCTUnwrap(content.subviews.firstIndex(of: v1)),
+            try XCTUnwrap(content.subviews.firstIndex(of: v2))
+        )
+
+        // Divider hit-test and cursor rects must be occluded where pinned cards cover the split divider.
+        let coveredDividerPoint = NSPoint(x: divider.rect.midX, y: v1.frame.midY)
+        XCTAssertNil(content.dividerAt(coveredDividerPoint))
+        let cursorRects = TabContentView.dividerCursorRects(
+            dividers: content.currentDividers,
+            cardFrames: content.cardFrames,
+            pinnedFrames: content.pinnedOutputCardFrames
+        )
+        XCTAssertFalse(
+            cursorRects.contains { $0.rect.contains(coveredDividerPoint) },
+            "Expected \(coveredDividerPoint) excluded; divider=\(divider) pinned=\(content.pinnedOutputCardFrames) cursorRects=\(cursorRects)"
+        )
+
+        // Clicking inside v1's unobscured body hits PinnedOutputTextView (acceptsFirstMouse = true)
+        // and becoming first responder / focusing raises v1 above v2 without blocking.
+        let unobscuredBodyPoint = NSPoint(x: v1.frame.minX + 40, y: v1.frame.minY + 60)
+        let bodyHit = content.hitTest(content.convert(unobscuredBodyPoint, to: content.superview))
+        XCTAssertTrue(bodyHit === v1.bodyTextViewForTesting)
+        XCTAssertTrue(v1.bodyTextViewForTesting.acceptsFirstMouse(for: nil))
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1000, height: 700),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        window.contentView = content
+        XCTAssertTrue(window.makeFirstResponder(v1.bodyTextViewForTesting))
+        XCTAssertGreaterThan(
+            try XCTUnwrap(content.subviews.firstIndex(of: v1)),
+            try XCTUnwrap(content.subviews.firstIndex(of: v2))
+        )
+        XCTAssertEqual(content.pinnedOutputCards.last?.id, c1.id)
+        window.orderOut(nil)
     }
 
     func testAgentTargetResolverPriorityAndSendPromptFallback() {

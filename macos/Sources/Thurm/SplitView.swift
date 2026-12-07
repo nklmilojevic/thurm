@@ -1383,6 +1383,13 @@ final class TabContentView: NSView {
         pinnedOutputViews[id]
     }
 
+    var pinnedOutputCardFrames: [CGRect] {
+        pinnedOutputCards.compactMap { card in
+            guard let view = pinnedOutputViews[card.id], !view.isHidden else { return nil }
+            return view.frame
+        }
+    }
+
     @discardableResult
     func addPinnedOutputCard(_ model: PinnedOutputCardModel) -> Bool {
         if let idx = pinnedOutputCards.firstIndex(where: { $0.id == model.id }) {

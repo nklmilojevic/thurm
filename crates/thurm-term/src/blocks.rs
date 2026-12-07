@@ -33,6 +33,11 @@ pub struct CommandBlock {
     pub folded: bool,
     pub has_output: bool,
     pub(crate) output_below_prompt: bool,
+    pub(crate) inline_output_col: Option<usize>,
+    pub(crate) pre_c_tail_hash: Option<u64>,
+    pub(crate) last_end_row: usize,
+    pub(crate) end_col: usize,
+    pub(crate) zero_sb_anchor_scroll: u64,
     pub(crate) prompt_anchor: Option<vt::Tracked>,
     pub(crate) input_anchor: Option<vt::Tracked>,
     pub(crate) command_end_anchor: Option<vt::Tracked>,
@@ -77,6 +82,7 @@ pub(crate) struct ResolvedAnchors {
     pub prompt_alive: bool,
     pub command_end_abs: usize,
     pub command_end_col: usize,
+    pub command_end_alive: bool,
     pub output_abs: usize,
     pub end_abs: usize,
     pub first_hidden_abs: usize,
@@ -99,6 +105,7 @@ impl CommandBlock {
             .command_end_anchor
             .as_ref()
             .and_then(|t| t.screen_point());
+        let command_end_alive = cmd_end_pt.is_some();
         let command_end_abs = cmd_end_pt
             .map_or(prompt_abs, |(_, y)| (y as usize).min(max_row))
             .max(prompt_abs);
@@ -131,7 +138,11 @@ impl CommandBlock {
             }
         };
 
-        let first_hidden_abs = output_abs.max(command_end_abs.saturating_add(1));
+        let first_hidden_abs = if command_end_alive {
+            output_abs.max(command_end_abs.saturating_add(1))
+        } else {
+            output_abs
+        };
         let foldable = self.phase == BlockPhase::Finished
             && self.has_output
             && prompt_alive
@@ -142,6 +153,7 @@ impl CommandBlock {
             prompt_alive,
             command_end_abs,
             command_end_col,
+            command_end_alive,
             output_abs,
             end_abs,
             first_hidden_abs,
@@ -180,16 +192,25 @@ pub(crate) struct FoldProjection {
 }
 
 impl FoldProjection {
-    pub fn build(blocks: &VecDeque<CommandBlock>, physical_total_rows: usize) -> Self {
+    pub fn build(
+        blocks: &VecDeque<CommandBlock>,
+        physical_total_rows: usize,
+        mut extend_end: impl FnMut(usize) -> usize,
+    ) -> Self {
         let mut raw_spans: Vec<(usize, usize, u64)> = Vec::new();
         for b in blocks {
             if !b.folded {
                 continue;
             }
-            if let Some(res) = b.resolve_anchors(physical_total_rows)
-                && res.foldable
-            {
-                raw_spans.push((res.first_hidden_abs, res.end_abs, b.id));
+            if let Some(res) = b.resolve_anchors(physical_total_rows) {
+                let end_abs = extend_end(res.end_abs);
+                let foldable = b.phase == BlockPhase::Finished
+                    && b.has_output
+                    && res.prompt_alive
+                    && res.first_hidden_abs <= end_abs;
+                if foldable {
+                    raw_spans.push((res.first_hidden_abs, end_abs, b.id));
+                }
             }
         }
         raw_spans.sort_by_key(|&(first, end, id)| (first, end, id));
@@ -375,6 +396,30 @@ fn sanitize_text(s: &str, allow_newlines_and_tabs: bool) -> String {
             continue;
         }
         let code = c as u32;
+        // 8-bit C1 CSI (0x9B ... 0x40..=0x7E)
+        if code == 0x9b {
+            for d in chars.by_ref() {
+                if ('\x40'..='\x7e').contains(&d) {
+                    break;
+                }
+            }
+            continue;
+        }
+        // 8-bit C1 DCS (0x90), SOS (0x98), OSC (0x9D), PM (0x9E), APC (0x9F) ... ST (0x9C or ESC \)
+        if matches!(code, 0x90 | 0x98 | 0x9d | 0x9e | 0x9f) {
+            while let Some(d) = chars.next() {
+                if d == '\u{009c}'
+                    || (code == 0x9d && d == '\x07')
+                    || (d == '\x1b' && chars.peek() == Some(&'\\'))
+                {
+                    if d == '\x1b' {
+                        chars.next();
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
         if code <= 0x1f || code == 0x7f || (0x80..=0x9f).contains(&code) {
             if allow_newlines_and_tabs {
                 if c == '\n' || c == '\t' {

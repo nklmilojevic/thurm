@@ -231,11 +231,11 @@ enum FloatingGeometry {
                 case .horizontal:
                     return [CGRect(x: part.minX, y: part.minY, width: part.width, height: hole.minY - part.minY),
                             CGRect(x: part.minX, y: hole.maxY, width: part.width, height: part.maxY - hole.maxY)]
-                        .filter { $0.height > 0 }
+                        .filter { $0.size.height > 0 }
                 case .vertical:
                     return [CGRect(x: part.minX, y: part.minY, width: hole.minX - part.minX, height: part.height),
                             CGRect(x: hole.maxX, y: part.minY, width: part.maxX - hole.maxX, height: part.height)]
-                        .filter { $0.width > 0 }
+                        .filter { $0.size.width > 0 }
                 }
             }
         }

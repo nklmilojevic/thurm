@@ -167,9 +167,35 @@ enum CommandBlockTextSanitizer {
         return String(String.UnicodeScalarView(out))
     }
 
-    /// Escapes triple backticks so untrusted command output cannot close a Markdown code fence.
+    nonisolated static func longestBacktickRun(in text: String) -> Int {
+        var maxRun = 0
+        var current = 0
+        for scalar in text.unicodeScalars {
+            if scalar.value == 0x60 {
+                current += 1
+                if current > maxRun { maxRun = current }
+            } else {
+                current = 0
+            }
+        }
+        return maxRun
+    }
+
+    /// Formats `text` as a CommonMark inline code span using a delimiter longer than any
+    /// backtick run inside `text` (no literal backslash escapes, which CommonMark ignores).
+    nonisolated static func inlineCodeSpan(_ text: String) -> String {
+        let fence = String(repeating: "`", count: longestBacktickRun(in: text) + 1)
+        let needsPad = text.hasPrefix("`")
+            || text.hasSuffix("`")
+            || (text.hasPrefix(" ") && text.hasSuffix(" ") && text.contains(where: { $0 != " " }))
+        return needsPad ? "\(fence) \(text) \(fence)" : "\(fence)\(text)\(fence)"
+    }
+
+    /// Wraps `text` in a CommonMark fenced code block with a backtick fence strictly longer
+    /// than any backtick run in `text` (no literal backslash injection).
     nonisolated static func escapeMarkdownCodeFence(_ text: String) -> String {
-        text.replacingOccurrences(of: "```", with: "\\`\\`\\`")
+        let fence = String(repeating: "`", count: max(3, longestBacktickRun(in: text) + 1))
+        return "\(fence)\n\(text)\n\(fence)"
     }
 }
 
@@ -184,14 +210,16 @@ struct CommandBlockHit: Equatable, Sendable {
 
 enum CommandBlockUIState {
     /// Returns the block eligible for the Sticky Command Header at the top of the pane.
-    /// Shown only when `!altScreen`, the block's prompt row scrolled above row 0 (`viewportPromptRow < 0`)
-    /// while at least two rows remain visible (`viewportEndRow >= 1`), and its sanitized command is non-empty.
+    /// Shown only when `!altScreen && !copyModeActive`, the block's prompt row scrolled above row 0
+    /// (`viewportPromptRow < 0`) while at least two rows remain visible (`viewportEndRow >= 1`),
+    /// and its sanitized command is non-empty.
     nonisolated static func stickyBlock(
         in blocks: [CommandBlockInfo],
         altScreen: Bool,
-        displayOffset: UInt32
+        displayOffset: UInt32,
+        copyModeActive: Bool = false
     ) -> CommandBlockInfo? {
-        guard !altScreen else { return nil }
+        guard !altScreen, !copyModeActive else { return nil }
         _ = displayOffset
         return blocks.last { block in
             guard let promptRow = block.viewportPromptRow,
@@ -438,7 +466,6 @@ final class StickyCommandHeaderView: NSView {
 
     func refit(maxWidth: CGFloat) -> NSSize {
         let clampedMax = max(140, maxWidth)
-        layoutSubtreeIfNeeded()
         let cmdWidth = (commandButton.title as NSString).size(withAttributes: [
             .font: commandButton.font ?? NSFont.monospacedSystemFont(ofSize: 11.5, weight: .medium),
         ]).width
@@ -527,6 +554,36 @@ struct PinnedOutputCardModel: Identifiable, Equatable, Sendable {
 }
 
 @MainActor
+private final class PinnedOutputTextView: NSTextView {
+    var onMouseDownFocus: (() -> Void)?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        onMouseDownFocus?()
+        super.mouseDown(with: event)
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        let ok = super.becomeFirstResponder()
+        if ok { onMouseDownFocus?() }
+        return ok
+    }
+}
+
+@MainActor
+private final class PinnedOutputScrollView: NSScrollView {
+    var onMouseDownFocus: (() -> Void)?
+
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        onMouseDownFocus?()
+        super.mouseDown(with: event)
+    }
+}
+
+@MainActor
 final class PinnedOutputCardView: NSView {
     static let minSize = CGSize(width: 260, height: 150)
 
@@ -538,8 +595,8 @@ final class PinnedOutputCardView: NSView {
     private let badgeLabel = NSTextField(labelWithString: "")
     private let copyButton = NSButton(title: "", target: nil, action: nil)
     private let closeButton = NSButton(title: "", target: nil, action: nil)
-    private let scrollView = NSScrollView()
-    private let textView = NSTextView()
+    private let scrollView = PinnedOutputScrollView()
+    private let textView = PinnedOutputTextView()
 
     private(set) var model: PinnedOutputCardModel
     var areaProvider: (() -> CGRect)?
@@ -623,6 +680,14 @@ final class PinnedOutputCardView: NSView {
         textView.textContainer?.widthTracksTextView = false
         textView.textContainer?.containerSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
         scrollView.documentView = textView
+        scrollView.onMouseDownFocus = { [weak self] in
+            guard let self else { return }
+            self.onFocus?(self.model.id)
+        }
+        textView.onMouseDownFocus = { [weak self] in
+            guard let self else { return }
+            self.onFocus?(self.model.id)
+        }
 
         addSubview(back)
         addSubview(headerBar)
@@ -685,6 +750,7 @@ final class PinnedOutputCardView: NSView {
 
     var displayedTextForTesting: String { textView.string }
     var displayedTitleForTesting: String { titleLabel.stringValue }
+    var bodyTextViewForTesting: NSTextView { textView }
 
     func update(model: PinnedOutputCardModel) {
         self.model = model
@@ -821,6 +887,7 @@ final class PinnedOutputCardView: NSView {
     override func scrollWheel(with event: NSEvent) {}
 
     @objc private func copyClicked() {
+        onFocus?(model.id)
         PasteboardCache.shared.writeString(model.outputText)
         onCopy?(model)
     }
@@ -925,15 +992,14 @@ final class CommandBlockActionRouter {
 
     nonisolated static func formatFailurePrompt(_ context: CommandBlockFailureContext) -> String {
         let cmd = CommandBlockTextSanitizer.sanitizeSingleLine(context.command, maxLength: 1024)
-        let cleanTail = CommandBlockTextSanitizer.escapeMarkdownCodeFence(
-            CommandBlockTextSanitizer.sanitizeMultiline(context.outputTail, maxBytes: 16 * 1024)
-        ).trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTail = CommandBlockTextSanitizer.sanitizeMultiline(context.outputTail, maxBytes: 16 * 1024)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
 
         var lines: [String] = []
         lines.append("A command failed in my terminal; please help diagnose and fix it.")
         lines.append("")
         if !cmd.isEmpty {
-            lines.append("Command: `\(cmd.replacingOccurrences(of: "`", with: "\\`"))`")
+            lines.append("Command: \(CommandBlockTextSanitizer.inlineCodeSpan(cmd))")
         }
         if let code = context.exitCode {
             lines.append("Exit code: \(code)")
@@ -944,15 +1010,13 @@ final class CommandBlockActionRouter {
         if let cwd = context.cwd {
             let cleanCwd = CommandBlockTextSanitizer.sanitizeSingleLine(cwd, maxLength: 512)
             if !cleanCwd.isEmpty {
-                lines.append("Working directory: `\(cleanCwd.replacingOccurrences(of: "`", with: "\\`"))`")
+                lines.append("Working directory: \(CommandBlockTextSanitizer.inlineCodeSpan(cleanCwd))")
             }
         }
         if !cleanTail.isEmpty {
             lines.append("")
             lines.append(context.truncated ? "Output (tail):" : "Output:")
-            lines.append("```")
-            lines.append(cleanTail)
-            lines.append("```")
+            lines.append(CommandBlockTextSanitizer.escapeMarkdownCodeFence(cleanTail))
         }
         return lines.joined(separator: "\n")
     }
