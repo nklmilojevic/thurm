@@ -154,11 +154,14 @@ final class TerminalAccessibility {
 
         struct RowSelection {
             let row: Int
+            let lineEnd: Int
+            let text: String
             let ranges: [NSRange]
             let connectsToNext: Bool
             let connectsFromPrev: Bool
         }
 
+        let nsText = text as NSString
         var rowSelections: [RowSelection] = []
 
         for r in 0..<rowCount {
@@ -192,12 +195,17 @@ final class TerminalAccessibility {
                 rowRanges.append(NSRange(location: lineStart + start, length: colsMap.count - start))
             }
 
+            let rowText = rowRanges.map { nsText.substring(with: $0) }.joined()
             let connectsFromPrev = isColumnSelected(r, 0)
-            let reachesLineEnd = rowRanges.last.map { NSMaxRange($0) == lineEnd } ?? (nsLine.length == 0)
+            // A row whose selected cells lie wholly in trimmed trailing padding has empty
+            // `rowRanges`, yet still reaches the row's trimmed end (`lineEnd`) for stream bridging.
+            let reachesLineEnd = rowRanges.last.map { NSMaxRange($0) == lineEnd } ?? true
             let connectsToNext = reachesLineEnd && isSelectedCell(snapshot.cells[base + cols - 1])
 
             rowSelections.append(RowSelection(
                 row: r,
+                lineEnd: lineEnd,
+                text: rowText,
                 ranges: rowRanges,
                 connectsToNext: connectsToNext,
                 connectsFromPrev: connectsFromPrev
@@ -229,7 +237,7 @@ final class TerminalAccessibility {
             if continuesPrev {
                 let lineStart = lineStarts[current.row]
                 if openStreamStart == nil, let prev = prevRow {
-                    openStreamStart = lineStarts[prev.row]
+                    openStreamStart = prev.lineEnd
                 }
                 if let first = current.ranges.first, first.location == lineStart {
                     openStreamEnd = NSMaxRange(first)
@@ -252,8 +260,8 @@ final class TerminalAccessibility {
                         openStreamStart = last.location
                         openStreamEnd = NSMaxRange(last)
                     } else {
-                        openStreamStart = lineStarts[current.row]
-                        openStreamEnd = lineStarts[current.row]
+                        openStreamStart = current.lineEnd
+                        openStreamEnd = current.lineEnd
                     }
                 } else {
                     mergedRanges.append(contentsOf: current.ranges)
@@ -264,8 +272,7 @@ final class TerminalAccessibility {
         flushStream()
 
         guard !mergedRanges.isEmpty else { return nil }
-        let nsText = text as NSString
-        let selectedText = mergedRanges.map { nsText.substring(with: $0) }.joined(separator: "\n")
+        let selectedText = rowSelections.map(\.text).joined(separator: "\n")
         return (selectedText, mergedRanges)
     }
 

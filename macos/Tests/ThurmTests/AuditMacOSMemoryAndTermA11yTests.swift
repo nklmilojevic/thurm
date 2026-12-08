@@ -227,6 +227,30 @@ final class AuditMacOSMemoryAndTermA11yTests: XCTestCase {
         XCTAssertEqual(view.accessibilityString(for: NSRange(location: 5, length: 1)), "e")
         XCTAssertEqual(view.accessibilitySelectedTextRange(), NSRange(location: 1, length: 1))
 
+        // Three-row rectangular block selection with a blank middle row preserves the blank row in text
+        // while returning the two non-empty AX ranges ("abc\n\ndef": 'b' at 1, 'e' at 6).
+        (info, cells, clusters) = makeGridCells(lines: ["abc", "", "def"], cols: 4, selected: [1, 5, 9])
+        info.generation = 12
+        view.renderer.snapshot.applyTestFrame(info: info, cells: cells, rowClusters: clusters)
+
+        XCTAssertEqual(view.accessibilitySelectedText(), "b\n\ne")
+        XCTAssertEqual(
+            view.accessibilitySelectedTextRanges()?.map(\.rangeValue),
+            [NSRange(location: 1, length: 1), NSRange(location: 6, length: 1)]
+        )
+        XCTAssertEqual(view.accessibilitySelectedTextRange(), NSRange(location: 1, length: 1))
+
+        // Stream selection starting in trimmed trailing padding of a non-empty row preserves the newline.
+        // "abc" padded to 5 cols + "def": selecting row 0 cols 3..4 and row 1 col 0 yields "\nd" at (3, 2).
+        (info, cells, clusters) = makeGridCells(lines: ["abc", "def"], cols: 5, selected: [3, 4, 5])
+        info.generation = 13
+        view.renderer.snapshot.applyTestFrame(info: info, cells: cells, rowClusters: clusters)
+
+        XCTAssertEqual(view.accessibilitySelectedText(), "\nd")
+        XCTAssertEqual(view.accessibilitySelectedTextRange(), NSRange(location: 3, length: 2))
+        XCTAssertEqual(view.accessibilitySelectedTextRanges()?.map(\.rangeValue), [NSRange(location: 3, length: 2)])
+        XCTAssertEqual(view.accessibilityString(for: NSRange(location: 3, length: 2)), "\nd")
+
         // 5. Non-BMP wide emoji uses UTF-16 length, including selections starting on only the wide spacer.
         var emojiInfo = thurm_grid_info()
         emojiInfo.cols = 6
