@@ -6,10 +6,26 @@ private final class PalettePanel: NSPanel {
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
     var onKeyEquivalent: ((NSEvent) -> Bool)?
+    var onAccessibilityCancel: (() -> Void)?
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         if onKeyEquivalent?(event) == true { return true }
         return super.performKeyEquivalent(with: event)
+    }
+
+    override func accessibilityPerformCancel() -> Bool {
+        onAccessibilityCancel?()
+        return true
+    }
+}
+
+@MainActor
+private final class PaletteContentView: NSView {
+    var onAccessibilityCancel: (() -> Void)?
+
+    override func accessibilityPerformCancel() -> Bool {
+        onAccessibilityCancel?()
+        return true
     }
 }
 
@@ -130,6 +146,8 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private var previewed: String?
     private var filtered: [Item] = []
     private weak var targetWindow: NSWindow?
+    /// Test hook for observing VoiceOver announcements posted by the palette.
+    var announcementHandlerForTesting: ((String) -> Void)?
 
     deinit { liveTimer?.invalidate() }
 
@@ -198,7 +216,8 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
         filtered = items
         footer?.stringValue = hint
         table?.reloadData()
-        selectRow(0)
+        selectRow(0, announce: false)
+        announceFilterResult()
     }
 
     func setSearchQuery(_ query: String) {
@@ -237,12 +256,20 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
         panel.isReleasedWhenClosed = false
 
         // Themed like the terminal (see `applyStyle`).
-        let effect = NSView(frame: rect)
+        let effect = PaletteContentView(frame: rect)
         effect.wantsLayer = true
         effect.layer?.cornerRadius = ChromeRadius.window
-        effect.layer?.borderWidth = ChromeStroke.width
+        effect.layer?.borderWidth = ChromeStroke.effectiveWidth
         effect.layer?.masksToBounds = true
         effect.autoresizingMask = [.width, .height]
+        let cancelAction: () -> Void = { [weak self] in
+            guard let self else { return }
+            self.close()
+            self.cancelIfOpen()
+            self.targetWindow?.makeKeyAndOrderFront(nil)
+        }
+        panel.onAccessibilityCancel = cancelAction
+        effect.onAccessibilityCancel = cancelAction
         panel.contentView = effect
         background = effect
 
@@ -318,9 +345,12 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
     /// Terminal theme and font, re-read on every show (themes and fonts change).
     private func applyStyle(placeholder: String, footer hint: String?) {
         style = PopupStyle(config: SessionManager.shared.config)
+        let prefs = DisplayAccessibilityPreferences.current
         panel?.appearance = NSAppearance(named: SessionManager.shared.config.theme.isDark ? .darkAqua : .aqua)
-        background?.layer?.backgroundColor = style.background.cgColor
+        let bgColor = prefs.reduceTransparency ? style.background.withAlphaComponent(1) : style.background
+        background?.layer?.backgroundColor = bgColor.cgColor
         background?.layer?.borderColor = style.border.cgColor
+        background?.layer?.borderWidth = ChromeStroke.effectiveWidth
         separator?.layer?.backgroundColor = style.border.cgColor
         let big = NSFont(descriptor: style.font.fontDescriptor, size: style.font.pointSize + 2) ?? style.font
         field?.font = big
@@ -376,14 +406,58 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private func applyFilter() {
         filtered = CommandPalette.filterItems(allItems, query: field?.stringValue ?? "", onSubmitText: onSubmitText)
         table?.reloadData()
-        selectRow(0)
+        selectRow(0, announce: false)
+        announceFilterResult()
     }
 
-    private func selectRow(_ row: Int) {
-        guard let table = table, !filtered.isEmpty else { return }
+    private func selectRow(_ row: Int, announce shouldAnnounce: Bool = false) {
+        guard let table = table else { return }
+        guard !filtered.isEmpty else {
+            if shouldAnnounce {
+                announce("No matching commands")
+            }
+            return
+        }
+        let previous = table.selectedRow
         let r = max(0, min(filtered.count - 1, row))
         table.selectRowIndexes(IndexSet(integer: r), byExtendingSelection: false)
         table.scrollRowToVisible(r)
+        if shouldAnnounce && r != previous {
+            announceSelection(at: r)
+        }
+    }
+
+    private func announceFilterResult() {
+        guard !filtered.isEmpty else {
+            announce("No matching commands")
+            return
+        }
+        let countLabel = filtered.count == 1 ? "1 match" : "\(filtered.count) matches"
+        announce("\(countLabel), \(filtered[0].title)")
+    }
+
+    private func announceSelection(at row: Int) {
+        guard filtered.indices.contains(row) else { return }
+        let item = filtered[row]
+        let position = "\(row + 1) of \(filtered.count)"
+        let message = item.detail.isEmpty
+            ? "\(item.title), \(position)"
+            : "\(item.title), \(item.detail), \(position)"
+        announce(message)
+    }
+
+    private func announce(_ message: String) {
+        guard !message.isEmpty else { return }
+        announcementHandlerForTesting?(message)
+        guard let panel else { return }
+        NSAccessibility.post(
+            element: panel,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: message,
+                .priority: NSAccessibilityPriorityLevel.high.rawValue,
+            ]
+        )
     }
 
     @objc private func tableClicked() {
@@ -464,10 +538,10 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
         guard let table = table else { return false }
         switch commandSelector {
         case #selector(NSResponder.moveDown(_:)):
-            selectRow(table.selectedRow + 1)
+            selectRow(table.selectedRow + 1, announce: true)
             return true
         case #selector(NSResponder.moveUp(_:)):
-            selectRow(table.selectedRow - 1)
+            selectRow(table.selectedRow - 1, announce: true)
             return true
         case #selector(NSResponder.insertNewline(_:)):
             runSelected()

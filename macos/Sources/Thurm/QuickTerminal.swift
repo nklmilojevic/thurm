@@ -85,6 +85,18 @@ final class QuickTerminalWindow: NSPanel {
         invalidateShadow()
     }
 
+    override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
+        switch item.action {
+        case #selector(toggleFullScreen(_:)),
+             #selector(mergeAllWindows(_:)),
+             #selector(moveTabToNewWindow(_:)),
+             #selector(performMiniaturize(_:)):
+            return false
+        default:
+            return super.validateUserInterfaceItem(item)
+        }
+    }
+
     override func toggleFullScreen(_ sender: Any?) {}
     override func mergeAllWindows(_ sender: Any?) {}
     override func moveTabToNewWindow(_ sender: Any?) {}

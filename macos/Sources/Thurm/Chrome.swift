@@ -1,5 +1,86 @@
 import AppKit
 
+/// Observed system display accessibility preferences, with a test override for deterministic
+/// unit testing without mutating host macOS settings.
+struct DisplayAccessibilityPreferences: Equatable, Sendable {
+    var reduceTransparency: Bool
+    var increaseContrast: Bool
+    var boldText: Bool
+
+    @MainActor
+    static var overrideForTesting: DisplayAccessibilityPreferences?
+
+    @MainActor
+    static var current: DisplayAccessibilityPreferences {
+        if let override = overrideForTesting { return override }
+        let ws = NSWorkspace.shared
+        let bold = NSFont.systemFont(ofSize: NSFont.systemFontSize)
+            .fontDescriptor.symbolicTraits.contains(.bold)
+        return DisplayAccessibilityPreferences(
+            reduceTransparency: ws.accessibilityDisplayShouldReduceTransparency,
+            increaseContrast: ws.accessibilityDisplayShouldIncreaseContrast,
+            boldText: bold
+        )
+    }
+
+    /// Returns a system font whose weight steps up when Bold Text is enabled.
+    func systemFont(ofSize size: CGFloat, weight: NSFont.Weight = .regular) -> NSFont {
+        guard boldText else { return .systemFont(ofSize: size, weight: weight) }
+        let bumped: NSFont.Weight
+        switch weight {
+        case .ultraLight, .thin, .light, .regular:
+            bumped = .semibold
+        case .medium, .semibold:
+            bumped = .bold
+        default:
+            bumped = .heavy
+        }
+        return .systemFont(ofSize: size, weight: bumped)
+    }
+}
+
+/// Central observer for `NSWorkspace.accessibilityDisplayOptionsDidChangeNotification`.
+/// Reapplies window opacity, backdrop blur, chrome contrast, and text weight across all open
+/// windows whenever macOS display accessibility preferences change.
+@MainActor
+final class DisplayAccessibilityObserver {
+    static let shared = DisplayAccessibilityObserver()
+    static let didChangeNotification = Notification.Name("ThurmDisplayAccessibilityOptionsChanged")
+
+    private nonisolated(unsafe) var workspaceObserver: NSObjectProtocol?
+    private(set) var isStarted = false
+
+    private init() {}
+
+    deinit {
+        if let workspaceObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(workspaceObserver)
+        }
+    }
+
+    func start() {
+        guard !isStarted else { return }
+        isStarted = true
+        workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.handleDisplayOptionsChanged()
+            }
+        }
+    }
+
+    func handleDisplayOptionsChanged() {
+        NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        for controller in SessionManager.shared.liveControllers {
+            controller.applyConfig()
+        }
+        QuickTerminal.shared.controller?.applyConfig()
+    }
+}
+
 /// Semantic colors of the window chrome (tab strip, sidebar, pane headers, find bar, popups,
 /// toasts, split dividers). All of them derive from the terminal theme here, so the chrome
 /// follows the theme in light and dark alike.
@@ -41,38 +122,47 @@ struct ChromePalette {
     /// Hairlines (see `ChromeStroke`).
     let stroke: NSColor
     let strokeStrong: NSColor
+    /// Effective hairline width (raised when Increase Contrast is enabled).
+    let strokeWidth: CGFloat
 
-    init(theme: Theme) {
+    init(theme: Theme, preferences: DisplayAccessibilityPreferences = .current) {
         let c = ChromeColors(background: theme.background, foreground: theme.foreground,
                              cursor: theme.cursor, palette: theme.palette, isDark: theme.isDark,
                              p3: themeColorsAreDisplayP3)
+        let highContrast = preferences.increaseContrast
         isDark = c.isDark
         canvas = NSColor(chrome: c.canvas)
         surface = NSColor(chrome: c.surface)
         surfaceRaised = NSColor(chrome: c.surfaceRaised)
         iconTile = NSColor(chrome: c.iconTile)
-        divider = NSColor(chrome: c.divider)
+        divider = highContrast
+            ? NSColor(chrome: c.canvas.mixed(0.55, with: c.contentPrimary))
+            : NSColor(chrome: c.divider)
         control = NSColor(chrome: c.control)
-        controlHover = NSColor(chrome: c.controlHover)
-        controlPressed = NSColor(chrome: c.controlPressed)
-        controlSelected = NSColor(chrome: c.controlSelected)
+        let primary = NSColor(chrome: c.contentPrimary)
+        controlHover = highContrast ? primary.withAlphaComponent(0.14) : NSColor(chrome: c.controlHover)
+        controlPressed = highContrast ? primary.withAlphaComponent(0.2) : NSColor(chrome: c.controlPressed)
+        controlSelected = highContrast ? primary.withAlphaComponent(0.16) : NSColor(chrome: c.controlSelected)
         selected = NSColor(chrome: c.selected)
         selectedInactive = NSColor(chrome: c.selectedInactive)
-        selectedStroke = NSColor(chrome: c.selectedStroke)
+        selectedStroke = highContrast
+            ? primary.withAlphaComponent(c.isDark ? 0.55 : 0.45)
+            : NSColor(chrome: c.selectedStroke)
         selectedShadow = c.selectedShadow.map(NSColor.init(chrome:))
-        contentPrimary = NSColor(chrome: c.contentPrimary)
-        contentSecondary = NSColor(chrome: c.contentSecondary)
-        contentTertiary = NSColor(chrome: c.contentTertiary)
+        contentPrimary = primary
+        contentSecondary = highContrast ? primary.withAlphaComponent(0.82) : NSColor(chrome: c.contentSecondary)
+        contentTertiary = highContrast ? primary.withAlphaComponent(0.65) : NSColor(chrome: c.contentTertiary)
         contentDisabled = NSColor(chrome: c.contentDisabled)
         accent = c.accent.map(NSColor.init(chrome:)) ?? .systemBlue
-        accentContainer = accent.withAlphaComponent(0.18)
-        accentRing = accent.withAlphaComponent(0.6)
+        accentContainer = accent.withAlphaComponent(highContrast ? 0.28 : 0.18)
+        accentRing = accent.withAlphaComponent(highContrast ? 0.9 : 0.6)
         danger = c.danger.map(NSColor.init(chrome:)) ?? .systemRed
         warning = c.warning.map(NSColor.init(chrome:)) ?? .systemOrange
         success = c.success.map(NSColor.init(chrome:)) ?? .systemGreen
         info = c.info.map(NSColor.init(chrome:)) ?? .systemBlue
-        stroke = NSColor(chrome: c.stroke)
-        strokeStrong = NSColor(chrome: c.strokeStrong)
+        stroke = highContrast ? primary.withAlphaComponent(0.38) : NSColor(chrome: c.stroke)
+        strokeStrong = highContrast ? primary.withAlphaComponent(0.55) : NSColor(chrome: c.strokeStrong)
+        strokeWidth = highContrast ? ChromeStroke.increasedWidth : ChromeStroke.width
     }
 
     /// How far `surface` is shaded toward black from the canvas.
@@ -179,6 +269,12 @@ enum ChromeRadius {
 /// brighter than the surface in dark themes, so edges read in both modes.
 enum ChromeStroke {
     static let width: CGFloat = 0.75
+    static let increasedWidth: CGFloat = 1.25
+
+    @MainActor
+    static var effectiveWidth: CGFloat {
+        DisplayAccessibilityPreferences.current.increaseContrast ? increasedWidth : width
+    }
 }
 
 /// `window.material`: what the chrome sits on when the window is translucent (`window.opacity`

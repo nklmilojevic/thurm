@@ -1,5 +1,12 @@
 import AppKit
 
+/// Standard AppKit Edit responder actions sent with a `nil` target so `NSWindow`,
+/// `NSTextView`, SwiftUI text inputs, and `WKWebView` handle Undo/Redo via the responder chain.
+@objc private protocol StandardEditActions {
+    @objc func undo(_ sender: Any?)
+    @objc func redo(_ sender: Any?)
+}
+
 /// Programmatic main menu (no nib). Actions are sent to the first responder, so they reach the
 /// focused TerminalView, its TerminalWindowController or the AppDelegate.
 @MainActor
@@ -623,7 +630,7 @@ enum MainMenu {
         commandsItem = commands
         menu.addItem(commands)
         menu.addItem(.separator())
-        menu.addItem(item("Close Pane", #selector(TerminalWindowController.closePane(_:)), "w", name: "close_pane"))
+        menu.addItem(item("Close Pane", #selector(AppDelegate.closeCurrent(_:)), "w", name: "close_pane"))
         menu.addItem(item("Close Tab", #selector(NSWindow.performClose(_:)), "w", [.command, .shift],
                           name: "close_tab"))
         menu.addItem(item("Undo Close", #selector(AppDelegate.undoClose(_:)), "t", [.command, .shift],
@@ -633,6 +640,10 @@ enum MainMenu {
 
     private static func editMenu() -> NSMenu {
         let menu = NSMenu(title: "Edit")
+        menu.addItem(item("Undo", #selector(StandardEditActions.undo(_:)), "z"))
+        menu.addItem(item("Redo", #selector(StandardEditActions.redo(_:)), "z", [.command, .shift]))
+        menu.addItem(.separator())
+        menu.addItem(item("Cut", #selector(NSText.cut(_:)), "x"))
         menu.addItem(item("Copy", #selector(TerminalView.copy(_:)), "c", name: "copy"))
         menu.addItem(item("Enter Copy Mode", #selector(TerminalView.enterCopyMode(_:)), "c", [.command, .shift],
                           name: "enter_copy_mode"))

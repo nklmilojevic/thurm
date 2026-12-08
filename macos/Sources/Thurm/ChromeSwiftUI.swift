@@ -1,4 +1,8 @@
 import SwiftUI
+#if os(macOS)
+import AppKit
+import Combine
+#endif
 
 // MARK: Chrome in SwiftUI
 
@@ -92,3 +96,141 @@ extension MarkdownBlock.TableAlignment {
         }
     }
 }
+
+// MARK: Accessibility Display Preferences in SwiftUI
+
+extension ChromeColors {
+    /// Surface fill that becomes fully opaque when Reduce Transparency is enabled.
+    func surfaceColor(reduceTransparency: Bool, translucentOpacity: Double = 0.88) -> Color {
+        Color(chrome: surface).opacity(reduceTransparency ? 1 : translucentOpacity)
+    }
+
+    /// Raised surface fill that becomes fully opaque when Reduce Transparency is enabled.
+    func raisedSurfaceColor(reduceTransparency: Bool, translucentOpacity: Double = 0.95) -> Color {
+        Color(chrome: surfaceRaised).opacity(reduceTransparency ? 1 : translucentOpacity)
+    }
+
+    /// Hairline stroke color with boosted contrast when Increase Contrast is enabled.
+    func strokeColor(increasedContrast: Bool) -> Color {
+        increasedContrast ? Color(chrome: contentPrimary.withAlpha(0.38)) : Color(chrome: stroke)
+    }
+
+    /// Stronger separator stroke color with boosted contrast when Increase Contrast is enabled.
+    func strongStrokeColor(increasedContrast: Bool) -> Color {
+        increasedContrast ? Color(chrome: contentPrimary.withAlpha(0.55)) : Color(chrome: strokeStrong)
+    }
+
+    /// Divider color with boosted contrast when Increase Contrast is enabled.
+    func dividerColor(increasedContrast: Bool) -> Color {
+        increasedContrast ? Color(chrome: canvas.mixed(0.55, with: contentPrimary)) : Color(chrome: divider)
+    }
+
+    /// Hairline width adapted for Increase Contrast.
+    static func strokeWidth(increasedContrast: Bool) -> CGFloat {
+        increasedContrast ? 1.25 : 0.75
+    }
+}
+
+extension Font.Weight {
+    /// Steps font weight up when system Bold Text (`legibilityWeight == .bold`) is enabled.
+    func adapted(for legibilityWeight: LegibilityWeight?) -> Font.Weight {
+        guard legibilityWeight == .bold else { return self }
+        switch self {
+        case .ultraLight, .thin, .light, .regular:
+            return .semibold
+        case .medium, .semibold:
+            return .bold
+        default:
+            return .heavy
+        }
+    }
+}
+
+/// Applies Reduce Transparency and Increase Contrast to a themed SwiftUI container surface.
+struct ChromeAdaptiveSurfaceModifier: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    let chrome: ChromeColors
+    let raised: Bool
+    let cornerRadius: CGFloat
+    let translucentOpacity: Double
+
+    func body(content: Content) -> some View {
+        let increased = contrast == .increased
+        let fill = raised
+            ? chrome.raisedSurfaceColor(reduceTransparency: reduceTransparency, translucentOpacity: translucentOpacity)
+            : chrome.surfaceColor(reduceTransparency: reduceTransparency, translucentOpacity: translucentOpacity)
+        content
+            .background(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .fill(fill)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                    .strokeBorder(
+                        chrome.strokeColor(increasedContrast: increased),
+                        lineWidth: ChromeColors.strokeWidth(increasedContrast: increased)
+                    )
+            )
+    }
+}
+
+/// Adapts a SwiftUI view's font weight for `@Environment(\.legibilityWeight)`.
+struct ChromeAdaptiveFontWeightModifier: ViewModifier {
+    @Environment(\.legibilityWeight) private var legibilityWeight
+    let baseWeight: Font.Weight
+
+    func body(content: Content) -> some View {
+        content.fontWeight(baseWeight.adapted(for: legibilityWeight))
+    }
+}
+
+extension View {
+    func chromeAdaptiveSurface(
+        _ chrome: ChromeColors,
+        raised: Bool = false,
+        cornerRadius: CGFloat = 8,
+        translucentOpacity: Double = 0.92
+    ) -> some View {
+        modifier(ChromeAdaptiveSurfaceModifier(
+            chrome: chrome,
+            raised: raised,
+            cornerRadius: cornerRadius,
+            translucentOpacity: translucentOpacity
+        ))
+    }
+
+    func chromeLegibleWeight(_ baseWeight: Font.Weight = .regular) -> some View {
+        modifier(ChromeAdaptiveFontWeightModifier(baseWeight: baseWeight))
+    }
+}
+
+#if os(macOS)
+/// Bridges macOS `DisplayAccessibilityObserver` updates into SwiftUI views hosted in AppKit.
+@MainActor
+final class MacDisplayAccessibilityState: ObservableObject {
+    @Published private(set) var preferences: DisplayAccessibilityPreferences
+    private nonisolated(unsafe) var observer: NSObjectProtocol?
+
+    init() {
+        DisplayAccessibilityObserver.shared.start()
+        preferences = DisplayAccessibilityPreferences.current
+        observer = NotificationCenter.default.addObserver(
+            forName: DisplayAccessibilityObserver.didChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.preferences = DisplayAccessibilityPreferences.current
+            }
+        }
+    }
+
+    deinit {
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
+        }
+    }
+}
+#endif

@@ -67,12 +67,16 @@ final class SidebarHostsPopover: NSObject, NSPopoverDelegate {
         p.animates = false
         p.delegate = self
         p.appearance = NSAppearance(named: config.chrome.isDark ? .darkAqua : .aqua)
-        p.contentViewController = HostsListController(rows: rows) { [weak p] choice in
+        let controller = HostsListController(rows: rows, choose: { [weak p] choice in
             p?.performClose(nil)
             SessionManager.shared.setSidebarHosts(byHost: choice.byHost, host: choice.host)
-        }
+        }, cancel: { [weak p] in
+            p?.performClose(nil)
+        })
+        p.contentViewController = controller
         popover = p
         p.show(relativeTo: view.bounds, of: view, preferredEdge: .minY)
+        controller.focusListView()
     }
 
     func popoverDidClose(_ notification: Notification) {
@@ -86,7 +90,10 @@ final class SidebarHostsPopover: NSObject, NSPopoverDelegate {
 final class HostsListController: NSViewController {
     private let rows: [SidebarHostsPopover.Row]
     private let choose: (SidebarHostsPopover.Choice) -> Void
+    private let cancel: (() -> Void)?
     private let maxHeight: CGFloat
+    private var rowViews: [HostChoiceRow] = []
+    private(set) var focusedIndex: Int = -1
 
     /// Most of the screen's height, leaving room for the window's top above the popover.
     static var screenMaxHeight: CGFloat {
@@ -94,9 +101,11 @@ final class HostsListController: NSViewController {
     }
 
     init(rows: [SidebarHostsPopover.Row], maxHeight: CGFloat = HostsListController.screenMaxHeight,
-         choose: @escaping (SidebarHostsPopover.Choice) -> Void) {
+         choose: @escaping (SidebarHostsPopover.Choice) -> Void,
+         cancel: (() -> Void)? = nil) {
         self.rows = rows
         self.choose = choose
+        self.cancel = cancel
         self.maxHeight = maxHeight
         super.init(nibName: nil, bundle: nil)
     }
@@ -105,14 +114,34 @@ final class HostsListController: NSViewController {
         fatalError("init(coder:) is not supported")
     }
 
+    var focusedRowIsHighlightedForTesting: Bool {
+        rowViews.indices.contains(focusedIndex) && rowViews[focusedIndex].isFocused
+    }
+
+    func focusListView() {
+        view.window?.makeFirstResponder(view)
+    }
+
+    override func viewDidAppear() {
+        super.viewDidAppear()
+        focusListView()
+    }
+
     override func loadView() {
         let stack = NSStackView()
         stack.orientation = .vertical
         stack.alignment = .leading
         stack.spacing = 0
         stack.edgeInsets = NSEdgeInsets(top: 6, left: 6, bottom: 6, right: 6)
+        rowViews = []
         for (i, row) in rows.enumerated() {
-            let v = HostChoiceRow(row) { [weak self] in self?.choose(row.choice) }
+            let v = HostChoiceRow(row, action: { [weak self] in
+                self?.choose(row.choice)
+            }, onHover: { [weak self] hovering in
+                guard hovering else { return }
+                self?.setFocusedIndex(i, announce: false)
+            })
+            rowViews.append(v)
             stack.addArrangedSubview(v)
             v.widthAnchor.constraint(equalToConstant: 236).isActive = true
             if i == 0 {
@@ -125,10 +154,16 @@ final class HostsListController: NSViewController {
             }
         }
         let size = stack.fittingSize
-        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: size.width, height: min(size.height, maxHeight)))
+        let scroll = HostsListScrollView(frame: NSRect(x: 0, y: 0, width: size.width, height: min(size.height, maxHeight)))
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
         scroll.autohidesScrollers = true
+        scroll.onKeyDown = { [weak self] event in
+            self?.handleKeyEvent(event) ?? false
+        }
+        scroll.onCancel = { [weak self] in
+            self?.performCancel()
+        }
         // Flipped, so the list opens at its first row.
         let list = TopDownView(frame: NSRect(origin: .zero, size: size))
         stack.frame = list.bounds
@@ -137,6 +172,100 @@ final class HostsListController: NSViewController {
         scroll.documentView = list
         view = scroll
         preferredContentSize = scroll.frame.size
+        if !rows.isEmpty {
+            let initial = rows.firstIndex(where: \.checked) ?? 0
+            setFocusedIndex(initial, announce: false, scrollToRow: false)
+        }
+    }
+
+    func setFocusedIndex(_ index: Int, announce: Bool, scrollToRow: Bool = true) {
+        guard !rowViews.isEmpty else {
+            focusedIndex = -1
+            return
+        }
+        let clamped = max(0, min(rowViews.count - 1, index))
+        let changed = clamped != focusedIndex
+        focusedIndex = clamped
+        for (i, rowView) in rowViews.enumerated() {
+            rowView.isFocused = (i == clamped)
+        }
+        let target = rowViews[clamped]
+        if scrollToRow {
+            target.scrollToVisible(target.bounds)
+        }
+        if announce && changed {
+            NSAccessibility.post(element: target, notification: .focusedUIElementChanged)
+        }
+    }
+
+    func moveSelection(delta: Int) {
+        guard !rowViews.isEmpty else { return }
+        let base = focusedIndex >= 0 ? focusedIndex : 0
+        setFocusedIndex(base + delta, announce: true)
+    }
+
+    func activateFocusedRow() {
+        guard rows.indices.contains(focusedIndex) else { return }
+        choose(rows[focusedIndex].choice)
+    }
+
+    private func performCancel() {
+        if let cancel {
+            cancel()
+        } else {
+            view.window?.performClose(nil)
+        }
+    }
+
+    @discardableResult
+    func handleKeyEvent(_ event: NSEvent) -> Bool {
+        guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else {
+            return false
+        }
+        switch event.keyCode {
+        case 125: // Down Arrow
+            moveSelection(delta: 1)
+            return true
+        case 126: // Up Arrow
+            moveSelection(delta: -1)
+            return true
+        case 115: // Home
+            setFocusedIndex(0, announce: true)
+            return true
+        case 119: // End
+            setFocusedIndex(rowViews.count - 1, announce: true)
+            return true
+        case 36, 76, 49: // Return, Keypad Enter, Space
+            activateFocusedRow()
+            return true
+        case 53: // Escape
+            performCancel()
+            return true
+        default:
+            return false
+        }
+    }
+}
+
+@MainActor
+private final class HostsListScrollView: NSScrollView {
+    var onKeyDown: ((NSEvent) -> Bool)?
+    var onCancel: (() -> Void)?
+
+    override var acceptsFirstResponder: Bool { true }
+
+    override func keyDown(with event: NSEvent) {
+        if onKeyDown?(event) == true { return }
+        super.keyDown(with: event)
+    }
+
+    override func cancelOperation(_ sender: Any?) {
+        onCancel?()
+    }
+
+    override func accessibilityPerformCancel() -> Bool {
+        onCancel?()
+        return true
     }
 }
 
@@ -150,34 +279,44 @@ private final class TopDownView: NSView {
 private final class HostChoiceRow: NSView {
     static let height: CGFloat = 26
     private let action: () -> Void
+    private let onHover: (Bool) -> Void
     private let row: SidebarHostsPopover.Row
     private var hovered = false {
         didSet { if hovered != oldValue { needsDisplay = true } }
     }
+    var isFocused = false {
+        didSet { if isFocused != oldValue { needsDisplay = true } }
+    }
 
-    init(_ row: SidebarHostsPopover.Row, action: @escaping () -> Void) {
+    init(_ row: SidebarHostsPopover.Row, action: @escaping () -> Void, onHover: @escaping (Bool) -> Void = { _ in }) {
         self.row = row
         self.action = action
+        self.onHover = onHover
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         heightAnchor.constraint(equalToConstant: Self.height).isActive = true
         let chrome = SessionManager.shared.config.chrome
+        let prefs = DisplayAccessibilityPreferences.current
         let check = NSImageView(image: NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil) ?? NSImage())
         check.symbolConfiguration = .init(pointSize: 11, weight: .semibold)
         check.contentTintColor = chrome.contentPrimary
         check.isHidden = !row.checked
+        check.setAccessibilityElement(false)
         let icon = NSImageView(image: NSImage(systemSymbolName: row.symbol, accessibilityDescription: nil) ?? NSImage())
         icon.symbolConfiguration = .init(pointSize: 13, weight: .regular)
         icon.contentTintColor = chrome.contentSecondary
+        icon.setAccessibilityElement(false)
         let title = NSTextField(labelWithString: row.title)
-        title.font = .systemFont(ofSize: NSFont.systemFontSize)
+        title.font = prefs.systemFont(ofSize: NSFont.systemFontSize)
         title.textColor = chrome.contentPrimary
         title.lineBreakMode = .byTruncatingTail
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        title.setAccessibilityElement(false)
         let detail = NSTextField(labelWithString: row.detail ?? "")
-        detail.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        detail.font = prefs.systemFont(ofSize: NSFont.smallSystemFontSize)
         detail.textColor = chrome.contentSecondary
         detail.lineBreakMode = .byTruncatingTail
+        detail.setAccessibilityElement(false)
         for v in [check, icon, title, detail] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
@@ -208,14 +347,28 @@ private final class HostChoiceRow: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        guard hovered else { return }
-        SessionManager.shared.config.chrome.controlSelected.setFill()
-        NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+        guard hovered || isFocused else { return }
+        let chrome = SessionManager.shared.config.chrome
+        let path = NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6)
+        chrome.controlSelected.setFill()
+        path.fill()
+        if isFocused {
+            let ring = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.75, dy: 0.75), xRadius: 5.5, yRadius: 5.5)
+            chrome.accentRing.setStroke()
+            ring.lineWidth = DisplayAccessibilityPreferences.current.increaseContrast ? 1.5 : 1.0
+            ring.stroke()
+        }
     }
 
     override func mouseDown(with event: NSEvent) {}
-    override func mouseEntered(with event: NSEvent) { hovered = true }
-    override func mouseExited(with event: NSEvent) { hovered = false }
+    override func mouseEntered(with event: NSEvent) {
+        hovered = true
+        onHover(true)
+    }
+    override func mouseExited(with event: NSEvent) {
+        hovered = false
+        onHover(false)
+    }
     override func mouseUp(with event: NSEvent) {
         if bounds.contains(convert(event.locationInWindow, from: nil)) { action() }
     }
