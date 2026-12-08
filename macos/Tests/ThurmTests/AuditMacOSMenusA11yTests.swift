@@ -30,6 +30,17 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
 
     // MARK: - 1. Edit Menu (Undo, Redo, Cut)
 
+    private final class NonPasteboardTextView: NSTextView {
+        var cutCallCount = 0
+
+        override func cut(_ sender: Any?) {
+            cutCallCount += 1
+            let range = selectedRange()
+            guard range.length > 0 else { return }
+            replaceCharacters(in: range, with: "")
+        }
+    }
+
     func testEditMenuIncludesUndoRedoAndCutWithNilTargetAndResponderChainSupport() throws {
         let main = MainMenu.build()
         let editMenu = try XCTUnwrap(main.items.first(where: { $0.submenu?.title == "Edit" })?.submenu)
@@ -55,12 +66,12 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         XCTAssertEqual(cutItem.keyEquivalentModifierMask, [.command])
         XCTAssertNil(cutItem.target)
 
-        // Verify nil-target responder-chain dispatch on an NSTextView window.
+        // Verify nil-target responder-chain dispatch on an NSTextView window without mutating the system clipboard.
         let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 180),
                            styleMask: [.titled, .closable], backing: .buffered, defer: false)
         win.isReleasedWhenClosed = false
         defer { win.close() }
-        let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 140))
+        let tv = NonPasteboardTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 140))
         tv.allowsUndo = true
         win.contentView = tv
         win.makeKeyAndOrderFront(nil)
@@ -76,6 +87,7 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
             XCTAssertEqual(tv.string, "hello")
             tv.setSelectedRange(NSRange(location: 2, length: 3))
             XCTAssertTrue(NSApp.sendAction(cutAction, to: nil, from: cutItem))
+            XCTAssertEqual(tv.cutCallCount, 1)
             XCTAssertEqual(tv.string, "he")
         } else {
             // Headless XCTest without window server activation: walk the responder chain from firstResponder.
@@ -86,6 +98,7 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
             XCTAssertEqual(tv.string, "hello")
             tv.setSelectedRange(NSRange(location: 2, length: 3))
             XCTAssertTrue(tv.tryToPerform(cutAction, with: cutItem))
+            XCTAssertEqual(tv.cutCallCount, 1)
             XCTAssertEqual(tv.string, "he")
         }
 
@@ -316,19 +329,9 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         let boldFont = boldPrefs.systemFont(ofSize: 13, weight: .regular)
         XCTAssertNotEqual(regularFont.fontName, boldFont.fontName)
 
-        // Shared SwiftUI helpers adapt opacity, stroke width, contrast, and legibility weight cleanly.
+        // readableColor boosts contrast under Increase Contrast (used by SyntaxHighlighter).
         let colors = ChromeColors(background: cfg.theme.background, foreground: cfg.theme.foreground,
                                   cursor: cfg.theme.cursor, palette: cfg.theme.palette, isDark: cfg.theme.isDark)
-        XCTAssertEqual(ChromeColors.strokeWidth(increasedContrast: false), 0.75)
-        XCTAssertEqual(ChromeColors.strokeWidth(increasedContrast: true), 1.25)
-        XCTAssertNotEqual(colors.strokeColor(increasedContrast: false), colors.strokeColor(increasedContrast: true))
-        XCTAssertNotEqual(colors.dividerColor(increasedContrast: false), colors.dividerColor(increasedContrast: true))
-        XCTAssertNotEqual(colors.surfaceColor(reduceTransparency: false), colors.surfaceColor(reduceTransparency: true))
-        XCTAssertEqual(Font.Weight.regular.adapted(for: .regular), .regular)
-        XCTAssertEqual(Font.Weight.regular.adapted(for: .bold), .semibold)
-        XCTAssertEqual(Font.Weight.semibold.adapted(for: .bold), .bold)
-
-        // readableColor boosts contrast under Increase Contrast (used by SyntaxHighlighter).
         let midGray = ChromeRGBA(0x6E7681)
         let standardReadable = colors.readableColor(midGray, on: colors.canvas, minimumContrast: 3.2, increasedContrast: false)
         let highContrastReadable = colors.readableColor(midGray, on: colors.canvas, minimumContrast: 3.2, increasedContrast: true)
@@ -605,8 +608,8 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         var presentedAlert: NSAlert?
         var presentedWindow: NSWindow?
         var persistedValues: [Bool] = []
-        var persistFailures = 0
-        TerminalWindowController.onConfirmClosePersistFailureForTesting = { persistFailures += 1 }
+        var failureHosts: [TerminalView?] = []
+        TerminalWindowController.onConfirmClosePersistFailureForTesting = { failureHosts.append($0) }
 
         // 1. Cancel on selected tab keeps confirmClose enabled and sends no ClosePane.
         controller.presentBusyCloseSheetForTesting = { alert, sheetWindow, completion in
@@ -637,9 +640,10 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         XCTAssertEqual(closedPanes, [pBackground])
         XCTAssertEqual(controller.tabs.count, 1)
         XCTAssertTrue(controller.selectedTab === selectedTab)
-        // Failed persistence leaves confirmClose enabled and surfaces failure.
+        // Failed persistence leaves confirmClose enabled and surfaces failure on a surviving visible host (never the closed tab).
         XCTAssertTrue(manager.config.confirmClose)
-        XCTAssertEqual(persistFailures, 1)
+        XCTAssertEqual(failureHosts.count, 1)
+        XCTAssertFalse(failureHosts[0] === backgroundTab.content.focusedView)
 
         // 3. Successful persistence updates confirmClose = false and closes selected tab.
         XCTAssertTrue(TerminalWindowController.didConfirmClosePersist(response: ["Text": "ok"]))

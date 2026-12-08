@@ -420,7 +420,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     var hasChromeBackdropForTesting: Bool { chromeBackdrop != nil }
     var presentBusyCloseSheetForTesting: ((NSAlert, NSWindow, @escaping @MainActor (NSApplication.ModalResponse) -> Void) -> Void)?
     static var persistConfirmCloseForTesting: ((Bool, @escaping @MainActor (Bool) -> Void) -> Void)?
-    static var onConfirmClosePersistFailureForTesting: (() -> Void)?
+    static var onConfirmClosePersistFailureForTesting: ((TerminalView?) -> Void)?
     lazy var keySequenceController = KeySequenceController(windowController: self)
     let cursorEffectRouter = CursorEffectRouter()
     private var _cursorEffectOverlay: CursorEffectOverlayView?
@@ -1225,10 +1225,24 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         JSON.variant(response)?.name == "Text"
     }
 
+    static func visibleToastHost() -> TerminalView? {
+        if let current = SessionManager.shared.currentController,
+           !current.isClosed,
+           let view = current.content.focusedView,
+           view.window != nil {
+            return view
+        }
+        for controller in SessionManager.shared.liveControllers {
+            if let view = controller.content.focusedView, view.window != nil {
+                return view
+            }
+        }
+        return nil
+    }
+
     static func applyBusyCloseSuppressionIfNeeded(
         _ alert: NSAlert,
-        response: NSApplication.ModalResponse,
-        toastHost: TerminalView? = nil
+        response: NSApplication.ModalResponse
     ) {
         guard response == .alertFirstButtonReturn, alert.suppressionButton?.state == .on else { return }
         let finish: @MainActor (Bool) -> Void = { saved in
@@ -1236,9 +1250,21 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
                 SessionManager.shared.config.confirmClose = false
             } else {
                 tlog("window.confirm_close persistence failed; keeping confirm_close enabled")
-                onConfirmClosePersistFailureForTesting?()
-                let host = toastHost ?? SessionManager.shared.currentController?.content.focusedView
-                host?.showToast("Could not save close-confirmation preference", duration: 3.5)
+                let host = visibleToastHost()
+                if let hook = onConfirmClosePersistFailureForTesting {
+                    hook(host)
+                    return
+                }
+                if let host {
+                    host.showToast("Could not save close-confirmation preference", duration: 3.5)
+                } else {
+                    let failure = NSAlert()
+                    failure.alertStyle = .warning
+                    failure.messageText = "Could Not Save Preference"
+                    failure.informativeText = "Close confirmation could not be saved because the daemon is unavailable."
+                    failure.addButton(withTitle: "OK")
+                    failure.runModal()
+                }
             }
         }
         if let hook = persistConfirmCloseForTesting {
@@ -1258,16 +1284,16 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         let handleResponse: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self, weak sheetWindow] response in
             guard let self else { return }
             self.isPresentingCloseSheet = false
-            let toastHost = self.tabs.first(where: { $0 !== target })?.content.focusedView
-                ?? self.content.focusedView
-            Self.applyBusyCloseSuppressionIfNeeded(alert, response: response, toastHost: toastHost)
             guard response == .alertFirstButtonReturn else { return }
-            guard !self.isClosed, self.tabs.contains(where: { $0 === target }) else { return }
-            let shouldCloseWindow = self.completeTabClose(target, handoffRemove: nil, arenaRemoveGroup: nil)
-            if shouldCloseWindow, let win = sheetWindow ?? self.window {
-                self.closingWithoutConfirmation = true
-                win.close()
+            let stillPresent = !self.isClosed && self.tabs.contains(where: { $0 === target })
+            if stillPresent {
+                let shouldCloseWindow = self.completeTabClose(target, handoffRemove: nil, arenaRemoveGroup: nil)
+                if shouldCloseWindow, let win = sheetWindow ?? self.window {
+                    self.closingWithoutConfirmation = true
+                    win.close()
+                }
             }
+            Self.applyBusyCloseSuppressionIfNeeded(alert, response: response)
         }
         if let presentSheet = presentBusyCloseSheetForTesting {
             presentSheet(alert, sheetWindow, handleResponse)
