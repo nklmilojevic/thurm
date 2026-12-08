@@ -1,5 +1,5 @@
 import AppKit
-import Combine
+import Observation
 import SwiftUI
 
 /// Color slots editable in the in-app live Theme Tweaker.
@@ -51,7 +51,8 @@ enum ThemeColorSlot: Hashable, Identifiable {
 /// Pure view-model for `ThemeTweakerView`: manages live draft edits, bounded undo history,
 /// base theme reset, and strict custom theme name validation before disk persistence.
 @MainActor
-final class ThemeTweakerModel: ObservableObject {
+@Observable
+final class ThemeTweakerModel {
     static let maxUndoDepth = 64
     static let maxThemeNameLength = 64
 
@@ -60,18 +61,18 @@ final class ThemeTweakerModel: ObservableObject {
         let baseTheme: Theme
     }
 
-    @Published private(set) var draft: Theme
-    @Published private(set) var baseTheme: Theme
-    @Published var customName: String
-    @Published private(set) var undoStack: [Snapshot] = []
-    @Published var errorMessage: String?
+    private(set) var draft: Theme
+    private(set) var baseTheme: Theme
+    var customName: String
+    private(set) var undoStack: [Snapshot] = []
+    var errorMessage: String?
 
-    private let onPreview: (Theme?) -> Void
-    private let onSave: (Theme) -> String?
-    private let onCompleteSave: () -> Void
-    private var savedOrClosed = false
-    private var lastEditSlot: ThemeColorSlot?
-    private var lastEditTime: Date = .distantPast
+    @ObservationIgnored private let onPreview: (Theme?) -> Void
+    @ObservationIgnored private let onSave: (Theme) -> String?
+    @ObservationIgnored private let onCompleteSave: () -> Void
+    @ObservationIgnored private var savedOrClosed = false
+    @ObservationIgnored private var lastEditSlot: ThemeColorSlot?
+    @ObservationIgnored private var lastEditTime: Date = .distantPast
     static let undoCoalesceWindow: TimeInterval = 0.5
 
     init(
@@ -249,7 +250,7 @@ final class ThemeTweakerModel: ObservableObject {
 /// Interactive live Theme Tweaker sheet / window content.
 @MainActor
 struct ThemeTweakerView: View {
-    @ObservedObject var model: ThemeTweakerModel
+    @Bindable var model: ThemeTweakerModel
     let availableThemes: [ThemeChoice]
     let onSelectBaseThemeName: (String) -> Theme?
     let onDismiss: () -> Void
@@ -512,7 +513,7 @@ private struct ThemePreviewSample: View {
 /// Observes `SettingsThemeBox` so `ThemeTweakerView` updates live when the active theme changes.
 @MainActor
 struct ThemeTweakerRootView: View {
-    @ObservedObject var themeBox: SettingsThemeBox
+    let themeBox: SettingsThemeBox
     let model: ThemeTweakerModel
     let availableThemes: [ThemeChoice]
     let onSelectBaseThemeName: (String) -> Theme?

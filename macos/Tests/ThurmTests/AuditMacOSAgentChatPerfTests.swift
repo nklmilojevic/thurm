@@ -605,11 +605,24 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         XCTAssertFalse(model.selectedHostCapabilities.supportsPermissionActions)
         XCTAssertFalse(model.selectedHostCapabilities.supportsAgentInterrupt)
 
-        var invalidations = 0
-        let cancellable = model.objectWillChange.sink { _ in
-            invalidations += 1
+        let invalidations = OSAllocatedUnfairLock(initialState: 0)
+        func armTracking() {
+            withObservationTracking {
+                _ = model.primaryItems
+                _ = model.workingItems
+                _ = model.selectedPane
+                _ = model.isEditingDenialReason
+                _ = model.validationError
+                _ = model.statusMessage
+                _ = model.capturePreviews
+                _ = model.permissionErrors
+                _ = model.selectedHostCapabilities
+            } onChange: {
+                invalidations.withLock { $0 += 1 }
+            }
         }
-        defer { cancellable.cancel() }
+
+        armTracking()
 
         // Simulate 10 unchanged 1 Hz ticks + 5 unchanged 0.5s capture polls.
         for _ in 0..<10 {
@@ -618,26 +631,28 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         for _ in 0..<5 {
             model.pollSelectedCaptureIfNeeded()
         }
-        XCTAssertEqual(invalidations, 0, "Unchanged reconcileItems and capture polls must emit 0 invalidations")
+        XCTAssertEqual(invalidations.withLock { $0 }, 0, "Unchanged reconcileItems and capture polls must emit 0 invalidations")
 
         // When the selected host's capabilities change across reconnect without item changes,
         // selectedHostCapabilities must publish once so triageFooter refreshes.
         supportsActions = true
         supportsInterrupt = true
         model.reconcileItems(primary: primary, working: working)
-        XCTAssertEqual(invalidations, 1, "Changed host capabilities must publish once")
+        XCTAssertEqual(invalidations.withLock { $0 }, 1, "Changed host capabilities must publish once")
         XCTAssertTrue(model.selectedHostCapabilities.supportsPermissionActions)
         XCTAssertTrue(model.selectedHostCapabilities.supportsAgentInterrupt)
+        armTracking()
         model.reconcileItems(primary: primary, working: working)
-        XCTAssertEqual(invalidations, 1, "Subsequent unchanged capability ticks must emit 0 invalidations")
+        XCTAssertEqual(invalidations.withLock { $0 }, 1, "Subsequent unchanged capability ticks must emit 0 invalidations")
 
         // Typing into denyReasonDraft must not invalidate root AgentAttentionInboxModel.
         model.enterDenialReasonMode()
-        let countAfterEnter = invalidations
+        armTracking()
+        let countAfterEnter = invalidations.withLock { $0 }
         for ch in "Please use cargo clippy instead" {
             model.denyReasonDraft.append(ch)
         }
-        XCTAssertEqual(invalidations, countAfterEnter, "Typing denyReasonDraft must not invalidate root inbox model")
+        XCTAssertEqual(invalidations.withLock { $0 }, countAfterEnter, "Typing denyReasonDraft must not invalidate root inbox model")
         XCTAssertEqual(model.denyReasonDraft, "Please use cargo clippy instead")
 
         // Positive control: an actual item change DOES invalidate the model.
@@ -656,7 +671,7 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
             updatedAtMs: 1_700_000_002_000
         )
         model.reconcileItems(primary: primary, working: changedWorking)
-        XCTAssertGreaterThan(invalidations, countAfterEnter)
+        XCTAssertGreaterThan(invalidations.withLock { $0 }, countAfterEnter)
     }
 
     // MARK: 5. P1 — AgentStreamStore Host Eviction Hygiene

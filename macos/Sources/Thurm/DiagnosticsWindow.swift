@@ -1,5 +1,5 @@
 import AppKit
-import Combine
+import Observation
 import QuartzCore
 import SwiftUI
 
@@ -249,16 +249,17 @@ final class DiagnosticsWindowController: NSObject, NSWindowDelegate {
 // MARK: - Observable Store
 
 @MainActor
-final class DiagnosticsStore: ObservableObject {
-    @Published var selectedTab: DiagnosticsTab = .events
-    @Published private(set) var snapshot: DiagnosticsSnapshot
-    @Published var eventSearchText = ""
-    @Published var directionFilter: DiagnosticEventRecord.Direction?
-    @Published var errorsOnly = false
-    @Published private(set) var copiedFeedback = false
+@Observable
+final class DiagnosticsStore {
+    var selectedTab: DiagnosticsTab = .events
+    private(set) var snapshot: DiagnosticsSnapshot
+    var eventSearchText = ""
+    var directionFilter: DiagnosticEventRecord.Direction?
+    var errorsOnly = false
+    private(set) var copiedFeedback = false
 
-    private let collector: DiagnosticsCollector
-    private var copyResetTask: Task<Void, Never>?
+    @ObservationIgnored private let collector: DiagnosticsCollector
+    @ObservationIgnored private var copyResetTask: Task<Void, Never>?
 
     init(collector: DiagnosticsCollector = .shared) {
         self.collector = collector
@@ -314,7 +315,7 @@ final class DiagnosticsStore: ObservableObject {
 
 @MainActor
 struct DiagnosticsView: View {
-    @ObservedObject var store: DiagnosticsStore
+    @Bindable var store: DiagnosticsStore
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
@@ -370,7 +371,7 @@ struct DiagnosticsView: View {
 
 @MainActor
 private struct APIEventsTabView: View {
-    @ObservedObject var store: DiagnosticsStore
+    @Bindable var store: DiagnosticsStore
 
     private static let timeFormatter: DateFormatter = {
         let f = DateFormatter()

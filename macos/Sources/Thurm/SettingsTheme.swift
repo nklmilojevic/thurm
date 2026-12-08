@@ -1,5 +1,5 @@
 import AppKit
-import Combine
+import Observation
 import SwiftUI
 
 /// Dynamic, WCAG-checked theme tokens for the macOS Settings and Theme Tweaker windows,
@@ -632,8 +632,9 @@ extension EnvironmentValues {
 }
 
 @MainActor
-final class SettingsThemeBox: ObservableObject {
-    @Published var theme: SettingsTheme
+@Observable
+final class SettingsThemeBox {
+    var theme: SettingsTheme
 
     init(theme: SettingsTheme) {
         self.theme = theme

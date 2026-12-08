@@ -1,16 +1,17 @@
 import AppKit
-import Combine
+import Observation
 import SwiftUI
 
 /// Per-window selection state for the right-side todo inspector drawer.
 @MainActor
-final class TodoInspectorState: ObservableObject {
+@Observable
+final class TodoInspectorState {
     /// Currently focused pane in this window (used when `pinnedList == nil`).
-    @Published var focusedPane: PaneKey
+    var focusedPane: PaneKey
     /// Explicit list selection (e.g. a shared named list); `nil` auto-follows `focusedPane`.
-    @Published var pinnedList: (host: HostId, key: TodoListKey)?
-    @Published var searchText: String = ""
-    @Published var isSearchVisible: Bool = false
+    var pinnedList: (host: HostId, key: TodoListKey)?
+    var searchText: String = ""
+    var isSearchVisible: Bool = false
 
     init(focusedPane: PaneKey) {
         self.focusedPane = focusedPane
@@ -78,7 +79,8 @@ final class TodoInspectorController: NSViewController {
 /// without invalidating `TodoInspectorView` or re-running fuzzy matching, while preserving
 /// an unfinished draft if the row is temporarily collapsed or filtered out.
 @MainActor
-final class TodoEditSession: ObservableObject {
+@Observable
+final class TodoEditSession {
     struct Target: Equatable, Sendable {
         let host: HostId
         let list: TodoListKey
@@ -86,11 +88,12 @@ final class TodoEditSession: ObservableObject {
     }
 
     @MainActor
-    final class DraftBox: ObservableObject {
-        @Published var text: String = ""
+    @Observable
+    final class DraftBox {
+        var text: String = ""
     }
 
-    @Published private(set) var activeTarget: Target? = nil
+    private(set) var activeTarget: Target? = nil
     let draftBox = DraftBox()
 
     func isEditing(host: HostId, list: TodoListKey, itemID: UInt64) -> Bool {
@@ -114,15 +117,15 @@ final class TodoEditSession: ObservableObject {
 // MARK: - SwiftUI Views
 
 struct TodoInspectorView: View {
-    @ObservedObject var store: TodoStore
-    @ObservedObject var state: TodoInspectorState
+    let store: TodoStore
+    @Bindable var state: TodoInspectorState
     var showCloseButton: Bool = true
     let onClose: () -> Void
 
     @State private var collapsedGroups: Set<String> = []
     @State private var newItemText: String = ""
     @State private var targetGroupTitle: String? = nil
-    @StateObject private var editSession = TodoEditSession()
+    @State private var editSession = TodoEditSession()
     @State private var showNewGroupSheet: Bool = false
     @State private var newGroupTitle: String = ""
     @State private var showClearConfirm: Bool = false
@@ -823,7 +826,7 @@ struct TodoItemRow: View {
 
 @MainActor
 private struct TodoItemInlineEditor: View {
-    @ObservedObject var draftBox: TodoEditSession.DraftBox
+    @Bindable var draftBox: TodoEditSession.DraftBox
     let onCommit: (String) -> Void
     let onCancel: () -> Void
 

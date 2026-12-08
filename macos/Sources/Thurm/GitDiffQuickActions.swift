@@ -1,5 +1,5 @@
 import AppKit
-import Combine
+import Observation
 import QuickLookUI
 import SwiftUI
 
@@ -333,25 +333,28 @@ struct DiffQuickLookAnchorRepresentable: NSViewRepresentable {
 // MARK: - Inline Diff-to-Agent Review Coordinator
 
 @MainActor
-final class GitDiffReviewCoordinator: ObservableObject {
+@Observable
+final class GitDiffReviewCoordinator {
     @MainActor
-    final class DraftState: ObservableObject {
-        @Published var text: String = ""
+    @Observable
+    final class DraftState {
+        var text: String = ""
     }
 
     @MainActor
-    final class TransferProgressState: ObservableObject {
-        @Published var text: String? = nil
+    @Observable
+    final class TransferProgressState {
+        var text: String? = nil
     }
 
-    @Published var activeTarget: DiffReviewTarget? = nil
-    @Published var selectedFilePath: String? = nil
-    @Published var selectionAnchorIndex: Int? = nil
-    @Published var selectedLineIndices: ClosedRange<Int>? = nil
-    @Published var composerFocusToken: Int = 0
-    @Published var composerError: String? = nil
-    @Published private(set) var isSubmitting: Bool = false
-    @Published var actionError: String? = nil
+    var activeTarget: DiffReviewTarget? = nil
+    var selectedFilePath: String? = nil
+    var selectionAnchorIndex: Int? = nil
+    var selectedLineIndices: ClosedRange<Int>? = nil
+    var composerFocusToken: Int = 0
+    var composerError: String? = nil
+    private(set) var isSubmitting: Bool = false
+    var actionError: String? = nil
 
     let draftState = DraftState()
     let transferProgressState = TransferProgressState()
@@ -375,10 +378,10 @@ final class GitDiffReviewCoordinator: ObservableObject {
     }
 
     let quickLookCoordinator = DiffQuickLookCoordinator()
-    private var activeRemoteCancel: (() -> Void)? = nil
-    private var remoteFetchGeneration: UInt64 = 0
-    private var submitGeneration: UInt64 = 0
-    private var noticeClearTask: Task<Void, Never>? = nil
+    @ObservationIgnored private var activeRemoteCancel: (() -> Void)? = nil
+    @ObservationIgnored private var remoteFetchGeneration: UInt64 = 0
+    @ObservationIgnored private var submitGeneration: UInt64 = 0
+    @ObservationIgnored private var noticeClearTask: Task<Void, Never>? = nil
 
     func resetSelection(clearDraft: Bool = true) {
         submitGeneration &+= 1

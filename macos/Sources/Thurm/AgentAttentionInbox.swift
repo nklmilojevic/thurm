@@ -230,29 +230,30 @@ final class AgentAttentionDenialDraftState {
 }
 
 @MainActor
-final class AgentAttentionInboxModel: ObservableObject {
+@Observable
+final class AgentAttentionInboxModel {
     struct SelectedHostCapabilities: Equatable, Sendable {
         let host: HostId?
         let supportsPermissionActions: Bool
         let supportsAgentInterrupt: Bool
     }
 
-    @Published private(set) var primaryItems: [AgentAttentionInboxItem] = []
-    @Published private(set) var workingItems: [AgentAttentionInboxItem] = []
-    @Published var selectedPane: PaneKey?
-    @Published var isEditingDenialReason = false
-    @Published var validationError: String? = nil
-    @Published var statusMessage: String? = nil
-    @Published private(set) var capturePreviews: [PaneKey: String] = [:]
-    @Published private(set) var permissionErrors: [PaneKey: String] = [:]
-    @Published private(set) var selectedHostCapabilities = SelectedHostCapabilities(
+    private(set) var primaryItems: [AgentAttentionInboxItem] = []
+    private(set) var workingItems: [AgentAttentionInboxItem] = []
+    var selectedPane: PaneKey?
+    var isEditingDenialReason = false
+    var validationError: String? = nil
+    var statusMessage: String? = nil
+    private(set) var capturePreviews: [PaneKey: String] = [:]
+    private(set) var permissionErrors: [PaneKey: String] = [:]
+    private(set) var selectedHostCapabilities = SelectedHostCapabilities(
         host: nil,
         supportsPermissionActions: false,
         supportsAgentInterrupt: false
     )
 
     let denialDraft = AgentAttentionDenialDraftState()
-    private(set) var inFlightCaptures: Set<PaneKey> = []
+    @ObservationIgnored private(set) var inFlightCaptures: Set<PaneKey> = []
 
     var denyReasonDraft: String {
         get { denialDraft.text }
@@ -264,11 +265,11 @@ final class AgentAttentionInboxModel: ObservableObject {
     }
 
     let permissionStore: PendingPermissionStore
-    var isConnected: @MainActor (HostId) -> Bool
-    var paneInfoProvider: @MainActor (PaneKey) -> PaneInfo?
-    var captureTail: @MainActor (_ pane: PaneKey, _ lines: Int, _ completion: @escaping @MainActor @Sendable (String?) -> Void) -> Void
-    var onJumpToPane: @MainActor (PaneKey) -> Void = { _ in }
-    var onDismissAndRestoreFocus: @MainActor () -> Void = {}
+    @ObservationIgnored var isConnected: @MainActor (HostId) -> Bool
+    @ObservationIgnored var paneInfoProvider: @MainActor (PaneKey) -> PaneInfo?
+    @ObservationIgnored var captureTail: @MainActor (_ pane: PaneKey, _ lines: Int, _ completion: @escaping @MainActor @Sendable (String?) -> Void) -> Void
+    @ObservationIgnored var onJumpToPane: @MainActor (PaneKey) -> Void = { _ in }
+    @ObservationIgnored var onDismissAndRestoreFocus: @MainActor () -> Void = {}
 
     init(
         permissionStore: PendingPermissionStore = .shared,
@@ -847,7 +848,7 @@ extension SessionManager {
 }
 
 struct AgentAttentionInboxView: View {
-    @ObservedObject var model: AgentAttentionInboxModel
+    let model: AgentAttentionInboxModel
 
     private var chrome: ChromeColors {
         _ = AgentStreamStore.shared.themeState.revision

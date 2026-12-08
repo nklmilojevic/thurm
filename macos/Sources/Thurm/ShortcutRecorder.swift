@@ -1,5 +1,5 @@
 import AppKit
-import Combine
+import Observation
 import SwiftUI
 
 enum ShortcutRecorderOutcome: Equatable {
@@ -134,13 +134,14 @@ struct ShortcutRecorderSession: Equatable {
 }
 
 @MainActor
-final class RecorderMonitorCoordinator: ObservableObject {
-    @Published var session = ShortcutRecorderSession()
+@Observable
+final class RecorderMonitorCoordinator {
+    var session = ShortcutRecorderSession()
     private static weak var active: RecorderMonitorCoordinator?
-    private weak var hostWindow: NSWindow?
-    private nonisolated(unsafe) var monitor: Any?
-    private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
-    private var cancelHandler: (() -> Void)?
+    @ObservationIgnored private weak var hostWindow: NSWindow?
+    @ObservationIgnored private nonisolated(unsafe) var monitor: Any?
+    @ObservationIgnored private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
+    @ObservationIgnored private var cancelHandler: (() -> Void)?
 
     deinit {
         if let monitor { NSEvent.removeMonitor(monitor) }
@@ -269,7 +270,7 @@ struct ShortcutRecorder: View {
     let onSave: (_ newSpec: String) -> Void
     var onCancel: (() -> Void)? = nil
 
-    @StateObject private var coordinator = RecorderMonitorCoordinator()
+    @State private var coordinator = RecorderMonitorCoordinator()
     @Environment(\.settingsTheme) private var theme
 
     private var conflicts: [KeybindingConflict] {

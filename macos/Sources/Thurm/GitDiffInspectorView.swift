@@ -1,30 +1,32 @@
 import AppKit
 import Combine
+import Observation
 import SwiftUI
 
 /// Per-window state for the scoped Git Diff inspector tab.
 @MainActor
-final class GitDiffInspectorState: ObservableObject {
+@Observable
+final class GitDiffInspectorState {
     nonisolated static let autoExpandMaxPatchBytes = 128 * 1024
     nonisolated static let autoExpandMaxChangedLines: UInt32 = 2_000
 
-    @Published var focusedPane: PaneKey
-    @Published var scope: GitDiffScope = .working
-    @Published var diff: GitDiff? = nil
-    @Published private(set) var diffRevision: UInt64 = 0
-    @Published var loadedScope: GitDiffScope = .working
-    @Published var loading: Bool = false
-    @Published var error: String? = nil
-    @Published var commits: [GitCommitInfo] = []
-    @Published var commitsLoading: Bool = false
-    @Published var commitsError: String? = nil
-    @Published var expandedFiles: Set<String> = []
-    @Published var statusNotice: String? = nil
+    var focusedPane: PaneKey
+    var scope: GitDiffScope = .working
+    var diff: GitDiff? = nil
+    private(set) var diffRevision: UInt64 = 0
+    var loadedScope: GitDiffScope = .working
+    var loading: Bool = false
+    var error: String? = nil
+    var commits: [GitCommitInfo] = []
+    var commitsLoading: Bool = false
+    var commitsError: String? = nil
+    var expandedFiles: Set<String> = []
+    var statusNotice: String? = nil
 
     let reviewCoordinator: GitDiffReviewCoordinator
-    var scrollOffsets: [String: CGPoint] = [:]
+    @ObservationIgnored var scrollOffsets: [String: CGPoint] = [:]
 
-    var isActive: Bool = true {
+    @ObservationIgnored var isActive: Bool = true {
         didSet {
             if !isActive {
                 cancelScheduledReload()
@@ -32,28 +34,28 @@ final class GitDiffInspectorState: ObservableObject {
         }
     }
 
-    private(set) var loadGeneration: UInt64 = 0
-    private(set) var commitsGeneration: UInt64 = 0
-    private var lastLoadedKey: String = ""
-    private var lastLoadedScopeKey: String = ""
-    private var lastCommitsRepoKey: String = ""
-    private var userCollapsedFiles: Set<String> = []
-    private var userExpandedFiles: Set<String> = []
-    private var scheduledReloadTask: Task<Void, Never>? = nil
+    @ObservationIgnored private(set) var loadGeneration: UInt64 = 0
+    @ObservationIgnored private(set) var commitsGeneration: UInt64 = 0
+    @ObservationIgnored private var lastLoadedKey: String = ""
+    @ObservationIgnored private var lastLoadedScopeKey: String = ""
+    @ObservationIgnored private var lastCommitsRepoKey: String = ""
+    @ObservationIgnored private var userCollapsedFiles: Set<String> = []
+    @ObservationIgnored private var userExpandedFiles: Set<String> = []
+    @ObservationIgnored private var scheduledReloadTask: Task<Void, Never>? = nil
 
     // MARK: Transport & Capability Hooks (overridable in tests)
 
-    var isConnected: @MainActor (HostId) -> Bool = { Core.shared.isConnected($0) }
-    var supportsGitDiff: @MainActor (HostId) -> Bool = { Core.shared.supportsGitDiff(host: $0) }
-    var supportsGitDiffScopes: @MainActor (HostId) -> Bool = { Core.shared.supportsGitDiffScopes(host: $0) }
-    var fetchDiff: @MainActor (
+    @ObservationIgnored var isConnected: @MainActor (HostId) -> Bool = { Core.shared.isConnected($0) }
+    @ObservationIgnored var supportsGitDiff: @MainActor (HostId) -> Bool = { Core.shared.supportsGitDiff(host: $0) }
+    @ObservationIgnored var supportsGitDiffScopes: @MainActor (HostId) -> Bool = { Core.shared.supportsGitDiffScopes(host: $0) }
+    @ObservationIgnored var fetchDiff: @MainActor (
         _ pane: PaneKey,
         _ scope: GitDiffScope,
         _ completion: @escaping @MainActor @Sendable (Result<GitDiff, Error>) -> Void
     ) -> Void = { pane, scope, completion in
         Core.shared.fetchGitDiffAsync(pane, scope: scope, completion: completion)
     }
-    var fetchCommits: @MainActor (
+    @ObservationIgnored var fetchCommits: @MainActor (
         _ pane: PaneKey,
         _ limit: Int,
         _ completion: @escaping @MainActor @Sendable (Result<[GitCommitInfo], Error>) -> Void
@@ -431,7 +433,7 @@ private struct DiffRenderAppearance: Equatable {
 // MARK: - Main Inspector View
 
 struct GitDiffInspectorView: View {
-    @ObservedObject var state: GitDiffInspectorState
+    let state: GitDiffInspectorState
     var hooks: GitDiffInspectorHooks = GitDiffInspectorHooks()
     var reviewCoordinatorOverride: GitDiffReviewCoordinator? = nil
 
@@ -473,7 +475,7 @@ struct GitDiffInspectorView: View {
         .background(Color(nsColor: appearance.chrome.surface))
         .foregroundStyle(Color(nsColor: appearance.chrome.contentPrimary))
         .frame(minWidth: 250, maxWidth: .infinity, maxHeight: .infinity)
-        .onReceive(TodoStore.shared.$themeRevision.dropFirst().removeDuplicates()) { _ in
+        .onChange(of: TodoStore.shared.themeRevision) { _, _ in
             appearance = DiffRenderAppearance.current(revision: appearance.themeRevision &+ 1)
         }
         .onReceive(AgentStreamStore.shared.$themeRevision.dropFirst().removeDuplicates()) { _ in
@@ -496,7 +498,7 @@ struct GitDiffInspectorView: View {
 // MARK: - Isolated Sub-Header & Scope Bar
 
 private struct DiffSubHeaderAndScopeSection: View {
-    @ObservedObject var state: GitDiffInspectorState
+    let state: GitDiffInspectorState
     let chrome: ChromePalette
 
     @State private var paneInfo: PaneInfo? = nil
@@ -829,9 +831,9 @@ private struct DiffSubHeaderAndScopeSection: View {
 // MARK: - Isolated Banners Section
 
 private struct DiffBannersSection: View {
-    @ObservedObject var state: GitDiffInspectorState
-    @ObservedObject var reviewCoordinator: GitDiffReviewCoordinator
-    @ObservedObject var transferProgressState: GitDiffReviewCoordinator.TransferProgressState
+    let state: GitDiffInspectorState
+    let reviewCoordinator: GitDiffReviewCoordinator
+    let transferProgressState: GitDiffReviewCoordinator.TransferProgressState
     let chrome: ChromePalette
 
     @State private var queueState: AgentPromptQueue.PaneQueueState = .init()
@@ -1103,8 +1105,8 @@ private struct DiffBannersSection: View {
 // MARK: - Isolated Diff Files List
 
 private struct DiffFilesListSection: View {
-    @ObservedObject var state: GitDiffInspectorState
-    @ObservedObject var reviewCoordinator: GitDiffReviewCoordinator
+    let state: GitDiffInspectorState
+    let reviewCoordinator: GitDiffReviewCoordinator
     let hooks: GitDiffInspectorHooks
     let appearance: DiffRenderAppearance
 
@@ -1677,9 +1679,9 @@ private struct DiffFilePatchHost: View, Equatable {
 // MARK: - Isolated Inline Review Composer Host
 
 private struct DiffComposerHostSection: View {
-    @ObservedObject var state: GitDiffInspectorState
-    @ObservedObject var reviewCoordinator: GitDiffReviewCoordinator
-    @ObservedObject var draftState: GitDiffReviewCoordinator.DraftState
+    let state: GitDiffInspectorState
+    let reviewCoordinator: GitDiffReviewCoordinator
+    @Bindable var draftState: GitDiffReviewCoordinator.DraftState
     let chrome: ChromePalette
 
     @State private var paneInfo: PaneInfo? = nil
