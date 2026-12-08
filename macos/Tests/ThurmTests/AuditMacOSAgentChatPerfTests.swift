@@ -727,34 +727,44 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         XCTAssertNil(AgentMacMediaLightboxView.decodeFullCGImage(from: Data()))
         XCTAssertNil(AgentMacMediaLightboxView.decodeFullCGImage(from: pngData, maxDimension: 0))
 
-        // Original PNG copy writes exact bytes and remains readable by PasteboardCache + TerminalView.pngData.
+        // Original PNG copy writes exact bytes directly without invoking off-main transcoding.
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
-        XCTAssertTrue(
-            AgentMacMediaLightboxView.writeOriginalImageToPasteboard(
-                data: pngData,
-                mimeType: "image/png",
-                pasteboard: pasteboard
-            )
+        let pngTranscoderCalled = OSAllocatedUnfairLock(initialState: false)
+        let pngCopied = await AgentMacMediaLightboxView.copyOriginalImageToPasteboard(
+            data: pngData,
+            mimeType: "image/png",
+            pasteboard: pasteboard,
+            transcoder: { data in
+                pngTranscoderCalled.withLock { $0 = true }
+                return AgentMacMediaLightboxView.transcodeToPNG(data)
+            }
         )
+        XCTAssertTrue(pngCopied)
+        XCTAssertFalse(pngTranscoderCalled.withLock { $0 }, "PNG input must skip transcoding")
         XCTAssertEqual(pasteboard.data(forType: .png), pngData)
         XCTAssertTrue(PasteboardCache.shared.hasImage(pasteboard))
         XCTAssertEqual(TerminalView.pngData(pasteboard), pngData)
 
-        // Non-PNG (JPEG) copy preserves original JPEG bytes verbatim AND supplies a lazy PNG fallback
-        // so pasting back into the composer via PasteboardCache + TerminalView.pngData works.
+        // Non-PNG (JPEG) copy prepares PNG off the main thread, preserves original JPEG bytes verbatim,
+        // and writes both types eagerly so pasting back via PasteboardCache + TerminalView.pngData is non-blocking.
         let jpegData = try makeTinyImageData(width: 8, height: 6, type: .jpeg)
         let jpegType = NSPasteboard.PasteboardType(UTType.jpeg.identifier)
-        XCTAssertTrue(
-            AgentMacMediaLightboxView.writeOriginalImageToPasteboard(
-                data: jpegData,
-                mimeType: "image/jpeg",
-                pasteboard: pasteboard
-            )
+        let jpegTranscodedOffMain = OSAllocatedUnfairLock(initialState: false)
+        let jpegCopied = await AgentMacMediaLightboxView.copyOriginalImageToPasteboard(
+            data: jpegData,
+            mimeType: "image/jpeg",
+            pasteboard: pasteboard,
+            transcoder: { data in
+                jpegTranscodedOffMain.withLock { $0 = !Thread.isMainThread }
+                return AgentMacMediaLightboxView.transcodeToPNG(data)
+            }
         )
+        XCTAssertTrue(jpegCopied)
+        XCTAssertTrue(jpegTranscodedOffMain.withLock { $0 }, "JPEG-to-PNG preparation must run off the main thread")
         XCTAssertEqual(pasteboard.data(forType: jpegType), jpegData, "Original JPEG bytes must survive verbatim")
         XCTAssertTrue(PasteboardCache.shared.hasImage(pasteboard), "Copied JPEG must advertise a pasteable image type")
-        let pastedPNG = try XCTUnwrap(TerminalView.pngData(pasteboard), "Copied JPEG must provide PNG data on demand")
+        let pastedPNG = try XCTUnwrap(TerminalView.pngData(pasteboard), "Copied JPEG must provide prepared PNG data")
         let pastedCG = try XCTUnwrap(AgentMacMediaLightboxView.decodeFullCGImage(from: pastedPNG))
         XCTAssertEqual(pastedCG.width, 8)
         XCTAssertEqual(pastedCG.height, 6)

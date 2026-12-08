@@ -3364,7 +3364,7 @@ private struct AgentMacMediaCard: View {
                         scope: scope,
                         fetcher: store.mediaFetcher(for: pane)
                     ) {
-                        AgentMacMediaLightboxView.writeOriginalImageToPasteboard(
+                        _ = await AgentMacMediaLightboxView.copyOriginalImageToPasteboard(
                             data: loaded.data,
                             mimeType: loaded.mimeType
                         )
@@ -3488,62 +3488,46 @@ struct AgentMacMediaLightboxView: View {
         }
     }
 
-    /// Lazy pasteboard provider supplying exact original encoded bytes for the native image type
-    /// and an on-demand PNG fallback for non-PNG images so `PasteboardCache` / `TerminalView.pngData`
-    /// and external PNG-only consumers remain compatible without eager main-thread transcoding.
-    private final class OriginalImagePasteboardProvider: NSObject, NSPasteboardItemDataProvider {
-        private let originalData: Data
-        private let originalType: NSPasteboard.PasteboardType
-
-        init(originalData: Data, originalType: NSPasteboard.PasteboardType) {
-            self.originalData = originalData
-            self.originalType = originalType
+    nonisolated static func transcodeToPNG(_ data: Data) -> Data? {
+        guard let cg = decodeFullCGImage(from: data, maxDimension: 16384) else {
+            return nil
         }
-
-        func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
-            if type == originalType {
-                item.setData(originalData, forType: type)
-                return
-            }
-            if type == .png, let png = Self.transcodeToPNG(originalData) {
-                item.setData(png, forType: .png)
-            }
+        let out = NSMutableData()
+        guard let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil) else {
+            return nil
         }
-
-        private static func transcodeToPNG(_ data: Data) -> Data? {
-            guard let cg = AgentMacMediaLightboxView.decodeFullCGImage(from: data, maxDimension: 16384) else {
-                return nil
-            }
-            let out = NSMutableData()
-            guard let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil) else {
-                return nil
-            }
-            CGImageDestinationAddImage(dest, cg, nil)
-            guard CGImageDestinationFinalize(dest) else { return nil }
-            return out as Data
-        }
+        CGImageDestinationAddImage(dest, cg, nil)
+        guard CGImageDestinationFinalize(dest) else { return nil }
+        return out as Data
     }
 
     /// Copies the validated original encoded image bytes without downsampling through the preview
-    /// bitmap, while advertising a lazy PNG fallback for non-PNG images so pasting back into the
-    /// composer (`PasteboardCache.hasImage` / `TerminalView.pngData`) continues to work.
+    /// bitmap. For non-PNG formats, prepares a PNG representation off the main thread before writing
+    /// both types together so neither Copy nor Paste blocks the main thread.
     @discardableResult
     @MainActor
-    static func writeOriginalImageToPasteboard(
+    static func copyOriginalImageToPasteboard(
         data: Data,
         mimeType: String,
-        pasteboard: NSPasteboard = .general
-    ) -> Bool {
+        pasteboard: NSPasteboard = .general,
+        transcoder: @escaping @Sendable (Data) -> Data? = { transcodeToPNG($0) }
+    ) async -> Bool {
         guard !data.isEmpty, let pbType = pasteboardType(forMimeType: mimeType) else {
             return false
         }
+        let preparedPNG: Data?
+        if pbType == .png {
+            preparedPNG = nil
+        } else {
+            preparedPNG = await Task.detached(priority: .userInitiated) {
+                transcoder(data)
+            }.value
+        }
         pasteboard.clearContents()
         let item = NSPasteboardItem()
-        if pbType == .png {
-            item.setData(data, forType: .png)
-        } else {
-            let provider = OriginalImagePasteboardProvider(originalData: data, originalType: pbType)
-            item.setDataProvider(provider, forTypes: [pbType, .png])
+        item.setData(data, forType: pbType)
+        if let preparedPNG, pbType != .png {
+            item.setData(preparedPNG, forType: .png)
         }
         return pasteboard.writeObjects([item])
     }
@@ -3716,7 +3700,11 @@ struct AgentMacMediaLightboxView: View {
 
     private func copyCurrentImage() {
         guard let loadedData else { return }
-        Self.writeOriginalImageToPasteboard(data: loadedData.data, mimeType: loadedData.mimeType)
+        let data = loadedData.data
+        let mimeType = loadedData.mimeType
+        Task {
+            _ = await Self.copyOriginalImageToPasteboard(data: data, mimeType: mimeType)
+        }
     }
 
     private func saveCurrentImage(media: AgentMediaRef) {
