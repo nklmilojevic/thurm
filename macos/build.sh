@@ -144,7 +144,11 @@ log "swift build (arm64)"
 BIN_DIR="$(swift_release --show-bin-path)"
 # SwiftPM does not track changes to the external Rust archive. Force a new link.
 rm -f "$BIN_DIR/Thurm"
-swift_release
+# Build each executable product explicitly: under Swift 6.3 swiftbuild, a bare
+# `swift build` compiles both the testable `Thurm` target and `Thurm-product` in
+# Release WMO, doubling compile time.
+swift_release --product Thurm
+swift_release --product thurm-intelligence
 SWIFT_BIN="$BIN_DIR/Thurm"
 [[ -x "$SWIFT_BIN" ]] || die "Swift build produced no binary at $SWIFT_BIN"
 INTELLIGENCE_BIN="$(dirname "$SWIFT_BIN")/thurm-intelligence"

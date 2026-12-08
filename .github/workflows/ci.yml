@@ -144,7 +144,11 @@ jobs:
           xcodebuild -version
           swift --version
           SDK_VERSION="$(xcrun --sdk macosx --show-sdk-version)"
-          THURM_SDK_VERSION="$SDK_VERSION" swift build --build-system swiftbuild -c release --arch arm64
+          # Build each executable product explicitly: under Swift 6.3 swiftbuild, a bare
+          # `swift build` compiles both the testable `Thurm` target and `Thurm-product` in
+          # Release WMO, doubling compile time.
+          THURM_SDK_VERSION="$SDK_VERSION" swift build --build-system swiftbuild -c release --arch arm64 --product Thurm
+          THURM_SDK_VERSION="$SDK_VERSION" swift build --build-system swiftbuild -c release --arch arm64 --product thurm-intelligence
           BIN_DIR="$(THURM_SDK_VERSION="$SDK_VERSION" swift build --build-system swiftbuild -c release --arch arm64 --show-bin-path)"
           ./release/extract-appintents.sh "$PWD" "$BIN_DIR" "$RUNNER_TEMP/appintents-resources"
       - name: Build tests
