@@ -662,6 +662,44 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         XCTAssertFalse(manager.config.confirmClose)
         XCTAssertEqual(persistedValues, [false, false])
         XCTAssertEqual(closedPanes, [pBackground, pSelected])
+        XCTAssertTrue(controller.isClosed)
+        XCTAssertFalse(controller.hasActiveWindowObservationsForTesting)
+
+        // 4. Re-entrancy guard prevents stacking sheets, and removing a tab before sheet completion is a safe no-op.
+        manager.config.confirmClose = true
+        let pStay = PaneKey.local(9022)
+        let pRace = PaneKey.local(9023)
+        manager.panes[pStay] = PaneInfo(json: ["id": 9022, "title": "zsh", "alive": true, "foreground": ["name": "vim"]], host: localHost)
+        manager.panes[pRace] = PaneInfo(json: ["id": 9023, "title": "make", "alive": true, "foreground": ["name": "make"]], host: localHost)
+        defer {
+            manager.panes.removeValue(forKey: pStay)
+            manager.panes.removeValue(forKey: pRace)
+        }
+        let stayTab = TabItem(root: .leaf(pStay), focused: pStay, zoomed: nil, title: "Stay")
+        let raceTab = TabItem(root: .leaf(pRace), focused: pRace, zoomed: nil, title: "Race")
+        let raceController = TerminalWindowController(tabs: [stayTab, raceTab], selectedIndex: 0,
+                                                      contentSize: NSSize(width: 400, height: 300))
+        defer { raceController.window?.close() }
+        var sheetPresentCount = 0
+        var deferredCompletion: (@MainActor (NSApplication.ModalResponse) -> Void)?
+        raceController.presentBusyCloseSheetForTesting = { _, _, completion in
+            sheetPresentCount += 1
+            deferredCompletion = completion
+        }
+        manager.closeTab(raceTab)
+        XCTAssertEqual(sheetPresentCount, 1)
+        // A second close request while the sheet is already open must not stack another sheet.
+        XCTAssertFalse(raceController.windowShouldClose(try XCTUnwrap(raceController.window)))
+        XCTAssertEqual(sheetPresentCount, 1)
+
+        // Remove raceTab before the sheet completes; confirming afterwards must not double-close or close stayTab.
+        let countBeforeConfirm = closedPanes.count
+        _ = raceController.removeTab(raceTab, detach: true)
+        deferredCompletion?(.alertFirstButtonReturn)
+        XCTAssertEqual(closedPanes.count, countBeforeConfirm)
+        XCTAssertFalse(raceController.isClosed)
+        XCTAssertEqual(raceController.tabs.count, 1)
+        XCTAssertTrue(raceController.selectedTab === stayTab)
     }
 
     func testWindowWillCloseInvalidatesKVOObservations() throws {
