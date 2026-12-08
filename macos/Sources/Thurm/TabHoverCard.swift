@@ -450,10 +450,10 @@ final class TabHoverCard {
     private weak var anchor: NSView?
     private weak var tab: TabItem?
     private var edge = Edge.right
-    private var pending: DispatchWorkItem?
+    private nonisolated(unsafe) var pending: DispatchWorkItem?
     /// When the last card went away: a tab entered soon after shows its card without waiting.
     private var hiddenAt: CFTimeInterval = 0
-    private var observers: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var observers: [NSObjectProtocol] = []
     private var refreshPending = false
 
     static let delay: TimeInterval = 0.5
@@ -494,6 +494,13 @@ final class TabHoverCard {
                 if window === self?.anchor?.window { self?.dismiss() }
             }
         })
+    }
+
+    deinit {
+        pending?.cancel()
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     var isVisible: Bool { panel.isVisible }

@@ -105,13 +105,13 @@ final class Extensions {
     /// (nothing, when it is taken down for another), and how to take it down; `pick` for the
     /// palette, which goes with the app's focus.
     private var shown: (host: HostId, id: UInt64, pick: Bool, cancel: () -> Void, dismiss: () -> Void)?
-    private var resignObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var resignObserver: NSObjectProtocol?
     /// App actions that only a person at the Mac may take: never offered to plugins or the CLI.
     static let personalActions: Set<String> = ["secure_keyboard_entry"]
     /// A question that came while the app was in the background: it shows once the user
     /// brings the app forward (the Dock icon bounces for it), not before.
     private var pending: (host: HostId, req: [String: Any])?
-    private var activeObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var activeObserver: NSObjectProtocol?
     /// Forwards being opened or closed for plugins, and who has which.
     private var forwardRequests = ForwardRequests()
     /// Abandoned forwards being closed: an open of their host waits for them.
@@ -143,6 +143,22 @@ final class Extensions {
     }
     /// Overrides `hasAction(_:on:)` for `ui.open` Leaf routing in tests.
     var hasHostAction: ((_ name: String, _ host: HostId) -> Bool)?
+    /// Injectable notification observer registration/removal hooks (defaulting to NotificationCenter.default).
+    var addNotificationObserver: (Notification.Name, @escaping @Sendable (Notification) -> Void) -> NSObjectProtocol = { name, handler in
+        NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main, using: handler)
+    }
+    nonisolated(unsafe) var removeNotificationObserver: (NSObjectProtocol) -> Void = {
+        NotificationCenter.default.removeObserver($0)
+    }
+
+    deinit {
+        if let resignObserver {
+            removeNotificationObserver(resignObserver)
+        }
+        if let activeObserver {
+            removeNotificationObserver(activeObserver)
+        }
+    }
     /// Whether file transfers are available on `host` (a stand-in in tests).
     var canTransferHost: (HostId) -> Bool = { Core.shared.canTransfer($0) }
     /// Copies a remote file path to the clipboard (a stand-in in tests).
@@ -1131,9 +1147,7 @@ final class Extensions {
             pending = (host, req)
             NSApp.requestUserAttention(.informationalRequest)
             if activeObserver == nil {
-                activeObserver = NotificationCenter.default.addObserver(
-                    forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
-                ) { [weak self] _ in
+                activeObserver = addNotificationObserver(NSApplication.didBecomeActiveNotification) { [weak self] _ in
                     MainActor.assumeIsolated {
                         guard let self, let p = self.pending else { return }
                         self.pending = nil
@@ -1177,9 +1191,7 @@ final class Extensions {
             // The palette hides when the app loses the focus: the question is answered with
             // nothing then, rather than left waiting behind it.
             if resignObserver == nil {
-                resignObserver = NotificationCenter.default.addObserver(
-                    forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
-                ) { [weak self] _ in
+                resignObserver = addNotificationObserver(NSApplication.didResignActiveNotification) { [weak self] _ in
                     MainActor.assumeIsolated {
                         guard let self, let s = self.shown, s.pick else { return }
                         self.shown = nil

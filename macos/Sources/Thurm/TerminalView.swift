@@ -92,6 +92,23 @@ private struct RenderStateStamp: Equatable {
     let commandBlocksBadges: Bool
 }
 
+@MainActor
+private final class TerminalDisplayLinkTarget: NSObject {
+    weak var owner: TerminalView?
+
+    init(owner: TerminalView) {
+        self.owner = owner
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        guard let owner else {
+            link.invalidate()
+            return
+        }
+        owner.displayTick(link)
+    }
+}
+
 /// One terminal pane: a CAMetalLayer backed view that renders the daemon's grid and forwards
 /// keyboard (NSTextInputClient, IME), mouse and scroll input.
 @MainActor
@@ -104,6 +121,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     var shaper: FontShaper?
     // DisplayLink / Timer / DispatchWorkItem teardown handles invalidated synchronously in `deinit`.
     private nonisolated(unsafe) var frameLink: CADisplayLink?
+    private var displayLinkTarget: TerminalDisplayLinkTarget?
     /// Wakes the paused display link for the next cursor blink phase or retry backoff.
     private nonisolated(unsafe) var blinkTimer: Timer?
     private var wakeTimerFireAt: CFTimeInterval = .infinity
@@ -276,6 +294,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
     var offlineOverlay: OfflineOverlay?
     var permissionDockOverlay: PermissionDockOverlayView?
     private var permissionStoreObserver: AnyCancellable?
+    var hasPermissionStoreObserverForTesting: Bool { permissionStoreObserver != nil }
     var commandBlocks: [CommandBlockInfo] = []
     var lastCommandBlocksFetchKey: CommandBlockRefreshKey?
     var hoveredBlockId: UInt64?
@@ -477,6 +496,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         super.viewDidMoveToWindow()
         frameLink?.invalidate()
         frameLink = nil
+        displayLinkTarget = nil
         guard let window = window else {
             permissionStoreObserver?.cancel()
             permissionStoreObserver = nil
@@ -501,8 +521,10 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         }
         updatePermissionDockOverlay()
 
-        let link = displayLink(target: self, selector: #selector(displayTick(_:)))
+        let target = TerminalDisplayLinkTarget(owner: self)
+        let link = displayLink(target: target, selector: #selector(TerminalDisplayLinkTarget.tick(_:)))
         link.add(to: .main, forMode: .common)
+        displayLinkTarget = target
         frameLink = link
         updateFrameRate()
 
@@ -666,6 +688,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         removeWindowObservers()
         frameLink?.invalidate()
         frameLink = nil
+        displayLinkTarget = nil
         invalidateWakeTimer()
         NSObject.cancelPreviousPerformRequests(withTarget: self)
     }
@@ -1041,7 +1064,7 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
         wakeTimerFireAt = fireAt
     }
 
-    @objc private func displayTick(_ link: CADisplayLink) {
+    fileprivate func displayTick(_ link: CADisplayLink) {
         guard window != nil, subscribed, !isHiddenOrHasHiddenAncestor else {
             // Nothing to draw until the pane is shown again, which wakes the link.
             link.isPaused = true

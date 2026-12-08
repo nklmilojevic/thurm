@@ -64,11 +64,16 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     private static let approveAction = "approve"
     private static let denyAction = "deny"
 
+    static let maxWaitingForAuthorization = 50
     private var authorizationRequested = false
     private(set) var authorized = false
     /// Notifications posted while the first authorization prompt is still open: sent once it is
-    /// answered (posting before then loses them).
+    /// answered (posting before then loses them). Bounded to the newest `maxWaitingForAuthorization`
+    /// requests so an unanswered prompt cannot accumulate notifications indefinitely.
     private var waitingForAuthorization: [UNNotificationRequest]? = []
+    var waitingForAuthorizationIdentifiersForTesting: [String]? {
+        waitingForAuthorization?.map(\.identifier)
+    }
     /// Test hook invoked when a pane notification passes gating (before `isAvailable` check).
     var onPostForTesting: ((PaneKey, String, String, String, UInt64?) -> Void)?
     /// Additive test hook receiving the policy `escalated` flag alongside `onPostForTesting`.
@@ -163,6 +168,15 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
         return (identifier, content)
     }
 
+    func enqueueWaitingForAuthorization(_ request: UNNotificationRequest) {
+        guard waitingForAuthorization != nil else { return }
+        waitingForAuthorization?.removeAll { $0.identifier == request.identifier }
+        waitingForAuthorization?.append(request)
+        if let count = waitingForAuthorization?.count, count > Self.maxWaitingForAuthorization {
+            waitingForAuthorization?.removeFirst(count - Self.maxWaitingForAuthorization)
+        }
+    }
+
     /// Posts a notification for `pane`. Clicking it focuses the pane. With `permission` (the
     /// agent's permission prompt) it also offers to approve or deny it.
     func post(pane: PaneKey, title: String, body: String, sound: String = "default",
@@ -183,7 +197,7 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
         )
         let request = UNNotificationRequest(identifier: identifier, content: content, trigger: nil)
         if waitingForAuthorization != nil {
-            waitingForAuthorization?.append(request)
+            enqueueWaitingForAuthorization(request)
         } else {
             add(request)
         }
@@ -201,7 +215,7 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
         if let url { content.userInfo = [Notifications.urlKey: url.absoluteString] }
         let request = UNNotificationRequest(identifier: id, content: content, trigger: nil)
         if waitingForAuthorization != nil {
-            waitingForAuthorization?.append(request)
+            enqueueWaitingForAuthorization(request)
         } else {
             add(request)
         }
@@ -220,8 +234,9 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
 
     /// The pane's permission prompt was answered (or went away): its buttons would do nothing.
     func withdrawPermission(pane: PaneKey) {
-        guard isAvailable else { return }
         let id = Notifications.permissionIdentifier(pane: pane)
+        waitingForAuthorization?.removeAll { $0.identifier == id }
+        guard isAvailable else { return }
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: [id])
     }
 

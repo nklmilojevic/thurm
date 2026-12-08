@@ -23,6 +23,45 @@ struct TerminationTransport: Sendable {
     )
 }
 
+/// Owns the appearance KVO and Secure Input notification registrations for `SessionManager`
+/// so startup and termination teardown stay paired and testable in isolation.
+@MainActor
+final class SessionSystemObservers {
+    private var appearanceObservation: NSKeyValueObservation?
+    private weak var secureInputTarget: AnyObject?
+    private var secureInputCenter: NotificationCenter?
+
+    var hasAppearanceObservationForTesting: Bool { appearanceObservation != nil }
+
+    func registerSecureInputObserver(
+        target: AnyObject,
+        selector: Selector,
+        center: NotificationCenter = .default
+    ) {
+        if let prevTarget = secureInputTarget, let prevCenter = secureInputCenter {
+            prevCenter.removeObserver(prevTarget, name: SecureInput.didChangeNotification, object: nil)
+        }
+        secureInputTarget = target
+        secureInputCenter = center
+        center.addObserver(target, selector: selector, name: SecureInput.didChangeNotification, object: nil)
+    }
+
+    func setAppearanceObservation(_ observation: NSKeyValueObservation?) {
+        appearanceObservation?.invalidate()
+        appearanceObservation = observation
+    }
+
+    func invalidateAll() {
+        appearanceObservation?.invalidate()
+        appearanceObservation = nil
+        if let target = secureInputTarget, let center = secureInputCenter {
+            center.removeObserver(target, name: SecureInput.didChangeNotification, object: nil)
+        }
+        secureInputTarget = nil
+        secureInputCenter = nil
+    }
+}
+
 extension SessionManager {
     // MARK: - Startup
 
@@ -31,14 +70,13 @@ extension SessionManager {
         config.loadWarnings += applyKeys()
         if let err = config.loadError { tlog("config: \(err)") }
         Core.shared.delegate = self
-        NotificationCenter.default.addObserver(self, selector: #selector(secureInputChanged(_:)),
-                                               name: SecureInput.didChangeNotification, object: nil)
+        systemObservers.registerSecureInputObserver(target: self, selector: #selector(secureInputChanged(_:)))
         guard connectOrAsk() else { return }
-        appearanceObservation = NSApp.observe(\.effectiveAppearance) { _, _ in
+        systemObservers.setAppearanceObservation(NSApp.observe(\.effectiveAppearance) { _, _ in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated { SessionManager.shared.appearanceChanged() }
             }
-        }
+        })
         installWorkspaceDisplayObservers()
         // The reconnect timer keeps running during connectOrAsk's alerts: it may have restored
         // the session already (restoring twice opens every window twice).
@@ -356,6 +394,7 @@ extension SessionManager {
         isTerminating = true
         cancelAllPrewarmScheduling()
         removeWorkspaceDisplayObservers()
+        systemObservers.invalidateAll()
         periodicTimer?.invalidate()
         periodicTimer = nil
         if SessionReconnectPolicy.shouldKillPanesOnTermination(

@@ -99,6 +99,10 @@ final class TabContentView: NSView {
     private var highlightedPath: [Bool]?
     private var dividerEmphasis = Tween(0)
     private let dividerMotion = MotionDriver()
+    var isDividerMotionActiveForTesting: Bool { dividerMotion.isActiveForTesting }
+    var isLayoutMoveInProgressForTesting: Bool {
+        !motionFrom.isEmpty || !leaving.isEmpty || !movingLayers.isEmpty
+    }
     private(set) var hoveredHeaderSurface: SurfaceKey?
     var hoveredHeaderPane: PaneKey? { hoveredHeaderSurface?.paneKey }
     var lastHoverPointerPoint: NSPoint?
@@ -1669,12 +1673,14 @@ final class TabContentView: NSView {
 
     /// Detaches every view (tab closing or un-caching).
     func detachAll() {
+        dividerMotion.stop()
         for pane in Array(chatControllers.keys) {
             teardownChat(for: pane, clearExplicit: true)
         }
         for view in views.values {
             view.detach()
         }
+        finishLayoutMove()
         for ctrl in browserControllers.values {
             ctrl.view.removeFromSuperview()
         }

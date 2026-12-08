@@ -4,7 +4,7 @@ import Foundation
 /// Central registry and coordinator for browser preview surfaces, remote tunnel leases,
 /// daemon extension (`browser.*`) request dispatch, and "Pick Element -> Send to Agent".
 @MainActor
-final class BrowserManager {
+final class BrowserManager: NSObject, NSPopoverDelegate {
     static let shared = BrowserManager()
 
     private(set) var controllers: [String: BrowserPaneController] = [:]
@@ -58,7 +58,9 @@ final class BrowserManager {
         Core.shared.paste(pane, text: text)
     }
 
-    private init() {}
+    private override init() {
+        super.init()
+    }
 
     // MARK: - Surface Registry & Lifecycle
 
@@ -130,8 +132,11 @@ final class BrowserManager {
     }
 
     var inFlightCancelCountForTesting: Int { inFlightCancels.count }
+    var hasPickConfirmControllerForTesting: Bool { pickConfirmController != nil }
+    var pickConfirmPopoverForTesting: NSPopover? { pickConfirmPopover }
 
     func resetAllForTesting() {
+        closePickConfirmPopover()
         for id in Array(controllers.keys) {
             controllers[id]?.teardown()
         }
@@ -675,15 +680,29 @@ final class BrowserManager {
         case .failure(let err):
             reply(nil, err.message)
         case .success(let (_, ctrl, _)):
-            var cancelledByHost = false
-            let cancel = ctrl.clickElement(selector: selector, timeoutMs: timeoutMs) { [weak self] result in
-                self?.inFlightCancels.removeValue(forKey: key)
-                guard !cancelledByHost else { return }
-                switch result {
-                case .success(let payload): reply(payload, nil)
-                case .failure(let err): reply(nil, err.localizedDescription)
-                }
+            runClick(on: ctrl, selector: selector, timeoutMs: timeoutMs, key: key, reply: reply)
+        }
+    }
+
+    func runClick(
+        on ctrl: BrowserPaneController,
+        selector: String,
+        timeoutMs: Int,
+        key: ForwardRequests.Key,
+        reply: @escaping @MainActor @Sendable (Any?, String?) -> Void
+    ) {
+        var cancelledByHost = false
+        var completed = false
+        let cancel = ctrl.clickElement(selector: selector, timeoutMs: timeoutMs) { [weak self] result in
+            completed = true
+            self?.inFlightCancels.removeValue(forKey: key)
+            guard !cancelledByHost else { return }
+            switch result {
+            case .success(let payload): reply(payload, nil)
+            case .failure(let err): reply(nil, err.localizedDescription)
             }
+        }
+        if !completed {
             inFlightCancels[key] = {
                 cancelledByHost = true
                 cancel()
@@ -724,22 +743,50 @@ final class BrowserManager {
         case .failure(let err):
             reply(nil, err.message)
         case .success(let (_, ctrl, _)):
-            var cancelledByHost = false
-            let cancel = ctrl.waitForCondition(
+            runWait(
+                on: ctrl,
                 selector: selector,
                 visible: visible,
                 text: text,
                 load: load,
-                urlSubstring: urlSubstr,
-                timeoutMs: timeoutMs
-            ) { [weak self] result in
-                self?.inFlightCancels.removeValue(forKey: key)
-                guard !cancelledByHost else { return }
-                switch result {
-                case .success(let payload): reply(payload, nil)
-                case .failure(let err): reply(nil, err.localizedDescription)
-                }
+                urlSubstr: urlSubstr,
+                timeoutMs: timeoutMs,
+                key: key,
+                reply: reply
+            )
+        }
+    }
+
+    func runWait(
+        on ctrl: BrowserPaneController,
+        selector: String?,
+        visible: Bool,
+        text: String?,
+        load: Bool,
+        urlSubstr: String?,
+        timeoutMs: Int,
+        key: ForwardRequests.Key,
+        reply: @escaping @MainActor @Sendable (Any?, String?) -> Void
+    ) {
+        var cancelledByHost = false
+        var completed = false
+        let cancel = ctrl.waitForCondition(
+            selector: selector,
+            visible: visible,
+            text: text,
+            load: load,
+            urlSubstring: urlSubstr,
+            timeoutMs: timeoutMs
+        ) { [weak self] result in
+            completed = true
+            self?.inFlightCancels.removeValue(forKey: key)
+            guard !cancelledByHost else { return }
+            switch result {
+            case .success(let payload): reply(payload, nil)
+            case .failure(let err): reply(nil, err.localizedDescription)
             }
+        }
+        if !completed {
             inFlightCancels[key] = {
                 cancelledByHost = true
                 cancel()
@@ -917,12 +964,20 @@ final class BrowserManager {
         return candidates.first?.key
     }
 
+    private func closePickConfirmPopover() {
+        let popover = pickConfirmPopover
+        pickConfirmPopover = nil
+        pickConfirmController = nil
+        popover?.delegate = nil
+        popover?.close()
+    }
+
     func presentSendToAgentConfirmation(
         payload: BrowserPickPayload,
         from controller: BrowserPaneController,
         anchorRect: NSRect
     ) {
-        pickConfirmPopover?.close()
+        closePickConfirmPopover()
         let candidates = availablePairingCandidates(preferredHost: controller.host)
         let initialPane = defaultTargetPane(for: controller)
 
@@ -938,20 +993,29 @@ final class BrowserManager {
                     to: selectedPane,
                     from: controller
                 )
-                self.pickConfirmPopover?.close()
+                self.closePickConfirmPopover()
             },
             onCancel: { [weak self] in
-                self?.pickConfirmPopover?.close()
+                self?.closePickConfirmPopover()
             }
         )
 
         let popover = NSPopover()
         popover.behavior = .transient
+        popover.delegate = self
         popover.contentViewController = vc
         popover.contentSize = NSSize(width: 360, height: 290)
         pickConfirmController = vc
         pickConfirmPopover = popover
         popover.show(relativeTo: anchorRect, of: controller.webView, preferredEdge: .maxY)
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        guard let closed = notification.object as? NSPopover else { return }
+        if pickConfirmPopover == nil || pickConfirmPopover === closed {
+            pickConfirmController = nil
+            pickConfirmPopover = nil
+        }
     }
 
     func confirmSendPickedElement(
