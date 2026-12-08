@@ -90,7 +90,7 @@ final class InsertPathPicker {
         refresh?.cancel()
         generation += 1
         let request = generation
-        palette.updateSearch(items: [], hint: "Searching…")
+        palette.updateSearch(items: [], hint: "Searching…", emptyStatus: "Searching…")
         let work = DispatchWorkItem { [weak self] in
             guard let self, self.active, let terminal = self.terminal, !terminal.isOffline else { return }
             let pane = terminal.pane
@@ -100,11 +100,13 @@ final class InsertPathPicker {
                 guard let value = JSON.variant(response), value.name == "PathMatches",
                       let payload = value.payload as? [String: Any] else {
                     let error = (response as? [String: Any])?["error"] as? String
-                    self.palette.updateSearch(items: [], hint: error ?? "Cannot search this terminal. Check its connection.")
+                    let message = error ?? "Cannot search this terminal. Check its connection."
+                    self.palette.updateSearch(items: [], hint: message, emptyStatus: message)
                     return
                 }
                 guard let cwd = jsonString(payload["cwd"]) else {
-                    self.palette.updateSearch(items: [], hint: "Update Thurm on this host to use Insert Path.")
+                    let message = "Update Thurm on this host to use Insert Path."
+                    self.palette.updateSearch(items: [], hint: message, emptyStatus: message)
                     return
                 }
                 let recent = self.history.paths(host: pane.host, cwd: cwd, query: query)
@@ -132,7 +134,11 @@ final class InsertPathPicker {
                 let place = pane.isRemote ? "\(pane.host):\(cwd)" : cwd
                 let status = items.isEmpty ? "No matching paths" : "Return: insert · Tab: open folder"
                 let limited = jsonBool(payload["truncated"]) == true ? " · More paths: narrow the search" : ""
-                self.palette.updateSearch(items: items, hint: "\(status)\(limited) · \(place)")
+                self.palette.updateSearch(
+                    items: items,
+                    hint: "\(status)\(limited) · \(place)",
+                    emptyStatus: items.isEmpty ? "No matching paths" : nil
+                )
             }
         }
         refresh = work

@@ -8,37 +8,57 @@ final class FindBar: NSView, NSSearchFieldDelegate {
 
     private let field = NSSearchField()
     private let status = NSTextField(labelWithString: "")
+    private let previousButton: NSButton
+    private let nextButton: NSButton
+    private let closeButton: NSButton
     private var lastQuery = ""
+    /// Test hook for observing VoiceOver announcements posted on search results.
+    var announcementHandlerForTesting: ((String) -> Void)?
+
+    var searchFieldForTesting: NSSearchField { field }
+    var previousButtonForTesting: NSButton { previousButton }
+    var nextButtonForTesting: NSButton { nextButton }
+    var closeButtonForTesting: NSButton { closeButton }
 
     init() {
+        previousButton = FindBar.button(symbol: "chevron.up", fallback: "▲",
+                                        accessibilityLabel: "Find Previous",
+                                        target: nil, action: #selector(findPrevious(_:)))
+        nextButton = FindBar.button(symbol: "chevron.down", fallback: "▼",
+                                    accessibilityLabel: "Find Next",
+                                    target: nil, action: #selector(findNext(_:)))
+        closeButton = FindBar.button(symbol: "xmark", fallback: "✕",
+                                     accessibilityLabel: "Close Find Bar",
+                                     target: nil, action: #selector(closeBar(_:)))
         super.init(frame: NSRect(x: 0, y: 0, width: 340, height: 34))
         wantsLayer = true
         layer?.cornerRadius = ChromeRadius.control
-        layer?.borderWidth = ChromeStroke.width
+        layer?.borderWidth = ChromeStroke.effectiveWidth
         shadow = NSShadow()
         layer?.shadowOpacity = 0.25
         layer?.shadowRadius = 6
         layer?.shadowOffset = CGSize(width: 0, height: -2)
 
         field.placeholderString = "Find"
+        field.setAccessibilityLabel("Find in terminal")
         field.delegate = self
         field.sendsWholeSearchString = true
         field.target = self
         field.action = #selector(fieldAction(_:))
         field.translatesAutoresizingMaskIntoConstraints = false
 
-        status.font = NSFont.systemFont(ofSize: 11)
+        status.font = DisplayAccessibilityPreferences.current.systemFont(ofSize: 11)
         status.translatesAutoresizingMaskIntoConstraints = false
         status.setContentHuggingPriority(.required, for: .horizontal)
 
-        let up = FindBar.button(symbol: "chevron.up", fallback: "▲", target: self, action: #selector(findPrevious(_:)))
-        up.toolTip = "Find Previous (Enter)"
-        let down = FindBar.button(symbol: "chevron.down", fallback: "▼", target: self, action: #selector(findNext(_:)))
-        down.toolTip = "Find Next (Shift+Enter)"
-        let close = FindBar.button(symbol: "xmark", fallback: "✕", target: self, action: #selector(closeBar(_:)))
-        close.toolTip = "Close (Esc)"
+        previousButton.target = self
+        previousButton.toolTip = "Find Previous (Enter)"
+        nextButton.target = self
+        nextButton.toolTip = "Find Next (Shift+Enter)"
+        closeButton.target = self
+        closeButton.toolTip = "Close (Esc)"
 
-        let stack = NSStackView(views: [field, status, up, down, close])
+        let stack = NSStackView(views: [field, status, previousButton, nextButton, closeButton])
         stack.orientation = .horizontal
         stack.spacing = 4
         stack.edgeInsets = NSEdgeInsets(top: 4, left: 6, bottom: 4, right: 6)
@@ -61,23 +81,34 @@ final class FindBar: NSView, NSSearchFieldDelegate {
     /// Re-read on every config reload: the bar lives as long as the window.
     func applyTheme() {
         let chrome = SessionManager.shared.config.chrome
-        layer?.backgroundColor = chrome.surfaceRaised.withAlphaComponent(0.96).cgColor
+        let prefs = DisplayAccessibilityPreferences.current
+        let alpha: CGFloat = prefs.reduceTransparency ? 1 : 0.96
+        layer?.backgroundColor = chrome.surfaceRaised.withAlphaComponent(alpha).cgColor
         layer?.borderColor = chrome.stroke.cgColor
+        layer?.borderWidth = chrome.strokeWidth
+        status.font = prefs.systemFont(ofSize: 11)
         status.textColor = chrome.contentSecondary
     }
 
-    private static func button(symbol: String, fallback: String, target: AnyObject, action: Selector) -> NSButton {
+    private static func button(symbol: String, fallback: String, accessibilityLabel: String,
+                               target: AnyObject?, action: Selector) -> NSButton {
         let button: NSButton
-        if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil) {
+        if let image = NSImage(systemSymbolName: symbol, accessibilityDescription: accessibilityLabel) {
             button = NSButton(image: image, target: target, action: action)
         } else {
             button = NSButton(title: fallback, target: target, action: action)
         }
+        button.setAccessibilityLabel(accessibilityLabel)
         button.bezelStyle = .inline
         button.isBordered = false
         button.translatesAutoresizingMaskIntoConstraints = false
         button.widthAnchor.constraint(equalToConstant: 22).isActive = true
         return button
+    }
+
+    override func accessibilityPerformCancel() -> Bool {
+        closeBar(nil)
+        return true
     }
 
     func activate() {
@@ -120,9 +151,23 @@ final class FindBar: NSView, NSSearchFieldDelegate {
         ], host: pane.host)
         if let v = JSON.variant(resp), v.name == "Search",
            let payload = v.payload as? [String: Any], let found = jsonBool(payload["found"]) {
-            status.stringValue = found ? "" : "No matches"
+            handleSearchOutcome(found: found)
         }
         content?.views[pane]?.needsRender = true
+    }
+
+    func handleSearchOutcome(found: Bool) {
+        status.stringValue = found ? "" : "No matches"
+        let announcement = found ? "Match found" : "No matches"
+        announcementHandlerForTesting?(announcement)
+        NSAccessibility.post(
+            element: window ?? self,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: announcement,
+                .priority: NSAccessibilityPriorityLevel.high.rawValue,
+            ]
+        )
     }
 
     // MARK: NSSearchFieldDelegate / NSControlTextEditingDelegate

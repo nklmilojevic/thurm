@@ -48,6 +48,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         }
         FontShaper.settings = { (SessionManager.shared.config, SessionManager.shared.effectiveFontSize) }
         FontShaper.registerBundledFonts()
+        DisplayAccessibilityObserver.shared.start()
         Integrations.shared.migrateLaunchAgentIfNeeded()
         Notifications.shared.setup()
         SecureInput.shared.restoreUserPreference()
@@ -314,6 +315,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         SessionManager.shared.newTab(from: SessionManager.shared.currentController)
     }
 
+    @objc func closeCurrent(_ sender: Any?) {
+        closeWindowOrPane(NSApp.keyWindow ?? NSApp.mainWindow, sender: sender)
+    }
+
+    func closeWindowOrPane(_ window: NSWindow?, sender: Any? = nil) {
+        guard let window else { return }
+        if let terminal = window.windowController as? TerminalWindowController {
+            terminal.closePane(sender)
+        } else if window.styleMask.contains(.closable) {
+            window.performClose(sender)
+        }
+    }
+
+    func validateCloseCurrent(_ menuItem: NSMenuItem, for window: NSWindow?) -> Bool {
+        guard let window else {
+            menuItem.title = "Close Window"
+            return false
+        }
+        if let terminal = window.windowController as? TerminalWindowController {
+            menuItem.title = "Close Pane"
+            return !terminal.isClosed
+        }
+        menuItem.title = "Close Window"
+        return window.styleMask.contains(.closable)
+    }
+
     @objc func undoClose(_ sender: Any?) {
         SessionManager.shared.undoClose()
     }
@@ -493,6 +520,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     // MARK: NSMenuItemValidation
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem.action == #selector(closeCurrent(_:)) {
+            return validateCloseCurrent(menuItem, for: NSApp.keyWindow ?? NSApp.mainWindow)
+        }
         if menuItem.action == #selector(undoClose(_:)) {
             return SessionManager.shared.canAttemptUndoClose
         }

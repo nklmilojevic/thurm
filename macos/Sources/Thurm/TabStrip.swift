@@ -10,8 +10,15 @@ final class TabStrip: NSView {
 
     private let workspace = WorkspaceBlock()
     private let track = TabTrack()
-    private let palette = TabStrip.button("command", "Command Palette (⇧⌘P)", #selector(AppDelegate.showCommandPalette(_:)))
-    private let newTab = TabStrip.button("plus", "New Tab (⌘T)", #selector(AppDelegate.newTab(_:)))
+    private let palette = TabStrip.button("command", label: "Command Palette", tip: "Command Palette (⇧⌘P)",
+                                          #selector(AppDelegate.showCommandPalette(_:)))
+    private let newTab = TabStrip.button("plus", label: "New Tab", tip: "New Tab (⌘T)",
+                                         #selector(AppDelegate.newTab(_:)))
+
+    var workspaceBlockForTesting: WorkspaceBlock { workspace }
+    var tabTrackForTesting: TabTrack { track }
+    var paletteButtonForTesting: TabStripIconButton { palette }
+    var newTabButtonForTesting: TabStripIconButton { newTab }
 
     var isDraggingTab: Bool { track.isDragging }
     var onDragStateChanged: ((Bool) -> Void)?
@@ -36,12 +43,8 @@ final class TabStrip: NSView {
     /// Empty space drags the window, and a double-click there zooms it, as in a titlebar.
     override var mouseDownCanMoveWindow: Bool { true }
 
-    private static func button(_ symbol: String, _ tip: String, _ action: Selector) -> NSButton {
-        let b = NSButton(image: NSImage(systemSymbolName: symbol, accessibilityDescription: tip)!, target: nil,
-                         action: action)
-        b.isBordered = false
-        b.symbolConfiguration = .init(pointSize: 14, weight: .regular)
-        b.toolTip = tip
+    private static func button(_ symbol: String, label: String, tip: String, _ action: Selector) -> TabStripIconButton {
+        let b = TabStripIconButton(symbol: symbol, accessibilityLabel: label, toolTip: tip, target: nil, action: action)
         return b
     }
 
@@ -68,7 +71,8 @@ final class TabStrip: NSView {
         guard let controller, let window = controller.window else { return }
         let sm = SessionManager.shared
         let fg = colorFromRGB(sm.config.theme.foreground)
-        for b in [palette, newTab] { b.contentTintColor = fg.withAlphaComponent(0.6) }
+        let iconAlpha: CGFloat = DisplayAccessibilityPreferences.current.increaseContrast ? 0.85 : 0.6
+        for b in [palette, newTab] { b.contentTintColor = fg.withAlphaComponent(iconAlpha) }
         workspace.update(name: sm.workspace(controller.workspaceID)?.name ?? "Workspace",
                          host: controller.host, fg: fg)
         let selected = window.tabGroup?.selectedWindow ?? window
@@ -104,19 +108,86 @@ final class TabStrip: NSView {
     }
 }
 
+/// Borderless icon button in `TabStrip` with a subtle rounded hover/press highlight and
+/// explicit accessibility label.
+@MainActor
+final class TabStripIconButton: NSButton {
+    private(set) var isHovered = false {
+        didSet { if isHovered != oldValue { needsDisplay = true } }
+    }
+
+    init(symbol: String, accessibilityLabel: String, toolTip: String,
+         pointSize: CGFloat = 14, weight: NSFont.Weight = .regular,
+         target: AnyObject?, action: Selector?) {
+        super.init(frame: .zero)
+        image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
+        isBordered = false
+        symbolConfiguration = .init(pointSize: pointSize, weight: weight)
+        self.toolTip = toolTip
+        self.target = target
+        self.action = action
+        setAccessibilityLabel(accessibilityLabel)
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                       owner: self))
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func draw(_ dirtyRect: NSRect) {
+        let chrome = SessionManager.shared.config.chrome
+        if isHighlighted {
+            chrome.controlPressed.setFill()
+            NSBezierPath(roundedRect: bounds.insetBy(dx: 1, dy: 1), xRadius: 6, yRadius: 6).fill()
+        } else if isHovered {
+            chrome.controlHover.setFill()
+            let rect = bounds.insetBy(dx: 1, dy: 1)
+            let path = NSBezierPath(roundedRect: rect, xRadius: 6, yRadius: 6)
+            path.fill()
+            if DisplayAccessibilityPreferences.current.increaseContrast {
+                chrome.stroke.setStroke()
+                path.lineWidth = chrome.strokeWidth
+                path.stroke()
+            }
+        }
+        super.draw(dirtyRect)
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+    }
+}
+
 /// The workspace, as Rex shows the session: an icon over its name and where it runs. Opens the
 /// workspace picker.
 @MainActor
-private final class WorkspaceBlock: NSView {
+final class WorkspaceBlock: NSView {
     private let icon = NSImageView()
     private let name = NSTextField(labelWithString: "")
     private let detail = NSTextField(labelWithString: "")
+    private var currentSymbol: String?
+    private var workspaceTitle = "Workspace"
+    private var hostTitle = "This Mac"
+    private(set) var isHovered = false {
+        didSet { if isHovered != oldValue { needsDisplay = true } }
+    }
+    var onPressForTesting: (() -> Void)?
+    var iconImageForTesting: NSImage? { icon.image }
+    var iconViewForTesting: NSImageView { icon }
 
     init() {
         super.init(frame: .zero)
         icon.symbolConfiguration = .init(pointSize: 15, weight: .regular)
-        name.font = .systemFont(ofSize: 13, weight: .semibold)
-        detail.font = .systemFont(ofSize: 11)
+        icon.setAccessibilityElement(false)
+        name.setAccessibilityElement(false)
+        detail.setAccessibilityElement(false)
         for f in [name, detail] {
             f.lineBreakMode = .byTruncatingTail
             f.maximumNumberOfLines = 1
@@ -132,13 +203,17 @@ private final class WorkspaceBlock: NSView {
             icon.widthAnchor.constraint(equalToConstant: 20),
             name.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 8),
             name.topAnchor.constraint(equalTo: topAnchor),
-            name.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
+            name.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -4),
             detail.leadingAnchor.constraint(equalTo: name.leadingAnchor),
             detail.topAnchor.constraint(equalTo: name.bottomAnchor, constant: -1),
-            detail.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor),
+            detail.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -4),
             detail.bottomAnchor.constraint(equalTo: bottomAnchor),
         ])
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect],
+                                       owner: self))
         toolTip = "Workspaces"
+        applyTypography()
+        syncAccessibilityLabel()
     }
 
     required init?(coder: NSCoder) {
@@ -153,24 +228,106 @@ private final class WorkspaceBlock: NSView {
         }
     }
 
+    private func applyTypography() {
+        let prefs = DisplayAccessibilityPreferences.current
+        name.font = prefs.systemFont(ofSize: 13, weight: .semibold)
+        detail.font = prefs.systemFont(ofSize: 11, weight: .regular)
+    }
+
+    private func syncAccessibilityLabel() {
+        let label = hostTitle.isEmpty ? "Workspace: \(workspaceTitle)" : "Workspace: \(workspaceTitle), \(hostTitle)"
+        setAccessibilityLabel(label)
+    }
+
     func update(name text: String, host: HostId, fg: NSColor) {
         let remote = host != localHost
         let symbol = SessionManager.shared.config.hostSymbol(for: host)
-        if icon.image?.accessibilityDescription != symbol {
-            icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: symbol)
+        if currentSymbol != symbol {
+            currentSymbol = symbol
+            icon.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)
         }
-        icon.contentTintColor = fg.withAlphaComponent(0.55)
+        icon.contentTintColor = fg.withAlphaComponent(DisplayAccessibilityPreferences.current.increaseContrast ? 0.85 : 0.55)
+        workspaceTitle = text
         if name.stringValue != text { name.stringValue = text }
         let where_ = remote ? host : "This Mac"
+        hostTitle = where_
         if detail.stringValue != where_ { detail.stringValue = where_ }
+        applyTypography()
         name.textColor = fg.withAlphaComponent(0.92)
-        detail.textColor = fg.withAlphaComponent(0.5)
+        detail.textColor = fg.withAlphaComponent(DisplayAccessibilityPreferences.current.increaseContrast ? 0.78 : 0.5)
+        syncAccessibilityLabel()
+    }
+
+    private func performPress() {
+        if let onPressForTesting {
+            onPressForTesting()
+            return
+        }
+        WorkspacePicker.shared.toggle(relativeTo: self)
     }
 
     override var mouseDownCanMoveWindow: Bool { false }
+    override var acceptsFirstResponder: Bool { true }
+    override var focusRingMaskBounds: NSRect { bounds }
+
+    override func drawFocusRingMask() {
+        NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6).fill()
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        needsDisplay = true
+        return true
+    }
+
+    override func resignFirstResponder() -> Bool {
+        needsDisplay = true
+        return true
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard isHovered else { return }
+        let chrome = SessionManager.shared.config.chrome
+        let path = NSBezierPath(roundedRect: bounds, xRadius: 6, yRadius: 6)
+        chrome.controlHover.setFill()
+        path.fill()
+        if DisplayAccessibilityPreferences.current.increaseContrast {
+            chrome.stroke.setStroke()
+            path.lineWidth = chrome.strokeWidth
+            path.stroke()
+        }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        isHovered = true
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        isHovered = false
+    }
 
     override func mouseDown(with event: NSEvent) {
-        WorkspacePicker.shared.toggle(relativeTo: self)
+        performPress()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+           event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 49 {
+            performPress()
+            return
+        }
+        super.keyDown(with: event)
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .popUpButton }
+    override func accessibilityLabel() -> String? {
+        hostTitle.isEmpty ? "Workspace: \(workspaceTitle)" : "Workspace: \(workspaceTitle), \(hostTitle)"
+    }
+    override func accessibilityChildren() -> [Any]? { [] }
+
+    override func accessibilityPerformPress() -> Bool {
+        performPress()
+        return true
     }
 }
 
@@ -254,12 +411,17 @@ private final class TabTearOffGhostPanel {
 
     func update(tab: TabTrack.Tab, at screenPoint: NSPoint) {
         let chrome = SessionManager.shared.config.chrome
+        let prefs = DisplayAccessibilityPreferences.current
         panel.appearance = NSAppearance(named: chrome.isDark ? .darkAqua : .aqua)
-        container.layer?.backgroundColor = chrome.surfaceRaised.withAlphaComponent(0.95).cgColor
-        container.layer?.borderColor = chrome.accent.withAlphaComponent(0.75).cgColor
+        let alpha: CGFloat = prefs.reduceTransparency ? 1 : 0.95
+        container.layer?.backgroundColor = chrome.surfaceRaised.withAlphaComponent(alpha).cgColor
+        container.layer?.borderColor = chrome.accent.withAlphaComponent(prefs.increaseContrast ? 1 : 0.75).cgColor
+        container.layer?.borderWidth = prefs.increaseContrast ? chrome.strokeWidth : 1
         iconView.image = tab.icon.tile(size: 18, behind: tab.behind, badge: tab.status == .idle ? nil : tab.status)
+        titleLabel.font = prefs.systemFont(ofSize: 13, weight: .medium)
         titleLabel.stringValue = tab.title
         titleLabel.textColor = chrome.contentPrimary
+        hintLabel.font = prefs.systemFont(ofSize: 10, weight: .semibold)
         hintLabel.textColor = chrome.accent
         let size = panel.frame.size
         panel.setFrameOrigin(NSPoint(x: screenPoint.x - size.width / 2, y: screenPoint.y - size.height / 2))
@@ -299,7 +461,7 @@ private final class TabTearOffGhostPanel {
 /// icon when narrow); tabs that still do not fit go into an overflow menu, the selected one
 /// always staying in view.
 @MainActor
-private final class TabTrack: NSView {
+final class TabTrack: NSView {
     struct Tab {
         weak var window: NSWindow?
         var title: String
@@ -314,10 +476,12 @@ private final class TabTrack: NSView {
     var tabs: [Tab] = [] {
         didSet { sync() }
     }
-    private var pills: [TabPill] = []
+    private(set) var pills: [TabPill] = []
     /// Indices into `tabs` of the pills in view, in order; the rest are in the overflow menu.
     private var shown: [Int] = []
-    private let overflow = NSButton()
+    private let overflow = TabStripIconButton(symbol: "chevron.down", accessibilityLabel: "More Tabs",
+                                              toolTip: "More Tabs", pointSize: 10, weight: .semibold,
+                                              target: nil, action: nil)
     private let overflowMenu = NSMenu()
     private nonisolated(unsafe) var tearOffGhost: TabTearOffGhostPanel?
     private nonisolated(unsafe) var dragEscMonitor: Any?
@@ -346,14 +510,34 @@ private final class TabTrack: NSView {
 
     init() {
         super.init(frame: .zero)
-        overflow.image = NSImage(systemSymbolName: "chevron.down", accessibilityDescription: "More Tabs")
-        overflow.isBordered = false
-        overflow.symbolConfiguration = .init(pointSize: 10, weight: .semibold)
-        overflow.toolTip = "More Tabs"
         overflow.target = self
         overflow.action = #selector(showOverflow(_:))
         overflow.isHidden = true
         addSubview(overflow)
+    }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .tabGroup }
+    override func accessibilityLabel() -> String? { "Tabs" }
+
+    override func accessibilityTabs() -> [Any]? {
+        if !shown.isEmpty {
+            return shown.compactMap { pills.indices.contains($0) ? pills[$0] : nil }
+        }
+        return pills.filter { !$0.isHidden }
+    }
+
+    override func accessibilitySelectedChildren() -> [Any]? {
+        let visible = (accessibilityTabs() as? [TabPill]) ?? []
+        return visible.filter { $0.isAccessibilitySelected() }
+    }
+
+    override func accessibilityChildren() -> [Any]? {
+        var children: [Any] = accessibilityTabs() ?? []
+        if !overflow.isHidden {
+            children.append(overflow)
+        }
+        return children
     }
 
     required init?(coder: NSCoder) {
@@ -490,7 +674,7 @@ private final class TabTrack: NSView {
         overflow.isHidden = !overflows
         overflow.frame = NSRect(x: 3 + CGFloat(order.count) * w, y: 3, width: Self.overflowWidth, height: h)
         let fg = colorFromRGB(SessionManager.shared.config.theme.foreground)
-        overflow.contentTintColor = fg.withAlphaComponent(0.6)
+        overflow.contentTintColor = fg.withAlphaComponent(DisplayAccessibilityPreferences.current.increaseContrast ? 0.85 : 0.6)
     }
 
     @objc private func showOverflow(_ sender: NSButton) {
@@ -508,7 +692,8 @@ private final class TabTrack: NSView {
     @objc private func selectFromMenu(_ item: NSMenuItem) {
         guard let target = item.representedObject as? NSWindow else { return }
         target.makeKeyAndOrderFront(nil)
-        if let c = target.windowController as? TerminalWindowController, let view = c.content.focusedView {
+        if let c = target.windowController as? TerminalWindowController,
+           let view = c.content.activeResponder(for: c.content.focusedSurface) {
             target.makeFirstResponder(view)
         }
     }
@@ -624,10 +809,13 @@ private final class TabTrack: NSView {
 /// One tab: icon tile (a split tab's other panes stacked behind it, the agent status as a badge),
 /// title, and a close button on hover. Click selects it, a middle click closes it.
 @MainActor
-private final class TabPill: NSView {
+final class TabPill: NSView {
     var tab: TabTrack.Tab? {
         didSet { update() }
     }
+    var onSelectForTesting: (() -> Void)?
+    var onCloseForTesting: (() -> Void)?
+
     private let icon = NSImageView()
     private let title = NSTextField(labelWithString: "")
     private let unreadDot = NSView()
@@ -649,22 +837,43 @@ private final class TabPill: NSView {
     // NotificationCenter observer token removed synchronously in `deinit`.
     private nonisolated(unsafe) var attention: NSObjectProtocol?
 
+    static func accessibilityLabel(for tab: TabTrack.Tab) -> String {
+        var parts = [tab.title]
+        if let status = tab.status {
+            switch status {
+            case .working: parts.append("Agent working")
+            case .needsInput: parts.append("Agent needs input")
+            case .done: parts.append("Agent finished")
+            case .error: parts.append("Agent failed")
+            case .idle: break
+            }
+        }
+        if tab.unread { parts.append("Unread") }
+        if tab.muted { parts.append("Muted") }
+        return parts.joined(separator: ", ")
+    }
+
     init() {
         super.init(frame: .zero)
         icon.imageScaling = .scaleNone
         icon.imageAlignment = .alignBottom
-        title.font = .systemFont(ofSize: 13)
+        icon.setAccessibilityElement(false)
+        title.font = DisplayAccessibilityPreferences.current.systemFont(ofSize: 13)
         title.lineBreakMode = .byTruncatingTail
         title.maximumNumberOfLines = 1
+        title.setAccessibilityElement(false)
         unreadDot.wantsLayer = true
         unreadDot.layer?.cornerRadius = 3
         unreadDot.isHidden = true
         unreadDot.translatesAutoresizingMaskIntoConstraints = false
-        muteIcon.image = NSImage(systemSymbolName: "speaker.slash", accessibilityDescription: "Muted")
+        unreadDot.setAccessibilityElement(false)
+        muteIcon.image = NSImage(systemSymbolName: "speaker.slash", accessibilityDescription: nil)
         muteIcon.symbolConfiguration = .init(pointSize: 10, weight: .regular)
         muteIcon.isHidden = true
         muteIcon.translatesAutoresizingMaskIntoConstraints = false
+        muteIcon.setAccessibilityElement(false)
         close.image = NSImage(systemSymbolName: "xmark", accessibilityDescription: "Close Tab")
+        close.setAccessibilityLabel("Close Tab")
         close.isBordered = false
         close.symbolConfiguration = .init(pointSize: 9, weight: .semibold)
         close.target = self
@@ -684,6 +893,8 @@ private final class TabPill: NSView {
             addSubview(v)
         }
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        let titleTrailing = title.trailingAnchor.constraint(lessThanOrEqualTo: trailingStack.leadingAnchor, constant: -4)
+        titleTrailing.priority = .defaultHigh
         NSLayoutConstraint.activate([
             iconLeading,
             // The tile's bottom stays put; the panes stacked behind it rise above.
@@ -692,7 +903,7 @@ private final class TabPill: NSView {
             icon.heightAnchor.constraint(equalToConstant: 26),
             title.leadingAnchor.constraint(equalTo: icon.trailingAnchor, constant: 6),
             title.centerYAnchor.constraint(equalTo: centerYAnchor),
-            title.trailingAnchor.constraint(lessThanOrEqualTo: trailingStack.leadingAnchor, constant: -4),
+            titleTrailing,
             unreadDot.widthAnchor.constraint(equalToConstant: 6),
             unreadDot.heightAnchor.constraint(equalToConstant: 6),
             muteIcon.widthAnchor.constraint(equalToConstant: 12),
@@ -738,7 +949,10 @@ private final class TabPill: NSView {
     private func update() {
         guard let tab else { return }
         let chrome = SessionManager.shared.config.chrome
-        icon.image = tab.icon.tile(size: 20, behind: tab.behind, badge: tab.status == .idle ? nil : tab.status)
+        let tile = tab.icon.tile(size: 20, behind: tab.behind, badge: tab.status == .idle ? nil : tab.status)
+        tile.accessibilityDescription = nil
+        icon.image = tile
+        title.font = DisplayAccessibilityPreferences.current.systemFont(ofSize: 13)
         if title.stringValue != tab.title { title.stringValue = tab.title }
         title.textColor = tab.selected ? chrome.contentPrimary : chrome.contentSecondary
         close.contentTintColor = chrome.contentSecondary
@@ -751,6 +965,7 @@ private final class TabPill: NSView {
         iconLeading.constant = compact ? max(0, (bounds.width - 26) / 2) : 10
         // The other tabs have their hover card instead.
         toolTip = tab.selected ? tab.title : nil
+        setAccessibilityLabel(Self.accessibilityLabel(for: tab))
         let target: Double = tab.selected ? 1 : 0
         if selection.to != target {
             let now = CACurrentMediaTime()
@@ -779,7 +994,7 @@ private final class TabPill: NSView {
         let r = bounds.height / 2
         let path = NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: r - 0.5, yRadius: r - 0.5)
         if hovering && !tab.selected {
-            chrome.control.setFill()
+            chrome.controlHover.setFill()
             path.fill()
         }
         if selected > 0.001 {
@@ -822,6 +1037,26 @@ private final class TabPill: NSView {
 
     /// The pill handles its own drags (moving the tab), not the window's.
     override var mouseDownCanMoveWindow: Bool { false }
+    override var acceptsFirstResponder: Bool { true }
+    override var focusRingMaskBounds: NSRect { bounds }
+
+    override func drawFocusRingMask() {
+        let r = bounds.height / 2
+        NSBezierPath(roundedRect: bounds.insetBy(dx: 0.5, dy: 0.5), xRadius: r - 0.5, yRadius: r - 0.5).fill()
+    }
+
+    private func selectTab() {
+        if let onSelectForTesting {
+            onSelectForTesting()
+            return
+        }
+        guard let target = tab?.window else { return }
+        target.makeKeyAndOrderFront(nil)
+        if let c = target.windowController as? TerminalWindowController,
+           let view = c.content.activeResponder(for: c.content.focusedSurface) {
+            target.makeFirstResponder(view)
+        }
+    }
 
     // Each tab is its own window with its own strip, so selecting one hides this strip: select
     // on release, after any drag, or the drag would lose its strip halfway.
@@ -839,11 +1074,17 @@ private final class TabPill: NSView {
         guard downAt != nil else { return }
         downAt = nil
         let tornOff = (superview as? TabTrack)?.dropped(self) ?? false
-        guard !tornOff, let target = tab?.window else { return }
-        target.makeKeyAndOrderFront(nil)
-        if let c = target.windowController as? TerminalWindowController, let view = c.content.focusedView {
-            target.makeFirstResponder(view)
+        guard !tornOff else { return }
+        selectTab()
+    }
+
+    override func keyDown(with event: NSEvent) {
+        if event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
+           event.keyCode == 36 || event.keyCode == 76 || event.keyCode == 49 {
+            selectTab()
+            return
         }
+        super.keyDown(with: event)
     }
 
     override func menu(for event: NSEvent) -> NSMenu? {
@@ -863,7 +1104,40 @@ private final class TabPill: NSView {
 
     @objc private func closeTab() {
         TabHoverCard.shared.dismiss()
+        if let onCloseForTesting {
+            onCloseForTesting()
+            return
+        }
         tab?.window?.performClose(nil)
+    }
+
+    // MARK: Accessibility
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .radioButton }
+    override func accessibilitySubrole() -> NSAccessibility.Subrole? {
+        NSAccessibility.Subrole(rawValue: "AXTabButton")
+    }
+    override func isAccessibilitySelected() -> Bool { tab?.selected == true }
+    override func accessibilityTitle() -> String? { tab?.title }
+    override func accessibilityLabel() -> String? { tab.map(Self.accessibilityLabel(for:)) }
+    override func accessibilityValue() -> Any? { NSNumber(value: (tab?.selected == true) ? 1 : 0) }
+    override func accessibilityChildren() -> [Any]? { [] }
+
+    override func accessibilityPerformPress() -> Bool {
+        guard onSelectForTesting != nil || tab?.window != nil else { return false }
+        selectTab()
+        return true
+    }
+
+    override func accessibilityCustomActions() -> [NSAccessibilityCustomAction]? {
+        [NSAccessibilityCustomAction(name: "Close Tab", target: self, selector: #selector(accessibilityCloseTab))]
+    }
+
+    @objc private func accessibilityCloseTab() -> Bool {
+        guard onCloseForTesting != nil || tab?.window != nil else { return false }
+        closeTab()
+        return true
     }
 }
 

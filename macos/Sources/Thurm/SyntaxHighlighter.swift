@@ -182,14 +182,44 @@ enum SyntaxHighlighter: Sendable {
         let type: NSColor
         let property: NSColor
 
-        init(chrome: ChromeColors, background: ChromeRGBA) {
+        init(chrome: ChromeColors, background: ChromeRGBA, increasedContrast: Bool? = nil) {
             plain = NSColor(chrome: chrome.contentPrimary)
-            comment = Self.readableColor(chrome.contentTertiary, on: background, minimumContrast: 3.2)
-            keyword = Self.readableColor(chrome.accent ?? ChromeRGBA(0x0A84FF), on: background, minimumContrast: 4.5)
-            string = Self.readableColor(chrome.success ?? ChromeRGBA(0x30D158), on: background, minimumContrast: 4.5)
-            number = Self.readableColor(chrome.warning ?? ChromeRGBA(0xFF9F0A), on: background, minimumContrast: 4.5)
-            type = Self.readableColor(chrome.info ?? ChromeRGBA(0x5AC8FA), on: background, minimumContrast: 4.5)
-            property = Self.readableColor(chrome.danger ?? ChromeRGBA(0xFF453A), on: background, minimumContrast: 4.5)
+            comment = NSColor(chrome: chrome.readableRGBA(
+                chrome.contentTertiary,
+                on: background,
+                minimumContrast: 3.2,
+                increasedContrast: increasedContrast
+            ))
+            keyword = NSColor(chrome: chrome.readableRGBA(
+                chrome.accent ?? ChromeRGBA(0x0A84FF),
+                on: background,
+                minimumContrast: 4.5,
+                increasedContrast: increasedContrast
+            ))
+            string = NSColor(chrome: chrome.readableRGBA(
+                chrome.success ?? ChromeRGBA(0x30D158),
+                on: background,
+                minimumContrast: 4.5,
+                increasedContrast: increasedContrast
+            ))
+            number = NSColor(chrome: chrome.readableRGBA(
+                chrome.warning ?? ChromeRGBA(0xFF9F0A),
+                on: background,
+                minimumContrast: 4.5,
+                increasedContrast: increasedContrast
+            ))
+            type = NSColor(chrome: chrome.readableRGBA(
+                chrome.info ?? ChromeRGBA(0x5AC8FA),
+                on: background,
+                minimumContrast: 4.5,
+                increasedContrast: increasedContrast
+            ))
+            property = NSColor(chrome: chrome.readableRGBA(
+                chrome.danger ?? ChromeRGBA(0xFF453A),
+                on: background,
+                minimumContrast: 4.5,
+                increasedContrast: increasedContrast
+            ))
         }
 
         func color(for kind: TokenKind) -> NSColor {
@@ -202,20 +232,6 @@ enum SyntaxHighlighter: Sendable {
             case .type: type
             case .property: property
             }
-        }
-
-        private static func readableColor(
-            _ foreground: ChromeRGBA,
-            on background: ChromeRGBA,
-            minimumContrast: Double
-        ) -> NSColor {
-            let adjusted = ColorAdjuster.contrasted(
-                foreground.rgb24,
-                over: background.rgb24,
-                minimum: minimumContrast,
-                p3: false
-            )
-            return NSColor(chrome: ChromeRGBA(adjusted))
         }
     }
 

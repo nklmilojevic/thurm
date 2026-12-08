@@ -352,6 +352,12 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
 
     override func close() {
         removeTitlebarHoverTracking()
+        tabGroupObservation?.invalidate()
+        tabGroupObservation = nil
+        tabSelectionObservation?.invalidate()
+        tabSelectionObservation = nil
+        appearanceObservation?.invalidate()
+        appearanceObservation = nil
         super.close()
     }
 
@@ -381,9 +387,8 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
                         maxX = max(maxX, frame.maxX)
                         // On macOS 26/27 Liquid Glass, the enclosing NSToolbarItemViewer
                         // bounds the capsule slightly past the inner image/button control.
-                        if let superview = sub.superview,
-                           NSStringFromClass(type(of: superview)) == "NSToolbarItemViewer" {
-                            let viewerFrame = superview.convert(superview.bounds, to: nil)
+                        if let viewer = AppKitSPI.toolbarItemViewer(for: sub) {
+                            let viewerFrame = viewer.convert(viewer.bounds, to: nil)
                             if viewerFrame.minX < self.frame.width / 2, viewerFrame.maxX < self.frame.width / 2 {
                                 maxX = max(maxX, viewerFrame.maxX)
                             }
@@ -445,6 +450,7 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
     }
     private var tabGroupObservation: NSKeyValueObservation?
     private var tabSelectionObservation: NSKeyValueObservation?
+    private var appearanceObservation: NSKeyValueObservation?
     private weak var observedTabGroup: NSWindowTabGroup?
 
     override init(contentRect: NSRect, styleMask style: NSWindow.StyleMask,
@@ -471,6 +477,15 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.syncToolbarVisibility() }
         }
+        appearanceObservation = observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.requestTabBarSync()
+                    self.scheduleTabBarBackgroundSync()
+                }
+            }
+        }
     }
 
     @objc private func windowKeyLostForHover(_ note: Notification) {
@@ -494,6 +509,7 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
         tabBarObserver = nil
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(60)) { [weak self] in
             MainActor.assumeIsolated {
+                self?.requestTabBarSync()
                 self?.syncTitlebar()
                 self?.installTitleLabel()
                 self?.installTabStrip()
@@ -654,9 +670,8 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
     override func update() {
         super.update()
         // Adding a tab rebuilds the bar lazily, after the KVO callbacks ran. This runs once per
-        // event loop pass before display: the earliest point to fix a new bar up. It runs for
-        // every key and mouse event, so walk the bar only for a few passes after the tabs,
-        // selection, size or tint changed, and otherwise at most twice a second.
+        // event loop pass before display, strictly event-driven: walk the bar only for a few
+        // passes after the tabs, selection, size, appearance, or tint actually changed.
         let key = TabBarSyncKey(tabs: tabGroup?.windows.count ?? 1,
                                 selected: tabGroup?.selectedWindow.map(ObjectIdentifier.init),
                                 fullScreen: styleMask.contains(.fullScreen),
@@ -668,12 +683,15 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
             tabBarSyncKey = key
             tabBarSyncPasses = 3
         }
-        let now = CACurrentMediaTime()
-        guard tabBarSyncPasses > 0 || now - lastTabBarSync > 0.5 else { return }
-        tabBarSyncPasses = max(0, tabBarSyncPasses - 1)
-        lastTabBarSync = now
+        guard tabBarSyncPasses > 0 else { return }
+        tabBarSyncPasses -= 1
+        tabBarSyncUpdatePassCountForTesting += 1
         syncTabBarBackground()
         if hidesTabBar { applyTabBarVisibility() }
+    }
+
+    private func requestTabBarSync(passes: Int = 3) {
+        tabBarSyncPasses = max(tabBarSyncPasses, passes)
     }
 
     /// What decides whether `update()` walks the tab bar.
@@ -689,7 +707,7 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
 
     private var tabBarSyncKey: TabBarSyncKey?
     private var tabBarSyncPasses = 0
-    private var lastTabBarSync: CFTimeInterval = 0
+    private(set) var tabBarSyncUpdatePassCountForTesting = 0
 
     // MARK: Tab bar
 
@@ -758,6 +776,7 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
                     guard let self, !SessionManager.shared.isSwitchingWorkspace else { return }
+                    self.requestTabBarSync()
                     self.syncTitlebar()
                     self.setupTabBar()
                     // Tabs were added, closed or reordered: save the layout now (was a 3 s poll)
@@ -797,6 +816,7 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
                     guard let self, !SessionManager.shared.isSwitchingWorkspace else { return }
                     SessionManager.shared.refreshSidebars()
                     guard !self.hidesTabBar else { return }
+                    self.requestTabBarSync()
                     self.syncTabBarBackground()
                     for ms in [50, 150, 300, 600] {
                         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(ms)) { [weak self] in

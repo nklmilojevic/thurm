@@ -12,19 +12,48 @@ extension ChromeColors {
     /// The accent, or the system's blue for a theme without one.
     var accentColor: Color { accent.map(Color.init(chrome:)) ?? .blue }
 
-    /// Raises `foreground` contrast against `background` to at least `minimumContrast` (WCAG AA 4.5).
-    func readableColor(
+    /// Raises `foreground` contrast against `background` to at least `minimumContrast` (WCAG AA 4.5),
+    /// or WCAG AAA (7.0) when Increase Contrast is active.
+    func readableRGBA(
         _ foreground: ChromeRGBA,
         on background: ChromeRGBA,
-        minimumContrast: Double = 4.5
-    ) -> Color {
+        minimumContrast: Double = 4.5,
+        increasedContrast: Bool? = nil
+    ) -> ChromeRGBA {
+        let boost: Bool
+        if let increasedContrast {
+            boost = increasedContrast
+        } else {
+            #if os(macOS)
+            boost = DisplayAccessibilityPreferences.cachedIncreaseContrast
+            #else
+            boost = false
+            #endif
+        }
+        let target = boost ? max(minimumContrast, 7.0) : minimumContrast
         let adjusted = ColorAdjuster.contrasted(
             foreground.rgb24,
             over: background.rgb24,
-            minimum: minimumContrast,
+            minimum: target,
             p3: false
         )
-        return Color(chrome: ChromeRGBA(adjusted))
+        return ChromeRGBA(adjusted)
+    }
+
+    /// Raises `foreground` contrast against `background` to at least `minimumContrast` (WCAG AA 4.5),
+    /// or WCAG AAA (7.0) when Increase Contrast is active.
+    func readableColor(
+        _ foreground: ChromeRGBA,
+        on background: ChromeRGBA,
+        minimumContrast: Double = 4.5,
+        increasedContrast: Bool? = nil
+    ) -> Color {
+        Color(chrome: readableRGBA(
+            foreground,
+            on: background,
+            minimumContrast: minimumContrast,
+            increasedContrast: increasedContrast
+        ))
     }
 
     /// WCAG 2.1 contrast ratio of `foreground` composited over `background`, measured on the

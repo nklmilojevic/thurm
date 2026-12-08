@@ -1566,10 +1566,15 @@ final class TabContentView: NSView {
         SplitLayoutGeometry.neighbor(of: cur, among: frames, direction)
     }
 
+    /// The swap target for `movePane(_:)`, or `nil` when zoomed, floating, or without a neighbor.
+    func movePaneTarget(_ direction: FocusDirection) -> SurfaceKey? {
+        guard zoomedSurface == nil, root.containsSurface(focusedSurface) else { return nil }
+        return neighbor(of: focusedSurface, direction)
+    }
+
     /// Swaps the focused surface with its neighbour in `direction`; the focus stays on it.
     func movePane(_ direction: FocusDirection) {
-        guard zoomedSurface == nil, root.containsSurface(focusedSurface),
-              let target = neighbor(of: focusedSurface, direction) else {
+        guard let target = movePaneTarget(direction) else {
             return
         }
         root = root.swappingSurfaces(focusedSurface, target)

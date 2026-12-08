@@ -412,6 +412,15 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     private var layoutObservation: NSKeyValueObservation?
     private var responderObservation: NSKeyValueObservation?
     private var arenaTasksCancellable: AnyCancellable?
+    private var isPresentingCloseSheet = false
+    var hasActiveWindowObservationsForTesting: Bool {
+        layoutObservation != nil || responderObservation != nil
+    }
+    var hasBlurViewForTesting: Bool { blurView != nil }
+    var hasChromeBackdropForTesting: Bool { chromeBackdrop != nil }
+    var presentBusyCloseSheetForTesting: ((NSAlert, NSWindow, @escaping @MainActor (NSApplication.ModalResponse) -> Void) -> Void)?
+    static var persistConfirmCloseForTesting: ((Bool, @escaping @MainActor (Bool) -> Void) -> Void)?
+    static var onConfirmClosePersistFailureForTesting: ((TerminalView?) -> Void)?
     lazy var keySequenceController = KeySequenceController(windowController: self)
     let cursorEffectRouter = CursorEffectRouter()
     private var _cursorEffectOverlay: CursorEffectOverlayView?
@@ -988,7 +997,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     var focusedPane: PaneKey { content.focusedPane }
 
     /// Background opacity: `window.opacity`, or the quick terminal's own.
+    /// Forced to opaque (`1`) when macOS Reduce Transparency is enabled.
     var opacity: CGFloat {
+        if DisplayAccessibilityPreferences.current.reduceTransparency { return 1 }
         let cfg = SessionManager.shared.config
         return isQuick ? cfg.quickOpacity ?? cfg.opacity : cfg.opacity
     }
@@ -997,20 +1008,23 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     func applyConfig() {
         guard let window = window else { return }
         let cfg = SessionManager.shared.config
+        let effectiveOpacity = opacity
+        let reduceTransparency = DisplayAccessibilityPreferences.current.reduceTransparency
         // Chrome follows the terminal theme, not the system, so glass over a dark theme is dark.
         window.appearance = NSAppearance(named: cfg.theme.isDark ? .darkAqua : .aqua)
-        (window as? TerminalWindow)?.titlebarColor = colorFromRGB(cfg.theme.background, alpha: opacity)
+        (window as? TerminalWindow)?.titlebarColor = colorFromRGB(cfg.theme.background, alpha: effectiveOpacity)
         (window as? TerminalWindow)?.applyTitleColor()
         dot.applyTheme()
         applyTabStyle()
+        (window as? TerminalWindow)?.tabStrip?.reload()
         (window as? TerminalWindow)?.hidesTitle = cfg.sidebarTabs && cfg.paneHeaders == .always
         (window as? TerminalWindow)?.toolbarVisibility = cfg.toolbarVisibility
         (window as? TerminalWindow)?.syncToolbarVisibility()
         (window as? TerminalWindow)?.sidebarActiveOnly = cfg.sidebarActiveOnly
         sidebar?.backgroundColor = cfg.sidebarColor
         sidebar?.syncAgeTimer()
-        // The quick terminal's rounded corners need a transparent window.
-        if opacity < 1 || isQuick {
+        // The quick terminal's rounded corners need a transparent window unless Reduce Transparency is active.
+        if effectiveOpacity < 1 || (isQuick && !reduceTransparency) {
             window.isOpaque = false
             window.backgroundColor = colorFromRGB(cfg.theme.background, alpha: 0.001)
         } else {
@@ -1039,8 +1053,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     private func applyBlur(_ on: Bool) {
         guard let window = window, let frameView = window.contentView?.superview else { return }
         let cfg = SessionManager.shared.config
-        let full = on && cfg.blur > 0
-        let chrome = on && cfg.material != .theme
+        let allowBlur = on && !DisplayAccessibilityPreferences.current.reduceTransparency
+        let full = allowBlur && cfg.blur > 0
+        let chrome = allowBlur && cfg.material != .theme
         blurView = Self.backdrop(blurView, in: full ? frameView : nil, tint: 0,
                                  background: cfg.theme.background)
         let chromeHost = sidebar?.view ?? (window as? TerminalWindow)?.titlebarView
@@ -1050,6 +1065,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     /// AppKit swaps the titlebar into another window in full screen (and back).
     func refreshBlur() {
+        if DisplayAccessibilityPreferences.current.reduceTransparency {
+            applyBlur(false)
+            return
+        }
         let cfg = SessionManager.shared.config
         applyBlur(opacity < 1 && (cfg.blur > 0 || cfg.material != .theme))
     }
@@ -1189,10 +1208,144 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         case cancel
     }
 
+    static func makeBusyCloseAlert(busy: [PaneInfo]) -> NSAlert {
+        let names = busy.compactMap { $0.foregroundName }.joined(separator: ", ")
+        let alert = NSAlert()
+        alert.messageText = "Close this tab?"
+        alert.informativeText = "Processes are still running: \(names). Closing the tab terminates them."
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Close")
+        alert.addButton(withTitle: "Cancel")
+        alert.showsSuppressionButton = true
+        alert.suppressionButton?.title = "Do not ask again"
+        return alert
+    }
+
+    static func didConfirmClosePersist(response: Any?) -> Bool {
+        JSON.variant(response)?.name == "Text"
+    }
+
+    static func visibleToastHost(
+        current: TerminalWindowController? = SessionManager.shared.currentController,
+        live: [TerminalWindowController] = SessionManager.shared.liveControllers
+    ) -> TerminalView? {
+        func visibleFocusedView(in controller: TerminalWindowController?) -> TerminalView? {
+            guard let controller,
+                  !controller.isClosed,
+                  let view = controller.content.focusedView,
+                  let window = view.window,
+                  window.isVisible,
+                  !window.isMiniaturized,
+                  !view.isHiddenOrHasHiddenAncestor else {
+                return nil
+            }
+            return view
+        }
+        if let view = visibleFocusedView(in: current) {
+            return view
+        }
+        for controller in live {
+            if let view = visibleFocusedView(in: controller) {
+                return view
+            }
+        }
+        return nil
+    }
+
+    static func makePersistFailureAlert() -> NSAlert {
+        let failure = NSAlert()
+        failure.alertStyle = .warning
+        failure.messageText = "Could Not Save Preference"
+        failure.informativeText = "Close confirmation remains enabled because the preference could not be saved."
+        failure.addButton(withTitle: "OK")
+        return failure
+    }
+
+    static func applyBusyCloseSuppressionIfNeeded(
+        _ alert: NSAlert,
+        response: NSApplication.ModalResponse
+    ) {
+        guard response == .alertFirstButtonReturn, alert.suppressionButton?.state == .on else { return }
+        let finish: @MainActor (Bool) -> Void = { saved in
+            if saved {
+                SessionManager.shared.config.confirmClose = false
+            } else {
+                tlog("window.confirm_close persistence failed; keeping confirm_close enabled")
+                let host = visibleToastHost()
+                if let hook = onConfirmClosePersistFailureForTesting {
+                    hook(host)
+                    return
+                }
+                if let host {
+                    host.showToast("Could not save close-confirmation preference", duration: 3.5)
+                } else {
+                    makePersistFailureAlert().runModal()
+                }
+            }
+        }
+        if let hook = persistConfirmCloseForTesting {
+            hook(false, finish)
+        } else {
+            Core.shared.requestAsync(object: ["SetSetting": ["key": "window.confirm_close", "value": "false"]],
+                                     timeout: 5) { resp in
+                finish(didConfirmClosePersist(response: resp))
+            }
+        }
+    }
+
+    private func presentBusyCloseSheet(for target: TabItem, busy: [PaneInfo], on sheetWindow: NSWindow) {
+        guard !isPresentingCloseSheet else { return }
+        let alert = Self.makeBusyCloseAlert(busy: busy)
+        let presentedPanes = Set(target.content.paneIds)
+        isPresentingCloseSheet = true
+        let handleResponse: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self, weak sheetWindow] response in
+            guard let self else { return }
+            self.isPresentingCloseSheet = false
+            guard response == .alertFirstButtonReturn else { return }
+            let stillPresent = !self.isClosed && self.tabs.contains(where: { $0 === target })
+            if stillPresent {
+                let addedPanes = Set(target.content.paneIds).subtracting(presentedPanes)
+                if !addedPanes.isEmpty {
+                    let (confirmed, handoffRemove, arenaRemoveGroup) = self.confirmClose(tab: target)
+                    guard confirmed else { return }
+                    let shouldCloseWindow = self.completeTabClose(
+                        target,
+                        handoffRemove: handoffRemove,
+                        arenaRemoveGroup: arenaRemoveGroup
+                    )
+                    if shouldCloseWindow, let win = sheetWindow ?? self.window {
+                        self.closingWithoutConfirmation = true
+                        win.close()
+                    }
+                    Self.applyBusyCloseSuppressionIfNeeded(alert, response: response)
+                    return
+                }
+                let shouldCloseWindow = self.completeTabClose(target, handoffRemove: nil, arenaRemoveGroup: nil)
+                if shouldCloseWindow, let win = sheetWindow ?? self.window {
+                    self.closingWithoutConfirmation = true
+                    win.close()
+                }
+            }
+            Self.applyBusyCloseSuppressionIfNeeded(alert, response: response)
+        }
+        if let presentSheet = presentBusyCloseSheetForTesting {
+            presentSheet(alert, sheetWindow, handleResponse)
+        } else {
+            alert.beginSheetModal(for: sheetWindow) { response in
+                MainActor.assumeIsolated { handleResponse(response) }
+            }
+        }
+    }
+
     /// Runs the handoff, compare-arena, or busy-process confirmation for closing `tab`.
+    /// When a live window is attached and busy-process confirmation is needed, presents a
+    /// sheet-modal alert on the window and completes the tab close asynchronously in its handler
+    /// (returning `confirmed: false` so synchronous callers like `windowShouldClose` and
+    /// `SessionManager.closeTab` wait without blocking on `runModal()`).
     func confirmClose(tab: TabItem) -> (confirmed: Bool, handoffRemove: String?, arenaRemoveGroup: String?) {
         let manager = SessionManager.shared
         if manager.isTerminating || closingWithoutConfirmation { return (true, nil, nil) }
+        if isPresentingCloseSheet { return (false, nil, nil) }
         let busy = tab.content.paneIds.compactMap { manager.panes[$0] }.filter { $0.hasRunningProcess }
         var handoffChoice = SessionManager.HandoffClose.keepWorktree
         var askedHandoff = false
@@ -1217,28 +1370,21 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         if !askedHandoff && manager.config.confirmClose && !busy.isEmpty {
             if let handler = manager.askBusyCloseHandlerForTesting {
                 guard handler(busy) else { return (false, nil, nil) }
+            } else if let sheetWindow = window {
+                presentBusyCloseSheet(for: tab, busy: busy, on: sheetWindow)
+                return (false, nil, nil)
             } else {
-                let names = busy.compactMap { $0.foregroundName }.joined(separator: ", ")
-                let alert = NSAlert()
-                alert.messageText = "Close this tab?"
-                alert.informativeText = "Processes are still running: \(names). Closing the tab terminates them."
-                alert.alertStyle = .warning
-                alert.addButton(withTitle: "Close")
-                alert.addButton(withTitle: "Cancel")
-                guard alert.runModal() == .alertFirstButtonReturn else { return (false, nil, nil) }
+                let alert = Self.makeBusyCloseAlert(busy: busy)
+                let response = alert.runModal()
+                Self.applyBusyCloseSuppressionIfNeeded(alert, response: response)
+                guard response == .alertFirstButtonReturn else { return (false, nil, nil) }
             }
         }
         return (true, askedHandoff && handoffChoice == .removeWorktree ? tab.handoffID : nil, nil)
     }
 
-    // MARK: NSWindowDelegate
-
-    func windowShouldClose(_ sender: NSWindow) -> Bool {
+    private func completeTabClose(_ target: TabItem, handoffRemove: String?, arenaRemoveGroup: String?) -> Bool {
         let manager = SessionManager.shared
-        if manager.isTerminating || closingWithoutConfirmation { return true }
-        let target = selectedTab
-        let (confirmed, handoffRemove, arenaRemoveGroup) = confirmClose(tab: target)
-        guard confirmed else { return false }
         if let arenaRemoveGroup {
             for id in target.content.paneIds { manager.sendClosePane(id) }
             Task { @MainActor in
@@ -1262,11 +1408,28 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         return !manager.showNextWorkspace(closing: self)
     }
 
+    // MARK: NSWindowDelegate
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        let manager = SessionManager.shared
+        if manager.isTerminating || closingWithoutConfirmation { return true }
+        if isPresentingCloseSheet { return false }
+        let target = selectedTab
+        let (confirmed, handoffRemove, arenaRemoveGroup) = confirmClose(tab: target)
+        guard confirmed else { return false }
+        return completeTabClose(target, handoffRemove: handoffRemove, arenaRemoveGroup: arenaRemoveGroup)
+    }
+
     func windowDidEndLiveResize(_ notification: Notification) {
         if isQuick { QuickTerminal.shared.userResized() }
     }
 
     func windowWillClose(_ notification: Notification) {
+        isPresentingCloseSheet = false
+        layoutObservation?.invalidate()
+        layoutObservation = nil
+        responderObservation?.invalidate()
+        responderObservation = nil
         keySequenceController.teardown()
         _inspectorController?.teardown()
         arenaTasksCancellable?.cancel()
@@ -1514,6 +1677,17 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         return SessionManager.shared.config.sidebarTabs ? TabSidebarViewController.displayOrder(all) : all
     }
 
+    private var selectableTabCount: Int {
+        let config = SessionManager.shared.config
+        if !isQuick, config.sidebarTabs, config.sidebarByHost || config.sidebarAllWorkspaces {
+            return TabSidebarViewController.shortcutTargets(for: self).count
+        }
+        if usesSingleWindowTabs && SessionManager.shared.group(of: self).count == 1 {
+            return orderedTabItems.count
+        }
+        return orderedTabs.count
+    }
+
     /// Cmd+1...9 (tag = number; 9 selects the last tab).
     @objc func selectTabByNumber(_ sender: Any?) {
         guard let item = sender as? NSMenuItem, window != nil else { return }
@@ -1590,6 +1764,27 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 }
 
 extension TerminalWindowController: NSMenuItemValidation {
+    private func canMoveFocus(_ direction: FocusDirection) -> Bool {
+        guard content.zoomedSurface == nil else { return false }
+        func view(for surface: SurfaceKey) -> NSView? {
+            switch surface {
+            case .pane(let key): return content.views[key]
+            case .browser(let id): return content.browserControllers[id]?.view
+            }
+        }
+        let focused = content.focusedSurface
+        guard let current = view(for: focused) else { return false }
+        let candidates = content.surfaceIds.compactMap { surface -> (SurfaceKey, CGRect)? in
+            guard surface != focused,
+                  content.root.containsSurface(surface) || !content.isCardHiddenSurface(surface),
+                  let frame = view(for: surface)?.frame else {
+                return nil
+            }
+            return (surface, frame)
+        }
+        return SplitLayoutGeometry.neighbor(of: current.frame, among: candidates, direction) != nil
+    }
+
     /// Float Pane reads Dock Pane while the focused pane floats, and Show Floating Panes reads
     /// Hide Floating Panes while they show. The quick terminal floats none.
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
@@ -1637,6 +1832,45 @@ extension TerminalWindowController: NSMenuItemValidation {
             return content.isFloatingSurface(content.focusedSurface)
         case #selector(moveFloatingPaneToNewTab(_:)):
             return SessionManager.shared.canMoveCards(selectedTab) && content.isFloatingSurface(content.focusedSurface)
+        case #selector(toggleZoom(_:)):
+            if let card = content.floating.first(where: { $0.surfaceKey == content.focusedSurface }) {
+                menuItem.title = card.zoomed ? "Unzoom Split" : "Zoom Split"
+                return true
+            }
+            let zoomed = content.zoomedSurface != nil
+            menuItem.title = zoomed ? "Unzoom Split" : "Zoom Split"
+            return content.root.surfaces.count > 1 || zoomed
+        case #selector(focusLeft(_:)):
+            return canMoveFocus(.left)
+        case #selector(focusRight(_:)):
+            return canMoveFocus(.right)
+        case #selector(focusUp(_:)):
+            return canMoveFocus(.up)
+        case #selector(focusDown(_:)):
+            return canMoveFocus(.down)
+        case #selector(equalizeSplits(_:)):
+            return content.root.surfaces.count > 1
+        case #selector(resizeLeft(_:)):
+            return content.root.resizingSurface(content.focusedSurface, axis: .horizontal, delta: -0.05).1
+        case #selector(resizeRight(_:)):
+            return content.root.resizingSurface(content.focusedSurface, axis: .horizontal, delta: 0.05).1
+        case #selector(resizeUp(_:)):
+            return content.root.resizingSurface(content.focusedSurface, axis: .vertical, delta: -0.05).1
+        case #selector(resizeDown(_:)):
+            return content.root.resizingSurface(content.focusedSurface, axis: .vertical, delta: 0.05).1
+        case #selector(movePaneLeft(_:)):
+            return content.movePaneTarget(.left) != nil
+        case #selector(movePaneRight(_:)):
+            return content.movePaneTarget(.right) != nil
+        case #selector(movePaneUp(_:)):
+            return content.movePaneTarget(.up) != nil
+        case #selector(movePaneDown(_:)):
+            return content.movePaneTarget(.down) != nil
+        case #selector(selectTabByNumber(_:)):
+            guard !isQuick, window != nil else { return false }
+            let count = selectableTabCount
+            guard count > 0 else { return false }
+            return menuItem.tag >= 9 ? true : (menuItem.tag >= 1 && menuItem.tag <= count)
         case #selector(pickBrowserElement(_:)):
             let ctrl = pickTargetBrowser
             menuItem.title = (ctrl?.isPickingElement == true) ? "Stop Picking Element" : "Pick Browser Element"
