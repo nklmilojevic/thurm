@@ -231,6 +231,11 @@ final class AgentAttentionDenialDraftState {
 
 @MainActor
 final class AgentAttentionInboxModel: ObservableObject {
+    struct SelectedHostCapabilities: Equatable, Sendable {
+        let supportsPermissionActions: Bool
+        let supportsAgentInterrupt: Bool
+    }
+
     @Published private(set) var primaryItems: [AgentAttentionInboxItem] = []
     @Published private(set) var workingItems: [AgentAttentionInboxItem] = []
     @Published var selectedPane: PaneKey?
@@ -239,6 +244,10 @@ final class AgentAttentionInboxModel: ObservableObject {
     @Published var statusMessage: String? = nil
     @Published private(set) var capturePreviews: [PaneKey: String] = [:]
     @Published private(set) var permissionErrors: [PaneKey: String] = [:]
+    @Published private(set) var selectedHostCapabilities = SelectedHostCapabilities(
+        supportsPermissionActions: false,
+        supportsAgentInterrupt: false
+    )
 
     let denialDraft = AgentAttentionDenialDraftState()
     private(set) var inFlightCaptures: Set<PaneKey> = []
@@ -321,11 +330,8 @@ final class AgentAttentionInboxModel: ObservableObject {
         let updated = primary + working
 
         let liveSet = Set(updated.map(\.pane))
-        let staleCapturePanes = capturePreviews.keys.filter { !liveSet.contains($0) }
-        if !staleCapturePanes.isEmpty {
-            for pane in staleCapturePanes {
-                capturePreviews.removeValue(forKey: pane)
-            }
+        if capturePreviews.keys.contains(where: { !liveSet.contains($0) }) {
+            capturePreviews = capturePreviews.filter { liveSet.contains($0.key) }
         }
 
         let nextPermissionErrors = permissionStore.lastErrors.filter { liveSet.contains($0.key) }
@@ -334,9 +340,6 @@ final class AgentAttentionInboxModel: ObservableObject {
         }
 
         if let prevPane, liveSet.contains(prevPane) {
-            if selectedPane != prevPane {
-                selectedPane = prevPane
-            }
             let newSelectedItem = selectedItem
             switch (oldSelectedItem?.kind, newSelectedItem?.kind) {
             case (.permission(let oldPrompt?), .permission(let newPrompt?)) where oldPrompt.id == newPrompt.id:
@@ -358,6 +361,7 @@ final class AgentAttentionInboxModel: ObservableObject {
             exitDenialReasonMode()
         }
 
+        syncSelectedHostCapabilities()
         if let item = selectedItem {
             hydrateSelectedPromptIfNeeded(item)
         }
@@ -370,6 +374,7 @@ final class AgentAttentionInboxModel: ObservableObject {
             exitDenialReasonMode()
             statusMessage = nil
         }
+        syncSelectedHostCapabilities()
         if let item = selectedItem {
             hydrateSelectedPromptIfNeeded(item)
         }
@@ -379,12 +384,33 @@ final class AgentAttentionInboxModel: ObservableObject {
     func moveSelection(delta: Int) {
         let items = allItems
         guard !items.isEmpty else {
-            selectedPane = nil
+            if selectedPane != nil {
+                selectedPane = nil
+            }
+            syncSelectedHostCapabilities()
             return
         }
         let currentIndex = selectedPane.flatMap { id in items.firstIndex { $0.pane == id } } ?? 0
         let nextIndex = (currentIndex + delta + items.count) % items.count
         selectPane(items[nextIndex].pane)
+    }
+
+    private func syncSelectedHostCapabilities() {
+        let next: SelectedHostCapabilities
+        if let host = selectedPane?.host {
+            next = SelectedHostCapabilities(
+                supportsPermissionActions: permissionStore.supportsPermissionActions(host),
+                supportsAgentInterrupt: permissionStore.supportsAgentInterrupt(host)
+            )
+        } else {
+            next = SelectedHostCapabilities(
+                supportsPermissionActions: false,
+                supportsAgentInterrupt: false
+            )
+        }
+        if selectedHostCapabilities != next {
+            selectedHostCapabilities = next
+        }
     }
 
     private func hydrateSelectedPromptIfNeeded(_ item: AgentAttentionInboxItem) {
@@ -809,6 +835,7 @@ struct AgentAttentionInboxView: View {
     @ObservedObject var model: AgentAttentionInboxModel
 
     private var chrome: ChromeColors {
+        _ = AgentStreamStore.shared.themeState.revision
         let t = SessionManager.shared.config.theme
         return ChromeColors(
             background: t.background,
@@ -1060,6 +1087,7 @@ struct AgentAttentionInboxView: View {
                     InboxDenialReasonBarView(
                         model: model,
                         draft: model.denialDraft,
+                        validationError: model.validationError,
                         chrome: chrome,
                         dangerColor: dangerColor
                     )
@@ -1157,8 +1185,8 @@ struct AgentAttentionInboxView: View {
     }
 
     private func triageFooter(_ item: AgentAttentionInboxItem) -> some View {
-        let supportsActions = model.permissionStore.supportsPermissionActions(item.pane.host)
-        let supportsInterrupt = model.permissionStore.supportsAgentInterrupt(item.pane.host)
+        let supportsActions = model.selectedHostCapabilities.supportsPermissionActions
+        let supportsInterrupt = model.selectedHostCapabilities.supportsAgentInterrupt
 
         return HStack(spacing: 8) {
             if case .permission(let prompt) = item.kind, let prompt {
@@ -1233,6 +1261,7 @@ private struct InboxRelativeAgeLabel: View {
 private struct InboxDenialReasonBarView: View {
     let model: AgentAttentionInboxModel
     @Bindable var draft: AgentAttentionDenialDraftState
+    let validationError: String?
     let chrome: ChromeColors
     let dangerColor: Color
 
@@ -1245,7 +1274,7 @@ private struct InboxDenialReasonBarView: View {
     var body: some View {
         let byteCount = draft.text.utf8.count
         VStack(alignment: .leading, spacing: 4) {
-            if let err = model.validationError {
+            if let err = validationError {
                 Text(err)
                     .font(.system(size: 11))
                     .foregroundStyle(dangerColor)

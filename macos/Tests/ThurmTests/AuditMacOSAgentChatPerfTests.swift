@@ -10,6 +10,38 @@ import XCTest
 @testable import Thurm
 
 @MainActor
+@Observable
+private final class MutablePermissionDockHarnessModel {
+    var prompt: PermissionPrompt? = nil
+    var errorMessage: String? = nil
+    var dockState = InlinePermissionDock.DockState()
+}
+
+private struct MutablePermissionDockHarnessView: View {
+    @Bindable var model: MutablePermissionDockHarnessModel
+    let chrome: ChromeColors
+
+    var body: some View {
+        InlinePermissionDock(
+            prompt: model.prompt,
+            agentName: "Claude",
+            agentStatus: model.prompt == nil ? .working : .needsInput,
+            supportsPermissionActions: true,
+            supportsInterrupt: true,
+            showWorkingInterruptPill: true,
+            isSubmitting: false,
+            isInterrupting: false,
+            errorMessage: model.errorMessage,
+            chrome: chrome,
+            dockState: $model.dockState,
+            onAction: { _ in },
+            onInterrupt: {},
+            onDismissError: { model.errorMessage = nil }
+        )
+    }
+}
+
+@MainActor
 final class AuditMacOSAgentChatPerfTests: XCTestCase {
     private var savedHasCap: (@MainActor (HostId, String) -> Bool)!
     private var savedIsConn: (@MainActor (HostId) -> Bool)!
@@ -237,6 +269,65 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         XCTAssertEqual(observerA.prompt?.id, 77)
     }
 
+    func testAgentPanePermissionStateCoalescesBurstAndKeepsPlaceholderStable() async throws {
+        let paneA = PaneKey.local(9801)
+        let paneB = PaneKey.local(9802)
+        let infoA = try makePaneInfo(id: 9801, status: "NeedsInput", permission: 303, message: "Approve Bash")
+        SessionManager.shared.panes[paneA] = infoA
+
+        let permStore = PendingPermissionStore(
+            isConnected: { _ in true },
+            supportsPendingPrompt: { _ in true },
+            supportsPermissionActions: { _ in true },
+            supportsAgentInterrupt: { _ in true },
+            fetchPendingPrompt: { _, completion in completion(.success(nil)) },
+            answerPermissionRPC: { _, _, _, completion in completion(.success(())) },
+            interruptAgentRPC: { _, completion in completion(.interrupted) },
+            paneInfoProvider: { $0 == paneA ? infoA : nil },
+            withdrawPermissionNotification: { _ in },
+            markUserInteraction: { _ in },
+            refreshPaneAfterStale: { _ in }
+        )
+
+        let observerA = AgentPanePermissionState(pane: paneA, permissionStore: permStore)
+        let initialPrompt = try XCTUnwrap(observerA.prompt)
+        XCTAssertEqual(initialPrompt.id, 303)
+        XCTAssertFalse(initialPrompt.hasVerbatimRequest)
+
+        // Refreshing a pane-info-only placeholder twice must keep receivedAt stable and not fire observation.
+        let placeholderChanged = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = observerA.prompt
+        } onChange: {
+            placeholderChanged.withLock { $0 = true }
+        }
+        try await Task.sleep(for: .milliseconds(10))
+        observerA.refresh(info: infoA)
+        observerA.refresh(info: infoA)
+        XCTAssertFalse(placeholderChanged.withLock { $0 }, "Same-identity synthesized placeholder must remain stable across refreshes")
+        XCTAssertEqual(observerA.prompt?.receivedAt, initialPrompt.receivedAt)
+
+        // Bursting multiple store notifications in one turn must coalesce into a single main-queue refresh.
+        let refreshesBeforeBurst = observerA.refreshCount
+        permStore.recordNotifyPrompt(pane: paneB, title: "Bash", body: "1", permission: 1, request: "echo 1")
+        permStore.recordNotifyPrompt(pane: paneB, title: "Bash", body: "2", permission: 2, request: "echo 2")
+        permStore.recordNotifyPrompt(pane: paneB, title: "Bash", body: "3", permission: 3, request: "echo 3")
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(observerA.refreshCount - refreshesBeforeBurst, 1, "Burst of store notifications must coalesce into one refresh")
+
+        // Upgrading the same-ID placeholder with a hydrated verbatim prompt MUST notify observers.
+        let hydratedChanged = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = observerA.prompt
+        } onChange: {
+            hydratedChanged.withLock { $0 = true }
+        }
+        permStore.recordNotifyPrompt(pane: paneA, title: "Bash", body: "Approve Bash", permission: 303, request: "swift test")
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertTrue(hydratedChanged.withLock { $0 })
+        XCTAssertEqual(observerA.prompt?.trimmedVerbatimRequest, "swift test")
+    }
+
     // MARK: 3. P0 — Turn Summary, Markdown, Prose & Code Block Caches
 
     func testTurnSummaryCacheSkipsRecomputationWhenDisplayItemsUnchanged() throws {
@@ -277,6 +368,12 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
             XCTAssertEqual(repeated, first)
         }
         XCTAssertEqual(cache.recomputeCount, 1, "Unchanged displayItems/gitRoot/cwd must reuse cached summaries")
+
+        // Equal contents in a distinct Array buffer must hit the cache and adopt the new buffer without recomputing.
+        let freshCopy = Array(stream.displayItems)
+        let fromCopy = cache.summaries(for: freshCopy, gitRoot: "/repo", cwd: "/repo")
+        XCTAssertEqual(fromCopy, first)
+        XCTAssertEqual(cache.recomputeCount, 1)
 
         _ = cache.summaries(for: stream.displayItems, gitRoot: "/other", cwd: "/other")
         XCTAssertEqual(cache.recomputeCount, 2, "Changing gitRoot/cwd must invalidate summary cache")
@@ -320,6 +417,23 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         _ = cache.parsedTurn(for: "Turn 3")
         _ = cache.parsedTurn(for: "Turn 4")
         XCTAssertLessThanOrEqual(cache.entryCount, 3)
+
+        // Byte-exact keying: canonically equivalent NFC vs NFD Unicode must not collide in parsed code bodies.
+        let nfc = "```swift\nlet s = \"caf\u{00E9}\"\n```"
+        let nfd = "```swift\nlet s = \"cafe\u{0301}\"\n```"
+        XCTAssertEqual(nfc, nfd)
+        XCTAssertNotEqual(Array(nfc.utf8), Array(nfd.utf8))
+
+        let unicodeCache = AgentAssistantMarkdownCache(maxEntries: 8)
+        let parsedNFC = unicodeCache.parsedTurn(for: nfc)
+        let parsedNFD = unicodeCache.parsedTurn(for: nfd)
+        XCTAssertEqual(unicodeCache.entryCount, 2)
+        guard case .code(_, _, let nfcBody) = parsedNFC.segments.first,
+              case .code(_, _, let nfdBody) = parsedNFD.segments.first else {
+            return XCTFail("Expected code segments for NFC and NFD turns")
+        }
+        XCTAssertEqual(Array(nfcBody.utf8), Array("let s = \"caf\u{00E9}\"".utf8))
+        XCTAssertEqual(Array(nfdBody.utf8), Array("let s = \"cafe\u{0301}\"".utf8))
     }
 
     func testSelectableProseCoordinatorCachesByBlocksChromeAndTypography() {
@@ -399,6 +513,16 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         _ = cache.attributedString(for: "echo hi", language: .shell, chromeColors: darkColors)
         _ = cache.attributedString(for: "fn main() {}", language: .rust, chromeColors: darkColors)
         XCTAssertLessThanOrEqual(cache.entryCount, 3)
+
+        // Byte-exact keying for canonically equivalent code blocks.
+        let unicodeCache = AgentCodeBlockAttributedCache(maxEntries: 8)
+        let nfcCode = "let s = \"caf\u{00E9}\""
+        let nfdCode = "let s = \"cafe\u{0301}\""
+        let attrNFC = unicodeCache.attributedString(for: nfcCode, language: .swift, chromeColors: darkColors)
+        let attrNFD = unicodeCache.attributedString(for: nfdCode, language: .swift, chromeColors: darkColors)
+        XCTAssertEqual(unicodeCache.entryCount, 2)
+        XCTAssertEqual(Array(String(attrNFC.characters).utf8), Array(nfcCode.utf8))
+        XCTAssertEqual(Array(String(attrNFD.characters).utf8), Array(nfdCode.utf8))
     }
 
     // MARK: 4. P1 — AgentAttentionInbox 1 Hz Storm & Denial Draft Isolation
@@ -445,11 +569,13 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         ]
 
         let info1 = try makePaneInfo(id: 9801, status: "NeedsInput", permission: 101)
+        var supportsActions = false
+        var supportsInterrupt = false
         let permStore = PendingPermissionStore(
             isConnected: { _ in true },
             supportsPendingPrompt: { _ in true },
-            supportsPermissionActions: { _ in true },
-            supportsAgentInterrupt: { _ in true },
+            supportsPermissionActions: { _ in supportsActions },
+            supportsAgentInterrupt: { _ in supportsInterrupt },
             fetchPendingPrompt: { _, c in c(.success(prompt)) },
             answerPermissionRPC: { _, _, _, c in c(.success(())) },
             interruptAgentRPC: { _, c in c(.interrupted) },
@@ -472,6 +598,8 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         model.reconcileItems(primary: primary, working: working)
         model.pollSelectedCaptureIfNeeded()
         XCTAssertEqual(model.capturePreviews[pane1], "steady terminal tail output\n")
+        XCTAssertFalse(model.selectedHostCapabilities.supportsPermissionActions)
+        XCTAssertFalse(model.selectedHostCapabilities.supportsAgentInterrupt)
 
         var invalidations = 0
         let cancellable = model.objectWillChange.sink { _ in
@@ -487,6 +615,17 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
             model.pollSelectedCaptureIfNeeded()
         }
         XCTAssertEqual(invalidations, 0, "Unchanged reconcileItems and capture polls must emit 0 invalidations")
+
+        // When the selected host's capabilities change across reconnect without item changes,
+        // selectedHostCapabilities must publish once so triageFooter refreshes.
+        supportsActions = true
+        supportsInterrupt = true
+        model.reconcileItems(primary: primary, working: working)
+        XCTAssertEqual(invalidations, 1, "Changed host capabilities must publish once")
+        XCTAssertTrue(model.selectedHostCapabilities.supportsPermissionActions)
+        XCTAssertTrue(model.selectedHostCapabilities.supportsAgentInterrupt)
+        model.reconcileItems(primary: primary, working: working)
+        XCTAssertEqual(invalidations, 1, "Subsequent unchanged capability ticks must emit 0 invalidations")
 
         // Typing into denyReasonDraft must not invalidate root AgentAttentionInboxModel.
         model.enterDenialReasonMode()
@@ -527,7 +666,11 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
 
         let hostAPaneInfoOnly = PaneKey("audit-host-a", 10)
         let hostAPaneDraining = PaneKey("audit-host-a", 11)
+        let hostAStateOnly = PaneKey("audit-host-a", 12)
+        let hostASummaryOnly = PaneKey("audit-host-a", 13)
         let hostBPane = PaneKey("audit-host-b", 20)
+        let hostBStateOnly = PaneKey("audit-host-b", 21)
+        let hostBSummaryOnly = PaneKey("audit-host-b", 22)
 
         // Pane 10 only enters paneInfoRevision (never streams/queuedPrompts/sendingPanes).
         store.notePaneInfoUpdated(try makePaneInfo(host: "audit-host-a", id: 10, status: "Working"))
@@ -536,6 +679,12 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         // Pane 11 queues a prompt then transitions to idle so drainInFlight inserts it.
         store.queuePrompt(pane: hostAPaneDraining, text: "Queued task", attachments: [])
         store.notePaneInfoUpdated(try makePaneInfo(host: "audit-host-a", id: 11, status: "Idle"))
+
+        // Independent paneState-only and turnSummaryCache-only keys on both hosts.
+        let stateABefore = store.paneState(for: hostAStateOnly)
+        let summaryABefore = store.turnSummaryCache(for: hostASummaryOnly)
+        let stateBBefore = store.paneState(for: hostBStateOnly)
+        let summaryBBefore = store.turnSummaryCache(for: hostBSummaryOnly)
 
         XCTAssertNotNil(store.paneInfoRevision[hostAPaneInfoOnly])
         XCTAssertTrue(store.drainInFlight.contains(hostAPaneDraining))
@@ -546,31 +695,102 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         XCTAssertNil(store.paneInfoRevision[hostAPaneInfoOnly], "clearHost must sweep paneInfoRevision even for panes without streams")
         XCTAssertNil(store.paneInfoRevision[hostAPaneDraining])
         XCTAssertFalse(store.drainInFlight.contains(hostAPaneDraining), "clearHost must sweep drainInFlight")
+        XCTAssertFalse(store.paneState(for: hostAStateOnly) === stateABefore, "clearHost must evict paneState-only entries")
+        XCTAssertFalse(store.turnSummaryCache(for: hostASummaryOnly) === summaryABefore, "clearHost must evict turnSummaryCache-only entries")
+
         XCTAssertNotNil(store.paneInfoRevision[hostBPane], "clearHost must not evict unrelated hosts")
+        XCTAssertTrue(store.paneState(for: hostBStateOnly) === stateBBefore, "clearHost must retain unrelated host paneState")
+        XCTAssertTrue(store.turnSummaryCache(for: hostBSummaryOnly) === summaryBBefore, "clearHost must retain unrelated host turnSummaryCache")
     }
 
     // MARK: 6. P2 — Off-Main-Thread Lightbox Decode & InlinePermissionDock A11y / Glass
 
-    func testLightboxOffMainThreadCGImageDecode() async throws {
+    func testLightboxOffMainThreadCGImageDecodeAndOriginalCopy() async throws {
         let pngData = try makeTinyPNGData(width: 6, height: 4)
-        let decoded = await Task.detached(priority: .userInitiated) {
-            AgentMacMediaLightboxView.decodeFullCGImage(from: pngData)
-        }.value
+        let ranOnMainThread = OSAllocatedUnfairLock(initialState: true)
+        let decoded = await AgentMacMediaLightboxView.decodeImageOffMainThread(pngData) { data, limit in
+            ranOnMainThread.withLock { $0 = Thread.isMainThread }
+            return AgentMacMediaLightboxView.decodeFullCGImage(from: data, maxDimension: limit)
+        }
 
+        XCTAssertFalse(ranOnMainThread.withLock { $0 }, "Production lightbox decode path must execute off the main thread")
         let image = try XCTUnwrap(decoded)
         XCTAssertEqual(image.width, 6)
         XCTAssertEqual(image.height, 4)
 
-        let invalid = await Task.detached(priority: .userInitiated) {
-            AgentMacMediaLightboxView.decodeFullCGImage(from: Data("not an image".utf8))
-        }.value
+        let invalid = await AgentMacMediaLightboxView.decodeImageOffMainThread(Data("not an image".utf8))
         XCTAssertNil(invalid)
         XCTAssertNil(AgentMacMediaLightboxView.decodeFullCGImage(from: Data()))
+        XCTAssertNil(AgentMacMediaLightboxView.decodeFullCGImage(from: pngData, maxDimension: 0))
+
+        // Original copy helper writes exact original bytes to pasteboard without downsampling.
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        XCTAssertTrue(
+            AgentMacMediaLightboxView.writeOriginalImageToPasteboard(
+                data: pngData,
+                mimeType: "image/png",
+                pasteboard: pasteboard
+            )
+        )
+        XCTAssertEqual(pasteboard.data(forType: .png), pngData)
     }
 
-    func testInlinePermissionDockAccessibilityAnnouncementsAndThemeRendering() {
+    private func collectAccessibilityLabels(in root: AnyObject) -> Set<String> {
+        var labels: Set<String> = []
+        var visited: Set<ObjectIdentifier> = []
+        var stack: [AnyObject] = [root]
+        let labelSel = #selector(NSAccessibilityProtocol.accessibilityLabel)
+        let titleSel = #selector(NSAccessibilityProtocol.accessibilityTitle)
+        let childrenSel = #selector(NSAccessibilityProtocol.accessibilityChildren)
+        let navChildrenSel = #selector(NSAccessibilityProtocol.accessibilityChildrenInNavigationOrder)
+
+        while let node = stack.popLast() {
+            let oid = ObjectIdentifier(node)
+            guard visited.insert(oid).inserted else { continue }
+            if let obj = node as? NSObject {
+                if obj.responds(to: labelSel),
+                   let label = obj.perform(labelSel)?.takeUnretainedValue() as? String,
+                   !label.isEmpty {
+                    labels.insert(label)
+                }
+                if obj.responds(to: titleSel),
+                   let title = obj.perform(titleSel)?.takeUnretainedValue() as? String,
+                   !title.isEmpty {
+                    labels.insert(title)
+                }
+                if obj.responds(to: childrenSel),
+                   let children = obj.perform(childrenSel)?.takeUnretainedValue() as? [Any] {
+                    for child in children {
+                        stack.append(child as AnyObject)
+                    }
+                }
+                if obj.responds(to: navChildrenSel),
+                   let navChildren = obj.perform(navChildrenSel)?.takeUnretainedValue() as? [Any] {
+                    for child in navChildren {
+                        stack.append(child as AnyObject)
+                    }
+                }
+            }
+            if let view = node as? NSView {
+                for subview in view.subviews {
+                    stack.append(subview)
+                }
+            }
+        }
+        return labels
+    }
+
+    func testInlinePermissionDockAccessibilityAnnouncementsAndThemeRendering() async {
         let pane = PaneKey.local(9801)
-        let prompt = PermissionPrompt(
+        let placeholderPrompt = PermissionPrompt(
+            pane: pane,
+            id: 500,
+            title: "Claude",
+            body: "Needs permission",
+            verbatimRequest: nil
+        )
+        let verifiedPrompt = PermissionPrompt(
             pane: pane,
             id: 500,
             title: "Bash",
@@ -578,22 +798,13 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
             verbatimRequest: "git status --short"
         )
         XCTAssertEqual(
-            InlinePermissionDock.permissionAnnouncement(for: prompt, agentName: "Claude"),
+            InlinePermissionDock.permissionAnnouncement(for: verifiedPrompt, agentName: "Claude"),
             "Claude needs permission: git status --short"
         )
-
-        let unverifiedPrompt = PermissionPrompt(
-            pane: pane,
-            id: 501,
-            title: "",
-            body: "Waiting",
-            verbatimRequest: nil
-        )
         XCTAssertEqual(
-            InlinePermissionDock.permissionAnnouncement(for: unverifiedPrompt, agentName: nil),
-            "Agent needs permission"
+            InlinePermissionDock.permissionAnnouncement(for: placeholderPrompt, agentName: nil),
+            "Claude needs permission"
         )
-
         XCTAssertEqual(
             InlinePermissionDock.errorAnnouncement("  Daemon disconnected  "),
             "Permission error: Daemon disconnected"
@@ -623,14 +834,22 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
             p3: false
         )
 
-        // Render collapsed pill, expanded card, and working interrupt pill across dark and light themes.
+        // Render collapsed pill, expanded card with error, and working interrupt pill across dark and light themes.
+        let renderWindow = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 240),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        defer { renderWindow.orderOut(nil) }
+
         for chrome in [darkChrome, lightChrome] {
             var collapsedState = InlinePermissionDock.DockState()
-            collapsedState.adopt(prompt.identity)
+            collapsedState.adopt(verifiedPrompt.identity)
             collapsedState.isCollapsed = true
 
             let collapsedHost = NSHostingView(rootView: InlinePermissionDock(
-                prompt: prompt,
+                prompt: verifiedPrompt,
                 agentName: "Claude",
                 agentStatus: .needsInput,
                 supportsPermissionActions: true,
@@ -644,7 +863,50 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
                 onInterrupt: {}
             ))
             collapsedHost.frame = NSRect(x: 0, y: 0, width: 420, height: 60)
+            renderWindow.contentView = collapsedHost
             collapsedHost.layoutSubtreeIfNeeded()
+            let collapsedSize = collapsedHost.fittingSize
+            XCTAssertGreaterThan(collapsedSize.width, 0)
+            XCTAssertGreaterThan(collapsedSize.height, 0)
+
+            var expandedState = InlinePermissionDock.DockState()
+            expandedState.adopt(verifiedPrompt.identity)
+            let expandedHost = NSHostingView(rootView: InlinePermissionDock(
+                prompt: verifiedPrompt,
+                agentName: "Claude",
+                agentStatus: .needsInput,
+                supportsPermissionActions: true,
+                supportsInterrupt: true,
+                isSubmitting: false,
+                isInterrupting: false,
+                errorMessage: "Permission RPC failed",
+                chrome: chrome,
+                dockState: .constant(expandedState),
+                onAction: { _ in },
+                onInterrupt: {},
+                onDismissError: {}
+            ))
+            expandedHost.frame = NSRect(x: 0, y: 0, width: 560, height: 220)
+            renderWindow.contentView = expandedHost
+            expandedHost.layoutSubtreeIfNeeded()
+            let expandedSize = expandedHost.fittingSize
+            XCTAssertGreaterThan(
+                expandedSize.height,
+                collapsedSize.height,
+                "Expanded card with error banner must lay out taller than collapsed pill"
+            )
+            // When the host accessibility tree is active (e.g. VoiceOver), verify the icon buttons are labeled.
+            let expandedLabels = collectAccessibilityLabels(in: expandedHost)
+            if !expandedLabels.isEmpty {
+                XCTAssertTrue(expandedLabels.contains(InlinePermissionDock.collapseButtonAccessibilityLabel))
+                XCTAssertTrue(expandedLabels.contains(InlinePermissionDock.dismissErrorButtonAccessibilityLabel))
+            }
+            XCTAssertEqual(InlinePermissionDock.collapseButtonAccessibilityLabel, "Collapse permission dock")
+            XCTAssertEqual(InlinePermissionDock.dismissErrorButtonAccessibilityLabel, "Dismiss error")
+            XCTAssertEqual(
+                InlinePermissionDock.expandButtonAccessibilityLabel(agentName: "Claude"),
+                "Expand permission prompt for Claude"
+            )
 
             let workingHost = NSHostingView(rootView: InlinePermissionDock(
                 prompt: nil,
@@ -663,9 +925,53 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
                 onDismissError: {}
             ))
             workingHost.frame = NSRect(x: 0, y: 0, width: 420, height: 60)
+            renderWindow.contentView = workingHost
             workingHost.layoutSubtreeIfNeeded()
+            XCTAssertGreaterThan(workingHost.fittingSize.width, 0)
+            XCTAssertGreaterThan(workingHost.fittingSize.height, 0)
         }
 
-        XCTAssertFalse(announcements.isEmpty, "InlinePermissionDock should post accessibility announcements when prompts or errors appear")
+        // Mounted mutable dock: assert exact announcement sequence for placeholder -> hydrated -> error.
+        announcements.removeAll()
+        let harness = MutablePermissionDockHarnessModel()
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 560, height: 260),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let host = NSHostingView(rootView: MutablePermissionDockHarnessView(model: harness, chrome: darkChrome))
+        host.frame = NSRect(x: 0, y: 0, width: 560, height: 260)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        try? await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(announcements, [])
+
+        // 1. Placeholder prompt arrives.
+        harness.prompt = placeholderPrompt
+        host.layoutSubtreeIfNeeded()
+        try? await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(announcements, ["Claude needs permission"])
+
+        // 2. Same-ID placeholder hydrates with exact verbatim command (must announce the command without resetting collapse/draft).
+        harness.dockState.isCollapsed = false
+        harness.prompt = verifiedPrompt
+        host.layoutSubtreeIfNeeded()
+        try? await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(announcements, [
+            "Claude needs permission",
+            "Claude needs permission: git status --short",
+        ])
+
+        // 3. Error arrives independently.
+        harness.errorMessage = "Daemon timeout"
+        host.layoutSubtreeIfNeeded()
+        try? await Task.sleep(for: .milliseconds(40))
+        XCTAssertEqual(announcements, [
+            "Claude needs permission",
+            "Claude needs permission: git status --short",
+            "Permission error: Daemon timeout",
+        ])
+        window.orderOut(nil)
     }
 }

@@ -272,8 +272,10 @@ final class ComposerDraftState {
 @Observable
 final class AgentPanePermissionState {
     let pane: PaneKey
-    private let permissionStore: PendingPermissionStore
-    private var cancellable: AnyCancellable?
+    @ObservationIgnored private let permissionStore: PendingPermissionStore
+    @ObservationIgnored private var cancellable: AnyCancellable?
+    @ObservationIgnored private var refreshScheduled = false
+    @ObservationIgnored private(set) var refreshCount = 0
 
     private(set) var prompt: PermissionPrompt? = nil
     private(set) var supportsPermissionActions: Bool = false
@@ -287,17 +289,38 @@ final class AgentPanePermissionState {
         self.permissionStore = permissionStore
         refresh(info: SessionManager.shared.panes[pane])
         cancellable = permissionStore.objectWillChange.sink { [weak self] _ in
-            DispatchQueue.main.async {
+            guard let self, !self.refreshScheduled else { return }
+            self.refreshScheduled = true
+            DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
-                    self?.refresh(info: SessionManager.shared.panes[pane])
+                    guard let self else { return }
+                    self.refreshScheduled = false
+                    self.refresh(info: SessionManager.shared.panes[pane])
                 }
             }
         }
     }
 
     func refresh(info: PaneInfo? = nil) {
+        refreshCount += 1
         let resolvedInfo = info ?? SessionManager.shared.panes[pane]
-        let nextPrompt = permissionStore.effectivePrompt(for: pane, info: resolvedInfo)
+        var nextPrompt = permissionStore.effectivePrompt(for: pane, info: resolvedInfo)
+        if let current = prompt,
+           let candidate = nextPrompt,
+           current.identity == candidate.identity,
+           !current.hasVerbatimRequest,
+           !candidate.hasVerbatimRequest,
+           permissionStore.prompts[pane]?.id != candidate.id
+        {
+            nextPrompt = PermissionPrompt(
+                pane: candidate.pane,
+                id: candidate.id,
+                title: candidate.title,
+                body: candidate.body,
+                verbatimRequest: candidate.verbatimRequest,
+                receivedAt: current.receivedAt
+            )
+        }
         if prompt != nextPrompt { prompt = nextPrompt }
 
         let nextSupportsActions = permissionStore.supportsPermissionActions(pane.host)
@@ -391,6 +414,7 @@ extension View {
 final class AgentChatPaneViewModel: ObservableObject {
     let pane: PaneKey
     let composerDraft = ComposerDraftState()
+    let permissionState: AgentPanePermissionState
     @Published var showsFloatingTerminalPill = false
     @Published var isDimmed = false
     @Published var isFindVisible = false
@@ -403,8 +427,9 @@ final class AgentChatPaneViewModel: ObservableObject {
     @Published var scrollToItemRequest: (id: String, token: Int)? = nil
     @Published var lightboxGallery: AgentLightboxGallery? = nil
 
-    init(pane: PaneKey) {
+    init(pane: PaneKey, permissionStore: PendingPermissionStore = .shared) {
         self.pane = pane
+        self.permissionState = AgentPanePermissionState(pane: pane, permissionStore: permissionStore)
     }
 
     var activeFindMatchID: String? {
@@ -807,6 +832,7 @@ struct AgentChatPaneView: View {
                     store: store,
                     themeState: themeState,
                     paneState: paneState,
+                    permissionState: viewModel.permissionState,
                     draftState: viewModel.composerDraft,
                     composerFocusToken: viewModel.composerFocusToken,
                     horizontalPad: horizontalPad,
@@ -1134,7 +1160,7 @@ private struct AgentChatTimelineView: View {
 
                         if paneState.isWorking {
                             AgentMacLiveWorkingRow(
-                                stream: stream,
+                                activeToolLabel: stream.activeToolLabel,
                                 paneState: paneState,
                                 chrome: currentChrome,
                                 typography: currentTypography
@@ -1240,13 +1266,13 @@ private struct AgentChatTimelineView: View {
 }
 
 private struct AgentMacLiveWorkingRow: View {
-    let stream: PaneAgentStream
+    let activeToolLabel: String?
     let paneState: AgentPaneLiveState
     let chrome: ChromePalette
     let typography: AgentChatTypography
 
     private var headline: String {
-        if let active = stream.activeToolLabel, !active.isEmpty {
+        if let active = activeToolLabel, !active.isEmpty {
             return active
         }
         return paneState.statusDetail ?? "Working…"
@@ -1405,6 +1431,7 @@ private struct AgentChatBottomStackView: View {
     let store: AgentStreamStore
     let themeState: AgentChatThemeState
     let paneState: AgentPaneLiveState
+    let permissionState: AgentPanePermissionState
     let draftState: ComposerDraftState
     let composerFocusToken: Int
     let horizontalPad: CGFloat
@@ -1415,42 +1442,10 @@ private struct AgentChatBottomStackView: View {
     let onRegisterComposerTextView: @MainActor (NSTextView?) -> Void
     let onQuickLookPath: @MainActor (String) -> Void
 
-    @State private var permissionState: AgentPanePermissionState
     @State private var permissionDockState = InlinePermissionDock.DockState()
     @State private var tailLines: String? = nil
     @State private var loadingTail = false
     @State private var submittingOptionKey: String? = nil
-
-    init(
-        pane: PaneKey,
-        store: AgentStreamStore,
-        themeState: AgentChatThemeState,
-        paneState: AgentPaneLiveState,
-        draftState: ComposerDraftState,
-        composerFocusToken: Int,
-        horizontalPad: CGFloat,
-        onSwitchToTerminal: @escaping @MainActor () -> Void,
-        onFocusPane: @escaping @MainActor () -> Void,
-        onRequestComposerFocus: @escaping @MainActor () -> Void,
-        onScrollToBottom: @escaping @MainActor () -> Void,
-        onRegisterComposerTextView: @escaping @MainActor (NSTextView?) -> Void,
-        onQuickLookPath: @escaping @MainActor (String) -> Void
-    ) {
-        self.pane = pane
-        self.store = store
-        self.themeState = themeState
-        self.paneState = paneState
-        self.draftState = draftState
-        self.composerFocusToken = composerFocusToken
-        self.horizontalPad = horizontalPad
-        self.onSwitchToTerminal = onSwitchToTerminal
-        self.onFocusPane = onFocusPane
-        self.onRequestComposerFocus = onRequestComposerFocus
-        self.onScrollToBottom = onScrollToBottom
-        self.onRegisterComposerTextView = onRegisterComposerTextView
-        self.onQuickLookPath = onQuickLookPath
-        _permissionState = State(initialValue: AgentPanePermissionState(pane: pane))
-    }
 
     private var chrome: ChromePalette {
         _ = themeState.revision
@@ -2730,7 +2725,7 @@ final class AgentCodeBlockAttributedCache: @unchecked Sendable {
 
     struct Key: Hashable, Sendable {
         let language: SyntaxHighlighter.Language
-        let text: String
+        let utf8Bytes: Data
         let palette: PaletteSignature
     }
 
@@ -2758,11 +2753,11 @@ final class AgentCodeBlockAttributedCache: @unchecked Sendable {
         }
         let key = Key(
             language: language,
-            text: text,
+            utf8Bytes: Data(text.utf8),
             palette: PaletteSignature(chrome: chromeColors)
         )
         return cache.value(forKey: key) {
-            let tokens = SyntaxHighlightCache.shared.tokens(for: text, language: language)
+            let tokens = SyntaxHighlighter.tokenize(text, language: language)
             let palette = SyntaxHighlighter.Palette(chrome: chromeColors, background: chromeColors.surface)
             return SyntaxHighlighter.attributedString(tokens: tokens, palette: palette)
         }
@@ -2812,7 +2807,7 @@ private struct AgentMacCodeBlockCard: View {
     private var highlightKey: AgentCodeBlockAttributedCache.Key {
         AgentCodeBlockAttributedCache.Key(
             language: detectedLanguage,
-            text: bodyText,
+            utf8Bytes: Data(bodyText.utf8),
             palette: AgentCodeBlockAttributedCache.PaletteSignature(chrome: chromeColors)
         )
     }
@@ -3369,18 +3364,10 @@ private struct AgentMacMediaCard: View {
                         scope: scope,
                         fetcher: store.mediaFetcher(for: pane)
                     ) {
-                        let rawData = loaded.data
-                        let decoded = await Task.detached(priority: .userInitiated) {
-                            AgentMacMediaLightboxView.decodeFullCGImage(from: rawData)
-                        }.value
-                        if let decoded {
-                            let img = NSImage(
-                                cgImage: decoded,
-                                size: NSSize(width: decoded.width, height: decoded.height)
-                            )
-                            NSPasteboard.general.clearContents()
-                            NSPasteboard.general.writeObjects([img])
-                        }
+                        AgentMacMediaLightboxView.writeOriginalImageToPasteboard(
+                            data: loaded.data,
+                            mimeType: loaded.mimeType
+                        )
                     }
                 }
             }
@@ -3443,10 +3430,11 @@ struct AgentMacMediaLightboxView: View {
     @State private var dragStart: CGSize = .zero
     @State private var errorMsg: String? = nil
 
-    /// Decodes full-resolution raster image bytes off the main thread via `CGImageSource` with
-    /// immediate decompression (`kCGImageSourceShouldCacheImmediately`) and EXIF orientation applied.
+    /// Decodes raster image bytes with a strict pixel dimension bound, immediate decompression
+    /// (`kCGImageSourceShouldCacheImmediately`), and EXIF orientation applied. Returns `nil` when
+    /// ImageIO cannot supply dimensions or produce a bounded transformed decode.
     nonisolated static func decodeFullCGImage(from data: Data, maxDimension: Int = 8192) -> CGImage? {
-        guard !data.isEmpty else { return nil }
+        guard !data.isEmpty, maxDimension > 0 else { return nil }
         let sourceOptions: [CFString: Any] = [
             kCGImageSourceShouldCache: false,
         ]
@@ -3459,23 +3447,61 @@ struct AgentMacMediaLightboxView: View {
         let width = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
         let height = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
         let largestEdge = max(width, height)
-        if largestEdge > 0 {
-            let clamped = max(1, min(largestEdge, maxDimension))
-            let thumbOptions: [CFString: Any] = [
-                kCGImageSourceCreateThumbnailFromImageAlways: true,
-                kCGImageSourceCreateThumbnailWithTransform: true,
-                kCGImageSourceShouldCacheImmediately: true,
-                kCGImageSourceThumbnailMaxPixelSize: clamped,
-            ]
-            if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
-                return cg
-            }
-        }
+        guard largestEdge > 0 else { return nil }
 
-        let fallbackOptions: [CFString: Any] = [
+        let clamped = max(1, min(largestEdge, maxDimension))
+        let thumbOptions: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
             kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceThumbnailMaxPixelSize: clamped,
         ]
-        return CGImageSourceCreateImageAtIndex(source, 0, fallbackOptions as CFDictionary)
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary)
+    }
+
+    /// Production async lightbox decode path: always dispatches `decoder` off the main actor.
+    static func decodeImageOffMainThread(
+        _ data: Data,
+        maxDimension: Int = 8192,
+        decoder: @escaping @Sendable (Data, Int) -> CGImage? = { decodeFullCGImage(from: $0, maxDimension: $1) }
+    ) async -> CGImage? {
+        await Task.detached(priority: .userInitiated) {
+            decoder(data, maxDimension)
+        }.value
+    }
+
+    /// Maps a validated raster MIME type to its `NSPasteboard.PasteboardType`.
+    nonisolated static func pasteboardType(forMimeType mimeType: String) -> NSPasteboard.PasteboardType? {
+        switch mimeType.lowercased() {
+        case "image/png":
+            return .png
+        case "image/jpeg", "image/jpg":
+            return NSPasteboard.PasteboardType(UTType.jpeg.identifier)
+        case "image/webp":
+            return NSPasteboard.PasteboardType(UTType.webP.identifier)
+        case "image/gif":
+            return NSPasteboard.PasteboardType(UTType.gif.identifier)
+        case "image/heic":
+            return NSPasteboard.PasteboardType(UTType.heic.identifier)
+        default:
+            return nil
+        }
+    }
+
+    /// Copies the validated original encoded image bytes without downsampling through the preview bitmap.
+    @discardableResult
+    @MainActor
+    static func writeOriginalImageToPasteboard(
+        data: Data,
+        mimeType: String,
+        pasteboard: NSPasteboard = .general
+    ) -> Bool {
+        guard !data.isEmpty, let pbType = pasteboardType(forMimeType: mimeType) else {
+            return false
+        }
+        pasteboard.clearContents()
+        pasteboard.declareTypes([pbType], owner: nil)
+        return pasteboard.setData(data, forType: pbType)
     }
 
     init(
@@ -3616,10 +3642,7 @@ struct AgentMacMediaLightboxView: View {
                     do {
                         let loaded = try await AgentMediaLoader.shared.loadOriginalData(scope: scope, fetcher: fetcher)
                         guard !Task.isCancelled else { return }
-                        let rawData = loaded.data
-                        let decodedCG = await Task.detached(priority: .userInitiated) {
-                            Self.decodeFullCGImage(from: rawData)
-                        }.value
+                        let decodedCG = await Self.decodeImageOffMainThread(loaded.data)
                         guard !Task.isCancelled else { return }
                         loadedData = loaded
                         if let decodedCG {
@@ -3648,9 +3671,8 @@ struct AgentMacMediaLightboxView: View {
     }
 
     private func copyCurrentImage() {
-        guard let fullImage else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.writeObjects([fullImage])
+        guard let loadedData else { return }
+        Self.writeOriginalImageToPasteboard(data: loadedData.data, mimeType: loadedData.mimeType)
     }
 
     private func saveCurrentImage(media: AgentMediaRef) {
@@ -4070,6 +4092,7 @@ private struct AgentMacComposerView: View {
                 }
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Preview \(att.filename)")
             .help(att.filename)
 
             Button {
@@ -4078,8 +4101,10 @@ private struct AgentMacComposerView: View {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 13))
                     .foregroundStyle(.white, Color.black.opacity(0.65))
+                    .accessibilityHidden(true)
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Remove \(att.filename)")
             .offset(x: 4, y: -4)
         }
         .padding(.top, 4)

@@ -40,6 +40,13 @@ struct InlinePermissionDock: View {
 
     @FocusState private var denyReasonFocused: Bool
 
+    nonisolated static let collapseButtonAccessibilityLabel = "Collapse permission dock"
+    nonisolated static let dismissErrorButtonAccessibilityLabel = "Dismiss error"
+
+    nonisolated static func expandButtonAccessibilityLabel(agentName: String) -> String {
+        "Expand permission prompt for \(agentName)"
+    }
+
     /// Posts a high-priority VoiceOver announcement; overridable in unit tests.
     @MainActor
     static var announcementPoster: @MainActor (String) -> Void = { message in
@@ -121,6 +128,16 @@ struct InlinePermissionDock: View {
         return title.isEmpty ? "Agent" : title
     }
 
+    private struct PromptAnnouncementKey: Equatable {
+        let identity: PromptIdentity
+        let verbatimRequest: String?
+    }
+
+    private var promptAnnouncementKey: PromptAnnouncementKey? {
+        guard let prompt else { return nil }
+        return PromptAnnouncementKey(identity: prompt.identity, verbatimRequest: prompt.trimmedVerbatimRequest)
+    }
+
     private var activeErrorMessage: String? {
         let candidate = dockState.validationError ?? errorMessage
         guard let candidate, !candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
@@ -158,6 +175,8 @@ struct InlinePermissionDock: View {
                 denyReasonFocused = false
                 onFocusRequested?(false)
             }
+        }
+        .onChange(of: promptAnnouncementKey) { _, next in
             if next != nil, let prompt {
                 Self.announcementPoster(Self.permissionAnnouncement(for: prompt, agentName: agentName))
             }
@@ -195,7 +214,7 @@ struct InlinePermissionDock: View {
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityLabel("Expand permission prompt for \(name)")
+            .accessibilityLabel(Self.expandButtonAccessibilityLabel(agentName: name))
             .help("Expand permission prompt")
 
             Divider()
@@ -303,7 +322,7 @@ struct InlinePermissionDock: View {
                         .accessibilityHidden(true)
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Collapse permission dock")
+                .accessibilityLabel(Self.collapseButtonAccessibilityLabel)
                 .help("Collapse permission dock")
             }
 
@@ -329,7 +348,7 @@ struct InlinePermissionDock: View {
                             .accessibilityHidden(true)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Dismiss error")
+                    .accessibilityLabel(Self.dismissErrorButtonAccessibilityLabel)
                     .help("Dismiss error")
                 }
                 .padding(.horizontal, 8)
@@ -562,7 +581,7 @@ struct InlinePermissionDock: View {
                             .accessibilityHidden(true)
                     }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("Dismiss error")
+                    .accessibilityLabel(Self.dismissErrorButtonAccessibilityLabel)
                     .help("Dismiss error")
                 }
                 .padding(.horizontal, 9)

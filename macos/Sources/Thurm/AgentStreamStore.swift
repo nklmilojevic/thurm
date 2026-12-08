@@ -264,7 +264,11 @@ final class AgentTurnSummaryCache {
                     prev.count == curr.count && prev.baseAddress == curr.baseAddress
                 }
             }
-            if sameStorage || lastDisplayItems == displayItems {
+            if sameStorage {
+                return cachedSummaries
+            }
+            if lastDisplayItems == displayItems {
+                lastDisplayItems = displayItems
                 return cachedSummaries
             }
         }
@@ -320,10 +324,10 @@ final class AgentAssistantMarkdownCache: @unchecked Sendable {
     static let shared = AgentAssistantMarkdownCache(maxEntries: 512)
     static let maxCachedTextBytes = 64 * 1024
 
-    private let cache: BoundedValueCache<String, AgentParsedAssistantTurn>
+    private let cache: BoundedValueCache<Data, AgentParsedAssistantTurn>
 
     init(maxEntries: Int = 512) {
-        self.cache = BoundedValueCache<String, AgentParsedAssistantTurn>(maxEntries: maxEntries)
+        self.cache = BoundedValueCache<Data, AgentParsedAssistantTurn>(maxEntries: maxEntries)
     }
 
     var entryCount: Int { cache.entryCount }
@@ -373,7 +377,7 @@ final class AgentAssistantMarkdownCache: @unchecked Sendable {
         guard text.utf8.count <= Self.maxCachedTextBytes else {
             return Self.parseUncached(text)
         }
-        return cache.value(forKey: text) {
+        return cache.value(forKey: Data(text.utf8)) {
             Self.parseUncached(text)
         }
     }
