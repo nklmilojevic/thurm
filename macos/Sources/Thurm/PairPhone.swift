@@ -1265,6 +1265,7 @@ struct PairPhoneQRCache {
         key: PairPhoneQRKey?,
         render: @escaping @Sendable (PairPhoneQRKey) -> CGImage?
     ) async -> RefreshOutcome {
+        guard !Task.isCancelled else { return .unchanged }
         guard let key else {
             return current.key == nil && current.image == nil ? .unchanged : .cleared
         }
@@ -1589,6 +1590,7 @@ struct PairPhoneSheet: View {
                 key: currentQRKey,
                 render: loader.renderQR
             )
+            guard !Task.isCancelled else { return }
             qrCache.apply(outcome)
         }
         .onAppear {

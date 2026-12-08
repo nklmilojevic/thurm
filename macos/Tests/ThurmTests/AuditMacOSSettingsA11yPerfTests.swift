@@ -262,28 +262,32 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
         defer { window.orderOut(nil) }
         flushHostedLayout(host)
 
-        // Appearance renders the sidebar search field AND Window Opacity's numeric TextField ("0.9").
+        // Appearance renders the sidebar search field AND Window Opacity's numeric TextField ("0.9")
+        // with their accessible names wired through SettingsAccessibility.
         let appearanceFields = allSubviews(of: host).compactMap { $0 as? NSTextField }
-        let placeholderOf: (NSTextField) -> String? = { $0.placeholderString ?? $0.placeholderAttributedString?.string }
         XCTAssertTrue(
-            appearanceFields.contains { placeholderOf($0) == "Search Settings" },
-            "Hosted SettingsView must render the Search Settings text field"
+            appearanceFields.contains { $0.accessibilityPlaceholderValue() == "Search Settings" },
+            "Hosted SettingsView must expose Search Settings on the hosted search field"
         )
         XCTAssertTrue(
-            appearanceFields.contains { $0.stringValue == "0.9" },
-            "Appearance detail pane must render Window Opacity numeric control"
+            appearanceFields.contains {
+                $0.stringValue == "0.9" && $0.accessibilityPlaceholderValue() == "Window Opacity value"
+            },
+            "Appearance detail pane must expose 'Window Opacity value' on the hosted numeric control"
         )
 
-        // Terminal renders Scrollback Lines numeric field ("10000") and Trusted URL Schemes input ("e.g. vscode").
+        // Terminal renders Scrollback Lines numeric field ("10000") with its accessible name and Trusted URL Schemes input.
         store.selectedSection = "terminal"
         flushHostedLayout(host)
         let terminalFields = allSubviews(of: host).compactMap { $0 as? NSTextField }
         XCTAssertTrue(
-            terminalFields.contains { $0.stringValue == "10000" },
-            "Terminal detail pane must render Scrollback Lines numeric control"
+            terminalFields.contains {
+                $0.stringValue == "10000" && $0.accessibilityPlaceholderValue() == "Scrollback Lines value"
+            },
+            "Terminal detail pane must expose 'Scrollback Lines value' on the hosted numeric control"
         )
         XCTAssertTrue(
-            terminalFields.contains { placeholderOf($0) == "e.g. vscode" },
+            terminalFields.contains { $0.accessibilityPlaceholderValue() == "e.g. vscode" },
             "Terminal detail pane must render Trusted URL Schemes input"
         )
 
@@ -293,15 +297,17 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
         let aiSecureFields = allSubviews(of: host).compactMap { $0 as? NSSecureTextField }
         XCTAssertFalse(aiSecureFields.isEmpty, "AI detail pane must render API Key SecureField")
 
-        // Search mode filters down to the matching Appearance control and hides AI's SecureField.
+        // Search mode filters down to the matching Appearance control with its accessible name and hides AI's SecureField.
         store.query = "Window Opacity"
         flushHostedLayout(host)
         let searchSecureFields = allSubviews(of: host).compactMap { $0 as? NSSecureTextField }
         XCTAssertTrue(searchSecureFields.isEmpty, "Search for Window Opacity must not show AI SecureField")
         let searchFields = allSubviews(of: host).compactMap { $0 as? NSTextField }
         XCTAssertTrue(
-            searchFields.contains { $0.stringValue == "0.9" },
-            "Search results must render the matched Window Opacity control"
+            searchFields.contains {
+                $0.stringValue == "0.9" && $0.accessibilityPlaceholderValue() == "Window Opacity value"
+            },
+            "Search results must expose 'Window Opacity value' on the matched numeric control"
         )
     }
 
@@ -489,6 +495,51 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
         cache.apply(clearOutcome)
         XCTAssertNil(cache.key)
         XCTAssertNil(cache.image)
+    }
+
+    func testPairPhoneQRCacheRefreshStepReturnsUnchangedWhenCancelled() async {
+        var cache = PairPhoneQRCache()
+        let keyA = PairPhoneQRKey(payload: "thurm://pair?d=a", remoteCount: 0)
+        let seeded = await PairPhoneQRCache.refreshStep(current: cache, key: keyA) { key in
+            PhonePairing.qrCGImage(key.payload, remotes: key.remoteCount)
+        }
+        cache.apply(seeded)
+        let seededImage = cache.image
+        XCTAssertNotNil(seededImage)
+
+        // A cancelled refresh for a nil key must NOT clear the active cache entry.
+        let snapshotCache = cache
+        let cancelledClearTask = Task { @MainActor in
+            await PairPhoneQRCache.refreshStep(current: snapshotCache, key: nil) { _ in nil }
+        }
+        cancelledClearTask.cancel()
+        let clearOutcome = await cancelledClearTask.value
+        if case .unchanged = clearOutcome {
+            // expected
+        } else {
+            XCTFail("Cancelled nil-key refresh must return .unchanged")
+        }
+
+        // A cancelled refresh for a superseded key must return .unchanged without overwriting cache.
+        let keyB = PairPhoneQRKey(payload: "thurm://pair?d=b", remoteCount: 0)
+        let renderCalls = LockedFlagCounter()
+        let cancelledRenderTask = Task { @MainActor in
+            await PairPhoneQRCache.refreshStep(current: snapshotCache, key: keyB) { key in
+                renderCalls.record(isMainThread: Thread.isMainThread)
+                return PhonePairing.qrCGImage(key.payload, remotes: key.remoteCount)
+            }
+        }
+        cancelledRenderTask.cancel()
+        let renderOutcome = await cancelledRenderTask.value
+        if case .unchanged = renderOutcome {
+            // expected
+        } else {
+            XCTFail("Cancelled render refresh must return .unchanged")
+        }
+        cache.apply(renderOutcome)
+        XCTAssertEqual(cache.key, keyA)
+        XCTAssertTrue(cache.image === seededImage)
+        XCTAssertEqual(renderCalls.count, 0)
     }
 
     func testPairPhoneQRCGImageEncodesExactPairingPayload() throws {
