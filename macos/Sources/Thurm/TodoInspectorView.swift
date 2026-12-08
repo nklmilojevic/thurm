@@ -9,9 +9,17 @@ final class TodoInspectorState {
     /// Currently focused pane in this window (used when `pinnedList == nil`).
     var focusedPane: PaneKey
     /// Explicit list selection (e.g. a shared named list); `nil` auto-follows `focusedPane`.
-    var pinnedList: (host: HostId, key: TodoListKey)?
+    var pinnedList: (host: HostId, key: TodoListKey)? {
+        didSet {
+            let changed = oldValue?.host != pinnedList?.host || oldValue?.key != pinnedList?.key
+            if changed {
+                onPinnedListChange?(pinnedList)
+            }
+        }
+    }
     var searchText: String = ""
     var isSearchVisible: Bool = false
+    @ObservationIgnored var onPinnedListChange: (((host: HostId, key: TodoListKey)?) -> Void)?
 
     init(focusedPane: PaneKey) {
         self.focusedPane = focusedPane

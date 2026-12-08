@@ -39,6 +39,7 @@ final class TabSplitViewController: NSSplitViewController {
 
     let sidebar = TabSidebarViewController()
     let inspector: InspectorController?
+    var onInspectorCollapsedChanged: ((Bool) -> Void)?
     private let inspectorItem: NSSplitViewItem?
     private let host = NSViewController()
     private let contentHost: TabContentHostView
@@ -98,6 +99,7 @@ final class TabSplitViewController: NSSplitViewController {
                 MainActor.assumeIsolated {
                     guard let self, !self.togglingInspector, let item = self.inspectorItem else { return }
                     self.inspector?.setVisible(!item.isCollapsed)
+                    self.onInspectorCollapsedChanged?(item.isCollapsed)
                 }
             }
         }
@@ -210,7 +212,8 @@ final class TabSplitViewController: NSSplitViewController {
     func setInspectorOpen(_ open: Bool, animated: Bool = true) {
         guard let inspectorItem else { return }
         let collapse = !open
-        if inspectorItem.isCollapsed == collapse && pendingInspectorToggle == nil {
+        let hadPending = pendingInspectorToggle != nil
+        if inspectorItem.isCollapsed == collapse && !hadPending {
             inspector?.setVisible(open)
             return
         }
@@ -227,6 +230,9 @@ final class TabSplitViewController: NSSplitViewController {
 
         let duration = animated ? Motion.duration(Motion.standard) : 0
         if duration == 0 {
+            if hadPending {
+                inspectorItem.isCollapsed = !collapse
+            }
             inspectorItem.isCollapsed = collapse
             completeInspectorToggle(generation: generation, stalled: false)
             return

@@ -315,6 +315,9 @@ extension SessionManager {
             for ws in workspaces {
                 ws.retainHiddenPanes { !moved.contains($0) }
             }
+            for pane in moved {
+                hiddenTabInspectorByPane.removeValue(forKey: pane)
+            }
             let ws = makeWorkspace(name: tab.title, host: daemon)
             ws.hiddenTabs = [tab]
             openWorkspaceInNewWindow(ws)
@@ -616,15 +619,30 @@ extension SessionManager {
             let pane = key("pane")
             let list = TodoListKey.decode(d["list"])
             let open = jsonBool(d["open"])
-            let targetController: TerminalWindowController? =
-                pane.flatMap { tab(for: $0)?.windowController }
-                ?? currentRegularController
-                ?? controllers.first(where: { !$0.isQuick })
-            guard let controller = targetController else { return }
-            if let pane {
-                controller.todoInspector.updateFocus(pane)
+            let hostForList = list != nil ? daemon : nil
+            guard let pane else {
+                guard let controller = currentRegularController ?? controllers.first(where: { !$0.isQuick }) else { return }
+                controller.setTodoInspector(open: open, list: list, host: hostForList)
+                return
             }
-            controller.setTodoInspector(open: open, list: list, host: list != nil ? daemon : nil)
+            if let targetTab = tab(for: pane) {
+                if let controller = targetTab.windowController {
+                    controller.setTodoInspector(open: open, list: list, host: hostForList, for: targetTab)
+                } else {
+                    targetTab.applyTodoInspectorCommand(open: open, list: list, host: hostForList)
+                }
+                return
+            }
+            if let cachedTab = workspaces.compactMap(\.cachedTabs).joined().first(where: { $0.content.views[pane] != nil }) {
+                cachedTab.applyTodoInspectorCommand(open: open, list: list, host: hostForList)
+                return
+            }
+            if let (ws, idx) = hiddenTabLocation(for: pane), ws.hiddenTabs.indices.contains(idx) {
+                let hiddenPanes = ws.hiddenTabs[idx].panes
+                var state = hiddenPanes.compactMap { self.hiddenTabInspectorByPane[$0] }.first ?? TabInspectorState()
+                state.applyTodoCommand(open: open, list: list, host: hostForList)
+                storePendingHiddenTabInspector(state, for: hiddenPanes)
+            }
         case "BrowserOpen", "BrowserNavigate", "BrowserClose":
             BrowserManager.shared.handleUiCommand(v.name, payload: d, sourceHost: daemon)
         case "MoveToNewTab":
@@ -688,6 +706,7 @@ extension SessionManager {
             if !background { focusPane(pane, activate: true) }
             return
         }
+        hiddenTabInspectorByPane.removeValue(forKey: pane)
         mutateHiddenTab(in: ws, at: index, cachedAction: { tab in
             _ = tab.content.remove(pane: pane)
         }, layoutAction: { tab in

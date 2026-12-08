@@ -722,6 +722,9 @@ extension SessionManager {
         let selectedWindow = hostWindow.tabGroup?.selectedWindow ?? hostWindow
         if let current = workspace(c.workspaceID) {
             let kept = old.flatMap(\.tabs).filter { !$0.content.isEmpty }
+            for tab in kept {
+                storePendingHiddenTabInspector(tab.inspector, for: tab.content.paneIds)
+            }
             let selController = selectedWindow.windowController as? TerminalWindowController
             let selTab = selController?.selectedTab
             current.hiddenTabs = kept.map { $0.tabLayout() }
@@ -1304,6 +1307,7 @@ extension SessionManager {
             _ = c.removeTab(tab, detach: false)
             ws.appendParkedTab(tab)
         } else {
+            storePendingHiddenTabInspector(tab.inspector, for: tab.content.paneIds)
             ws.hiddenTabs.append(tab.tabLayout())
             c.closingWithoutConfirmation = true
             c.window?.close()

@@ -39,6 +39,13 @@ import {
 import { DEFAULT_UNSUBSCRIBE_GRACE_MS, UnsubscribeGrace } from "./grace";
 import { Input, isMac } from "./input";
 import {
+  type InspectorTab,
+  TabInspectorStore,
+  resolveEffectiveTabPane,
+  resolveRestoredInspectorState,
+  resolveSupportedInspectorTab,
+} from "./inspector";
+import {
   type PanePlacement,
   type RawLayout,
   type Rect,
@@ -365,9 +372,10 @@ let gitDiffSupported = false;
 let gitDiffScopesSupported = false;
 let permissionsSupported = false;
 let todoDrawerOpen = false;
-let inspectorTab: "tasks" | "diff" | "permissions" | "plugin" = "tasks";
+let inspectorTab: InspectorTab = "tasks";
 let activePluginPanelKey: string | null = null;
 let todoPinnedList: TodoListKey | null = null;
+const tabInspector = new TabInspectorStore();
 let todoFilter = "";
 const todoStore = new TodoClientStore();
 const widgetStore = new WidgetClientStore();
@@ -1056,6 +1064,59 @@ function resolveActivePluginPanel(): PanelInfo | null {
   return panels[0];
 }
 
+function currentInspectorCapabilities() {
+  return {
+    todo: todoSupported,
+    diff: gitDiffSupported,
+    permissions: permissionsSupported,
+  };
+}
+
+function applyInspectorDrawerVisibility() {
+  const drawer = document.getElementById("todo-drawer");
+  if (drawer) {
+    drawer.hidden = !todoDrawerOpen;
+    drawer.classList.toggle("diff-mode", todoDrawerOpen && inspectorTab === "diff");
+  }
+}
+
+function persistActiveTabInspector() {
+  const tab = tabs[selected];
+  if (!tab) return;
+  tabInspector.set(tab, {
+    open: todoDrawerOpen,
+    tab: inspectorTab,
+    pluginPanelKey: activePluginPanelKey,
+    todoPinnedList,
+  });
+}
+
+function loadActiveTabInspector(tab: Tab | undefined, incomingPane: number | null): boolean {
+  const prevOpen = todoDrawerOpen;
+  const prevTab = inspectorTab;
+  const prevPluginKey = activePluginPanelKey;
+  const prevPinned = todoPinnedList;
+  const saved = tabInspector.get(tab);
+  const panels = widgetStore.panelsForPane(incomingPane);
+  const restored = resolveRestoredInspectorState(saved, currentInspectorCapabilities(), panels.map(panelSelectionKey));
+
+  todoDrawerOpen = restored.open;
+  inspectorTab = restored.tab;
+  activePluginPanelKey = restored.pluginPanelKey;
+  todoPinnedList = restored.todoPinnedList;
+
+  if (tab && (todoDrawerOpen !== saved.open || inspectorTab !== saved.tab || activePluginPanelKey !== saved.pluginPanelKey)) {
+    persistActiveTabInspector();
+  }
+  applyInspectorDrawerVisibility();
+  return (
+    prevOpen !== todoDrawerOpen ||
+    prevTab !== inspectorTab ||
+    prevPluginKey !== activePluginPanelKey ||
+    prevPinned !== todoPinnedList
+  );
+}
+
 function reconcileActivePluginPanel(resizeLayout = true) {
   const panels = widgetStore.panelsForPane(focusedPane);
   const wasOpen = todoDrawerOpen;
@@ -1077,6 +1138,7 @@ function reconcileActivePluginPanel(resizeLayout = true) {
     else if (gitDiffSupported) inspectorTab = "diff";
     else todoDrawerOpen = false;
   }
+  persistActiveTabInspector();
   if (resizeLayout && wasOpen !== todoDrawerOpen && compatible) {
     showTab();
   }
@@ -1260,6 +1322,7 @@ async function loadTodos() {
 function activeTodoListKey(): TodoListKey | null {
   if (todoPinnedList && !todoStore.get(todoPinnedList)) {
     todoPinnedList = null;
+    persistActiveTabInspector();
   }
   if (todoPinnedList) return todoPinnedList;
   if (focusedPane !== null) return { pane: focusedPane };
@@ -1389,11 +1452,8 @@ function renderPermissionsPanel() {
 }
 
 function syncInspectorChrome() {
+  applyInspectorDrawerVisibility();
   const drawer = document.getElementById("todo-drawer");
-  if (drawer) {
-    drawer.hidden = !todoDrawerOpen;
-    drawer.classList.toggle("diff-mode", todoDrawerOpen && inspectorTab === "diff");
-  }
   const tasksTab = document.getElementById("inspector-tab-tasks");
   if (tasksTab) {
     tasksTab.hidden = !todoSupported;
@@ -1457,30 +1517,14 @@ function syncInspectorChrome() {
   syncWidgetsToggle();
 }
 
-function setInspectorDrawer(open: boolean, tab?: "tasks" | "diff" | "permissions" | "plugin") {
-  if (tab) inspectorTab = tab;
+function setInspectorDrawer(open: boolean, tab?: InspectorTab) {
   const panels = widgetStore.panelsForPane(focusedPane);
-  if (inspectorTab === "tasks" && !todoSupported) {
-    if (gitDiffSupported) inspectorTab = "diff";
-    else if (permissionsSupported) inspectorTab = "permissions";
-    else if (panels.length > 0) inspectorTab = "plugin";
-  } else if (inspectorTab === "diff" && !gitDiffSupported) {
-    if (todoSupported) inspectorTab = "tasks";
-    else if (permissionsSupported) inspectorTab = "permissions";
-    else if (panels.length > 0) inspectorTab = "plugin";
-  } else if (inspectorTab === "permissions" && !permissionsSupported) {
-    if (todoSupported) inspectorTab = "tasks";
-    else if (gitDiffSupported) inspectorTab = "diff";
-    else if (panels.length > 0) inspectorTab = "plugin";
-  } else if (inspectorTab === "plugin" && panels.length === 0) {
-    if (todoSupported) inspectorTab = "tasks";
-    else if (gitDiffSupported) inspectorTab = "diff";
-    else if (permissionsSupported) inspectorTab = "permissions";
-  }
+  inspectorTab = resolveSupportedInspectorTab(tab ?? inspectorTab, currentInspectorCapabilities(), panels.length > 0);
   if (inspectorTab === "plugin") {
     resolveActivePluginPanel();
   }
   todoDrawerOpen = open && (todoSupported || gitDiffSupported || permissionsSupported || panels.length > 0);
+  persistActiveTabInspector();
   syncInspectorChrome();
   if (todoDrawerOpen) {
     if (inspectorTab === "tasks") {
@@ -1606,6 +1650,7 @@ function renderTodoDrawer() {
 
   if (todoPinnedList && !todoStore.get(todoPinnedList)) {
     todoPinnedList = null;
+    persistActiveTabInspector();
   }
   const key = activeTodoListKey();
   const list = key ? todoStore.get(key) : undefined;
@@ -1635,6 +1680,7 @@ function renderTodoDrawer() {
   select.onchange = () => {
     if (select.value === "__follow__") todoPinnedList = null;
     else if (select.value.startsWith("named:")) todoPinnedList = { named: select.value.slice(6) };
+    persistActiveTabInspector();
     syncTodoToggle();
     renderTodoDrawer();
   };
@@ -2737,6 +2783,7 @@ function applyLoadedLayout(parsed: RawLayout | null) {
   }
   const current = tabs[selected];
   tabs = next;
+  tabInspector.reconcile(tabs);
   const keep = current ? tabs.findIndex((t) => t.root && leaves(t.root).includes(current.focused)) : -1;
   selected = keep >= 0 ? keep : Math.min(selected, Math.max(tabs.length - 1, 0));
   renderTabs();
@@ -2980,10 +3027,12 @@ function makeChatEntry(pane: number): { host: HTMLElement; ctrl: ChatPaneControl
 function showTab() {
   if (!compatible || !conn.open) return;
   const tab = tabs[selected];
+  const zoomed = effectiveZoomedPane(tab, selected);
+  const incomingPane = resolveEffectiveTabPane(tab, zoomed);
+  const inspectorChanged = loadActiveTabInspector(tab, incomingPane);
   const rects = new Map<number, Rect>();
   const remote: Rect[] = [];
   const box = panesEl.getBoundingClientRect();
-  const zoomed = effectiveZoomedPane(tab, selected);
   if (tab && zoomed !== null) {
     rects.set(zoomed, { x: 0, y: 0, w: box.width, h: box.height });
   } else if (tab) {
@@ -3186,8 +3235,20 @@ function showTab() {
     syncPanePresence(pane);
     Object.assign(v.el.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
   }
-  const want = tab && rects.has(tab.focused) ? tab.focused : [...rects.keys()][0];
-  if (want !== undefined && want !== focusedPane) focusPane(want);
+  const want = incomingPane !== null && rects.has(incomingPane) ? incomingPane : [...rects.keys()][0];
+  if (want !== undefined && want !== focusedPane) {
+    focusPane(want);
+  } else if (want !== undefined) {
+    syncInspectorChrome();
+    if (inspectorChanged && todoDrawerOpen) {
+      if (inspectorTab === "tasks") renderTodoDrawer();
+      else if (inspectorTab === "diff") {
+        renderDiffPanel();
+        scheduleDiffRefresh(0);
+      } else if (inspectorTab === "permissions") renderPermissionsPanel();
+      else renderPluginInspectorPanel();
+    }
+  }
   if (want === undefined) {
     focusedPane = null;
     syncCopyModeUi(null);
@@ -4025,6 +4086,9 @@ async function main() {
       widgetRefreshInFlight = false;
       widgetRefreshPending = false;
       activePluginPanelKey = null;
+      todoPinnedList = null;
+      inspectorTab = "tasks";
+      tabInspector.clear();
       widgetBusyButtons.clear();
       widgetPanelErrors.clear();
       todoDrawerOpen = false;
