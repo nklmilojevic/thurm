@@ -112,6 +112,8 @@ thickness = 2.0
 shader = "none"
 # Optional path to a custom Shadertoy-compatible GLSL fragment shader (.glsl).
 shader_custom_path = ""
+# Minimum same-line horizontal cursor jump (in cells) that triggers the trail shader (0 = animate every move).
+shader_min_distance = 2
 
 [colors]
 # Use a theme name or a path to a theme file. `thurm theme` lists names.

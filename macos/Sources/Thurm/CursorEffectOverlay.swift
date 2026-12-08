@@ -302,6 +302,7 @@ final class CursorEffectRouter {
     private let pipelineCache: CursorShaderPipelineCache?
     private var resolvedSource: CursorShaderSource = .none
     private var cachedPipeline: MTLRenderPipelineState?
+    private var minHorizontalDistance: Int = CursorEffectTimeline.defaultMinHorizontalDistance
     private var configRequestGeneration: UInt64 = 0
     private nonisolated(unsafe) var reduceMotionObserver: NSObjectProtocol?
     weak var overlayView: CursorEffectOverlayView?
@@ -343,6 +344,7 @@ final class CursorEffectRouter {
     func applyConfig(_ config: AppConfig) {
         configRequestGeneration &+= 1
         let requestGen = configRequestGeneration
+        minHorizontalDistance = max(0, config.cursorShaderMinDistance)
         let next = CursorShaderSource.resolve(preset: config.cursorShader,
                                               customPath: config.cursorShaderCustomPath)
         resolvedSource = next
@@ -419,7 +421,8 @@ final class CursorEffectRouter {
                       localRect: CGRect,
                       color: SIMD4<Float>,
                       now: CFTimeInterval = CACurrentMediaTime(),
-                      startOverlayAnimation: Bool = true) {
+                      startOverlayAnimation: Bool = true,
+                      gridPosition: CursorGridPosition) {
         guard !isReduceMotion, cachedPipeline != nil, let overlay = overlayView else {
             return
         }
@@ -444,7 +447,9 @@ final class CursorEffectRouter {
                                             rect: pixelRect,
                                             color: color,
                                             now: now,
-                                            duration: duration)
+                                            duration: duration,
+                                            gridPosition: gridPosition,
+                                            minHorizontalDistance: minHorizontalDistance)
         if started && startOverlayAnimation {
             overlay.startAnimating()
         }

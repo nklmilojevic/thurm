@@ -444,6 +444,9 @@ pub enum CursorShader {
     Frozen,
 }
 
+pub const DEFAULT_CURSOR_SHADER_MIN_DISTANCE: u32 = 2;
+pub const MAX_CURSOR_SHADER_MIN_DISTANCE: u32 = 1000;
+
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 #[serde(default)]
 pub struct CursorConfig {
@@ -457,6 +460,9 @@ pub struct CursorConfig {
     /// Optional path to a custom Shadertoy-compatible GLSL fragment shader (overrides `shader`
     /// when non-empty and valid; falls back to `"none"` on read or compile errors).
     pub shader_custom_path: String,
+    /// Minimum same-line horizontal cursor movement (in cells) required to trigger the cursor
+    /// trail shader (`0` animates every move; vertical and cross-pane moves always animate).
+    pub shader_min_distance: u32,
 }
 
 impl Default for CursorConfig {
@@ -467,6 +473,7 @@ impl Default for CursorConfig {
             thickness: 2.0,
             shader: CursorShader::None,
             shader_custom_path: String::new(),
+            shader_min_distance: DEFAULT_CURSOR_SHADER_MIN_DISTANCE,
         }
     }
 }

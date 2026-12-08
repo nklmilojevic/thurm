@@ -304,6 +304,11 @@ impl Config {
             ("window.blur", u64::from(w.blur), 100),
             ("window.columns", u64::from(w.columns), 1000),
             ("window.rows", u64::from(w.rows), 1000),
+            (
+                "cursor.shader_min_distance",
+                u64::from(self.cursor.shader_min_distance),
+                u64::from(crate::schema::MAX_CURSOR_SHADER_MIN_DISTANCE),
+            ),
             ("terminal.scrollback", t.scrollback as u64, 10_000_000),
             (
                 "terminal.image_memory_mib",

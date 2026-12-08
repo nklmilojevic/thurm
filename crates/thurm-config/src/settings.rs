@@ -302,6 +302,14 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         "Custom cursor shader path",
         Kind::Text,
     ),
+    (
+        "cursor.shader_min_distance",
+        "Minimum horizontal jump (cells)",
+        Kind::Int(Some((
+            0.0,
+            crate::schema::MAX_CURSOR_SHADER_MIN_DISTANCE as f64,
+        ))),
+    ),
     ("colors.theme", "Theme", Kind::Theme),
     ("colors.foreground", "Text color", Kind::Color),
     ("colors.background", "Background color", Kind::Color),

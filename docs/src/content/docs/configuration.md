@@ -68,7 +68,7 @@ settings override theme colors.
 | `ssh_agent`, `ssh_agent_socket` | Top-level SSH agent selection (`system`, `1password`, `secretive`, `bitwarden`, `yubikey_agent`, `gpg_agent`, `custom`) |
 | `font` | Family, size, ligatures, spacing, fallback fonts, and symbols |
 | `window` | Padding, opacity, blur, initial size, tabs, sidebar, menu bar icon, and pane appearance |
-| `cursor` | Shape, blink, thickness, and animated cursor trail shaders (`shader`, `shader_custom_path`) |
+| `cursor` | Shape, blink, thickness, and animated cursor trail shaders (`shader`, `shader_custom_path`, `shader_min_distance`) |
 | `colors` | Theme, linear blending, icon tinting, and individual colors |
 | `terminal` | Shell, scrollback, protocols, selection, command block display options, URL scheme trust policy, and shell integration |
 | `terminal.env` | Environment variables for shell processes |
