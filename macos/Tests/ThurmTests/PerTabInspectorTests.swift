@@ -311,6 +311,48 @@ final class PerTabInspectorTests: XCTestCase {
         XCTAssertTrue(wc.isTodoInspectorOpen)
         XCTAssertEqual(wc.tabSplit?.isInspectorOpen, true)
         XCTAssertEqual(wc.inspectorController.todoState.pinnedList?.key, .named("bg"))
+
+        // Moving one pane out of a hidden two-pane tab with an open pinned inspector keeps
+        // the pending inspector state on the original tab and leaves the new tab closed.
+        let hiddenP1 = PaneKey.local(9755)
+        let hiddenP2 = PaneKey.local(9756)
+        let splitHiddenLayout = TabLayout(
+            title: nil,
+            root: .split(dir: .right, ratio: 0.5, first: .pane(hiddenP1), second: .pane(hiddenP2)),
+            focused: hiddenP1.id,
+            zoomed: nil
+        )
+        let splitHiddenWS = Workspace(
+            id: 97_502,
+            name: "HiddenSplit",
+            hiddenTabs: [splitHiddenLayout],
+            hiddenSelectedTab: 0,
+            host: localHost
+        )
+        sm.workspaces.append(splitHiddenWS)
+
+        sm.coreDidReceiveEvent(
+            "Ui",
+            payload: ["TodoInspector": ["pane": hiddenP1.id, "list": ["named": "split-hidden"], "open": true]],
+            host: localHost
+        )
+        sm.coreDidReceiveEvent(
+            "Ui",
+            payload: ["MoveToNewTab": ["pane": hiddenP2.id, "background": true]],
+            host: localHost
+        )
+        XCTAssertEqual(splitHiddenWS.hiddenTabs.count, 2)
+        let remainingTab = TabItem(layout: splitHiddenWS.hiddenTabs[0])
+        let movedTab = TabItem(layout: splitHiddenWS.hiddenTabs[1])
+        defer {
+            remainingTab.content.detachAll()
+            movedTab.content.detachAll()
+        }
+        XCTAssertTrue(remainingTab.inspector.isOpen)
+        XCTAssertEqual(remainingTab.inspector.mode, .tasks)
+        XCTAssertEqual(remainingTab.inspector.pinnedList, PinnedTodoList(host: localHost, key: .named("split-hidden")))
+        XCTAssertFalse(movedTab.inspector.isOpen)
+        XCTAssertNil(movedTab.inspector.pinnedList)
     }
 
     func testTabStyleRoundTripPreservesSelectedTabInspectorStateAndUnsentDiffReview() throws {
@@ -331,6 +373,7 @@ final class PerTabInspectorTests: XCTestCase {
         XCTAssertEqual(wc.tabSplit?.isInspectorOpen, true)
 
         let reviewFile = GitDiffFile(path: "Sources/A.swift", status: .modified)
+        wc.inspectorController.diffState.scope = .staged
         wc.inspectorController.diffState.reviewCoordinator.beginFileReview(
             file: reviewFile,
             diffState: wc.inspectorController.diffState
@@ -343,6 +386,7 @@ final class PerTabInspectorTests: XCTestCase {
         XCTAssertTrue(wc.isInspectorOpen)
         XCTAssertEqual(wc.inspectorMode, .diff)
         XCTAssertTrue(wc.inspectorController.state.isVisible)
+        XCTAssertEqual(wc.inspectorController.diffState.scope, .staged)
         XCTAssertEqual(wc.inspectorController.diffState.reviewCoordinator.activeTarget, .file(path: "Sources/A.swift"))
         XCTAssertEqual(wc.inspectorController.diffState.reviewCoordinator.commentDraft, "Keep this unsent review")
 
@@ -352,15 +396,17 @@ final class PerTabInspectorTests: XCTestCase {
         XCTAssertTrue(wc.isInspectorOpen)
         XCTAssertEqual(wc.tabSplit?.isInspectorOpen, true)
         XCTAssertTrue(wc.inspectorController.state.isVisible)
+        XCTAssertEqual(wc.inspectorController.diffState.scope, .staged)
         XCTAssertEqual(wc.inspectorController.diffState.reviewCoordinator.activeTarget, .file(path: "Sources/A.swift"))
         XCTAssertEqual(wc.inspectorController.diffState.reviewCoordinator.commentDraft, "Keep this unsent review")
 
-        // Verify lazy controller recreation also preserves an unsent draft when closed during style switch.
+        // Verify lazy controller recreation also preserves an unsent draft and scope when closed during style switch.
         wc.setInspector(open: false, mode: nil, animated: false)
         SessionManager.shared.config.sidebarTabs = false
         wc.applyTabStyle()
         XCTAssertFalse(wc.isInspectorOpen)
         wc.toggleDiffInspector(nil)
+        XCTAssertEqual(wc.inspectorController.diffState.scope, .staged)
         XCTAssertEqual(wc.inspectorController.diffState.reviewCoordinator.activeTarget, .file(path: "Sources/A.swift"))
         XCTAssertEqual(wc.inspectorController.diffState.reviewCoordinator.commentDraft, "Keep this unsent review")
 

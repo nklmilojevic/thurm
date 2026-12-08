@@ -315,6 +315,9 @@ extension SessionManager {
             for ws in workspaces {
                 ws.retainHiddenPanes { !moved.contains($0) }
             }
+            for pane in moved {
+                hiddenTabInspectorByPane.removeValue(forKey: pane)
+            }
             let ws = makeWorkspace(name: tab.title, host: daemon)
             ws.hiddenTabs = [tab]
             openWorkspaceInNewWindow(ws)
@@ -703,6 +706,7 @@ extension SessionManager {
             if !background { focusPane(pane, activate: true) }
             return
         }
+        hiddenTabInspectorByPane.removeValue(forKey: pane)
         mutateHiddenTab(in: ws, at: index, cachedAction: { tab in
             _ = tab.content.remove(pane: pane)
         }, layoutAction: { tab in

@@ -334,6 +334,7 @@ struct DiffQuickLookAnchorRepresentable: NSViewRepresentable {
 
 struct DiffReviewDraftSnapshot: Equatable {
     let focusedPane: PaneKey
+    let scope: GitDiffScope
     let activeTarget: DiffReviewTarget?
     let selectedFilePath: String?
     let selectionAnchorIndex: Int?
@@ -377,10 +378,11 @@ final class GitDiffReviewCoordinator {
         }
     }
 
-    func draftSnapshot(for pane: PaneKey) -> DiffReviewDraftSnapshot? {
+    func draftSnapshot(for pane: PaneKey, scope: GitDiffScope) -> DiffReviewDraftSnapshot? {
         guard activeTarget != nil || !commentDraft.isEmpty else { return nil }
         return DiffReviewDraftSnapshot(
             focusedPane: pane,
+            scope: scope,
             activeTarget: activeTarget,
             selectedFilePath: selectedFilePath,
             selectionAnchorIndex: selectionAnchorIndex,

@@ -565,6 +565,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             let vc = InspectorController(focusedPane: focusedPane, mode: selectedTab.inspector.mode)
             vc.preferredWidth = inspectorPreferredWidth
             if let draft = pendingDiffReviewDraft, draft.focusedPane == focusedPane {
+                vc.diffState.scope = draft.scope
                 vc.diffState.reviewCoordinator.restoreDraftSnapshot(draft)
                 pendingDiffReviewDraft = nil
             }
@@ -1017,7 +1018,10 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
                 tabSplit?.detachContent()
                 if let oldInspector = _inspectorController {
                     inspectorPreferredWidth = oldInspector.preferredWidth
-                    if let draft = oldInspector.diffState.reviewCoordinator.draftSnapshot(for: oldInspector.diffState.focusedPane) {
+                    if let draft = oldInspector.diffState.reviewCoordinator.draftSnapshot(
+                        for: oldInspector.diffState.focusedPane,
+                        scope: oldInspector.diffState.scope
+                    ) {
                         pendingDiffReviewDraft = draft
                     }
                     oldInspector.onClose = nil
