@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Observation
 import SwiftUI
 
 /// Classification of an agent pane inside the Global Cross-Host Agent Attention Inbox,
@@ -220,18 +221,36 @@ enum InboxKeyInput: Equatable, Sendable {
     case character(Character)
 }
 
+/// Isolated denial-reason text draft so typing in the Inbox denial bar never invalidates
+/// `AgentAttentionInboxModel` or the live terminal tail preview.
+@MainActor
+@Observable
+final class AgentAttentionDenialDraftState {
+    var text: String = ""
+}
+
 @MainActor
 final class AgentAttentionInboxModel: ObservableObject {
     @Published private(set) var primaryItems: [AgentAttentionInboxItem] = []
     @Published private(set) var workingItems: [AgentAttentionInboxItem] = []
     @Published var selectedPane: PaneKey?
     @Published var isEditingDenialReason = false
-    @Published var denyReasonDraft = ""
     @Published var validationError: String? = nil
     @Published var statusMessage: String? = nil
     @Published private(set) var capturePreviews: [PaneKey: String] = [:]
-    @Published private(set) var inFlightCaptures: Set<PaneKey> = []
-    @Published var now = Date()
+    @Published private(set) var permissionErrors: [PaneKey: String] = [:]
+
+    let denialDraft = AgentAttentionDenialDraftState()
+    private(set) var inFlightCaptures: Set<PaneKey> = []
+
+    var denyReasonDraft: String {
+        get { denialDraft.text }
+        set {
+            if denialDraft.text != newValue {
+                denialDraft.text = newValue
+            }
+        }
+    }
 
     let permissionStore: PendingPermissionStore
     var isConnected: @MainActor (HostId) -> Bool
@@ -293,17 +312,31 @@ final class AgentAttentionInboxModel: ObservableObject {
         let oldSelectedItem = selectedItem
         let prevIndex = prevPane.flatMap { pane in oldItems.firstIndex { $0.pane == pane } } ?? 0
 
-        primaryItems = primary
-        workingItems = working
+        if primaryItems != primary {
+            primaryItems = primary
+        }
+        if workingItems != working {
+            workingItems = working
+        }
         let updated = primary + working
 
         let liveSet = Set(updated.map(\.pane))
-        for pane in capturePreviews.keys where !liveSet.contains(pane) {
-            capturePreviews.removeValue(forKey: pane)
+        let staleCapturePanes = capturePreviews.keys.filter { !liveSet.contains($0) }
+        if !staleCapturePanes.isEmpty {
+            for pane in staleCapturePanes {
+                capturePreviews.removeValue(forKey: pane)
+            }
+        }
+
+        let nextPermissionErrors = permissionStore.lastErrors.filter { liveSet.contains($0.key) }
+        if permissionErrors != nextPermissionErrors {
+            permissionErrors = nextPermissionErrors
         }
 
         if let prevPane, liveSet.contains(prevPane) {
-            selectedPane = prevPane
+            if selectedPane != prevPane {
+                selectedPane = prevPane
+            }
             let newSelectedItem = selectedItem
             switch (oldSelectedItem?.kind, newSelectedItem?.kind) {
             case (.permission(let oldPrompt?), .permission(let newPrompt?)) where oldPrompt.id == newPrompt.id:
@@ -312,11 +345,16 @@ final class AgentAttentionInboxModel: ObservableObject {
                 exitDenialReasonMode()
             }
         } else if updated.isEmpty {
-            selectedPane = nil
+            if selectedPane != nil {
+                selectedPane = nil
+            }
             exitDenialReasonMode()
         } else {
             let clamped = min(max(0, prevIndex), updated.count - 1)
-            selectedPane = updated[clamped].pane
+            let nextPane = updated[clamped].pane
+            if selectedPane != nextPane {
+                selectedPane = nextPane
+            }
             exitDenialReasonMode()
         }
 
@@ -372,7 +410,7 @@ final class AgentAttentionInboxModel: ObservableObject {
         captureTail(pane, 40) { [weak self] text in
             guard let self else { return }
             self.inFlightCaptures.remove(pane)
-            if let text {
+            if let text, self.capturePreviews[pane] != text {
                 self.capturePreviews[pane] = text
             }
         }
@@ -388,15 +426,15 @@ final class AgentAttentionInboxModel: ObservableObject {
             return
         }
         denyReasonDraft = ""
-        validationError = nil
-        statusMessage = nil
-        isEditingDenialReason = true
+        if validationError != nil { validationError = nil }
+        if statusMessage != nil { statusMessage = nil }
+        if !isEditingDenialReason { isEditingDenialReason = true }
     }
 
     func exitDenialReasonMode() {
-        isEditingDenialReason = false
-        denyReasonDraft = ""
-        validationError = nil
+        if isEditingDenialReason { isEditingDenialReason = false }
+        if !denialDraft.text.isEmpty { denialDraft.text = "" }
+        if validationError != nil { validationError = nil }
     }
 
     func submitDenialReasonDraft() {
@@ -638,7 +676,9 @@ final class AgentAttentionInboxController: NSObject, NSWindowDelegate {
     func closeWithoutRestoringFocus() {
         stopPollingTimers()
         model.exitDenialReasonMode()
-        model.statusMessage = nil
+        if model.statusMessage != nil {
+            model.statusMessage = nil
+        }
         panel?.orderOut(nil)
         sourceController = nil
     }
@@ -647,15 +687,14 @@ final class AgentAttentionInboxController: NSObject, NSWindowDelegate {
         let agents = SessionManager.shared.agentPanes(first: sourceController ?? SessionManager.shared.currentController)
         let built = AgentAttentionInboxBuilder.buildItems(
             from: agents,
-            prompts: PendingPermissionStore.shared.prompts
+            prompts: model.permissionStore.prompts
         )
         model.reconcileItems(primary: built.primary, working: built.working)
-        model.now = Date()
     }
 
     private func startPollingTimers() {
         stopPollingTimers()
-        storeObserver = PendingPermissionStore.shared.objectWillChange.sink { [weak self] _ in
+        storeObserver = model.permissionStore.objectWillChange.sink { [weak self] _ in
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     guard let self, self.isVisible else { return }
@@ -768,8 +807,6 @@ extension SessionManager {
 
 struct AgentAttentionInboxView: View {
     @ObservedObject var model: AgentAttentionInboxModel
-    @ObservedObject private var permissionStore = PendingPermissionStore.shared
-    @FocusState private var reasonFieldFocused: Bool
 
     private var chrome: ChromeColors {
         let t = SessionManager.shared.config.theme
@@ -796,7 +833,7 @@ struct AgentAttentionInboxView: View {
         let shape = RoundedRectangle(cornerRadius: ChromeRadius.window, style: .continuous)
         VStack(spacing: 0) {
             topBar
-            Divider().overlay(color(chrome.divider))
+            Divider().overlay { color(chrome.divider) }
 
             if model.allItems.isEmpty {
                 emptyState
@@ -804,7 +841,7 @@ struct AgentAttentionInboxView: View {
                 HStack(spacing: 0) {
                     queueList
                         .frame(width: 280)
-                    Divider().overlay(color(chrome.divider))
+                    Divider().overlay { color(chrome.divider) }
                     detailPane
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
@@ -813,10 +850,7 @@ struct AgentAttentionInboxView: View {
         .frame(width: 780, height: 490)
         .background(shape.fill(color(chrome.surfaceRaised)))
         .clipShape(shape)
-        .overlay(shape.strokeBorder(color(chrome.strokeStrong), lineWidth: 0.75))
-        .onChange(of: model.isEditingDenialReason) { _, editing in
-            reasonFieldFocused = editing
-        }
+        .overlay { shape.strokeBorder(color(chrome.strokeStrong), lineWidth: 0.75) }
     }
 
     private var topBar: some View {
@@ -923,11 +957,10 @@ struct AgentAttentionInboxView: View {
                                 .lineLimit(1)
                         }
                         Spacer(minLength: 2)
-                        if let age = item.activityAge(now: model.now) {
-                            Text(age)
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(color(chrome.contentTertiary))
-                        }
+                        InboxRelativeAgeLabel(
+                            item: item,
+                            color: color(chrome.contentTertiary)
+                        )
                     }
 
                     Text(item.title)
@@ -956,10 +989,10 @@ struct AgentAttentionInboxView: View {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .fill(selected ? color(chrome.selected) : .clear)
             )
-            .overlay(
+            .overlay {
                 RoundedRectangle(cornerRadius: 7, style: .continuous)
                     .strokeBorder(selected ? color(chrome.selectedStroke) : .clear, lineWidth: 0.5)
-            )
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1017,14 +1050,19 @@ struct AgentAttentionInboxView: View {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .fill(color(chrome.canvas))
                     )
-                    .overlay(
+                    .overlay {
                         RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .strokeBorder(color(chrome.stroke), lineWidth: 0.5)
-                    )
+                    }
                 }
 
                 if model.isEditingDenialReason {
-                    inboxDenialReasonBar
+                    InboxDenialReasonBarView(
+                        model: model,
+                        draft: model.denialDraft,
+                        chrome: chrome,
+                        dangerColor: dangerColor
+                    )
                 }
 
                 triageFooter(item)
@@ -1107,7 +1145,7 @@ struct AgentAttentionInboxView: View {
                     .foregroundStyle(color(chrome.contentSecondary))
             }
 
-            if let err = permissionStore.lastErrors[item.pane], !err.isEmpty {
+            if let err = model.permissionErrors[item.pane] ?? model.permissionStore.lastErrors[item.pane], !err.isEmpty {
                 Text(err)
                     .font(.system(size: 11))
                     .foregroundStyle(dangerColor)
@@ -1115,63 +1153,12 @@ struct AgentAttentionInboxView: View {
         }
         .padding(9)
         .background(shape.fill(color(chrome.surface)))
-        .overlay(shape.strokeBorder(warningColor.opacity(0.45), lineWidth: 0.5))
-    }
-
-    private var inboxDenialReasonBar: some View {
-        let byteCount = model.denyReasonDraft.utf8.count
-        return VStack(alignment: .leading, spacing: 4) {
-            if let err = model.validationError {
-                Text(err)
-                    .font(.system(size: 11))
-                    .foregroundStyle(dangerColor)
-            }
-            HStack(spacing: 6) {
-                TextField("Tell the agent why or what to do instead…", text: $model.denyReasonDraft)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12))
-                    .foregroundStyle(color(chrome.contentPrimary))
-                    .focused($reasonFieldFocused)
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(color(chrome.canvas))
-                    )
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .strokeBorder(color(chrome.strokeStrong), lineWidth: 0.5)
-                    )
-                    .onSubmit {
-                        model.submitDenialReasonDraft()
-                    }
-                    .onExitCommand {
-                        model.exitDenialReasonMode()
-                    }
-                if byteCount > 3500 {
-                    Text("\(byteCount)/\(PermissionAction.maxDenialReasonBytes)")
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(byteCount > PermissionAction.maxDenialReasonBytes ? dangerColor : color(chrome.contentSecondary))
-                }
-                Button("Send (↩)") {
-                    model.submitDenialReasonDraft()
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(dangerColor)
-                .controlSize(.small)
-
-                Button("Cancel (Esc)") {
-                    model.exitDenialReasonMode()
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
-        }
+        .overlay { shape.strokeBorder(warningColor.opacity(0.45), lineWidth: 0.5) }
     }
 
     private func triageFooter(_ item: AgentAttentionInboxItem) -> some View {
-        let supportsActions = permissionStore.supportsPermissionActions(item.pane.host)
-        let supportsInterrupt = permissionStore.supportsAgentInterrupt(item.pane.host)
+        let supportsActions = model.permissionStore.supportsPermissionActions(item.pane.host)
+        let supportsInterrupt = model.permissionStore.supportsAgentInterrupt(item.pane.host)
 
         return HStack(spacing: 8) {
             if case .permission(let prompt) = item.kind, let prompt {
@@ -1219,6 +1206,93 @@ struct AgentAttentionInboxView: View {
             Text("↑↓ / jk navigate · ↩ open · q close")
                 .font(.system(size: 10.5))
                 .foregroundStyle(color(chrome.contentTertiary))
+        }
+    }
+}
+
+/// Leaf 1 Hz clock view so ticking relative timestamps never invalidates the inbox root,
+/// queue list, or 40-line terminal tail.
+private struct InboxRelativeAgeLabel: View {
+    let item: AgentAttentionInboxItem
+    let color: Color
+
+    var body: some View {
+        if let updated = item.updatedAtMs, updated > 0 {
+            TimelineView(.periodic(from: .now, by: 1)) { context in
+                if let age = item.activityAge(now: context.date) {
+                    Text(age)
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(color)
+                }
+            }
+        }
+    }
+}
+
+/// Isolated denial-reason editor leaf bound directly to `AgentAttentionDenialDraftState`.
+private struct InboxDenialReasonBarView: View {
+    let model: AgentAttentionInboxModel
+    @Bindable var draft: AgentAttentionDenialDraftState
+    let chrome: ChromeColors
+    let dangerColor: Color
+
+    @FocusState private var reasonFieldFocused: Bool
+
+    private func color(_ rgba: ChromeRGBA) -> Color {
+        Color(nsColor: NSColor(chrome: rgba))
+    }
+
+    var body: some View {
+        let byteCount = draft.text.utf8.count
+        VStack(alignment: .leading, spacing: 4) {
+            if let err = model.validationError {
+                Text(err)
+                    .font(.system(size: 11))
+                    .foregroundStyle(dangerColor)
+            }
+            HStack(spacing: 6) {
+                TextField("Tell the agent why or what to do instead…", text: $draft.text)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12))
+                    .foregroundStyle(color(chrome.contentPrimary))
+                    .focused($reasonFieldFocused)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(color(chrome.canvas))
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(color(chrome.strokeStrong), lineWidth: 0.5)
+                    }
+                    .onSubmit {
+                        model.submitDenialReasonDraft()
+                    }
+                    .onExitCommand {
+                        model.exitDenialReasonMode()
+                    }
+                if byteCount > 3500 {
+                    Text("\(byteCount)/\(PermissionAction.maxDenialReasonBytes)")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(byteCount > PermissionAction.maxDenialReasonBytes ? dangerColor : color(chrome.contentSecondary))
+                }
+                Button("Send (↩)") {
+                    model.submitDenialReasonDraft()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(dangerColor)
+                .controlSize(.small)
+
+                Button("Cancel (Esc)") {
+                    model.exitDenialReasonMode()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .onAppear {
+            reasonFieldFocused = true
         }
     }
 }

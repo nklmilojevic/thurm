@@ -40,6 +40,42 @@ struct InlinePermissionDock: View {
 
     @FocusState private var denyReasonFocused: Bool
 
+    /// Posts a high-priority VoiceOver announcement; overridable in unit tests.
+    @MainActor
+    static var announcementPoster: @MainActor (String) -> Void = { message in
+        guard !message.isEmpty, let app = NSApp else { return }
+        NSAccessibility.post(
+            element: app,
+            notification: .announcementRequested,
+            userInfo: [
+                .announcement: message,
+                .priority: NSAccessibilityPriorityLevel.high.rawValue,
+            ]
+        )
+    }
+
+    nonisolated static func permissionAnnouncement(for prompt: PermissionPrompt, agentName: String?) -> String {
+        let name: String = {
+            if let agentName, !agentName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return agentName.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+            let title = prompt.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            return title.isEmpty ? "Agent" : title
+        }()
+        if let verbatim = prompt.trimmedVerbatimRequest, !verbatim.isEmpty {
+            let singleLine = verbatim.replacingOccurrences(of: "\n", with: " ")
+            let preview = singleLine.count > 120 ? String(singleLine.prefix(120)) + "…" : singleLine
+            return "\(name) needs permission: \(preview)"
+        }
+        return "\(name) needs permission"
+    }
+
+    nonisolated static func errorAnnouncement(_ message: String) -> String? {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return "Permission error: \(trimmed)"
+    }
+
     /// Allow is permitted ONLY when exact un-summarized tool/command text is available.
     nonisolated static func canAllow(_ prompt: PermissionPrompt) -> Bool {
         prompt.hasVerbatimRequest
@@ -85,6 +121,14 @@ struct InlinePermissionDock: View {
         return title.isEmpty ? "Agent" : title
     }
 
+    private var activeErrorMessage: String? {
+        let candidate = dockState.validationError ?? errorMessage
+        guard let candidate, !candidate.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return candidate
+    }
+
     var body: some View {
         Group {
             if let prompt {
@@ -100,6 +144,12 @@ struct InlinePermissionDock: View {
         }
         .onAppear {
             dockState.adopt(prompt?.identity)
+            if let prompt {
+                Self.announcementPoster(Self.permissionAnnouncement(for: prompt, agentName: agentName))
+            }
+            if let activeErrorMessage, let msg = Self.errorAnnouncement(activeErrorMessage) {
+                Self.announcementPoster(msg)
+            }
         }
         .onChange(of: prompt?.identity) { _, next in
             let wasEditing = dockState.denyReasonOpen
@@ -108,6 +158,14 @@ struct InlinePermissionDock: View {
                 denyReasonFocused = false
                 onFocusRequested?(false)
             }
+            if next != nil, let prompt {
+                Self.announcementPoster(Self.permissionAnnouncement(for: prompt, agentName: agentName))
+            }
+        }
+        .onChange(of: activeErrorMessage) { _, next in
+            if let next, let msg = Self.errorAnnouncement(next) {
+                Self.announcementPoster(msg)
+            }
         }
     }
 
@@ -115,7 +173,7 @@ struct InlinePermissionDock: View {
 
     private func collapsedPill(for prompt: PermissionPrompt) -> some View {
         let name = resolvedAgentName(for: prompt)
-        return HStack(spacing: 8) {
+        let pillContent = HStack(spacing: 8) {
             Button {
                 dockState.adopt(prompt.identity)
                 dockState.isCollapsed = false
@@ -124,6 +182,7 @@ struct InlinePermissionDock: View {
                     Image(systemName: "exclamationmark.shield.fill")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(warningColor)
+                        .accessibilityHidden(true)
                     Text("\(name) needs approval")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(color(chrome.contentPrimary))
@@ -131,15 +190,17 @@ struct InlinePermissionDock: View {
                     Image(systemName: "chevron.up")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(color(chrome.contentSecondary))
+                        .accessibilityHidden(true)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityLabel("Expand permission prompt for \(name)")
             .help("Expand permission prompt")
 
             Divider()
                 .frame(height: 14)
-                .overlay(color(chrome.divider))
+                .overlay { color(chrome.divider) }
 
             Button("Deny") {
                 onAction(.deny)
@@ -151,15 +212,26 @@ struct InlinePermissionDock: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
-        .background(
-            Capsule(style: .continuous)
-                .fill(color(chrome.surfaceRaised).opacity(0.96))
+        .floatingGlassCapsule(
+            tint: warningColor.opacity(chrome.isDark ? 0.24 : 0.16),
+            fallbackFill: color(chrome.surfaceRaised).opacity(0.96),
+            fallbackStroke: warningColor.opacity(0.55),
+            fallbackStrokeWidth: 0.75,
+            fallbackShadowColor: .black.opacity(chrome.isDark ? 0.35 : 0.14),
+            fallbackShadowRadius: 8,
+            fallbackShadowY: 3,
+            interactive: true
         )
-        .overlay(
-            Capsule(style: .continuous)
-                .strokeBorder(warningColor.opacity(0.55), lineWidth: 0.75)
-        )
-        .shadow(color: .black.opacity(chrome.isDark ? 0.35 : 0.14), radius: 8, y: 3)
+
+        return Group {
+            if #available(macOS 26, *) {
+                GlassEffectContainer(spacing: 8) {
+                    pillContent
+                }
+            } else {
+                pillContent
+            }
+        }
     }
 
     // MARK: Expanded Permission Card
@@ -177,6 +249,7 @@ struct InlinePermissionDock: View {
                 Image(systemName: "exclamationmark.shield.fill")
                     .font(.system(size: 12.5, weight: .semibold))
                     .foregroundStyle(warningColor)
+                    .accessibilityHidden(true)
 
                 Text("Permission needed")
                     .font(.system(size: 10.5, weight: .semibold))
@@ -197,6 +270,7 @@ struct InlinePermissionDock: View {
                     HStack(spacing: 3) {
                         Image(systemName: "eye.slash")
                             .font(.system(size: 9.5, weight: .semibold))
+                            .accessibilityHidden(true)
                         Text("Unverified")
                             .font(.system(size: 10, weight: .medium))
                     }
@@ -226,8 +300,10 @@ struct InlinePermissionDock: View {
                         .foregroundStyle(color(chrome.contentSecondary))
                         .frame(width: 22, height: 22)
                         .contentShape(Rectangle())
+                        .accessibilityHidden(true)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Collapse permission dock")
                 .help("Collapse permission dock")
             }
 
@@ -237,6 +313,7 @@ struct InlinePermissionDock: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 11))
                         .foregroundStyle(dangerColor)
+                        .accessibilityHidden(true)
                     Text(activeError)
                         .font(.system(size: 11.5))
                         .foregroundStyle(color(chrome.contentPrimary))
@@ -249,8 +326,11 @@ struct InlinePermissionDock: View {
                         Image(systemName: "xmark")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundStyle(color(chrome.contentTertiary))
+                            .accessibilityHidden(true)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss error")
+                    .help("Dismiss error")
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
@@ -275,12 +355,12 @@ struct InlinePermissionDock: View {
         .background(
             shape.fill(color(chrome.surfaceRaised).opacity(0.97))
         )
-        .overlay(
+        .overlay {
             shape.strokeBorder(color(chrome.divider).opacity(0.9), lineWidth: 0.5)
-        )
-        .overlay(
+        }
+        .overlay {
             shape.strokeBorder(warningColor.opacity(0.38), lineWidth: 0.5)
-        )
+        }
         .shadow(color: .black.opacity(chrome.isDark ? 0.36 : 0.14), radius: 12, y: 4)
         .frame(maxWidth: 560)
     }
@@ -301,12 +381,13 @@ struct InlinePermissionDock: View {
             .frame(maxHeight: 110)
             .fixedSize(horizontal: false, vertical: true)
             .background(boxShape.fill(color(chrome.surface)))
-            .overlay(boxShape.strokeBorder(color(chrome.stroke), lineWidth: 0.5))
+            .overlay { boxShape.strokeBorder(color(chrome.stroke), lineWidth: 0.5) }
         } else {
             HStack(spacing: 6) {
                 Image(systemName: "eye")
                     .font(.system(size: 11))
                     .foregroundStyle(color(chrome.contentSecondary))
+                    .accessibilityHidden(true)
                 Text("Exact tool command unavailable — verify in terminal before approving")
                     .font(.system(size: 11.5))
                     .foregroundStyle(color(chrome.contentSecondary))
@@ -315,7 +396,7 @@ struct InlinePermissionDock: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 7)
             .background(boxShape.fill(color(chrome.surface)))
-            .overlay(boxShape.strokeBorder(color(chrome.stroke), lineWidth: 0.5))
+            .overlay { boxShape.strokeBorder(color(chrome.stroke), lineWidth: 0.5) }
         }
     }
 
@@ -343,7 +424,7 @@ struct InlinePermissionDock: View {
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                     .background(fieldShape.fill(color(chrome.canvas)))
-                    .overlay(fieldShape.strokeBorder(color(chrome.strokeStrong), lineWidth: 0.5))
+                    .overlay { fieldShape.strokeBorder(color(chrome.strokeStrong), lineWidth: 0.5) }
                     .onSubmit {
                         submitDenyWithReason(for: prompt)
                     }
@@ -449,12 +530,25 @@ struct InlinePermissionDock: View {
     // MARK: Working Agent Interrupt Pill
 
     private var workingInterruptPill: some View {
+        Group {
+            if #available(macOS 26, *) {
+                GlassEffectContainer(spacing: 6) {
+                    workingInterruptPillRow
+                }
+            } else {
+                workingInterruptPillRow
+            }
+        }
+    }
+
+    private var workingInterruptPillRow: some View {
         HStack(spacing: 6) {
             if let errorMessage, !errorMessage.isEmpty {
                 HStack(spacing: 5) {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 10.5))
                         .foregroundStyle(dangerColor)
+                        .accessibilityHidden(true)
                     Text(errorMessage)
                         .font(.system(size: 11))
                         .foregroundStyle(color(chrome.contentPrimary))
@@ -465,18 +559,20 @@ struct InlinePermissionDock: View {
                         Image(systemName: "xmark")
                             .font(.system(size: 9.5, weight: .semibold))
                             .foregroundStyle(color(chrome.contentTertiary))
+                            .accessibilityHidden(true)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss error")
+                    .help("Dismiss error")
                 }
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(color(chrome.surfaceRaised).opacity(0.94))
-                )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(dangerColor.opacity(0.4), lineWidth: 0.5)
+                .floatingGlassCapsule(
+                    tint: dangerColor.opacity(chrome.isDark ? 0.24 : 0.16),
+                    fallbackFill: color(chrome.surfaceRaised).opacity(0.94),
+                    fallbackStroke: dangerColor.opacity(0.4),
+                    fallbackStrokeWidth: 0.5,
+                    interactive: true
                 )
             }
 
@@ -491,6 +587,7 @@ struct InlinePermissionDock: View {
                         Image(systemName: "stop.circle.fill")
                             .font(.system(size: 11.5, weight: .semibold))
                             .foregroundStyle(dangerColor)
+                            .accessibilityHidden(true)
                     }
                     Text(isInterrupting ? "Interrupting…" : "Interrupt")
                         .font(.system(size: 11.5, weight: .medium))
@@ -498,15 +595,16 @@ struct InlinePermissionDock: View {
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(color(chrome.surfaceRaised).opacity(0.92))
+                .floatingGlassCapsule(
+                    tint: color(chrome.surfaceRaised).opacity(chrome.isDark ? 0.35 : 0.48),
+                    fallbackFill: color(chrome.surfaceRaised).opacity(0.92),
+                    fallbackStroke: color(chrome.divider),
+                    fallbackStrokeWidth: 0.5,
+                    fallbackShadowColor: .black.opacity(chrome.isDark ? 0.3 : 0.12),
+                    fallbackShadowRadius: 6,
+                    fallbackShadowY: 2,
+                    interactive: true
                 )
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(color(chrome.divider), lineWidth: 0.5)
-                )
-                .shadow(color: .black.opacity(chrome.isDark ? 0.3 : 0.12), radius: 6, y: 2)
             }
             .buttonStyle(.plain)
             .disabled(isInterrupting)

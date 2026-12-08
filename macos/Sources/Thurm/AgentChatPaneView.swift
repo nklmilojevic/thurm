@@ -1,6 +1,8 @@
 import AppKit
+import Combine
 import CoreGraphics
 import ImageIO
+import Observation
 import QuickLookUI
 import SwiftUI
 import UniformTypeIdentifiers
@@ -246,9 +248,149 @@ enum AgentChatSearchMatcher: Sendable {
 
 // MARK: - View Model & AppKit Controller
 
+/// Identifiable payload for `.sheet(item:)` media lightbox presentation.
+struct AgentLightboxGallery: Identifiable, Equatable, Sendable {
+    let id = UUID()
+    let items: [AgentMediaRef]
+    let index: Int
+}
+
+/// Isolated composer draft state so typing, attaching images, or showing/clearing composer
+/// errors never invalidates `AgentChatPaneViewModel` or the chat timeline subtree.
+@MainActor
+@Observable
+final class ComposerDraftState {
+    var draftText = ""
+    var attachments: [AgentPendingAttachment] = []
+    var composerBannerError: String? = nil
+}
+
+/// Scoped per-pane permission observer for `AgentChatBottomStackView` so global
+/// `PendingPermissionStore.shared` updates for other panes never invalidate this pane's
+/// timeline or bottom dock.
+@MainActor
+@Observable
+final class AgentPanePermissionState {
+    let pane: PaneKey
+    private let permissionStore: PendingPermissionStore
+    private var cancellable: AnyCancellable?
+
+    private(set) var prompt: PermissionPrompt? = nil
+    private(set) var supportsPermissionActions: Bool = false
+    private(set) var supportsInterrupt: Bool = false
+    private(set) var isSubmitting: Bool = false
+    private(set) var isInterrupting: Bool = false
+    private(set) var errorMessage: String? = nil
+
+    init(pane: PaneKey, permissionStore: PendingPermissionStore = .shared) {
+        self.pane = pane
+        self.permissionStore = permissionStore
+        refresh(info: SessionManager.shared.panes[pane])
+        cancellable = permissionStore.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self?.refresh(info: SessionManager.shared.panes[pane])
+                }
+            }
+        }
+    }
+
+    func refresh(info: PaneInfo? = nil) {
+        let resolvedInfo = info ?? SessionManager.shared.panes[pane]
+        let nextPrompt = permissionStore.effectivePrompt(for: pane, info: resolvedInfo)
+        if prompt != nextPrompt { prompt = nextPrompt }
+
+        let nextSupportsActions = permissionStore.supportsPermissionActions(pane.host)
+        if supportsPermissionActions != nextSupportsActions { supportsPermissionActions = nextSupportsActions }
+
+        let nextSupportsInterrupt = permissionStore.supportsAgentInterrupt(pane.host)
+        if supportsInterrupt != nextSupportsInterrupt { supportsInterrupt = nextSupportsInterrupt }
+
+        let nextSubmitting = nextPrompt.map { permissionStore.isSubmitting(pane, promptId: $0.id) } ?? false
+        if isSubmitting != nextSubmitting { isSubmitting = nextSubmitting }
+
+        let nextInterrupting = permissionStore.isInterrupting(pane)
+        if isInterrupting != nextInterrupting { isInterrupting = nextInterrupting }
+
+        let nextError = permissionStore.lastErrors[pane]
+        if errorMessage != nextError { errorMessage = nextError }
+    }
+
+    func answerPermission(promptId: UInt64, action: PermissionAction) {
+        permissionStore.answerPermission(pane: pane, promptId: promptId, action: action)
+    }
+
+    func interruptAgent() {
+        permissionStore.interruptAgent(pane: pane)
+    }
+
+    func clearError() {
+        permissionStore.clearError(for: pane)
+    }
+}
+
+/// Applies macOS 26+ Liquid Glass capsule chrome to interactive floating pills while preserving
+/// the themed `Capsule` fill, hairline border, and shadow fallback on macOS 14–15.
+private struct FloatingGlassCapsuleModifier: ViewModifier {
+    let tint: Color
+    let fallbackFill: Color
+    let fallbackStroke: Color
+    let fallbackStrokeWidth: CGFloat
+    let fallbackShadowColor: Color
+    let fallbackShadowRadius: CGFloat
+    let fallbackShadowY: CGFloat
+    let isInteractive: Bool
+
+    func body(content: Content) -> some View {
+        if #available(macOS 26, *) {
+            if isInteractive {
+                content.glassEffect(.regular.tint(tint).interactive(), in: .capsule)
+            } else {
+                content.glassEffect(.regular.tint(tint), in: .capsule)
+            }
+        } else {
+            content
+                .background(
+                    Capsule(style: .continuous)
+                        .fill(fallbackFill)
+                )
+                .overlay {
+                    Capsule(style: .continuous)
+                        .strokeBorder(fallbackStroke, lineWidth: fallbackStrokeWidth)
+                }
+                .shadow(color: fallbackShadowColor, radius: fallbackShadowRadius, y: fallbackShadowY)
+        }
+    }
+}
+
+extension View {
+    func floatingGlassCapsule(
+        tint: Color,
+        fallbackFill: Color,
+        fallbackStroke: Color,
+        fallbackStrokeWidth: CGFloat = 0.5,
+        fallbackShadowColor: Color = .clear,
+        fallbackShadowRadius: CGFloat = 0,
+        fallbackShadowY: CGFloat = 0,
+        interactive: Bool = true
+    ) -> some View {
+        modifier(FloatingGlassCapsuleModifier(
+            tint: tint,
+            fallbackFill: fallbackFill,
+            fallbackStroke: fallbackStroke,
+            fallbackStrokeWidth: fallbackStrokeWidth,
+            fallbackShadowColor: fallbackShadowColor,
+            fallbackShadowRadius: fallbackShadowRadius,
+            fallbackShadowY: fallbackShadowY,
+            isInteractive: interactive
+        ))
+    }
+}
+
 @MainActor
 final class AgentChatPaneViewModel: ObservableObject {
     let pane: PaneKey
+    let composerDraft = ComposerDraftState()
     @Published var showsFloatingTerminalPill = false
     @Published var isDimmed = false
     @Published var isFindVisible = false
@@ -259,11 +401,7 @@ final class AgentChatPaneViewModel: ObservableObject {
     @Published var composerFocusToken = 0
     @Published var scrollToBottomToken = 0
     @Published var scrollToItemRequest: (id: String, token: Int)? = nil
-    @Published var lightboxGallery: (items: [AgentMediaRef], index: Int)? = nil
-    @Published var draftText = ""
-    @Published var attachments: [AgentPendingAttachment] = []
-    @Published var composerBannerError: String? = nil
-    @Published var permissionDockState = InlinePermissionDock.DockState()
+    @Published var lightboxGallery: AgentLightboxGallery? = nil
 
     init(pane: PaneKey) {
         self.pane = pane
@@ -521,7 +659,7 @@ final class AgentChatPaneController: NSViewController, @preconcurrency QLPreview
                     self.presentQuickLookURL(tempURL, isTemporary: true)
                 }
             } catch {
-                self.viewModel.composerBannerError = "Quick Look could not load \(media.displayTitle)."
+                self.viewModel.composerDraft.composerBannerError = "Quick Look could not load \(media.displayTitle)."
             }
         }
     }
@@ -579,12 +717,24 @@ final class AgentChatPaneController: NSViewController, @preconcurrency QLPreview
 
 // MARK: - Main Chat SwiftUI Surface
 
+@MainActor
+private func resolvedChatChromeColors() -> ChromeColors {
+    let t = SessionManager.shared.config.theme
+    return ChromeColors(
+        background: t.background,
+        foreground: t.foreground,
+        cursor: t.cursor,
+        palette: t.palette,
+        isDark: t.isDark,
+        p3: themeColorsAreDisplayP3
+    )
+}
+
 struct AgentChatPaneView: View {
     let pane: PaneKey
-    @ObservedObject var store: AgentStreamStore
-    @ObservedObject var stream: PaneAgentStream
+    let store: AgentStreamStore
+    let stream: PaneAgentStream
     @ObservedObject var viewModel: AgentChatPaneViewModel
-    @ObservedObject private var permissionStore = PendingPermissionStore.shared
     let onSwitchToTerminal: @MainActor () -> Void
     let onFocusPane: @MainActor () -> Void
     let onRegisterComposerTextView: @MainActor (NSTextView?) -> Void
@@ -592,325 +742,18 @@ struct AgentChatPaneView: View {
     let onQuickLookPath: @MainActor (String) -> Void
     let onOpenFileDiff: (@MainActor (String) -> Void)?
 
-    @State private var expandedActivityGroups: Set<String> = []
-    @State private var expandedThinking: Set<UInt64> = []
-    @State private var expandedTools: Set<String> = []
-    @State private var isPinnedToBottom = true
+    @State private var isWide = false
     @State private var isDragTargeted = false
-    @State private var tailLines: String? = nil
-    @State private var loadingTail = false
-    @State private var tailTask: Task<Void, Never>? = nil
-    @State private var submittingOptionKey: String? = nil
+
+    private var themeState: AgentChatThemeState { store.themeState }
+    private var paneState: AgentPaneLiveState { store.paneState(for: pane) }
 
     private var chrome: ChromePalette {
-        _ = store.themeRevision
+        _ = themeState.revision
         return SessionManager.shared.config.chrome
     }
 
-    private var typography: AgentChatTypography {
-        _ = store.themeRevision
-        return AgentChatTypography(baseSize: SessionManager.shared.effectiveFontSize)
-    }
-
-    private var paneInfo: PaneInfo? {
-        _ = store.paneInfoRevision[pane]
-        return SessionManager.shared.panes[pane]
-    }
-
-    private var agent: AgentState? { paneInfo?.agent }
-    private var isWorking: Bool { agent?.status == .working }
-    private var isNeedsInput: Bool { agent?.status == .needsInput }
-    private var pendingPrompt: PermissionPrompt? {
-        permissionStore.effectivePrompt(for: pane, info: paneInfo)
-    }
-    private var chatChromeColors: ChromeColors {
-        _ = store.themeRevision
-        let t = SessionManager.shared.config.theme
-        return ChromeColors(
-            background: t.background,
-            foreground: t.foreground,
-            cursor: t.cursor,
-            palette: t.palette,
-            isDark: t.isDark,
-            p3: themeColorsAreDisplayP3
-        )
-    }
-
-    private var needsUnstructuredInput: Bool {
-        isNeedsInput && agent?.permission == nil
-    }
-
-    private var needsInputTaskKey: String {
-        "\(pane)/\(needsUnstructuredInput)/\(agent?.statusDetail(blockedKind: paneInfo?.blockedKind) ?? "")"
-    }
-
-    var body: some View {
-        GeometryReader { geo in
-            let wide = geo.size.width > 780
-            let measureWidth: CGFloat = wide ? 740 : .infinity
-            let horizontalPad: CGFloat = wide ? 24 : 16
-
-            ZStack(alignment: .topTrailing) {
-                VStack(spacing: 0) {
-                    timelineScrollArea(measureWidth: measureWidth, horizontalPad: horizontalPad)
-
-                    VStack(spacing: 8) {
-                        if let prompt = pendingPrompt {
-                            InlinePermissionDock(
-                                prompt: prompt,
-                                agentName: agent?.name,
-                                agentStatus: agent?.status,
-                                supportsPermissionActions: permissionStore.supportsPermissionActions(pane.host),
-                                supportsInterrupt: permissionStore.supportsAgentInterrupt(pane.host),
-                                showWorkingInterruptPill: false,
-                                isSubmitting: permissionStore.isSubmitting(pane, promptId: prompt.id),
-                                isInterrupting: permissionStore.isInterrupting(pane),
-                                errorMessage: permissionStore.lastErrors[pane],
-                                chrome: chatChromeColors,
-                                dockState: $viewModel.permissionDockState,
-                                onAction: { action in
-                                    permissionStore.answerPermission(pane: pane, promptId: prompt.id, action: action)
-                                },
-                                onInterrupt: {
-                                    permissionStore.interruptAgent(pane: pane)
-                                },
-                                onDismissError: {
-                                    permissionStore.clearError(for: pane)
-                                },
-                                onFocusRequested: { wantsFocus in
-                                    if !wantsFocus {
-                                        onFocusPane()
-                                    }
-                                }
-                            )
-                        } else if needsUnstructuredInput {
-                            AgentMacNeedsInputCard(
-                                pane: pane,
-                                agentName: agent?.name ?? "Agent",
-                                tailLines: tailLines,
-                                loading: loadingTail,
-                                submittingOptionKey: submittingOptionKey,
-                                chrome: chrome,
-                                typography: typography,
-                                onSelectOption: { key in
-                                    submittingOptionKey = key
-                                    store.sendOptionKey(pane: pane, key: key)
-                                },
-                                onSwitchToTerminal: onSwitchToTerminal
-                            )
-                        }
-
-                        if let queued = store.queuedPrompts[pane] {
-                            AgentMacQueuedPromptPill(
-                                queued: queued,
-                                chrome: chrome,
-                                typography: typography,
-                                onSendNow: {
-                                    store.sendQueuedPromptNow(pane: pane) { result in
-                                        if case .failure(let err) = result {
-                                            viewModel.composerBannerError = err.message
-                                        }
-                                    }
-                                },
-                                onEdit: {
-                                    if let restored = store.takeQueuedPromptForEditing(for: pane) {
-                                        viewModel.draftText = restored.text
-                                        viewModel.attachments = restored.attachments
-                                        viewModel.composerFocusToken &+= 1
-                                    }
-                                },
-                                onCancel: {
-                                    store.cancelQueuedPrompt(for: pane)
-                                }
-                            )
-                        }
-
-                        if let err = viewModel.composerBannerError {
-                            HStack(spacing: 8) {
-                                Image(systemName: "exclamationmark.triangle.fill")
-                                    .font(.system(size: typography.metadata))
-                                    .foregroundStyle(Color(nsColor: chrome.warning))
-                                Text(err)
-                                    .font(.system(size: typography.caption))
-                                    .foregroundStyle(Color(nsColor: chrome.contentPrimary))
-                                    .lineLimit(2)
-                                Spacer()
-                                Button {
-                                    viewModel.composerBannerError = nil
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: typography.scaled(10), weight: .medium))
-                                        .foregroundStyle(Color(nsColor: chrome.contentTertiary))
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
-                            .background(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(Color(nsColor: chrome.surfaceRaised))
-                            )
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
-                            )
-                        }
-
-                        AgentMacComposerView(
-                            pane: pane,
-                            agentName: agent?.name ?? "Agent",
-                            isWorking: isWorking,
-                            isSending: store.sendingPanes.contains(pane),
-                            chrome: chrome,
-                            typography: typography,
-                            store: store,
-                            draftText: $viewModel.draftText,
-                            attachments: $viewModel.attachments,
-                            focusToken: viewModel.composerFocusToken,
-                            onRegisterTextView: onRegisterComposerTextView,
-                            onFocusPane: onFocusPane,
-                            onError: { viewModel.composerBannerError = $0 },
-                            onSend: handleSendOrQueue,
-                            onInterrupt: {
-                                store.interruptAgent(pane: pane) { err in
-                                    if let err { viewModel.composerBannerError = err }
-                                }
-                            },
-                            onQuickLookAttachment: { att in
-                                if let url = att.localURL {
-                                    onQuickLookPath(url.path)
-                                } else if let data = att.imageData,
-                                          let temp = store.materializeQLTempFile(for: pane, data: data, mimeType: att.mimeType, preferredName: att.filename) {
-                                    onQuickLookPath(temp.path)
-                                }
-                            }
-                        )
-                    }
-                    .frame(maxWidth: measureWidth)
-                    .padding(.horizontal, horizontalPad)
-                    .padding(.top, 6)
-                    .padding(.bottom, 12)
-                    .frame(maxWidth: .infinity)
-                }
-
-                // Floating Find Bar or Terminal escape pill
-                VStack(alignment: .trailing, spacing: 8) {
-                    if viewModel.showsFloatingTerminalPill {
-                        Button(action: onSwitchToTerminal) {
-                            HStack(spacing: 5) {
-                                Image(systemName: "terminal")
-                                    .font(.system(size: 11, weight: .medium))
-                                Text("Terminal")
-                                    .font(.system(size: 11.5, weight: .medium))
-                            }
-                            .foregroundStyle(Color(nsColor: chrome.contentPrimary))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .fixedSize()
-                            .background(
-                                Capsule()
-                                    .fill(Color(nsColor: chrome.surfaceRaised).opacity(0.94))
-                            )
-                            .overlay(
-                                Capsule()
-                                    .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
-                            )
-                            .shadow(color: Color.black.opacity(chrome.isDark ? 0.25 : 0.08), radius: 6, y: 2)
-                        }
-                        .buttonStyle(.plain)
-                        .fixedSize()
-                        .help("Return to Terminal (⇧⌘M)")
-                    }
-
-                    if viewModel.isFindVisible {
-                        AgentMacFindBar(
-                            query: $viewModel.findQuery,
-                            matchCount: viewModel.findMatches.count,
-                            activeIndex: viewModel.activeFindMatchIndex,
-                            focusToken: viewModel.findFocusToken,
-                            chrome: chrome,
-                            onNext: { viewModel.stepFind(forward: true) },
-                            onPrevious: { viewModel.stepFind(forward: false) },
-                            onClose: {
-                                viewModel.isFindVisible = false
-                                viewModel.findQuery = ""
-                                viewModel.findMatches = []
-                                viewModel.composerFocusToken &+= 1
-                            }
-                        )
-                    }
-                }
-                .padding(.top, 10)
-                .padding(.trailing, 14)
-            }
-            .background(Color(nsColor: chrome.canvas))
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(
-                        isDragTargeted ? Color(nsColor: chrome.accent) : Color.clear,
-                        lineWidth: 2
-                    )
-                    .padding(4)
-            )
-            .overlay(
-                Color(nsColor: chrome.surface)
-                    .opacity(viewModel.isDimmed ? Double(min(0.35, SessionManager.shared.config.unfocusedSplitDim)) : 0)
-                    .allowsHitTesting(false)
-            )
-            .onDrop(of: [.fileURL, .image, .png], isTargeted: $isDragTargeted) { providers in
-                handleDropProviders(providers)
-            }
-            .sheet(isPresented: Binding(
-                get: { viewModel.lightboxGallery != nil },
-                set: { if !$0 { viewModel.lightboxGallery = nil } }
-            )) {
-                if let gallery = viewModel.lightboxGallery {
-                    AgentMacMediaLightboxView(
-                        pane: pane,
-                        items: gallery.items,
-                        initialIndex: gallery.index,
-                        chrome: chrome,
-                        store: store,
-                        onQuickLook: { media in
-                            viewModel.lightboxGallery = nil
-                            onQuickLookMedia(media)
-                        },
-                        onClose: { viewModel.lightboxGallery = nil }
-                    )
-                }
-            }
-            .onChange(of: viewModel.findQuery) { _, _ in
-                viewModel.updateFindMatches(in: stream.displayItems)
-            }
-            .onChange(of: stream.displayItems.count) { _, _ in
-                if viewModel.isFindVisible && !viewModel.findQuery.isEmpty {
-                    viewModel.updateFindMatches(in: stream.displayItems)
-                }
-            }
-            .task(id: needsInputTaskKey) {
-                tailTask?.cancel()
-                tailTask = nil
-                submittingOptionKey = nil
-                guard needsUnstructuredInput else {
-                    loadingTail = false
-                    tailLines = nil
-                    return
-                }
-                loadingTail = true
-                store.captureTail(pane: pane, lines: 40) { text in
-                    loadingTail = false
-                    tailLines = text
-                }
-                try? await Task.sleep(for: .milliseconds(650))
-                guard !Task.isCancelled, needsUnstructuredInput else { return }
-                store.captureTail(pane: pane, lines: 40) { text in
-                    tailLines = text
-                }
-            }
-        }
-    }
-
-    // MARK: Timeline Area
+    private var horizontalPad: CGFloat { isWide ? 24 : 16 }
 
     private var topScrollPadding: CGFloat {
         switch (viewModel.showsFloatingTerminalPill, viewModel.isFindVisible) {
@@ -923,350 +766,116 @@ struct AgentChatPaneView: View {
         }
     }
 
-    private func timelineScrollArea(measureWidth: CGFloat, horizontalPad: CGFloat) -> some View {
-        let summaries = AgentChatDisplayItem.turnSummaries(
-            in: stream.displayItems,
-            gitRoot: paneInfo?.git?.root,
-            cwd: paneInfo?.cwd
-        )
-        let activeMatchID = viewModel.activeFindMatchID
-
-        return ZStack(alignment: .bottom) {
-            ScrollViewReader { proxy in
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 20) {
-                        if stream.hasMore {
-                            HStack {
-                                Spacer()
-                                Button {
-                                    if stream.earliestSeq != nil {
-                                        store.loadOlder(pane, limit: 150)
-                                    }
-                                } label: {
-                                    HStack(spacing: 6) {
-                                        if stream.isLoadingOlder {
-                                            ProgressView().controlSize(.mini)
-                                        } else {
-                                            Image(systemName: "arrow.up")
-                                                .font(.system(size: 10.5, weight: .semibold))
-                                        }
-                                        Text(stream.isLoadingOlder ? "Loading earlier turns…" : "Load earlier turns")
-                                            .font(.system(size: typography.caption, weight: .medium))
-                                    }
-                                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 5)
-                                    .background(
-                                        Capsule().fill(Color(nsColor: chrome.surface))
-                                    )
-                                    .overlay(
-                                        Capsule().strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
-                                    )
-                                }
-                                .buttonStyle(.plain)
-                                .disabled(stream.isLoadingOlder)
-                                Spacer()
-                            }
-                            .padding(.top, 6)
-                        }
-
-                        if stream.isLoading && stream.displayItems.isEmpty {
-                            HStack(spacing: 10) {
-                                ProgressView().controlSize(.small)
-                                Text("Loading conversation…")
-                                    .font(.system(size: typography.emptySubtitle))
-                                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
-                            }
-                            .frame(maxWidth: .infinity, alignment: .center)
-                            .padding(.vertical, 48)
-                        } else if stream.displayItems.isEmpty {
-                            emptyTranscriptState
-                        } else {
-                            ForEach(stream.displayItems) { item in
-                                let isMatchHighlight = activeMatchID == item.id
-                                timelineItemView(
-                                    item,
-                                    turnSummary: summaries[item.id],
-                                    isSearchActiveMatch: isMatchHighlight
-                                )
-                                .id(item.id)
-                            }
-                        }
-
-                        if isWorking {
-                            liveWorkingRow
-                        }
-
-                        Color.clear
-                            .frame(height: 4)
-                            .id("bottom-anchor")
-                            .onAppear { isPinnedToBottom = true }
-                            .onDisappear { isPinnedToBottom = false }
-                    }
-                    .frame(maxWidth: measureWidth, alignment: .leading)
-                    .padding(.horizontal, horizontalPad)
-                    .padding(.top, topScrollPadding)
-                    .padding(.bottom, 16)
-                    .frame(maxWidth: .infinity)
-                }
-                .onChange(of: stream.items.last?.seq) { _, _ in
-                    if isPinnedToBottom {
-                        proxy.scrollTo("bottom-anchor", anchor: .bottom)
-                    }
-                }
-                .onChange(of: viewModel.scrollToBottomToken) { _, _ in
-                    withAnimation(.easeOut(duration: 0.18)) {
-                        proxy.scrollTo("bottom-anchor", anchor: .bottom)
-                    }
-                }
-                .onChange(of: viewModel.scrollToItemRequest?.token) { _, _ in
-                    if let req = viewModel.scrollToItemRequest {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            proxy.scrollTo(req.id, anchor: .center)
-                        }
-                    }
-                }
-                .onAppear {
-                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
-                }
-
-                if !isPinnedToBottom && !stream.displayItems.isEmpty {
-                    Button {
-                        isPinnedToBottom = true
+    var body: some View {
+        ZStack(alignment: .topTrailing) {
+            VStack(spacing: 0) {
+                AgentChatTimelineView(
+                    pane: pane,
+                    store: store,
+                    stream: stream,
+                    themeState: themeState,
+                    paneState: paneState,
+                    horizontalPad: horizontalPad,
+                    topScrollPadding: topScrollPadding,
+                    activeFindMatchID: viewModel.activeFindMatchID,
+                    scrollToBottomToken: viewModel.scrollToBottomToken,
+                    scrollToItemRequest: viewModel.scrollToItemRequest,
+                    onResend: { text in
+                        viewModel.composerDraft.draftText = text
+                        viewModel.composerFocusToken &+= 1
+                    },
+                    onForkSession: forkAgentSession,
+                    onOpenLightbox: { items, index in
+                        viewModel.lightboxGallery = AgentLightboxGallery(items: items, index: index)
+                    },
+                    onQuickLookMedia: onQuickLookMedia,
+                    onQuickLookPath: onQuickLookPath,
+                    onRunCommandInSplit: runCommandInSiblingSplit,
+                    onOpenFileDiff: onOpenFileDiff,
+                    onScrollToBottom: {
                         viewModel.scrollToBottomToken &+= 1
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "arrow.down")
-                                .font(.system(size: 10.5, weight: .semibold))
-                            Text("Latest")
-                                .font(.system(size: 11.5, weight: .medium))
-                        }
-                        .foregroundStyle(Color(nsColor: chrome.contentPrimary))
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 5)
-                        .fixedSize()
-                        .background(
-                            Capsule()
-                                .fill(Color(nsColor: chrome.surfaceRaised).opacity(0.96))
-                        )
-                        .overlay(
-                            Capsule()
-                                .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
-                        )
-                        .shadow(color: Color.black.opacity(chrome.isDark ? 0.28 : 0.1), radius: 6, y: 2)
-                    }
-                    .buttonStyle(.plain)
-                    .fixedSize()
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 10)
-                    .transition(.opacity.combined(with: .move(edge: .bottom)))
-                }
-            }
-        }
-    }
-
-    private var emptyTranscriptState: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            if let err = stream.error {
-                Text(err)
-                    .font(.system(size: typography.notice))
-                    .foregroundStyle(Color(nsColor: chrome.danger))
-            } else if stream.supportState == .pending {
-                HStack(spacing: 8) {
-                    ProgressView().controlSize(.small)
-                    Text("Waiting for agent session transcript…")
-                        .font(.system(size: typography.emptySubtitle))
-                        .foregroundStyle(Color(nsColor: chrome.contentSecondary))
-                }
-            } else {
-                Text(agent?.name ?? "Agent")
-                    .font(.system(size: typography.emptyTitle, weight: .semibold))
-                    .foregroundStyle(Color(nsColor: chrome.contentPrimary))
-                Text("Send a message below to start or continue this session. Press ⇧⌘M anytime to switch back to Terminal.")
-                    .font(.system(size: typography.emptySubtitle))
-                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
-            }
-        }
-        .padding(.vertical, 36)
-    }
-
-    private var liveWorkingRow: some View {
-        HStack(spacing: 8) {
-            TodoWorkingDots(color: Color(nsColor: chrome.accent))
-            Text(activeToolHeadline)
-                .font(.system(size: typography.activity, weight: .medium))
-                .foregroundStyle(Color(nsColor: chrome.contentSecondary))
-                .lineLimit(1)
-        }
-        .padding(.vertical, 4)
-    }
-
-    private var activeToolHeadline: String {
-        if let active = stream.activeToolLabel, !active.isEmpty {
-            return active
-        }
-        return agent?.statusDetail(blockedKind: paneInfo?.blockedKind) ?? "Working…"
-    }
-
-    @ViewBuilder
-    private func timelineItemView(
-        _ item: AgentChatDisplayItem,
-        turnSummary: AgentTurnSummary?,
-        isSearchActiveMatch: Bool
-    ) -> some View {
-        switch item {
-        case .user(let seq, let text, _):
-            AgentMacUserTurnView(
-                pane: pane,
-                text: text,
-                attachments: resolvedAttachments(forSeq: seq, text: text),
-                chrome: chrome,
-                typography: typography,
-                store: store,
-                isSearchMatch: isSearchActiveMatch,
-                onResend: {
-                    viewModel.draftText = text
-                    viewModel.composerFocusToken &+= 1
-                },
-                onForkSession: {
-                    forkAgentSession()
-                },
-                onOpenLightbox: { items, index in
-                    viewModel.lightboxGallery = (items, index)
-                },
-                onQuickLookMedia: onQuickLookMedia
-            )
-        case .assistant(let seq, let text, _):
-            AgentMacAssistantTurnView(
-                pane: pane,
-                text: text,
-                attachments: stream.attachments(forSeq: seq),
-                turnSummary: turnSummary,
-                chrome: chrome,
-                typography: typography,
-                store: store,
-                isSearchMatch: isSearchActiveMatch,
-                onOpenLightbox: { items, index in
-                    viewModel.lightboxGallery = (items, index)
-                },
-                onQuickLookMedia: onQuickLookMedia,
-                onQuickLookPath: onQuickLookPath,
-                onRunCommandInSplit: { cmd in
-                    runCommandInSiblingSplit(cmd)
-                },
-                onOpenFileDiff: onOpenFileDiff
-            )
-        case .activity(let group):
-            AgentMacActivityRailView(
-                pane: pane,
-                group: group,
-                isLive: isWorking && group.id == lastActivityGroupID,
-                isExpanded: expandedActivityGroups.contains(group.id),
-                expandedThinking: $expandedThinking,
-                expandedTools: $expandedTools,
-                chrome: chrome,
-                typography: typography,
-                onToggleExpand: {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        if expandedActivityGroups.contains(group.id) {
-                            expandedActivityGroups.remove(group.id)
-                        } else {
-                            expandedActivityGroups.insert(group.id)
+                    },
+                    onStreamItemsCountChanged: {
+                        if viewModel.isFindVisible && !viewModel.findQuery.isEmpty {
+                            viewModel.updateFindMatches(in: stream.displayItems)
                         }
                     }
+                )
+
+                AgentChatBottomStackView(
+                    pane: pane,
+                    store: store,
+                    themeState: themeState,
+                    paneState: paneState,
+                    draftState: viewModel.composerDraft,
+                    composerFocusToken: viewModel.composerFocusToken,
+                    horizontalPad: horizontalPad,
+                    onSwitchToTerminal: onSwitchToTerminal,
+                    onFocusPane: onFocusPane,
+                    onRequestComposerFocus: {
+                        viewModel.composerFocusToken &+= 1
+                    },
+                    onScrollToBottom: {
+                        viewModel.scrollToBottomToken &+= 1
+                    },
+                    onRegisterComposerTextView: onRegisterComposerTextView,
+                    onQuickLookPath: onQuickLookPath
+                )
+            }
+
+            AgentChatFloatingControlsView(
+                viewModel: viewModel,
+                themeState: themeState,
+                onSwitchToTerminal: onSwitchToTerminal
+            )
+            .padding(.top, 10)
+            .padding(.trailing, 14)
+        }
+        .background(Color(nsColor: chrome.canvas))
+        .onGeometryChange(for: Bool.self) { proxy in
+            proxy.size.width > 780
+        } action: { nextWide in
+            if isWide != nextWide {
+                isWide = nextWide
+            }
+        }
+        .overlay {
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .strokeBorder(
+                    isDragTargeted ? Color(nsColor: chrome.accent) : Color.clear,
+                    lineWidth: 2
+                )
+                .padding(4)
+                .allowsHitTesting(false)
+        }
+        .overlay {
+            Color(nsColor: chrome.surface)
+                .opacity(viewModel.isDimmed ? Double(min(0.35, SessionManager.shared.config.unfocusedSplitDim)) : 0)
+                .allowsHitTesting(false)
+        }
+        .onDrop(of: [.fileURL, .image, .png], isTargeted: $isDragTargeted) { providers in
+            handleDropProviders(providers)
+        }
+        .sheet(item: $viewModel.lightboxGallery) { gallery in
+            AgentMacMediaLightboxView(
+                pane: pane,
+                items: gallery.items,
+                initialIndex: gallery.index,
+                chrome: chrome,
+                store: store,
+                onQuickLook: { media in
+                    viewModel.lightboxGallery = nil
+                    onQuickLookMedia(media)
                 },
-                onQuickLookPath: onQuickLookPath,
-                onOpenFileDiff: onOpenFileDiff
+                onClose: { viewModel.lightboxGallery = nil }
             )
-        case .notice(_, let text, let isError):
-            HStack(spacing: 8) {
-                Image(systemName: isError ? "exclamationmark.triangle.fill" : "info.circle")
-                    .font(.system(size: typography.activity))
-                    .foregroundStyle(Color(nsColor: isError ? chrome.danger : chrome.contentSecondary))
-                Text(text)
-                    .font(.system(size: typography.notice))
-                    .foregroundStyle(Color(nsColor: isError ? chrome.danger : chrome.contentSecondary))
-            }
-            .padding(.horizontal, 12)
-            .padding(.vertical, 8)
-            .background(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color(nsColor: chrome.surface))
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
-            )
-        case .other(_, let label, let text):
-            VStack(alignment: .leading, spacing: 3) {
-                Text(label)
-                    .font(.system(size: typography.metadata, weight: .semibold))
-                    .foregroundStyle(Color(nsColor: chrome.contentTertiary))
-                if !text.isEmpty {
-                    Text(text)
-                        .font(.system(size: typography.notice))
-                        .foregroundStyle(Color(nsColor: chrome.contentSecondary))
-                }
-            }
-            .padding(.vertical, 2)
         }
-    }
-
-    private var lastActivityGroupID: String? {
-        for item in stream.displayItems.reversed() {
-            if case .activity(let group) = item { return group.id }
-            if case .user = item { break }
-        }
-        return nil
-    }
-
-    private func resolvedAttachments(forSeq seq: UInt64, text: String) -> [AgentMediaRef] {
-        let wire = stream.attachments(forSeq: seq)
-        if !wire.isEmpty { return wire }
-        let cwd = paneInfo?.cwd
-        return ImageReferenceExtractor.extract(from: text).map { ref in
-            .path(
-                id: "v1-\(seq)-\(AgentMediaRef.deterministicDigest(ref.source))",
-                path: ref.source,
-                cwd: cwd,
-                mime: AgentMediaPolicy.mimeType(forPathOrURL: ref.source),
-                alt: ref.alt
-            )
+        .onChange(of: viewModel.findQuery) { _, _ in
+            viewModel.updateFindMatches(in: stream.displayItems)
         }
     }
 
     // MARK: Actions
-
-    private func handleSendOrQueue() {
-        let text = viewModel.draftText
-        let attachments = viewModel.attachments
-        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
-
-        viewModel.composerBannerError = nil
-        if isWorking {
-            store.queuePrompt(pane: pane, text: text, attachments: attachments)
-            viewModel.draftText = ""
-            viewModel.attachments = []
-            viewModel.scrollToBottomToken &+= 1
-            return
-        }
-
-        viewModel.draftText = ""
-        viewModel.attachments = []
-        viewModel.scrollToBottomToken &+= 1
-        store.sendPrompt(pane: pane, text: text, attachments: attachments) { result in
-            if case .failure(let err) = result {
-                viewModel.composerBannerError = err.message
-                AgentChatDraftRestorePolicy.restore(
-                    failedText: text,
-                    failedAttachments: attachments,
-                    intoDraft: &viewModel.draftText,
-                    attachments: &viewModel.attachments
-                )
-            }
-        }
-    }
 
     private func forkAgentSession() {
         guard let tab = SessionManager.shared.tab(for: pane),
@@ -1347,29 +956,797 @@ struct AgentChatPaneView: View {
     }
 
     private func appendAttachment(fromFileURL url: URL) {
+        let draft = viewModel.composerDraft
         Task.detached(priority: .userInitiated) {
             let outcome = AgentChatAttachmentBuilder.loadFileAttachment(at: url)
             await MainActor.run {
                 switch outcome {
                 case .success(let item):
-                    viewModel.attachments.append(item)
+                    draft.attachments.append(item)
                 case .failure(let error):
-                    viewModel.composerBannerError = error.localizedDescription
+                    draft.composerBannerError = error.localizedDescription
                 }
             }
         }
     }
 
     private func appendAttachment(fromPNGData data: Data, filename: String) {
+        let draft = viewModel.composerDraft
         Task.detached(priority: .userInitiated) {
             let outcome = AgentChatAttachmentBuilder.loadMemoryAttachment(data: data, filename: filename)
             await MainActor.run {
                 switch outcome {
                 case .success(let item):
-                    viewModel.attachments.append(item)
+                    draft.attachments.append(item)
                 case .failure(let error):
-                    viewModel.composerBannerError = error.localizedDescription
+                    draft.composerBannerError = error.localizedDescription
                 }
+            }
+        }
+    }
+}
+
+// MARK: - Scoped Timeline, Bottom Stack & Floating Controls
+
+private struct AgentChatTimelineView: View {
+    let pane: PaneKey
+    let store: AgentStreamStore
+    @ObservedObject var stream: PaneAgentStream
+    let themeState: AgentChatThemeState
+    let paneState: AgentPaneLiveState
+    let horizontalPad: CGFloat
+    let topScrollPadding: CGFloat
+    let activeFindMatchID: String?
+    let scrollToBottomToken: Int
+    let scrollToItemRequest: (id: String, token: Int)?
+    let onResend: (String) -> Void
+    let onForkSession: () -> Void
+    let onOpenLightbox: ([AgentMediaRef], Int) -> Void
+    let onQuickLookMedia: (AgentMediaRef) -> Void
+    let onQuickLookPath: (String) -> Void
+    let onRunCommandInSplit: (String) -> Void
+    let onOpenFileDiff: ((String) -> Void)?
+    let onScrollToBottom: () -> Void
+    let onStreamItemsCountChanged: () -> Void
+
+    @State private var expandedActivityGroups: Set<String> = []
+    @State private var expandedThinking: Set<UInt64> = []
+    @State private var expandedTools: Set<String> = []
+    @State private var isPinnedToBottom = true
+
+    private var chrome: ChromePalette {
+        _ = themeState.revision
+        return SessionManager.shared.config.chrome
+    }
+
+    private var chromeColors: ChromeColors {
+        _ = themeState.revision
+        return resolvedChatChromeColors()
+    }
+
+    private var typography: AgentChatTypography {
+        _ = themeState.revision
+        return AgentChatTypography(baseSize: SessionManager.shared.effectiveFontSize)
+    }
+
+    private var lastActivityGroupID: String? {
+        for item in stream.displayItems.reversed() {
+            if case .activity(let group) = item { return group.id }
+            if case .user = item { break }
+        }
+        return nil
+    }
+
+    var body: some View {
+        let currentChrome = chrome
+        let currentChromeColors = chromeColors
+        let currentTypography = typography
+        let gitRoot = paneState.gitRoot
+        let cwd = paneState.cwd
+        let summaries = store.turnSummaries(
+            for: pane,
+            stream: stream,
+            gitRoot: gitRoot,
+            cwd: cwd
+        )
+        let activeActivityID = lastActivityGroupID
+
+        ZStack(alignment: .bottom) {
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 20) {
+                        if stream.hasMore {
+                            HStack {
+                                Spacer()
+                                Button {
+                                    if stream.earliestSeq != nil {
+                                        store.loadOlder(pane, limit: 150)
+                                    }
+                                } label: {
+                                    HStack(spacing: 6) {
+                                        if stream.isLoadingOlder {
+                                            ProgressView().controlSize(.mini)
+                                        } else {
+                                            Image(systemName: "arrow.up")
+                                                .font(.system(size: 10.5, weight: .semibold))
+                                        }
+                                        Text(stream.isLoadingOlder ? "Loading earlier turns…" : "Load earlier turns")
+                                            .font(.system(size: currentTypography.caption, weight: .medium))
+                                    }
+                                    .foregroundStyle(Color(nsColor: currentChrome.contentSecondary))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 5)
+                                    .background(
+                                        Capsule().fill(Color(nsColor: currentChrome.surface))
+                                    )
+                                    .overlay {
+                                        Capsule().strokeBorder(Color(nsColor: currentChrome.stroke), lineWidth: 0.5)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                                .disabled(stream.isLoadingOlder)
+                                Spacer()
+                            }
+                            .padding(.top, 6)
+                        }
+
+                        if stream.isLoading && stream.displayItems.isEmpty {
+                            HStack(spacing: 10) {
+                                ProgressView().controlSize(.small)
+                                Text("Loading conversation…")
+                                    .font(.system(size: currentTypography.emptySubtitle))
+                                    .foregroundStyle(Color(nsColor: currentChrome.contentSecondary))
+                            }
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 48)
+                        } else if stream.displayItems.isEmpty {
+                            emptyTranscriptState(chrome: currentChrome, typography: currentTypography)
+                        } else {
+                            ForEach(stream.displayItems) { item in
+                                AgentMacTimelineRowView(
+                                    pane: pane,
+                                    item: item,
+                                    stream: stream,
+                                    store: store,
+                                    turnSummary: summaries[item.id],
+                                    isSearchActiveMatch: activeFindMatchID == item.id,
+                                    isWorking: paneState.isWorking,
+                                    isLastActivityGroup: activeActivityID == item.id,
+                                    cwd: cwd,
+                                    gitRoot: gitRoot,
+                                    chrome: currentChrome,
+                                    chromeColors: currentChromeColors,
+                                    typography: currentTypography,
+                                    expandedActivityGroups: $expandedActivityGroups,
+                                    expandedThinking: $expandedThinking,
+                                    expandedTools: $expandedTools,
+                                    onResend: onResend,
+                                    onForkSession: onForkSession,
+                                    onOpenLightbox: onOpenLightbox,
+                                    onQuickLookMedia: onQuickLookMedia,
+                                    onQuickLookPath: onQuickLookPath,
+                                    onRunCommandInSplit: onRunCommandInSplit,
+                                    onOpenFileDiff: onOpenFileDiff
+                                )
+                                .id(item.id)
+                            }
+                        }
+
+                        if paneState.isWorking {
+                            AgentMacLiveWorkingRow(
+                                stream: stream,
+                                paneState: paneState,
+                                chrome: currentChrome,
+                                typography: currentTypography
+                            )
+                        }
+
+                        Color.clear
+                            .frame(height: 4)
+                            .id("bottom-anchor")
+                            .onAppear { isPinnedToBottom = true }
+                            .onDisappear { isPinnedToBottom = false }
+                    }
+                    .frame(maxWidth: 740, alignment: .leading)
+                    .padding(.horizontal, horizontalPad)
+                    .padding(.top, topScrollPadding)
+                    .padding(.bottom, 16)
+                    .frame(maxWidth: .infinity)
+                }
+                .onChange(of: stream.items.last?.seq) { _, _ in
+                    if isPinnedToBottom {
+                        proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                    }
+                }
+                .onChange(of: stream.displayItems.count) { _, _ in
+                    onStreamItemsCountChanged()
+                }
+                .onChange(of: scrollToBottomToken) { _, _ in
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                    }
+                }
+                .onChange(of: scrollToItemRequest?.token) { _, _ in
+                    if let req = scrollToItemRequest {
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            proxy.scrollTo(req.id, anchor: .center)
+                        }
+                    }
+                }
+                .onAppear {
+                    proxy.scrollTo("bottom-anchor", anchor: .bottom)
+                }
+
+                if !isPinnedToBottom && !stream.displayItems.isEmpty {
+                    Button {
+                        isPinnedToBottom = true
+                        onScrollToBottom()
+                    } label: {
+                        HStack(spacing: 5) {
+                            Image(systemName: "arrow.down")
+                                .font(.system(size: 10.5, weight: .semibold))
+                            Text("Latest")
+                                .font(.system(size: 11.5, weight: .medium))
+                        }
+                        .foregroundStyle(Color(nsColor: currentChrome.contentPrimary))
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 5)
+                        .fixedSize()
+                        .floatingGlassCapsule(
+                            tint: Color(nsColor: currentChrome.surfaceRaised).opacity(currentChrome.isDark ? 0.35 : 0.48),
+                            fallbackFill: Color(nsColor: currentChrome.surfaceRaised).opacity(0.96),
+                            fallbackStroke: Color(nsColor: currentChrome.stroke),
+                            fallbackStrokeWidth: 0.5,
+                            fallbackShadowColor: Color.black.opacity(currentChrome.isDark ? 0.28 : 0.1),
+                            fallbackShadowRadius: 6,
+                            fallbackShadowY: 2,
+                            interactive: true
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .fixedSize()
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 10)
+                    .transition(.opacity.combined(with: .move(edge: .bottom)))
+                }
+            }
+        }
+    }
+
+    private func emptyTranscriptState(chrome: ChromePalette, typography: AgentChatTypography) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let err = stream.error {
+                Text(err)
+                    .font(.system(size: typography.notice))
+                    .foregroundStyle(Color(nsColor: chrome.danger))
+            } else if stream.supportState == .pending {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Waiting for agent session transcript…")
+                        .font(.system(size: typography.emptySubtitle))
+                        .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                }
+            } else {
+                Text(paneState.agentName)
+                    .font(.system(size: typography.emptyTitle, weight: .semibold))
+                    .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                Text("Send a message below to start or continue this session. Press ⇧⌘M anytime to switch back to Terminal.")
+                    .font(.system(size: typography.emptySubtitle))
+                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+            }
+        }
+        .padding(.vertical, 36)
+    }
+}
+
+private struct AgentMacLiveWorkingRow: View {
+    let stream: PaneAgentStream
+    let paneState: AgentPaneLiveState
+    let chrome: ChromePalette
+    let typography: AgentChatTypography
+
+    private var headline: String {
+        if let active = stream.activeToolLabel, !active.isEmpty {
+            return active
+        }
+        return paneState.statusDetail ?? "Working…"
+    }
+
+    var body: some View {
+        HStack(spacing: 8) {
+            TodoWorkingDots(color: Color(nsColor: chrome.accent))
+            Text(headline)
+                .font(.system(size: typography.activity, weight: .medium))
+                .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                .lineLimit(1)
+        }
+        .padding(.vertical, 4)
+    }
+}
+
+/// Concrete uniform row wrapper so `LazyVStack` inside `ForEach(stream.displayItems)` stays on
+/// SwiftUI's fast single-view-type identity path instead of diffing a bare heterogeneous `switch`.
+private struct AgentMacTimelineRowView: View {
+    let pane: PaneKey
+    let item: AgentChatDisplayItem
+    let stream: PaneAgentStream
+    let store: AgentStreamStore
+    let turnSummary: AgentTurnSummary?
+    let isSearchActiveMatch: Bool
+    let isWorking: Bool
+    let isLastActivityGroup: Bool
+    let cwd: String?
+    let gitRoot: String?
+    let chrome: ChromePalette
+    let chromeColors: ChromeColors
+    let typography: AgentChatTypography
+    @Binding var expandedActivityGroups: Set<String>
+    @Binding var expandedThinking: Set<UInt64>
+    @Binding var expandedTools: Set<String>
+    let onResend: (String) -> Void
+    let onForkSession: () -> Void
+    let onOpenLightbox: ([AgentMediaRef], Int) -> Void
+    let onQuickLookMedia: (AgentMediaRef) -> Void
+    let onQuickLookPath: (String) -> Void
+    let onRunCommandInSplit: (String) -> Void
+    let onOpenFileDiff: ((String) -> Void)?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            switch item {
+            case .user(let seq, let text, _):
+                AgentMacUserTurnView(
+                    pane: pane,
+                    text: text,
+                    attachments: resolvedAttachments(forSeq: seq, text: text),
+                    chrome: chrome,
+                    typography: typography,
+                    store: store,
+                    isSearchMatch: isSearchActiveMatch,
+                    onResend: { onResend(text) },
+                    onForkSession: onForkSession,
+                    onOpenLightbox: onOpenLightbox,
+                    onQuickLookMedia: onQuickLookMedia
+                )
+            case .assistant(let seq, let text, _):
+                AgentMacAssistantTurnView(
+                    pane: pane,
+                    text: text,
+                    attachments: stream.attachments(forSeq: seq),
+                    turnSummary: turnSummary,
+                    cwd: cwd,
+                    chrome: chrome,
+                    chromeColors: chromeColors,
+                    typography: typography,
+                    store: store,
+                    isSearchMatch: isSearchActiveMatch,
+                    onOpenLightbox: onOpenLightbox,
+                    onQuickLookMedia: onQuickLookMedia,
+                    onQuickLookPath: onQuickLookPath,
+                    onRunCommandInSplit: onRunCommandInSplit,
+                    onOpenFileDiff: onOpenFileDiff
+                )
+            case .activity(let group):
+                AgentMacActivityRailView(
+                    pane: pane,
+                    group: group,
+                    isLive: isWorking && isLastActivityGroup,
+                    isExpanded: expandedActivityGroups.contains(group.id),
+                    expandedThinking: $expandedThinking,
+                    expandedTools: $expandedTools,
+                    gitRoot: gitRoot,
+                    cwd: cwd,
+                    chrome: chrome,
+                    typography: typography,
+                    onToggleExpand: {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            if expandedActivityGroups.contains(group.id) {
+                                expandedActivityGroups.remove(group.id)
+                            } else {
+                                expandedActivityGroups.insert(group.id)
+                            }
+                        }
+                    },
+                    onQuickLookPath: onQuickLookPath,
+                    onOpenFileDiff: onOpenFileDiff
+                )
+            case .notice(_, let text, let isError):
+                HStack(spacing: 8) {
+                    Image(systemName: isError ? "exclamationmark.triangle.fill" : "info.circle")
+                        .font(.system(size: typography.activity))
+                        .foregroundStyle(Color(nsColor: isError ? chrome.danger : chrome.contentSecondary))
+                    Text(text)
+                        .font(.system(size: typography.notice))
+                        .foregroundStyle(Color(nsColor: isError ? chrome.danger : chrome.contentSecondary))
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color(nsColor: chrome.surface))
+                )
+                .overlay {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
+                }
+            case .other(_, let label, let text):
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(label)
+                        .font(.system(size: typography.metadata, weight: .semibold))
+                        .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                    if !text.isEmpty {
+                        Text(text)
+                            .font(.system(size: typography.notice))
+                            .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                    }
+                }
+                .padding(.vertical, 2)
+            }
+        }
+    }
+
+    private func resolvedAttachments(forSeq seq: UInt64, text: String) -> [AgentMediaRef] {
+        let wire = stream.attachments(forSeq: seq)
+        if !wire.isEmpty { return wire }
+        return ImageReferenceExtractor.extract(from: text).map { ref in
+            .path(
+                id: "v1-\(seq)-\(AgentMediaRef.deterministicDigest(ref.source))",
+                path: ref.source,
+                cwd: cwd,
+                mime: AgentMediaPolicy.mimeType(forPathOrURL: ref.source),
+                alt: ref.alt
+            )
+        }
+    }
+}
+
+private struct AgentChatBottomStackView: View {
+    let pane: PaneKey
+    let store: AgentStreamStore
+    let themeState: AgentChatThemeState
+    let paneState: AgentPaneLiveState
+    let draftState: ComposerDraftState
+    let composerFocusToken: Int
+    let horizontalPad: CGFloat
+    let onSwitchToTerminal: @MainActor () -> Void
+    let onFocusPane: @MainActor () -> Void
+    let onRequestComposerFocus: @MainActor () -> Void
+    let onScrollToBottom: @MainActor () -> Void
+    let onRegisterComposerTextView: @MainActor (NSTextView?) -> Void
+    let onQuickLookPath: @MainActor (String) -> Void
+
+    @State private var permissionState: AgentPanePermissionState
+    @State private var permissionDockState = InlinePermissionDock.DockState()
+    @State private var tailLines: String? = nil
+    @State private var loadingTail = false
+    @State private var submittingOptionKey: String? = nil
+
+    init(
+        pane: PaneKey,
+        store: AgentStreamStore,
+        themeState: AgentChatThemeState,
+        paneState: AgentPaneLiveState,
+        draftState: ComposerDraftState,
+        composerFocusToken: Int,
+        horizontalPad: CGFloat,
+        onSwitchToTerminal: @escaping @MainActor () -> Void,
+        onFocusPane: @escaping @MainActor () -> Void,
+        onRequestComposerFocus: @escaping @MainActor () -> Void,
+        onScrollToBottom: @escaping @MainActor () -> Void,
+        onRegisterComposerTextView: @escaping @MainActor (NSTextView?) -> Void,
+        onQuickLookPath: @escaping @MainActor (String) -> Void
+    ) {
+        self.pane = pane
+        self.store = store
+        self.themeState = themeState
+        self.paneState = paneState
+        self.draftState = draftState
+        self.composerFocusToken = composerFocusToken
+        self.horizontalPad = horizontalPad
+        self.onSwitchToTerminal = onSwitchToTerminal
+        self.onFocusPane = onFocusPane
+        self.onRequestComposerFocus = onRequestComposerFocus
+        self.onScrollToBottom = onScrollToBottom
+        self.onRegisterComposerTextView = onRegisterComposerTextView
+        self.onQuickLookPath = onQuickLookPath
+        _permissionState = State(initialValue: AgentPanePermissionState(pane: pane))
+    }
+
+    private var chrome: ChromePalette {
+        _ = themeState.revision
+        return SessionManager.shared.config.chrome
+    }
+
+    private var typography: AgentChatTypography {
+        _ = themeState.revision
+        return AgentChatTypography(baseSize: SessionManager.shared.effectiveFontSize)
+    }
+
+    private var chatChromeColors: ChromeColors {
+        _ = themeState.revision
+        return resolvedChatChromeColors()
+    }
+
+    private var needsInputTaskKey: String {
+        "\(pane)/\(paneState.isNeedsUnstructuredInput)/\(paneState.statusDetail ?? "")"
+    }
+
+    var body: some View {
+        let currentChrome = chrome
+        let currentTypography = typography
+
+        VStack(spacing: 8) {
+            if let prompt = permissionState.prompt {
+                InlinePermissionDock(
+                    prompt: prompt,
+                    agentName: paneState.agentName,
+                    agentStatus: paneState.agentStatus,
+                    supportsPermissionActions: permissionState.supportsPermissionActions,
+                    supportsInterrupt: permissionState.supportsInterrupt,
+                    showWorkingInterruptPill: false,
+                    isSubmitting: permissionState.isSubmitting,
+                    isInterrupting: permissionState.isInterrupting,
+                    errorMessage: permissionState.errorMessage,
+                    chrome: chatChromeColors,
+                    dockState: $permissionDockState,
+                    onAction: { action in
+                        permissionState.answerPermission(promptId: prompt.id, action: action)
+                    },
+                    onInterrupt: {
+                        permissionState.interruptAgent()
+                    },
+                    onDismissError: {
+                        permissionState.clearError()
+                    },
+                    onFocusRequested: { wantsFocus in
+                        if !wantsFocus {
+                            onFocusPane()
+                        }
+                    }
+                )
+            } else if paneState.isNeedsUnstructuredInput {
+                AgentMacNeedsInputCard(
+                    pane: pane,
+                    agentName: paneState.agentName,
+                    tailLines: tailLines,
+                    loading: loadingTail,
+                    submittingOptionKey: submittingOptionKey,
+                    chrome: currentChrome,
+                    typography: currentTypography,
+                    onSelectOption: { key in
+                        submittingOptionKey = key
+                        store.sendOptionKey(pane: pane, key: key)
+                    },
+                    onSwitchToTerminal: onSwitchToTerminal
+                )
+            }
+
+            if let queued = paneState.queuedPrompt {
+                AgentMacQueuedPromptPill(
+                    queued: queued,
+                    chrome: currentChrome,
+                    typography: currentTypography,
+                    onSendNow: {
+                        store.sendQueuedPromptNow(pane: pane) { result in
+                            if case .failure(let err) = result {
+                                draftState.composerBannerError = err.message
+                            }
+                        }
+                    },
+                    onEdit: {
+                        if let restored = store.takeQueuedPromptForEditing(for: pane) {
+                            draftState.draftText = restored.text
+                            draftState.attachments = restored.attachments
+                            onRequestComposerFocus()
+                        }
+                    },
+                    onCancel: {
+                        store.cancelQueuedPrompt(for: pane)
+                    }
+                )
+            }
+
+            AgentMacComposerBannerErrorView(
+                draftState: draftState,
+                chrome: currentChrome,
+                typography: currentTypography
+            )
+
+            AgentMacComposerView(
+                pane: pane,
+                agentName: paneState.agentName,
+                isWorking: paneState.isWorking,
+                isSending: paneState.isSending,
+                chrome: currentChrome,
+                typography: currentTypography,
+                store: store,
+                draftState: draftState,
+                focusToken: composerFocusToken,
+                onRegisterTextView: onRegisterComposerTextView,
+                onFocusPane: onFocusPane,
+                onError: { draftState.composerBannerError = $0 },
+                onSend: handleSendOrQueue,
+                onInterrupt: {
+                    store.interruptAgent(pane: pane) { err in
+                        if let err { draftState.composerBannerError = err }
+                    }
+                },
+                onQuickLookAttachment: { att in
+                    if let url = att.localURL {
+                        onQuickLookPath(url.path)
+                    } else if let data = att.imageData,
+                              let temp = store.materializeQLTempFile(for: pane, data: data, mimeType: att.mimeType, preferredName: att.filename) {
+                        onQuickLookPath(temp.path)
+                    }
+                }
+            )
+        }
+        .frame(maxWidth: 740)
+        .padding(.horizontal, horizontalPad)
+        .padding(.top, 6)
+        .padding(.bottom, 12)
+        .frame(maxWidth: .infinity)
+        .onChange(of: paneState.paneInfoRevision) { _, _ in
+            permissionState.refresh(info: SessionManager.shared.panes[pane])
+        }
+        .task(id: needsInputTaskKey) {
+            submittingOptionKey = nil
+            guard paneState.isNeedsUnstructuredInput else {
+                loadingTail = false
+                tailLines = nil
+                return
+            }
+            loadingTail = true
+            store.captureTail(pane: pane, lines: 40) { text in
+                loadingTail = false
+                tailLines = text
+            }
+            try? await Task.sleep(for: .milliseconds(650))
+            guard !Task.isCancelled, paneState.isNeedsUnstructuredInput else { return }
+            store.captureTail(pane: pane, lines: 40) { text in
+                tailLines = text
+            }
+        }
+    }
+
+    private func handleSendOrQueue() {
+        let text = draftState.draftText
+        let attachments = draftState.attachments
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty || !attachments.isEmpty else { return }
+
+        draftState.composerBannerError = nil
+        if paneState.isWorking {
+            store.queuePrompt(pane: pane, text: text, attachments: attachments)
+            draftState.draftText = ""
+            draftState.attachments = []
+            onScrollToBottom()
+            return
+        }
+
+        draftState.draftText = ""
+        draftState.attachments = []
+        onScrollToBottom()
+        store.sendPrompt(pane: pane, text: text, attachments: attachments) { result in
+            if case .failure(let err) = result {
+                draftState.composerBannerError = err.message
+                AgentChatDraftRestorePolicy.restore(
+                    failedText: text,
+                    failedAttachments: attachments,
+                    intoDraft: &draftState.draftText,
+                    attachments: &draftState.attachments
+                )
+            }
+        }
+    }
+}
+
+private struct AgentMacComposerBannerErrorView: View {
+    let draftState: ComposerDraftState
+    let chrome: ChromePalette
+    let typography: AgentChatTypography
+
+    var body: some View {
+        if let err = draftState.composerBannerError {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.triangle.fill")
+                    .font(.system(size: typography.metadata))
+                    .foregroundStyle(Color(nsColor: chrome.warning))
+                Text(err)
+                    .font(.system(size: typography.caption))
+                    .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                    .lineLimit(2)
+                Spacer()
+                Button {
+                    draftState.composerBannerError = nil
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: typography.scaled(10), weight: .medium))
+                        .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .fill(Color(nsColor: chrome.surfaceRaised))
+            )
+            .overlay {
+                RoundedRectangle(cornerRadius: 8, style: .continuous)
+                    .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
+            }
+        }
+    }
+}
+
+private struct AgentChatFloatingControlsView: View {
+    @ObservedObject var viewModel: AgentChatPaneViewModel
+    let themeState: AgentChatThemeState
+    let onSwitchToTerminal: @MainActor () -> Void
+
+    private var chrome: ChromePalette {
+        _ = themeState.revision
+        return SessionManager.shared.config.chrome
+    }
+
+    var body: some View {
+        let currentChrome = chrome
+        if #available(macOS 26, *) {
+            GlassEffectContainer(spacing: 8) {
+                controlsContent(chrome: currentChrome)
+            }
+        } else {
+            controlsContent(chrome: currentChrome)
+        }
+    }
+
+    private func controlsContent(chrome: ChromePalette) -> some View {
+        VStack(alignment: .trailing, spacing: 8) {
+            if viewModel.showsFloatingTerminalPill {
+                Button(action: onSwitchToTerminal) {
+                    HStack(spacing: 5) {
+                        Image(systemName: "terminal")
+                            .font(.system(size: 11, weight: .medium))
+                        Text("Terminal")
+                            .font(.system(size: 11.5, weight: .medium))
+                    }
+                    .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .fixedSize()
+                    .floatingGlassCapsule(
+                        tint: Color(nsColor: chrome.surfaceRaised).opacity(chrome.isDark ? 0.35 : 0.48),
+                        fallbackFill: Color(nsColor: chrome.surfaceRaised).opacity(0.94),
+                        fallbackStroke: Color(nsColor: chrome.stroke),
+                        fallbackStrokeWidth: 0.5,
+                        fallbackShadowColor: Color.black.opacity(chrome.isDark ? 0.25 : 0.08),
+                        fallbackShadowRadius: 6,
+                        fallbackShadowY: 2,
+                        interactive: true
+                    )
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .help("Return to Terminal (⇧⌘M)")
+            }
+
+            if viewModel.isFindVisible {
+                AgentMacFindBar(
+                    query: $viewModel.findQuery,
+                    matchCount: viewModel.findMatches.count,
+                    activeIndex: viewModel.activeFindMatchIndex,
+                    focusToken: viewModel.findFocusToken,
+                    chrome: chrome,
+                    onNext: { viewModel.stepFind(forward: true) },
+                    onPrevious: { viewModel.stepFind(forward: false) },
+                    onClose: {
+                        viewModel.isFindVisible = false
+                        viewModel.findQuery = ""
+                        viewModel.findMatches = []
+                        viewModel.composerFocusToken &+= 1
+                    }
+                )
             }
         }
     }
@@ -1473,13 +1850,13 @@ private struct AgentMacUserTurnView: View {
                         .fill(Color(nsColor: chrome.accent).opacity(chrome.isDark ? 0.08 : 0.055))
                 }
             )
-            .overlay(
+            .overlay {
                 RoundedRectangle(cornerRadius: 14, style: .continuous)
                     .strokeBorder(
                         isSearchMatch ? Color(nsColor: chrome.accent) : Color(nsColor: chrome.stroke),
                         lineWidth: isSearchMatch ? 1.5 : 0.5
                     )
-            )
+            }
 
             if isHovered {
                 HStack(spacing: 2) {
@@ -1495,10 +1872,10 @@ private struct AgentMacUserTurnView: View {
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .fill(Color(nsColor: chrome.surfaceRaised))
                 )
-                .overlay(
+                .overlay {
                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                         .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
-                )
+                }
                 .shadow(color: Color.black.opacity(chrome.isDark ? 0.25 : 0.08), radius: 4, y: 1)
                 .offset(x: -8, y: -10)
             }
@@ -1538,7 +1915,9 @@ private struct AgentMacAssistantTurnView: View {
     let text: String
     let attachments: [AgentMediaRef]
     let turnSummary: AgentTurnSummary?
+    let cwd: String?
     let chrome: ChromePalette
+    let chromeColors: ChromeColors
     let typography: AgentChatTypography
     let store: AgentStreamStore
     let isSearchMatch: Bool
@@ -1550,22 +1929,6 @@ private struct AgentMacAssistantTurnView: View {
 
     @State private var showFilesPopover = false
 
-    private enum RenderSegment: Identifiable {
-        case proseRun(id: String, blocks: [MarkdownBlock])
-        case code(id: String, language: String?, body: String)
-        case table(id: String, headers: [String], alignments: [MarkdownBlock.TableAlignment], rows: [[String]])
-        case image(id: String, alt: String, source: String)
-        case rule(id: String)
-
-        var id: String {
-            switch self {
-            case .proseRun(let id, _), .code(let id, _, _), .table(let id, _, _, _),
-                 .image(let id, _, _), .rule(let id):
-                return id
-            }
-        }
-    }
-
     private func resolvedMediaRef(alt: String, source: String) -> AgentMediaRef {
         if let matched = AgentMediaRef.matchingAttachment(forMarkdownSource: source, in: attachments) {
             return matched
@@ -1573,62 +1936,20 @@ private struct AgentMacAssistantTurnView: View {
         return .path(
             id: "md-\(AgentMediaRef.deterministicDigest(source))",
             path: source,
-            cwd: SessionManager.shared.panes[pane]?.cwd,
+            cwd: cwd ?? SessionManager.shared.panes[pane]?.cwd,
             mime: AgentMediaPolicy.mimeType(forPathOrURL: source),
             alt: alt.isEmpty ? nil : alt
         )
     }
 
-    private var extraAttachments: [AgentMediaRef] {
-        let sources = segments.compactMap { seg -> String? in
-            if case .image(_, _, let source) = seg { return source }
-            return nil
-        }
-        return AgentMediaRef.unmatchedAttachments(notReferencedIn: sources, from: attachments)
-    }
-
-    private var segments: [RenderSegment] {
-        let blocks = MarkdownBlock.split(text)
-        var result: [RenderSegment] = []
-        var pendingProse: [MarkdownBlock] = []
-        var idx = 0
-
-        func flushProse() {
-            guard !pendingProse.isEmpty else { return }
-            result.append(.proseRun(id: "p-\(idx)", blocks: pendingProse))
-            pendingProse.removeAll(keepingCapacity: true)
-            idx += 1
-        }
-
-        for block in blocks {
-            switch block {
-            case .prose, .heading, .list, .blockquote:
-                pendingProse.append(block)
-            case .code(let lang, let body):
-                flushProse()
-                result.append(.code(id: "c-\(idx)", language: lang, body: body))
-                idx += 1
-            case .table(let headers, let alignments, let rows):
-                flushProse()
-                result.append(.table(id: "t-\(idx)", headers: headers, alignments: alignments, rows: rows))
-                idx += 1
-            case .image(let alt, let source):
-                flushProse()
-                result.append(.image(id: "i-\(idx)", alt: alt, source: source))
-                idx += 1
-            case .rule:
-                flushProse()
-                result.append(.rule(id: "r-\(idx)"))
-                idx += 1
-            }
-        }
-        flushProse()
-        return result
-    }
-
     var body: some View {
+        let parsed = AgentAssistantMarkdownCache.shared.parsedTurn(for: text)
+        let extra = attachments.isEmpty
+            ? []
+            : AgentMediaRef.unmatchedAttachments(notReferencedIn: parsed.imageSources, from: attachments)
+
         VStack(alignment: .leading, spacing: 8) {
-            ForEach(segments) { seg in
+            ForEach(parsed.segments) { seg in
                 switch seg {
                 case .proseRun(_, let blocks):
                     SelectableProseTextView(
@@ -1644,6 +1965,7 @@ private struct AgentMacAssistantTurnView: View {
                         language: language,
                         body: body,
                         chrome: chrome,
+                        chromeColors: chromeColors,
                         typography: typography,
                         onRunInSplit: onRunCommandInSplit
                     )
@@ -1677,15 +1999,15 @@ private struct AgentMacAssistantTurnView: View {
                 }
             }
 
-            if !extraAttachments.isEmpty {
+            if !extra.isEmpty {
                 AgentMacMediaGrid(
                     pane: pane,
-                    items: extraAttachments,
+                    items: extra,
                     chrome: chrome,
                     store: store,
                     onOpenLightbox: { _, idx in
-                        let gallery = attachments.isEmpty ? extraAttachments : attachments
-                        let tapped = extraAttachments[idx]
+                        let gallery = attachments.isEmpty ? extra : attachments
+                        let tapped = extra[idx]
                         let mappedIdx = gallery.firstIndex(where: { $0.id == tapped.id }) ?? idx
                         onOpenLightbox(gallery, mappedIdx)
                     },
@@ -1698,11 +2020,11 @@ private struct AgentMacAssistantTurnView: View {
             }
         }
         .padding(.vertical, 2)
-        .overlay(
+        .overlay {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(isSearchMatch ? Color(nsColor: chrome.accent) : Color.clear, lineWidth: 1.5)
                 .padding(-6)
-        )
+        }
     }
 
     private func turnSummaryFooter(_ summary: AgentTurnSummary) -> some View {
@@ -1819,21 +2141,36 @@ struct SelectableProseTextView: NSViewRepresentable {
         return tv
     }
 
+    struct ProseChromeKey: Equatable {
+        let isDark: Bool
+        let contentPrimary: NSColor
+        let contentSecondary: NSColor
+        let contentTertiary: NSColor
+        let accent: NSColor
+        let surfaceRaised: NSColor
+
+        @MainActor
+        init(chrome: ChromePalette) {
+            self.isDark = chrome.isDark
+            self.contentPrimary = chrome.contentPrimary
+            self.contentSecondary = chrome.contentSecondary
+            self.contentTertiary = chrome.contentTertiary
+            self.accent = chrome.accent
+            self.surfaceRaised = chrome.surfaceRaised
+        }
+    }
+
+    struct ProseRenderKey: Equatable {
+        let blocks: [MarkdownBlock]
+        let chrome: ProseChromeKey
+        let typography: AgentChatTypography
+    }
+
     func updateNSView(_ nsView: ProseNSTextView, context: Context) {
         context.coordinator.pane = pane
         context.coordinator.onQuickLookPath = onQuickLookPath
         context.coordinator.onOpenFileDiff = onOpenFileDiff
-
-        nsView.linkTextAttributes = [
-            .foregroundColor: chrome.accent,
-            .underlineStyle: NSUnderlineStyle.single.rawValue,
-        ]
-
-        let attr = Self.buildAttributedString(blocks: blocks, chrome: chrome, typography: typography)
-        if nsView.attributedString() != attr {
-            nsView.textStorage?.setAttributedString(attr)
-            nsView.invalidateIntrinsicContentSize()
-        }
+        context.coordinator.applyIfNeeded(to: nsView, blocks: blocks, chrome: chrome, typography: typography)
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, nsView: ProseNSTextView, context: Context) -> CGSize? {
@@ -1860,11 +2197,47 @@ struct SelectableProseTextView: NSViewRepresentable {
         var pane: PaneKey
         var onQuickLookPath: (String) -> Void
         var onOpenFileDiff: ((String) -> Void)?
+        private(set) var lastRenderKey: ProseRenderKey? = nil
+        private(set) var lastChromeKey: ProseChromeKey? = nil
+        private(set) var rebuildCount: Int = 0
 
         init(pane: PaneKey, onQuickLookPath: @escaping (String) -> Void, onOpenFileDiff: ((String) -> Void)?) {
             self.pane = pane
             self.onQuickLookPath = onQuickLookPath
             self.onOpenFileDiff = onOpenFileDiff
+        }
+
+        @discardableResult
+        func applyIfNeeded(
+            to nsView: ProseNSTextView,
+            blocks: [MarkdownBlock],
+            chrome: ChromePalette,
+            typography: AgentChatTypography
+        ) -> Bool {
+            let chromeKey = ProseChromeKey(chrome: chrome)
+            if lastChromeKey != chromeKey {
+                lastChromeKey = chromeKey
+                nsView.linkTextAttributes = [
+                    .foregroundColor: chrome.accent,
+                    .underlineStyle: NSUnderlineStyle.single.rawValue,
+                ]
+            }
+
+            let key = ProseRenderKey(blocks: blocks, chrome: chromeKey, typography: typography)
+            guard lastRenderKey != key else {
+                return false
+            }
+            lastRenderKey = key
+            rebuildCount += 1
+
+            let attr = SelectableProseTextView.buildAttributedString(
+                blocks: blocks,
+                chrome: chrome,
+                typography: typography
+            )
+            nsView.textStorage?.setAttributedString(attr)
+            nsView.invalidateIntrinsicContentSize()
+            return true
         }
 
         func textView(_ textView: NSTextView, clickedOnLink link: Any, at charIndex: Int) -> Bool {
@@ -2313,27 +2686,117 @@ private struct AgentMacFileActionRow: View {
 
 // MARK: - Code Block & Markdown Table Cards
 
+/// Bounded cache of formatted syntax-highlighted `AttributedString` values keyed by
+/// `(language, text, paletteSignature)` so `AgentMacCodeBlockCard.body` does not rebuild
+/// `AttributedString` on every hover, copy, or line-number toggle.
+final class AgentCodeBlockAttributedCache: @unchecked Sendable {
+    struct PaletteSignature: Hashable, Sendable {
+        struct ColorBits: Hashable, Sendable {
+            let r: UInt64
+            let g: UInt64
+            let b: UInt64
+            let a: UInt64
+
+            init(_ c: ChromeRGBA) {
+                self.r = c.red.bitPattern
+                self.g = c.green.bitPattern
+                self.b = c.blue.bitPattern
+                self.a = c.alpha.bitPattern
+            }
+        }
+
+        let isDark: Bool
+        let surface: ColorBits
+        let contentPrimary: ColorBits
+        let contentTertiary: ColorBits
+        let accent: ColorBits?
+        let success: ColorBits?
+        let warning: ColorBits?
+        let info: ColorBits?
+        let danger: ColorBits?
+
+        nonisolated init(chrome: ChromeColors) {
+            self.isDark = chrome.isDark
+            self.surface = ColorBits(chrome.surface)
+            self.contentPrimary = ColorBits(chrome.contentPrimary)
+            self.contentTertiary = ColorBits(chrome.contentTertiary)
+            self.accent = chrome.accent.map(ColorBits.init)
+            self.success = chrome.success.map(ColorBits.init)
+            self.warning = chrome.warning.map(ColorBits.init)
+            self.info = chrome.info.map(ColorBits.init)
+            self.danger = chrome.danger.map(ColorBits.init)
+        }
+    }
+
+    struct Key: Hashable, Sendable {
+        let language: SyntaxHighlighter.Language
+        let text: String
+        let palette: PaletteSignature
+    }
+
+    static let shared = AgentCodeBlockAttributedCache(maxEntries: 256)
+
+    private let cache: BoundedValueCache<Key, AttributedString>
+
+    init(maxEntries: Int = 256) {
+        self.cache = BoundedValueCache<Key, AttributedString>(maxEntries: maxEntries)
+    }
+
+    var entryCount: Int { cache.entryCount }
+
+    nonisolated func attributedString(
+        for text: String,
+        language: SyntaxHighlighter.Language,
+        chromeColors: ChromeColors
+    ) -> AttributedString {
+        guard text.utf8.count <= SyntaxHighlighter.maxBlockBytes else {
+            let palette = SyntaxHighlighter.Palette(chrome: chromeColors, background: chromeColors.surface)
+            return SyntaxHighlighter.attributedString(
+                tokens: [SyntaxHighlighter.Token(kind: .plain, text: text)],
+                palette: palette
+            )
+        }
+        let key = Key(
+            language: language,
+            text: text,
+            palette: PaletteSignature(chrome: chromeColors)
+        )
+        return cache.value(forKey: key) {
+            let tokens = SyntaxHighlightCache.shared.tokens(for: text, language: language)
+            let palette = SyntaxHighlighter.Palette(chrome: chromeColors, background: chromeColors.surface)
+            return SyntaxHighlighter.attributedString(tokens: tokens, palette: palette)
+        }
+    }
+
+    nonisolated func removeAll() {
+        cache.removeAll()
+    }
+}
+
 private struct AgentMacCodeBlockCard: View {
     let language: String?
     let bodyText: String
     let chrome: ChromePalette
+    let chromeColors: ChromeColors
     let typography: AgentChatTypography
     let onRunInSplit: (String) -> Void
 
     @State private var showLineNumbers = false
     @State private var copied = false
-    @State private var highlightState: KeyedHighlightState<[SyntaxHighlighter.Token]>? = nil
+    @State private var asyncHighlight: (key: AgentCodeBlockAttributedCache.Key, value: AttributedString)? = nil
 
     init(
         language: String?,
         body: String,
         chrome: ChromePalette,
+        chromeColors: ChromeColors,
         typography: AgentChatTypography,
         onRunInSplit: @escaping (String) -> Void
     ) {
         self.language = language
         self.bodyText = body
         self.chrome = chrome
+        self.chromeColors = chromeColors
         self.typography = typography
         self.onRunInSplit = onRunInSplit
     }
@@ -2346,35 +2809,33 @@ private struct AgentMacCodeBlockCard: View {
         detectedLanguage == .shell
     }
 
-    private var highlightKey: String {
-        "\(detectedLanguage.rawValue):\(bodyText.hashValue):\(bodyText.utf8.count)"
-    }
-
-    private var chromeColors: ChromeColors {
-        let theme = SessionManager.shared.config.theme
-        return ChromeColors(
-            background: theme.background,
-            foreground: theme.foreground,
-            cursor: theme.cursor,
-            palette: theme.palette,
-            isDark: theme.isDark,
-            p3: themeColorsAreDisplayP3
+    private var highlightKey: AgentCodeBlockAttributedCache.Key {
+        AgentCodeBlockAttributedCache.Key(
+            language: detectedLanguage,
+            text: bodyText,
+            palette: AgentCodeBlockAttributedCache.PaletteSignature(chrome: chromeColors)
         )
     }
 
     var body: some View {
-        let colors = chromeColors
-        let tokens: [SyntaxHighlighter.Token] = {
-            if let state = highlightState, let cached = state.value(for: highlightKey) {
-                return cached
+        let taskKey = highlightKey
+        let highlighted: AttributedString = {
+            if let cached = asyncHighlight, cached.key == taskKey {
+                return cached.value
             }
             if bodyText.utf8.count <= SyntaxHighlighter.asyncHighlightThresholdBytes {
-                return SyntaxHighlightCache.shared.tokens(for: bodyText, language: detectedLanguage)
+                return AgentCodeBlockAttributedCache.shared.attributedString(
+                    for: bodyText,
+                    language: detectedLanguage,
+                    chromeColors: chromeColors
+                )
             }
-            return [SyntaxHighlighter.Token(kind: .plain, text: bodyText)]
+            let palette = SyntaxHighlighter.Palette(chrome: chromeColors, background: chromeColors.surface)
+            return SyntaxHighlighter.attributedString(
+                tokens: [SyntaxHighlighter.Token(kind: .plain, text: bodyText)],
+                palette: palette
+            )
         }()
-        let palette = SyntaxHighlighter.Palette(chrome: colors, background: colors.surface)
-        let highlighted = SyntaxHighlighter.attributedString(tokens: tokens, palette: palette)
 
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 8) {
@@ -2437,7 +2898,7 @@ private struct AgentMacCodeBlockCard: View {
                 .fill(Color(nsColor: chrome.stroke))
                 .frame(height: 0.5)
 
-            ScrollView(.horizontal, showsIndicators: true) {
+            ScrollView(.horizontal) {
                 HStack(alignment: .top, spacing: 10) {
                     if showLineNumbers {
                         let lines = bodyText.split(separator: "\n", omittingEmptySubsequences: false)
@@ -2462,26 +2923,31 @@ private struct AgentMacCodeBlockCard: View {
                         .padding(.vertical, 10)
                 }
             }
+            .scrollIndicators(.visible)
         }
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(Color(nsColor: chrome.surface))
         )
-        .overlay(
+        .overlay {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
-        )
+        }
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-        .task(id: highlightKey) {
+        .task(id: taskKey) {
             guard bodyText.utf8.count > SyntaxHighlighter.asyncHighlightThresholdBytes else { return }
             let textCopy = bodyText
             let langCopy = detectedLanguage
-            let keyCopy = highlightKey
+            let colorsCopy = chromeColors
             let result = await Task.detached(priority: .userInitiated) {
-                SyntaxHighlightCache.shared.tokens(for: textCopy, language: langCopy)
+                AgentCodeBlockAttributedCache.shared.attributedString(
+                    for: textCopy,
+                    language: langCopy,
+                    chromeColors: colorsCopy
+                )
             }.value
             guard !Task.isCancelled else { return }
-            highlightState = KeyedHighlightState(key: keyCopy, value: result)
+            asyncHighlight = (key: taskKey, value: result)
         }
     }
 }
@@ -2502,7 +2968,7 @@ private struct AgentMacTableCard: View {
     }
 
     var body: some View {
-        ScrollView(.horizontal, showsIndicators: true) {
+        ScrollView(.horizontal) {
             Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
                 GridRow {
                     ForEach(headers.indices, id: \.self) { col in
@@ -2518,7 +2984,7 @@ private struct AgentMacTableCard: View {
                 .background(Color(nsColor: chrome.surfaceRaised).opacity(0.65))
 
                 ForEach(rows.indices, id: \.self) { r in
-                    Divider().overlay(Color(nsColor: chrome.stroke))
+                    Divider().overlay { Color(nsColor: chrome.stroke) }
                     GridRow {
                         ForEach(headers.indices, id: \.self) { col in
                             let cell = col < rows[r].count ? rows[r][col] : ""
@@ -2535,14 +3001,15 @@ private struct AgentMacTableCard: View {
                 }
             }
         }
+        .scrollIndicators(.visible)
         .background(
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(Color(nsColor: chrome.surface))
         )
-        .overlay(
+        .overlay {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
-        )
+        }
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
     }
 }
@@ -2556,14 +3023,13 @@ private struct AgentMacActivityRailView: View {
     let isExpanded: Bool
     @Binding var expandedThinking: Set<UInt64>
     @Binding var expandedTools: Set<String>
+    let gitRoot: String?
+    let cwd: String?
     let chrome: ChromePalette
     let typography: AgentChatTypography
     let onToggleExpand: () -> Void
     let onQuickLookPath: (String) -> Void
     let onOpenFileDiff: ((String) -> Void)?
-
-    private var cwd: String? { SessionManager.shared.panes[pane]?.cwd }
-    private var gitRoot: String? { SessionManager.shared.panes[pane]?.git?.root }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -2703,10 +3169,10 @@ private struct AgentMacActivityRailView: View {
                             RoundedRectangle(cornerRadius: 7, style: .continuous)
                                 .fill(Color(nsColor: chrome.surface))
                         )
-                        .overlay(
+                        .overlay {
                             RoundedRectangle(cornerRadius: 7, style: .continuous)
                                 .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
-                        )
+                        }
                         .padding(.leading, 15)
                 }
             }
@@ -2755,10 +3221,10 @@ private struct AgentMacActivityRailView: View {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(Color(nsColor: chrome.surface))
         )
-        .overlay(
+        .overlay {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
-        )
+        }
     }
 }
 
@@ -2823,6 +3289,7 @@ private struct AgentMacMediaCard: View {
     let onQuickLook: () -> Void
 
     @State private var thumbnail: AgentMediaLoader.LoadedThumbnail? = nil
+    @State private var thumbnailImage: NSImage? = nil
     @State private var loadError: String? = nil
     @State private var isHovered = false
     @State private var retryNonce = 0
@@ -2830,12 +3297,8 @@ private struct AgentMacMediaCard: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         ZStack(alignment: .bottomLeading) {
-            if let thumbnail {
-                let nsImage = NSImage(
-                    cgImage: thumbnail.image,
-                    size: NSSize(width: thumbnail.pixelWidth, height: thumbnail.pixelHeight)
-                )
-                Image(nsImage: nsImage)
+            if let thumbnailImage {
+                Image(nsImage: thumbnailImage)
                     .resizable()
                     .aspectRatio(contentMode: overflowBadge != nil ? .fill : .fit)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -2889,9 +3352,9 @@ private struct AgentMacMediaCard: View {
             }
         }
         .clipShape(shape)
-        .overlay(
+        .overlay {
             shape.strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
-        )
+        }
         .shadow(color: Color.black.opacity(0.08), radius: 5, y: 2)
         .contentShape(shape)
         .onHover { isHovered = $0 }
@@ -2905,9 +3368,19 @@ private struct AgentMacMediaCard: View {
                     if let loaded = try? await AgentMediaLoader.shared.loadOriginalData(
                         scope: scope,
                         fetcher: store.mediaFetcher(for: pane)
-                    ), let img = NSImage(data: loaded.data) {
-                        NSPasteboard.general.clearContents()
-                        NSPasteboard.general.writeObjects([img])
+                    ) {
+                        let rawData = loaded.data
+                        let decoded = await Task.detached(priority: .userInitiated) {
+                            AgentMacMediaLightboxView.decodeFullCGImage(from: rawData)
+                        }.value
+                        if let decoded {
+                            let img = NSImage(
+                                cgImage: decoded,
+                                size: NSSize(width: decoded.width, height: decoded.height)
+                            )
+                            NSPasteboard.general.clearContents()
+                            NSPasteboard.general.writeObjects([img])
+                        }
                     }
                 }
             }
@@ -2938,6 +3411,10 @@ private struct AgentMacMediaCard: View {
                 )
                 guard !Task.isCancelled else { return }
                 thumbnail = loaded
+                thumbnailImage = NSImage(
+                    cgImage: loaded.image,
+                    size: NSSize(width: loaded.pixelWidth, height: loaded.pixelHeight)
+                )
             } catch is CancellationError {
                 return
             } catch {
@@ -2948,7 +3425,7 @@ private struct AgentMacMediaCard: View {
     }
 }
 
-private struct AgentMacMediaLightboxView: View {
+struct AgentMacMediaLightboxView: View {
     let pane: PaneKey
     let items: [AgentMediaRef]
     let initialIndex: Int
@@ -2961,9 +3438,45 @@ private struct AgentMacMediaLightboxView: View {
     @State private var loadedData: AgentMediaLoader.LoadedMedia? = nil
     @State private var fullImage: NSImage? = nil
     @State private var scale: CGFloat = 1.0
+    @State private var gestureBaseScale: CGFloat = 1.0
     @State private var offset: CGSize = .zero
     @State private var dragStart: CGSize = .zero
     @State private var errorMsg: String? = nil
+
+    /// Decodes full-resolution raster image bytes off the main thread via `CGImageSource` with
+    /// immediate decompression (`kCGImageSourceShouldCacheImmediately`) and EXIF orientation applied.
+    nonisolated static func decodeFullCGImage(from data: Data, maxDimension: Int = 8192) -> CGImage? {
+        guard !data.isEmpty else { return nil }
+        let sourceOptions: [CFString: Any] = [
+            kCGImageSourceShouldCache: false,
+        ]
+        guard let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary),
+              CGImageSourceGetCount(source) > 0 else {
+            return nil
+        }
+
+        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let width = (props?[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue ?? 0
+        let height = (props?[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue ?? 0
+        let largestEdge = max(width, height)
+        if largestEdge > 0 {
+            let clamped = max(1, min(largestEdge, maxDimension))
+            let thumbOptions: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceThumbnailMaxPixelSize: clamped,
+            ]
+            if let cg = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
+                return cg
+            }
+        }
+
+        let fallbackOptions: [CFString: Any] = [
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        return CGImageSourceCreateImageAtIndex(source, 0, fallbackOptions as CFDictionary)
+    }
 
     init(
         pane: PaneKey,
@@ -3015,16 +3528,27 @@ private struct AgentMacMediaLightboxView: View {
                         }
                         .keyboardShortcut(.rightArrow, modifiers: [])
                     }
-                    Button { scale = max(0.5, scale - 0.25) } label: {
+                    Button {
+                        scale = max(0.5, scale - 0.25)
+                        gestureBaseScale = scale
+                    } label: {
                         Image(systemName: "minus.magnifyingglass")
                     }
                     .keyboardShortcut("-", modifiers: .command)
-                    Button { scale = 1.0; offset = .zero } label: {
+                    Button {
+                        scale = 1.0
+                        gestureBaseScale = 1.0
+                        offset = .zero
+                        dragStart = .zero
+                    } label: {
                         Text("\(Int((scale * 100).rounded()))%")
                             .font(.system(size: 11.5).monospacedDigit())
                     }
                     .keyboardShortcut("0", modifiers: .command)
-                    Button { scale = min(5.0, scale + 0.25) } label: {
+                    Button {
+                        scale = min(5.0, scale + 0.25)
+                        gestureBaseScale = scale
+                    } label: {
                         Image(systemName: "plus.magnifyingglass")
                     }
                     .keyboardShortcut("+", modifiers: .command)
@@ -3040,7 +3564,7 @@ private struct AgentMacMediaLightboxView: View {
                 .padding(.vertical, 10)
                 .background(Color(nsColor: chrome.surface))
 
-                Divider().overlay(Color(nsColor: chrome.stroke))
+                Divider().overlay { Color(nsColor: chrome.stroke) }
 
                 ZStack {
                     Color(nsColor: chrome.canvas)
@@ -3061,8 +3585,13 @@ private struct AgentMacMediaLightboxView: View {
                                     .onEnded { _ in dragStart = offset }
                             )
                             .gesture(
-                                MagnificationGesture()
-                                    .onChanged { val in scale = min(5.0, max(0.5, val)) }
+                                MagnifyGesture()
+                                    .onChanged { val in
+                                        scale = min(5.0, max(0.5, gestureBaseScale * val.magnification))
+                                    }
+                                    .onEnded { _ in
+                                        gestureBaseScale = scale
+                                    }
                             )
                             .padding(24)
                     } else if let errorMsg {
@@ -3079,6 +3608,7 @@ private struct AgentMacMediaLightboxView: View {
                     fullImage = nil
                     errorMsg = nil
                     scale = 1.0
+                    gestureBaseScale = 1.0
                     offset = .zero
                     dragStart = .zero
                     let scope = store.mediaScope(for: pane, media: media)
@@ -3086,8 +3616,20 @@ private struct AgentMacMediaLightboxView: View {
                     do {
                         let loaded = try await AgentMediaLoader.shared.loadOriginalData(scope: scope, fetcher: fetcher)
                         guard !Task.isCancelled else { return }
+                        let rawData = loaded.data
+                        let decodedCG = await Task.detached(priority: .userInitiated) {
+                            Self.decodeFullCGImage(from: rawData)
+                        }.value
+                        guard !Task.isCancelled else { return }
                         loadedData = loaded
-                        fullImage = NSImage(data: loaded.data)
+                        if let decodedCG {
+                            fullImage = NSImage(
+                                cgImage: decodedCG,
+                                size: NSSize(width: decodedCG.width, height: decodedCG.height)
+                            )
+                        } else {
+                            errorMsg = "Could not decode image."
+                        }
                     } catch is CancellationError {
                         return
                     } catch {
@@ -3193,10 +3735,10 @@ private struct AgentMacNeedsInputCard: View {
                                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                                         .fill(Color(nsColor: chrome.surface))
                                 )
-                                .overlay(
+                                .overlay {
                                     RoundedRectangle(cornerRadius: 7, style: .continuous)
                                         .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
-                                )
+                                }
                             }
                             .buttonStyle(.plain)
                             .disabled(submittingOptionKey != nil)
@@ -3217,10 +3759,10 @@ private struct AgentMacNeedsInputCard: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .fill(Color(nsColor: chrome.surfaceRaised))
         )
-        .overlay(
+        .overlay {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
-        )
+        }
     }
 }
 
@@ -3268,10 +3810,10 @@ private struct AgentMacQueuedPromptPill: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(Color(nsColor: chrome.surfaceRaised))
         )
-        .overlay(
+        .overlay {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
-        )
+        }
     }
 }
 
@@ -3285,8 +3827,7 @@ private struct AgentMacComposerView: View {
     let chrome: ChromePalette
     let typography: AgentChatTypography
     let store: AgentStreamStore
-    @Binding var draftText: String
-    @Binding var attachments: [AgentPendingAttachment]
+    @Bindable var draftState: ComposerDraftState
     let focusToken: Int
     let onRegisterTextView: @MainActor (NSTextView?) -> Void
     let onFocusPane: @MainActor () -> Void
@@ -3335,7 +3876,7 @@ private struct AgentMacComposerView: View {
     }
 
     private var canSend: Bool {
-        !isSending && (!draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !attachments.isEmpty)
+        !isSending && (!draftState.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draftState.attachments.isEmpty)
     }
 
     var body: some View {
@@ -3345,15 +3886,16 @@ private struct AgentMacComposerView: View {
             }
 
             VStack(alignment: .leading, spacing: 8) {
-                if !attachments.isEmpty {
-                    ScrollView(.horizontal, showsIndicators: false) {
+                if !draftState.attachments.isEmpty {
+                    ScrollView(.horizontal) {
                         HStack(spacing: 8) {
-                            ForEach(attachments) { att in
+                            ForEach(draftState.attachments) { att in
                                 attachmentChip(att)
                             }
                         }
                         .padding(.horizontal, 2)
                     }
+                    .scrollIndicators(.hidden)
                 }
 
                 HStack(alignment: .bottom, spacing: 8) {
@@ -3370,7 +3912,7 @@ private struct AgentMacComposerView: View {
                     .help("Attach image")
 
                     ZStack(alignment: .topLeading) {
-                        if draftText.isEmpty {
+                        if draftState.draftText.isEmpty {
                             Text(isWorking ? "Queue a follow-up for \(agentName)…" : "Message \(agentName)…")
                                 .font(.system(size: typography.composer))
                                 .foregroundStyle(Color(nsColor: chrome.contentTertiary))
@@ -3378,7 +3920,7 @@ private struct AgentMacComposerView: View {
                                 .allowsHitTesting(false)
                         }
                         AgentMacComposerTextView(
-                            text: $draftText,
+                            text: $draftState.draftText,
                             measuredHeight: $composerHeight,
                             focusToken: focusToken,
                             isAutocompleteOpen: isAutocompleteOpen,
@@ -3426,10 +3968,10 @@ private struct AgentMacComposerView: View {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(Color(nsColor: chrome.surface))
             )
-            .overlay(
+            .overlay {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .strokeBorder(Color(nsColor: chrome.strokeStrong), lineWidth: 0.5)
-            )
+            }
         }
     }
 
@@ -3497,10 +4039,10 @@ private struct AgentMacComposerView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .fill(Color(nsColor: chrome.surfaceRaised))
         )
-        .overlay(
+        .overlay {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
-        )
+        }
         .shadow(color: Color.black.opacity(chrome.isDark ? 0.28 : 0.1), radius: 8, y: 2)
     }
 
@@ -3511,7 +4053,7 @@ private struct AgentMacComposerView: View {
             } label: {
                 ZStack {
                     if let cg = att.thumbnail {
-                        Image(nsImage: NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height)))
+                        Image(decorative: cg, scale: 1.0)
                             .resizable()
                             .aspectRatio(contentMode: .fill)
                     } else {
@@ -3522,16 +4064,16 @@ private struct AgentMacComposerView: View {
                 .frame(width: 54, height: 54)
                 .background(Color(nsColor: chrome.surfaceRaised))
                 .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-                .overlay(
+                .overlay {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
-                )
+                }
             }
             .buttonStyle(.plain)
             .help(att.filename)
 
             Button {
-                attachments.removeAll { $0.id == att.id }
+                draftState.attachments.removeAll { $0.id == att.id }
             } label: {
                 Image(systemName: "xmark.circle.fill")
                     .font(.system(size: 13))
@@ -3568,16 +4110,16 @@ private struct AgentMacComposerView: View {
             let visible = Array(pathSuggestions.prefix(8))
             guard visible.indices.contains(idx) else { return }
             let chosen = visible[idx].path
-            let ns = draftText as NSString
+            let ns = draftState.draftText as NSString
             if range.location != NSNotFound, range.location + range.length <= ns.length {
-                draftText = ns.replacingCharacters(in: range, with: "@\(chosen) ")
+                draftState.draftText = ns.replacingCharacters(in: range, with: "@\(chosen) ")
             }
             autocompleteMode = nil
             pathSuggestions = []
         case .slash:
             let visible = Array(filteredSlashHints.prefix(8))
             guard visible.indices.contains(idx) else { return }
-            draftText = visible[idx].command + " "
+            draftState.draftText = visible[idx].command + " "
             autocompleteMode = nil
         case nil:
             break
@@ -3643,13 +4185,14 @@ private struct AgentMacComposerView: View {
     }
 
     private func attachPasted(dataList: [Data], urls: [URL]) {
+        let draft = draftState
         for url in urls where url.isFileURL {
             Task.detached(priority: .userInitiated) {
                 let outcome = AgentChatAttachmentBuilder.loadFileAttachment(at: url)
                 await MainActor.run {
                     switch outcome {
                     case .success(let item):
-                        attachments.append(item)
+                        draft.attachments.append(item)
                     case .failure(let error):
                         onError(error.localizedDescription)
                     }
@@ -3663,7 +4206,7 @@ private struct AgentMacComposerView: View {
                 await MainActor.run {
                     switch outcome {
                     case .success(let item):
-                        attachments.append(item)
+                        draft.attachments.append(item)
                     case .failure(let error):
                         onError(error.localizedDescription)
                     }
@@ -3932,10 +4475,10 @@ private struct AgentMacFindBar: View {
             RoundedRectangle(cornerRadius: ChromeRadius.control, style: .continuous)
                 .fill(Color(nsColor: chrome.surfaceRaised).opacity(0.96))
         )
-        .overlay(
+        .overlay {
             RoundedRectangle(cornerRadius: ChromeRadius.control, style: .continuous)
                 .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
-        )
+        }
         .shadow(color: Color.black.opacity(chrome.isDark ? 0.25 : 0.1), radius: 6, y: 2)
         .onAppear { isFocused = true }
         .onChange(of: focusToken) { _, _ in isFocused = true }
