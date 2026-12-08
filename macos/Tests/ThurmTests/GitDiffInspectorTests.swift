@@ -1,5 +1,7 @@
 import AppKit
 import Metal
+import Observation
+import os
 import XCTest
 @testable import Thurm
 
@@ -1560,30 +1562,47 @@ final class GitDiffInspectorTests: XCTestCase {
         XCTAssertEqual(state.expandedFiles, Set(["small.swift", "hugeBytes.swift"]))
     }
 
-    func testGitDiffReviewCoordinatorCommentDraftAndTransferProgressDoNotFireObjectWillChange() {
+    func testDraftAndTransferProgressChangesDoNotInvalidateCoordinatorProperties() {
         let coordinator = GitDiffReviewCoordinator()
-        var coordinatorChanges = 0
-        var draftChanges = 0
-        var transferChanges = 0
+        let coordinatorChanges = OSAllocatedUnfairLock(initialState: 0)
+        let draftChanges = OSAllocatedUnfairLock(initialState: 0)
+        let transferChanges = OSAllocatedUnfairLock(initialState: 0)
 
-        let c1 = coordinator.objectWillChange.sink { coordinatorChanges += 1 }
-        let c2 = coordinator.draftState.objectWillChange.sink { draftChanges += 1 }
-        let c3 = coordinator.transferProgressState.objectWillChange.sink { transferChanges += 1 }
-        defer {
-            c1.cancel()
-            c2.cancel()
-            c3.cancel()
+        withObservationTracking {
+            _ = coordinator.activeTarget
+            _ = coordinator.selectedFilePath
+            _ = coordinator.selectionAnchorIndex
+            _ = coordinator.selectedLineIndices
+            _ = coordinator.composerFocusToken
+            _ = coordinator.composerError
+            _ = coordinator.isSubmitting
+            _ = coordinator.actionError
+        } onChange: {
+            coordinatorChanges.withLock { $0 += 1 }
         }
 
-        coordinator.commentDraft = "First"
-        coordinator.commentDraft = "Second"
-        coordinator.transferProgressText = "Fetching 10%"
-        coordinator.transferProgressText = "Fetching 50%"
+        for draft in ["First", "Second"] {
+            withObservationTracking {
+                _ = coordinator.draftState.text
+            } onChange: {
+                draftChanges.withLock { $0 += 1 }
+            }
+            coordinator.commentDraft = draft
+        }
 
-        XCTAssertEqual(coordinatorChanges, 0,
-                       "Draft and transfer progress ticks must not fire GitDiffReviewCoordinator.objectWillChange")
-        XCTAssertEqual(draftChanges, 2)
-        XCTAssertEqual(transferChanges, 2)
+        for progress in ["Fetching 10%", "Fetching 50%"] {
+            withObservationTracking {
+                _ = coordinator.transferProgressState.text
+            } onChange: {
+                transferChanges.withLock { $0 += 1 }
+            }
+            coordinator.transferProgressText = progress
+        }
+
+        XCTAssertEqual(coordinatorChanges.withLock { $0 }, 0,
+                       "Draft and transfer progress ticks must not invalidate GitDiffReviewCoordinator observers")
+        XCTAssertEqual(draftChanges.withLock { $0 }, 2)
+        XCTAssertEqual(transferChanges.withLock { $0 }, 2)
         XCTAssertEqual(coordinator.commentDraft, "Second")
         XCTAssertEqual(coordinator.transferProgressText, "Fetching 50%")
     }

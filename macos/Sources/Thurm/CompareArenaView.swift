@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Observation
 import SwiftUI
 
 // MARK: - Compare Arena Models
@@ -72,7 +73,8 @@ struct ArenaUnifiedFileEntry: Identifiable, Equatable, Sendable {
 // MARK: - Compare Arena View Model
 
 @MainActor
-final class CompareArenaModel: ObservableObject {
+@Observable
+final class CompareArenaModel {
     struct Transport: Sendable {
         var loadTasks: @MainActor @Sendable (_ group: String) async -> [TaskRecord]
         var loadDiff: @MainActor @Sendable (_ taskID: String) async throws -> TaskDiffResult
@@ -124,37 +126,37 @@ final class CompareArenaModel: ObservableObject {
     }
 
     let group: String
-    private let transport: Transport
-    var onStateChanged: (() -> Void)?
+    @ObservationIgnored private let transport: Transport
+    @ObservationIgnored var onStateChanged: (() -> Void)?
 
-    @Published private(set) var candidates: [TaskRecord] = []
-    @Published private(set) var diffsByTaskID: [String: TaskDiffResult] = [:]
-    @Published private(set) var diffRevision: UInt64 = 0
-    @Published private(set) var loadingTaskIDs: Set<String> = []
-    @Published private(set) var errorsByTaskID: [String: String] = [:]
+    private(set) var candidates: [TaskRecord] = []
+    private(set) var diffsByTaskID: [String: TaskDiffResult] = [:]
+    private(set) var diffRevision: UInt64 = 0
+    private(set) var loadingTaskIDs: Set<String> = []
+    private(set) var errorsByTaskID: [String: String] = [:]
 
     private(set) var unifiedFiles: [ArenaUnifiedFileEntry] = []
     private(set) var multiCandidateFileCount: Int = 0
 
-    @Published var selectedFilePath: String?
-    @Published var fileFilter: String = ""
-    @Published var showMultiCandidateOnly: Bool = false
+    var selectedFilePath: String?
+    var fileFilter: String = ""
+    var showMultiCandidateOnly: Bool = false
 
-    @Published var winnerSelectionExpanded: Bool
-    @Published var selectedWinnerTaskID: String?
-    @Published var mergeStrategy: MergeStrategy = .merge
-    @Published var targetBranch: String = ""
-    @Published var forceMerge: Bool = false
-    @Published var cleanupWinnerAfterMerge: Bool = true
-    @Published var cleanupLosersAfterMerge: Bool = true
-    @Published var forceCleanupLosers: Bool = false
+    var winnerSelectionExpanded: Bool
+    var selectedWinnerTaskID: String?
+    var mergeStrategy: MergeStrategy = .merge
+    var targetBranch: String = ""
+    var forceMerge: Bool = false
+    var cleanupWinnerAfterMerge: Bool = true
+    var cleanupLosersAfterMerge: Bool = true
+    var forceCleanupLosers: Bool = false
 
-    @Published private(set) var isMerging: Bool = false
-    @Published private(set) var mergeOutcome: TaskMergeOutcome?
-    @Published private(set) var mergeError: String?
-    @Published private(set) var cleanupWarnings: [String] = []
+    private(set) var isMerging: Bool = false
+    private(set) var mergeOutcome: TaskMergeOutcome?
+    private(set) var mergeError: String?
+    private(set) var cleanupWarnings: [String] = []
 
-    private var reloadGeneration: UInt64 = 0
+    @ObservationIgnored private var reloadGeneration: UInt64 = 0
 
     init(
         group: String,
@@ -401,7 +403,7 @@ struct CompareArenaView: View {
         case neutral
     }
 
-    @ObservedObject var model: CompareArenaModel
+    @Bindable var model: CompareArenaModel
     let onClose: () -> Void
 
     @Environment(\.settingsTheme) private var theme
@@ -472,7 +474,7 @@ struct CompareArenaView: View {
         .onAppear {
             initialFocus = .neutral
         }
-        .onReceive(TodoStore.shared.$themeRevision.dropFirst().removeDuplicates()) { _ in
+        .onChange(of: TodoStore.shared.themeRevision) { _, _ in
             themeRevision &+= 1
         }
         .onReceive(AgentStreamStore.shared.$themeRevision.dropFirst().removeDuplicates()) { _ in

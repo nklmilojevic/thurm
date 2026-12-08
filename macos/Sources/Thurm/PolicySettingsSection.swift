@@ -1,5 +1,5 @@
 import AppKit
-import Combine
+import Observation
 import SwiftUI
 
 // MARK: - Live Policy Audit Feed Store
@@ -7,24 +7,25 @@ import SwiftUI
 /// Observable, host-local store for `[agents.policy]` audit entries, fed by `Request::GetPolicyAudit`
 /// and live `Event::PolicyAuditAdded` events.
 @MainActor
-final class PolicyAuditFeedStore: ObservableObject {
+@Observable
+final class PolicyAuditFeedStore {
     static let shared = PolicyAuditFeedStore()
     static let maxCachedEntries = 1000
 
-    @Published private(set) var entries: [PolicyAuditEntry] = []
-    @Published private(set) var isLoading = false
-    @Published private(set) var isClearing = false
-    @Published private(set) var errorMessage: String?
-    @Published var decisionFilter: PolicyDecisionKind?
-    @Published var searchText = ""
+    private(set) var entries: [PolicyAuditEntry] = []
+    private(set) var isLoading = false
+    private(set) var isClearing = false
+    private(set) var errorMessage: String?
+    var decisionFilter: PolicyDecisionKind?
+    var searchText = ""
 
-    private var refreshGeneration: UInt64 = 0
-    private var clearGeneration: UInt64 = 0
+    @ObservationIgnored private var refreshGeneration: UInt64 = 0
+    @ObservationIgnored private var clearGeneration: UInt64 = 0
 
-    var isConnected: @MainActor () -> Bool
-    var supportsAgentPolicy: @MainActor () -> Bool
-    var fetchAuditRPC: @MainActor (PolicyDecisionKind?, Int, @escaping @MainActor @Sendable (Result<[PolicyAuditEntry], PolicyAuditError>) -> Void) -> Void
-    var clearAuditRPC: @MainActor (@escaping @MainActor @Sendable (Result<Void, PolicyAuditError>) -> Void) -> Void
+    @ObservationIgnored var isConnected: @MainActor () -> Bool
+    @ObservationIgnored var supportsAgentPolicy: @MainActor () -> Bool
+    @ObservationIgnored var fetchAuditRPC: @MainActor (PolicyDecisionKind?, Int, @escaping @MainActor @Sendable (Result<[PolicyAuditEntry], PolicyAuditError>) -> Void) -> Void
+    @ObservationIgnored var clearAuditRPC: @MainActor (@escaping @MainActor @Sendable (Result<Void, PolicyAuditError>) -> Void) -> Void
 
     init(
         isConnected: @escaping @MainActor () -> Bool = { Core.shared.isConnected },
@@ -157,19 +158,20 @@ final class PolicyAuditFeedStore: ObservableObject {
 // MARK: - Policy Settings ViewModel
 
 @MainActor
-final class PolicySettingsViewModel: ObservableObject {
+@Observable
+final class PolicySettingsViewModel {
     struct IdentifiedRule: Identifiable, Equatable {
         let id: UUID
         var rule: AgentPolicyRule
     }
 
-    @Published var defaultAction: AgentPolicyDefault = .ask
-    @Published var auditEnabled: Bool = true
-    @Published var auditMaxEntriesText: String = "1000"
-    @Published private(set) var source: String = "default"
-    @Published private(set) var lockedDefault: AgentPolicyDefault?
-    @Published private(set) var fileDenyRuleEntries: [IdentifiedRule] = []
-    @Published private(set) var editableRuleEntries: [IdentifiedRule] = []
+    var defaultAction: AgentPolicyDefault = .ask
+    var auditEnabled: Bool = true
+    var auditMaxEntriesText: String = "1000"
+    private(set) var source: String = "default"
+    private(set) var lockedDefault: AgentPolicyDefault?
+    private(set) var fileDenyRuleEntries: [IdentifiedRule] = []
+    private(set) var editableRuleEntries: [IdentifiedRule] = []
 
     var fileDenyRules: [AgentPolicyRule] {
         fileDenyRuleEntries.map(\.rule)
@@ -178,14 +180,14 @@ final class PolicySettingsViewModel: ObservableObject {
     var editableRules: [AgentPolicyRule] {
         editableRuleEntries.map(\.rule)
     }
-    @Published private(set) var loadError: String?
-    @Published var saveError: String?
-    @Published private(set) var isSaving = false
+    private(set) var loadError: String?
+    var saveError: String?
+    private(set) var isSaving = false
 
-    private var loadGeneration: UInt64 = 0
+    @ObservationIgnored private var loadGeneration: UInt64 = 0
 
-    var loadPolicyAsync: @MainActor (@escaping @MainActor @Sendable (AgentPolicySnapshot?) -> Void) -> Void
-    var savePolicyAsync: @MainActor (AgentPolicySavePayload, @escaping @MainActor @Sendable (String?) -> Void) -> Void
+    @ObservationIgnored var loadPolicyAsync: @MainActor (@escaping @MainActor @Sendable (AgentPolicySnapshot?) -> Void) -> Void
+    @ObservationIgnored var savePolicyAsync: @MainActor (AgentPolicySavePayload, @escaping @MainActor @Sendable (String?) -> Void) -> Void
 
     init(
         loadPolicyAsync: @escaping @MainActor (@escaping @MainActor @Sendable (AgentPolicySnapshot?) -> Void) -> Void = { completion in
@@ -414,8 +416,8 @@ struct PolicySettingsSection: View {
     let items: [SettingItem]
     @ObservedObject var store: SettingsStore
 
-    @StateObject private var model = PolicySettingsViewModel()
-    @ObservedObject private var auditFeed = PolicyAuditFeedStore.shared
+    @State private var model = PolicySettingsViewModel()
+    @Bindable private var auditFeed = PolicyAuditFeedStore.shared
     @Environment(\.settingsTheme) private var theme
 
     @State private var activeSheet: PolicyRuleSheetMode?
@@ -1003,7 +1005,7 @@ private struct PolicyRuleRowView: View {
 @MainActor
 private struct PolicyRuleEditorSheet: View {
     let existingIndex: Int?
-    @ObservedObject var model: PolicySettingsViewModel
+    let model: PolicySettingsViewModel
     let onDismiss: () -> Void
 
     @Environment(\.settingsTheme) private var theme

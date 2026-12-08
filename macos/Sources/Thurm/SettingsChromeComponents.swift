@@ -483,7 +483,7 @@ struct ThemePickerButton: View {
     var accessibilityLabel: String? = nil
 
     @Environment(\.settingsTheme) private var theme
-    @ObservedObject private var catalog = ThemeCatalog.shared
+    private let catalog = ThemeCatalog.shared
     @State private var isPresented = false
     @State private var isHovered = false
     @State private var searchText = ""
@@ -642,7 +642,7 @@ struct ThemePickerPopover: View {
     let onChooseFile: (() -> Void)?
 
     @Environment(\.settingsTheme) private var theme
-    @ObservedObject private var catalog = ThemeCatalog.shared
+    private let catalog = ThemeCatalog.shared
     @FocusState private var searchFocused: Bool
 
     var body: some View {

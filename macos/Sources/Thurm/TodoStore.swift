@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 /// Status of a single item in a native Thurm todo checklist.
 enum TodoStatus: String, Codable, Sendable, Equatable {
@@ -184,18 +185,21 @@ enum TodoFuzzyMatch {
 
 /// Central reactive store for daemon-backed todo checklists across the local host and all remotes.
 @MainActor
-final class TodoStore: ObservableObject {
+@Observable
+final class TodoStore {
     static let shared = TodoStore()
+    static let themeDidChangeNotification = Notification.Name("ThurmTodoStoreThemeDidChange")
 
     /// Checklists indexed by `(host, listKey)`.
-    @Published private(set) var listsByHost: [HostId: [TodoListKey: TodoList]] = [:]
+    private(set) var listsByHost: [HostId: [TodoListKey: TodoList]] = [:]
     /// Monotonic tick bumped on theme/config changes so SwiftUI inspector refreshes colors.
-    @Published private(set) var themeRevision: UInt64 = 0
+    private(set) var themeRevision: UInt64 = 0
 
     private init() {}
 
     func bumpTheme() {
         themeRevision &+= 1
+        NotificationCenter.default.post(name: Self.themeDidChangeNotification, object: self)
     }
 
     func list(host: HostId, key: TodoListKey) -> TodoList? {

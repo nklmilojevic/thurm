@@ -1,30 +1,40 @@
 import AppKit
 import Combine
+import Observation
 import SwiftUI
 
 /// Per-window state for the scoped Git Diff inspector tab.
 @MainActor
-final class GitDiffInspectorState: ObservableObject {
+@Observable
+final class GitDiffInspectorState {
+    enum HostAvailability: Equatable, Sendable {
+        case disconnected
+        case unsupported
+        case ready
+    }
+
     nonisolated static let autoExpandMaxPatchBytes = 128 * 1024
     nonisolated static let autoExpandMaxChangedLines: UInt32 = 2_000
 
-    @Published var focusedPane: PaneKey
-    @Published var scope: GitDiffScope = .working
-    @Published var diff: GitDiff? = nil
-    @Published private(set) var diffRevision: UInt64 = 0
-    @Published var loadedScope: GitDiffScope = .working
-    @Published var loading: Bool = false
-    @Published var error: String? = nil
-    @Published var commits: [GitCommitInfo] = []
-    @Published var commitsLoading: Bool = false
-    @Published var commitsError: String? = nil
-    @Published var expandedFiles: Set<String> = []
-    @Published var statusNotice: String? = nil
+    var focusedPane: PaneKey
+    var scope: GitDiffScope = .working
+    var diff: GitDiff? = nil
+    private(set) var diffRevision: UInt64 = 0
+    var loadedScope: GitDiffScope = .working
+    var loading: Bool = false
+    var error: String? = nil
+    var commits: [GitCommitInfo] = []
+    var commitsLoading: Bool = false
+    var commitsError: String? = nil
+    var expandedFiles: Set<String> = []
+    var statusNotice: String? = nil
+    private(set) var hostAvailability: HostAvailability = .ready
+    private(set) var scopesSupported: Bool = false
 
     let reviewCoordinator: GitDiffReviewCoordinator
-    var scrollOffsets: [String: CGPoint] = [:]
+    @ObservationIgnored var scrollOffsets: [String: CGPoint] = [:]
 
-    var isActive: Bool = true {
+    @ObservationIgnored var isActive: Bool = true {
         didSet {
             if !isActive {
                 cancelScheduledReload()
@@ -32,28 +42,34 @@ final class GitDiffInspectorState: ObservableObject {
         }
     }
 
-    private(set) var loadGeneration: UInt64 = 0
-    private(set) var commitsGeneration: UInt64 = 0
-    private var lastLoadedKey: String = ""
-    private var lastLoadedScopeKey: String = ""
-    private var lastCommitsRepoKey: String = ""
-    private var userCollapsedFiles: Set<String> = []
-    private var userExpandedFiles: Set<String> = []
-    private var scheduledReloadTask: Task<Void, Never>? = nil
+    @ObservationIgnored private(set) var loadGeneration: UInt64 = 0
+    @ObservationIgnored private(set) var commitsGeneration: UInt64 = 0
+    @ObservationIgnored private var lastLoadedKey: String = ""
+    @ObservationIgnored private var lastLoadedScopeKey: String = ""
+    @ObservationIgnored private var lastCommitsRepoKey: String = ""
+    @ObservationIgnored private var userCollapsedFiles: Set<String> = []
+    @ObservationIgnored private var userExpandedFiles: Set<String> = []
+    @ObservationIgnored private var scheduledReloadTask: Task<Void, Never>? = nil
 
     // MARK: Transport & Capability Hooks (overridable in tests)
 
-    var isConnected: @MainActor (HostId) -> Bool = { Core.shared.isConnected($0) }
-    var supportsGitDiff: @MainActor (HostId) -> Bool = { Core.shared.supportsGitDiff(host: $0) }
-    var supportsGitDiffScopes: @MainActor (HostId) -> Bool = { Core.shared.supportsGitDiffScopes(host: $0) }
-    var fetchDiff: @MainActor (
+    @ObservationIgnored var isConnected: @MainActor (HostId) -> Bool = { Core.shared.isConnected($0) } {
+        didSet { syncHostAvailability() }
+    }
+    @ObservationIgnored var supportsGitDiff: @MainActor (HostId) -> Bool = { Core.shared.supportsGitDiff(host: $0) } {
+        didSet { syncHostAvailability() }
+    }
+    @ObservationIgnored var supportsGitDiffScopes: @MainActor (HostId) -> Bool = { Core.shared.supportsGitDiffScopes(host: $0) } {
+        didSet { syncHostAvailability() }
+    }
+    @ObservationIgnored var fetchDiff: @MainActor (
         _ pane: PaneKey,
         _ scope: GitDiffScope,
         _ completion: @escaping @MainActor @Sendable (Result<GitDiff, Error>) -> Void
     ) -> Void = { pane, scope, completion in
         Core.shared.fetchGitDiffAsync(pane, scope: scope, completion: completion)
     }
-    var fetchCommits: @MainActor (
+    @ObservationIgnored var fetchCommits: @MainActor (
         _ pane: PaneKey,
         _ limit: Int,
         _ completion: @escaping @MainActor @Sendable (Result<[GitCommitInfo], Error>) -> Void
@@ -67,10 +83,32 @@ final class GitDiffInspectorState: ObservableObject {
     ) {
         self.focusedPane = focusedPane
         self.reviewCoordinator = reviewCoordinator
+        syncHostAvailability()
+    }
+
+    func syncHostAvailability() {
+        let host = focusedPane.host
+        let connected = isConnected(host)
+        let nextAvailability: HostAvailability
+        if !connected {
+            nextAvailability = .disconnected
+        } else if !supportsGitDiff(host) {
+            nextAvailability = .unsupported
+        } else {
+            nextAvailability = .ready
+        }
+        if hostAvailability != nextAvailability {
+            hostAvailability = nextAvailability
+        }
+        let nextScopes = connected && supportsGitDiffScopes(host)
+        if scopesSupported != nextScopes {
+            scopesSupported = nextScopes
+        }
     }
 
     var canUseScopes: Bool {
-        isConnected(focusedPane.host) && supportsGitDiffScopes(focusedPane.host)
+        _ = scopesSupported
+        return isConnected(focusedPane.host) && supportsGitDiffScopes(focusedPane.host)
     }
 
     var effectiveScope: GitDiffScope {
@@ -139,7 +177,22 @@ final class GitDiffInspectorState: ObservableObject {
         scheduledReloadTask = nil
     }
 
+    func handleHostAvailabilityChanged(paneInfo: PaneInfo?) {
+        let previousAvailability = hostAvailability
+        let previousScopes = scopesSupported
+        syncHostAvailability()
+        guard hostAvailability != previousAvailability || scopesSupported != previousScopes else {
+            return
+        }
+        if isActive {
+            reloadIfNeeded(paneInfo: paneInfo, force: false)
+        } else {
+            cancelScheduledReload()
+        }
+    }
+
     func scheduleReloadIfActive(paneInfo: PaneInfo?, delayNs: UInt64 = 150_000_000) {
+        syncHostAvailability()
         guard isActive else {
             cancelScheduledReload()
             return
@@ -169,6 +222,7 @@ final class GitDiffInspectorState: ObservableObject {
         guard focusedPane != pane else { return }
         cancelScheduledReload()
         focusedPane = pane
+        syncHostAvailability()
         // Reset per-pane scope, in-flight state, expansion, scroll offsets, and commit cache.
         scope = .working
         loadedScope = .working
@@ -208,6 +262,7 @@ final class GitDiffInspectorState: ObservableObject {
 
     func reloadIfNeeded(paneInfo: PaneInfo?, force: Bool = false) {
         cancelScheduledReload()
+        syncHostAvailability()
         let key = currentReloadKey(paneInfo: paneInfo)
         if !force && key == lastLoadedKey {
             return
@@ -263,6 +318,7 @@ final class GitDiffInspectorState: ObservableObject {
     }
 
     func loadCommits(paneInfo: PaneInfo?, force: Bool = false) {
+        syncHostAvailability()
         let host = focusedPane.host
         guard isConnected(host), supportsGitDiffScopes(host) else {
             commitsError = "Commit history requires a connected host supporting git-diff-scopes."
@@ -431,7 +487,7 @@ private struct DiffRenderAppearance: Equatable {
 // MARK: - Main Inspector View
 
 struct GitDiffInspectorView: View {
-    @ObservedObject var state: GitDiffInspectorState
+    let state: GitDiffInspectorState
     var hooks: GitDiffInspectorHooks = GitDiffInspectorHooks()
     var reviewCoordinatorOverride: GitDiffReviewCoordinator? = nil
 
@@ -473,7 +529,7 @@ struct GitDiffInspectorView: View {
         .background(Color(nsColor: appearance.chrome.surface))
         .foregroundStyle(Color(nsColor: appearance.chrome.contentPrimary))
         .frame(minWidth: 250, maxWidth: .infinity, maxHeight: .infinity)
-        .onReceive(TodoStore.shared.$themeRevision.dropFirst().removeDuplicates()) { _ in
+        .onChange(of: TodoStore.shared.themeRevision) { _, _ in
             appearance = DiffRenderAppearance.current(revision: appearance.themeRevision &+ 1)
         }
         .onReceive(AgentStreamStore.shared.$themeRevision.dropFirst().removeDuplicates()) { _ in
@@ -481,6 +537,12 @@ struct GitDiffInspectorView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: DisplayAccessibilityObserver.didChangeNotification)) { _ in
             appearance = DiffRenderAppearance.current(revision: appearance.themeRevision &+ 1)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Core.localDaemonConnectionDidChangeNotification)) { _ in
+            state.handleHostAvailabilityChanged(paneInfo: SessionManager.shared.panes[state.focusedPane])
+        }
+        .onReceive(RemoteHosts.shared.objectWillChange) { _ in
+            state.handleHostAvailabilityChanged(paneInfo: SessionManager.shared.panes[state.focusedPane])
         }
         .onChange(of: state.diffRevision) { _, _ in
             reviewCoordinator.reconcileWithDiff(state.diff)
@@ -496,7 +558,7 @@ struct GitDiffInspectorView: View {
 // MARK: - Isolated Sub-Header & Scope Bar
 
 private struct DiffSubHeaderAndScopeSection: View {
-    @ObservedObject var state: GitDiffInspectorState
+    let state: GitDiffInspectorState
     let chrome: ChromePalette
 
     @State private var paneInfo: PaneInfo? = nil
@@ -509,6 +571,7 @@ private struct DiffSubHeaderAndScopeSection: View {
             scopeBar
         }
         .onAppear {
+            state.syncHostAvailability()
             let pane = state.focusedPane
             lastObservedPaneRev = AgentStreamStore.shared.paneInfoRevision[pane]
             let info = SessionManager.shared.panes[pane]
@@ -829,9 +892,9 @@ private struct DiffSubHeaderAndScopeSection: View {
 // MARK: - Isolated Banners Section
 
 private struct DiffBannersSection: View {
-    @ObservedObject var state: GitDiffInspectorState
-    @ObservedObject var reviewCoordinator: GitDiffReviewCoordinator
-    @ObservedObject var transferProgressState: GitDiffReviewCoordinator.TransferProgressState
+    let state: GitDiffInspectorState
+    let reviewCoordinator: GitDiffReviewCoordinator
+    let transferProgressState: GitDiffReviewCoordinator.TransferProgressState
     let chrome: ChromePalette
 
     @State private var queueState: AgentPromptQueue.PaneQueueState = .init()
@@ -1103,8 +1166,8 @@ private struct DiffBannersSection: View {
 // MARK: - Isolated Diff Files List
 
 private struct DiffFilesListSection: View {
-    @ObservedObject var state: GitDiffInspectorState
-    @ObservedObject var reviewCoordinator: GitDiffReviewCoordinator
+    let state: GitDiffInspectorState
+    let reviewCoordinator: GitDiffReviewCoordinator
     let hooks: GitDiffInspectorHooks
     let appearance: DiffRenderAppearance
 
@@ -1112,87 +1175,90 @@ private struct DiffFilesListSection: View {
 
     var body: some View {
         let host = state.focusedPane.host
-        if !state.isConnected(host) {
+        switch state.hostAvailability {
+        case .disconnected:
             emptyState(
                 symbol: "bolt.slash",
                 title: "Host Disconnected",
                 message: "Connect to \(host) to inspect git diffs."
             )
-        } else if !state.supportsGitDiff(host) {
+        case .unsupported:
             emptyState(
                 symbol: "arrow.triangle.2.circlepath",
                 title: "Update Host Thurm",
                 message: "Update Thurm on \(host) to inspect repository diffs here."
             )
-        } else if let diff = state.diff {
-            if diff.files.isEmpty && diff.truncated {
+        case .ready:
+            if let diff = state.diff {
+                if diff.files.isEmpty && diff.truncated {
+                    emptyState(
+                        symbol: "exclamationmark.shield",
+                        title: "Diff Blocked by Filter Policy",
+                        message: "Repository contains local git filter or diff driver settings that were skipped for safety, or exceeded daemon limits."
+                    )
+                } else if diff.files.isEmpty {
+                    emptyState(
+                        symbol: "checkmark.circle",
+                        title: state.loadedScope.emptyTitle,
+                        message: state.loadedScope.emptyMessage(branch: diff.branch)
+                    )
+                } else {
+                    let focusedPane = state.focusedPane
+                    let activeFilePath = hooks.selectedFilePath ?? reviewCoordinator.selectedFilePath
+                    let activeSelectionRange = hooks.selectedLineIndices ?? reviewCoordinator.selectedLineIndices
+                    let hasAnySelectionAnchor = reviewCoordinator.selectionAnchorIndex != nil || activeSelectionRange != nil
+                    let nvimMode = GitDiffQuickActions.neovimOpenMode(for: focusedPane)
+                    let coordinatorID = ObjectIdentifier(reviewCoordinator)
+                    let hasCustomCallbacks = hooks.hasCustomCallbacks
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 10) {
+                            ForEach(diff.files) { file in
+                                let isSelectedFile = activeFilePath == file.path
+                                let activeLineRange = isSelectedFile ? activeSelectionRange : nil
+                                let hasRangeAnchor = isSelectedFile && hasAnySelectionAnchor
+                                let nvimEnabled = hooks.canOpenInNeovim?(file, diff)
+                                    ?? GitDiffQuickActions.canOpenInNeovim(file: file, pane: focusedPane)
+                                DiffFileCard(
+                                    file: file,
+                                    diffRevision: state.diffRevision,
+                                    focusedPane: focusedPane,
+                                    coordinatorID: coordinatorID,
+                                    isExpanded: state.expandedFiles.contains(file.id),
+                                    activeLineRange: activeLineRange,
+                                    hasRangeAnchor: hasRangeAnchor,
+                                    nvimMode: nvimMode,
+                                    nvimEnabled: nvimEnabled,
+                                    appearance: appearance,
+                                    bypassEquatableOptimization: hasCustomCallbacks,
+                                    actions: makeCardActions(file: file, diff: diff, focusedPane: focusedPane)
+                                )
+                                .equatable()
+                            }
+                        }
+                        .padding(10)
+                    }
+                }
+            } else if let err = state.error {
                 emptyState(
-                    symbol: "exclamationmark.shield",
-                    title: "Diff Blocked by Filter Policy",
-                    message: "Repository contains local git filter or diff driver settings that were skipped for safety, or exceeded daemon limits."
-                )
-            } else if diff.files.isEmpty {
-                emptyState(
-                    symbol: "checkmark.circle",
-                    title: state.loadedScope.emptyTitle,
-                    message: state.loadedScope.emptyMessage(branch: diff.branch)
+                    symbol: "exclamationmark.triangle",
+                    title: "Diff Unavailable",
+                    message: err,
+                    retryAction: {
+                        state.reloadIfNeeded(paneInfo: SessionManager.shared.panes[state.focusedPane], force: true)
+                    }
                 )
             } else {
-                let focusedPane = state.focusedPane
-                let activeFilePath = hooks.selectedFilePath ?? reviewCoordinator.selectedFilePath
-                let activeSelectionRange = hooks.selectedLineIndices ?? reviewCoordinator.selectedLineIndices
-                let hasAnySelectionAnchor = reviewCoordinator.selectionAnchorIndex != nil || activeSelectionRange != nil
-                let nvimMode = GitDiffQuickActions.neovimOpenMode(for: focusedPane)
-                let coordinatorID = ObjectIdentifier(reviewCoordinator)
-                let hasCustomCallbacks = hooks.hasCustomCallbacks
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(diff.files) { file in
-                            let isSelectedFile = activeFilePath == file.path
-                            let activeLineRange = isSelectedFile ? activeSelectionRange : nil
-                            let hasRangeAnchor = isSelectedFile && hasAnySelectionAnchor
-                            let nvimEnabled = hooks.canOpenInNeovim?(file, diff)
-                                ?? GitDiffQuickActions.canOpenInNeovim(file: file, pane: focusedPane)
-                            DiffFileCard(
-                                file: file,
-                                diffRevision: state.diffRevision,
-                                focusedPane: focusedPane,
-                                coordinatorID: coordinatorID,
-                                isExpanded: state.expandedFiles.contains(file.id),
-                                activeLineRange: activeLineRange,
-                                hasRangeAnchor: hasRangeAnchor,
-                                nvimMode: nvimMode,
-                                nvimEnabled: nvimEnabled,
-                                appearance: appearance,
-                                bypassEquatableOptimization: hasCustomCallbacks,
-                                actions: makeCardActions(file: file, diff: diff, focusedPane: focusedPane)
-                            )
-                            .equatable()
-                        }
-                    }
-                    .padding(10)
+                VStack(spacing: 10) {
+                    Spacer()
+                    ProgressView()
+                        .controlSize(.small)
+                    Text("Loading diff…")
+                        .font(.system(size: 12))
+                        .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                    Spacer()
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-        } else if let err = state.error {
-            emptyState(
-                symbol: "exclamationmark.triangle",
-                title: "Diff Unavailable",
-                message: err,
-                retryAction: {
-                    state.reloadIfNeeded(paneInfo: SessionManager.shared.panes[state.focusedPane], force: true)
-                }
-            )
-        } else {
-            VStack(spacing: 10) {
-                Spacer()
-                ProgressView()
-                    .controlSize(.small)
-                Text("Loading diff…")
-                    .font(.system(size: 12))
-                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
-                Spacer()
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -1677,9 +1743,9 @@ private struct DiffFilePatchHost: View, Equatable {
 // MARK: - Isolated Inline Review Composer Host
 
 private struct DiffComposerHostSection: View {
-    @ObservedObject var state: GitDiffInspectorState
-    @ObservedObject var reviewCoordinator: GitDiffReviewCoordinator
-    @ObservedObject var draftState: GitDiffReviewCoordinator.DraftState
+    let state: GitDiffInspectorState
+    let reviewCoordinator: GitDiffReviewCoordinator
+    @Bindable var draftState: GitDiffReviewCoordinator.DraftState
     let chrome: ChromePalette
 
     @State private var paneInfo: PaneInfo? = nil

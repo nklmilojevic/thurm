@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import QuartzCore
 import SwiftUI
 
@@ -263,12 +264,13 @@ private final class DockIntrinsicTrackingHostingView<Content: View>: NSHostingVi
 @MainActor
 final class PermissionDockOverlayView: NSView {
     @MainActor
-    final class Model: ObservableObject {
+    @Observable
+    final class Model {
         let pane: PaneKey
-        @Published var dockState = InlinePermissionDock.DockState()
-        @Published var info: PaneInfo?
-        @Published var chrome: ChromeColors
-        @Published var maxWidth: CGFloat = 560
+        var dockState = InlinePermissionDock.DockState()
+        var info: PaneInfo?
+        var chrome: ChromeColors
+        var maxWidth: CGFloat = 560
 
         init(pane: PaneKey, info: PaneInfo?, chrome: ChromeColors) {
             self.pane = pane
@@ -278,7 +280,7 @@ final class PermissionDockOverlayView: NSView {
     }
 
     private struct HostContentView: View {
-        @ObservedObject var model: Model
+        @Bindable var model: Model
         @ObservedObject var store = PendingPermissionStore.shared
         let onFocusRequested: (Bool) -> Void
 

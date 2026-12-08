@@ -1,12 +1,11 @@
 import AppKit
-import Combine
 import CoreText
 import SwiftUI
 
 // MARK: - Synchronized Column Scroll Coordinator (Compare Arena)
 
 @MainActor
-final class DiffScrollSyncCoordinator: ObservableObject {
+final class DiffScrollSyncCoordinator {
     private let scrollViews = NSHashTable<DiffScrollView>.weakObjects()
     private(set) var verticalOffset: CGFloat = 0
     private var isSyncing = false

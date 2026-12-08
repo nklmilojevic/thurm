@@ -1,5 +1,6 @@
 import AppKit
-import Combine
+import Observation
+import os
 import SwiftUI
 import XCTest
 @testable import Thurm
@@ -456,23 +457,43 @@ final class AuditMacOSInspectorPerfTests: XCTestCase {
         let listA = TodoListKey.pane(9406)
         let listB = TodoListKey.pane(9407)
 
-        var sessionChanges = 0
-        var draftChanges = 0
-        var cancellables: Set<AnyCancellable> = []
-        session.objectWillChange.sink { _ in sessionChanges += 1 }.store(in: &cancellables)
-        session.draftBox.objectWillChange.sink { _ in draftChanges += 1 }.store(in: &cancellables)
+        let sessionChanges = OSAllocatedUnfairLock(initialState: 0)
+        let draftChanges = OSAllocatedUnfairLock(initialState: 0)
+
+        withObservationTracking {
+            _ = session.activeTarget
+        } onChange: {
+            sessionChanges.withLock { $0 += 1 }
+        }
+        withObservationTracking {
+            _ = session.draftBox.text
+        } onChange: {
+            draftChanges.withLock { $0 += 1 }
+        }
 
         session.beginEditing(host: localHost, list: listA, item: item)
         XCTAssertTrue(session.isEditing(host: localHost, list: listA, itemID: 42))
         XCTAssertFalse(session.isEditing(host: localHost, list: listB, itemID: 42))
         XCTAssertEqual(session.draftBox.text, "Original text")
+        XCTAssertEqual(sessionChanges.withLock { $0 }, 1)
+        XCTAssertEqual(draftChanges.withLock { $0 }, 1)
 
         // Typing keystrokes mutates only draftBox without invalidating TodoEditSession observers.
-        let baselineSessionChanges = sessionChanges
-        let baselineDraftChanges = draftChanges
+        let baselineSessionChanges = sessionChanges.withLock { $0 }
+        let baselineDraftChanges = draftChanges.withLock { $0 }
+        withObservationTracking {
+            _ = session.activeTarget
+        } onChange: {
+            sessionChanges.withLock { $0 += 1 }
+        }
+        withObservationTracking {
+            _ = session.draftBox.text
+        } onChange: {
+            draftChanges.withLock { $0 += 1 }
+        }
         session.draftBox.text = "Unfinished edit draft"
-        XCTAssertEqual(sessionChanges, baselineSessionChanges, "Draft keystrokes must not invalidate checklist observers")
-        XCTAssertGreaterThan(draftChanges, baselineDraftChanges)
+        XCTAssertEqual(sessionChanges.withLock { $0 }, baselineSessionChanges, "Draft keystrokes must not invalidate checklist observers")
+        XCTAssertGreaterThan(draftChanges.withLock { $0 }, baselineDraftChanges)
 
         // Simulate collapsing/reopening the group or filtering the row out and back in:
         // creating a fresh TodoItemRow for the same item reads the preserved draft from session.draftBox.
@@ -580,24 +601,37 @@ final class AuditMacOSInspectorPerfTests: XCTestCase {
         XCTAssertEqual(controller.hostingControllerForTesting?.sizingOptions, [])
         XCTAssertEqual(controller.state.focusedGitSummary, gitA1)
 
-        var gitEmissions = 0
-        var chromeEmissions = 0
-        var cancellables: Set<AnyCancellable> = []
-        controller.state.$focusedGitSummary.dropFirst().sink { _ in gitEmissions += 1 }.store(in: &cancellables)
-        controller.state.$chrome.dropFirst().sink { _ in chromeEmissions += 1 }.store(in: &cancellables)
+        let gitEmissions = OSAllocatedUnfairLock(initialState: 0)
+        let chromeEmissions = OSAllocatedUnfairLock(initialState: 0)
+        func armGitTracking() {
+            withObservationTracking {
+                _ = controller.state.focusedGitSummary
+            } onChange: {
+                gitEmissions.withLock { $0 += 1 }
+            }
+        }
+        func armChromeTracking() {
+            withObservationTracking {
+                _ = controller.state.chrome
+            } onChange: {
+                chromeEmissions.withLock { $0 += 1 }
+            }
+        }
+        armGitTracking()
+        armChromeTracking()
 
         // Unrelated pane update must NOT emit focusedGitSummary.
         let updatedB = makePaneInfo(id: 9411, git: GitInfo(root: "/repo-b", branch: "feat", added: 99, removed: 0))
         SessionManager.shared.panes[paneB] = updatedB
         AgentStreamStore.shared.notePaneInfoUpdated(updatedB)
-        XCTAssertEqual(gitEmissions, 0)
+        XCTAssertEqual(gitEmissions.withLock { $0 }, 0)
         XCTAssertEqual(controller.state.focusedGitSummary, gitA1)
 
         // Focused pane update emits once with the updated git summary.
         let updatedA = makePaneInfo(id: 9410, git: gitA2)
         SessionManager.shared.panes[paneA] = updatedA
         AgentStreamStore.shared.notePaneInfoUpdated(updatedA)
-        XCTAssertEqual(gitEmissions, 1)
+        XCTAssertEqual(gitEmissions.withLock { $0 }, 1)
         XCTAssertEqual(controller.state.focusedGitSummary, gitA2)
 
         // Switching focus updates focusedGitSummary immediately from controller state.
@@ -618,9 +652,11 @@ final class AuditMacOSInspectorPerfTests: XCTestCase {
         )
         SessionManager.shared.config = altConfig
         AgentStreamStore.shared.bumpThemeRevision()
+        XCTAssertEqual(chromeEmissions.withLock { $0 }, 1)
+        armChromeTracking()
         TodoStore.shared.bumpTheme()
         XCTAssertEqual(controller.state.chrome.isDark, altConfig.theme.isDark)
-        XCTAssertEqual(chromeEmissions, 1, "Back-to-back theme ticks for the same theme should publish chrome once")
+        XCTAssertEqual(chromeEmissions.withLock { $0 }, 1, "Back-to-back theme ticks for the same theme should publish chrome once")
 
         // Teardown detaches BOTH pane and theme subscriptions so subsequent ticks no longer mutate state.
         controller.teardown()
@@ -633,7 +669,7 @@ final class AuditMacOSInspectorPerfTests: XCTestCase {
         SessionManager.shared.config = savedConfig
         AgentStreamStore.shared.bumpThemeRevision()
         TodoStore.shared.bumpTheme()
-        XCTAssertEqual(chromeEmissions, 1, "Theme subscriptions must stay detached after teardown")
+        XCTAssertEqual(chromeEmissions.withLock { $0 }, 1, "Theme subscriptions must stay detached after teardown")
         XCTAssertEqual(controller.state.chrome.isDark, altConfig.theme.isDark)
     }
 

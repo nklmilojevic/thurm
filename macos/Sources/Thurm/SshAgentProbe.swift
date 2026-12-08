@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import Observation
 
 /// Supported SSH agent providers matching `ssh_agent` in `thurm-config`.
 enum SshAgentKind: String, CaseIterable, Sendable {
@@ -380,11 +381,12 @@ enum SshAgentProbe {
 
 /// Runs `SshAgentProbe` off `@MainActor` and publishes the latest availability state back to UI.
 @MainActor
-final class SshAgentStatusModel: ObservableObject {
-    @Published private(set) var availability: SshAgentAvailability?
-    @Published private(set) var isChecking = false
-    private var probeTask: Task<Void, Never>?
-    private var generation: UInt64 = 0
+@Observable
+final class SshAgentStatusModel {
+    private(set) var availability: SshAgentAvailability?
+    private(set) var isChecking = false
+    @ObservationIgnored private var probeTask: Task<Void, Never>?
+    @ObservationIgnored private var generation: UInt64 = 0
 
     func cancel() {
         generation &+= 1

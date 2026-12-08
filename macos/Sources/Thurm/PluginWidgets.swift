@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import Observation
 
 /// Protocol and client-side safety bounds matching `crates/thurm-proto/src/ext.rs` and
 /// `crates/thurm-proto/tests/widget_contract.json`.
@@ -815,12 +816,13 @@ struct PluginPanelActionInvoke: Equatable, Codable, Sendable {
 
 /// Central reactive store for declarative plugin badges and inspector panels across hosts.
 @MainActor
-final class PluginWidgetStore: ObservableObject {
+@Observable
+final class PluginWidgetStore {
     static let didChangeNotification = Notification.Name("ThurmPluginWidgetsDidChange")
 
-    @Published private(set) var badgesByHost: [HostId: [PluginBadgeInfo]] = [:]
-    @Published private(set) var panelsByHost: [HostId: [PluginPanelInfo]] = [:]
-    @Published private(set) var seqByHost: [HostId: UInt64] = [:]
+    private(set) var badgesByHost: [HostId: [PluginBadgeInfo]] = [:]
+    private(set) var panelsByHost: [HostId: [PluginPanelInfo]] = [:]
+    private(set) var seqByHost: [HostId: UInt64] = [:]
 
     init() {}
 
@@ -869,10 +871,26 @@ final class PluginWidgetStore: ObservableObject {
             }
         let prevBadges = badgesByHost[host] ?? []
         let prevPanels = panelsByHost[host] ?? []
-        let changed = prevBadges != sortedBadges || prevPanels != sortedPanels
-        badgesByHost[host] = sortedBadges
-        panelsByHost[host] = sortedPanels
-        seqByHost[host] = snapshot.seq
+        let badgesChanged = prevBadges != sortedBadges
+        let panelsChanged = prevPanels != sortedPanels
+        let changed = badgesChanged || panelsChanged
+        if badgesChanged {
+            if sortedBadges.isEmpty {
+                badgesByHost.removeValue(forKey: host)
+            } else {
+                badgesByHost[host] = sortedBadges
+            }
+        }
+        if panelsChanged {
+            if sortedPanels.isEmpty {
+                panelsByHost.removeValue(forKey: host)
+            } else {
+                panelsByHost[host] = sortedPanels
+            }
+        }
+        if seqByHost[host] != snapshot.seq {
+            seqByHost[host] = snapshot.seq
+        }
         if changed && notify {
             NotificationCenter.default.post(name: Self.didChangeNotification, object: self, userInfo: ["host": host])
         }
@@ -882,9 +900,15 @@ final class PluginWidgetStore: ObservableObject {
     func clearHost(_ host: HostId, notify: Bool = true) -> Bool {
         let hadBadges = !(badgesByHost[host]?.isEmpty ?? true)
         let hadPanels = !(panelsByHost[host]?.isEmpty ?? true)
-        badgesByHost.removeValue(forKey: host)
-        panelsByHost.removeValue(forKey: host)
-        seqByHost.removeValue(forKey: host)
+        if badgesByHost[host] != nil {
+            badgesByHost.removeValue(forKey: host)
+        }
+        if panelsByHost[host] != nil {
+            panelsByHost.removeValue(forKey: host)
+        }
+        if seqByHost[host] != nil {
+            seqByHost.removeValue(forKey: host)
+        }
         let hadAny = hadBadges || hadPanels
         if hadAny && notify {
             NotificationCenter.default.post(name: Self.didChangeNotification, object: self, userInfo: ["host": host])

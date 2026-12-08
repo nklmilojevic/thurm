@@ -973,7 +973,7 @@ private struct SshAgentGroupView: View {
     let group: SettingGroup
     let items: [SettingItem]
     @ObservedObject var store: SettingsStore
-    @StateObject private var probe = SshAgentStatusModel()
+    @State private var probe = SshAgentStatusModel()
     @Environment(\.settingsTheme) private var theme
 
     private var agentItem: SettingItem? { items.first { $0.key == "ssh_agent" } ?? store.setting("ssh_agent") }
@@ -1480,7 +1480,7 @@ private struct FontPicker: View {
     let accessibilityLabel: String
     private static let sameAsFamily = "Same as family"
 
-    @ObservedObject private var catalog = FontCatalog.shared
+    private let catalog = FontCatalog.shared
     @Environment(\.settingsTheme) private var theme
     @State private var isPresented = false
     @State private var isHovered = false
@@ -1819,7 +1819,7 @@ private struct FontStylePicker: View {
     let item: SettingItem
     let store: SettingsStore
     let accessibilityLabel: String
-    @ObservedObject private var catalog = FontCatalog.shared
+    private let catalog = FontCatalog.shared
 
     var body: some View {
         let styles = catalog.styles(of: store.setting("font.family")?.text ?? "")

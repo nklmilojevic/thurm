@@ -1,5 +1,6 @@
 import AppKit
 import Combine
+import Observation
 import SwiftUI
 
 enum InspectorMode: Hashable, Sendable {
@@ -10,32 +11,33 @@ enum InspectorMode: Hashable, Sendable {
 
 /// Unified per-window state for the right-side inspector drawer (`Tasks | Diff | Plugin Panels`).
 @MainActor
-final class InspectorState: ObservableObject {
-    @Published var mode: InspectorMode {
+@Observable
+final class InspectorState {
+    var mode: InspectorMode {
         didSet {
             syncDiffActivity()
         }
     }
-    @Published var focusedPane: PaneKey {
+    var focusedPane: PaneKey {
         didSet {
             guard oldValue != focusedPane else { return }
             syncFocusedGitSummary()
             _ = reconcileMode()
         }
     }
-    @Published var isVisible: Bool = false {
+    var isVisible: Bool = false {
         didSet {
             syncDiffActivity()
         }
     }
-    @Published var chrome: ChromePalette
-    @Published var focusedGitSummary: GitInfo?
+    var chrome: ChromePalette
+    var focusedGitSummary: GitInfo?
     let todoState: TodoInspectorState
     let diffState: GitDiffInspectorState
     let widgetStore: PluginWidgetStore
 
-    private var syncedTheme: Theme
-    private var syncedDisplayP3: Bool
+    @ObservationIgnored private var syncedTheme: Theme
+    @ObservationIgnored private var syncedDisplayP3: Bool
 
     var modeBarGitSummaryForTesting: GitInfo? {
         get { focusedGitSummary }
@@ -170,9 +172,7 @@ final class InspectorController: NSViewController {
                 _ = self?.state.reconcileMode()
             }
         }
-        TodoStore.shared.$themeRevision
-            .dropFirst()
-            .removeDuplicates()
+        NotificationCenter.default.publisher(for: TodoStore.themeDidChangeNotification, object: TodoStore.shared)
             .sink { [weak self] _ in
                 self?.state.refreshChromeIfNeeded()
             }
@@ -274,7 +274,7 @@ final class InspectorController: NSViewController {
 // MARK: - Unified Inspector Container View
 
 struct InspectorContainerView: View {
-    @ObservedObject var state: InspectorState
+    let state: InspectorState
     let todoStore: TodoStore
     let widgetStore: PluginWidgetStore
     let diffHooksProvider: @MainActor (GitDiffInspectorState) -> GitDiffInspectorHooks
@@ -349,9 +349,9 @@ struct InspectorContainerView: View {
 }
 
 private struct InspectorPluginPanelHost: View {
-    @ObservedObject var widgetStore: PluginWidgetStore
+    let widgetStore: PluginWidgetStore
     let todoStore: TodoStore
-    @ObservedObject var state: InspectorState
+    let state: InspectorState
     let plugin: String
     let panelId: String
     let chrome: ChromePalette
@@ -380,9 +380,9 @@ private struct InspectorPluginPanelHost: View {
 }
 
 struct InspectorModeBar: View {
-    @ObservedObject var state: InspectorState
-    @ObservedObject var todoStore: TodoStore
-    @ObservedObject var widgetStore: PluginWidgetStore
+    let state: InspectorState
+    let todoStore: TodoStore
+    let widgetStore: PluginWidgetStore
     let chrome: ChromePalette
     let onClose: () -> Void
 

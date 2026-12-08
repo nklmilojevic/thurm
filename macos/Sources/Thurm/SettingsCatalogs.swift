@@ -1,15 +1,16 @@
 import AppKit
-import Combine
 import CoreText
 import CThurm
 import Foundation
+import Observation
 
 // MARK: - Font Catalog (off-@MainActor CoreText enumeration)
 
 /// Cached, off-`@MainActor` font catalog built from CoreText descriptors without instantiating
 /// hundreds of `NSFont` objects on the UI thread.
 @MainActor
-final class FontCatalog: ObservableObject {
+@Observable
+final class FontCatalog {
     struct FaceEntry: Equatable, Hashable, Sendable {
         let name: String
         let style: String
@@ -27,8 +28,8 @@ final class FontCatalog: ObservableObject {
 
     static let shared = FontCatalog()
 
-    @Published private(set) var snapshot = Snapshot()
-    private var loadTask: Task<Void, Never>?
+    private(set) var snapshot = Snapshot()
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
 
     deinit {
         loadTask?.cancel()
@@ -211,7 +212,8 @@ final class FontCatalog: ObservableObject {
 // MARK: - Theme Catalog (off-@MainActor swatch cache + search filter)
 
 @MainActor
-final class ThemeCatalog: ObservableObject {
+@Observable
+final class ThemeCatalog {
     struct Swatch: Equatable, Sendable {
         let background: UInt32
         let foreground: UInt32
@@ -241,11 +243,11 @@ final class ThemeCatalog: ObservableObject {
     static let shared = ThemeCatalog()
     private static let lazyBatchSize = 40
 
-    @Published private(set) var swatches: [String: Swatch] = [:]
-    private var loadedNames = Set<String>()
-    private var pendingNames: [String] = []
-    private var pendingSet = Set<String>()
-    private var loadTask: Task<Void, Never>?
+    private(set) var swatches: [String: Swatch] = [:]
+    @ObservationIgnored private var loadedNames = Set<String>()
+    @ObservationIgnored private var pendingNames: [String] = []
+    @ObservationIgnored private var pendingSet = Set<String>()
+    @ObservationIgnored private var loadTask: Task<Void, Never>?
 
     deinit {
         loadTask?.cancel()

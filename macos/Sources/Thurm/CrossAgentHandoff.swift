@@ -1,4 +1,5 @@
 import AppKit
+import Observation
 import SwiftUI
 
 struct CrossAgentHandoffRequest: Equatable, Sendable {
@@ -537,7 +538,8 @@ final class CrossAgentHandoffCoordinator {
 // MARK: - "Hand Off to Agent…" Sheet
 
 @MainActor
-final class HandOffSheetModel: ObservableObject {
+@Observable
+final class HandOffSheetModel {
     typealias TrustLoader = @MainActor (String) async throws -> ProjectBootstrapInfo
 
     enum Placement: String, CaseIterable, Identifiable {
@@ -560,35 +562,35 @@ final class HandOffSheetModel: ObservableObject {
     let repoPath: String
     let availablePresets: [AgentPreset]
 
-    @Published var targetPreset: String
-    @Published var mode: WireHandoffMode = .continue
-    @Published var placement: Placement = .splitRight
-    @Published var instruction: String = ""
-    @Published var createNewWorktree: Bool = false
-    @Published var backend: TaskBackendPreference = .auto
-    @Published var bootstrapInfo: ProjectBootstrapInfo = .empty
-    @Published var trustCommands: Bool = false {
+    var targetPreset: String
+    var mode: WireHandoffMode = .continue
+    var placement: Placement = .splitRight
+    var instruction: String = ""
+    var createNewWorktree: Bool = false
+    var backend: TaskBackendPreference = .auto
+    var bootstrapInfo: ProjectBootstrapInfo = .empty
+    var trustCommands: Bool = false {
         didSet {
             if trustCommands && skipSetup {
                 skipSetup = false
             }
         }
     }
-    @Published var skipSetup: Bool = false {
+    var skipSetup: Bool = false {
         didSet {
             if skipSetup && trustCommands {
                 trustCommands = false
             }
         }
     }
-    @Published private(set) var isCheckingProject: Bool = false
-    @Published private(set) var projectCheckError: String?
-    @Published var isSubmitting: Bool = false
-    @Published var errorMessage: String?
+    private(set) var isCheckingProject: Bool = false
+    private(set) var projectCheckError: String?
+    var isSubmitting: Bool = false
+    var errorMessage: String?
 
-    private let trustLoader: TrustLoader
-    private var trustCheckGeneration: UInt64 = 0
-    private var trustLoadTask: Task<Void, Never>?
+    @ObservationIgnored private let trustLoader: TrustLoader
+    @ObservationIgnored private var trustCheckGeneration: UInt64 = 0
+    @ObservationIgnored private var trustLoadTask: Task<Void, Never>?
 
     init(
         sourcePane: PaneKey,
@@ -684,7 +686,7 @@ final class HandOffSheetModel: ObservableObject {
 
 @MainActor
 private struct HandOffSheetView: View {
-    @ObservedObject var model: HandOffSheetModel
+    @Bindable var model: HandOffSheetModel
     let onCancel: () -> Void
     let onSubmit: (CrossAgentHandoffRequest) -> Void
 
