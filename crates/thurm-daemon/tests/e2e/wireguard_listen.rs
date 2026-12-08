@@ -353,21 +353,12 @@ allowed_ips = ["10.92.0.2/32"]
     let _daemon = env.start();
 
     let tunnel = connect_tunnel(cli_sk, "10.92.0.2/24", srv_pk, udp_port);
-    let mut rpc = {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        loop {
-            match tunnel.dial_tcp(
-                format!("10.92.0.1:{tcp_port}").parse().unwrap(),
-                Duration::from_millis(500),
-            ) {
-                Ok(s) => break s,
-                Err(_) if Instant::now() < deadline => {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                Err(e) => panic!("failed to connect to WG listener: {e}"),
-            }
-        }
-    };
+    let mut rpc = tunnel
+        .dial_tcp(
+            format!("10.92.0.1:{tcp_port}").parse().unwrap(),
+            Duration::from_secs(5),
+        )
+        .expect("failed to connect to WG listener");
     rpc.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
     wg_hello(&mut rpc);
 

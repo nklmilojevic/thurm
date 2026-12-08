@@ -138,30 +138,71 @@ impl Env {
     }
 
     fn spawn(&self, mut cmd: Command, vars: &[(&str, &Path)]) -> Daemon {
-        let child = cmd
-            .args(["--foreground", "--socket"])
-            .arg(&self.socket)
-            .env("THURM_CONFIG_DIR", self.dir.join("config"))
-            .env("THURM_STATE_DIR", self.dir.join("state"))
-            .env("SHELL", "/bin/sh")
-            // The prompt the tests wait for, `$ ` also as root (CI may run in a root container),
-            // where sh's own is `# `.
-            .env("PS1", "$ ")
-            .env("THURM_LOG", "debug")
-            // The tests' daemon runs outside an app bundle: its UI clients can't be verified.
-            .env("THURM_TRUST_UI_CLIENTS", "1")
-            // Agents' settings (hooks installed on launch) stay in the test directory.
-            .env("CLAUDE_CONFIG_DIR", self.dir.join("claude"))
-            .env("CODEX_HOME", self.dir.join("codex"))
-            .envs(vars.iter().copied())
-            .spawn()
-            .expect("spawn daemon");
+        let mut daemon = Daemon {
+            child: cmd
+                .args(["--foreground", "--socket"])
+                .arg(&self.socket)
+                .env("THURM_CONFIG_DIR", self.dir.join("config"))
+                .env("THURM_STATE_DIR", self.dir.join("state"))
+                .env("SHELL", "/bin/sh")
+                // The prompt the tests wait for, `$ ` also as root (CI may run in a root container),
+                // where sh's own is `# `.
+                .env("PS1", "$ ")
+                .env("THURM_LOG", "debug")
+                // The tests' daemon runs outside an app bundle: its UI clients can't be verified.
+                .env("THURM_TRUST_UI_CLIENTS", "1")
+                // Agents' settings (hooks installed on launch) stay in the test directory.
+                .env("CLAUDE_CONFIG_DIR", self.dir.join("claude"))
+                .env("CODEX_HOME", self.dir.join("codex"))
+                .envs(vars.iter().copied())
+                .spawn()
+                .expect("spawn daemon"),
+        };
+        let hello = codec::encode(&Envelope {
+            id: 1,
+            request: Request::Hello {
+                client: "e2e-ready".into(),
+                version: PROTOCOL_VERSION,
+                ui: false,
+                capabilities: vec![],
+            },
+        })
+        .expect("encode readiness Hello");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while std::os::unix::net::UnixStream::connect(&self.socket).is_err() {
+        // Wait for a completed Hello round-trip rather than bare UnixStream::connect: the kernel
+        // queues connect() as soon as `thurmd` binds the socket, before `wireguard.configure` and
+        // `server::serve` have finished starting.
+        loop {
+            if let Ok(Some(status)) = daemon.child.try_wait() {
+                panic!("daemon exited before accepting requests: {status}");
+            }
+            if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&self.socket) {
+                let remaining = deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1));
+                stream
+                    .set_read_timeout(Some(remaining))
+                    .expect("set readiness read timeout");
+                stream
+                    .set_write_timeout(Some(remaining))
+                    .expect("set readiness write timeout");
+                if std::io::Write::write_all(&mut stream, &hello).is_ok()
+                    && let Ok(Some(frame)) = codec::read_frame(&mut stream)
+                    && matches!(
+                        codec::decode(&frame),
+                        Ok(ServerMessage::Response {
+                            id: 1,
+                            result: Ok(Response::Hello { .. }),
+                        })
+                    )
+                {
+                    break;
+                }
+            }
             assert!(Instant::now() < deadline, "daemon did not start");
             std::thread::sleep(Duration::from_millis(20));
         }
-        Daemon { child }
+        daemon
     }
 
     fn connect(&self) -> (Arc<Client>, Receiver<Event>) {

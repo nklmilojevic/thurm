@@ -384,10 +384,11 @@ areas are:
 | `shell-integration/`, `completions/` | Shell integration and completion definitions |
 | `docs/` | Documentation site |
 
-Run the Rust checks, then the release script tests:
+Run the Rust checks (inside `nix develop`, or after `cargo install --locked cargo-nextest`), then the release script tests:
 
 ```sh
-cargo test --workspace --locked
+cargo nextest run --workspace --locked
+cargo test --workspace --locked --doc
 cargo clippy --workspace --all-targets --locked -- -D warnings
 uv run --no-project python -m unittest discover -s macos/release -v
 ```
