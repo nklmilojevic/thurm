@@ -387,7 +387,8 @@ areas are:
 Run the Rust checks, then the release script tests:
 
 ```sh
-cargo test --workspace --locked
+cargo nextest run --workspace --locked
+cargo test --workspace --locked --doc
 cargo clippy --workspace --all-targets --locked -- -D warnings
 uv run --no-project python -m unittest discover -s macos/release -v
 ```

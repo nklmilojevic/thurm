@@ -66,7 +66,7 @@ jobs:
           area app-icon '^(macos/Resources/AppIcon\.icon/|macos/compile-icon\.sh$|macos/build\.sh$|\.github/workflows/ci\.yml$)'
           area docs '^(docs/|config\.example\.toml$|\.github/workflows/ci\.yml$)'
           area go '^(tailnet/|scripts/third-party-licenses\.py$|\.github/workflows/ci\.yml$)'
-          area web '^(web/|crates/thurm-(web|term|proto|config)/|tailnet/internal/(web|gateway|node)/|tailnet/cmd/thurm-(webtest|tailnet)/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|scripts/build-web\.sh$|\.github/workflows/ci\.yml$)'
+          area web '^(web/|crates/thurm-(web|term|proto|config)/|tailnet/internal/(web|gateway|node)/|tailnet/cmd/thurm-(webtest|tailnet)/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|scripts/(build-web\.sh|flaky-tests\.py)$|\.config/nextest\.toml$|\.github/workflows/ci\.yml$)'
           cat "$GITHUB_OUTPUT"
 
   rust:
@@ -192,6 +192,9 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           key: x86_64-unknown-linux-musl
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: cargo-nextest
       # The daemon and terminal suites, and the remote ones (loopback ssh, handoffs). Here sshd
       # is there, and so is the network namespace in a privileged container, so the tests
       # needing them must not skip.
@@ -199,7 +202,14 @@ jobs:
         env:
           THURM_REQUIRE_SSHD: "1"
           THURM_REQUIRE_NETNS: "1"
-        run: cargo test --locked --target "$TARGET" -p thurm-daemon -p thurm-term -p thurm-remote -p thurm-cli -p thurm-nvim
+        run: cargo nextest run --locked --profile ci --target "$TARGET" -p thurm-daemon -p thurm-term -p thurm-remote -p thurm-cli -p thurm-nvim
+      # nextest does not run doctests.
+      - name: Doctests
+        run: cargo test --locked --doc --target "$TARGET" -p thurm-daemon -p thurm-term -p thurm-remote -p thurm-cli -p thurm-nvim
+      # Retries must not hide a flaky test: list them on the run's summary page.
+      - name: Flaky tests
+        if: ${{ !cancelled() }}
+        run: python3 scripts/flaky-tests.py target/nextest/ci/junit.xml
 
   go:
     # The Tailscale helper (tailnet/, thurm-tailnet), with the Go version from its go.mod.
@@ -274,10 +284,17 @@ jobs:
         with:
           go-version-file: tailnet/go.mod
           cache-dependency-path: tailnet/go.sum
+      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+        with:
+          tool: cargo-nextest
       - name: wasm core
         run: |
           cargo clippy -p thurm-web -p thurm-term -p thurm-config -p thurm-proto --target wasm32-unknown-unknown --locked -- -D warnings
-          cargo test -p thurm-web --locked
+          cargo nextest run -p thurm-web --locked --profile ci
+          cargo test -p thurm-web --locked --doc
+      - name: Flaky tests
+        if: ${{ !cancelled() }}
+        run: python3 scripts/flaky-tests.py target/nextest/ci/junit.xml
       # Fails past the size budget (specs/web.md: under 1 MB compressed).
       - name: Bundle
         env:

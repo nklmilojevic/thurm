@@ -2,9 +2,18 @@
 # works locally and ignores this file.
 
 [test-groups]
-# Each of these tests starts a real thurmd (and often shells, PTYs and sockets). Running one per
-# core starves them on a small CI runner and timing assertions fail, so they get a lower cap.
+# Each of these integration tests starts real thurmd, sshd, shells, PTYs, or network namespaces.
+# Running one per core starves them on small runners and timing assertions fail, so they share a
+# lower concurrency cap.
 daemon-e2e = { max-threads = 4 }
+
+[profile.default]
+# A hung test is killed after 3 minutes instead of holding a run until its job timeout.
+slow-timeout = { period = "60s", terminate-after = 3 }
+
+[[profile.default.overrides]]
+filter = "(package(thurm-daemon) | package(thurm-cli) | package(thurm-remote)) & kind(test)"
+test-group = "daemon-e2e"
 
 [profile.ci]
 # A test that passes on a retry is reported as FLAKY in the summary instead of failing the run;
@@ -13,12 +22,6 @@ retries = 2
 # Report every failure of a run, not just the first.
 fail-fast = false
 failure-output = "immediate-final"
-# A hung test is killed after 3 minutes instead of holding the job until its timeout.
-slow-timeout = { period = "60s", terminate-after = 3 }
 
 [profile.ci.junit]
 path = "junit.xml"
-
-[[profile.ci.overrides]]
-filter = "package(thurm-daemon) & kind(test)"
-test-group = "daemon-e2e"

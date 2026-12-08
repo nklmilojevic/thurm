@@ -43,7 +43,8 @@ toolchain from `rust-toolchain.toml`:
 
 ```sh
 # Rust workspace tests and lints (including iOS mobile and wasm32 targets)
-cargo test --workspace --locked
+cargo nextest run --workspace --locked
+cargo test --workspace --locked --doc
 cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo clippy -p thurm-ffi --target aarch64-apple-ios --no-default-features --features mobile --locked -- -D warnings
 cargo clippy -p thurm-config -p thurm-proto --target wasm32-unknown-unknown --locked -- -D warnings

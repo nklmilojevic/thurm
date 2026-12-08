@@ -138,7 +138,7 @@ impl Env {
     }
 
     fn spawn(&self, mut cmd: Command, vars: &[(&str, &Path)]) -> Daemon {
-        let child = cmd
+        let mut child = cmd
             .args(["--foreground", "--socket"])
             .arg(&self.socket)
             .env("THURM_CONFIG_DIR", self.dir.join("config"))
@@ -156,8 +156,43 @@ impl Env {
             .envs(vars.iter().copied())
             .spawn()
             .expect("spawn daemon");
+        let hello = codec::encode(&Envelope {
+            id: 1,
+            request: Request::Hello {
+                client: "e2e-ready".into(),
+                version: PROTOCOL_VERSION,
+                ui: false,
+                capabilities: vec![],
+            },
+        })
+        .expect("encode readiness Hello");
         let deadline = Instant::now() + Duration::from_secs(10);
-        while std::os::unix::net::UnixStream::connect(&self.socket).is_err() {
+        // Wait for a completed Hello round-trip rather than bare UnixStream::connect: the kernel
+        // queues connect() as soon as `thurmd` binds the socket, before `wireguard.configure` and
+        // `server::serve` have finished starting.
+        loop {
+            if let Ok(Some(status)) = child.try_wait() {
+                panic!("daemon exited before accepting requests: {status}");
+            }
+            if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&self.socket) {
+                let remaining = deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1));
+                let _ = stream.set_read_timeout(Some(remaining));
+                let _ = stream.set_write_timeout(Some(remaining));
+                if std::io::Write::write_all(&mut stream, &hello).is_ok()
+                    && let Ok(Some(frame)) = codec::read_frame(&mut stream)
+                    && matches!(
+                        codec::decode(&frame),
+                        Ok(ServerMessage::Response {
+                            id: 1,
+                            result: Ok(Response::Hello { .. }),
+                        })
+                    )
+                {
+                    break;
+                }
+            }
             assert!(Instant::now() < deadline, "daemon did not start");
             std::thread::sleep(Duration::from_millis(20));
         }

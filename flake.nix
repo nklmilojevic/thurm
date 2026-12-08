@@ -189,6 +189,7 @@
       devShells.${system}.default = pkgs.mkShellNoCC {
         packages = with pkgs; [
           rustToolchain
+          cargo-nextest
           # libghostty-vt comes prebuilt; Zig 0.17 builds it from source instead
           # (GHOSTTY_VT_RS_SYS_BUILD=source, as the Arch package does).
           zig_0_17
