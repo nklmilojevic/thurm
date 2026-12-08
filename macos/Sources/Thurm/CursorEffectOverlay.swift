@@ -422,8 +422,7 @@ final class CursorEffectRouter {
                       color: SIMD4<Float>,
                       now: CFTimeInterval = CACurrentMediaTime(),
                       startOverlayAnimation: Bool = true,
-                      gridPosition: CursorGridPosition? = nil,
-                      cellSize: CGSize? = nil) {
+                      gridPosition: CursorGridPosition) {
         guard !isReduceMotion, cachedPipeline != nil, let overlay = overlayView else {
             return
         }
@@ -438,9 +437,6 @@ final class CursorEffectRouter {
                                      Float(overlayRect.origin.y) * scale,
                                      Float(overlayRect.width) * scale,
                                      Float(overlayRect.height) * scale)
-        let pixelCellSize = cellSize.map {
-            SIMD2<Float>(Float($0.width) * scale, Float($0.height) * scale)
-        }
         let cfg = SessionManager.shared.config
         let duration = isReduceMotion
             ? 0
@@ -453,7 +449,6 @@ final class CursorEffectRouter {
                                             now: now,
                                             duration: duration,
                                             gridPosition: gridPosition,
-                                            cellSize: pixelCellSize,
                                             minHorizontalDistance: minHorizontalDistance)
         if started && startOverlayAnimation {
             overlay.startAnimating()

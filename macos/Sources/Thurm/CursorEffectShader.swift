@@ -94,8 +94,7 @@ struct CursorEffectTimeline: Sendable {
         var pane: PaneKey
         var rect: SIMD4<Float>
         var color: SIMD4<Float>
-        var gridPosition: CursorGridPosition?
-        var cellSize: SIMD2<Float>?
+        var gridPosition: CursorGridPosition
     }
 
     private struct ActiveTrail: Sendable {
@@ -103,6 +102,8 @@ struct CursorEffectTimeline: Sendable {
         var endRect: SIMD4<Float>
         var startColor: SIMD4<Float>
         var endColor: SIMD4<Float>
+        var endPane: PaneKey
+        var endGridPosition: CursorGridPosition
         var changeTime: CFTimeInterval
         var duration: CFTimeInterval
     }
@@ -130,8 +131,7 @@ struct CursorEffectTimeline: Sendable {
                                color: SIMD4<Float>,
                                now: CFTimeInterval,
                                duration: CFTimeInterval,
-                               gridPosition: CursorGridPosition? = nil,
-                               cellSize: SIMD2<Float>? = nil,
+                               gridPosition: CursorGridPosition,
                                minHorizontalDistance: Int = CursorEffectTimeline.defaultMinHorizontalDistance) -> Bool {
         guard rect.z > 0, rect.w > 0, duration > 0 else {
             reset()
@@ -142,8 +142,7 @@ struct CursorEffectTimeline: Sendable {
                                     pane: pane,
                                     rect: rect,
                                     color: color,
-                                    gridPosition: gridPosition,
-                                    cellSize: cellSize)
+                                    gridPosition: gridPosition)
             activeTrail = nil
             timeOrigin = now
             lastFrameTime = now
@@ -163,22 +162,25 @@ struct CursorEffectTimeline: Sendable {
                                     pane: pane,
                                     rect: prev.rect,
                                     color: color,
-                                    gridPosition: gridPosition ?? prev.gridPosition,
-                                    cellSize: cellSize ?? prev.cellSize)
-            return isActive(at: now)
+                                    gridPosition: gridPosition)
+            let active = isActive(at: now)
+            if active, var trail = activeTrail,
+               trail.endPane == prev.pane,
+               trail.endGridPosition == prev.gridPosition,
+               trail.endRect == prev.rect {
+                trail.endColor = color
+                activeTrail = trail
+            }
+            return active
         }
         if minHorizontalDistance > 0 && pane == prev.pane
-            && Self.shouldSkipShortHorizontalMove(from: prev,
-                                                  delta: delta,
-                                                  gridPosition: gridPosition,
-                                                  cellSize: cellSize,
-                                                  minHorizontalDistance: minHorizontalDistance) {
+            && gridPosition.row == prev.gridPosition.row
+            && abs(gridPosition.col - prev.gridPosition.col) < minHorizontalDistance {
             tracked = TrackedCursor(tabID: tabID,
                                     pane: pane,
                                     rect: rect,
                                     color: color,
-                                    gridPosition: gridPosition,
-                                    cellSize: cellSize ?? prev.cellSize)
+                                    gridPosition: gridPosition)
             return isActive(at: now)
         }
         if !isActive(at: now) {
@@ -190,30 +192,16 @@ struct CursorEffectTimeline: Sendable {
                                   endRect: rect,
                                   startColor: prev.color,
                                   endColor: color,
+                                  endPane: pane,
+                                  endGridPosition: gridPosition,
                                   changeTime: now,
                                   duration: duration)
         tracked = TrackedCursor(tabID: tabID,
                                 pane: pane,
                                 rect: rect,
                                 color: color,
-                                gridPosition: gridPosition,
-                                cellSize: cellSize ?? prev.cellSize)
+                                gridPosition: gridPosition)
         return true
-    }
-
-    private static func shouldSkipShortHorizontalMove(from prev: TrackedCursor,
-                                                      delta: SIMD2<Float>,
-                                                      gridPosition: CursorGridPosition?,
-                                                      cellSize: SIMD2<Float>?,
-                                                      minHorizontalDistance: Int) -> Bool {
-        if let prevGrid = prev.gridPosition, let nextGrid = gridPosition {
-            return nextGrid.row == prevGrid.row
-                && abs(nextGrid.col - prevGrid.col) < minHorizontalDistance
-        }
-        let cellW = max(cellSize?.x ?? prev.cellSize?.x ?? prev.rect.z, 1.0)
-        let cellH = max(cellSize?.y ?? prev.cellSize?.y ?? prev.rect.w, 1.0)
-        return abs(delta.y) < cellH * 0.5
-            && abs(delta.x) < Float(minHorizontalDistance) * cellW - 0.5
     }
 
     func isActive(at now: CFTimeInterval) -> Bool {

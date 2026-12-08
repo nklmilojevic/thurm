@@ -773,7 +773,8 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         XCTAssertFalse(timeline.recordCursor(
             pane: .local(1), tabID: tab1ID,
             rect: SIMD4<Float>(20, 20, 10, 20), color: color,
-            now: 100.0, duration: 0.45
+            now: 100.0, duration: 0.45,
+            gridPosition: CursorGridPosition(col: 2, row: 1)
         ))
         XCTAssertFalse(timeline.isActive(at: 100.0))
 
@@ -781,7 +782,8 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         XCTAssertTrue(timeline.recordCursor(
             pane: .local(1), tabID: tab1ID,
             rect: SIMD4<Float>(120, 20, 10, 20), color: color,
-            now: 100.1, duration: 0.45
+            now: 100.1, duration: 0.45,
+            gridPosition: CursorGridPosition(col: 12, row: 1)
         ))
         XCTAssertTrue(timeline.isActive(at: 100.2))
         let u1 = try XCTUnwrap(timeline.uniforms(at: 100.2, viewportSize: SIMD2<Float>(800, 600), displayP3: false))
@@ -793,7 +795,8 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         XCTAssertTrue(timeline.recordCursor(
             pane: .local(2), tabID: tab1ID,
             rect: SIMD4<Float>(520, 300, 10, 20), color: color,
-            now: 100.3, duration: 0.45
+            now: 100.3, duration: 0.45,
+            gridPosition: CursorGridPosition(col: 12, row: 15)
         ))
         let u2 = try XCTUnwrap(timeline.uniforms(at: 100.4, viewportSize: SIMD2<Float>(800, 600), displayP3: false))
         XCTAssertEqual(u2.iPreviousCursor, SIMD4<Float>(120, 580, 10, 20))
@@ -807,7 +810,8 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         XCTAssertFalse(timeline.recordCursor(
             pane: .local(3), tabID: tab2ID,
             rect: SIMD4<Float>(40, 40, 10, 20), color: color,
-            now: 101.0, duration: 0.45
+            now: 101.0, duration: 0.45,
+            gridPosition: CursorGridPosition(col: 4, row: 2)
         ))
         XCTAssertFalse(timeline.isActive(at: 101.0))
 
@@ -827,7 +831,6 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         let color = SIMD4<Float>(1, 1, 1, 1)
         let cellW: Float = 16
         let cellH: Float = 32
-        let cellSize = SIMD2<Float>(cellW, cellH)
         let viewport = SIMD2<Float>(800, 600)
 
         func blockRect(col: Int, row: Int) -> SIMD4<Float> {
@@ -838,8 +841,7 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
             pane: .local(1), tabID: tabID,
             rect: blockRect(col: 1, row: 0), color: color,
             now: 10.0, duration: 0.45,
-            gridPosition: CursorGridPosition(col: 1, row: 0),
-            cellSize: cellSize
+            gridPosition: CursorGridPosition(col: 1, row: 0)
         ))
 
         for col in 2...5 {
@@ -848,8 +850,7 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
                 pane: .local(1), tabID: tabID,
                 rect: blockRect(col: col, row: 0), color: color,
                 now: t, duration: 0.45,
-                gridPosition: CursorGridPosition(col: col, row: 0),
-                cellSize: cellSize
+                gridPosition: CursorGridPosition(col: col, row: 0)
             ), "1-cell move to col \(col) must not trigger trail")
             XCTAssertFalse(timeline.isActive(at: t))
             XCTAssertNil(timeline.uniforms(at: t, viewportSize: viewport, displayP3: false))
@@ -859,23 +860,20 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
             pane: .local(1), tabID: tabID,
             rect: blockRect(col: 4, row: 0), color: color,
             now: 10.35, duration: 0.45,
-            gridPosition: CursorGridPosition(col: 4, row: 0),
-            cellSize: cellSize
+            gridPosition: CursorGridPosition(col: 4, row: 0)
         ))
         XCTAssertFalse(timeline.recordCursor(
             pane: .local(1), tabID: tabID,
             rect: blockRect(col: 5, row: 0), color: color,
             now: 10.40, duration: 0.45,
-            gridPosition: CursorGridPosition(col: 5, row: 0),
-            cellSize: cellSize
+            gridPosition: CursorGridPosition(col: 5, row: 0)
         ))
 
         XCTAssertTrue(timeline.recordCursor(
             pane: .local(1), tabID: tabID,
             rect: blockRect(col: 20, row: 0), color: color,
             now: 10.50, duration: 0.45,
-            gridPosition: CursorGridPosition(col: 20, row: 0),
-            cellSize: cellSize
+            gridPosition: CursorGridPosition(col: 20, row: 0)
         ))
         let jumpU = try XCTUnwrap(timeline.uniforms(at: 10.55, viewportSize: viewport, displayP3: false))
         XCTAssertEqual(jumpU.iPreviousCursor, SIMD4<Float>(5 * cellW, 600, cellW, cellH))
@@ -885,8 +883,7 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
             pane: .local(1), tabID: tabID,
             rect: blockRect(col: 20, row: 1), color: color,
             now: 11.20, duration: 0.45,
-            gridPosition: CursorGridPosition(col: 20, row: 1),
-            cellSize: cellSize
+            gridPosition: CursorGridPosition(col: 20, row: 1)
         ))
         let vertU = try XCTUnwrap(timeline.uniforms(at: 11.25, viewportSize: viewport, displayP3: false))
         XCTAssertEqual(vertU.iPreviousCursor, SIMD4<Float>(20 * cellW, 600, cellW, cellH))
@@ -896,8 +893,7 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
             pane: .local(1), tabID: tabID,
             rect: blockRect(col: 21, row: 2), color: color,
             now: 12.00, duration: 0.45,
-            gridPosition: CursorGridPosition(col: 21, row: 2),
-            cellSize: cellSize
+            gridPosition: CursorGridPosition(col: 21, row: 2)
         ))
         XCTAssertTrue(timeline.isActive(at: 12.05))
 
@@ -905,8 +901,7 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
             pane: .local(2), tabID: tabID,
             rect: SIMD4<Float>(400 + 21 * cellW, 2 * cellH, cellW, cellH), color: color,
             now: 13.00, duration: 0.45,
-            gridPosition: CursorGridPosition(col: 21, row: 2),
-            cellSize: cellSize
+            gridPosition: CursorGridPosition(col: 21, row: 2)
         ))
         let crossU = try XCTUnwrap(timeline.uniforms(at: 13.05, viewportSize: viewport, displayP3: false))
         XCTAssertEqual(crossU.iPreviousCursor.x, 21 * cellW)
@@ -921,7 +916,6 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         let cellW: Float = 16
         let cellH: Float = 32
         let thickness: Float = 4
-        let cellSize = SIMD2<Float>(cellW, cellH)
         let viewport = SIMD2<Float>(800, 600)
 
         func beamRect(col: Int, row: Int) -> SIMD4<Float> {
@@ -938,80 +932,52 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
             pane: .local(1), tabID: tabID,
             rect: beamRect(col: 3, row: 2), color: color,
             now: 1.0, duration: 0.45,
-            gridPosition: CursorGridPosition(col: 3, row: 2),
-            cellSize: cellSize
+            gridPosition: CursorGridPosition(col: 3, row: 2)
         ))
         XCTAssertFalse(timeline.recordCursor(
             pane: .local(1), tabID: tabID,
             rect: beamRect(col: 4, row: 2), color: color,
             now: 1.05, duration: 0.45,
-            gridPosition: CursorGridPosition(col: 4, row: 2),
-            cellSize: cellSize
+            gridPosition: CursorGridPosition(col: 4, row: 2)
         ))
 
         XCTAssertFalse(timeline.recordCursor(
             pane: .local(1), tabID: tabID,
             rect: blockRect(col: 4, row: 2), color: color,
             now: 1.10, duration: 0.45,
-            gridPosition: CursorGridPosition(col: 4, row: 2),
-            cellSize: cellSize
+            gridPosition: CursorGridPosition(col: 4, row: 2)
         ))
 
         XCTAssertFalse(timeline.recordCursor(
             pane: .local(1), tabID: tabID,
             rect: beamRect(col: 4, row: 2), color: color,
             now: 1.15, duration: 0.45,
-            gridPosition: CursorGridPosition(col: 4, row: 2),
-            cellSize: cellSize
+            gridPosition: CursorGridPosition(col: 4, row: 2)
         ))
         XCTAssertFalse(timeline.recordCursor(
             pane: .local(1), tabID: tabID,
             rect: blockRect(col: 3, row: 2), color: color,
             now: 1.20, duration: 0.45,
-            gridPosition: CursorGridPosition(col: 3, row: 2),
-            cellSize: cellSize
+            gridPosition: CursorGridPosition(col: 3, row: 2)
         ))
 
         XCTAssertFalse(timeline.recordCursor(
             pane: .local(1), tabID: tabID,
             rect: underlineRect(col: 3, row: 2), color: color,
             now: 1.25, duration: 0.45,
-            gridPosition: CursorGridPosition(col: 3, row: 2),
-            cellSize: cellSize
+            gridPosition: CursorGridPosition(col: 3, row: 2)
         ))
         XCTAssertFalse(timeline.recordCursor(
             pane: .local(1), tabID: tabID,
             rect: underlineRect(col: 4, row: 2), color: color,
             now: 1.30, duration: 0.45,
-            gridPosition: CursorGridPosition(col: 4, row: 2),
-            cellSize: cellSize
+            gridPosition: CursorGridPosition(col: 4, row: 2)
         ))
         XCTAssertTrue(timeline.recordCursor(
             pane: .local(1), tabID: tabID,
             rect: underlineRect(col: 6, row: 2), color: color,
             now: 1.35, duration: 0.45,
-            gridPosition: CursorGridPosition(col: 6, row: 2),
-            cellSize: cellSize
-        ))
-
-        var fallbackTimeline = CursorEffectTimeline()
-        XCTAssertFalse(fallbackTimeline.recordCursor(
-            pane: .local(1), tabID: tabID,
-            rect: beamRect(col: 2, row: 0), color: color,
-            now: 2.0, duration: 0.45,
-            cellSize: cellSize
-        ))
-        XCTAssertFalse(fallbackTimeline.recordCursor(
-            pane: .local(1), tabID: tabID,
-            rect: beamRect(col: 3, row: 0), color: color,
-            now: 2.05, duration: 0.45,
-            cellSize: cellSize
-        ))
-        XCTAssertTrue(fallbackTimeline.recordCursor(
-            pane: .local(1), tabID: tabID,
-            rect: beamRect(col: 5, row: 0), color: color,
-            now: 2.10, duration: 0.45,
-            cellSize: cellSize
+            gridPosition: CursorGridPosition(col: 6, row: 2)
         ))
 
         var midTrail = CursorEffectTimeline()
@@ -1019,15 +985,13 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
             pane: .local(1), tabID: tabID,
             rect: blockRect(col: 0, row: 0), color: color,
             now: 5.0, duration: 0.45,
-            gridPosition: CursorGridPosition(col: 0, row: 0),
-            cellSize: cellSize
+            gridPosition: CursorGridPosition(col: 0, row: 0)
         ))
         XCTAssertTrue(midTrail.recordCursor(
             pane: .local(1), tabID: tabID,
             rect: blockRect(col: 10, row: 0), color: color,
             now: 5.1, duration: 0.45,
-            gridPosition: CursorGridPosition(col: 10, row: 0),
-            cellSize: cellSize
+            gridPosition: CursorGridPosition(col: 10, row: 0)
         ))
         let beforeShort = try XCTUnwrap(midTrail.uniforms(at: 5.15, viewportSize: viewport, displayP3: false))
 
@@ -1035,8 +999,7 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
             pane: .local(1), tabID: tabID,
             rect: blockRect(col: 11, row: 0), color: color,
             now: 5.2, duration: 0.45,
-            gridPosition: CursorGridPosition(col: 11, row: 0),
-            cellSize: cellSize
+            gridPosition: CursorGridPosition(col: 11, row: 0)
         ))
         let afterShort = try XCTUnwrap(midTrail.uniforms(at: 5.25, viewportSize: viewport, displayP3: false))
         XCTAssertEqual(afterShort.iPreviousCursor, beforeShort.iPreviousCursor)
@@ -1047,12 +1010,81 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
             pane: .local(1), tabID: tabID,
             rect: blockRect(col: 11, row: 1), color: color,
             now: 5.3, duration: 0.45,
-            gridPosition: CursorGridPosition(col: 11, row: 1),
-            cellSize: cellSize
+            gridPosition: CursorGridPosition(col: 11, row: 1)
         ))
         let nextJump = try XCTUnwrap(midTrail.uniforms(at: 5.35, viewportSize: viewport, displayP3: false))
         XCTAssertEqual(nextJump.iPreviousCursor, SIMD4<Float>(11 * cellW, 600, cellW, cellH))
         XCTAssertEqual(nextJump.iCurrentCursor, SIMD4<Float>(11 * cellW, 600 - cellH, cellW, cellH))
+    }
+
+    func testCursorEffectTimelineUpdatesColorAtStationaryTrailEndpointOnly() throws {
+        var timeline = CursorEffectTimeline()
+        let tab = NSObject()
+        let tabID = ObjectIdentifier(tab)
+        let startColor = SIMD4<Float>(1, 0, 0, 1)
+        let landingColor = SIMD4<Float>(0, 1, 0, 1)
+        let updatedEndpointColor = SIMD4<Float>(0, 0, 1, 1)
+        let shiftedCellColor = SIMD4<Float>(1, 1, 0, 1)
+        let cellW: Float = 16
+        let cellH: Float = 32
+        let viewport = SIMD2<Float>(800, 600)
+
+        func blockRect(col: Int, row: Int) -> SIMD4<Float> {
+            SIMD4<Float>(Float(col) * cellW, Float(row) * cellH, cellW, cellH)
+        }
+
+        XCTAssertFalse(timeline.recordCursor(
+            pane: .local(1), tabID: tabID,
+            rect: blockRect(col: 0, row: 0), color: startColor,
+            now: 1.0, duration: 0.45,
+            gridPosition: CursorGridPosition(col: 0, row: 0)
+        ))
+        XCTAssertTrue(timeline.recordCursor(
+            pane: .local(1), tabID: tabID,
+            rect: blockRect(col: 10, row: 0), color: landingColor,
+            now: 1.1, duration: 0.45,
+            gridPosition: CursorGridPosition(col: 10, row: 0)
+        ))
+        let beforeColorUpdate = try XCTUnwrap(timeline.uniforms(at: 1.15, viewportSize: viewport, displayP3: false))
+        XCTAssertEqual(beforeColorUpdate.iPreviousCursorColor, startColor)
+        XCTAssertEqual(beforeColorUpdate.iCurrentCursorColor, landingColor)
+
+        XCTAssertTrue(timeline.recordCursor(
+            pane: .local(1), tabID: tabID,
+            rect: blockRect(col: 10, row: 0), color: updatedEndpointColor,
+            now: 1.2, duration: 0.45,
+            gridPosition: CursorGridPosition(col: 10, row: 0)
+        ))
+        let afterColorUpdate = try XCTUnwrap(timeline.uniforms(at: 1.25, viewportSize: viewport, displayP3: false))
+        XCTAssertEqual(afterColorUpdate.iPreviousCursorColor, startColor)
+        XCTAssertEqual(afterColorUpdate.iCurrentCursorColor, updatedEndpointColor)
+        XCTAssertEqual(afterColorUpdate.iTimeCursorChange, beforeColorUpdate.iTimeCursorChange, accuracy: 1e-5)
+
+        XCTAssertTrue(timeline.recordCursor(
+            pane: .local(1), tabID: tabID,
+            rect: blockRect(col: 11, row: 0), color: updatedEndpointColor,
+            now: 1.3, duration: 0.45,
+            gridPosition: CursorGridPosition(col: 11, row: 0)
+        ))
+        XCTAssertTrue(timeline.recordCursor(
+            pane: .local(1), tabID: tabID,
+            rect: blockRect(col: 11, row: 0), color: shiftedCellColor,
+            now: 1.35, duration: 0.45,
+            gridPosition: CursorGridPosition(col: 11, row: 0)
+        ))
+        let afterShiftedColorUpdate = try XCTUnwrap(timeline.uniforms(at: 1.4, viewportSize: viewport, displayP3: false))
+        XCTAssertEqual(afterShiftedColorUpdate.iCurrentCursorColor, updatedEndpointColor)
+        XCTAssertEqual(afterShiftedColorUpdate.iTimeCursorChange, beforeColorUpdate.iTimeCursorChange, accuracy: 1e-5)
+
+        XCTAssertTrue(timeline.recordCursor(
+            pane: .local(1), tabID: tabID,
+            rect: blockRect(col: 11, row: 1), color: landingColor,
+            now: 1.45, duration: 0.45,
+            gridPosition: CursorGridPosition(col: 11, row: 1)
+        ))
+        let nextJump = try XCTUnwrap(timeline.uniforms(at: 1.5, viewportSize: viewport, displayP3: false))
+        XCTAssertEqual(nextJump.iPreviousCursorColor, shiftedCellColor)
+        XCTAssertEqual(nextJump.iCurrentCursorColor, landingColor)
     }
 
     func testCursorEffectTimelineConfigurableMinHorizontalDistance() {
@@ -1061,7 +1093,6 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         let color = SIMD4<Float>(1, 1, 1, 1)
         let cellW: Float = 16
         let cellH: Float = 32
-        let cellSize = SIMD2<Float>(cellW, cellH)
 
         var zeroThreshold = CursorEffectTimeline()
         XCTAssertFalse(zeroThreshold.recordCursor(
@@ -1069,7 +1100,6 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
             rect: SIMD4<Float>(0, 0, cellW, cellH), color: color,
             now: 1.0, duration: 0.45,
             gridPosition: CursorGridPosition(col: 0, row: 0),
-            cellSize: cellSize,
             minHorizontalDistance: 0
         ))
         XCTAssertTrue(zeroThreshold.recordCursor(
@@ -1077,7 +1107,6 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
             rect: SIMD4<Float>(cellW, 0, cellW, cellH), color: color,
             now: 1.1, duration: 0.45,
             gridPosition: CursorGridPosition(col: 1, row: 0),
-            cellSize: cellSize,
             minHorizontalDistance: 0
         ))
         XCTAssertTrue(zeroThreshold.recordCursor(
@@ -1085,7 +1114,6 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
             rect: SIMD4<Float>(cellW, 0, 4, cellH), color: color,
             now: 2.0, duration: 0.45,
             gridPosition: CursorGridPosition(col: 1, row: 0),
-            cellSize: cellSize,
             minHorizontalDistance: 0
         ))
 
@@ -1095,7 +1123,6 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
             rect: SIMD4<Float>(0, 0, cellW, cellH), color: color,
             now: 1.0, duration: 0.45,
             gridPosition: CursorGridPosition(col: 0, row: 0),
-            cellSize: cellSize,
             minHorizontalDistance: 4
         ))
         XCTAssertFalse(customThreshold.recordCursor(
@@ -1103,7 +1130,6 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
             rect: SIMD4<Float>(3 * cellW, 0, cellW, cellH), color: color,
             now: 1.1, duration: 0.45,
             gridPosition: CursorGridPosition(col: 3, row: 0),
-            cellSize: cellSize,
             minHorizontalDistance: 4
         ))
         XCTAssertTrue(customThreshold.recordCursor(
@@ -1111,7 +1137,6 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
             rect: SIMD4<Float>(7 * cellW, 0, cellW, cellH), color: color,
             now: 1.2, duration: 0.45,
             gridPosition: CursorGridPosition(col: 7, row: 0),
-            cellSize: cellSize,
             minHorizontalDistance: 4
         ))
     }
@@ -1152,35 +1177,30 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
 
         let v = try XCTUnwrap(tab.content.views[.local(30)])
         let color = SIMD4<Float>(1, 0.7, 0.2, 1)
-        let cellSize = CGSize(width: 8, height: 16)
 
         router.reportCursor(from: v, pane: .local(30), tab: tab,
                             localRect: CGRect(x: 8, y: 0, width: 8, height: 16),
                             color: color, now: 20.0, startOverlayAnimation: false,
-                            gridPosition: CursorGridPosition(col: 1, row: 0),
-                            cellSize: cellSize)
+                            gridPosition: CursorGridPosition(col: 1, row: 0))
         XCTAssertFalse(overlay.drawFrame(at: 20.0, layer: layer))
 
         router.reportCursor(from: v, pane: .local(30), tab: tab,
                             localRect: CGRect(x: 16, y: 0, width: 8, height: 16),
                             color: color, now: 20.1, startOverlayAnimation: false,
-                            gridPosition: CursorGridPosition(col: 2, row: 0),
-                            cellSize: cellSize)
+                            gridPosition: CursorGridPosition(col: 2, row: 0))
         XCTAssertFalse(overlay.drawFrame(at: 20.15, layer: layer))
 
         router.reportCursor(from: v, pane: .local(30), tab: tab,
                             localRect: CGRect(x: 16, y: 16, width: 8, height: 16),
                             color: color, now: 20.2, startOverlayAnimation: false,
-                            gridPosition: CursorGridPosition(col: 2, row: 1),
-                            cellSize: cellSize)
+                            gridPosition: CursorGridPosition(col: 2, row: 1))
         XCTAssertTrue(overlay.drawFrame(at: 20.25, layer: layer))
 
         XCTAssertFalse(overlay.drawFrame(at: 21.0, layer: layer))
         router.reportCursor(from: v, pane: .local(30), tab: tab,
                             localRect: CGRect(x: 32, y: 16, width: 8, height: 16),
                             color: color, now: 21.1, startOverlayAnimation: false,
-                            gridPosition: CursorGridPosition(col: 4, row: 1),
-                            cellSize: cellSize)
+                            gridPosition: CursorGridPosition(col: 4, row: 1))
         XCTAssertTrue(overlay.drawFrame(at: 21.15, layer: layer))
 
         XCTAssertFalse(overlay.drawFrame(at: 22.0, layer: layer))
@@ -1189,8 +1209,7 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         router.reportCursor(from: v, pane: .local(30), tab: tab,
                             localRect: CGRect(x: 40, y: 16, width: 8, height: 16),
                             color: color, now: 22.1, startOverlayAnimation: false,
-                            gridPosition: CursorGridPosition(col: 5, row: 1),
-                            cellSize: cellSize)
+                            gridPosition: CursorGridPosition(col: 5, row: 1))
         XCTAssertTrue(overlay.drawFrame(at: 22.15, layer: layer))
     }
 
@@ -1237,13 +1256,15 @@ final class SmoothResizeAndCursorShaderTests: XCTestCase {
         // First cursor report sets baseline without drawing.
         router.reportCursor(from: v1, pane: .local(10), tab: tab,
                             localRect: CGRect(x: 10, y: 10, width: 8, height: 16),
-                            color: color, now: 10.0, startOverlayAnimation: false)
+                            color: color, now: 10.0, startOverlayAnimation: false,
+                            gridPosition: CursorGridPosition(col: 1, row: 0))
         XCTAssertFalse(overlay.drawFrame(at: 10.0, layer: layer))
 
         // Cross-pane jump triggers active trail drawing onto the overlay layer without starting CADisplayLink.
         router.reportCursor(from: v2, pane: .local(11), tab: tab,
                             localRect: CGRect(x: 40, y: 40, width: 8, height: 16),
-                            color: color, now: 10.1, startOverlayAnimation: false)
+                            color: color, now: 10.1, startOverlayAnimation: false,
+                            gridPosition: CursorGridPosition(col: 5, row: 2))
         XCTAssertFalse(overlay.hasActiveDisplayLinkForTesting)
         XCTAssertTrue(overlay.drawFrame(at: 10.2, layer: layer))
         let tex = try XCTUnwrap(layer.lastDrawable?.texture)
