@@ -64,12 +64,101 @@ enum PluginWidgetMarkdown {
         case paragraph(spans: [InlineSpan])
     }
 
+    struct IdentifiedBlock: Identifiable, Equatable, Sendable {
+        let id: String
+        let block: Block
+    }
+
+    private static let maxCachedMarkdownEntries = 64
+    @MainActor private static var parsedCache: [String: [IdentifiedBlock]] = [:]
+    @MainActor private static var cacheInsertionOrder: [String] = []
+    @MainActor private(set) static var cacheMissParseCountForTesting: Int = 0
+
+    @MainActor
+    static func resetCacheForTesting() {
+        parsedCache.removeAll()
+        cacheInsertionOrder.removeAll()
+        cacheMissParseCountForTesting = 0
+    }
+
+    @MainActor
+    static func cachedIdentifiedBlocks(for raw: String) -> [IdentifiedBlock] {
+        if raw.utf8.count <= PluginWidgetBounds.maxMarkdownBytes, let cached = parsedCache[raw] {
+            return cached
+        }
+        let sanitized = PluginWidgetSanitizer.sanitizeText(
+            raw,
+            allowMultiline: true,
+            maxBytes: PluginWidgetBounds.maxMarkdownBytes
+        )
+        if let cached = parsedCache[sanitized] {
+            return cached
+        }
+        cacheMissParseCountForTesting += 1
+        let identified = identify(parseSanitized(sanitized))
+        if parsedCache.count >= maxCachedMarkdownEntries, let oldest = cacheInsertionOrder.first {
+            cacheInsertionOrder.removeFirst()
+            parsedCache.removeValue(forKey: oldest)
+        }
+        parsedCache[sanitized] = identified
+        cacheInsertionOrder.append(sanitized)
+        return identified
+    }
+
+    @MainActor
+    static var cacheEntryCountForTesting: Int { parsedCache.count }
+
+    static func identify(_ blocks: [Block]) -> [IdentifiedBlock] {
+        var counts: [String: Int] = [:]
+        counts.reserveCapacity(blocks.count)
+        return blocks.map { block in
+            let base = blockKey(block)
+            let occurrence = counts[base, default: 0]
+            counts[base] = occurrence + 1
+            let id = occurrence == 0 ? base : "\(base)#\(occurrence)"
+            return IdentifiedBlock(id: id, block: block)
+        }
+    }
+
+    private static func blockKey(_ block: Block) -> String {
+        switch block {
+        case .heading(let level, let spans):
+            return "h\(level):\(spanSummary(spans))"
+        case .bullet(let spans):
+            return "b:\(spanSummary(spans))"
+        case .paragraph(let spans):
+            return "p:\(spanSummary(spans))"
+        }
+    }
+
+    private static func spanSummary(_ spans: [InlineSpan]) -> String {
+        var out = ""
+        for span in spans {
+            switch span {
+            case .text(let s), .bold(let s), .italic(let s), .code(let s):
+                out.append(s)
+            case .link(let label, let url):
+                out.append(label)
+                out.append("|")
+                out.append(url.absoluteString)
+            }
+            if out.count >= 64 {
+                break
+            }
+        }
+        return String(out.prefix(64))
+    }
+
     static func parse(_ raw: String) -> [Block] {
         let sanitized = PluginWidgetSanitizer.sanitizeText(
             raw,
             allowMultiline: true,
             maxBytes: PluginWidgetBounds.maxMarkdownBytes
         )
+        return parseSanitized(sanitized)
+    }
+
+    private static func parseSanitized(_ sanitized: String) -> [Block] {
         guard !sanitized.isEmpty else { return [] }
 
         let lines = sanitized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
@@ -191,18 +280,20 @@ enum PluginWidgetMarkdown {
 
 @MainActor
 private struct PluginWidgetMarkdownView: View {
-    let text: String
+    let blocks: [PluginWidgetMarkdown.IdentifiedBlock]
     let chrome: ChromePalette
     let onOpenURL: (URL) -> Void
 
-    private var blocks: [PluginWidgetMarkdown.Block] {
-        PluginWidgetMarkdown.parse(text)
+    init(text: String, chrome: ChromePalette, onOpenURL: @escaping (URL) -> Void) {
+        self.blocks = PluginWidgetMarkdown.cachedIdentifiedBlocks(for: text)
+        self.chrome = chrome
+        self.onOpenURL = onOpenURL
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(Array(blocks.enumerated()), id: \.offset) { _, block in
-                switch block {
+            ForEach(blocks) { entry in
+                switch entry.block {
                 case .heading(let level, let spans):
                     let size: CGFloat = level == 1 ? 13.5 : (level == 2 ? 12.5 : 12)
                     Text(attributed(spans, baseSize: size, boldDefault: true))
@@ -268,6 +359,88 @@ private struct PluginWidgetMarkdownView: View {
     }
 }
 
+// MARK: - Stable Widget Identities
+
+struct StablePluginElement<Element>: Identifiable {
+    let id: String
+    let element: Element
+}
+
+enum PluginWidgetIdentity {
+    static func stableNodes(_ nodes: [PluginWidgetNode]) -> [StablePluginElement<PluginWidgetNode>] {
+        disambiguate(nodes, baseKey: nodeBaseKey)
+    }
+
+    static func stableListItems(_ items: [PluginListItem]) -> [StablePluginElement<PluginListItem>] {
+        disambiguate(items) { item in
+            if let explicit = item.id, !explicit.isEmpty {
+                return "id:\(explicit)"
+            }
+            return "item:\(item.title)|\(item.subtitle ?? "")"
+        }
+    }
+
+    private static func disambiguate<T>(
+        _ items: [T],
+        baseKey: (T) -> String
+    ) -> [StablePluginElement<T>] {
+        var counts: [String: Int] = [:]
+        counts.reserveCapacity(items.count)
+        return items.map { item in
+            let base = baseKey(item)
+            let occurrence = counts[base, default: 0]
+            counts[base] = occurrence + 1
+            let id = occurrence == 0 ? base : "\(base)#\(occurrence)"
+            return StablePluginElement(id: id, element: item)
+        }
+    }
+
+    private static func nodeBaseKey(_ node: PluginWidgetNode) -> String {
+        switch node {
+        case .section(let title, _):
+            return "section:\(title ?? "")"
+        case .row:
+            return "row"
+        case .text(let text, _, let style, _):
+            return "text:\(style.rawValue):\(String(text.prefix(48)))"
+        case .markdown(let text):
+            return "markdown:\(String(text.prefix(48)))"
+        case .keyValue(let key, _, _, _):
+            return "kv:\(key)"
+        case .progress(_, _, let label, _, let style, _):
+            return "progress:\(style.rawValue):\(label ?? "")"
+        case .list(let title, _, _):
+            return "list:\(title ?? "")"
+        case .button(let id, let label, _, _, _, _):
+            return "button:\(id.isEmpty ? label : id)"
+        case .unknown:
+            return "unknown"
+        }
+    }
+}
+
+private struct PluginProgressBarFillShape: Shape {
+    var fraction: CGFloat
+
+    var animatableData: CGFloat {
+        get { fraction }
+        set { fraction = newValue }
+    }
+
+    func path(in rect: CGRect) -> Path {
+        guard fraction.isFinite else { return Path() }
+        let clamped = min(1, max(0, fraction))
+        guard clamped > 0, rect.width > 0, rect.height > 0 else { return Path() }
+        let fillRect = CGRect(
+            x: rect.minX,
+            y: rect.minY,
+            width: rect.width * clamped,
+            height: rect.height
+        )
+        return Capsule().path(in: fillRect)
+    }
+}
+
 // MARK: - Recursive Widget Node & Inspector Panel Views
 
 @MainActor
@@ -285,10 +458,12 @@ struct PluginPanelView: View {
                 if panel.nodes.isEmpty {
                     emptyState
                 } else {
-                    let bounded = Array(panel.nodes.prefix(PluginWidgetBounds.maxNodesPerPanel))
-                    ForEach(Array(bounded.enumerated()), id: \.offset) { _, node in
+                    let bounded = PluginWidgetIdentity.stableNodes(
+                        Array(panel.nodes.prefix(PluginWidgetBounds.maxNodesPerPanel))
+                    )
+                    ForEach(bounded) { entry in
                         WidgetNodeView(
-                            node: node,
+                            node: entry.element,
                             depth: 1,
                             chrome: chrome,
                             onButtonAction: { buttonId in
@@ -344,10 +519,10 @@ struct PluginPanelView: View {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(Color(nsColor: chrome.control))
             )
-            .overlay(
+            .overlay {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.75)
-            )
+            }
     }
 }
 
@@ -359,19 +534,12 @@ struct WidgetNodeView: View {
     let onButtonAction: (String) -> Void
     let onOpenURL: (URL) -> Void
 
-    var body: some View {
-        AnyView(content)
-    }
-
     @ViewBuilder
-    private var content: some View {
+    var body: some View {
         if depth > PluginWidgetBounds.maxDepth {
             EmptyView()
         } else {
             switch node {
-            case .unknown:
-                EmptyView()
-
             case .section(let title, let children):
                 VStack(alignment: .leading, spacing: 8) {
                     if let title, !title.isEmpty {
@@ -380,14 +548,10 @@ struct WidgetNodeView: View {
                             .foregroundStyle(Color(nsColor: chrome.contentSecondary))
                             .lineLimit(1)
                     }
-                    ForEach(Array(children.enumerated()), id: \.offset) { _, child in
-                        WidgetNodeView(
-                            node: child,
-                            depth: depth + 1,
-                            chrome: chrome,
-                            onButtonAction: onButtonAction,
-                            onOpenURL: onOpenURL
-                        )
+                    if depth < PluginWidgetBounds.maxDepth {
+                        ForEach(PluginWidgetIdentity.stableNodes(children)) { entry in
+                            childView(for: entry.element)
+                        }
                     }
                 }
                 .padding(10)
@@ -396,72 +560,116 @@ struct WidgetNodeView: View {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(Color(nsColor: chrome.control))
                 )
-                .overlay(
+                .overlay {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.75)
-                )
+                }
 
             case .row(let children):
                 HStack(alignment: .center, spacing: 8) {
-                    ForEach(Array(children.enumerated()), id: \.offset) { _, child in
-                        WidgetNodeView(
-                            node: child,
-                            depth: depth + 1,
-                            chrome: chrome,
-                            onButtonAction: onButtonAction,
-                            onOpenURL: onOpenURL
-                        )
+                    if depth < PluginWidgetBounds.maxDepth {
+                        ForEach(PluginWidgetIdentity.stableNodes(children)) { entry in
+                            childView(for: entry.element)
+                        }
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            case .text(let text, let tone, let style, let multiline):
-                let clean = PluginWidgetSanitizer.sanitizeText(
-                    text,
-                    allowMultiline: multiline,
-                    maxBytes: multiline ? PluginWidgetBounds.maxMarkdownBytes : PluginWidgetBounds.maxShortTextBytes
+            default:
+                WidgetLeafNodeView(
+                    node: node,
+                    chrome: chrome,
+                    onButtonAction: onButtonAction,
+                    onOpenURL: onOpenURL
                 )
-                Text(clean)
-                    .font(font(for: style))
-                    .foregroundStyle(tone.textColor(in: chrome, defaultPrimary: style != .caption))
-                    .lineLimit(multiline ? nil : 1)
-                    .fixedSize(horizontal: false, vertical: multiline)
-                    .textSelection(.enabled)
-
-            case .markdown(let text):
-                PluginWidgetMarkdownView(text: text, chrome: chrome, onOpenURL: onOpenURL)
-
-            case .keyValue(let key, let value, let tone, let monospace):
-                HStack(alignment: .firstTextBaseline, spacing: 8) {
-                    Text(PluginWidgetSanitizer.sanitizeText(key, maxBytes: PluginWidgetBounds.maxTitleBytes))
-                        .font(.system(size: 11.5, weight: .medium))
-                        .foregroundStyle(Color(nsColor: chrome.contentSecondary))
-                        .lineLimit(1)
-                    Spacer(minLength: 8)
-                    Text(PluginWidgetSanitizer.sanitizeText(value, maxBytes: PluginWidgetBounds.maxShortTextBytes))
-                        .font(monospace ? .system(size: 11.5, design: .monospaced) : .system(size: 11.5))
-                        .foregroundStyle(tone.textColor(in: chrome, defaultPrimary: true))
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .textSelection(.enabled)
-                }
-
-            case .progress(let value, let maxValue, let label, let sublabel, let style, let tone):
-                progressView(
-                    value: value,
-                    maxValue: maxValue,
-                    label: label,
-                    sublabel: sublabel,
-                    style: style,
-                    tone: tone
-                )
-
-            case .list(let title, let items, let emptyText):
-                listView(title: title, items: items, emptyText: emptyText)
-
-            case .button(let id, let label, let icon, let style, let disabled, _):
-                buttonView(id: id, label: label, icon: icon, style: style, disabled: disabled)
             }
+        }
+    }
+
+    @ViewBuilder
+    private func childView(for child: PluginWidgetNode) -> some View {
+        switch child {
+        case .section, .row:
+            // Break Swift's recursive opaque return type cycle only on nested containers.
+            AnyView(
+                WidgetNodeView(
+                    node: child,
+                    depth: depth + 1,
+                    chrome: chrome,
+                    onButtonAction: onButtonAction,
+                    onOpenURL: onOpenURL
+                )
+            )
+        default:
+            WidgetLeafNodeView(
+                node: child,
+                chrome: chrome,
+                onButtonAction: onButtonAction,
+                onOpenURL: onOpenURL
+            )
+        }
+    }
+}
+
+@MainActor
+private struct WidgetLeafNodeView: View {
+    let node: PluginWidgetNode
+    let chrome: ChromePalette
+    let onButtonAction: (String) -> Void
+    let onOpenURL: (URL) -> Void
+
+    @ViewBuilder
+    var body: some View {
+        switch node {
+        case .unknown, .section, .row:
+            EmptyView()
+
+        case .text(let text, let tone, let style, let multiline):
+            let clean = PluginWidgetSanitizer.sanitizeText(
+                text,
+                allowMultiline: multiline,
+                maxBytes: multiline ? PluginWidgetBounds.maxMarkdownBytes : PluginWidgetBounds.maxShortTextBytes
+            )
+            Text(clean)
+                .font(font(for: style))
+                .foregroundStyle(tone.textColor(in: chrome, defaultPrimary: style != .caption))
+                .lineLimit(multiline ? nil : 1)
+                .fixedSize(horizontal: false, vertical: multiline)
+                .textSelection(.enabled)
+
+        case .markdown(let text):
+            PluginWidgetMarkdownView(text: text, chrome: chrome, onOpenURL: onOpenURL)
+
+        case .keyValue(let key, let value, let tone, let monospace):
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
+                Text(PluginWidgetSanitizer.sanitizeText(key, maxBytes: PluginWidgetBounds.maxTitleBytes))
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                    .lineLimit(1)
+                Spacer(minLength: 8)
+                Text(PluginWidgetSanitizer.sanitizeText(value, maxBytes: PluginWidgetBounds.maxShortTextBytes))
+                    .font(monospace ? .system(size: 11.5, design: .monospaced) : .system(size: 11.5))
+                    .foregroundStyle(tone.textColor(in: chrome, defaultPrimary: true))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+            }
+
+        case .progress(let value, let maxValue, let label, let sublabel, let style, let tone):
+            progressView(
+                value: value,
+                maxValue: maxValue,
+                label: label,
+                sublabel: sublabel,
+                style: style,
+                tone: tone
+            )
+
+        case .list(let title, let items, let emptyText):
+            listView(title: title, items: items, emptyText: emptyText)
+
+        case .button(let id, let label, let icon, let style, let disabled, _):
+            buttonView(id: id, label: label, icon: icon, style: style, disabled: disabled)
         }
     }
 
@@ -528,16 +736,14 @@ struct WidgetNodeView: View {
                         }
                     }
                 }
-                GeometryReader { geo in
-                    ZStack(alignment: .leading) {
-                        Capsule()
-                            .fill(track)
-                        Capsule()
-                            .fill(tint)
-                            .frame(width: max(0, geo.size.width * fraction))
-                    }
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(track)
+                    PluginProgressBarFillShape(fraction: fraction)
+                        .fill(tint)
                 }
                 .frame(height: 5)
+                .clipShape(Capsule())
             }
         }
     }
@@ -557,9 +763,12 @@ struct WidgetNodeView: View {
                     .font(.system(size: 11.5))
                     .foregroundStyle(Color(nsColor: chrome.contentTertiary))
             } else {
-                let capped = Array(items.prefix(PluginWidgetBounds.maxListItems))
+                let capped = PluginWidgetIdentity.stableListItems(
+                    Array(items.prefix(PluginWidgetBounds.maxListItems))
+                )
                 VStack(alignment: .leading, spacing: 5) {
-                    ForEach(Array(capped.enumerated()), id: \.offset) { _, item in
+                    ForEach(capped) { entry in
+                        let item = entry.element
                         HStack(alignment: .center, spacing: 7) {
                             if let symbol = PluginWidgetIcons.resolveOptionalSFSymbol(item.icon) {
                                 Image(systemName: symbol)
@@ -591,10 +800,10 @@ struct WidgetNodeView: View {
                                         Capsule()
                                             .fill(Color(nsColor: item.tone.pillFillNSColor(in: chrome)))
                                     )
-                                    .overlay(
+                                    .overlay {
                                         Capsule()
                                             .strokeBorder(Color(nsColor: item.tone.pillStrokeNSColor(in: chrome)), lineWidth: 0.5)
-                                    )
+                                    }
                             }
                         }
                     }
@@ -655,10 +864,10 @@ struct WidgetNodeView: View {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(bg)
             )
-            .overlay(
+            .overlay {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .strokeBorder(border, lineWidth: 0.75)
-            )
+            }
             .opacity(disabled ? 0.45 : 1.0)
         }
         .buttonStyle(.plain)

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CoreText
 import SwiftUI
 
@@ -557,6 +558,7 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
     private(set) var lastVisibleRowRangeForTesting: ClosedRange<Int>?
     private(set) var lastDrawnRowCountForTesting: Int = 0
     private(set) var lastInvalidatedRectForTesting: NSRect = .zero
+    private(set) var configureCallCountForTesting: Int = 0
     var tokenCacheCountForTesting: Int { tokenCache.count }
     var ctLineCacheCountForTesting: Int { ctLineCache.count }
 
@@ -592,6 +594,7 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
         onReviewHunk: ((DiffLine.HunkHeaderInfo) -> Void)? = nil,
         onTapLine: ((Int, Bool) -> Void)? = nil
     ) {
+        configureCallCountForTesting += 1
         let newLanguage = filePath.map(SyntaxHighlighter.Language.detect(forPath:)) ?? .plain
         var resolvedFontSpec = fontSpec ?? DiffFontSpec.current(config: SessionManager.shared.config, fontSize: fontSize)
         resolvedFontSpec.fontSize = fontSize

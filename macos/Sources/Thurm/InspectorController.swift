@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 enum InspectorMode: Hashable, Sendable {
@@ -15,28 +16,65 @@ final class InspectorState: ObservableObject {
             syncDiffActivity()
         }
     }
-    @Published var focusedPane: PaneKey
+    @Published var focusedPane: PaneKey {
+        didSet {
+            guard oldValue != focusedPane else { return }
+            syncFocusedGitSummary()
+            _ = reconcileMode()
+        }
+    }
     @Published var isVisible: Bool = false {
         didSet {
             syncDiffActivity()
         }
     }
+    @Published var chrome: ChromePalette
+    @Published var focusedGitSummary: GitInfo?
     let todoState: TodoInspectorState
     let diffState: GitDiffInspectorState
     let widgetStore: PluginWidgetStore
-    var modeBarGitSummaryForTesting: GitInfo? = nil
+
+    private var syncedTheme: Theme
+    private var syncedDisplayP3: Bool
+
+    var modeBarGitSummaryForTesting: GitInfo? {
+        get { focusedGitSummary }
+        set { focusedGitSummary = newValue }
+    }
 
     init(
         focusedPane: PaneKey,
         mode: InspectorMode = .tasks,
         widgetStore: PluginWidgetStore = Extensions.shared.widgets
     ) {
+        let config = SessionManager.shared.config
         self.mode = mode
         self.focusedPane = focusedPane
+        self.chrome = config.chrome
+        self.syncedTheme = config.theme
+        self.syncedDisplayP3 = themeColorsAreDisplayP3
+        self.focusedGitSummary = SessionManager.shared.panes[focusedPane]?.git
         self.todoState = TodoInspectorState(focusedPane: focusedPane)
         self.diffState = GitDiffInspectorState(focusedPane: focusedPane)
         self.widgetStore = widgetStore
         self.diffState.isActive = (isVisible && mode == .diff)
+    }
+
+    func refreshChromeIfNeeded() {
+        let config = SessionManager.shared.config
+        let nextTheme = config.theme
+        let nextDisplayP3 = themeColorsAreDisplayP3
+        guard nextTheme != syncedTheme || nextDisplayP3 != syncedDisplayP3 else { return }
+        syncedTheme = nextTheme
+        syncedDisplayP3 = nextDisplayP3
+        chrome = config.chrome
+    }
+
+    func syncFocusedGitSummary() {
+        let next = SessionManager.shared.panes[focusedPane]?.git
+        if focusedGitSummary != next {
+            focusedGitSummary = next
+        }
     }
 
     func setVisible(_ visible: Bool) {
@@ -110,6 +148,10 @@ final class InspectorController: NSViewController {
 
     private var hosting: NSHostingController<InspectorContainerView>?
     private nonisolated(unsafe) var widgetObserver: NSObjectProtocol?
+    private var cancellables: Set<AnyCancellable> = []
+    private var lastObservedPaneInfoRevision: UInt64?
+
+    var hostingControllerForTesting: NSHostingController<InspectorContainerView>? { hosting }
 
     init(
         focusedPane: PaneKey,
@@ -117,6 +159,7 @@ final class InspectorController: NSViewController {
         widgetStore: PluginWidgetStore = Extensions.shared.widgets
     ) {
         self.state = InspectorState(focusedPane: focusedPane, mode: mode, widgetStore: widgetStore)
+        self.lastObservedPaneInfoRevision = AgentStreamStore.shared.paneInfoRevision[focusedPane]
         super.init(nibName: nil, bundle: nil)
         self.widgetObserver = NotificationCenter.default.addObserver(
             forName: PluginWidgetStore.didChangeNotification,
@@ -127,6 +170,31 @@ final class InspectorController: NSViewController {
                 _ = self?.state.reconcileMode()
             }
         }
+        TodoStore.shared.$themeRevision
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                self?.state.refreshChromeIfNeeded()
+            }
+            .store(in: &cancellables)
+        AgentStreamStore.shared.$themeRevision
+            .dropFirst()
+            .removeDuplicates()
+            .sink { [weak self] _ in
+                self?.state.refreshChromeIfNeeded()
+            }
+            .store(in: &cancellables)
+        AgentStreamStore.shared.$paneInfoRevision
+            .dropFirst()
+            .sink { [weak self] revisions in
+                guard let self else { return }
+                let pane = self.state.focusedPane
+                let rev = revisions[pane]
+                guard rev != self.lastObservedPaneInfoRevision else { return }
+                self.lastObservedPaneInfoRevision = rev
+                self.state.syncFocusedGitSummary()
+            }
+            .store(in: &cancellables)
     }
 
     deinit {
@@ -154,6 +222,7 @@ final class InspectorController: NSViewController {
             onClose: { [weak self] in self?.onClose?() }
         )
         let host = NSHostingController(rootView: root)
+        host.sizingOptions = []
         addChild(host)
         self.hosting = host
         self.view = host.view
@@ -164,14 +233,22 @@ final class InspectorController: NSViewController {
     }
 
     func teardown() {
+        cancellables.removeAll()
+        if let widgetObserver {
+            NotificationCenter.default.removeObserver(widgetObserver)
+            self.widgetObserver = nil
+        }
         state.setVisible(false)
         state.diffState.cancelScheduledReload()
         state.diffState.reviewCoordinator.teardown()
     }
 
     func updateFocus(_ pane: PaneKey) {
+        lastObservedPaneInfoRevision = AgentStreamStore.shared.paneInfoRevision[pane]
         if state.focusedPane != pane {
             state.focusedPane = pane
+        } else {
+            state.syncFocusedGitSummary()
         }
         if state.todoState.focusedPane != pane {
             state.todoState.focusedPane = pane
@@ -213,11 +290,8 @@ struct InspectorContainerView: View {
         )
     }
 
-    @State private var themeRevision: UInt64 = 0
-
     private var chrome: ChromePalette {
-        _ = themeRevision
-        return SessionManager.shared.config.chrome
+        state.chrome
     }
 
     var body: some View {
@@ -234,25 +308,13 @@ struct InspectorContainerView: View {
                         chrome: chrome,
                         onClose: onClose
                     )
-                    Divider().overlay(Color(nsColor: chrome.divider))
+                    Divider().overlay { Color(nsColor: chrome.divider) }
                     contentBody
                 }
                 .background(Color(nsColor: chrome.surface))
                 .foregroundStyle(Color(nsColor: chrome.contentPrimary))
                 .frame(minWidth: InspectorController.minWidth, maxWidth: .infinity, maxHeight: .infinity)
             }
-        }
-        .onReceive(todoStore.$themeRevision.dropFirst().removeDuplicates()) { _ in
-            themeRevision &+= 1
-        }
-        .onReceive(AgentStreamStore.shared.$themeRevision.dropFirst().removeDuplicates()) { _ in
-            themeRevision &+= 1
-        }
-        .onReceive(widgetStore.$panelsByHost.dropFirst()) { _ in
-            state.reconcileMode()
-        }
-        .onChange(of: state.focusedPane) { _, _ in
-            state.reconcileMode()
         }
     }
 
@@ -324,8 +386,6 @@ private struct InspectorModeBar: View {
     let chrome: ChromePalette
     let onClose: () -> Void
 
-    @State private var focusedGitSummary: GitInfo? = nil
-
     private var todoSummary: TodoSummary? {
         let host = state.todoState.activeHost
         let key = state.todoState.activeListKey
@@ -351,41 +411,11 @@ private struct InspectorModeBar: View {
 
             Spacer(minLength: 0)
 
-            Button(action: onClose) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
-                    .frame(width: 22, height: 22)
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .layoutPriority(2)
-            .help("Hide Inspector")
+            InspectorCloseButton(chrome: chrome, onClose: onClose)
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 8)
         .background(Color(nsColor: chrome.surface))
-        .onAppear {
-            let next = SessionManager.shared.panes[state.focusedPane]?.git
-            state.modeBarGitSummaryForTesting = next
-            if focusedGitSummary != next {
-                focusedGitSummary = next
-            }
-        }
-        .onChange(of: state.focusedPane) { _, newPane in
-            let next = SessionManager.shared.panes[newPane]?.git
-            state.modeBarGitSummaryForTesting = next
-            if focusedGitSummary != next {
-                focusedGitSummary = next
-            }
-        }
-        .onReceive(AgentStreamStore.shared.$paneInfoRevision) { _ in
-            let next = SessionManager.shared.panes[state.focusedPane]?.git
-            state.modeBarGitSummaryForTesting = next
-            if focusedGitSummary != next {
-                focusedGitSummary = next
-            }
-        }
     }
 
     @ViewBuilder
@@ -398,13 +428,14 @@ private struct InspectorModeBar: View {
             }
             .fixedSize(horizontal: false, vertical: true)
         } else {
-            ScrollView(.horizontal, showsIndicators: false) {
+            ScrollView(.horizontal) {
                 HStack(spacing: 2) {
                     ForEach(availableModes, id: \.self) { mode in
                         modeSegment(mode, allowTruncation: false)
                     }
                 }
             }
+            .scrollIndicators(.hidden)
         }
     }
 
@@ -439,9 +470,85 @@ private struct InspectorModeBar: View {
                 } ?? panelId
             }
         }()
-        return Button {
-            state.mode = mode
-        } label: {
+        let hasDirtyDiff = mode == .diff && state.focusedGitSummary.map { $0.added > 0 || $0.removed > 0 } == true
+        return InspectorModeSegmentButton(
+            iconName: iconName,
+            labelText: labelText,
+            selected: selected,
+            isCoreMode: isCoreMode,
+            allowTruncation: allowTruncation,
+            todoSummary: mode == .tasks ? todoSummary : nil,
+            hasDirtyDiff: hasDirtyDiff,
+            chrome: chrome,
+            action: { state.mode = mode }
+        )
+    }
+}
+
+private struct InspectorCloseButton: View {
+    static let accessibilityLabelText = "Hide Inspector"
+
+    let chrome: ChromePalette
+    let onClose: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: onClose) {
+            Image(systemName: "xmark")
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(Color(nsColor: isHovered ? chrome.contentPrimary : chrome.contentSecondary))
+                .frame(width: 22, height: 22)
+                .background(
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color(nsColor: isHovered ? chrome.controlHover : .clear))
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+        }
+        .buttonStyle(.plain)
+        .fixedSize()
+        .layoutPriority(2)
+        .help(Self.accessibilityLabelText)
+        .accessibilityLabel(Self.accessibilityLabelText)
+        .onHover { hovering in
+            if isHovered != hovering {
+                isHovered = hovering
+            }
+        }
+    }
+}
+
+struct InspectorModeSegmentButton: View {
+    static let closeButtonAccessibilityLabel = InspectorCloseButton.accessibilityLabelText
+
+    static func accessibilityTraits(selected: Bool) -> AccessibilityTraits {
+        selected ? .isSelected : []
+    }
+
+    static func accessibilityLabel(labelText: String, todoSummary: TodoSummary?, hasDirtyDiff: Bool) -> String {
+        if let summary = todoSummary, summary.total > 0 {
+            return "\(labelText), \(summary.done) of \(summary.total) done"
+        }
+        if hasDirtyDiff {
+            return "\(labelText), uncommitted changes"
+        }
+        return labelText
+    }
+
+    let iconName: String
+    let labelText: String
+    let selected: Bool
+    let isCoreMode: Bool
+    let allowTruncation: Bool
+    let todoSummary: TodoSummary?
+    let hasDirtyDiff: Bool
+    let chrome: ChromePalette
+    let action: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        Button(action: action) {
             HStack(spacing: 4) {
                 Image(systemName: iconName)
                     .font(.system(size: 10.5, weight: .semibold))
@@ -450,33 +557,42 @@ private struct InspectorModeBar: View {
                     .lineLimit(1)
                     .truncationMode(.tail)
                     .frame(maxWidth: (!allowTruncation && !isCoreMode) ? 140 : nil, alignment: .leading)
-                if mode == .tasks, let summary = todoSummary, summary.total > 0 {
+                if let summary = todoSummary, summary.total > 0 {
                     Text("\(summary.done)/\(summary.total)")
                         .font(.system(size: 10, weight: .semibold).monospacedDigit())
                         .foregroundStyle(
                             Color(nsColor: summary.isAllDone ? chrome.success : chrome.info)
                         )
-                } else if mode == .diff, let git = focusedGitSummary, (git.added > 0 || git.removed > 0) {
+                } else if hasDirtyDiff {
                     Circle()
                         .fill(Color(nsColor: chrome.warning))
                         .frame(width: 5, height: 5)
                 }
             }
             .fixedSize(horizontal: isCoreMode || !allowTruncation, vertical: false)
-            .foregroundStyle(Color(nsColor: selected ? chrome.contentPrimary : chrome.contentSecondary))
+            .foregroundStyle(
+                Color(nsColor: (selected || isHovered) ? chrome.contentPrimary : chrome.contentSecondary)
+            )
             .padding(.horizontal, 7.5)
             .padding(.vertical, 4)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color(nsColor: selected ? chrome.selected : .clear))
+                    .fill(Color(nsColor: selected ? chrome.selected : (isHovered ? chrome.controlHover : .clear)))
             )
-            .overlay(
+            .overlay {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .strokeBorder(Color(nsColor: selected ? chrome.selectedStroke : .clear), lineWidth: 0.75)
-            )
+            }
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .layoutPriority(isCoreMode ? 1 : 0)
+        .accessibilityLabel(Self.accessibilityLabel(labelText: labelText, todoSummary: todoSummary, hasDirtyDiff: hasDirtyDiff))
+        .accessibilityAddTraits(Self.accessibilityTraits(selected: selected))
+        .onHover { hovering in
+            if isHovered != hovering {
+                isHovered = hovering
+            }
+        }
     }
 }

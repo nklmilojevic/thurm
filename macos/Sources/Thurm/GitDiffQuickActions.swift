@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import QuickLookUI
 import SwiftUI
 
@@ -707,7 +708,7 @@ struct DiffReviewCommentTextView: NSViewRepresentable {
             context.coordinator.suppressTextChange = true
             tv.string = text
             context.coordinator.suppressTextChange = false
-            context.coordinator.updateHeight()
+            context.coordinator.updateHeight(deferBindingUpdate: true)
         }
         if context.coordinator.lastFocusToken != focusToken {
             context.coordinator.lastFocusToken = focusToken
@@ -764,7 +765,7 @@ struct DiffReviewCommentTextView: NSViewRepresentable {
             updateHeight()
         }
 
-        func updateHeight() {
+        func updateHeight(deferBindingUpdate: Bool = false) {
             guard let tv = textView,
                   let layoutManager = tv.layoutManager,
                   let textContainer = tv.textContainer else { return }
@@ -772,7 +773,16 @@ struct DiffReviewCommentTextView: NSViewRepresentable {
             let rect = layoutManager.usedRect(for: textContainer)
             let clamped = min(110, max(28, ceil(rect.height) + 8))
             if abs(parent.measuredHeight - clamped) > 0.5 {
-                parent.measuredHeight = clamped
+                if deferBindingUpdate {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self else { return }
+                        if abs(self.parent.measuredHeight - clamped) > 0.5 {
+                            self.parent.measuredHeight = clamped
+                        }
+                    }
+                } else {
+                    parent.measuredHeight = clamped
+                }
             }
         }
     }
@@ -879,10 +889,10 @@ struct DiffInlineReviewComposer: View {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(Color(nsColor: chrome.canvas))
             )
-            .overlay(
+            .overlay {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.75)
-            )
+            }
 
             HStack(spacing: 8) {
                 if let agent {

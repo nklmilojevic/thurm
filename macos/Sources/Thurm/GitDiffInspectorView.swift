@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// Per-window state for the scoped Git Diff inspector tab.
@@ -428,7 +429,7 @@ struct GitDiffInspectorView: View {
     var body: some View {
         VStack(spacing: 0) {
             DiffSubHeaderAndScopeSection(state: state, chrome: appearance.chrome)
-            Divider().overlay(Color(nsColor: appearance.chrome.divider))
+            Divider().overlay { Color(nsColor: appearance.chrome.divider) }
             DiffBannersSection(
                 state: state,
                 reviewCoordinator: reviewCoordinator,
@@ -657,10 +658,10 @@ private struct DiffSubHeaderAndScopeSection: View {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(Color(nsColor: isCommitScope ? chrome.selected : chrome.control))
                 )
-                .overlay(
+                .overlay {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .strokeBorder(Color(nsColor: isCommitScope ? chrome.selectedStroke : .clear), lineWidth: 0.75)
-                )
+                }
             }
             .buttonStyle(.plain)
             .disabled(!scopesSupported)
@@ -695,10 +696,10 @@ private struct DiffSubHeaderAndScopeSection: View {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .fill(Color(nsColor: selected ? chrome.selected : chrome.control))
                 )
-                .overlay(
+                .overlay {
                     RoundedRectangle(cornerRadius: 6, style: .continuous)
                         .strokeBorder(Color(nsColor: selected ? chrome.selectedStroke : .clear), lineWidth: 0.75)
-                )
+                }
         }
         .buttonStyle(.plain)
         .disabled(!enabled)
@@ -1010,12 +1011,11 @@ private struct DiffBannersSection: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 7)
         .background(Color(nsColor: chrome.danger).opacity(chrome.isDark ? 0.16 : 0.10))
-        .overlay(
+        .overlay(alignment: .bottom) {
             Rectangle()
                 .frame(height: 0.5)
-                .foregroundStyle(Color(nsColor: chrome.divider)),
-            alignment: .bottom
-        )
+                .foregroundStyle(Color(nsColor: chrome.divider))
+        }
     }
 
     private func queuedPromptsBanner(pane: PaneKey) -> some View {
@@ -1074,12 +1074,11 @@ private struct DiffBannersSection: View {
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
         .background(Color(nsColor: chrome.info).opacity(chrome.isDark ? 0.12 : 0.08))
-        .overlay(
+        .overlay(alignment: .bottom) {
             Rectangle()
                 .frame(height: 0.5)
-                .foregroundStyle(Color(nsColor: chrome.divider)),
-            alignment: .bottom
-        )
+                .foregroundStyle(Color(nsColor: chrome.divider))
+        }
     }
 }
 
@@ -1121,19 +1120,33 @@ private struct DiffFilesListSection: View {
                     message: state.loadedScope.emptyMessage(branch: diff.branch)
                 )
             } else {
+                let focusedPane = state.focusedPane
+                let activeFilePath = hooks.selectedFilePath ?? reviewCoordinator.selectedFilePath
+                let activeSelectionRange = hooks.selectedLineIndices ?? reviewCoordinator.selectedLineIndices
+                let hasAnySelectionAnchor = reviewCoordinator.selectionAnchorIndex != nil || activeSelectionRange != nil
+                let nvimMode = GitDiffQuickActions.neovimOpenMode(for: focusedPane)
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
                         ForEach(diff.files) { file in
+                            let isSelectedFile = activeFilePath == file.path
+                            let activeLineRange = isSelectedFile ? activeSelectionRange : nil
+                            let hasRangeAnchor = isSelectedFile && hasAnySelectionAnchor
+                            let nvimEnabled = hooks.canOpenInNeovim?(file, diff)
+                                ?? GitDiffQuickActions.canOpenInNeovim(file: file, pane: focusedPane)
                             DiffFileCard(
                                 file: file,
-                                diff: diff,
                                 diffRevision: state.diffRevision,
+                                focusedPane: focusedPane,
                                 isExpanded: state.expandedFiles.contains(file.id),
-                                state: state,
-                                reviewCoordinator: reviewCoordinator,
-                                hooks: hooks,
-                                appearance: appearance
+                                activeLineRange: activeLineRange,
+                                hasRangeAnchor: hasRangeAnchor,
+                                nvimMode: nvimMode,
+                                nvimEnabled: nvimEnabled,
+                                appearance: appearance,
+                                hasCustomInlineComposer: hooks.inlineComposerView != nil,
+                                actions: makeCardActions(file: file, diff: diff, focusedPane: focusedPane)
                             )
+                            .equatable()
                         }
                     }
                     .padding(10)
@@ -1160,6 +1173,94 @@ private struct DiffFilesListSection: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
+    }
+
+    private func makeCardActions(
+        file: GitDiffFile,
+        diff: GitDiff,
+        focusedPane: PaneKey
+    ) -> DiffFileCardActions {
+        let diffState = state
+        let coordinator = reviewCoordinator
+        let hooks = self.hooks
+        return DiffFileCardActions(
+            onToggleExpanded: { [weak diffState] in
+                diffState?.toggleFileExpanded(file.id)
+            },
+            onReviewFile: { [weak diffState, weak coordinator] in
+                if let onReviewFile = hooks.onReviewFile {
+                    onReviewFile(file, diff)
+                } else {
+                    coordinator?.beginFileReview(file: file, diffState: diffState)
+                }
+            },
+            onOpenInNeovim: { [weak coordinator] in
+                let info = SessionManager.shared.panes[focusedPane]
+                if let onOpenInNeovim = hooks.onOpenInNeovim {
+                    onOpenInNeovim(file, diff)
+                } else {
+                    coordinator?.openInNeovim(file: file, diff: diff, pane: focusedPane, paneInfo: info)
+                }
+            },
+            onOpenInLeaf: { [weak coordinator] in
+                let info = SessionManager.shared.panes[focusedPane]
+                if let onOpenInLeaf = hooks.onOpenInLeaf {
+                    onOpenInLeaf(file, diff)
+                } else {
+                    coordinator?.openInLeaf(file: file, diff: diff, pane: focusedPane, paneInfo: info)
+                }
+            },
+            onQuickLook: { [weak coordinator] in
+                let info = SessionManager.shared.panes[focusedPane]
+                if let onQuickLook = hooks.onQuickLook {
+                    onQuickLook(file, diff)
+                } else {
+                    coordinator?.quickLook(file: file, diff: diff, pane: focusedPane, paneInfo: info)
+                }
+            },
+            onCopyFullPath: {
+                let info = SessionManager.shared.panes[focusedPane]
+                _ = GitDiffQuickActions.copyFullPath(file: file, diff: diff, paneCwd: info?.cwd)
+            },
+            resolveLeafTitle: {
+                let info = SessionManager.shared.panes[focusedPane]
+                return hooks.leafActionTitle?(file, diff)
+                    ?? GitDiffQuickActions.leafMenuTitle(file: file, diff: diff, pane: focusedPane, paneCwd: info?.cwd)
+            },
+            resolveCanQuickLook: {
+                let info = SessionManager.shared.panes[focusedPane]
+                return hooks.canQuickLook?(file, diff)
+                    ?? GitDiffQuickActions.canQuickLook(file: file, diff: diff, pane: focusedPane, paneCwd: info?.cwd)
+            },
+            scrollOffset: { [weak diffState] in
+                diffState?.scrollOffset(for: file.id)
+            },
+            onScrollOffsetChange: { [weak diffState] offset in
+                diffState?.setScrollOffset(offset, for: file.id)
+            },
+            onReviewHunk: { [weak coordinator] hunkInfo in
+                if let handler = hooks.onReviewHunk {
+                    handler(file, hunkInfo, diff)
+                } else {
+                    coordinator?.beginHunkReview(file: file, hunk: hunkInfo)
+                }
+            },
+            onTapLine: { [weak coordinator] lines, lineIndex, isShift in
+                if let handler = hooks.onTapDiffLine {
+                    handler(file, lines, lineIndex, isShift)
+                } else {
+                    coordinator?.tapLine(
+                        file: file,
+                        lines: lines,
+                        index: lineIndex,
+                        extendRange: isShift
+                    )
+                }
+            },
+            makeInlineComposer: hooks.inlineComposerView.map { provider in
+                { provider(file) }
+            }
+        )
     }
 
     private func emptyState(
@@ -1191,17 +1292,52 @@ private struct DiffFilesListSection: View {
     }
 }
 
-private struct DiffFileCard: View {
+@MainActor
+private struct DiffFileCardActions {
+    let onToggleExpanded: @MainActor () -> Void
+    let onReviewFile: @MainActor () -> Void
+    let onOpenInNeovim: @MainActor () -> Void
+    let onOpenInLeaf: @MainActor () -> Void
+    let onQuickLook: @MainActor () -> Void
+    let onCopyFullPath: @MainActor () -> Void
+    let resolveLeafTitle: @MainActor () -> String?
+    let resolveCanQuickLook: @MainActor () -> Bool
+    let scrollOffset: @MainActor () -> CGPoint?
+    let onScrollOffsetChange: @MainActor (CGPoint) -> Void
+    let onReviewHunk: @MainActor (DiffLine.HunkHeaderInfo) -> Void
+    let onTapLine: @MainActor ([DiffLine], Int, Bool) -> Void
+    let makeInlineComposer: (@MainActor () -> AnyView)?
+}
+
+private struct DiffFileCard: View, Equatable {
     let file: GitDiffFile
-    let diff: GitDiff
     let diffRevision: UInt64
+    let focusedPane: PaneKey
     let isExpanded: Bool
-    @ObservedObject var state: GitDiffInspectorState
-    @ObservedObject var reviewCoordinator: GitDiffReviewCoordinator
-    let hooks: GitDiffInspectorHooks
+    let activeLineRange: ClosedRange<Int>?
+    let hasRangeAnchor: Bool
+    let nvimMode: NeovimOpenMode
+    let nvimEnabled: Bool
     let appearance: DiffRenderAppearance
+    let hasCustomInlineComposer: Bool
+    let actions: DiffFileCardActions
 
     @State private var copiedFilePath: String? = nil
+
+    nonisolated static func == (lhs: DiffFileCard, rhs: DiffFileCard) -> Bool {
+        guard !lhs.hasCustomInlineComposer && !rhs.hasCustomInlineComposer else {
+            return false
+        }
+        return lhs.diffRevision == rhs.diffRevision
+            && lhs.focusedPane == rhs.focusedPane
+            && lhs.isExpanded == rhs.isExpanded
+            && lhs.activeLineRange == rhs.activeLineRange
+            && lhs.hasRangeAnchor == rhs.hasRangeAnchor
+            && lhs.nvimMode == rhs.nvimMode
+            && lhs.nvimEnabled == rhs.nvimEnabled
+            && lhs.appearance == rhs.appearance
+            && lhs.file == rhs.file
+    }
 
     private var chrome: ChromePalette { appearance.chrome }
     private var colors: ChromeColors { appearance.chromeColors }
@@ -1217,17 +1353,10 @@ private struct DiffFileCard: View {
     }
 
     var body: some View {
-        let activeFilePath = hooks.selectedFilePath ?? reviewCoordinator.selectedFilePath
-        let activeLineRange = (activeFilePath == file.path)
-            ? (hooks.selectedLineIndices ?? reviewCoordinator.selectedLineIndices)
-            : nil
-        let hasRangeAnchor = (activeFilePath == file.path)
-            && (reviewCoordinator.selectionAnchorIndex != nil || activeLineRange != nil)
-
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
                 Button {
-                    state.toggleFileExpanded(file.id)
+                    actions.onToggleExpanded()
                 } label: {
                     HStack(spacing: 6) {
                         Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
@@ -1309,7 +1438,7 @@ private struct DiffFileCard: View {
             }
 
             if isExpanded {
-                Divider().overlay(Color(nsColor: chrome.divider))
+                Divider().overlay { Color(nsColor: chrome.divider) }
                 if let emptyMessage = GitDiffInspectorState.emptyPatchMessage(for: file) {
                     Text(emptyMessage)
                         .font(.system(size: 11.5))
@@ -1320,44 +1449,37 @@ private struct DiffFileCard: View {
                 } else {
                     DiffFilePatchHost(
                         file: file,
-                        diff: diff,
                         diffRevision: diffRevision,
                         appearance: appearance,
                         activeLineRange: activeLineRange,
                         hasRangeAnchor: hasRangeAnchor,
-                        state: state,
-                        reviewCoordinator: reviewCoordinator,
-                        hooks: hooks
+                        scrollOffset: actions.scrollOffset,
+                        onScrollOffsetChange: actions.onScrollOffsetChange,
+                        onReviewHunk: actions.onReviewHunk,
+                        onTapLine: actions.onTapLine
                     )
+                    .equatable()
                 }
 
-                if let composer = hooks.inlineComposerView?(file) {
-                    Divider().overlay(Color(nsColor: chrome.divider))
+                if let composer = actions.makeInlineComposer?() {
+                    Divider().overlay { Color(nsColor: chrome.divider) }
                     composer
                 }
             }
         }
         .background(Color(nsColor: chrome.canvas))
         .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
+        .overlay {
             RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.75)
-        )
+        }
     }
 
     @ViewBuilder
     private var fileTrailingButtons: some View {
-        let nvimMode = GitDiffQuickActions.neovimOpenMode(for: state.focusedPane)
-        let nvimEnabled = hooks.canOpenInNeovim?(file, diff)
-            ?? GitDiffQuickActions.canOpenInNeovim(file: file, pane: state.focusedPane)
-
         HStack(spacing: 2) {
             Button {
-                if let onReviewFile = hooks.onReviewFile {
-                    onReviewFile(file, diff)
-                } else {
-                    reviewCoordinator.beginFileReview(file: file, diffState: state)
-                }
+                actions.onReviewFile()
             } label: {
                 Image(systemName: "bubble.left")
                     .font(.system(size: 10.5))
@@ -1369,12 +1491,7 @@ private struct DiffFileCard: View {
 
             if nvimEnabled {
                 Button {
-                    let info = SessionManager.shared.panes[state.focusedPane]
-                    if let onOpenInNeovim = hooks.onOpenInNeovim {
-                        onOpenInNeovim(file, diff)
-                    } else {
-                        reviewCoordinator.openInNeovim(file: file, diff: diff, pane: state.focusedPane, paneInfo: info)
-                    }
+                    actions.onOpenInNeovim()
                 } label: {
                     Image(systemName: nvimMode.systemImage)
                         .font(.system(size: 10.5))
@@ -1405,47 +1522,25 @@ private struct DiffFileCard: View {
 
     @ViewBuilder
     private var fileContextMenu: some View {
-        let info = SessionManager.shared.panes[state.focusedPane]
-        let nvimMode = GitDiffQuickActions.neovimOpenMode(for: state.focusedPane)
-        let nvimEnabled = hooks.canOpenInNeovim?(file, diff)
-            ?? GitDiffQuickActions.canOpenInNeovim(file: file, pane: state.focusedPane)
-        let leafTitle = hooks.leafActionTitle?(file, diff)
-            ?? GitDiffQuickActions.leafMenuTitle(file: file, diff: diff, pane: state.focusedPane, paneCwd: info?.cwd)
-        let quickLookEnabled = hooks.canQuickLook?(file, diff)
-            ?? GitDiffQuickActions.canQuickLook(file: file, diff: diff, pane: state.focusedPane, paneCwd: info?.cwd)
+        let leafTitle = actions.resolveLeafTitle()
+        let quickLookEnabled = actions.resolveCanQuickLook()
 
         Button("Review File with Agent") {
-            if let onReviewFile = hooks.onReviewFile {
-                onReviewFile(file, diff)
-            } else {
-                reviewCoordinator.beginFileReview(file: file, diffState: state)
-            }
+            actions.onReviewFile()
         }
         if nvimEnabled {
             Button(nvimMode.menuTitle) {
-                if let onOpenInNeovim = hooks.onOpenInNeovim {
-                    onOpenInNeovim(file, diff)
-                } else {
-                    reviewCoordinator.openInNeovim(file: file, diff: diff, pane: state.focusedPane, paneInfo: info)
-                }
+                actions.onOpenInNeovim()
             }
         }
         if let leafTitle {
             Button(leafTitle) {
-                if let onOpenInLeaf = hooks.onOpenInLeaf {
-                    onOpenInLeaf(file, diff)
-                } else {
-                    reviewCoordinator.openInLeaf(file: file, diff: diff, pane: state.focusedPane, paneInfo: info)
-                }
+                actions.onOpenInLeaf()
             }
         }
         if quickLookEnabled {
             Button("Quick Look") {
-                if let onQuickLook = hooks.onQuickLook {
-                    onQuickLook(file, diff)
-                } else {
-                    reviewCoordinator.quickLook(file: file, diff: diff, pane: state.focusedPane, paneInfo: info)
-                }
+                actions.onQuickLook()
             }
         }
         Divider()
@@ -1453,23 +1548,31 @@ private struct DiffFileCard: View {
             _ = GitDiffQuickActions.copyRelativePath(file: file)
         }
         Button("Copy Full Path") {
-            _ = GitDiffQuickActions.copyFullPath(file: file, diff: diff, paneCwd: info?.cwd)
+            actions.onCopyFullPath()
         }
     }
 }
 
-private struct DiffFilePatchHost: View {
+private struct DiffFilePatchHost: View, Equatable {
     let file: GitDiffFile
-    let diff: GitDiff
     let diffRevision: UInt64
     let appearance: DiffRenderAppearance
     let activeLineRange: ClosedRange<Int>?
     let hasRangeAnchor: Bool
-    let state: GitDiffInspectorState
-    let reviewCoordinator: GitDiffReviewCoordinator
-    let hooks: GitDiffInspectorHooks
+    let scrollOffset: @MainActor () -> CGPoint?
+    let onScrollOffsetChange: @MainActor (CGPoint) -> Void
+    let onReviewHunk: @MainActor (DiffLine.HunkHeaderInfo) -> Void
+    let onTapLine: @MainActor ([DiffLine], Int, Bool) -> Void
 
     @State private var loadedDoc: KeyedHighlightState<ParsedDiffDocument>? = nil
+
+    nonisolated static func == (lhs: DiffFilePatchHost, rhs: DiffFilePatchHost) -> Bool {
+        lhs.diffRevision == rhs.diffRevision
+            && lhs.activeLineRange == rhs.activeLineRange
+            && lhs.hasRangeAnchor == rhs.hasRangeAnchor
+            && lhs.appearance == rhs.appearance
+            && lhs.file == rhs.file
+    }
 
     private var taskKey: String {
         "\(diffRevision)|\(file.id)|\(file.patch.utf8.count)"
@@ -1497,28 +1600,15 @@ private struct DiffFilePatchHost: View {
                     hasRangeAnchor: hasRangeAnchor,
                     maxEmbeddedHeight: 560,
                     scrollSyncCoordinator: nil,
-                    preservedScrollOffset: state.scrollOffset(for: file.id),
+                    preservedScrollOffset: scrollOffset(),
                     onScrollOffsetChange: { offset in
-                        state.setScrollOffset(offset, for: file.id)
+                        onScrollOffsetChange(offset)
                     },
                     onReviewHunk: { hunkInfo in
-                        if let handler = hooks.onReviewHunk {
-                            handler(file, hunkInfo, diff)
-                        } else {
-                            reviewCoordinator.beginHunkReview(file: file, hunk: hunkInfo)
-                        }
+                        onReviewHunk(hunkInfo)
                     },
                     onTapLine: { lineIndex, isShift in
-                        if let handler = hooks.onTapDiffLine {
-                            handler(file, document.lines, lineIndex, isShift)
-                        } else {
-                            reviewCoordinator.tapLine(
-                                file: file,
-                                lines: document.lines,
-                                index: lineIndex,
-                                extendRange: isShift
-                            )
-                        }
+                        onTapLine(document.lines, lineIndex, isShift)
                     }
                 )
             } else {
@@ -1567,7 +1657,7 @@ private struct DiffComposerHostSection: View {
         let pane = state.focusedPane
         Group {
             if let target = reviewCoordinator.activeTarget {
-                Divider().overlay(Color(nsColor: chrome.divider))
+                Divider().overlay { Color(nsColor: chrome.divider) }
                 DiffInlineReviewComposer(
                     target: target,
                     commentDraft: $draftState.text,
