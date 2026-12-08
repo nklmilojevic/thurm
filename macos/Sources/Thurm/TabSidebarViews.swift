@@ -839,6 +839,12 @@ final class TabRowView: NSTableCellView {
     private var compactConstraints: [NSLayoutConstraint] = []
     private(set) var isCompact = false
     private let progress = ProgressBarView()
+    private var a11yTitle = ""
+    private var a11ySecondary: String?
+    private var a11yStatus: AgentStatus?
+    private var a11yUnread = false
+    private var a11yMuted = false
+    private var a11yProgress: ProgressReport?
     /// Tab rows show the tab's hover card; agent rows (one pane each) don't.
     var showsHoverCard = false
     private weak var controller: TerminalWindowController?
@@ -943,6 +949,7 @@ final class TabRowView: NSTableCellView {
         NotificationCenter.default.addObserver(self, selector: #selector(commandHeldChanged),
                                                name: CommandHold.changed, object: hold)
         observeWidgetStore()
+        setAccessibilityElement(true)
     }
 
     private func observeWidgetStore() {
@@ -962,6 +969,7 @@ final class TabRowView: NSTableCellView {
     }
 
     deinit {
+        NotificationCenter.default.removeObserver(self)
         if let widgetObserver {
             NotificationCenter.default.removeObserver(widgetObserver)
         }
@@ -1104,6 +1112,17 @@ final class TabRowView: NSTableCellView {
         dot.layer?.backgroundColor = tab.status?.color.cgColor
         dot.layer?.borderColor = SessionManager.shared.config.sidebarColor.cgColor
         progress.track = chrome.control
+        a11yTitle = tab.title
+        if let branch = tab.branch, !branch.isEmpty {
+            a11ySecondary = branch
+        } else if let sub = tab.subtitle, !sub.isEmpty, sub != tab.title, !tab.title.hasSuffix(sub) {
+            a11ySecondary = sub
+        } else {
+            a11ySecondary = nil
+        }
+        a11yStatus = tab.status
+        a11yUnread = tab.unread
+        a11yMuted = tab.muted
         setProgress(tab.progress)
         refreshPluginBadges()
         titleBox.updateMask()
@@ -1126,6 +1145,57 @@ final class TabRowView: NSTableCellView {
     func setProgress(_ report: ProgressReport?) {
         progress.report = report
         if progress.isHidden != (report == nil) { progress.isHidden = report == nil }
+        a11yProgress = report
+        updateAccessibility()
+    }
+
+    private func updateAccessibility() {
+        var labelParts: [String] = []
+        if !a11yTitle.isEmpty {
+            labelParts.append(a11yTitle)
+        }
+        if let secondary = a11ySecondary, !secondary.isEmpty {
+            labelParts.append(secondary)
+        }
+        setAccessibilityLabel(labelParts.isEmpty ? nil : labelParts.joined(separator: ", "))
+
+        var valueParts: [String] = []
+        if let status = a11yStatus {
+            switch status {
+            case .working: valueParts.append("Working")
+            case .needsInput: valueParts.append("Needs input")
+            case .done: valueParts.append("Done")
+            case .error: valueParts.append("Error")
+            case .idle: break
+            }
+        }
+        if a11yUnread { valueParts.append("Unread") }
+        if a11yMuted { valueParts.append("Muted") }
+        if let report = a11yProgress {
+            switch report.state {
+            case .normal:
+                if let percent = report.percent {
+                    valueParts.append("Progress \(percent)%")
+                } else {
+                    valueParts.append("In progress")
+                }
+            case .indeterminate:
+                valueParts.append("In progress")
+            case .paused:
+                if let percent = report.percent {
+                    valueParts.append("Paused \(percent)%")
+                } else {
+                    valueParts.append("Paused")
+                }
+            case .error:
+                if let percent = report.percent {
+                    valueParts.append("Progress error \(percent)%")
+                } else {
+                    valueParts.append("Progress error")
+                }
+            }
+        }
+        setAccessibilityValue(valueParts.isEmpty ? nil : valueParts.joined(separator: ", "))
     }
 
     func refreshPluginBadges() {
@@ -1189,24 +1259,38 @@ final class CommandHold {
     private(set) var held = false {
         didSet { if held != oldValue { NotificationCenter.default.post(name: Self.changed, object: self) } }
     }
-    private var pending: DispatchWorkItem?
+    private nonisolated(unsafe) var pending: DispatchWorkItem?
+    private nonisolated(unsafe) var eventMonitor: Any?
+    private nonisolated(unsafe) var resignObserver: NSObjectProtocol?
     /// Runs the reveal after the delay; tests run it themselves.
     private let schedule: (DispatchWorkItem) -> Void
 
     private convenience init() {
-        self.init { DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: $0) }
-        NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] event in
-            MainActor.assumeIsolated { self?.update(event.type, event.modifierFlags) }
-            return event
+        self.init(installEventMonitor: true) { DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: $0) }
+    }
+
+    init(installEventMonitor: Bool = false, schedule: @escaping (DispatchWorkItem) -> Void) {
+        self.schedule = schedule
+        if installEventMonitor {
+            eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] event in
+                MainActor.assumeIsolated { self?.update(event.type, event.modifierFlags) }
+                return event
+            }
+        }
+        // Posted on the main thread, so the reset runs there without a hop.
+        resignObserver = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification,
+                                                                object: nil, queue: nil) { [weak self] _ in
+            MainActor.assumeIsolated { self?.reset() }
         }
     }
 
-    init(schedule: @escaping (DispatchWorkItem) -> Void) {
-        self.schedule = schedule
-        // Posted on the main thread, so the reset runs there without a hop.
-        NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification,
-                                               object: nil, queue: nil) { [weak self] _ in
-            MainActor.assumeIsolated { self?.reset() }
+    deinit {
+        pending?.cancel()
+        if let eventMonitor {
+            NSEvent.removeMonitor(eventMonitor)
+        }
+        if let resignObserver {
+            NotificationCenter.default.removeObserver(resignObserver)
         }
     }
 

@@ -1,4 +1,5 @@
 import AppKit
+import CThurm
 
 /// The visible screen as VoiceOver reads it: a text area with one line per row, the cursor as
 /// the insertion point, and new output announced.
@@ -14,6 +15,7 @@ final class TerminalAccessibility {
     private var ends: [[Int]] = []
     private var lines: [String] = []
     private var generation: UInt64 = .max
+    private var revision: UInt64 = .max
     /// When a key was last typed: its echo is not announced (VoiceOver speaks typed keys).
     var lastKey: CFTimeInterval = 0
     private var pending: [String] = []
@@ -24,10 +26,12 @@ final class TerminalAccessibility {
     /// Rebuilds the model from the grid when it changed. Returns the rows with new text.
     @discardableResult
     func update(_ snapshot: GridSnapshot) -> [String] {
-        guard snapshot.valid, snapshot.info.generation != generation || lines.count != snapshot.rows else {
+        guard snapshot.valid,
+              snapshot.info.generation != generation || snapshot.revision != revision || lines.count != snapshot.rows else {
             return []
         }
         generation = snapshot.info.generation
+        revision = snapshot.revision
         var newLines: [String] = []
         var newColumns: [[Int]] = []
         var newEnds: [[Int]] = []
@@ -122,6 +126,73 @@ final class TerminalAccessibility {
         return (col, col + 1, row)
     }
 
+    /// Extracts the active terminal selection from `snapshot` using the already SGR-8-blanked
+    /// accessibility rows, returning the selected text and its UTF-16 range in `text`.
+    func selection(in snapshot: GridSnapshot) -> (text: String, range: NSRange)? {
+        update(snapshot)
+        guard snapshot.valid, snapshot.cols > 0, snapshot.rows > 0,
+              snapshot.cells.count == snapshot.cols * snapshot.rows,
+              !lines.isEmpty else {
+            return nil
+        }
+        let cols = snapshot.cols
+        let rowCount = min(snapshot.rows, lines.count)
+        let isSelectedCell: (thurm_cell) -> Bool = { cell in
+            (cell.flags & CellFlag.selected) != 0
+                && (cell.flags & (CellFlag.searchFocus | CellFlag.searchMatch)) == 0
+        }
+        let isColumnSelected: (Int, Int) -> Bool = { row, col in
+            let idx = row * cols + col
+            if isSelectedCell(snapshot.cells[idx]) { return true }
+            if col + 1 < cols {
+                let next = snapshot.cells[idx + 1]
+                if (next.flags & CellFlag.wideSpacer) != 0 && isSelectedCell(next) {
+                    return true
+                }
+            }
+            return false
+        }
+
+        var firstSelected: (row: Int, col: Int)?
+        var lastSelected: (row: Int, col: Int)?
+        var selectedRowTexts: [String] = []
+
+        for r in 0..<rowCount {
+            var rowFirstCol: Int?
+            var rowLastCol: Int?
+            let base = r * cols
+            for c in 0..<cols {
+                if isSelectedCell(snapshot.cells[base + c]) {
+                    if rowFirstCol == nil { rowFirstCol = c }
+                    rowLastCol = c
+                }
+            }
+            guard let rowFirst = rowFirstCol, let rowLast = rowLastCol else { continue }
+            if firstSelected == nil { firstSelected = (r, rowFirst) }
+            lastSelected = (r, rowLast)
+
+            let colsMap = columns[r]
+            let nsLine = lines[r] as NSString
+            var units: [UniChar] = []
+            units.reserveCapacity(colsMap.count)
+            for u in 0..<colsMap.count {
+                if isColumnSelected(r, colsMap[u]) {
+                    units.append(nsLine.character(at: u))
+                }
+            }
+            selectedRowTexts.append(String(utf16CodeUnits: units, count: units.count))
+        }
+
+        guard let first = firstSelected, let last = lastSelected else { return nil }
+        let startOffset = index(col: first.col, row: first.row)
+        let lastCols = columns[last.row]
+        let withinEnd = lastCols.firstIndex { $0 > last.col } ?? lastCols.count
+        let endOffset = lineStarts[last.row] + withinEnd
+        let length = max(0, endOffset - startOffset)
+        guard length > 0 else { return nil }
+        return (selectedRowTexts.joined(separator: "\n"), NSRange(location: startOffset, length: length))
+    }
+
     /// Speaks new output a moment after it stops arriving, so a burst is one announcement.
     func announce(_ rows: [String], from element: NSView) {
         guard !rows.isEmpty else { return }
@@ -182,8 +253,21 @@ extension TerminalView {
     override func accessibilityRoleDescription() -> String? { "terminal" }
 
     override func accessibilityLabel() -> String? {
-        let title = window?.title ?? ""
-        return title.isEmpty ? "Terminal" : title
+        let summaryTitle = SessionManager.shared.panes[pane]?.displayTitle
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let title = summaryTitle.isEmpty ? "Terminal" : summaryTitle
+        var parts: [String] = [title]
+        if pane.isRemote {
+            parts.append(pane.host)
+        }
+        if let siblings = container?.paneIds, siblings.count > 1 {
+            if let index = siblings.firstIndex(of: pane) {
+                parts.append("pane \(index + 1) of \(siblings.count)")
+            } else {
+                parts.append("pane \(pane.id)")
+            }
+        }
+        return parts.joined(separator: ", ")
     }
 
     override func accessibilityValue() -> Any? { a11y.text }
@@ -194,11 +278,17 @@ extension TerminalView {
         NSRange(location: 0, length: a11y.length)
     }
 
-    override func accessibilitySelectedText() -> String? { "" }
+    override func accessibilitySelectedText() -> String? {
+        a11y.selection(in: accessibilitySnapshot)?.text ?? ""
+    }
 
     override func accessibilitySelectedTextRange() -> NSRange {
+        let model = a11y
+        if let selected = model.selection(in: accessibilitySnapshot) {
+            return selected.range
+        }
         let info = accessibilitySnapshot.info
-        return NSRange(location: a11y.index(col: Int(info.cursor_col), row: Int(info.cursor_row)), length: 0)
+        return NSRange(location: model.index(col: Int(info.cursor_col), row: Int(info.cursor_row)), length: 0)
     }
 
     override func accessibilityInsertionPointLineNumber() -> Int {

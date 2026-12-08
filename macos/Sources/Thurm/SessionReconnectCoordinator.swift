@@ -356,6 +356,9 @@ extension SessionManager {
         isTerminating = true
         cancelAllPrewarmScheduling()
         removeWorkspaceDisplayObservers()
+        appearanceObservation?.invalidate()
+        appearanceObservation = nil
+        NotificationCenter.default.removeObserver(self, name: SecureInput.didChangeNotification, object: nil)
         periodicTimer?.invalidate()
         periodicTimer = nil
         if SessionReconnectPolicy.shouldKillPanesOnTermination(

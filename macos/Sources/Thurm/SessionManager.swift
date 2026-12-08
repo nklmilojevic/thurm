@@ -2529,9 +2529,17 @@ extension SessionManager {
         return createdRecords
     }
 
+    /// Drops exited Compare Arena group markers that no live task in `store` references anymore.
+    func pruneExitedCompareGroups(using store: TasksStore = .shared) {
+        guard !exitedCompareGroups.isEmpty else { return }
+        let referenced = Set(store.tasks.compactMap(\.compareGroup).filter { !$0.isEmpty })
+        exitedCompareGroups.formIntersection(referenced)
+    }
+
     /// Reconciles `TabItem.compareGroup` from `TasksStore` after session restore or external layout sync
     /// without altering the `TabLayout` postcard wire format.
     func reconcileCompareGroups(using store: TasksStore = .shared) {
+        pruneExitedCompareGroups(using: store)
         for tab in regularTabs {
             if tab.compareGroup == nil,
                let group = store.compareGroup(for: tab.content.paneIds),
@@ -2544,6 +2552,7 @@ extension SessionManager {
     }
 
     func activeCompareGroupForCurrentTab(using store: TasksStore = .shared) -> (tab: TabItem?, group: String)? {
+        pruneExitedCompareGroups(using: store)
         if let tab = currentController?.selectedTab {
             if let g = tab.compareGroup, !g.isEmpty {
                 return (tab, g)
@@ -2627,6 +2636,7 @@ extension SessionManager {
                 kept += 1
             }
         }
+        pruneExitedCompareGroups()
         for c in liveControllers {
             c.syncArenaBar()
         }

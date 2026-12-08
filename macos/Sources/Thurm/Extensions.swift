@@ -105,13 +105,13 @@ final class Extensions {
     /// (nothing, when it is taken down for another), and how to take it down; `pick` for the
     /// palette, which goes with the app's focus.
     private var shown: (host: HostId, id: UInt64, pick: Bool, cancel: () -> Void, dismiss: () -> Void)?
-    private var resignObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var resignObserver: NSObjectProtocol?
     /// App actions that only a person at the Mac may take: never offered to plugins or the CLI.
     static let personalActions: Set<String> = ["secure_keyboard_entry"]
     /// A question that came while the app was in the background: it shows once the user
     /// brings the app forward (the Dock icon bounces for it), not before.
     private var pending: (host: HostId, req: [String: Any])?
-    private var activeObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var activeObserver: NSObjectProtocol?
     /// Forwards being opened or closed for plugins, and who has which.
     private var forwardRequests = ForwardRequests()
     /// Abandoned forwards being closed: an open of their host waits for them.
@@ -143,6 +143,15 @@ final class Extensions {
     }
     /// Overrides `hasAction(_:on:)` for `ui.open` Leaf routing in tests.
     var hasHostAction: ((_ name: String, _ host: HostId) -> Bool)?
+
+    deinit {
+        if let resignObserver {
+            NotificationCenter.default.removeObserver(resignObserver)
+        }
+        if let activeObserver {
+            NotificationCenter.default.removeObserver(activeObserver)
+        }
+    }
     /// Whether file transfers are available on `host` (a stand-in in tests).
     var canTransferHost: (HostId) -> Bool = { Core.shared.canTransfer($0) }
     /// Copies a remote file path to the clipboard (a stand-in in tests).
