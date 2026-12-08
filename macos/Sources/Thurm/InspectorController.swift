@@ -150,7 +150,6 @@ final class InspectorController: NSViewController {
 
     private var hosting: NSHostingController<InspectorContainerView>?
     private nonisolated(unsafe) var widgetObserver: NSObjectProtocol?
-    private nonisolated(unsafe) var todoThemeObserver: NSObjectProtocol?
     private var cancellables: Set<AnyCancellable> = []
     private var lastObservedPaneInfoRevision: UInt64?
 
@@ -173,21 +172,11 @@ final class InspectorController: NSViewController {
                 _ = self?.state.reconcileMode()
             }
         }
-        self.todoThemeObserver = NotificationCenter.default.addObserver(
-            forName: TodoStore.themeDidChangeNotification,
-            object: TodoStore.shared,
-            queue: nil
-        ) { [weak self] _ in
-            if Thread.isMainThread {
-                MainActor.assumeIsolated {
-                    self?.state.refreshChromeIfNeeded()
-                }
-            } else {
-                Task { @MainActor [weak self] in
-                    self?.state.refreshChromeIfNeeded()
-                }
+        NotificationCenter.default.publisher(for: TodoStore.themeDidChangeNotification, object: TodoStore.shared)
+            .sink { [weak self] _ in
+                self?.state.refreshChromeIfNeeded()
             }
-        }
+            .store(in: &cancellables)
         AgentStreamStore.shared.$themeRevision
             .dropFirst()
             .removeDuplicates()
@@ -211,9 +200,6 @@ final class InspectorController: NSViewController {
     deinit {
         if let widgetObserver {
             NotificationCenter.default.removeObserver(widgetObserver)
-        }
-        if let todoThemeObserver {
-            NotificationCenter.default.removeObserver(todoThemeObserver)
         }
     }
 
@@ -251,10 +237,6 @@ final class InspectorController: NSViewController {
         if let widgetObserver {
             NotificationCenter.default.removeObserver(widgetObserver)
             self.widgetObserver = nil
-        }
-        if let todoThemeObserver {
-            NotificationCenter.default.removeObserver(todoThemeObserver)
-            self.todoThemeObserver = nil
         }
         state.setVisible(false)
         state.diffState.cancelScheduledReload()

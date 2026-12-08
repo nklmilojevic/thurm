@@ -1562,7 +1562,7 @@ final class GitDiffInspectorTests: XCTestCase {
         XCTAssertEqual(state.expandedFiles, Set(["small.swift", "hugeBytes.swift"]))
     }
 
-    func testGitDiffReviewCoordinatorCommentDraftAndTransferProgressDoNotFireObjectWillChange() {
+    func testDraftAndTransferProgressChangesDoNotInvalidateCoordinatorProperties() {
         let coordinator = GitDiffReviewCoordinator()
         let coordinatorChanges = OSAllocatedUnfairLock(initialState: 0)
         let draftChanges = OSAllocatedUnfairLock(initialState: 0)

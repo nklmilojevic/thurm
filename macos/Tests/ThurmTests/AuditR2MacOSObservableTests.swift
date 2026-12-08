@@ -198,11 +198,21 @@ final class AuditR2MacOSObservableTests: XCTestCase {
             dirty: false,
             ahead: 1
         )
-        XCTAssertTrue(
-            observeOnce({ _ = model.unifiedFiles; _ = model.diffRevision }) {
-                model.applyDiffForTesting(diff)
-            }
-        )
+        let unifiedFilesFired = OSAllocatedUnfairLock(initialState: false)
+        let diffRevisionFired = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = model.unifiedFiles
+        } onChange: {
+            unifiedFilesFired.withLock { $0 = true }
+        }
+        withObservationTracking {
+            _ = model.diffRevision
+        } onChange: {
+            diffRevisionFired.withLock { $0 = true }
+        }
+        model.applyDiffForTesting(diff)
+        XCTAssertTrue(unifiedFilesFired.withLock { $0 }, "applyDiffForTesting must notify unifiedFiles observers")
+        XCTAssertTrue(diffRevisionFired.withLock { $0 }, "applyDiffForTesting must notify diffRevision observers")
         XCTAssertEqual(model.selectedFilePath, "Sources/App.swift")
     }
 
@@ -277,8 +287,19 @@ final class AuditR2MacOSObservableTests: XCTestCase {
         )
 
         let scrollSync = DiffScrollSyncCoordinator()
-        scrollSync.resetVerticalOffset()
-        XCTAssertEqual(scrollSync.verticalOffset, 0)
+        let scrollView = DiffScrollView(frame: NSRect(x: 0, y: 0, width: 320, height: 120))
+        scrollView.documentView?.frame = NSRect(x: 0, y: 0, width: 320, height: 600)
+        scrollSync.register(scrollView)
+        scrollView.contentView.setBoundsOrigin(NSPoint(x: 0, y: 84))
+        scrollSync.scrollViewDidScroll(scrollView)
+        XCTAssertEqual(scrollSync.verticalOffset, 84, accuracy: 0.5)
+        XCTAssertFalse(
+            observeOnce({ _ = scrollSync.verticalOffset }) {
+                scrollSync.resetVerticalOffset()
+            },
+            "DiffScrollSyncCoordinator.verticalOffset must not emit Observation invalidations on reset"
+        )
+        XCTAssertEqual(scrollSync.verticalOffset, 0, accuracy: 0.5)
     }
 
     // MARK: - Git Diff, Todo, Inspector, Inbox, Plugin Widgets
@@ -287,13 +308,19 @@ final class AuditR2MacOSObservableTests: XCTestCase {
         let state = GitDiffInspectorState(focusedPane: .local(501))
 
         XCTAssertFalse(
-            observeOnce({ _ = state.scope; _ = state.diff; _ = state.loading }) {
+            observeOnce({
+                _ = state.scope
+                _ = state.diff
+                _ = state.loading
+                _ = state.scrollOffset(for: "Sources/File.swift")
+                _ = state.isActive
+            }) {
                 state.statusNotice = "Sent to agent"
                 state.expandedFiles.insert("Sources/File.swift")
                 state.setScrollOffset(CGPoint(x: 0, y: 120), for: "Sources/File.swift")
                 state.isActive = false
             },
-            "Mutating statusNotice, expandedFiles, or @ObservationIgnored state must not invalidate scope/diff/loading observers"
+            "Mutating statusNotice, expandedFiles, or @ObservationIgnored state must not invalidate tracked or ignored reads"
         )
 
         XCTAssertTrue(
@@ -301,6 +328,54 @@ final class AuditR2MacOSObservableTests: XCTestCase {
                 state.scope = .staged
             }
         )
+    }
+
+    func testGitDiffInspectorReconnectingSamePaneRefreshesHostedViewFromDisconnectedToReady() {
+        let pane = PaneKey.local(502)
+        var connected = false
+        let state = GitDiffInspectorState(focusedPane: pane)
+        state.isConnected = { _ in connected }
+        state.supportsGitDiff = { _ in true }
+        state.supportsGitDiffScopes = { _ in true }
+        state.fetchDiff = { _, _, completion in
+            let file = GitDiffFile(
+                path: "Sources/Reconnected.swift",
+                status: .modified,
+                added: 2,
+                removed: 1,
+                patch: "@@ -1 +1,2 @@\n-old\n+new\n+line\n"
+            )
+            completion(.success(GitDiff(root: "/tmp/repo", branch: "main", files: [file])))
+        }
+        XCTAssertEqual(state.hostAvailability, .disconnected)
+
+        let host = NSHostingView(rootView: GitDiffInspectorView(state: state))
+        host.frame = NSRect(x: 0, y: 0, width: 380, height: 520)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertNil(state.diff)
+
+        // Reconnect the same pane and refresh without remounting the hosted view.
+        connected = true
+        let availabilityChanged = OSAllocatedUnfairLock(initialState: false)
+        let scopesChanged = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = state.hostAvailability
+        } onChange: {
+            availabilityChanged.withLock { $0 = true }
+        }
+        withObservationTracking {
+            _ = state.canUseScopes
+        } onChange: {
+            scopesChanged.withLock { $0 = true }
+        }
+
+        state.reloadIfNeeded(paneInfo: nil, force: false)
+        host.layoutSubtreeIfNeeded()
+
+        XCTAssertTrue(availabilityChanged.withLock { $0 }, "Reconnecting must notify hostAvailability observers")
+        XCTAssertTrue(scopesChanged.withLock { $0 }, "Reconnecting must notify canUseScopes observers")
+        XCTAssertEqual(state.hostAvailability, .ready)
+        XCTAssertEqual(state.diff?.files.map(\.path), ["Sources/Reconnected.swift"])
     }
 
     func testTodoInspectorStateAndTodoStoreFineGrainedObservation() {
@@ -421,9 +496,36 @@ final class AuditR2MacOSObservableTests: XCTestCase {
             order: 0,
             updatedSeq: 1
         )
-        widgets.applySnapshot(PluginWidgetsSnapshot(badges: [badge], panels: [], seq: 1), for: host, notify: false)
+        // First badge-only snapshot for a brand-new host must NOT invalidate panelsByHost observers.
+        XCTAssertFalse(
+            observeOnce({ _ = widgets.panelsByHost }) {
+                widgets.applySnapshot(PluginWidgetsSnapshot(badges: [badge], panels: [], seq: 1), for: host, notify: false)
+            },
+            "Initial badge-only snapshot for a new host must not invalidate panelsByHost observers"
+        )
+        XCTAssertNil(widgets.panelsByHost[host])
 
-        // Updating only badges must NOT invalidate panelsByHost observers.
+        // First panel-only snapshot for another new host must NOT invalidate badgesByHost observers.
+        let panelHost = HostId("audit-r2-widgets-panels")
+        let panel = PluginPanelInfo(
+            plugin: "ci",
+            id: "status",
+            pane: 1,
+            title: "CI",
+            icon: nil,
+            order: 0,
+            nodes: [.text(text: "ok", tone: .success, style: .body, multiline: false)],
+            updatedSeq: 1
+        )
+        XCTAssertFalse(
+            observeOnce({ _ = widgets.badgesByHost }) {
+                widgets.applySnapshot(PluginWidgetsSnapshot(badges: [], panels: [panel], seq: 1), for: panelHost, notify: false)
+            },
+            "Initial panel-only snapshot for a new host must not invalidate badgesByHost observers"
+        )
+        XCTAssertNil(widgets.badgesByHost[panelHost])
+
+        // Subsequent badge-only updates also must NOT invalidate panelsByHost observers.
         let updatedBadge = PluginBadgeInfo(
             plugin: "git",
             id: "branch",
@@ -447,5 +549,12 @@ final class AuditR2MacOSObservableTests: XCTestCase {
                 widgets.applySnapshot(PluginWidgetsSnapshot(badges: [badge], panels: [], seq: 3), for: host, notify: false)
             }
         )
+        // Clearing badges to empty removes the sparse dictionary entry.
+        XCTAssertTrue(
+            observeOnce({ _ = widgets.badgesByHost }) {
+                widgets.applySnapshot(PluginWidgetsSnapshot(badges: [], panels: [], seq: 4), for: host, notify: false)
+            }
+        )
+        XCTAssertNil(widgets.badgesByHost[host])
     }
 }

@@ -874,11 +874,19 @@ final class PluginWidgetStore {
         let badgesChanged = prevBadges != sortedBadges
         let panelsChanged = prevPanels != sortedPanels
         let changed = badgesChanged || panelsChanged
-        if badgesChanged || badgesByHost[host] == nil {
-            badgesByHost[host] = sortedBadges
+        if badgesChanged {
+            if sortedBadges.isEmpty {
+                badgesByHost.removeValue(forKey: host)
+            } else {
+                badgesByHost[host] = sortedBadges
+            }
         }
-        if panelsChanged || panelsByHost[host] == nil {
-            panelsByHost[host] = sortedPanels
+        if panelsChanged {
+            if sortedPanels.isEmpty {
+                panelsByHost.removeValue(forKey: host)
+            } else {
+                panelsByHost[host] = sortedPanels
+            }
         }
         if seqByHost[host] != snapshot.seq {
             seqByHost[host] = snapshot.seq

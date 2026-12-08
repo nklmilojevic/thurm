@@ -634,10 +634,17 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         XCTAssertEqual(invalidations.withLock { $0 }, 0, "Unchanged reconcileItems and capture polls must emit 0 invalidations")
 
         // When the selected host's capabilities change across reconnect without item changes,
-        // selectedHostCapabilities must publish once so triageFooter refreshes.
+        // selectedHostCapabilities must notify its observers so triageFooter refreshes.
+        let capabilitiesChanged = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = model.selectedHostCapabilities
+        } onChange: {
+            capabilitiesChanged.withLock { $0 = true }
+        }
         supportsActions = true
         supportsInterrupt = true
         model.reconcileItems(primary: primary, working: working)
+        XCTAssertTrue(capabilitiesChanged.withLock { $0 }, "Changed host capabilities must notify selectedHostCapabilities observers")
         XCTAssertEqual(invalidations.withLock { $0 }, 1, "Changed host capabilities must publish once")
         XCTAssertTrue(model.selectedHostCapabilities.supportsPermissionActions)
         XCTAssertTrue(model.selectedHostCapabilities.supportsAgentInterrupt)
