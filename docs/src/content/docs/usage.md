@@ -17,7 +17,7 @@ tabs separate.
 | Back / forward through the tabs visited | Cmd+[ / Cmd+] |
 | Split right / down | Cmd+D / Cmd+Shift+D |
 | Move focus between panes | Cmd+Option+Arrow |
-| Move a pane with the mouse / keyboard | Cmd+Option+drag / Cmd+Control+Shift+Arrow |
+| Move or swap a pane with the mouse / keyboard | Drag header handle or Cmd+Option+drag / Cmd+Control+Shift+Arrow |
 | Move a divider | Cmd+Control+Arrow |
 | Equalize split sizes | Cmd+Control+= |
 | Zoom the current pane | Cmd+Shift+Return |
@@ -44,15 +44,18 @@ double-click the header to zoom it. To put a card back in the splits, use
 **View › Dock Pane**. You can also hold Cmd while you drag its header over a pane,
 and drop it on the side where it should go. Esc cancels the drag.
 
-Hold Cmd+Option and drag inside a pane to move it, even when pane headers are
-hidden. Drop it at an edge of the tab to give it that half of the tab. Drop it
-over another pane to split that pane on the side under the pointer. The drop
-preview shows the new position. Esc cancels the move. A click without a drag does
-not change the layout. A click on a file's path opens the file in Quick Look. A
-split pane can move only if another split pane remains.
+Hover a split pane's header to reveal the drag handle to the left of its path,
+or hold Cmd+Option and drag inside the pane even when pane headers are hidden.
+Drop over the left, right, top, or bottom edge of another pane to split that
+pane on that side. Drop over the center of another pane to swap the two panes.
+The drop preview shows the new position or swap target, and running programs
+stay alive. Esc, right-click, or dropping outside a valid target cancels the
+drag. A click without a drag does not change the layout. A Cmd+Option click on
+a file's path opens the file in Quick Look. A split pane can move only if
+another split pane remains.
 
-You can also drag a floating card's header to an edge to dock it there.
-Normal titlebar dragging and double-clicking keep their window actions.
+You can also drag a floating card's header to an edge of the tab to dock it
+there. Normal titlebar dragging and double-clicking keep their window actions.
 **View › Move Pane to Edge** moves the current pane to an edge from the keyboard.
 
 The minimize button in a card's header, or **View › Minimize Floating Pane**,
