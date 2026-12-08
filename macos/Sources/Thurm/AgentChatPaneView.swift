@@ -2725,7 +2725,7 @@ final class AgentCodeBlockAttributedCache: @unchecked Sendable {
 
     struct Key: Hashable, Sendable {
         let language: SyntaxHighlighter.Language
-        let utf8Bytes: Data
+        let text: UTF8ExactStringKey
         let palette: PaletteSignature
     }
 
@@ -2753,7 +2753,7 @@ final class AgentCodeBlockAttributedCache: @unchecked Sendable {
         }
         let key = Key(
             language: language,
-            utf8Bytes: Data(text.utf8),
+            text: UTF8ExactStringKey(string: text),
             palette: PaletteSignature(chrome: chromeColors)
         )
         return cache.value(forKey: key) {
@@ -2807,7 +2807,7 @@ private struct AgentMacCodeBlockCard: View {
     private var highlightKey: AgentCodeBlockAttributedCache.Key {
         AgentCodeBlockAttributedCache.Key(
             language: detectedLanguage,
-            utf8Bytes: Data(bodyText.utf8),
+            text: UTF8ExactStringKey(string: bodyText),
             palette: AgentCodeBlockAttributedCache.PaletteSignature(chrome: chromeColors)
         )
     }
@@ -3488,7 +3488,45 @@ struct AgentMacMediaLightboxView: View {
         }
     }
 
-    /// Copies the validated original encoded image bytes without downsampling through the preview bitmap.
+    /// Lazy pasteboard provider supplying exact original encoded bytes for the native image type
+    /// and an on-demand PNG fallback for non-PNG images so `PasteboardCache` / `TerminalView.pngData`
+    /// and external PNG-only consumers remain compatible without eager main-thread transcoding.
+    private final class OriginalImagePasteboardProvider: NSObject, NSPasteboardItemDataProvider {
+        private let originalData: Data
+        private let originalType: NSPasteboard.PasteboardType
+
+        init(originalData: Data, originalType: NSPasteboard.PasteboardType) {
+            self.originalData = originalData
+            self.originalType = originalType
+        }
+
+        func pasteboard(_ pasteboard: NSPasteboard?, item: NSPasteboardItem, provideDataForType type: NSPasteboard.PasteboardType) {
+            if type == originalType {
+                item.setData(originalData, forType: type)
+                return
+            }
+            if type == .png, let png = Self.transcodeToPNG(originalData) {
+                item.setData(png, forType: .png)
+            }
+        }
+
+        private static func transcodeToPNG(_ data: Data) -> Data? {
+            guard let cg = AgentMacMediaLightboxView.decodeFullCGImage(from: data, maxDimension: 16384) else {
+                return nil
+            }
+            let out = NSMutableData()
+            guard let dest = CGImageDestinationCreateWithData(out, UTType.png.identifier as CFString, 1, nil) else {
+                return nil
+            }
+            CGImageDestinationAddImage(dest, cg, nil)
+            guard CGImageDestinationFinalize(dest) else { return nil }
+            return out as Data
+        }
+    }
+
+    /// Copies the validated original encoded image bytes without downsampling through the preview
+    /// bitmap, while advertising a lazy PNG fallback for non-PNG images so pasting back into the
+    /// composer (`PasteboardCache.hasImage` / `TerminalView.pngData`) continues to work.
     @discardableResult
     @MainActor
     static func writeOriginalImageToPasteboard(
@@ -3500,8 +3538,14 @@ struct AgentMacMediaLightboxView: View {
             return false
         }
         pasteboard.clearContents()
-        pasteboard.declareTypes([pbType], owner: nil)
-        return pasteboard.setData(data, forType: pbType)
+        let item = NSPasteboardItem()
+        if pbType == .png {
+            item.setData(data, forType: .png)
+        } else {
+            let provider = OriginalImagePasteboardProvider(originalData: data, originalType: pbType)
+            item.setDataProvider(provider, forTypes: [pbType, .png])
+        }
+        return pasteboard.writeObjects([item])
     }
 
     init(

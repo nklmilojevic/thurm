@@ -106,7 +106,7 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         return try XCTUnwrap(PaneInfo(json: json, host: host))
     }
 
-    private func makeTinyPNGData(width: Int = 4, height: Int = 4) throws -> Data {
+    private func makeTinyImageData(width: Int = 4, height: Int = 4, type: UTType = .png) throws -> Data {
         let colorSpace = CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
             data: nil,
@@ -123,10 +123,14 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
         let cg = try XCTUnwrap(ctx.makeImage())
         let data = NSMutableData()
-        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(data, UTType.png.identifier as CFString, 1, nil))
+        let dest = try XCTUnwrap(CGImageDestinationCreateWithData(data, type.identifier as CFString, 1, nil))
         CGImageDestinationAddImage(dest, cg, nil)
         XCTAssertTrue(CGImageDestinationFinalize(dest))
         return data as Data
+    }
+
+    private func makeTinyPNGData(width: Int = 4, height: Int = 4) throws -> Data {
+        try makeTinyImageData(width: width, height: height, type: .png)
     }
 
     // MARK: 1. P0 — ComposerDraftState & ViewModel Isolation
@@ -723,7 +727,7 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         XCTAssertNil(AgentMacMediaLightboxView.decodeFullCGImage(from: Data()))
         XCTAssertNil(AgentMacMediaLightboxView.decodeFullCGImage(from: pngData, maxDimension: 0))
 
-        // Original copy helper writes exact original bytes to pasteboard without downsampling.
+        // Original PNG copy writes exact bytes and remains readable by PasteboardCache + TerminalView.pngData.
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
         XCTAssertTrue(
@@ -734,6 +738,26 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
             )
         )
         XCTAssertEqual(pasteboard.data(forType: .png), pngData)
+        XCTAssertTrue(PasteboardCache.shared.hasImage(pasteboard))
+        XCTAssertEqual(TerminalView.pngData(pasteboard), pngData)
+
+        // Non-PNG (JPEG) copy preserves original JPEG bytes verbatim AND supplies a lazy PNG fallback
+        // so pasting back into the composer via PasteboardCache + TerminalView.pngData works.
+        let jpegData = try makeTinyImageData(width: 8, height: 6, type: .jpeg)
+        let jpegType = NSPasteboard.PasteboardType(UTType.jpeg.identifier)
+        XCTAssertTrue(
+            AgentMacMediaLightboxView.writeOriginalImageToPasteboard(
+                data: jpegData,
+                mimeType: "image/jpeg",
+                pasteboard: pasteboard
+            )
+        )
+        XCTAssertEqual(pasteboard.data(forType: jpegType), jpegData, "Original JPEG bytes must survive verbatim")
+        XCTAssertTrue(PasteboardCache.shared.hasImage(pasteboard), "Copied JPEG must advertise a pasteable image type")
+        let pastedPNG = try XCTUnwrap(TerminalView.pngData(pasteboard), "Copied JPEG must provide PNG data on demand")
+        let pastedCG = try XCTUnwrap(AgentMacMediaLightboxView.decodeFullCGImage(from: pastedPNG))
+        XCTAssertEqual(pastedCG.width, 8)
+        XCTAssertEqual(pastedCG.height, 6)
     }
 
     private func collectAccessibilityLabels(in root: AnyObject) -> Set<String> {

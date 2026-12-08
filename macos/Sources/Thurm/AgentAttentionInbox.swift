@@ -232,6 +232,7 @@ final class AgentAttentionDenialDraftState {
 @MainActor
 final class AgentAttentionInboxModel: ObservableObject {
     struct SelectedHostCapabilities: Equatable, Sendable {
+        let host: HostId?
         let supportsPermissionActions: Bool
         let supportsAgentInterrupt: Bool
     }
@@ -245,6 +246,7 @@ final class AgentAttentionInboxModel: ObservableObject {
     @Published private(set) var capturePreviews: [PaneKey: String] = [:]
     @Published private(set) var permissionErrors: [PaneKey: String] = [:]
     @Published private(set) var selectedHostCapabilities = SelectedHostCapabilities(
+        host: nil,
         supportsPermissionActions: false,
         supportsAgentInterrupt: false
     )
@@ -395,15 +397,28 @@ final class AgentAttentionInboxModel: ObservableObject {
         selectPane(items[nextIndex].pane)
     }
 
+    func capabilities(for host: HostId) -> SelectedHostCapabilities {
+        if selectedHostCapabilities.host == host {
+            return selectedHostCapabilities
+        }
+        return SelectedHostCapabilities(
+            host: host,
+            supportsPermissionActions: permissionStore.supportsPermissionActions(host),
+            supportsAgentInterrupt: permissionStore.supportsAgentInterrupt(host)
+        )
+    }
+
     private func syncSelectedHostCapabilities() {
         let next: SelectedHostCapabilities
         if let host = selectedPane?.host {
             next = SelectedHostCapabilities(
+                host: host,
                 supportsPermissionActions: permissionStore.supportsPermissionActions(host),
                 supportsAgentInterrupt: permissionStore.supportsAgentInterrupt(host)
             )
         } else {
             next = SelectedHostCapabilities(
+                host: nil,
                 supportsPermissionActions: false,
                 supportsAgentInterrupt: false
             )
@@ -1185,8 +1200,9 @@ struct AgentAttentionInboxView: View {
     }
 
     private func triageFooter(_ item: AgentAttentionInboxItem) -> some View {
-        let supportsActions = model.selectedHostCapabilities.supportsPermissionActions
-        let supportsInterrupt = model.selectedHostCapabilities.supportsAgentInterrupt
+        let caps = model.capabilities(for: item.pane.host)
+        let supportsActions = caps.supportsPermissionActions
+        let supportsInterrupt = caps.supportsAgentInterrupt
 
         return HStack(spacing: 8) {
             if case .permission(let prompt) = item.kind, let prompt {

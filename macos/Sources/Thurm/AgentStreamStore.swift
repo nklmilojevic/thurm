@@ -318,16 +318,40 @@ struct AgentParsedAssistantTurn: Equatable, Sendable {
     let imageSources: [String]
 }
 
+/// Zero-copy byte-exact wrapper around `String` so caches distinguish canonically equivalent
+/// Unicode forms (e.g. NFC vs NFD) without allocating `Data(text.utf8)` on every lookup.
+struct UTF8ExactStringKey: Hashable, Sendable {
+    let string: String
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.string.utf8.elementsEqual(rhs.string.utf8)
+    }
+
+    nonisolated func hash(into hasher: inout Hasher) {
+        let utf8 = string.utf8
+        hasher.combine(utf8.count)
+        let hashedContiguous = utf8.withContiguousStorageIfAvailable { buf -> Bool in
+            hasher.combine(bytes: UnsafeRawBufferPointer(buf))
+            return true
+        } ?? false
+        if !hashedContiguous {
+            for byte in utf8 {
+                hasher.combine(byte)
+            }
+        }
+    }
+}
+
 /// Bounded cache of parsed assistant Markdown segments so `AgentMacAssistantTurnView` parses
 /// each unique assistant message at most once across body evaluations and scrolls.
 final class AgentAssistantMarkdownCache: @unchecked Sendable {
     static let shared = AgentAssistantMarkdownCache(maxEntries: 512)
     static let maxCachedTextBytes = 64 * 1024
 
-    private let cache: BoundedValueCache<Data, AgentParsedAssistantTurn>
+    private let cache: BoundedValueCache<UTF8ExactStringKey, AgentParsedAssistantTurn>
 
     init(maxEntries: Int = 512) {
-        self.cache = BoundedValueCache<Data, AgentParsedAssistantTurn>(maxEntries: maxEntries)
+        self.cache = BoundedValueCache<UTF8ExactStringKey, AgentParsedAssistantTurn>(maxEntries: maxEntries)
     }
 
     var entryCount: Int { cache.entryCount }
@@ -377,7 +401,7 @@ final class AgentAssistantMarkdownCache: @unchecked Sendable {
         guard text.utf8.count <= Self.maxCachedTextBytes else {
             return Self.parseUncached(text)
         }
-        return cache.value(forKey: Data(text.utf8)) {
+        return cache.value(forKey: UTF8ExactStringKey(string: text)) {
             Self.parseUncached(text)
         }
     }
