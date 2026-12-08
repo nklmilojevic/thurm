@@ -1368,10 +1368,15 @@ private struct RemoteIconPicker: View {
     }
 }
 
-/// Produces stable, duplicate-safe SwiftUI `ForEach` identities for doctor checks.
+/// Produces stable, collision-free SwiftUI `ForEach` identities for doctor checks.
 enum StableCheckIdentity {
     struct Entry: Identifiable {
-        let id: String
+        struct ID: Hashable, Sendable {
+            let rawID: String
+            let occurrence: Int
+        }
+
+        let id: ID
         let check: [String: Any]
     }
 
@@ -1383,8 +1388,7 @@ enum StableCheckIdentity {
                 ?? "check"
             let seen = counts[rawID, default: 0]
             counts[rawID] = seen + 1
-            let stableID = seen == 0 ? rawID : "\(rawID)#\(seen)"
-            return Entry(id: stableID, check: check)
+            return Entry(id: Entry.ID(rawID: rawID, occurrence: seen), check: check)
         }
     }
 }

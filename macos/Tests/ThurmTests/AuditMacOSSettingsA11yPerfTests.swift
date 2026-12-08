@@ -1,7 +1,41 @@
 import AppKit
+import CoreImage
 import SwiftUI
 import XCTest
 @testable import Thurm
+
+private final class RecordingDragWindow: NSWindow {
+    var dragCallCount = 0
+
+    override func performDrag(with event: NSEvent) {
+        dragCallCount += 1
+    }
+}
+
+private final class LockedFlagCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var _count = 0
+    private var _ranOffMain = true
+
+    func record(isMainThread: Bool) {
+        lock.lock()
+        _count += 1
+        if isMainThread { _ranOffMain = false }
+        lock.unlock()
+    }
+
+    var count: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return _count
+    }
+
+    var ranOffMain: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return _ranOffMain
+    }
+}
 
 @MainActor
 final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
@@ -170,6 +204,19 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
         return (window, host)
     }
 
+    private func allSubviews(of root: NSView) -> [NSView] {
+        var result: [NSView] = [root]
+        for subview in root.subviews {
+            result.append(contentsOf: allSubviews(of: subview))
+        }
+        return result
+    }
+
+    private func flushHostedLayout(_ host: NSView) {
+        RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+        host.layoutSubtreeIfNeeded()
+    }
+
     // MARK: - 1. P0 Settings & NotificationMatrix & Diagnostics Accessibility Labels
 
     func testSettingsAccessibilityLabelsAreUniqueAndSpeakable() {
@@ -206,31 +253,61 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
         XCTAssertTrue(matrixLabels.contains("Reset waiting notifications"))
     }
 
-    func testHostedSettingsViewRendersAllLabeledSectionsAndSearchModeCleanly() throws {
+    func testHostedSettingsViewRendersSectionControlsAndSearchResults() throws {
         let doc = try makeAccessibilityFixtureDocument()
         let store = SettingsStore(isDaemonConnectedProvider: { true })
         store.loadForTesting(doc, initialSection: "appearance")
 
         let (window, host) = renderHostedView(SettingsView(store: store))
         defer { window.orderOut(nil) }
+        flushHostedLayout(host)
 
-        for section in ["appearance", "notifications", "terminal", "ai"] {
-            store.selectedSection = section
-            host.layoutSubtreeIfNeeded()
-            XCTAssertEqual(store.selectedSection, section)
-        }
+        // Appearance renders the sidebar search field AND Window Opacity's numeric TextField ("0.9").
+        let appearanceFields = allSubviews(of: host).compactMap { $0 as? NSTextField }
+        let placeholderOf: (NSTextField) -> String? = { $0.placeholderString ?? $0.placeholderAttributedString?.string }
+        XCTAssertTrue(
+            appearanceFields.contains { placeholderOf($0) == "Search Settings" },
+            "Hosted SettingsView must render the Search Settings text field"
+        )
+        XCTAssertTrue(
+            appearanceFields.contains { $0.stringValue == "0.9" },
+            "Appearance detail pane must render Window Opacity numeric control"
+        )
 
-        store.query = "Cursor Blink"
-        host.layoutSubtreeIfNeeded()
-        XCTAssertEqual(store.query, "Cursor Blink")
-        store.query = ""
-        host.layoutSubtreeIfNeeded()
-        XCTAssertEqual(store.selectedSection, "ai")
+        // Terminal renders Scrollback Lines numeric field ("10000") and Trusted URL Schemes input ("e.g. vscode").
+        store.selectedSection = "terminal"
+        flushHostedLayout(host)
+        let terminalFields = allSubviews(of: host).compactMap { $0 as? NSTextField }
+        XCTAssertTrue(
+            terminalFields.contains { $0.stringValue == "10000" },
+            "Terminal detail pane must render Scrollback Lines numeric control"
+        )
+        XCTAssertTrue(
+            terminalFields.contains { placeholderOf($0) == "e.g. vscode" },
+            "Terminal detail pane must render Trusted URL Schemes input"
+        )
+
+        // AI renders an NSSecureTextField for API Key.
+        store.selectedSection = "ai"
+        flushHostedLayout(host)
+        let aiSecureFields = allSubviews(of: host).compactMap { $0 as? NSSecureTextField }
+        XCTAssertFalse(aiSecureFields.isEmpty, "AI detail pane must render API Key SecureField")
+
+        // Search mode filters down to the matching Appearance control and hides AI's SecureField.
+        store.query = "Window Opacity"
+        flushHostedLayout(host)
+        let searchSecureFields = allSubviews(of: host).compactMap { $0 as? NSSecureTextField }
+        XCTAssertTrue(searchSecureFields.isEmpty, "Search for Window Opacity must not show AI SecureField")
+        let searchFields = allSubviews(of: host).compactMap { $0 as? NSTextField }
+        XCTAssertTrue(
+            searchFields.contains { $0.stringValue == "0.9" },
+            "Search results must render the matched Window Opacity control"
+        )
     }
 
     // MARK: - 2. P1 FontPickerPopover & ThemePickerPopover Cached Filtering
 
-    func testFontPickerFilterCacheEvaluatesOncePerInputChange() {
+    func testFontPickerFilterCacheDefersWorkUntilFirstKeyAndEvaluatesOncePerInputChange() {
         let faces = [
             FontCatalog.FaceEntry(name: "JetBrainsMono-Regular", style: "Regular", title: "JetBrains Mono Regular", isItalic: false),
             FontCatalog.FaceEntry(name: "JetBrainsMono-Bold", style: "Bold", title: "JetBrains Mono Bold", isItalic: false),
@@ -243,7 +320,11 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
             isLoaded: true
         )
 
-        var cache = FontPickerFilterCache(
+        // Cheap initial state performs zero eager filtering before .onChange(initial: true).
+        var cache = FontPickerFilterCache()
+        XCTAssertEqual(cache.evaluationCount, 0)
+
+        let initialKey = FontPickerFilterCache.Key(
             currentValue: "Menlo",
             isNullable: true,
             sameAsFamilyLabel: "Same as family",
@@ -251,21 +332,14 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
             snapshot: snapshot,
             query: ""
         )
+        cache.updateIfNeeded(initialKey)
         XCTAssertEqual(cache.evaluationCount, 1)
         XCTAssertEqual(cache.filteredMono, ["JetBrains Mono", "Menlo", "SF Mono"])
         XCTAssertTrue(cache.hasAnyMatch)
 
         // Repeated updates with identical key (e.g. pointer hover redraws) do zero work.
-        let unchangedKey = FontPickerFilterCache.Key(
-            currentValue: "Menlo",
-            isNullable: true,
-            sameAsFamilyLabel: "Same as family",
-            faces: faces,
-            snapshot: snapshot,
-            query: ""
-        )
         for _ in 0..<25 {
-            cache.updateIfNeeded(unchangedKey)
+            cache.updateIfNeeded(initialKey)
         }
         XCTAssertEqual(cache.evaluationCount, 1)
 
@@ -286,7 +360,7 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
         XCTAssertFalse(cache.showSameAsFamily)
     }
 
-    func testThemePickerFilterCacheEvaluatesOncePerInputChange() {
+    func testThemePickerFilterCacheDefersWorkUntilFirstKeyAndEvaluatesOncePerInputChange() {
         let choices = [
             ThemeChoice(name: "thurm", dark: true, own: true),
             ThemeChoice(name: "Tokyo Night", dark: true, own: false),
@@ -294,7 +368,11 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
             ThemeChoice(name: "Solarized Dark", dark: true, own: false),
         ]
 
-        var cache = ThemePickerFilterCache(choices: choices, current: "thurm", query: "")
+        // Cheap initial state performs zero eager filtering in popover init.
+        var cache = ThemePickerFilterCache()
+        XCTAssertEqual(cache.evaluationCount, 0)
+
+        cache.updateIfNeeded(choices: choices, current: "thurm", query: "")
         XCTAssertEqual(cache.evaluationCount, 1)
         XCTAssertEqual(cache.filtered.count, 4)
 
@@ -314,117 +392,216 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
         XCTAssertEqual(cache.evaluationCount, 2)
     }
 
-    // MARK: - 3. P1 PairPhoneSheet Init & QR Cache
+    // MARK: - 3. P1 PairPhoneSheet Init, Gating & QR Cache
 
-    func testPairPhoneQRCacheReusesImageUntilPayloadOrRemoteCountChanges() {
+    func testPairPhoneQRCacheRefreshStepReusesImageAndDistinguishesFailureFromPending() async {
         var cache = PairPhoneQRCache()
-        var calls = 0
+        let renderCounter = LockedFlagCounter()
 
         let key1 = PairPhoneQRKey(payload: "thurm://pair?d=abc", remoteCount: 1)
-        let first = cache.resolve(for: key1) { _ in
-            calls += 1
-            return NSImage(size: NSSize(width: 64, height: 64))
+        if case .pending = cache.displayState(for: key1) {
+            // expected before first render
+        } else {
+            XCTFail("Unrendered key must report .pending")
         }
-        XCTAssertNotNil(first)
-        XCTAssertEqual(calls, 1)
-        XCTAssertEqual(cache.generationCount, 1)
 
-        // Typing into deviceKey leaves qrPayloadKey identical -> cache hit, zero CoreImage regen.
-        for _ in 0..<20 {
-            let reused = cache.resolve(for: key1) { _ in
-                calls += 1
-                return NSImage(size: NSSize(width: 64, height: 64))
-            }
-            XCTAssertTrue(reused === first)
+        let firstOutcome = await PairPhoneQRCache.refreshStep(current: cache, key: key1) { key in
+            renderCounter.record(isMainThread: Thread.isMainThread)
+            return PhonePairing.qrCGImage(key.payload, remotes: key.remoteCount)
         }
-        XCTAssertEqual(calls, 1)
-        XCTAssertEqual(cache.generationCount, 1)
+        cache.apply(firstOutcome)
+        XCTAssertEqual(renderCounter.count, 1)
+        XCTAssertTrue(renderCounter.ranOffMain, "QR rasterization must run off the main thread")
+        let firstImage = cache.image
+        XCTAssertNotNil(firstImage)
+        if case .ready(let img) = cache.displayState(for: key1) {
+            XCTAssertTrue(img === firstImage)
+        } else {
+            XCTFail("Generated key must report .ready")
+        }
+
+        // Unrelated edits keep qrPayloadKey equal -> refreshStep returns .unchanged with zero regen.
+        for _ in 0..<10 {
+            let outcome = await PairPhoneQRCache.refreshStep(current: cache, key: key1) { key in
+                renderCounter.record(isMainThread: Thread.isMainThread)
+                return PhonePairing.qrCGImage(key.payload, remotes: key.remoteCount)
+            }
+            if case .unchanged = outcome {
+                // expected
+            } else {
+                XCTFail("Identical key must return .unchanged")
+            }
+            cache.apply(outcome)
+            XCTAssertTrue(cache.image === firstImage)
+        }
+        XCTAssertEqual(renderCounter.count, 1)
 
         // Changing payload invalidates and regenerates once.
         let key2 = PairPhoneQRKey(payload: "thurm://pair?d=xyz", remoteCount: 1)
-        let second = cache.resolve(for: key2) { _ in
-            calls += 1
-            return NSImage(size: NSSize(width: 64, height: 64))
+        if case .pending = cache.displayState(for: key2) {
+            // expected while unmatched
+        } else {
+            XCTFail("New unmatched key must report .pending")
         }
-        XCTAssertNotNil(second)
-        XCTAssertFalse(second === first)
-        XCTAssertEqual(calls, 2)
+        let secondOutcome = await PairPhoneQRCache.refreshStep(current: cache, key: key2) { key in
+            renderCounter.record(isMainThread: Thread.isMainThread)
+            return PhonePairing.qrCGImage(key.payload, remotes: key.remoteCount)
+        }
+        cache.apply(secondOutcome)
+        XCTAssertEqual(renderCounter.count, 2)
+        XCTAssertFalse(cache.image === firstImage)
 
-        // Changing remote count (affects QR error correction level) invalidates and regenerates once.
+        // Changing remote count invalidates and regenerates once.
         let key3 = PairPhoneQRKey(payload: "thurm://pair?d=xyz", remoteCount: 7)
-        _ = cache.resolve(for: key3) { _ in
-            calls += 1
-            return NSImage(size: NSSize(width: 64, height: 64))
+        let thirdOutcome = await PairPhoneQRCache.refreshStep(current: cache, key: key3) { key in
+            renderCounter.record(isMainThread: Thread.isMainThread)
+            return PhonePairing.qrCGImage(key.payload, remotes: key.remoteCount)
         }
-        XCTAssertEqual(calls, 3)
+        cache.apply(thirdOutcome)
+        XCTAssertEqual(renderCounter.count, 3)
 
-        // Clearing when canPair becomes false drops the cached image.
-        XCTAssertNil(cache.resolve(for: nil) { _ in
-            calls += 1
-            return NSImage(size: NSSize(width: 64, height: 64))
-        })
-        XCTAssertNil(cache.image)
+        // Failed CoreImage render (nil) transitions to .failed (never stuck in .pending) and does not loop.
+        let failedKey = PairPhoneQRKey(payload: "thurm://pair?d=oversized", remoteCount: 20)
+        let failOutcome = await PairPhoneQRCache.refreshStep(current: cache, key: failedKey) { _ in
+            renderCounter.record(isMainThread: Thread.isMainThread)
+            return nil
+        }
+        cache.apply(failOutcome)
+        XCTAssertEqual(renderCounter.count, 4)
+        if case .failed = cache.displayState(for: failedKey) {
+            // expected
+        } else {
+            XCTFail("Nil QR render for matching key must report .failed, not .pending")
+        }
+        let retrySameFail = await PairPhoneQRCache.refreshStep(current: cache, key: failedKey) { _ in
+            renderCounter.record(isMainThread: Thread.isMainThread)
+            return nil
+        }
+        if case .unchanged = retrySameFail {
+            // expected: no infinite retry loop for the same failed key
+        } else {
+            XCTFail("Same failed key must not loop regeneration")
+        }
+        XCTAssertEqual(renderCounter.count, 4)
+
+        // Clearing when pairing becomes unavailable resets cache.
+        let clearOutcome = await PairPhoneQRCache.refreshStep(current: cache, key: nil) { _ in nil }
+        cache.apply(clearOutcome)
         XCTAssertNil(cache.key)
-        XCTAssertEqual(calls, 3)
+        XCTAssertNil(cache.image)
     }
 
-    func testPairPhoneQRCGImageGeneratesValidRasterizedImage() {
-        let cgImage = PhonePairing.qrCGImage("thurm://pair?d=test-payload", remotes: 0)
-        XCTAssertNotNil(cgImage)
-        XCTAssertGreaterThan(cgImage?.width ?? 0, 0)
-        XCTAssertGreaterThan(cgImage?.height ?? 0, 0)
+    func testPairPhoneQRCGImageEncodesExactPairingPayload() throws {
+        let payload = "thurm://pair?d=eyJob3N0IjoibWFjLmxvY2FsIiwicG9ydCI6MjJ9"
+        let cgImage = try XCTUnwrap(PhonePairing.qrCGImage(payload, remotes: 0))
+        XCTAssertGreaterThan(cgImage.width, 0)
+        XCTAssertGreaterThan(cgImage.height, 0)
+
+        let detector = try XCTUnwrap(
+            CIDetector(
+                ofType: CIDetectorTypeQRCode,
+                context: nil,
+                options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]
+            )
+        )
+        let features = detector.features(in: CIImage(cgImage: cgImage))
+        let decoded = features.compactMap { ($0 as? CIQRCodeFeature)?.messageString }
+        XCTAssertEqual(decoded, [payload], "Decoded QR message must match the input pairing payload")
     }
 
-    func testPairPhoneSheetInitDefersDiskIOAndQRGeneration() {
-        final class Counter: @unchecked Sendable {
-            private let lock = NSLock()
-            private var _localDataCalls = 0
-            private var _hostNameCalls = 0
+    func testPairPhoneSheetDefersLoadersUntilHostedAndRunsOffMainThread() {
+        let localDataCounter = LockedFlagCounter()
+        let hostNameCounter = LockedFlagCounter()
+        let localDataLoaded = expectation(description: "loadLocalData runs when hosted")
+        let hostNameLoaded = expectation(description: "loadDefaultHostName runs when hosted")
 
-            func recordLocalData() {
-                lock.lock()
-                _localDataCalls += 1
-                lock.unlock()
-            }
-
-            func recordHostName() {
-                lock.lock()
-                _hostNameCalls += 1
-                lock.unlock()
-            }
-
-            var localDataCalls: Int {
-                lock.lock()
-                defer { lock.unlock() }
-                return _localDataCalls
-            }
-
-            var hostNameCalls: Int {
-                lock.lock()
-                defer { lock.unlock() }
-                return _hostNameCalls
-            }
-        }
-
-        let counter = Counter()
         let loader = PairPhoneLoader(
             loadLocalData: {
-                counter.recordLocalData()
+                localDataCounter.record(isMainThread: Thread.isMainThread)
+                localDataLoaded.fulfill()
                 return PairPhoneLoader.LocalData(
                     devices: [],
-                    hostKeys: ["SHA256:test"],
+                    hostKeys: ["SHA256:testkey"],
                     localizedName: "Test Mac"
                 )
             },
             loadDefaultHostName: {
-                counter.recordHostName()
+                hostNameCounter.record(isMainThread: Thread.isMainThread)
+                hostNameLoaded.fulfill()
                 return "test-mac.local"
             }
         )
 
-        let _ = PairPhoneSheet(remotes: RemoteHosts(), loader: loader)
-        XCTAssertEqual(counter.localDataCalls, 0, "PairPhoneSheet.init must not read authorized_keys or /etc/ssh synchronously")
-        XCTAssertEqual(counter.hostNameCalls, 0, "PairPhoneSheet.init must not query defaultHostName synchronously")
+        let sheet = PairPhoneSheet(remotes: RemoteHosts(), loader: loader)
+        XCTAssertEqual(localDataCounter.count, 0, "PairPhoneSheet.init must not read authorized_keys or /etc/ssh synchronously")
+        XCTAssertEqual(hostNameCounter.count, 0, "PairPhoneSheet.init must not query defaultHostName synchronously")
+
+        let (window, _) = renderHostedView(sheet, size: NSSize(width: 640, height: 500))
+        defer { window.orderOut(nil) }
+
+        wait(for: [localDataLoaded, hostNameLoaded], timeout: 5.0)
+        XCTAssertEqual(localDataCounter.count, 1)
+        XCTAssertEqual(hostNameCounter.count, 1)
+        XCTAssertTrue(localDataCounter.ranOffMain, "loadLocalData must run off the main thread")
+        XCTAssertTrue(hostNameCounter.ranOffMain, "loadDefaultHostName must run off the main thread")
+    }
+
+    func testPairPhoneGatingWithholdsPartialLinkAndSyncOnlyRevocationWhileLoadingLocalData() {
+        // Cached Tailscale route must NOT enable pairing before local host-key discovery finishes.
+        XCTAssertFalse(
+            PhonePairing.sheetCanPair(
+                loadingLocalData: true,
+                host: "mac.local",
+                port: 22,
+                hostKeys: [],
+                tailnet: "wss://mac.tail1234.ts.net/v1/connect",
+                plain: []
+            )
+        )
+        // Once local discovery completes with no host keys, Tailscale-only pairing is still allowed.
+        XCTAssertTrue(
+            PhonePairing.sheetCanPair(
+                loadingLocalData: false,
+                host: "mac.local",
+                port: 22,
+                hostKeys: [],
+                tailnet: "wss://mac.tail1234.ts.net/v1/connect",
+                plain: []
+            )
+        )
+        // Once local discovery completes with host keys, SSH pairing is allowed.
+        XCTAssertTrue(
+            PhonePairing.sheetCanPair(
+                loadingLocalData: false,
+                host: "mac.local",
+                port: 22,
+                hostKeys: ["SHA256:abc"],
+                tailnet: nil,
+                plain: []
+            )
+        )
+
+        // Trusted writer matching an SSH device must NOT be offered as sync-only while local devices load.
+        let sshPhone = PhonePairing.Device(name: "iPhone", line: "ssh-ed25519 AAAA thurm-ios:iPhone")
+        let writers = [
+            PhonePairing.TrustedSyncWriter(name: "iPhone", pubkey: "pk-iphone"),
+            PhonePairing.TrustedSyncWriter(name: "iPad", pubkey: "pk-ipad"),
+        ]
+        let whileLoading = PhonePairing.visibleLocalPairedDevices(
+            loadingLocalData: true,
+            devices: [],
+            trustedSyncWriters: writers
+        )
+        XCTAssertTrue(whileLoading.sshDevices.isEmpty)
+        XCTAssertTrue(whileLoading.syncOnlyWriters.isEmpty)
+
+        let afterLoad = PhonePairing.visibleLocalPairedDevices(
+            loadingLocalData: false,
+            devices: [sshPhone],
+            trustedSyncWriters: writers
+        )
+        XCTAssertEqual(afterLoad.sshDevices.map(\.name), ["iPhone"])
+        XCTAssertEqual(afterLoad.syncOnlyWriters.map(\.name), ["iPad"])
     }
 
     // MARK: - 4. P1 SettingsCatalogs Weak Capture & SettingsTheme Increase Contrast / Bold Text
@@ -447,7 +624,7 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
         XCTAssertNil(weakThemeCatalog, "ThemeCatalog must not be retained strongly by Task.detached")
     }
 
-    func testSettingsThemeIncreaseContrastAndBoldTextAdaptation() {
+    func testSettingsThemeIncreaseContrastAndBoldTextWorkIndependentlyAndRoundTrip() {
         let themes = [
             Theme.fallback,
             Theme(
@@ -460,56 +637,70 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
 
         for base in themes {
             let standard = SettingsTheme.from(theme: base, increaseContrast: false, boldText: false)
-            let highContrast = SettingsTheme.from(theme: base, increaseContrast: true, boldText: true)
+            let contrastOnly = SettingsTheme.from(theme: base, increaseContrast: true, boldText: false)
+            let boldOnly = SettingsTheme.from(theme: base, increaseContrast: false, boldText: true)
+            let both = SettingsTheme.from(theme: base, increaseContrast: true, boldText: true)
 
-            XCTAssertFalse(standard.increaseContrast)
-            XCTAssertFalse(standard.boldText)
-            XCTAssertTrue(highContrast.increaseContrast)
-            XCTAssertTrue(highContrast.boldText)
-
-            XCTAssertGreaterThan(highContrast.cardBorderRGBA.alpha, standard.cardBorderRGBA.alpha, base.name)
-            XCTAssertGreaterThan(highContrast.rowDividerRGBA.alpha, standard.rowDividerRGBA.alpha, base.name)
-            XCTAssertGreaterThan(highContrast.inputBorderRGBA.alpha, standard.inputBorderRGBA.alpha, base.name)
-            XCTAssertGreaterThan(highContrast.sidebarSelectionStrokeRGBA.alpha, standard.sidebarSelectionStrokeRGBA.alpha, base.name)
-            XCTAssertGreaterThan(highContrast.segmentedSelectedStrokeRGBA.alpha, standard.segmentedSelectedStrokeRGBA.alpha, base.name)
-            XCTAssertGreaterThan(highContrast.borderWidth, standard.borderWidth, base.name)
+            // Contrast-only boosts borders/dividers/tertiary contrast without promoting font weights.
+            XCTAssertTrue(contrastOnly.increaseContrast)
+            XCTAssertFalse(contrastOnly.boldText)
+            XCTAssertGreaterThan(contrastOnly.cardBorderRGBA.alpha, standard.cardBorderRGBA.alpha, base.name)
+            XCTAssertGreaterThan(contrastOnly.rowDividerRGBA.alpha, standard.rowDividerRGBA.alpha, base.name)
+            XCTAssertGreaterThan(contrastOnly.inputBorderRGBA.alpha, standard.inputBorderRGBA.alpha, base.name)
+            XCTAssertGreaterThan(contrastOnly.sidebarSelectionStrokeRGBA.alpha, standard.sidebarSelectionStrokeRGBA.alpha, base.name)
+            XCTAssertGreaterThan(contrastOnly.segmentedSelectedStrokeRGBA.alpha, standard.segmentedSelectedStrokeRGBA.alpha, base.name)
+            XCTAssertGreaterThan(contrastOnly.borderWidth, standard.borderWidth, base.name)
+            XCTAssertEqual(contrastOnly.fontWeight(.regular), .regular, "\(base.name) contrast-only must not promote weights")
+            XCTAssertEqual(contrastOnly.fontWeight(.medium), .medium, "\(base.name) contrast-only must not promote weights")
 
             let surfaces = [
-                highContrast.windowBackgroundRGBA,
-                highContrast.cardBackgroundRGBA,
-                highContrast.sidebarBackgroundRGBA,
-                highContrast.sidebarSelectionFillRGBA,
+                contrastOnly.windowBackgroundRGBA,
+                contrastOnly.cardBackgroundRGBA,
+                contrastOnly.sidebarBackgroundRGBA,
+                contrastOnly.sidebarSelectionFillRGBA,
             ]
             for bg in surfaces {
                 XCTAssertGreaterThanOrEqual(
-                    SettingsTheme.contrastRatio(highContrast.tertiaryTextRGBA, bg),
+                    SettingsTheme.contrastRatio(contrastOnly.tertiaryTextRGBA, bg),
                     4.5,
                     "\(base.name) tertiaryText must reach >= 4.5:1 under Increase Contrast"
                 )
             }
 
-            // Symmetric round-trip via adapted(increaseContrast:boldText:).
-            let adaptedUp = standard.adapted(increaseContrast: true, boldText: true)
-            XCTAssertEqual(adaptedUp, highContrast, "\(base.name) adapted(true, true) should match from(increaseContrast: true)")
-            let adaptedBack = highContrast.adapted(increaseContrast: false, boldText: false)
-            XCTAssertEqual(adaptedBack, standard, "\(base.name) adapted(false, false) should restore standard theme")
+            // Bold-only promotes font weights without altering borders or contrast tokens.
+            XCTAssertFalse(boldOnly.increaseContrast)
+            XCTAssertTrue(boldOnly.boldText)
+            XCTAssertEqual(boldOnly.cardBorderRGBA, standard.cardBorderRGBA, "\(base.name) bold-only must not alter cardBorder")
+            XCTAssertEqual(boldOnly.rowDividerRGBA, standard.rowDividerRGBA, "\(base.name) bold-only must not alter rowDivider")
+            XCTAssertEqual(boldOnly.tertiaryTextRGBA, standard.tertiaryTextRGBA, "\(base.name) bold-only must not alter tertiaryText")
+            XCTAssertEqual(boldOnly.borderWidth, standard.borderWidth)
+            XCTAssertEqual(boldOnly.fontWeight(.light), .regular)
+            XCTAssertEqual(boldOnly.fontWeight(.regular), .medium)
+            XCTAssertEqual(boldOnly.fontWeight(.medium), .semibold)
+            XCTAssertEqual(boldOnly.fontWeight(.semibold), .bold)
+            XCTAssertEqual(boldOnly.fontWeight(.bold), .heavy)
 
-            // Bold Text font weight promotion.
-            XCTAssertEqual(standard.fontWeight(.regular), .regular)
-            XCTAssertEqual(standard.fontWeight(.medium), .medium)
-            XCTAssertEqual(highContrast.fontWeight(.light), .regular)
-            XCTAssertEqual(highContrast.fontWeight(.regular), .medium)
-            XCTAssertEqual(highContrast.fontWeight(.medium), .semibold)
-            XCTAssertEqual(highContrast.fontWeight(.semibold), .bold)
-            XCTAssertEqual(highContrast.fontWeight(.bold), .heavy)
+            // Symmetric round-trip via adapted(increaseContrast:boldText:).
+            XCTAssertEqual(standard.adapted(increaseContrast: true, boldText: false), contrastOnly)
+            XCTAssertEqual(standard.adapted(increaseContrast: false, boldText: true), boldOnly)
+            XCTAssertEqual(standard.adapted(increaseContrast: true, boldText: true), both)
+            XCTAssertEqual(both.adapted(increaseContrast: false, boldText: false), standard)
+
+            // ThemeTweakerRootView leaves increased contrast when SwiftUI environment switches back to .standard.
+            let tweakerLeftHighContrast = ThemeTweakerRootView.resolvedTheme(
+                base: both,
+                colorSchemeContrast: .standard,
+                legibilityWeight: .regular
+            )
+            XCTAssertEqual(tweakerLeftHighContrast, standard, "\(base.name) ThemeTweakerRootView must leave increased contrast")
         }
     }
 
     // MARK: - 5. P2/P3 AppKit, SwiftUI & HIG Polish
 
-    func testWindowDragAreaDispatchesDoubleClickActionOnSecondClickOnly() throws {
+    func testWindowDragAreaRoutesSingleClickToDragAndDoubleClickToTitlebarAction() throws {
         let dragView = WindowDragArea.DragView(frame: NSRect(x: 0, y: 0, width: 200, height: 40))
-        let window = NSWindow(
+        let window = RecordingDragWindow(
             contentRect: NSRect(x: 0, y: 0, width: 300, height: 200),
             styleMask: [.titled, .closable, .resizable],
             backing: .buffered,
@@ -525,7 +716,8 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
             doubleClickedWindow = win
         }
 
-        let doubleClickEvent = try XCTUnwrap(NSEvent.mouseEvent(
+        // Ordinary single click must drag the window and not fire doubleClickHandler.
+        let singleClickEvent = try XCTUnwrap(NSEvent.mouseEvent(
             with: .leftMouseDown,
             location: NSPoint(x: 50, y: 20),
             modifierFlags: [],
@@ -533,11 +725,28 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
             windowNumber: window.windowNumber,
             context: nil,
             eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ))
+        dragView.mouseDown(with: singleClickEvent)
+        XCTAssertEqual(window.dragCallCount, 1)
+        XCTAssertEqual(doubleClickCount, 0)
+
+        // Second click must invoke doubleClickHandler and not start another drag.
+        let doubleClickEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: NSPoint(x: 50, y: 20),
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: window.windowNumber,
+            context: nil,
+            eventNumber: 2,
             clickCount: 2,
             pressure: 1
         ))
         dragView.mouseDown(with: doubleClickEvent)
 
+        XCTAssertEqual(window.dragCallCount, 1)
         XCTAssertEqual(doubleClickCount, 1)
         XCTAssertTrue(doubleClickedWindow === window)
     }
@@ -558,24 +767,92 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
         XCTAssertEqual(pickerBuildCount, 1, "ThemedPopupPicker should build and store MenuContent in init")
     }
 
-    func testThemeTweakerWindowConfiguresFrameAutosaveName() {
+    func testThemeTweakerWindowPreservesFrameAutosaveAcrossCloseAndReopen() {
         let controller = ThemeTweakerWindowController.shared
+        controller.show()
+        XCTAssertEqual(controller.windowForTesting?.frameAutosaveName, ThemeTweakerWindowController.frameAutosaveName)
+        XCTAssertEqual(ThemeTweakerWindowController.frameAutosaveName, "ThemeTweakerWindow")
+
+        controller.close()
         controller.show()
         defer { controller.close() }
 
-        XCTAssertEqual(controller.windowForTesting?.frameAutosaveName, ThemeTweakerWindowController.frameAutosaveName)
-        XCTAssertEqual(ThemeTweakerWindowController.frameAutosaveName, "ThemeTweakerWindow")
+        XCTAssertEqual(
+            controller.windowForTesting?.frameAutosaveName,
+            ThemeTweakerWindowController.frameAutosaveName,
+            "Reopened ThemeTweakerWindow must still own its frameAutosaveName"
+        )
     }
 
-    func testStableCheckIdentityHandlesUniqueDuplicateAndUntitledChecks() {
+    func testStableCheckIdentityPreventsCollisionsWithLiteralSuffixedIDs() {
         let checks: [[String: Any]] = [
             ["id": "ssh", "title": "SSH"],
             ["id": "thurm", "title": "Thurm"],
             ["id": "ssh", "title": "SSH Secondary"],
+            ["id": "ssh#1", "title": "Literal Suffixed"],
             ["title": "Daemon"],
             [:],
         ]
         let entries = StableCheckIdentity.entries(from: checks)
-        XCTAssertEqual(entries.map(\.id), ["ssh", "thurm", "ssh#1", "Daemon", "check"])
+        XCTAssertEqual(entries.count, checks.count)
+        XCTAssertEqual(Set(entries.map(\.id)).count, entries.count, "All doctor check IDs must be unique")
+        XCTAssertEqual(entries[0].id, StableCheckIdentity.Entry.ID(rawID: "ssh", occurrence: 0))
+        XCTAssertEqual(entries[1].id, StableCheckIdentity.Entry.ID(rawID: "thurm", occurrence: 0))
+        XCTAssertEqual(entries[2].id, StableCheckIdentity.Entry.ID(rawID: "ssh", occurrence: 1))
+        XCTAssertEqual(entries[3].id, StableCheckIdentity.Entry.ID(rawID: "ssh#1", occurrence: 0))
+        XCTAssertEqual(entries[4].id, StableCheckIdentity.Entry.ID(rawID: "Daemon", occurrence: 0))
+        XCTAssertEqual(entries[5].id, StableCheckIdentity.Entry.ID(rawID: "check", occurrence: 0))
+    }
+
+    func testNewTaskSheetCommandEntriesRemainStableAcrossPrepend() {
+        let before = NewTaskSheet.stableCommandEntries(from: ["cargo test", "cargo test"])
+        let after = NewTaskSheet.stableCommandEntries(from: ["echo init", "cargo test", "cargo test"])
+        XCTAssertEqual(Set(after.map(\.id)).count, after.count)
+        XCTAssertEqual(after[1].id, before[0].id)
+        XCTAssertEqual(after[2].id, before[1].id)
+    }
+
+    func testPolicySettingsViewModelPreservesRuleIdentityAcrossMoveAndEdit() {
+        let vm = PolicySettingsViewModel(
+            loadPolicyAsync: { $0(nil) },
+            savePolicyAsync: { _, done in done(nil) }
+        )
+        let ruleA = AgentPolicyRule(name: "allow-tests", action: .allow, tools: ["Bash"])
+        let ruleB = AgentPolicyRule(name: "deny-push", action: .deny, tools: ["Bash"])
+        vm.applySnapshot(AgentPolicySnapshot(
+            defaultAction: .ask,
+            auditEnabled: true,
+            auditMaxEntries: 1000,
+            source: "overlay",
+            lockedDefault: nil,
+            fileDenyRules: [],
+            rules: [ruleA, ruleB],
+            error: nil
+        ))
+
+        let idA = vm.editableRuleEntries[0].id
+        let idB = vm.editableRuleEntries[1].id
+        XCTAssertNotEqual(idA, idB)
+
+        // Moving ruleA from index 0 to index 1 keeps its UUID attached.
+        let moveDone = expectation(description: "move completes")
+        vm.moveRule(from: 0, to: 1) { err in
+            XCTAssertNil(err)
+            moveDone.fulfill()
+        }
+        wait(for: [moveDone], timeout: 2.0)
+        XCTAssertEqual(vm.editableRuleEntries.map(\.id), [idB, idA])
+
+        // Editing ruleA in place (changing name and action) keeps its UUID attached.
+        let editedA = AgentPolicyRule(name: "ask-tests", action: .ask, tools: ["Bash"])
+        let editDone = expectation(description: "edit completes")
+        vm.updateRule(at: 1, rule: editedA) { err in
+            XCTAssertNil(err)
+            editDone.fulfill()
+        }
+        wait(for: [editDone], timeout: 2.0)
+        XCTAssertEqual(vm.editableRuleEntries.map(\.id), [idB, idA])
+        XCTAssertEqual(vm.editableRuleEntries[1].rule.name, "ask-tests")
+        XCTAssertEqual(vm.editableRuleEntries[1].rule.action, .ask)
     }
 }

@@ -1250,6 +1250,7 @@ private struct RangedNumber: View {
         HStack(spacing: 10) {
             if usesSlider {
                 slider
+                    .labelsHidden()
                     .frame(width: 136)
                     .tint(theme.accent)
                     .accessibilityLabel(accessibilityLabel)
@@ -1519,14 +1520,14 @@ struct FontPickerFilterCache: Equatable {
         let query: String
     }
 
-    private(set) var key: Key
-    private(set) var selectedKey: String
-    private(set) var filteredFaces: [FontCatalog.FaceEntry]
-    private(set) var filteredMono: [String]
-    private(set) var filteredOther: [String]
-    private(set) var showSameAsFamily: Bool
-    private(set) var showUnknownSelected: Bool
-    private(set) var evaluationCount: Int
+    private(set) var key: Key?
+    private(set) var selectedKey = ""
+    private(set) var filteredFaces: [FontCatalog.FaceEntry] = []
+    private(set) var filteredMono: [String] = []
+    private(set) var filteredOther: [String] = []
+    private(set) var showSameAsFamily = false
+    private(set) var showUnknownSelected = false
+    private(set) var evaluationCount = 0
 
     var hasAnyMatch: Bool {
         showSameAsFamily
@@ -1536,6 +1537,8 @@ struct FontPickerFilterCache: Equatable {
             || !filteredOther.isEmpty
     }
 
+    init() {}
+
     init(
         currentValue: String,
         isNullable: Bool,
@@ -1544,23 +1547,14 @@ struct FontPickerFilterCache: Equatable {
         snapshot: FontCatalog.Snapshot,
         query: String
     ) {
-        let initialKey = Key(
+        updateIfNeeded(Key(
             currentValue: currentValue,
             isNullable: isNullable,
             sameAsFamilyLabel: sameAsFamilyLabel,
             faces: faces,
             snapshot: snapshot,
             query: query
-        )
-        self.key = initialKey
-        let computed = Self.compute(for: initialKey)
-        self.selectedKey = computed.selectedKey
-        self.filteredFaces = computed.filteredFaces
-        self.filteredMono = computed.filteredMono
-        self.filteredOther = computed.filteredOther
-        self.showSameAsFamily = computed.showSameAsFamily
-        self.showUnknownSelected = computed.showUnknownSelected
-        self.evaluationCount = 1
+        ))
     }
 
     mutating func updateIfNeeded(_ nextKey: Key) {
@@ -1670,35 +1664,7 @@ private struct FontPickerPopover: View {
 
     @Environment(\.settingsTheme) private var theme
     @FocusState private var searchFocused: Bool
-    @State private var filterCache: FontPickerFilterCache
-
-    init(
-        currentValue: String,
-        isNullable: Bool,
-        sameAsFamilyLabel: String,
-        currentFamily: String,
-        faces: [FontCatalog.FaceEntry],
-        snapshot: FontCatalog.Snapshot,
-        searchText: Binding<String>,
-        onSelect: @escaping (String) -> Void
-    ) {
-        self.currentValue = currentValue
-        self.isNullable = isNullable
-        self.sameAsFamilyLabel = sameAsFamilyLabel
-        self.currentFamily = currentFamily
-        self.faces = faces
-        self.snapshot = snapshot
-        self._searchText = searchText
-        self.onSelect = onSelect
-        self._filterCache = State(initialValue: FontPickerFilterCache(
-            currentValue: currentValue,
-            isNullable: isNullable,
-            sameAsFamilyLabel: sameAsFamilyLabel,
-            faces: faces,
-            snapshot: snapshot,
-            query: searchText.wrappedValue
-        ))
-    }
+    @State private var filterCache = FontPickerFilterCache()
 
     private var filterKey: FontPickerFilterCache.Key {
         FontPickerFilterCache.Key(
@@ -1829,10 +1795,9 @@ private struct FontPickerPopover: View {
         .frame(width: 290, height: 350)
         .background(theme.cardBackground)
         .onAppear {
-            filterCache.updateIfNeeded(filterKey)
             searchFocused = true
         }
-        .onChange(of: filterKey) { _, nextKey in
+        .onChange(of: filterKey, initial: true) { _, nextKey in
             filterCache.updateIfNeeded(nextKey)
         }
     }

@@ -7,24 +7,24 @@ import SwiftUI
 struct SettingsTheme: Equatable, Sendable {
     let isDark: Bool
     let displayP3: Bool
-    let increaseContrast: Bool
-    let boldText: Bool
+    private(set) var increaseContrast: Bool
+    private(set) var boldText: Bool
 
     let windowBackgroundRGBA: ChromeRGBA
     let sidebarBackgroundRGBA: ChromeRGBA
     let cardBackgroundRGBA: ChromeRGBA
-    let cardBorderRGBA: ChromeRGBA
-    let rowDividerRGBA: ChromeRGBA
+    private(set) var cardBorderRGBA: ChromeRGBA
+    private(set) var rowDividerRGBA: ChromeRGBA
     let sidebarSelectionFillRGBA: ChromeRGBA
-    let sidebarSelectionStrokeRGBA: ChromeRGBA
-    let sidebarHoverFillRGBA: ChromeRGBA
-    let controlFillRGBA: ChromeRGBA
-    let controlHoverFillRGBA: ChromeRGBA
+    private(set) var sidebarSelectionStrokeRGBA: ChromeRGBA
+    private(set) var sidebarHoverFillRGBA: ChromeRGBA
+    private(set) var controlFillRGBA: ChromeRGBA
+    private(set) var controlHoverFillRGBA: ChromeRGBA
     let inputBackgroundRGBA: ChromeRGBA
-    let inputBorderRGBA: ChromeRGBA
+    private(set) var inputBorderRGBA: ChromeRGBA
     let primaryTextRGBA: ChromeRGBA
     let secondaryTextRGBA: ChromeRGBA
-    let tertiaryTextRGBA: ChromeRGBA
+    private(set) var tertiaryTextRGBA: ChromeRGBA
     let accentRGBA: ChromeRGBA
     let accentSoftRGBA: ChromeRGBA
     let accentOnSoftRGBA: ChromeRGBA
@@ -45,7 +45,7 @@ struct SettingsTheme: Equatable, Sendable {
     let overridePillFgRGBA: ChromeRGBA
     let segmentedTrackFillRGBA: ChromeRGBA
     let segmentedSelectedFillRGBA: ChromeRGBA
-    let segmentedSelectedStrokeRGBA: ChromeRGBA
+    private(set) var segmentedSelectedStrokeRGBA: ChromeRGBA
     let segmentedSelectedTextRGBA: ChromeRGBA
     let segmentedInactiveTextRGBA: ChromeRGBA
 
@@ -114,111 +114,35 @@ struct SettingsTheme: Equatable, Sendable {
     /// Returns a copy with updated accessibility display traits (e.g., from SwiftUI environment).
     func adapted(increaseContrast nextContrast: Bool, boldText nextBold: Bool) -> SettingsTheme {
         guard nextContrast != increaseContrast || nextBold != boldText else { return self }
-        if nextContrast == increaseContrast {
-            return SettingsTheme(
-                isDark: isDark,
-                displayP3: displayP3,
-                increaseContrast: increaseContrast,
-                boldText: nextBold,
-                windowBackgroundRGBA: windowBackgroundRGBA,
-                sidebarBackgroundRGBA: sidebarBackgroundRGBA,
-                cardBackgroundRGBA: cardBackgroundRGBA,
-                cardBorderRGBA: cardBorderRGBA,
-                rowDividerRGBA: rowDividerRGBA,
-                sidebarSelectionFillRGBA: sidebarSelectionFillRGBA,
-                sidebarSelectionStrokeRGBA: sidebarSelectionStrokeRGBA,
-                sidebarHoverFillRGBA: sidebarHoverFillRGBA,
-                controlFillRGBA: controlFillRGBA,
-                controlHoverFillRGBA: controlHoverFillRGBA,
-                inputBackgroundRGBA: inputBackgroundRGBA,
-                inputBorderRGBA: inputBorderRGBA,
-                primaryTextRGBA: primaryTextRGBA,
-                secondaryTextRGBA: secondaryTextRGBA,
-                tertiaryTextRGBA: tertiaryTextRGBA,
-                accentRGBA: accentRGBA,
-                accentSoftRGBA: accentSoftRGBA,
-                accentOnSoftRGBA: accentOnSoftRGBA,
-                accentTextRGBA: accentTextRGBA,
-                spotlightFillRGBA: spotlightFillRGBA,
-                spotlightStrokeRGBA: spotlightStrokeRGBA,
-                dangerRGBA: dangerRGBA,
-                dangerSoftRGBA: dangerSoftRGBA,
-                dangerOnSoftRGBA: dangerOnSoftRGBA,
-                warningRGBA: warningRGBA,
-                warningSoftRGBA: warningSoftRGBA,
-                warningOnSoftRGBA: warningOnSoftRGBA,
-                successRGBA: successRGBA,
-                infoRGBA: infoRGBA,
-                infoSoftRGBA: infoSoftRGBA,
-                infoOnSoftRGBA: infoOnSoftRGBA,
-                overridePillBgRGBA: overridePillBgRGBA,
-                overridePillFgRGBA: overridePillFgRGBA,
-                segmentedTrackFillRGBA: segmentedTrackFillRGBA,
-                segmentedSelectedFillRGBA: segmentedSelectedFillRGBA,
-                segmentedSelectedStrokeRGBA: segmentedSelectedStrokeRGBA,
-                segmentedSelectedTextRGBA: segmentedSelectedTextRGBA,
-                segmentedInactiveTextRGBA: segmentedInactiveTextRGBA
-            )
-        }
+        var result = self
+        result.boldText = nextBold
+        guard nextContrast != increaseContrast else { return result }
+
         let allSurfaces = [windowBackgroundRGBA, cardBackgroundRGBA, sidebarBackgroundRGBA, sidebarSelectionFillRGBA]
         let windowLum = Self.relativeLuminance(windowBackgroundRGBA, p3: displayP3)
         let isMidBrightDark = isDark && windowLum >= 0.175
         let tertiaryBase = primaryTextRGBA.mixed(isDark && !isMidBrightDark ? 0.52 : 0.54, with: cardBackgroundRGBA)
-        let adaptedTertiary = Self.ensureContrast(
-            tertiaryBase,
-            against: allSurfaces,
-            minimum: nextContrast ? 4.5 : 3.0,
-            p3: displayP3
-        )
         let borderTokens = Self.surfaceBorders(
             primaryText: primaryTextRGBA,
             isDark: isDark,
             increaseContrast: nextContrast
         )
-        return SettingsTheme(
-            isDark: isDark,
-            displayP3: displayP3,
-            increaseContrast: nextContrast,
-            boldText: nextBold,
-            windowBackgroundRGBA: windowBackgroundRGBA,
-            sidebarBackgroundRGBA: sidebarBackgroundRGBA,
-            cardBackgroundRGBA: cardBackgroundRGBA,
-            cardBorderRGBA: borderTokens.cardBorder,
-            rowDividerRGBA: borderTokens.rowDivider,
-            sidebarSelectionFillRGBA: sidebarSelectionFillRGBA,
-            sidebarSelectionStrokeRGBA: borderTokens.selectionStroke,
-            sidebarHoverFillRGBA: borderTokens.sidebarHover,
-            controlFillRGBA: borderTokens.controlFill,
-            controlHoverFillRGBA: borderTokens.controlHoverFill,
-            inputBackgroundRGBA: inputBackgroundRGBA,
-            inputBorderRGBA: borderTokens.inputBorder,
-            primaryTextRGBA: primaryTextRGBA,
-            secondaryTextRGBA: secondaryTextRGBA,
-            tertiaryTextRGBA: adaptedTertiary,
-            accentRGBA: accentRGBA,
-            accentSoftRGBA: accentSoftRGBA,
-            accentOnSoftRGBA: accentOnSoftRGBA,
-            accentTextRGBA: accentTextRGBA,
-            spotlightFillRGBA: spotlightFillRGBA,
-            spotlightStrokeRGBA: spotlightStrokeRGBA,
-            dangerRGBA: dangerRGBA,
-            dangerSoftRGBA: dangerSoftRGBA,
-            dangerOnSoftRGBA: dangerOnSoftRGBA,
-            warningRGBA: warningRGBA,
-            warningSoftRGBA: warningSoftRGBA,
-            warningOnSoftRGBA: warningOnSoftRGBA,
-            successRGBA: successRGBA,
-            infoRGBA: infoRGBA,
-            infoSoftRGBA: infoSoftRGBA,
-            infoOnSoftRGBA: infoOnSoftRGBA,
-            overridePillBgRGBA: overridePillBgRGBA,
-            overridePillFgRGBA: overridePillFgRGBA,
-            segmentedTrackFillRGBA: segmentedTrackFillRGBA,
-            segmentedSelectedFillRGBA: segmentedSelectedFillRGBA,
-            segmentedSelectedStrokeRGBA: borderTokens.segmentedSelectedStroke,
-            segmentedSelectedTextRGBA: segmentedSelectedTextRGBA,
-            segmentedInactiveTextRGBA: segmentedInactiveTextRGBA
+        result.increaseContrast = nextContrast
+        result.cardBorderRGBA = borderTokens.cardBorder
+        result.rowDividerRGBA = borderTokens.rowDivider
+        result.sidebarSelectionStrokeRGBA = borderTokens.selectionStroke
+        result.sidebarHoverFillRGBA = borderTokens.sidebarHover
+        result.controlFillRGBA = borderTokens.controlFill
+        result.controlHoverFillRGBA = borderTokens.controlHoverFill
+        result.inputBorderRGBA = borderTokens.inputBorder
+        result.tertiaryTextRGBA = Self.ensureContrast(
+            tertiaryBase,
+            against: allSurfaces,
+            minimum: nextContrast ? 4.5 : 3.0,
+            p3: displayP3
         )
+        result.segmentedSelectedStrokeRGBA = borderTokens.segmentedSelectedStroke
+        return result
     }
 
     private struct SurfaceBorderTokens {

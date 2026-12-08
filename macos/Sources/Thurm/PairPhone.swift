@@ -1169,6 +1169,8 @@ enum PhonePairing {
         remotes > 6 ? "L" : "M"
     }
 
+    private static let qrCIContext = CIContext(options: nil)
+
     static func qrCGImage(_ text: String, remotes: Int = 0) -> CGImage? {
         guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
         filter.setValue(Data(text.utf8), forKey: "inputMessage")
@@ -1176,12 +1178,38 @@ enum PhonePairing {
         guard let image = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)) else {
             return nil
         }
-        return CIContext().createCGImage(image, from: image.extent)
+        return qrCIContext.createCGImage(image, from: image.extent)
     }
 
     static func qrImage(_ text: String, remotes: Int = 0) -> NSImage? {
         guard let cgImage = qrCGImage(text, remotes: remotes) else { return nil }
         return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+    }
+
+    /// Sheet-level pairing readiness: waits for initial local host-key discovery so cached Tailscale
+    /// routes never export a partial pairing link with an empty `host_keys` array.
+    static func sheetCanPair(
+        loadingLocalData: Bool,
+        host: String,
+        port: Int,
+        hostKeys: [String],
+        tailnet: String?,
+        plain: [String]
+    ) -> Bool {
+        !loadingLocalData && canPair(host: host, port: port, hostKeys: hostKeys, tailnet: tailnet, plain: plain)
+    }
+
+    /// Classifies local SSH devices and sync-only writers only after local device discovery finishes,
+    /// preventing a sync-only revoke action from appearing for a phone that also has an SSH key.
+    static func visibleLocalPairedDevices(
+        loadingLocalData: Bool,
+        devices: [Device],
+        trustedSyncWriters: [TrustedSyncWriter]
+    ) -> (sshDevices: [Device], syncOnlyWriters: [TrustedSyncWriter]) {
+        guard !loadingLocalData else { return ([], []) }
+        let sshNames = Set(devices.map(\.name))
+        let syncOnly = trustedSyncWriters.filter { !sshNames.contains($0.name) }
+        return (devices, syncOnly)
     }
 }
 
@@ -1194,12 +1222,30 @@ struct PairPhoneQRKey: Equatable, Sendable {
 
 /// Holds the most recently generated QR image keyed by `PairPhoneQRKey`.
 struct PairPhoneQRCache {
+    enum DisplayState {
+        case pending
+        case ready(NSImage)
+        case failed
+    }
+
+    enum RefreshOutcome {
+        case unchanged
+        case cleared
+        case generated(PairPhoneQRKey, NSImage?)
+    }
+
     private(set) var key: PairPhoneQRKey?
     private(set) var image: NSImage?
     private(set) var generationCount = 0
 
     func needsRegeneration(for nextKey: PairPhoneQRKey) -> Bool {
-        key != nextKey || image == nil
+        key != nextKey
+    }
+
+    func displayState(for currentKey: PairPhoneQRKey) -> DisplayState {
+        guard key == currentKey else { return .pending }
+        if let image { return .ready(image) }
+        return .failed
     }
 
     mutating func store(_ nextImage: NSImage?, for nextKey: PairPhoneQRKey) {
@@ -1213,25 +1259,37 @@ struct PairPhoneQRCache {
         image = nil
     }
 
-    @discardableResult
-    mutating func resolve(
-        for nextKey: PairPhoneQRKey?,
-        generate: (PairPhoneQRKey) -> NSImage?
-    ) -> NSImage? {
-        guard let nextKey else {
+    @MainActor
+    static func refreshStep(
+        current: PairPhoneQRCache,
+        key: PairPhoneQRKey?,
+        render: @escaping @Sendable (PairPhoneQRKey) -> CGImage?
+    ) async -> RefreshOutcome {
+        guard let key else {
+            return current.key == nil && current.image == nil ? .unchanged : .cleared
+        }
+        guard current.needsRegeneration(for: key) else { return .unchanged }
+        let cgImage = await PairPhoneSheet.runOffMain {
+            render(key)
+        }
+        guard !Task.isCancelled else { return .unchanged }
+        let image = cgImage.map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
+        return .generated(key, image)
+    }
+
+    mutating func apply(_ outcome: RefreshOutcome) {
+        switch outcome {
+        case .unchanged:
+            break
+        case .cleared:
             clear()
-            return nil
+        case .generated(let key, let image):
+            store(image, for: key)
         }
-        if !needsRegeneration(for: nextKey) {
-            return image
-        }
-        let generated = generate(nextKey)
-        store(generated, for: nextKey)
-        return generated
     }
 }
 
-/// Injectable off-main loader for `PairPhoneSheet` initial disk/host lookups.
+/// Injectable off-main loader for `PairPhoneSheet` initial disk/host lookups and QR rasterization.
 struct PairPhoneLoader: Sendable {
     struct LocalData: Sendable {
         let devices: [PhonePairing.Device]
@@ -1241,6 +1299,19 @@ struct PairPhoneLoader: Sendable {
 
     let loadLocalData: @Sendable () -> LocalData
     let loadDefaultHostName: @Sendable () -> String
+    let renderQR: @Sendable (PairPhoneQRKey) -> CGImage?
+
+    init(
+        loadLocalData: @escaping @Sendable () -> LocalData,
+        loadDefaultHostName: @escaping @Sendable () -> String,
+        renderQR: @escaping @Sendable (PairPhoneQRKey) -> CGImage? = { key in
+            PhonePairing.qrCGImage(key.payload, remotes: key.remoteCount)
+        }
+    ) {
+        self.loadLocalData = loadLocalData
+        self.loadDefaultHostName = loadDefaultHostName
+        self.renderQR = renderQR
+    }
 
     static let live = PairPhoneLoader(
         loadLocalData: {
@@ -1287,7 +1358,7 @@ struct PairPhoneSheet: View {
     @State private var trustingWriter = false
     @State private var trustedSyncWriters: [PhonePairing.TrustedSyncWriter] = []
     @State private var hostKeys: [String] = []
-    @State private var loadingHostKeys = true
+    @State private var loadingLocalData = true
     @State private var localDisplayName: String?
     @State private var qrCache = PairPhoneQRCache()
     private let user = NSUserName()
@@ -1325,9 +1396,14 @@ struct PairPhoneSheet: View {
     }
 
     private var canPair: Bool {
-        PhonePairing.canPair(host: host, port: port, hostKeys: hostKeys,
-                             tailnet: tailscale.status?.pairingURL,
-                             plain: tailscale.status?.pairingPlain ?? [])
+        PhonePairing.sheetCanPair(
+            loadingLocalData: loadingLocalData,
+            host: host,
+            port: port,
+            hostKeys: hostKeys,
+            tailnet: tailscale.status?.pairingURL,
+            plain: tailscale.status?.pairingPlain ?? []
+        )
     }
 
     /// Whether the pairing code includes at least one SSH target (this Mac or a checked remote),
@@ -1338,6 +1414,7 @@ struct PairPhoneSheet: View {
     }
 
     var body: some View {
+        let currentQRKey = qrPayloadKey
         VStack(alignment: .leading, spacing: 14) {
             Text("Pair iPhone or iPad").font(.title2.bold())
             if let url = tailscale.status?.pairingURL {
@@ -1360,7 +1437,7 @@ struct PairPhoneSheet: View {
                       systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange)
             }
-            if (loadingHost || loadingHostKeys) && !canPair {
+            if (loadingHost || loadingLocalData) && !canPair {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
                     Text("Finding this Mac's address…").font(.caption).foregroundStyle(.secondary)
@@ -1380,7 +1457,7 @@ struct PairPhoneSheet: View {
                     }
                 }
             }
-            if !loadingHostKeys && hostKeys.isEmpty {
+            if !loadingLocalData && hostKeys.isEmpty {
                 if tailscale.status?.hasTailnetRoute != true {
                     Label("This Mac's ssh host keys could not be read (/etc/ssh).", systemImage: "xmark.octagon")
                         .foregroundStyle(.red)
@@ -1391,17 +1468,31 @@ struct PairPhoneSheet: View {
                 }
             }
             HStack(alignment: .top, spacing: 20) {
-                if canPair {
-                    if let key = qrPayloadKey, qrCache.key == key, let image = qrCache.image {
+                if let currentQRKey {
+                    switch qrCache.displayState(for: currentQRKey) {
+                    case .ready(let image):
                         Image(nsImage: image)
                             .interpolation(.none)
                             .resizable()
                             .frame(width: 220, height: 220)
                             .accessibilityLabel("Pairing code")
-                    } else {
+                    case .pending:
                         ProgressView()
                             .frame(width: 220, height: 220)
                             .accessibilityLabel("Generating pairing code")
+                    case .failed:
+                        VStack(spacing: 8) {
+                            Image(systemName: "qrcode")
+                                .font(.title2)
+                                .foregroundStyle(.secondary)
+                            Text("Pairing code could not be rendered as a QR image. Deselect some remote hosts or use Copy Pairing Link.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .multilineTextAlignment(.center)
+                        }
+                        .padding(12)
+                        .frame(width: 220, height: 220)
+                        .accessibilityElement(children: .combine)
                     }
                 }
                 VStack(alignment: .leading, spacing: 8) {
@@ -1416,10 +1507,10 @@ struct PairPhoneSheet: View {
                     Text("Use an address the phone can reach (a Tailscale name works anywhere).")
                         .font(.caption).foregroundStyle(.secondary)
                     Button("Copy Pairing Link") {
-                        PasteboardCache.shared.writeString(link)
+                        PasteboardCache.shared.writeString(currentQRKey?.payload ?? link)
                     }
                     // Without the host keys the phone can never trust this Mac over ssh.
-                    .disabled(!canPair)
+                    .disabled(currentQRKey == nil)
                 }
             }
             remoteHostRows
@@ -1481,7 +1572,7 @@ struct PairPhoneSheet: View {
             }
             hostKeys = loaded.hostKeys
             localDisplayName = loaded.localizedName
-            loadingHostKeys = false
+            loadingLocalData = false
         }
         .task {
             let loader = self.loader
@@ -1492,18 +1583,13 @@ struct PairPhoneSheet: View {
             if host.isEmpty { host = name }
             loadingHost = false
         }
-        .task(id: qrPayloadKey) {
-            guard let key = qrPayloadKey else {
-                qrCache.clear()
-                return
-            }
-            guard qrCache.needsRegeneration(for: key) else { return }
-            let cgImage = await Self.runOffMain {
-                PhonePairing.qrCGImage(key.payload, remotes: key.remoteCount)
-            }
-            guard !Task.isCancelled else { return }
-            let image = cgImage.map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
-            qrCache.store(image, for: key)
+        .task(id: currentQRKey) {
+            let outcome = await PairPhoneQRCache.refreshStep(
+                current: qrCache,
+                key: currentQRKey,
+                render: loader.renderQR
+            )
+            qrCache.apply(outcome)
         }
         .onAppear {
             checkRemoteLogin()
@@ -1531,7 +1617,7 @@ struct PairPhoneSheet: View {
         }
     }
 
-    private static func runOffMain<T: Sendable>(
+    static func runOffMain<T: Sendable>(
         priority: TaskPriority = .userInitiated,
         operation: @escaping @Sendable () -> T
     ) async -> T {
@@ -1688,14 +1774,17 @@ struct PairPhoneSheet: View {
         let onRemotes = remoteHosts.flatMap { h in
             (remoteDevices[h.name] ?? []).map { RemoteDevice(host: h.name, name: $0) }
         }
-        let sshNames = Set(devices.map(\.name))
-        let syncOnlyWriters = trustedSyncWriters.filter { !sshNames.contains($0.name) }
-        if !devices.isEmpty || !onRemotes.isEmpty || !syncOnlyWriters.isEmpty {
+        let local = PhonePairing.visibleLocalPairedDevices(
+            loadingLocalData: loadingLocalData,
+            devices: devices,
+            trustedSyncWriters: trustedSyncWriters
+        )
+        if !local.sshDevices.isEmpty || !onRemotes.isEmpty || !local.syncOnlyWriters.isEmpty {
             Text("Paired devices").font(.headline)
-            ForEach(devices) { d in
+            ForEach(local.sshDevices) { d in
                 deviceRow(d.name, on: "this Mac") { revoke(d) }
             }
-            ForEach(syncOnlyWriters) { w in
+            ForEach(local.syncOnlyWriters) { w in
                 deviceRow(w.name, on: "this Mac (sync)") { revokeSyncWriter(w) }
             }
             ForEach(onRemotes, id: \.self) { d in

@@ -52,6 +52,25 @@ enum NewTaskSheet {
         let tone: BootstrapShieldTone
     }
 
+    struct StableCommandEntry: Identifiable, Equatable, Sendable {
+        struct ID: Hashable, Sendable {
+            let command: String
+            let occurrence: Int
+        }
+
+        let id: ID
+        let command: String
+    }
+
+    static func stableCommandEntries(from commands: [String]) -> [StableCommandEntry] {
+        var counts: [String: Int] = [:]
+        return commands.map { command in
+            let seen = counts[command, default: 0]
+            counts[command] = seen + 1
+            return StableCommandEntry(id: StableCommandEntry.ID(command: command, occurrence: seen), command: command)
+        }
+    }
+
     static func bootstrapShieldState(
         requiresTrustDecision: Bool,
         projectCheckError: String?
@@ -685,8 +704,8 @@ struct NewTaskSheetView: View {
                         Text("setup:")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(theme.secondaryText)
-                        ForEach(model.bootstrapInfo.setup.indices.map { (id: "\($0):\(model.bootstrapInfo.setup[$0])", cmd: model.bootstrapInfo.setup[$0]) }, id: \.id) { entry in
-                            Text("  $ \(entry.cmd)")
+                        ForEach(NewTaskSheet.stableCommandEntries(from: model.bootstrapInfo.setup)) { entry in
+                            Text("  $ \(entry.command)")
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(theme.primaryText)
                                 .textSelection(.enabled)
@@ -699,8 +718,8 @@ struct NewTaskSheetView: View {
                         Text("teardown:")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(theme.secondaryText)
-                        ForEach(model.bootstrapInfo.teardown.indices.map { (id: "\($0):\(model.bootstrapInfo.teardown[$0])", cmd: model.bootstrapInfo.teardown[$0]) }, id: \.id) { entry in
-                            Text("  $ \(entry.cmd)")
+                        ForEach(NewTaskSheet.stableCommandEntries(from: model.bootstrapInfo.teardown)) { entry in
+                            Text("  $ \(entry.command)")
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(theme.primaryText)
                                 .textSelection(.enabled)

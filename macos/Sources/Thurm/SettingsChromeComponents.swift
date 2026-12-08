@@ -569,43 +569,45 @@ struct ThemePickerButton: View {
     }
 }
 
+extension ThemeChoice: Equatable {
+    static func == (lhs: ThemeChoice, rhs: ThemeChoice) -> Bool {
+        lhs.name == rhs.name && lhs.dark == rhs.dark && lhs.own == rhs.own
+    }
+}
+
 /// Cached filtered result for `ThemePickerPopover` so pointer hover never re-runs filtering.
 struct ThemePickerFilterCache {
-    struct ChoiceStamp: Equatable {
-        let name: String
-        let dark: Bool
-        let own: Bool
-    }
-
     struct Key: Equatable {
         let currentName: String
         let query: String
-        let choices: [ChoiceStamp]
+        let choices: [ThemeChoice]
 
         init(choices: [ThemeChoice], current: String, query: String) {
             self.currentName = current
             self.query = query
-            self.choices = choices.map { ChoiceStamp(name: $0.name, dark: $0.dark, own: $0.own) }
+            self.choices = choices
         }
     }
 
-    private(set) var key: Key
-    private(set) var filtered: [ThemeChoice]
-    private(set) var evaluationCount: Int
+    private(set) var key: Key?
+    private(set) var filtered: [ThemeChoice] = []
+    private(set) var evaluationCount = 0
+
+    init() {}
 
     init(choices: [ThemeChoice], current: String, query: String) {
-        let initialKey = Key(choices: choices, current: current, query: query)
-        self.key = initialKey
-        self.filtered = ThemeCatalog.filterChoices(choices, current: current, query: query)
-        self.evaluationCount = 1
+        updateIfNeeded(Key(choices: choices, current: current, query: query))
+    }
+
+    mutating func updateIfNeeded(_ nextKey: Key) {
+        guard nextKey != key else { return }
+        key = nextKey
+        filtered = ThemeCatalog.filterChoices(nextKey.choices, current: nextKey.currentName, query: nextKey.query)
+        evaluationCount += 1
     }
 
     mutating func updateIfNeeded(choices: [ThemeChoice], current: String, query: String) {
-        let nextKey = Key(choices: choices, current: current, query: query)
-        guard nextKey != key else { return }
-        key = nextKey
-        filtered = ThemeCatalog.filterChoices(choices, current: current, query: query)
-        evaluationCount += 1
+        updateIfNeeded(Key(choices: choices, current: current, query: query))
     }
 }
 
@@ -680,26 +682,7 @@ private struct ThemePickerPopover: View {
     @Environment(\.settingsTheme) private var theme
     @ObservedObject private var catalog = ThemeCatalog.shared
     @FocusState private var searchFocused: Bool
-    @State private var filterCache: ThemePickerFilterCache
-
-    init(
-        currentName: String,
-        choices: [ThemeChoice],
-        searchText: Binding<String>,
-        onSelect: @escaping (String) -> Void,
-        onChooseFile: (() -> Void)?
-    ) {
-        self.currentName = currentName
-        self.choices = choices
-        self._searchText = searchText
-        self.onSelect = onSelect
-        self.onChooseFile = onChooseFile
-        self._filterCache = State(initialValue: ThemePickerFilterCache(
-            choices: choices,
-            current: currentName,
-            query: searchText.wrappedValue
-        ))
-    }
+    @State private var filterCache = ThemePickerFilterCache()
 
     private var filterKey: ThemePickerFilterCache.Key {
         ThemePickerFilterCache.Key(choices: choices, current: currentName, query: searchText)
@@ -799,11 +782,10 @@ private struct ThemePickerPopover: View {
         .background(theme.cardBackground)
         .onAppear {
             catalog.loadCatalogLazily(for: choices)
-            filterCache.updateIfNeeded(choices: choices, current: currentName, query: searchText)
             searchFocused = true
         }
-        .onChange(of: filterKey) { _, _ in
-            filterCache.updateIfNeeded(choices: choices, current: currentName, query: searchText)
+        .onChange(of: filterKey, initial: true) { _, nextKey in
+            filterCache.updateIfNeeded(nextKey)
         }
     }
 }

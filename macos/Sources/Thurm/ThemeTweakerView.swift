@@ -511,7 +511,7 @@ private struct ThemePreviewSample: View {
 
 /// Observes `SettingsThemeBox` so `ThemeTweakerView` updates live when the active theme changes.
 @MainActor
-private struct ThemeTweakerRootView: View {
+struct ThemeTweakerRootView: View {
     @ObservedObject var themeBox: SettingsThemeBox
     let model: ThemeTweakerModel
     let availableThemes: [ThemeChoice]
@@ -520,10 +520,22 @@ private struct ThemeTweakerRootView: View {
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.legibilityWeight) private var legibilityWeight
 
+    static func resolvedTheme(
+        base: SettingsTheme,
+        colorSchemeContrast: ColorSchemeContrast,
+        legibilityWeight: LegibilityWeight?
+    ) -> SettingsTheme {
+        base.adapted(
+            increaseContrast: colorSchemeContrast == .increased,
+            boldText: legibilityWeight == .bold
+        )
+    }
+
     var body: some View {
-        let resolvedTheme = themeBox.theme.adapted(
-            increaseContrast: themeBox.theme.increaseContrast || colorSchemeContrast == .increased,
-            boldText: themeBox.theme.boldText || legibilityWeight == .bold
+        let resolvedTheme = Self.resolvedTheme(
+            base: themeBox.theme,
+            colorSchemeContrast: colorSchemeContrast,
+            legibilityWeight: legibilityWeight
         )
         ThemeTweakerView(
             model: model,
@@ -585,6 +597,14 @@ final class ThemeTweakerWindowController: NSObject, NSWindowDelegate {
                 self?.close()
             }
         )
+        // Relinquish the previous hidden window's autosave registration before creating a new
+        // window so AppKit allows the replacement window to own the same frame autosave name.
+        if let previous = window {
+            previous.delegate = nil
+            previous.setFrameAutosaveName("")
+            window = nil
+        }
+
         let hosting = NSHostingController(rootView: view)
         hosting.sizingOptions = []
         let win = NSWindow(contentViewController: hosting)
