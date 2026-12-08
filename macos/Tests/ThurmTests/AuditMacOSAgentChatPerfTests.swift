@@ -768,6 +768,72 @@ final class AuditMacOSAgentChatPerfTests: XCTestCase {
         let pastedCG = try XCTUnwrap(AgentMacMediaLightboxView.decodeFullCGImage(from: pastedPNG))
         XCTAssertEqual(pastedCG.width, 8)
         XCTAssertEqual(pastedCG.height, 6)
+
+        // Race guard 1: a slower JPEG copy must NOT overwrite a newer PNG copy that completed while transcoding.
+        let entered1 = OSAllocatedUnfairLock(initialState: false)
+        let releaseTranscoder = DispatchSemaphore(value: 0)
+        let slowJPEGToken = AgentMacMediaLightboxView.beginImageCopy(on: pasteboard)
+        let slowJPEGTask = Task { @MainActor in
+            await AgentMacMediaLightboxView.copyOriginalImageToPasteboard(
+                data: jpegData,
+                mimeType: "image/jpeg",
+                pasteboard: pasteboard,
+                token: slowJPEGToken,
+                transcoder: { data in
+                    entered1.withLock { $0 = true }
+                    _ = releaseTranscoder.wait(timeout: .now() + 5)
+                    return AgentMacMediaLightboxView.transcodeToPNG(data)
+                }
+            )
+        }
+        let deadline1 = Date().addingTimeInterval(2)
+        while !entered1.withLock({ $0 }), Date() < deadline1 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(entered1.withLock { $0 }, "JPEG transcoder should start off the main actor")
+        let newerPNGToken = AgentMacMediaLightboxView.beginImageCopy(on: pasteboard)
+        let newerPNGCopied = await AgentMacMediaLightboxView.copyOriginalImageToPasteboard(
+            data: pngData,
+            mimeType: "image/png",
+            pasteboard: pasteboard,
+            token: newerPNGToken
+        )
+        XCTAssertTrue(newerPNGCopied)
+        releaseTranscoder.signal()
+        let slowJPEGWrote = await slowJPEGTask.value
+        XCTAssertFalse(slowJPEGWrote, "Superseded JPEG copy must skip writing to the pasteboard")
+        XCTAssertEqual(pasteboard.data(forType: .png), pngData, "Newer PNG must remain intact on the pasteboard")
+        XCTAssertNil(pasteboard.data(forType: jpegType))
+
+        // Race guard 2: an external clipboard write while transcoding must also prevent overwriting.
+        let entered2 = OSAllocatedUnfairLock(initialState: false)
+        let release2 = DispatchSemaphore(value: 0)
+        let token2 = AgentMacMediaLightboxView.beginImageCopy(on: pasteboard)
+        let slowJPEGTask2 = Task { @MainActor in
+            await AgentMacMediaLightboxView.copyOriginalImageToPasteboard(
+                data: jpegData,
+                mimeType: "image/jpeg",
+                pasteboard: pasteboard,
+                token: token2,
+                transcoder: { data in
+                    entered2.withLock { $0 = true }
+                    _ = release2.wait(timeout: .now() + 5)
+                    return AgentMacMediaLightboxView.transcodeToPNG(data)
+                }
+            )
+        }
+        let deadline2 = Date().addingTimeInterval(2)
+        while !entered2.withLock({ $0 }), Date() < deadline2 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        XCTAssertTrue(entered2.withLock { $0 })
+        pasteboard.clearContents()
+        pasteboard.setString("copied in another app", forType: .string)
+        release2.signal()
+        let slowJPEGWrote2 = await slowJPEGTask2.value
+        XCTAssertFalse(slowJPEGWrote2, "JPEG copy must not overwrite an external pasteboard change")
+        XCTAssertEqual(pasteboard.string(forType: .string), "copied in another app")
+        XCTAssertNil(pasteboard.data(forType: jpegType))
     }
 
     private func collectAccessibilityLabels(in root: AnyObject) -> Set<String> {

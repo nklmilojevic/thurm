@@ -3358,6 +3358,7 @@ private struct AgentMacMediaCard: View {
             Button("Open Lightbox", action: onTap)
             Button("Quick Look (Space)", action: onQuickLook)
             Button("Copy Image") {
+                let token = AgentMacMediaLightboxView.beginImageCopy()
                 Task {
                     let scope = store.mediaScope(for: pane, media: media)
                     if let loaded = try? await AgentMediaLoader.shared.loadOriginalData(
@@ -3366,7 +3367,8 @@ private struct AgentMacMediaCard: View {
                     ) {
                         _ = await AgentMacMediaLightboxView.copyOriginalImageToPasteboard(
                             data: loaded.data,
-                            mimeType: loaded.mimeType
+                            mimeType: loaded.mimeType,
+                            token: token
                         )
                     }
                 }
@@ -3488,6 +3490,32 @@ struct AgentMacMediaLightboxView: View {
         }
     }
 
+    struct ImageCopyToken: Equatable, Sendable {
+        let id: UInt64
+        let initialChangeCount: Int
+    }
+
+    @MainActor
+    private static let latestCopyTokenByPasteboard = NSMapTable<NSPasteboard, NSNumber>.weakToStrongObjects()
+    @MainActor
+    private static var nextCopyTokenID: UInt64 = 0
+
+    /// Captures a monotonic request token and the pasteboard's current `changeCount` synchronously
+    /// when Copy is invoked so an older async fetch/transcode never overwrites a newer copy.
+    @MainActor
+    static func beginImageCopy(on pasteboard: NSPasteboard = .general) -> ImageCopyToken {
+        nextCopyTokenID &+= 1
+        let id = nextCopyTokenID
+        latestCopyTokenByPasteboard.setObject(NSNumber(value: id), forKey: pasteboard)
+        return ImageCopyToken(id: id, initialChangeCount: pasteboard.changeCount)
+    }
+
+    @MainActor
+    static func isImageCopyCurrent(_ token: ImageCopyToken, on pasteboard: NSPasteboard = .general) -> Bool {
+        latestCopyTokenByPasteboard.object(forKey: pasteboard)?.uint64Value == token.id
+            && pasteboard.changeCount == token.initialChangeCount
+    }
+
     nonisolated static func transcodeToPNG(_ data: Data) -> Data? {
         guard let cg = decodeFullCGImage(from: data, maxDimension: 16384) else {
             return nil
@@ -3503,16 +3531,22 @@ struct AgentMacMediaLightboxView: View {
 
     /// Copies the validated original encoded image bytes without downsampling through the preview
     /// bitmap. For non-PNG formats, prepares a PNG representation off the main thread before writing
-    /// both types together so neither Copy nor Paste blocks the main thread.
+    /// both types together so neither Copy nor Paste blocks the main thread. Skips writing if a newer
+    /// image copy superseded `token` or any external write advanced `pasteboard.changeCount`.
     @discardableResult
     @MainActor
     static func copyOriginalImageToPasteboard(
         data: Data,
         mimeType: String,
         pasteboard: NSPasteboard = .general,
+        token: ImageCopyToken? = nil,
         transcoder: @escaping @Sendable (Data) -> Data? = { transcodeToPNG($0) }
     ) async -> Bool {
         guard !data.isEmpty, let pbType = pasteboardType(forMimeType: mimeType) else {
+            return false
+        }
+        let effectiveToken = token ?? beginImageCopy(on: pasteboard)
+        guard isImageCopyCurrent(effectiveToken, on: pasteboard) else {
             return false
         }
         let preparedPNG: Data?
@@ -3522,6 +3556,9 @@ struct AgentMacMediaLightboxView: View {
             preparedPNG = await Task.detached(priority: .userInitiated) {
                 transcoder(data)
             }.value
+        }
+        guard isImageCopyCurrent(effectiveToken, on: pasteboard) else {
+            return false
         }
         pasteboard.clearContents()
         let item = NSPasteboardItem()
@@ -3702,8 +3739,9 @@ struct AgentMacMediaLightboxView: View {
         guard let loadedData else { return }
         let data = loadedData.data
         let mimeType = loadedData.mimeType
+        let token = Self.beginImageCopy()
         Task {
-            _ = await Self.copyOriginalImageToPasteboard(data: data, mimeType: mimeType)
+            _ = await Self.copyOriginalImageToPasteboard(data: data, mimeType: mimeType, token: token)
         }
     }
 
