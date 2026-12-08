@@ -147,6 +147,7 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
     private var filtered: [Item] = []
     private var currentPlaceholder = "Type a command…"
     private var currentFooterHint: String?
+    private var emptyStatusMessage: String?
     private weak var targetWindow: NSWindow?
     /// Test hook for observing VoiceOver announcements posted by the palette.
     var announcementHandlerForTesting: ((String) -> Void)?
@@ -166,6 +167,7 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
         liveTimer = nil
         allItems = items
         filtered = items
+        emptyStatusMessage = nil
         targetWindow = window
         self.onCancel = onCancel
         self.onQuery = onQuery
@@ -209,21 +211,23 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
         liveTimer = nil
         onQuery = nil
         onSubmitText = nil
+        emptyStatusMessage = nil
         panel?.orderOut(nil)
     }
 
     /// Replace asynchronous search results without changing the field or keyboard focus.
-    func updateSearch(items: [Item], hint: String) {
+    func updateSearch(items: [Item], hint: String, emptyStatus: String? = nil) {
         guard isVisible, onQuery != nil else { return }
         allItems = items
         filtered = items
         currentFooterHint = hint
+        let trimmedStatus = emptyStatus?.trimmingCharacters(in: .whitespacesAndNewlines)
+        emptyStatusMessage = (trimmedStatus?.isEmpty == false) ? trimmedStatus : nil
         footer?.stringValue = hint
         table?.reloadData()
         selectRow(0, announce: false)
         if items.isEmpty {
-            let trimmed = hint.trimmingCharacters(in: .whitespacesAndNewlines)
-            announce(trimmed.isEmpty ? "No matches" : trimmed)
+            announce(emptyStatusMessage ?? "No matches")
         } else {
             announceFilterResult()
         }
@@ -435,10 +439,8 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
         guard let table = table else { return }
         guard !filtered.isEmpty else {
             if shouldAnnounce {
-                if onQuery != nil,
-                   let hint = footer?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !hint.isEmpty {
-                    announce(hint)
+                if onQuery != nil {
+                    announce(emptyStatusMessage ?? "No matches")
                 } else {
                     announce("No matching commands")
                 }

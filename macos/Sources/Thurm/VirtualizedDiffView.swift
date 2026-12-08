@@ -124,6 +124,7 @@ struct MacVirtualizedDiffView: NSViewRepresentable {
     let filePath: String?
     let chrome: ChromePalette
     let chromeColors: ChromeColors
+    var increaseContrast: Bool? = nil
     var fontSize: CGFloat = 16
     var fontSpec: DiffFontSpec? = nil
     var showLineNumbers: Bool = true
@@ -162,6 +163,7 @@ struct MacVirtualizedDiffView: NSViewRepresentable {
             filePath: filePath,
             chrome: chrome,
             chromeColors: chromeColors,
+            increaseContrast: increaseContrast,
             fontSize: fontSize,
             fontSpec: fontSpec,
             showLineNumbers: showLineNumbers,
@@ -210,6 +212,7 @@ struct MacVirtualizedDiffView: NSViewRepresentable {
             filePath: filePath,
             chrome: chrome,
             chromeColors: chromeColors,
+            increaseContrast: increaseContrast,
             fontSize: fontSize,
             fontSpec: fontSpec,
             showLineNumbers: showLineNumbers,
@@ -487,10 +490,11 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
         var danger: NSColor
         var info: NSColor
         var isDark: Bool
+        var increaseContrast: Bool
         var chromeColors: ChromeColors
         var syntaxPalette: SyntaxHighlighter.NSColorPalette
 
-        init(chrome: ChromePalette, chromeColors: ChromeColors) {
+        init(chrome: ChromePalette, chromeColors: ChromeColors, increaseContrast: Bool) {
             self.canvas = chrome.canvas
             self.contentPrimary = chrome.contentPrimary
             self.contentTertiary = chrome.contentTertiary
@@ -499,10 +503,12 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
             self.danger = chrome.danger
             self.info = chrome.info
             self.isDark = chrome.isDark
+            self.increaseContrast = increaseContrast
             self.chromeColors = chromeColors
             self.syntaxPalette = SyntaxHighlighter.NSColorPalette(
                 chrome: chromeColors,
-                background: chromeColors.canvas
+                background: chromeColors.canvas,
+                increasedContrast: increaseContrast
             )
         }
     }
@@ -524,6 +530,7 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
     private var onTapLine: ((Int, Bool) -> Void)?
 
     private var theme: ThemeStyle?
+    var syntaxPaletteForTesting: SyntaxHighlighter.NSColorPalette? { theme?.syntaxPalette }
     private(set) var codeFont: NSFont = FontShaper.terminalFont(config: SessionManager.shared.config, size: 14)
     private var gutterFont: NSFont = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .regular)
     private var pillFont: NSFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
@@ -586,6 +593,7 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
         filePath: String?,
         chrome: ChromePalette,
         chromeColors: ChromeColors,
+        increaseContrast: Bool? = nil,
         fontSize: CGFloat = 16,
         fontSpec: DiffFontSpec? = nil,
         showLineNumbers: Bool = true,
@@ -595,6 +603,7 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
         onTapLine: ((Int, Bool) -> Void)? = nil
     ) {
         configureCallCountForTesting += 1
+        let resolvedIncreaseContrast = increaseContrast ?? DisplayAccessibilityPreferences.current.increaseContrast
         let newLanguage = filePath.map(SyntaxHighlighter.Language.detect(forPath:)) ?? .plain
         var resolvedFontSpec = fontSpec ?? DiffFontSpec.current(config: SessionManager.shared.config, fontSize: fontSize)
         resolvedFontSpec.fontSize = fontSize
@@ -607,7 +616,9 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
         let fontChanged = abs(self.fontSize - fontSize) > 0.01
             || self.fontSpec != resolvedFontSpec
             || self.theme == nil
-        let themeChanged = self.theme?.chromeColors != chromeColors || self.theme?.isDark != chrome.isDark
+        let themeChanged = self.theme?.chromeColors != chromeColors
+            || self.theme?.isDark != chrome.isDark
+            || self.theme?.increaseContrast != resolvedIncreaseContrast
         let gutterVisibilityChanged = self.showLineNumbers != showLineNumbers
         let reviewHunkPresenceChanged = (self.onReviewHunk == nil) != (onReviewHunk == nil)
         let oldSelection = self.selectedLineIndices
@@ -624,7 +635,11 @@ final class DiffContentView: NSView, NSUserInterfaceValidations {
         self.onTapLine = onTapLine
 
         if themeChanged || self.theme == nil {
-            self.theme = ThemeStyle(chrome: chrome, chromeColors: chromeColors)
+            self.theme = ThemeStyle(
+                chrome: chrome,
+                chromeColors: chromeColors,
+                increaseContrast: resolvedIncreaseContrast
+            )
         }
 
         if docChanged || languageChanged {

@@ -83,6 +83,7 @@ struct DisplayAccessibilityPreferences: Equatable, Sendable {
 @MainActor
 final class DisplayAccessibilityObserver {
     static let shared = DisplayAccessibilityObserver()
+    static let didChangeNotification = Notification.Name("ThurmDisplayAccessibilityDidChange")
 
     private nonisolated(unsafe) var workspaceObserver: NSObjectProtocol?
     private(set) var isStarted = false
@@ -114,9 +115,11 @@ final class DisplayAccessibilityObserver {
         _ = DisplayAccessibilityPreferences.refreshCache()
         for controller in SessionManager.shared.liveControllers {
             controller.applyConfig()
+            controller.sidebar?.reload()
         }
         CommandPalette.shared.applyThemeIfOpen()
         SidebarHostsPopover.shared.applyThemeIfOpen()
+        NotificationCenter.default.post(name: Self.didChangeNotification, object: nil)
     }
 }
 

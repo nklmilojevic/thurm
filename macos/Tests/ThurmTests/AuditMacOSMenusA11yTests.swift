@@ -193,6 +193,9 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         let second = track.pills[1]
         XCTAssertEqual((track.accessibilityTabs() as? [TabPill])?.count, 2)
         XCTAssertEqual((track.accessibilitySelectedChildren() as? [TabPill])?.count, 1)
+        // AXContents must not mirror tab selector buttons.
+        let contents = track.accessibilityContents() as? [TabPill] ?? []
+        XCTAssertTrue(contents.isEmpty)
 
         XCTAssertTrue(first.isAccessibilityElement())
         XCTAssertEqual(first.accessibilityRole(), .radioButton)
@@ -218,6 +221,41 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         let selector = try XCTUnwrap(closeAction.selector)
         _ = target.perform(selector)
         XCTAssertEqual(closedSecond, 1)
+
+        // Keyboard selection on a tab pill whose focused surface is a browser restores the browser responder.
+        let browserKey = PaneKey.local(9006)
+        let browserID = "browser-tab-a11y"
+        let browserSpec = BrowserSurfaceSpec(id: browserID, url: "http://localhost:5173/")
+        let browserTab = TerminalWindowController(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(browserKey), second: .browser(browserSpec)),
+            focused: browserKey,
+            zoomed: nil,
+            title: "Browser",
+            contentSize: NSSize(width: 480, height: 320)
+        )
+        defer { browserTab.window?.close() }
+        let browserWin = try XCTUnwrap(browserTab.window)
+        browserTab.content.focusSurface(.browser(browserID))
+        let browserResponder = try XCTUnwrap(browserTab.content.activeResponder(for: .browser(browserID)))
+        XCTAssertNil(browserTab.content.focusedView)
+        let browserStrip = TabStrip()
+        browserStrip.frame = NSRect(x: 0, y: 0, width: 480, height: TabStrip.height)
+        browserWin.contentView?.addSubview(browserStrip)
+        let browserTrack = browserStrip.tabTrackForTesting
+        browserTrack.tabs = [
+            TabTrack.Tab(window: browserWin, title: "Browser", icon: PaneIcon(nil), behind: [], status: .none,
+                         selected: true, muted: false, unread: false),
+        ]
+        browserStrip.layoutSubtreeIfNeeded()
+        let browserPill = try XCTUnwrap(browserTrack.pills.first)
+        browserWin.makeFirstResponder(browserPill)
+        let spaceEvent = try XCTUnwrap(NSEvent.keyEvent(
+            with: .keyDown, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+            context: nil, characters: " ", charactersIgnoringModifiers: " ", isARepeat: false, keyCode: 49
+        ))
+        browserPill.keyDown(with: spaceEvent)
+        let activeView = try XCTUnwrap(browserWin.firstResponder as? NSView)
+        XCTAssertTrue(activeView.isDescendant(of: browserResponder))
     }
 
     // MARK: - 3. Cmd+W Routing on Terminal & Non-Terminal Windows
@@ -363,6 +401,35 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         let standardReadable = colors.readableColor(midGray, on: colors.canvas, minimumContrast: 3.2, increasedContrast: false)
         let highContrastReadable = colors.readableColor(midGray, on: colors.canvas, minimumContrast: 3.2, increasedContrast: true)
         XCTAssertNotEqual(standardReadable, highContrastReadable)
+
+        // AppKit SyntaxHighlighter.NSColorPalette and VirtualizedDiffView apply the same contrast target
+        // and invalidate cached rendering when Increase Contrast toggles without changing the theme.
+        let standardAppKit = SyntaxHighlighter.NSColorPalette(chrome: colors, background: colors.canvas, increasedContrast: false)
+        let highAppKit = SyntaxHighlighter.NSColorPalette(chrome: colors, background: colors.canvas, increasedContrast: true)
+        XCTAssertNotEqual(standardAppKit.keyword, highAppKit.keyword)
+
+        let diffView = DiffContentView(frame: NSRect(x: 0, y: 0, width: 420, height: 180))
+        let patch = "@@ -1,1 +1,1 @@\n-let oldVal = 1\n+let newVal = 2\n"
+        let parsed = ParsedDiffDocument.parse(patch)
+        diffView.configure(
+            document: parsed,
+            filePath: "sample.swift",
+            chrome: normal,
+            chromeColors: colors,
+            increaseContrast: false
+        )
+        let normalDiffKeyword = try XCTUnwrap(diffView.syntaxPaletteForTesting?.keyword)
+        diffView.resetInvalidatedRectForTesting()
+        diffView.configure(
+            document: parsed,
+            filePath: "sample.swift",
+            chrome: high,
+            chromeColors: colors,
+            increaseContrast: true
+        )
+        let highDiffKeyword = try XCTUnwrap(diffView.syntaxPaletteForTesting?.keyword)
+        XCTAssertNotEqual(normalDiffKeyword, highDiffKeyword)
+        XCTAssertFalse(diffView.lastInvalidatedRectForTesting.isEmpty)
     }
 
     func testDisplayAccessibilityObserverRefreshesTerminalFindBarPaletteAndPopover() throws {
@@ -416,15 +483,20 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         let hostsController = try XCTUnwrap(SidebarHostsPopover.shared.activeListControllerForTesting)
         let initialPopoverFontName = hostsController.firstRowTitleFontForTesting?.fontName
 
+        let sidebar = try XCTUnwrap(controller.sidebar)
+        sidebar.reload()
+        let initialSidebarReloads = sidebar.reloadCount
+
         // Flip Reduce Transparency, Increase Contrast, and Bold Text and trigger the observer.
         DisplayAccessibilityPreferences.overrideForTesting = DisplayAccessibilityPreferences(
             reduceTransparency: true, increaseContrast: true, boldText: true
         )
         DisplayAccessibilityObserver.shared.handleDisplayOptionsChanged()
 
-        // Terminal window + FindBar refreshed.
+        // Terminal window, sidebar rows, and FindBar refreshed.
         XCTAssertTrue(win.isOpaque)
         XCTAssertFalse(controller.hasBlurViewForTesting)
+        XCTAssertGreaterThan(sidebar.reloadCount, initialSidebarReloads)
         XCTAssertGreaterThan(findBar.layer?.borderWidth ?? 0, initialFindBorderWidth)
         XCTAssertEqual(findBar.layer?.backgroundColor?.alpha ?? 0, 1.0, accuracy: 0.001)
 
@@ -469,6 +541,17 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         XCTAssertEqual(controller.focusedIndex, 2)
         XCTAssertTrue(controller.focusedRowIsHighlightedForTesting)
         XCTAssertTrue((scroll.accessibilityFocusedUIElement as? NSView) === controller.focusedRowViewForTesting)
+
+        // Pointer hover over another row must remain visual-only and must not redirect Return.
+        let dummyHover = try XCTUnwrap(NSEvent.enterExitEvent(
+            with: .mouseEntered, location: .zero, modifierFlags: [], timestamp: 0, windowNumber: 0,
+            context: nil, eventNumber: 0, trackingNumber: 0, userData: nil
+        ))
+        if let stack = scroll.documentView?.subviews.first as? NSStackView,
+           let firstRow = stack.arrangedSubviews.first {
+            firstRow.mouseEntered(with: dummyHover)
+        }
+        XCTAssertEqual(controller.focusedIndex, 2)
 
         XCTAssertTrue(controller.handleKeyEvent(try key(36, chars: "\r"))) // Return
         XCTAssertEqual(chosen, [.init(byHost: true, host: "devbox")])
@@ -534,13 +617,21 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         XCTAssertFalse(palette.isVisible)
         XCTAssertEqual(cancelled, 1)
 
-        // Asynchronous query mode announces status hints (e.g. "Searching…") instead of "No matching commands".
+        // Asynchronous query mode distinguishes explicit empty-result statuses from instructional footers.
         announcements.removeAll()
         palette.show(items: [], over: nil, placeholder: "Insert path…", footer: "Type to search", onQuery: { _ in })
-        palette.updateSearch(items: [], hint: "Searching…")
+        palette.updateSearch(items: [], hint: "Searching…", emptyStatus: "Searching…")
         XCTAssertEqual(announcements.last, "Searching…")
         palette.updateSearch(items: [CommandPalette.Item(title: "README.md", detail: "docs") {}], hint: "1 file")
         XCTAssertEqual(announcements.last, "1 match, README.md")
+
+        // Unmatched forward-port query with instructional footer announces "No matches", not the footer.
+        announcements.removeAll()
+        palette.updateSearch(items: [], hint: "↩ forward and open")
+        XCTAssertEqual(announcements.last, "No matches")
+        let activeEditor = try XCTUnwrap(panel.firstResponder as? NSTextView)
+        XCTAssertTrue(palette.control(field, textView: activeEditor, doCommandBy: #selector(NSResponder.moveDown(_:))))
+        XCTAssertEqual(announcements.last, "No matches")
     }
 
     func testFindBarAccessibilityLabelsOutcomeAnnouncementsAndDismissal() throws {
@@ -586,7 +677,12 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         let eqItem = NSMenuItem(title: "Equalize Splits", action: #selector(TerminalWindowController.equalizeSplits(_:)), keyEquivalent: "")
         let focusLeft = NSMenuItem(title: "Select Split Left", action: #selector(TerminalWindowController.focusLeft(_:)), keyEquivalent: "")
         let focusRight = NSMenuItem(title: "Select Split Right", action: #selector(TerminalWindowController.focusRight(_:)), keyEquivalent: "")
+        let resizeLeft = NSMenuItem(title: "Move Divider Left", action: #selector(TerminalWindowController.resizeLeft(_:)), keyEquivalent: "")
         let resizeRight = NSMenuItem(title: "Move Divider Right", action: #selector(TerminalWindowController.resizeRight(_:)), keyEquivalent: "")
+        let resizeUp = NSMenuItem(title: "Move Divider Up", action: #selector(TerminalWindowController.resizeUp(_:)), keyEquivalent: "")
+        let resizeDown = NSMenuItem(title: "Move Divider Down", action: #selector(TerminalWindowController.resizeDown(_:)), keyEquivalent: "")
+        let moveLeft = NSMenuItem(title: "Move Pane Left", action: #selector(TerminalWindowController.movePaneLeft(_:)), keyEquivalent: "")
+        let moveRight = NSMenuItem(title: "Move Pane Right", action: #selector(TerminalWindowController.movePaneRight(_:)), keyEquivalent: "")
         let moveUp = NSMenuItem(title: "Move Pane Up", action: #selector(TerminalWindowController.movePaneUp(_:)), keyEquivalent: "")
 
         XCTAssertFalse(single.validateMenuItem(zoomItem))
@@ -594,7 +690,12 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         XCTAssertFalse(single.validateMenuItem(eqItem))
         XCTAssertFalse(single.validateMenuItem(focusLeft))
         XCTAssertFalse(single.validateMenuItem(focusRight))
+        XCTAssertFalse(single.validateMenuItem(resizeLeft))
         XCTAssertFalse(single.validateMenuItem(resizeRight))
+        XCTAssertFalse(single.validateMenuItem(resizeUp))
+        XCTAssertFalse(single.validateMenuItem(resizeDown))
+        XCTAssertFalse(single.validateMenuItem(moveLeft))
+        XCTAssertFalse(single.validateMenuItem(moveRight))
         XCTAssertFalse(single.validateMenuItem(moveUp))
 
         let tab1 = NSMenuItem(title: "Select Tab 1", action: #selector(TerminalWindowController.selectTabByNumber(_:)), keyEquivalent: "1")
@@ -605,8 +706,10 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         tab3.tag = 3
         let tab9 = NSMenuItem(title: "Select Last Tab", action: #selector(TerminalWindowController.selectTabByNumber(_:)), keyEquivalent: "9")
         tab9.tag = 9
-        XCTAssertFalse(single.validateMenuItem(tab1))
-        XCTAssertFalse(single.validateMenuItem(tab9))
+        // A single selectable target still enables ⌘1 and ⌘9 (e.g. restoring focus or switching to a filtered host tab).
+        XCTAssertTrue(single.validateMenuItem(tab1))
+        XCTAssertFalse(single.validateMenuItem(tab2))
+        XCTAssertTrue(single.validateMenuItem(tab9))
 
         // Add a second tab with a horizontal split (p1 left, p2 right)
         let secondTab = TabItem(root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(p1), second: .leaf(p2)),
@@ -617,21 +720,29 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         XCTAssertTrue(single.validateMenuItem(eqItem))
         XCTAssertFalse(single.validateMenuItem(focusLeft))
         XCTAssertTrue(single.validateMenuItem(focusRight))
+        // Horizontal-only split enables horizontal resize and disables vertical resize.
+        XCTAssertTrue(single.validateMenuItem(resizeLeft))
         XCTAssertTrue(single.validateMenuItem(resizeRight))
-        XCTAssertTrue(single.validateMenuItem(moveUp))
+        XCTAssertFalse(single.validateMenuItem(resizeUp))
+        XCTAssertFalse(single.validateMenuItem(resizeDown))
+        // Left pane focused: Move Right is valid, Move Left/Up are disabled.
+        XCTAssertFalse(single.validateMenuItem(moveLeft))
+        XCTAssertTrue(single.validateMenuItem(moveRight))
+        XCTAssertFalse(single.validateMenuItem(moveUp))
         XCTAssertTrue(single.validateMenuItem(tab1))
         XCTAssertTrue(single.validateMenuItem(tab2))
         XCTAssertFalse(single.validateMenuItem(tab3))
         XCTAssertTrue(single.validateMenuItem(tab9))
 
-        // Zoomed split updates title to "Unzoom Split" and disables directional focus.
+        // Zoomed split updates title to "Unzoom Split" and disables directional focus and pane movement.
         single.content.toggleZoom()
         XCTAssertTrue(single.validateMenuItem(zoomItem))
         XCTAssertEqual(zoomItem.title, "Unzoom Split")
         XCTAssertFalse(single.validateMenuItem(focusRight))
+        XCTAssertFalse(single.validateMenuItem(moveRight))
 
-        // Single tiled pane + visible floating card: Zoom works on focused floating card and
-        // directional focus finds the floating neighbor.
+        // Single tiled pane + visible floating card: Zoom works on focused floating card,
+        // directional focus finds the floating neighbor, and resize/move stay disabled on floating focus.
         let floatCard = FloatingPane(pane: p3, frame: [0.55, 0.1, 0.4, 0.8], zoomed: false)
         let floatTab = TabItem(root: .leaf(p1), focused: p1, zoomed: nil, floating: [floatCard], title: "Float")
         single.insertTab(floatTab, select: true)
@@ -640,6 +751,10 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         XCTAssertFalse(single.validateMenuItem(focusLeft))
 
         single.content.focusSurface(.pane(p3))
+        XCTAssertFalse(single.validateMenuItem(resizeLeft))
+        XCTAssertFalse(single.validateMenuItem(resizeRight))
+        XCTAssertFalse(single.validateMenuItem(moveLeft))
+        XCTAssertFalse(single.validateMenuItem(moveRight))
         XCTAssertTrue(single.validateMenuItem(zoomItem))
         XCTAssertEqual(zoomItem.title, "Zoom Split")
         single.content.toggleZoom()
@@ -799,6 +914,36 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         XCTAssertFalse(raceController.isClosed)
         XCTAssertEqual(raceController.tabs.count, 1)
         XCTAssertTrue(raceController.selectedTab === stayTab)
+
+        // 5. Adding a new pane while the busy-close sheet is open restarts confirmation instead of closing on the stale response.
+        let pAdded = PaneKey.local(9024)
+        manager.panes[pAdded] = PaneInfo(json: ["id": 9024, "title": "python", "alive": true, "foreground": ["name": "python"]], host: localHost)
+        defer { manager.panes.removeValue(forKey: pAdded) }
+        var staleSheetAlerts: [NSAlert] = []
+        var staleCompletion: (@MainActor (NSApplication.ModalResponse) -> Void)?
+        raceController.presentBusyCloseSheetForTesting = { alert, _, completion in
+            staleSheetAlerts.append(alert)
+            staleCompletion = completion
+        }
+        let raceWin = try XCTUnwrap(raceController.window)
+        XCTAssertFalse(raceController.windowShouldClose(raceWin))
+        XCTAssertEqual(staleSheetAlerts.count, 1)
+        // Simulate a daemon Split event adding a busy pane while the first sheet is open.
+        stayTab.content.split(target: pStay, newPane: pAdded, direction: .right)
+        let countBeforeStaleConfirm = closedPanes.count
+        let firstCompletion = staleCompletion
+        staleCompletion = nil
+        firstCompletion?(.alertFirstButtonReturn)
+        // Must NOT close either pane on the stale sheet; must present a fresh confirmation covering the new pane.
+        XCTAssertEqual(closedPanes.count, countBeforeStaleConfirm)
+        XCTAssertFalse(raceController.isClosed)
+        XCTAssertEqual(staleSheetAlerts.count, 2)
+        XCTAssertTrue(staleSheetAlerts[1].informativeText.contains("python"))
+        // Confirming the updated sheet closes both panes cleanly.
+        staleCompletion?(.alertFirstButtonReturn)
+        XCTAssertTrue(closedPanes.contains(pStay))
+        XCTAssertTrue(closedPanes.contains(pAdded))
+        XCTAssertTrue(raceController.isClosed)
     }
 
     func testWindowWillCloseInvalidatesKVOObservations() throws {

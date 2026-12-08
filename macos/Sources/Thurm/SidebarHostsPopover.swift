@@ -167,9 +167,6 @@ final class HostsListController: NSViewController {
         for (i, row) in rows.enumerated() {
             let v = HostChoiceRow(row, action: { [weak self] in
                 self?.choose(row.choice)
-            }, onHover: { [weak self] hovering in
-                guard hovering else { return }
-                self?.setFocusedIndex(i, announce: false)
             })
             rowViews.append(v)
             stack.addArrangedSubview(v)
@@ -321,7 +318,6 @@ private final class TopDownView: NSView {
 private final class HostChoiceRow: NSView {
     static let height: CGFloat = 26
     private let action: () -> Void
-    private let onHover: (Bool) -> Void
     private let row: SidebarHostsPopover.Row
     private let checkView: NSImageView
     private let iconView: NSImageView
@@ -334,10 +330,9 @@ private final class HostChoiceRow: NSView {
         didSet { if isFocused != oldValue { needsDisplay = true } }
     }
 
-    init(_ row: SidebarHostsPopover.Row, action: @escaping () -> Void, onHover: @escaping (Bool) -> Void = { _ in }) {
+    init(_ row: SidebarHostsPopover.Row, action: @escaping () -> Void) {
         self.row = row
         self.action = action
-        self.onHover = onHover
         let check = NSImageView(image: NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil) ?? NSImage())
         let icon = NSImageView(image: NSImage(systemSymbolName: row.symbol, accessibilityDescription: nil) ?? NSImage())
         let title = NSTextField(labelWithString: row.title)
@@ -418,11 +413,9 @@ private final class HostChoiceRow: NSView {
     override func mouseDown(with event: NSEvent) {}
     override func mouseEntered(with event: NSEvent) {
         hovered = true
-        onHover(true)
     }
     override func mouseExited(with event: NSEvent) {
         hovered = false
-        onHover(false)
     }
     override func mouseUp(with event: NSEvent) {
         if bounds.contains(convert(event.locationInWindow, from: nil)) { action() }

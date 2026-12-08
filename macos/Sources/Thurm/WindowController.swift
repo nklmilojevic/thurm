@@ -1296,6 +1296,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     private func presentBusyCloseSheet(for target: TabItem, busy: [PaneInfo], on sheetWindow: NSWindow) {
         guard !isPresentingCloseSheet else { return }
         let alert = Self.makeBusyCloseAlert(busy: busy)
+        let presentedPanes = Set(target.content.paneIds)
         isPresentingCloseSheet = true
         let handleResponse: @MainActor (NSApplication.ModalResponse) -> Void = { [weak self, weak sheetWindow] response in
             guard let self else { return }
@@ -1303,6 +1304,22 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             guard response == .alertFirstButtonReturn else { return }
             let stillPresent = !self.isClosed && self.tabs.contains(where: { $0 === target })
             if stillPresent {
+                let addedPanes = Set(target.content.paneIds).subtracting(presentedPanes)
+                if !addedPanes.isEmpty {
+                    let (confirmed, handoffRemove, arenaRemoveGroup) = self.confirmClose(tab: target)
+                    guard confirmed else { return }
+                    let shouldCloseWindow = self.completeTabClose(
+                        target,
+                        handoffRemove: handoffRemove,
+                        arenaRemoveGroup: arenaRemoveGroup
+                    )
+                    if shouldCloseWindow, let win = sheetWindow ?? self.window {
+                        self.closingWithoutConfirmation = true
+                        win.close()
+                    }
+                    Self.applyBusyCloseSuppressionIfNeeded(alert, response: response)
+                    return
+                }
                 let shouldCloseWindow = self.completeTabClose(target, handoffRemove: nil, arenaRemoveGroup: nil)
                 if shouldCloseWindow, let win = sheetWindow ?? self.window {
                     self.closingWithoutConfirmation = true
@@ -1831,16 +1848,28 @@ extension TerminalWindowController: NSMenuItemValidation {
             return canMoveFocus(.up)
         case #selector(focusDown(_:)):
             return canMoveFocus(.down)
-        case #selector(equalizeSplits(_:)),
-             #selector(resizeLeft(_:)), #selector(resizeRight(_:)),
-             #selector(resizeUp(_:)), #selector(resizeDown(_:)),
-             #selector(movePaneLeft(_:)), #selector(movePaneRight(_:)),
-             #selector(movePaneUp(_:)), #selector(movePaneDown(_:)):
+        case #selector(equalizeSplits(_:)):
             return content.root.surfaces.count > 1
+        case #selector(resizeLeft(_:)):
+            return content.root.resizingSurface(content.focusedSurface, axis: .horizontal, delta: -0.05).1
+        case #selector(resizeRight(_:)):
+            return content.root.resizingSurface(content.focusedSurface, axis: .horizontal, delta: 0.05).1
+        case #selector(resizeUp(_:)):
+            return content.root.resizingSurface(content.focusedSurface, axis: .vertical, delta: -0.05).1
+        case #selector(resizeDown(_:)):
+            return content.root.resizingSurface(content.focusedSurface, axis: .vertical, delta: 0.05).1
+        case #selector(movePaneLeft(_:)):
+            return content.movePaneTarget(.left) != nil
+        case #selector(movePaneRight(_:)):
+            return content.movePaneTarget(.right) != nil
+        case #selector(movePaneUp(_:)):
+            return content.movePaneTarget(.up) != nil
+        case #selector(movePaneDown(_:)):
+            return content.movePaneTarget(.down) != nil
         case #selector(selectTabByNumber(_:)):
             guard !isQuick, window != nil else { return false }
             let count = selectableTabCount
-            guard count > 1 else { return false }
+            guard count > 0 else { return false }
             return menuItem.tag >= 9 ? true : (menuItem.tag >= 1 && menuItem.tag <= count)
         case #selector(pickBrowserElement(_:)):
             let ctrl = pickTargetBrowser

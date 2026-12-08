@@ -527,10 +527,6 @@ final class TabTrack: NSView {
         return pills.filter { !$0.isHidden }
     }
 
-    override func accessibilityContents() -> [Any]? {
-        accessibilityTabs()
-    }
-
     override func accessibilitySelectedChildren() -> [Any]? {
         let visible = (accessibilityTabs() as? [TabPill]) ?? []
         return visible.filter { $0.isAccessibilitySelected() }
@@ -696,7 +692,8 @@ final class TabTrack: NSView {
     @objc private func selectFromMenu(_ item: NSMenuItem) {
         guard let target = item.representedObject as? NSWindow else { return }
         target.makeKeyAndOrderFront(nil)
-        if let c = target.windowController as? TerminalWindowController, let view = c.content.focusedView {
+        if let c = target.windowController as? TerminalWindowController,
+           let view = c.content.activeResponder(for: c.content.focusedSurface) {
             target.makeFirstResponder(view)
         }
     }
@@ -1055,7 +1052,8 @@ final class TabPill: NSView {
         }
         guard let target = tab?.window else { return }
         target.makeKeyAndOrderFront(nil)
-        if let c = target.windowController as? TerminalWindowController, let view = c.content.focusedView {
+        if let c = target.windowController as? TerminalWindowController,
+           let view = c.content.activeResponder(for: c.content.focusedSurface) {
             target.makeFirstResponder(view)
         }
     }

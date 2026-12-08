@@ -138,7 +138,15 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
     private(set) var reloadCount = 0
     /// The rows as last shown: agents retitle their panes several times a second, which
     /// mostly changes nothing the sidebar shows.
-    private var shown: (names: [[String]], tabs: [[SidebarTab]], theme: Theme, themeIcons: Bool, displayP3: Bool, compact: Bool)?
+    private var shown: (
+        names: [[String]],
+        tabs: [[SidebarTab]],
+        theme: Theme,
+        themeIcons: Bool,
+        displayP3: Bool,
+        compact: Bool,
+        displayPrefs: DisplayAccessibilityPreferences
+    )?
 
     let outline = SidebarOutlineView()
     let dropLine: NSView = {
@@ -933,10 +941,14 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
         let themeIcons = config.themeIcons
         let displayP3 = config.displayP3
         let compact = config.sidebarCompact
+        let displayPrefs = DisplayAccessibilityPreferences.current
         let plan = TabSidebarModel.reloadPlan(
             previousNames: shown?.names,
             newNames: names,
-            sameTheme: shown?.theme == theme && shown?.themeIcons == themeIcons && shown?.displayP3 == displayP3,
+            sameTheme: shown?.theme == theme
+                && shown?.themeIcons == themeIcons
+                && shown?.displayP3 == displayP3
+                && shown?.displayPrefs == displayPrefs,
             sameCompact: shown?.compact == compact,
             previousIDs: shown?.tabs.map(Self.identities),
             newIDs: tabs.map(Self.identities),
@@ -953,7 +965,7 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
             // reconfigure those rows. reloadData would rebuild every row view, and a working
             // agent retitles its tab several times a second.
             if plan == .inPlaceUpdate {
-                shown = (names, tabs, theme, themeIcons, displayP3, compact)
+                shown = (names, tabs, theme, themeIcons, displayP3, compact, displayPrefs)
                 for (g, new) in zip(groups.flatMap(\.flattened).filter { $0.host == nil }, tabs) {
                     g.tabs = new
                     for (box, tab) in zip(g.boxes, new) where box.tab != tab {
@@ -975,7 +987,7 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
             }
         case .fullReload:
             let savedScroll = scrollOffset
-            shown = (names, tabs, theme, themeIcons, displayP3, compact)
+            shown = (names, tabs, theme, themeIcons, displayP3, compact, displayPrefs)
             for g in leaves { g.boxes = g.tabs.map { TabBox($0, group: g) } }
             groups = order
             // Every workspace listed: each under its name, also when the others have no tabs to
@@ -1101,7 +1113,7 @@ final class TabSidebarViewController: NSViewController, NSOutlineViewDataSource,
         if !matchedAny && config.sidebarActiveOnly && TerminalView.shownProgress(panes[key]) != nil {
             return false
         }
-        shown = (s.names, updatedTabs, s.theme, s.themeIcons, s.displayP3, s.compact)
+        shown = (s.names, updatedTabs, s.theme, s.themeIcons, s.displayP3, s.compact, s.displayPrefs)
         return true
     }
 

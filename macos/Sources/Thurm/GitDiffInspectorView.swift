@@ -394,6 +394,7 @@ private struct DiffRenderAppearance: Equatable {
     let themeRevision: UInt64
     let chrome: ChromePalette
     let chromeColors: ChromeColors
+    let increaseContrast: Bool
     let fontSize: CGFloat
     let fontSpec: DiffFontSpec
 
@@ -412,6 +413,7 @@ private struct DiffRenderAppearance: Equatable {
                 isDark: theme.isDark,
                 p3: themeColorsAreDisplayP3
             ),
+            increaseContrast: DisplayAccessibilityPreferences.current.increaseContrast,
             fontSize: sm.effectiveFontSize,
             fontSpec: DiffFontSpec.current(config: sm.config, fontSize: sm.effectiveFontSize)
         )
@@ -420,6 +422,7 @@ private struct DiffRenderAppearance: Equatable {
     static func == (lhs: DiffRenderAppearance, rhs: DiffRenderAppearance) -> Bool {
         lhs.themeRevision == rhs.themeRevision
             && lhs.chromeColors == rhs.chromeColors
+            && lhs.increaseContrast == rhs.increaseContrast
             && lhs.fontSize == rhs.fontSize
             && lhs.fontSpec == rhs.fontSpec
     }
@@ -474,6 +477,9 @@ struct GitDiffInspectorView: View {
             appearance = DiffRenderAppearance.current(revision: appearance.themeRevision &+ 1)
         }
         .onReceive(AgentStreamStore.shared.$themeRevision.dropFirst().removeDuplicates()) { _ in
+            appearance = DiffRenderAppearance.current(revision: appearance.themeRevision &+ 1)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: DisplayAccessibilityObserver.didChangeNotification)) { _ in
             appearance = DiffRenderAppearance.current(revision: appearance.themeRevision &+ 1)
         }
         .onChange(of: state.diffRevision) { _, _ in
@@ -1618,6 +1624,7 @@ private struct DiffFilePatchHost: View, Equatable {
                     filePath: file.path,
                     chrome: appearance.chrome,
                     chromeColors: appearance.chromeColors,
+                    increaseContrast: appearance.increaseContrast,
                     fontSize: appearance.fontSize,
                     fontSpec: appearance.fontSpec,
                     showLineNumbers: true,
