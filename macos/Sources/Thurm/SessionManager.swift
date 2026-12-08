@@ -73,6 +73,29 @@ final class SessionManager: NSObject, CoreDelegate {
     private var liveTabIndexDirty = true
     /// Every workspace (see Workspaces.swift).
     var workspaces: [Workspace] = []
+    var hiddenTabInspectorByPane: [PaneKey: TabInspectorState] = [:]
+
+    func storePendingHiddenTabInspector(_ state: TabInspectorState, for panes: [PaneKey]) {
+        guard state != TabInspectorState() else {
+            for pane in panes {
+                hiddenTabInspectorByPane.removeValue(forKey: pane)
+            }
+            return
+        }
+        for pane in panes {
+            hiddenTabInspectorByPane[pane] = state
+        }
+    }
+
+    func takePendingHiddenTabInspector(for panes: [PaneKey]) -> TabInspectorState? {
+        var found: TabInspectorState?
+        for pane in panes {
+            if let existing = hiddenTabInspectorByPane.removeValue(forKey: pane), found == nil {
+                found = existing
+            }
+        }
+        return found
+    }
     var tabHistory = TabHistory()
     let undoCloseManager = UndoCloseManager()
     var suppressedCloseUntilSeq: [PaneKey: UInt64] = [:]

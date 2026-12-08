@@ -1,5 +1,9 @@
 import { describe, expect, test } from "bun:test";
-import { TabInspectorStore } from "./inspector";
+import {
+  TabInspectorStore,
+  resolveEffectiveTabPane,
+  resolveRestoredInspectorState,
+} from "./inspector";
 import type { Tab } from "./layout";
 
 function singlePaneTab(id: number, workspace = "Main"): Tab {
@@ -46,7 +50,7 @@ describe("TabInspectorStore", () => {
 
     store.set(tab1, { open: true, tab: "tasks", todoPinnedList: { named: "sprint" } });
     store.set(tab2, { open: true, tab: "diff" });
-    expect(store.get(tab3).open).toBe(false);
+    store.set(tab3, { open: true, tab: "plugin", pluginPanelKey: "alpha:panel-2" });
 
     const nextTab2 = singlePaneTab(20);
     const nextTab1 = splitTab(10, 11, 11);
@@ -66,7 +70,12 @@ describe("TabInspectorStore", () => {
       pluginPanelKey: null,
       todoPinnedList: null,
     });
-    expect(store.get(nextTab3).open).toBe(false);
+    expect(store.get(nextTab3)).toEqual({
+      open: true,
+      tab: "plugin",
+      pluginPanelKey: "alpha:panel-2",
+      todoPinnedList: null,
+    });
     expect(store.get(nextTab4).open).toBe(false);
   });
 
@@ -83,7 +92,33 @@ describe("TabInspectorStore", () => {
     expect(store.get(moved).open).toBe(false);
   });
 
-  test("closing an open tab prunes its state without leaking onto remaining tabs", () => {
+  test("moving a focused pane into an earlier existing tab preserves both tabs' inspector states", () => {
+    const store = new TabInspectorStore();
+    const tabB = singlePaneTab(3);
+    const tabA = splitTab(1, 2, 1);
+    store.reconcile([tabB, tabA]);
+    store.set(tabA, { open: true, tab: "tasks", todoPinnedList: { named: "alpha" } });
+
+    // Move pane 2 from tabA into earlier default-state tabB with focus on pane 2.
+    const nextB = splitTab(3, 2, 2);
+    const nextA = singlePaneTab(1);
+    store.reconcile([nextB, nextA]);
+
+    expect(store.get(nextB)).toEqual({
+      open: false,
+      tab: "tasks",
+      pluginPanelKey: null,
+      todoPinnedList: null,
+    });
+    expect(store.get(nextA)).toEqual({
+      open: true,
+      tab: "tasks",
+      pluginPanelKey: null,
+      todoPinnedList: { named: "alpha" },
+    });
+  });
+
+  test("closing an open tab prunes its state and clear resets non-default state", () => {
     const store = new TabInspectorStore();
     const tab1 = singlePaneTab(1);
     const tab2 = singlePaneTab(2);
@@ -92,9 +127,39 @@ describe("TabInspectorStore", () => {
 
     const remainingTab2 = singlePaneTab(2);
     store.reconcile([remainingTab2]);
+    expect(store.get(tab1).open).toBe(false);
     expect(store.get(remainingTab2).open).toBe(false);
 
+    store.set(remainingTab2, { open: true, tab: "diff" });
+    expect(store.get(remainingTab2).open).toBe(true);
     store.clear();
     expect(store.get(remainingTab2).open).toBe(false);
+  });
+
+  test("resolves restored plugin panel against locally zoomed pane and preserves second pane-specific panel", () => {
+    const zoomedSplit = splitTab(10, 20, 10);
+    expect(resolveEffectiveTabPane(zoomedSplit, 20)).toBe(20);
+    expect(resolveEffectiveTabPane(zoomedSplit, null)).toBe(10);
+
+    const caps = { todo: true, diff: true, permissions: false };
+    const saved = {
+      open: true,
+      tab: "plugin" as const,
+      pluginPanelKey: "ext:second-panel",
+      todoPinnedList: null,
+    };
+
+    // Only the zoomed pane (20) exposes ext:second-panel alongside ext:first-panel.
+    const restored = resolveRestoredInspectorState(saved, caps, ["ext:first-panel", "ext:second-panel"]);
+    expect(restored).toEqual(saved);
+
+    // If evaluated against a pane without any panels, plugin mode falls back cleanly.
+    const fallback = resolveRestoredInspectorState(saved, caps, []);
+    expect(fallback).toEqual({
+      open: true,
+      tab: "tasks",
+      pluginPanelKey: null,
+      todoPinnedList: null,
+    });
   });
 });

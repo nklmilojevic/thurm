@@ -192,6 +192,9 @@ final class TabItem {
         if !preserveLocalTabFlags || tab.unread != nil {
             unread = tab.unread ?? false
         }
+        if let pendingInspector = SessionManager.shared.takePendingHiddenTabInspector(for: tab.panes) {
+            inspector = pendingInspector
+        }
     }
 
     func tabLayout() -> TabLayout {
@@ -324,6 +327,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     func adopt(_ tab: TabLayout) {
         selectedTab.adopt(tab)
+        syncInspectorForSelectedTab(animated: false)
     }
 
     init(tabs initialTabs: [TabItem], selectedIndex: Int = 0, contentSize: NSSize, quick: Bool = false) {
@@ -553,12 +557,17 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     /// Right-side unified inspector drawer (`Tasks | Diff`) for this window.
     private var _inspectorController: InspectorController?
     private var inspectorPreferredWidth: CGFloat = InspectorController.defaultWidth
+    private var pendingDiffReviewDraft: DiffReviewDraftSnapshot?
     private var isSyncingInspector = false
     private(set) var inspectorController: InspectorController {
         get {
             if let existing = _inspectorController { return existing }
             let vc = InspectorController(focusedPane: focusedPane, mode: selectedTab.inspector.mode)
             vc.preferredWidth = inspectorPreferredWidth
+            if let draft = pendingDiffReviewDraft, draft.focusedPane == focusedPane {
+                vc.diffState.reviewCoordinator.restoreDraftSnapshot(draft)
+                pendingDiffReviewDraft = nil
+            }
             vc.onClose = { [weak self] in
                 self?.setInspector(open: false, mode: nil)
             }
@@ -1008,6 +1017,9 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
                 tabSplit?.detachContent()
                 if let oldInspector = _inspectorController {
                     inspectorPreferredWidth = oldInspector.preferredWidth
+                    if let draft = oldInspector.diffState.reviewCoordinator.draftSnapshot(for: oldInspector.diffState.focusedPane) {
+                        pendingDiffReviewDraft = draft
+                    }
                     oldInspector.onClose = nil
                     oldInspector.onModeChange = nil
                     oldInspector.onPinnedListChange = nil
@@ -1478,6 +1490,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         responderObservation?.invalidate()
         responderObservation = nil
         keySequenceController.teardown()
+        pendingDiffReviewDraft = nil
         _inspectorController?.teardown()
         arenaTasksCancellable?.cancel()
         arenaTasksCancellable = nil

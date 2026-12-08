@@ -617,7 +617,12 @@ extension SessionManager {
             let list = TodoListKey.decode(d["list"])
             let open = jsonBool(d["open"])
             let hostForList = list != nil ? daemon : nil
-            if let pane, let targetTab = tab(for: pane) {
+            guard let pane else {
+                guard let controller = currentRegularController ?? controllers.first(where: { !$0.isQuick }) else { return }
+                controller.setTodoInspector(open: open, list: list, host: hostForList)
+                return
+            }
+            if let targetTab = tab(for: pane) {
                 if let controller = targetTab.windowController {
                     controller.setTodoInspector(open: open, list: list, host: hostForList, for: targetTab)
                 } else {
@@ -625,13 +630,16 @@ extension SessionManager {
                 }
                 return
             }
-            if let pane,
-               let cachedTab = workspaces.compactMap(\.cachedTabs).joined().first(where: { $0.content.views[pane] != nil }) {
+            if let cachedTab = workspaces.compactMap(\.cachedTabs).joined().first(where: { $0.content.views[pane] != nil }) {
                 cachedTab.applyTodoInspectorCommand(open: open, list: list, host: hostForList)
                 return
             }
-            guard let controller = currentRegularController ?? controllers.first(where: { !$0.isQuick }) else { return }
-            controller.setTodoInspector(open: open, list: list, host: hostForList)
+            if let (ws, idx) = hiddenTabLocation(for: pane), ws.hiddenTabs.indices.contains(idx) {
+                let hiddenPanes = ws.hiddenTabs[idx].panes
+                var state = hiddenPanes.compactMap { self.hiddenTabInspectorByPane[$0] }.first ?? TabInspectorState()
+                state.applyTodoCommand(open: open, list: list, host: hostForList)
+                storePendingHiddenTabInspector(state, for: hiddenPanes)
+            }
         case "BrowserOpen", "BrowserNavigate", "BrowserClose":
             BrowserManager.shared.handleUiCommand(v.name, payload: d, sourceHost: daemon)
         case "MoveToNewTab":

@@ -38,7 +38,13 @@ import {
 } from "./diff";
 import { DEFAULT_UNSUBSCRIBE_GRACE_MS, UnsubscribeGrace } from "./grace";
 import { Input, isMac } from "./input";
-import { type InspectorTab, TabInspectorStore } from "./inspector";
+import {
+  type InspectorTab,
+  TabInspectorStore,
+  resolveEffectiveTabPane,
+  resolveRestoredInspectorState,
+  resolveSupportedInspectorTab,
+} from "./inspector";
 import {
   type PanePlacement,
   type RawLayout,
@@ -1058,16 +1064,20 @@ function resolveActivePluginPanel(): PanelInfo | null {
   return panels[0];
 }
 
-function resolveSupportedInspectorTab(preferred: InspectorTab, hasPanels: boolean): InspectorTab {
-  if (preferred === "tasks" && todoSupported) return "tasks";
-  if (preferred === "diff" && gitDiffSupported) return "diff";
-  if (preferred === "permissions" && permissionsSupported) return "permissions";
-  if (preferred === "plugin" && hasPanels) return "plugin";
-  if (todoSupported) return "tasks";
-  if (gitDiffSupported) return "diff";
-  if (permissionsSupported) return "permissions";
-  if (hasPanels) return "plugin";
-  return preferred;
+function currentInspectorCapabilities() {
+  return {
+    todo: todoSupported,
+    diff: gitDiffSupported,
+    permissions: permissionsSupported,
+  };
+}
+
+function applyInspectorDrawerVisibility() {
+  const drawer = document.getElementById("todo-drawer");
+  if (drawer) {
+    drawer.hidden = !todoDrawerOpen;
+    drawer.classList.toggle("diff-mode", todoDrawerOpen && inspectorTab === "diff");
+  }
 }
 
 function persistActiveTabInspector() {
@@ -1081,30 +1091,24 @@ function persistActiveTabInspector() {
   });
 }
 
-function loadActiveTabInspector(tab: Tab | undefined): boolean {
+function loadActiveTabInspector(tab: Tab | undefined, incomingPane: number | null): boolean {
   const prevOpen = todoDrawerOpen;
   const prevTab = inspectorTab;
   const prevPluginKey = activePluginPanelKey;
   const prevPinned = todoPinnedList;
   const saved = tabInspector.get(tab);
-  activePluginPanelKey = saved.pluginPanelKey;
-  todoPinnedList = saved.todoPinnedList;
+  const panels = widgetStore.panelsForPane(incomingPane);
+  const restored = resolveRestoredInspectorState(saved, currentInspectorCapabilities(), panels.map(panelSelectionKey));
 
-  const paneForTab = tab?.focused ?? focusedPane;
-  const panels = widgetStore.panelsForPane(paneForTab);
-  inspectorTab = resolveSupportedInspectorTab(saved.tab, panels.length > 0);
-  if (inspectorTab === "plugin") {
-    if (panels.length === 0) {
-      activePluginPanelKey = null;
-    } else if (!activePluginPanelKey || !panels.some((p) => panelSelectionKey(p) === activePluginPanelKey)) {
-      activePluginPanelKey = panelSelectionKey(panels[0]);
-    }
-  }
-  todoDrawerOpen = saved.open && (todoSupported || gitDiffSupported || permissionsSupported || panels.length > 0);
+  todoDrawerOpen = restored.open;
+  inspectorTab = restored.tab;
+  activePluginPanelKey = restored.pluginPanelKey;
+  todoPinnedList = restored.todoPinnedList;
+
   if (tab && (todoDrawerOpen !== saved.open || inspectorTab !== saved.tab || activePluginPanelKey !== saved.pluginPanelKey)) {
     persistActiveTabInspector();
   }
-  syncInspectorChrome();
+  applyInspectorDrawerVisibility();
   return (
     prevOpen !== todoDrawerOpen ||
     prevTab !== inspectorTab ||
@@ -1448,11 +1452,8 @@ function renderPermissionsPanel() {
 }
 
 function syncInspectorChrome() {
+  applyInspectorDrawerVisibility();
   const drawer = document.getElementById("todo-drawer");
-  if (drawer) {
-    drawer.hidden = !todoDrawerOpen;
-    drawer.classList.toggle("diff-mode", todoDrawerOpen && inspectorTab === "diff");
-  }
   const tasksTab = document.getElementById("inspector-tab-tasks");
   if (tasksTab) {
     tasksTab.hidden = !todoSupported;
@@ -1518,7 +1519,7 @@ function syncInspectorChrome() {
 
 function setInspectorDrawer(open: boolean, tab?: InspectorTab) {
   const panels = widgetStore.panelsForPane(focusedPane);
-  inspectorTab = resolveSupportedInspectorTab(tab ?? inspectorTab, panels.length > 0);
+  inspectorTab = resolveSupportedInspectorTab(tab ?? inspectorTab, currentInspectorCapabilities(), panels.length > 0);
   if (inspectorTab === "plugin") {
     resolveActivePluginPanel();
   }
@@ -3026,11 +3027,12 @@ function makeChatEntry(pane: number): { host: HTMLElement; ctrl: ChatPaneControl
 function showTab() {
   if (!compatible || !conn.open) return;
   const tab = tabs[selected];
-  const inspectorChanged = loadActiveTabInspector(tab);
+  const zoomed = effectiveZoomedPane(tab, selected);
+  const incomingPane = resolveEffectiveTabPane(tab, zoomed);
+  const inspectorChanged = loadActiveTabInspector(tab, incomingPane);
   const rects = new Map<number, Rect>();
   const remote: Rect[] = [];
   const box = panesEl.getBoundingClientRect();
-  const zoomed = effectiveZoomedPane(tab, selected);
   if (tab && zoomed !== null) {
     rects.set(zoomed, { x: 0, y: 0, w: box.width, h: box.height });
   } else if (tab) {
@@ -3233,16 +3235,19 @@ function showTab() {
     syncPanePresence(pane);
     Object.assign(v.el.style, { left: `${r.x}px`, top: `${r.y}px`, width: `${r.w}px`, height: `${r.h}px` });
   }
-  const want = tab && rects.has(tab.focused) ? tab.focused : [...rects.keys()][0];
+  const want = incomingPane !== null && rects.has(incomingPane) ? incomingPane : [...rects.keys()][0];
   if (want !== undefined && want !== focusedPane) {
     focusPane(want);
-  } else if (want !== undefined && inspectorChanged && todoDrawerOpen) {
-    if (inspectorTab === "tasks") renderTodoDrawer();
-    else if (inspectorTab === "diff") {
-      renderDiffPanel();
-      scheduleDiffRefresh(0);
-    } else if (inspectorTab === "permissions") renderPermissionsPanel();
-    else renderPluginInspectorPanel();
+  } else if (want !== undefined) {
+    syncInspectorChrome();
+    if (inspectorChanged && todoDrawerOpen) {
+      if (inspectorTab === "tasks") renderTodoDrawer();
+      else if (inspectorTab === "diff") {
+        renderDiffPanel();
+        scheduleDiffRefresh(0);
+      } else if (inspectorTab === "permissions") renderPermissionsPanel();
+      else renderPluginInspectorPanel();
+    }
   }
   if (want === undefined) {
     focusedPane = null;

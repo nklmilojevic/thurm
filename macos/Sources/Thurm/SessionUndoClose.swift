@@ -332,6 +332,7 @@ extension SessionManager {
         AgentStreamStore.shared.clearPane(id)
         Core.shared.removeDirtyState(id)
         evictWarmPane(id)
+        hiddenTabInspectorByPane.removeValue(forKey: id)
         Notifications.shared.withdraw(pane: id)
         panes.removeValue(forKey: id)
         if id.isRemote {

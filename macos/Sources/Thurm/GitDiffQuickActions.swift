@@ -332,6 +332,15 @@ struct DiffQuickLookAnchorRepresentable: NSViewRepresentable {
 
 // MARK: - Inline Diff-to-Agent Review Coordinator
 
+struct DiffReviewDraftSnapshot: Equatable {
+    let focusedPane: PaneKey
+    let activeTarget: DiffReviewTarget?
+    let selectedFilePath: String?
+    let selectionAnchorIndex: Int?
+    let selectedLineIndices: ClosedRange<Int>?
+    let commentDraft: String
+}
+
 @MainActor
 @Observable
 final class GitDiffReviewCoordinator {
@@ -366,6 +375,27 @@ final class GitDiffReviewCoordinator {
                 draftState.text = newValue
             }
         }
+    }
+
+    func draftSnapshot(for pane: PaneKey) -> DiffReviewDraftSnapshot? {
+        guard activeTarget != nil || !commentDraft.isEmpty else { return nil }
+        return DiffReviewDraftSnapshot(
+            focusedPane: pane,
+            activeTarget: activeTarget,
+            selectedFilePath: selectedFilePath,
+            selectionAnchorIndex: selectionAnchorIndex,
+            selectedLineIndices: selectedLineIndices,
+            commentDraft: commentDraft
+        )
+    }
+
+    func restoreDraftSnapshot(_ snapshot: DiffReviewDraftSnapshot) {
+        activeTarget = snapshot.activeTarget
+        selectedFilePath = snapshot.selectedFilePath
+        selectionAnchorIndex = snapshot.selectionAnchorIndex
+        selectedLineIndices = snapshot.selectedLineIndices
+        commentDraft = snapshot.commentDraft
+        composerError = nil
     }
 
     var transferProgressText: String? {
