@@ -249,6 +249,7 @@ final class InspectorController: NSViewController {
             state.focusedPane = pane
         } else {
             state.syncFocusedGitSummary()
+            _ = state.reconcileMode()
         }
         if state.todoState.focusedPane != pane {
             state.todoState.focusedPane = pane
@@ -258,7 +259,6 @@ final class InspectorController: NSViewController {
             paneInfo: SessionManager.shared.panes[pane],
             reloadIfActive: state.isVisible && state.mode == .diff
         )
-        state.reconcileMode()
     }
 
     func selectList(host: HostId, key: TodoListKey?) {
@@ -379,7 +379,7 @@ private struct InspectorPluginPanelHost: View {
     }
 }
 
-private struct InspectorModeBar: View {
+struct InspectorModeBar: View {
     @ObservedObject var state: InspectorState
     @ObservedObject var todoStore: TodoStore
     @ObservedObject var widgetStore: PluginWidgetStore
@@ -439,7 +439,7 @@ private struct InspectorModeBar: View {
         }
     }
 
-    private func modeSegment(_ mode: InspectorMode, allowTruncation: Bool) -> some View {
+    func modeSegment(_ mode: InspectorMode, allowTruncation: Bool) -> InspectorModeSegmentButton {
         let selected = state.mode == mode
         let isCoreMode: Bool = {
             switch mode {
@@ -485,7 +485,7 @@ private struct InspectorModeBar: View {
     }
 }
 
-private struct InspectorCloseButton: View {
+struct InspectorCloseButton: View {
     static let accessibilityLabelText = "Hide Inspector"
 
     let chrome: ChromePalette
@@ -494,6 +494,15 @@ private struct InspectorCloseButton: View {
     @State private var isHovered: Bool = false
 
     var body: some View {
+        renderBody(isHovered: isHovered)
+            .onHover { hovering in
+                if isHovered != hovering {
+                    isHovered = hovering
+                }
+            }
+    }
+
+    func renderBody(isHovered: Bool) -> some View {
         Button(action: onClose) {
             Image(systemName: "xmark")
                 .font(.system(size: 11, weight: .medium))
@@ -510,11 +519,6 @@ private struct InspectorCloseButton: View {
         .layoutPriority(2)
         .help(Self.accessibilityLabelText)
         .accessibilityLabel(Self.accessibilityLabelText)
-        .onHover { hovering in
-            if isHovered != hovering {
-                isHovered = hovering
-            }
-        }
     }
 }
 
@@ -548,6 +552,15 @@ struct InspectorModeSegmentButton: View {
     @State private var isHovered: Bool = false
 
     var body: some View {
+        renderBody(isHovered: isHovered)
+            .onHover { hovering in
+                if isHovered != hovering {
+                    isHovered = hovering
+                }
+            }
+    }
+
+    func renderBody(isHovered: Bool) -> some View {
         Button(action: action) {
             HStack(spacing: 4) {
                 Image(systemName: iconName)
@@ -589,10 +602,5 @@ struct InspectorModeSegmentButton: View {
         .layoutPriority(isCoreMode ? 1 : 0)
         .accessibilityLabel(Self.accessibilityLabel(labelText: labelText, todoSummary: todoSummary, hasDirtyDiff: hasDirtyDiff))
         .accessibilityAddTraits(Self.accessibilityTraits(selected: selected))
-        .onHover { hovering in
-            if isHovered != hovering {
-                isHovered = hovering
-            }
-        }
     }
 }

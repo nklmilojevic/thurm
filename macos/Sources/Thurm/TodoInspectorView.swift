@@ -73,6 +73,44 @@ final class TodoInspectorController: NSViewController {
     }
 }
 
+/// Persistent per-inspector inline edit session keyed by `(host, list, itemID)`.
+/// Draft keystrokes live in `draftBox` so only the active editing field observes them
+/// without invalidating `TodoInspectorView` or re-running fuzzy matching, while preserving
+/// an unfinished draft if the row is temporarily collapsed or filtered out.
+@MainActor
+final class TodoEditSession: ObservableObject {
+    struct Target: Equatable, Sendable {
+        let host: HostId
+        let list: TodoListKey
+        let itemID: UInt64
+    }
+
+    @MainActor
+    final class DraftBox: ObservableObject {
+        @Published var text: String = ""
+    }
+
+    @Published private(set) var activeTarget: Target? = nil
+    let draftBox = DraftBox()
+
+    func isEditing(host: HostId, list: TodoListKey, itemID: UInt64) -> Bool {
+        activeTarget == Target(host: host, list: list, itemID: itemID)
+    }
+
+    func beginEditing(host: HostId, list: TodoListKey, item: TodoItem) {
+        let target = Target(host: host, list: list, itemID: item.id)
+        if activeTarget != target {
+            draftBox.text = item.text
+            activeTarget = target
+        }
+    }
+
+    func endEditing() {
+        activeTarget = nil
+        draftBox.text = ""
+    }
+}
+
 // MARK: - SwiftUI Views
 
 struct TodoInspectorView: View {
@@ -84,7 +122,7 @@ struct TodoInspectorView: View {
     @State private var collapsedGroups: Set<String> = []
     @State private var newItemText: String = ""
     @State private var targetGroupTitle: String? = nil
-    @State private var editingItemID: UInt64? = nil
+    @StateObject private var editSession = TodoEditSession()
     @State private var showNewGroupSheet: Bool = false
     @State private var newGroupTitle: String = ""
     @State private var showClearConfirm: Bool = false
@@ -302,7 +340,7 @@ struct TodoInspectorView: View {
     }
 
     static func stableGroupKey(title: String, occurrence: Int) -> String {
-        occurrence == 0 ? "title:\(title)" : "title:\(title)#\(occurrence)"
+        "\(occurrence):\(title)"
     }
 
     static func filteredGroups(in list: TodoList, query rawQuery: String) -> [FilteredGroup] {
@@ -426,10 +464,16 @@ struct TodoInspectorView: View {
             if !isCollapsed {
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(group.items) { item in
+                        let isEditing = editSession.isEditing(
+                            host: state.activeHost,
+                            list: state.activeListKey,
+                            itemID: item.id
+                        )
                         TodoItemRow(
                             item: item,
                             matchedIndices: matches[item.id] ?? [],
-                            isEditing: editingItemID == item.id,
+                            isEditing: isEditing,
+                            editDraftBox: editSession.draftBox,
                             chrome: chrome,
                             onToggle: {
                                 store.toggleItem(host: state.activeHost, list: state.activeListKey, id: item.id)
@@ -438,17 +482,20 @@ struct TodoInspectorView: View {
                                 store.setStatus(host: state.activeHost, list: state.activeListKey, ids: [item.id], status: .active)
                             },
                             onDelete: {
+                                if isEditing {
+                                    editSession.endEditing()
+                                }
                                 store.removeItem(host: state.activeHost, list: state.activeListKey, id: item.id)
                             },
                             onBeginEdit: {
-                                editingItemID = item.id
+                                editSession.beginEditing(host: state.activeHost, list: state.activeListKey, item: item)
                             },
                             onCommitEdit: { updatedText in
                                 store.editItem(host: state.activeHost, list: state.activeListKey, id: item.id, text: updatedText)
-                                editingItemID = nil
+                                editSession.endEditing()
                             },
                             onCancelEdit: {
-                                editingItemID = nil
+                                editSession.endEditing()
                             }
                         )
                     }
@@ -595,13 +642,15 @@ struct TodoInspectorView: View {
     }
 }
 
-/// Extracted row view owning local hover and edit-draft state so pointer hover never
-/// invalidates `TodoInspectorView` or re-runs fuzzy matching across the checklist.
+/// Extracted row view owning local hover state so pointer hover never invalidates
+/// `TodoInspectorView` or re-runs fuzzy matching across the checklist. Active inline edit
+/// drafts live in `TodoEditSession.DraftBox`, observed only while `isEditing` is true.
 @MainActor
 struct TodoItemRow: View {
     let item: TodoItem
     let matchedIndices: Set<Int>
     let isEditing: Bool
+    let editDraftBox: TodoEditSession.DraftBox
     let chrome: ChromePalette
     let onToggle: () -> Void
     let onSetActive: () -> Void
@@ -611,7 +660,6 @@ struct TodoItemRow: View {
     let onCancelEdit: () -> Void
 
     @State private var isHovered: Bool = false
-    @State private var editingText: String = ""
 
     var body: some View {
         let isActive = item.status == .active
@@ -648,13 +696,11 @@ struct TodoItemRow: View {
             .accessibilityLabel(isDone ? "Mark task pending" : "Mark task done")
 
             if isEditing {
-                TextField("Task text", text: $editingText)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 12.5))
-                    .onSubmit {
-                        onCommitEdit(editingText)
-                    }
-                    .onExitCommand(perform: onCancelEdit)
+                TodoItemInlineEditor(
+                    draftBox: editDraftBox,
+                    onCommit: onCommitEdit,
+                    onCancel: onCancelEdit
+                )
             } else {
                 Text(Self.highlightedAttributedText(
                     item.text,
@@ -666,7 +712,6 @@ struct TodoItemRow: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .contentShape(Rectangle())
                 .onTapGesture(count: 2) {
-                    editingText = item.text
                     onBeginEdit()
                 }
             }
@@ -716,25 +761,12 @@ struct TodoItemRow: View {
                 isHovered = hovering
             }
         }
-        .onAppear {
-            if isEditing {
-                editingText = item.text
-            }
-        }
-        .onChange(of: isEditing) { _, nowEditing in
-            if nowEditing {
-                editingText = item.text
-            }
-        }
         .contextMenu {
             if !isActive {
                 Button("Mark Active", action: onSetActive)
             }
             Button(isDone ? "Mark Pending" : "Mark Done", action: onToggle)
-            Button("Edit") {
-                editingText = item.text
-                onBeginEdit()
-            }
+            Button("Edit", action: onBeginEdit)
             Divider()
             Button("Delete", role: .destructive, action: onDelete)
         }
@@ -786,6 +818,23 @@ struct TodoItemRow: View {
             }
         }
         return result
+    }
+}
+
+@MainActor
+private struct TodoItemInlineEditor: View {
+    @ObservedObject var draftBox: TodoEditSession.DraftBox
+    let onCommit: (String) -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        TextField("Task text", text: $draftBox.text)
+            .textFieldStyle(.plain)
+            .font(.system(size: 12.5))
+            .onSubmit {
+                onCommit(draftBox.text)
+            }
+            .onExitCommand(perform: onCancel)
     }
 }
 

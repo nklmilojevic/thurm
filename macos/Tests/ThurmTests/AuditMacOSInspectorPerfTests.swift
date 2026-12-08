@@ -42,7 +42,13 @@ final class AuditMacOSInspectorPerfTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(seconds))
     }
 
-    // MARK: - 1. DiffFileCard Observation Isolation
+    private func viewDump(_ value: Any, maxDepth: Int = 18) -> String {
+        var out = ""
+        Swift.dump(value, to: &out, maxDepth: maxDepth)
+        return out
+    }
+
+    // MARK: - 1. DiffFileCard Observation Isolation & Callback Freshness
 
     func testDiffFileCardEliminatesObservedObjectFanOutAcrossUnrelatedExpandedFiles() throws {
         let pane = PaneKey.local(9401)
@@ -107,7 +113,6 @@ final class AuditMacOSInspectorPerfTests: XCTestCase {
         XCTAssertGreaterThan(baselineA, 0)
         XCTAssertGreaterThan(baselineB, 0)
 
-        // Select a line in File A: File A must update, while unrelated File B must NOT re-configure.
         let selectableA = try XCTUnwrap(viewA.document.lines.firstIndex(where: \.isSelectable))
         let selectableA2 = try XCTUnwrap(viewA.document.lines.lastIndex(where: \.isSelectable))
         // Prime initial selection so DiffComposerHostSection is mounted and ScrollView height is steady.
@@ -144,17 +149,188 @@ final class AuditMacOSInspectorPerfTests: XCTestCase {
         XCTAssertEqual(viewA.configureCallCountForTesting, afterSelectA)
         XCTAssertEqual(viewB.configureCallCountForTesting, afterSelectB)
 
-        // Collapsing File A must not re-configure still-expanded File B.
+        // Collapsing File A must unmount A, preserve the same mounted DiffContentView instance for B,
+        // and avoid re-configuring B.
         state.toggleFileExpanded(fileA.id)
         pumpMainRunLoop(seconds: 0.10)
         host.layoutSubtreeIfNeeded()
 
-        XCTAssertEqual(viewB.configureCallCountForTesting, afterSelectB)
+        let mountedAfterCollapse = collectSubviews(of: DiffContentView.self, in: host)
+        XCTAssertNil(
+            mountedAfterCollapse.first(where: { $0.filePath == fileA.path }),
+            "Collapsed File A's DiffContentView should be unmounted"
+        )
+        let mountedB = try XCTUnwrap(
+            mountedAfterCollapse.first(where: { $0.filePath == fileB.path }),
+            "File B's DiffContentView should remain mounted after collapsing File A"
+        )
+        XCTAssertTrue(mountedB === viewB, "Collapsing File A must not destroy and recreate File B's DiffContentView")
+        XCTAssertEqual(mountedB.configureCallCountForTesting, afterSelectB)
     }
 
-    // MARK: - 2. TodoInspectorView Stable Group Keys & AttributedString Highlighting
+    func testDiffFileCardAndPatchHostUpdateCustomHooksAndCoordinatorOverrideAcrossEqualInputs() throws {
+        let pane = PaneKey.local(9405)
+        let state = GitDiffInspectorState(focusedPane: pane)
+        state.isConnected = { _ in true }
+        state.supportsGitDiff = { _ in true }
+        state.supportsGitDiffScopes = { _ in true }
 
-    func testTodoInspectorStableGroupKeysSurviveFilteringAndDuplicateTitles() {
+        let file = GitDiffFile(
+            path: "Sources/HookTarget.swift",
+            status: .modified,
+            added: 1,
+            removed: 1,
+            patch: """
+            @@ -1,2 +1,2 @@
+            -let before = 1
+            +let after = 2
+            """
+        )
+        state.fetchDiff = { _, _, completion in
+            completion(.success(GitDiff(root: "/tmp/repo", branch: "main", files: [file])))
+        }
+        state.reloadIfNeeded(paneInfo: makePaneInfo(id: 9405), force: true)
+
+        var firstHandlerCalls = 0
+        var secondHandlerCalls = 0
+        var hooks1 = GitDiffInspectorHooks()
+        hooks1.onTapDiffLine = { _, _, _, _ in firstHandlerCalls += 1 }
+        var hooks2 = GitDiffInspectorHooks()
+        hooks2.onTapDiffLine = { _, _, _, _ in secondHandlerCalls += 1 }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 480),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let host = NSHostingView(rootView: GitDiffInspectorView(state: state, hooks: hooks1))
+        host.frame = window.contentView!.bounds
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        pumpMainRunLoop(seconds: 0.10)
+        host.layoutSubtreeIfNeeded()
+
+        let contentView = try XCTUnwrap(collectSubviews(of: DiffContentView.self, in: host).first)
+        let row = try XCTUnwrap(contentView.document.lines.firstIndex(where: \.isSelectable))
+        let tapPoint = NSPoint(
+            x: contentView.codeStartX + 12,
+            y: DiffContentView.verticalPadding + (CGFloat(row) + 0.5) * contentView.rowHeight
+        )
+        let winPoint = contentView.convert(tapPoint, to: nil)
+        let down1 = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: winPoint, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        ))
+        let up1 = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp, location: winPoint, modifierFlags: [], timestamp: 0,
+            windowNumber: window.windowNumber, context: nil, eventNumber: 2, clickCount: 1, pressure: 0
+        ))
+        contentView.mouseDown(with: down1)
+        contentView.mouseUp(with: up1)
+        XCTAssertEqual(firstHandlerCalls, 1)
+        XCTAssertEqual(secondHandlerCalls, 0)
+
+        // Replace custom callback without changing any rendered diff values.
+        host.rootView = GitDiffInspectorView(state: state, hooks: hooks2)
+        pumpMainRunLoop(seconds: 0.10)
+        host.layoutSubtreeIfNeeded()
+
+        contentView.mouseDown(with: down1)
+        contentView.mouseUp(with: up1)
+        XCTAssertEqual(firstHandlerCalls, 1, "Old custom hook must not fire after hooks replacement")
+        XCTAssertEqual(secondHandlerCalls, 1, "Updated custom hook must fire even when display inputs are unchanged")
+
+        // Also verify swapping reviewCoordinatorOverride on the default path routes taps to the new coordinator.
+        let coord1 = GitDiffReviewCoordinator()
+        let coord2 = GitDiffReviewCoordinator()
+        host.rootView = GitDiffInspectorView(state: state, reviewCoordinatorOverride: coord1)
+        pumpMainRunLoop(seconds: 0.10)
+        host.layoutSubtreeIfNeeded()
+        contentView.mouseDown(with: down1)
+        contentView.mouseUp(with: up1)
+        XCTAssertEqual(coord1.selectedFilePath, file.path)
+        XCTAssertNil(coord2.selectedFilePath)
+
+        host.rootView = GitDiffInspectorView(state: state, reviewCoordinatorOverride: coord2)
+        pumpMainRunLoop(seconds: 0.10)
+        host.layoutSubtreeIfNeeded()
+        contentView.mouseDown(with: down1)
+        contentView.mouseUp(with: up1)
+        XCTAssertEqual(coord2.selectedFilePath, file.path)
+    }
+
+    func testDiffReviewCommentTextViewDeferredHeightMeasuresCurrentText() {
+        var text = ""
+        var measuredHeight: CGFloat = 34
+        let chrome = SessionManager.shared.config.chrome
+
+        func makeView() -> DiffReviewCommentTextView {
+            DiffReviewCommentTextView(
+                text: Binding(get: { text }, set: { text = $0 }),
+                measuredHeight: Binding(get: { measuredHeight }, set: { measuredHeight = $0 }),
+                focusToken: 0,
+                chrome: chrome,
+                onSubmit: {},
+                onCancel: {}
+            )
+        }
+
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 320, height: 200),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
+        let host = NSHostingView(rootView: makeView())
+        host.frame = NSRect(x: 0, y: 0, width: 320, height: 120)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+
+        // Measure genuine single-line and multiline heights first.
+        text = "One line"
+        host.rootView = makeView()
+        host.layoutSubtreeIfNeeded()
+        pumpMainRunLoop(seconds: 0.08)
+        let singleLineHeight = measuredHeight
+
+        let multiline = "Line 1\nLine 2\nLine 3\nLine 4\nLine 5"
+        text = multiline
+        host.rootView = makeView()
+        host.layoutSubtreeIfNeeded()
+        pumpMainRunLoop(seconds: 0.08)
+        let multilineHeight = measuredHeight
+        XCTAssertGreaterThan(multilineHeight, singleLineHeight + 20, "Multiline draft must measure taller than single line")
+
+        // Reset back to single line and settle.
+        text = "One line"
+        host.rootView = makeView()
+        host.layoutSubtreeIfNeeded()
+        pumpMainRunLoop(seconds: 0.08)
+        XCTAssertEqual(measuredHeight, singleLineHeight, accuracy: 0.5)
+
+        // Update to multiline (queues deferred updateHeight()), then immediately reset to single-line
+        // BEFORE the main queue runs the deferred callback.
+        text = multiline
+        host.rootView = makeView()
+        host.layoutSubtreeIfNeeded()
+
+        text = "One line"
+        host.rootView = makeView()
+        host.layoutSubtreeIfNeeded()
+
+        pumpMainRunLoop(seconds: 0.10)
+        XCTAssertEqual(
+            measuredHeight,
+            singleLineHeight,
+            accuracy: 0.5,
+            "Deferred height update must measure current single-line contents rather than stale multiline height"
+        )
+    }
+
+    // MARK: - 2. TodoInspectorView Stable Group Keys, Edit Draft Preservation & Highlighting
+
+    func testTodoInspectorStableGroupKeysSurviveFilteringDuplicateTitlesAndLiteralSuffixes() {
         let list = TodoList(
             list: .pane(9402),
             groups: [
@@ -167,51 +343,146 @@ final class AuditMacOSInspectorPerfTests: XCTestCase {
                 TodoGroup(title: "Verify", progress: nil, items: [
                     TodoItem(id: 3, text: "Check staging deploy", status: .active),
                 ]),
+                TodoGroup(title: "Verify#1", progress: nil, items: [
+                    TodoItem(id: 4, text: "Audit literal suffix", status: .pending),
+                ]),
                 TodoGroup(title: "Ship", progress: nil, items: [
-                    TodoItem(id: 4, text: "Open pull request", status: .pending),
+                    TodoItem(id: 5, text: "Open pull request", status: .pending),
                 ]),
             ],
-            nextID: 5,
+            nextID: 6,
             rev: 1,
             updatedAtMs: 1
         )
 
         let unfiltered = TodoInspectorView.filteredGroups(in: list, query: "")
-        XCTAssertEqual(unfiltered.count, 4)
-        XCTAssertEqual(Set(unfiltered.map(\.id)).count, 4, "Duplicate group titles must produce distinct stable IDs")
+        XCTAssertEqual(unfiltered.count, 5)
+        XCTAssertEqual(
+            Set(unfiltered.map(\.id)).count,
+            5,
+            "Duplicate group titles and literal #1 suffixes must all produce distinct stable IDs"
+        )
         let firstVerifyID = unfiltered[1].id
         let secondVerifyID = unfiltered[2].id
-        let shipID = unfiltered[3].id
+        let literalSuffixID = unfiltered[3].id
+        let shipID = unfiltered[4].id
         XCTAssertNotEqual(firstVerifyID, secondVerifyID)
+        XCTAssertNotEqual(secondVerifyID, literalSuffixID)
 
         // Filtering down to the last group preserves its unfiltered stable key (not positional offset 0).
         let shipFiltered = TodoInspectorView.filteredGroups(in: list, query: "pull")
         XCTAssertEqual(shipFiltered.count, 1)
         XCTAssertEqual(shipFiltered[0].id, shipID)
-        XCTAssertFalse(shipFiltered[0].matches[4, default: []].isEmpty)
+        XCTAssertFalse(shipFiltered[0].matches[5, default: []].isEmpty)
 
         // Filtering down to the second duplicate-titled group preserves its disambiguated key.
         let secondVerifyFiltered = TodoInspectorView.filteredGroups(in: list, query: "deploy")
         XCTAssertEqual(secondVerifyFiltered.count, 1)
         XCTAssertEqual(secondVerifyFiltered[0].id, secondVerifyID)
         XCTAssertNotEqual(secondVerifyFiltered[0].id, firstVerifyID)
+        XCTAssertNotEqual(secondVerifyFiltered[0].id, literalSuffixID)
+
+        // Filtering down to the literal "Verify#1" group preserves its distinct key.
+        let literalFiltered = TodoInspectorView.filteredGroups(in: list, query: "literal")
+        XCTAssertEqual(literalFiltered.count, 1)
+        XCTAssertEqual(literalFiltered[0].id, literalSuffixID)
+    }
+
+    func testTodoEditSessionPreservesUnfinishedDraftAcrossRowDisappearanceWithoutInvalidatingChecklist() {
+        let session = TodoEditSession()
+        let item = TodoItem(id: 42, text: "Original text", status: .pending)
+        let listA = TodoListKey.pane(9406)
+        let listB = TodoListKey.pane(9407)
+
+        var sessionChanges = 0
+        var draftChanges = 0
+        var cancellables: Set<AnyCancellable> = []
+        session.objectWillChange.sink { _ in sessionChanges += 1 }.store(in: &cancellables)
+        session.draftBox.objectWillChange.sink { _ in draftChanges += 1 }.store(in: &cancellables)
+
+        session.beginEditing(host: localHost, list: listA, item: item)
+        XCTAssertTrue(session.isEditing(host: localHost, list: listA, itemID: 42))
+        XCTAssertFalse(session.isEditing(host: localHost, list: listB, itemID: 42))
+        XCTAssertEqual(session.draftBox.text, "Original text")
+
+        // Typing keystrokes mutates only draftBox without invalidating TodoEditSession observers.
+        let baselineSessionChanges = sessionChanges
+        let baselineDraftChanges = draftChanges
+        session.draftBox.text = "Unfinished edit draft"
+        XCTAssertEqual(sessionChanges, baselineSessionChanges, "Draft keystrokes must not invalidate checklist observers")
+        XCTAssertGreaterThan(draftChanges, baselineDraftChanges)
+
+        // Simulate collapsing/reopening the group or filtering the row out and back in:
+        // creating a fresh TodoItemRow for the same item reads the preserved draft from session.draftBox.
+        let chrome = SessionManager.shared.config.chrome
+        let rowView = TodoItemRow(
+            item: item,
+            matchedIndices: [],
+            isEditing: session.isEditing(host: localHost, list: listA, itemID: item.id),
+            editDraftBox: session.draftBox,
+            chrome: chrome,
+            onToggle: {},
+            onSetActive: {},
+            onDelete: {},
+            onBeginEdit: {},
+            onCommitEdit: { _ in },
+            onCancelEdit: {}
+        )
+        let host = NSHostingView(rootView: rowView)
+        host.frame = NSRect(x: 0, y: 0, width: 320, height: 60)
+        host.layoutSubtreeIfNeeded()
+        pumpMainRunLoop(seconds: 0.05)
+
+        XCTAssertEqual(
+            session.draftBox.text,
+            "Unfinished edit draft",
+            "Re-mounting an editing TodoItemRow after collapse/filter must preserve the unfinished draft"
+        )
+
+        // Ending edit discards active target and draft.
+        session.endEditing()
+        XCTAssertFalse(session.isEditing(host: localHost, list: listA, itemID: 42))
+        XCTAssertEqual(session.draftBox.text, "")
     }
 
     func testTodoItemRowHighlightedAttributedTextAndHostRendering() {
         let chrome = SessionManager.shared.config.chrome
+        let text = "Build check"
         let matched: Set<Int> = [0, 1, 5]
         let attributed = TodoItemRow.highlightedAttributedText(
-            "Build check",
+            text,
             matched: matched,
             done: true,
             active: false,
             chrome: chrome
         )
-        XCTAssertEqual(String(attributed.characters), "Build check")
-        XCTAssertGreaterThan(attributed.runs.count, 1, "Matched and unmatched runs should produce distinct attributes")
-        for run in attributed.runs {
-            XCTAssertNotNil(run[AttributeScopes.SwiftUIAttributes.StrikethroughStyleAttribute.self])
+        XCTAssertEqual(String(attributed.characters), text)
+
+        let expectedMatchColor = Color(nsColor: chrome.info)
+        let expectedBaseColor = Color(nsColor: chrome.contentTertiary)
+        let expectedMatchFont = Font.system(size: 12.5, weight: .bold)
+        let expectedBaseFont = Font.system(size: 12.5, weight: .regular)
+
+        var idx = 0
+        var cursor = attributed.startIndex
+        while cursor < attributed.endIndex {
+            let next = attributed.characters.index(after: cursor)
+            let slice = attributed[cursor..<next]
+            let color = slice[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self]
+            let font = slice[AttributeScopes.SwiftUIAttributes.FontAttribute.self]
+            let strike = slice[AttributeScopes.SwiftUIAttributes.StrikethroughStyleAttribute.self]
+            if matched.contains(idx) {
+                XCTAssertEqual(color, expectedMatchColor, "Matched character at index \(idx) must use accent color")
+                XCTAssertEqual(font, expectedMatchFont, "Matched character at index \(idx) must use bold font")
+            } else {
+                XCTAssertEqual(color, expectedBaseColor, "Unmatched character at index \(idx) must use base color")
+                XCTAssertEqual(font, expectedBaseFont, "Unmatched character at index \(idx) must use base font")
+            }
+            XCTAssertNotNil(strike, "Done task character at index \(idx) must keep strikethrough style")
+            cursor = next
+            idx += 1
         }
+        XCTAssertEqual(idx, text.count)
 
         let todoController = TodoInspectorController(focusedPane: .local(9403))
         todoController.loadViewIfNeeded()
@@ -289,39 +560,33 @@ final class AuditMacOSInspectorPerfTests: XCTestCase {
         XCTAssertEqual(controller.state.chrome.isDark, altConfig.theme.isDark)
         XCTAssertEqual(chromeEmissions, 1, "Back-to-back theme ticks for the same theme should publish chrome once")
 
-        // Teardown detaches subscriptions so subsequent pane/theme ticks no longer mutate state.
+        // Teardown detaches BOTH pane and theme subscriptions so subsequent ticks no longer mutate state.
         controller.teardown()
         let postTeardownGit = GitInfo(root: "/repo-b", branch: "feat", added: 555, removed: 0)
         let postTeardownInfo = makePaneInfo(id: 9411, git: postTeardownGit)
         SessionManager.shared.panes[paneB] = postTeardownInfo
         AgentStreamStore.shared.notePaneInfoUpdated(postTeardownInfo)
         XCTAssertNotEqual(controller.state.focusedGitSummary, postTeardownGit)
+
+        SessionManager.shared.config = savedConfig
+        AgentStreamStore.shared.bumpThemeRevision()
+        TodoStore.shared.bumpTheme()
+        XCTAssertEqual(chromeEmissions, 1, "Theme subscriptions must stay detached after teardown")
+        XCTAssertEqual(controller.state.chrome.isDark, altConfig.theme.isDark)
     }
 
-    func testInspectorModeBarAccessibilitySemanticsAndMultiModeHosting() {
-        XCTAssertEqual(InspectorModeSegmentButton.closeButtonAccessibilityLabel, "Hide Inspector")
-        XCTAssertEqual(InspectorModeSegmentButton.accessibilityTraits(selected: true), .isSelected)
-        XCTAssertEqual(InspectorModeSegmentButton.accessibilityTraits(selected: false), [])
-        XCTAssertEqual(
-            InspectorModeSegmentButton.accessibilityLabel(
-                labelText: "Tasks",
-                todoSummary: TodoSummary(done: 2, active: 1, total: 5, progress: 0.5, activeText: "Work"),
-                hasDirtyDiff: false
-            ),
-            "Tasks, 2 of 5 done"
-        )
-        XCTAssertEqual(
-            InspectorModeSegmentButton.accessibilityLabel(labelText: "Diff", todoSummary: nil, hasDirtyDiff: true),
-            "Diff, uncommitted changes"
-        )
-        XCTAssertEqual(
-            InspectorModeSegmentButton.accessibilityLabel(labelText: "Diff", todoSummary: nil, hasDirtyDiff: false),
-            "Diff"
-        )
-
-        // Verify InspectorController hosts cleanly across Tasks, Diff, and scrollable (>3) plugin modes.
+    func testInspectorModeBarAccessibilityModifiersAndModeSwitching() {
         let store = PluginWidgetStore()
         let pane = PaneKey.local(9412)
+        let savedPane = SessionManager.shared.panes[pane]
+        defer {
+            if let savedPane { SessionManager.shared.panes[pane] = savedPane }
+            else { SessionManager.shared.panes.removeValue(forKey: pane) }
+        }
+        SessionManager.shared.panes[pane] = makePaneInfo(
+            id: 9412,
+            git: GitInfo(root: "/repo", branch: "main", added: 3, removed: 1)
+        )
         store.applySnapshot(
             PluginWidgetsSnapshot(
                 badges: [],
@@ -333,6 +598,7 @@ final class AuditMacOSInspectorPerfTests: XCTestCase {
             ),
             for: localHost
         )
+
         let controller = InspectorController(focusedPane: pane, mode: .diff, widgetStore: store)
         controller.setVisible(true)
         controller.loadViewIfNeeded()
@@ -341,10 +607,56 @@ final class AuditMacOSInspectorPerfTests: XCTestCase {
         pumpMainRunLoop(seconds: 0.08)
         XCTAssertEqual(controller.state.availableModes().count, 4)
 
-        controller.mode = .plugin(plugin: "p1", panelId: "one")
-        controller.view.layoutSubtreeIfNeeded()
+        // Inspect actual rendered SwiftUI modifiers on InspectorCloseButton and InspectorModeBar segments.
+        let closeDump = viewDump(InspectorCloseButton(chrome: controller.state.chrome, onClose: {}).renderBody(isHovered: false))
+        XCTAssertTrue(
+            closeDump.contains("AccessibilityAttachmentModifier")
+                && closeDump.contains("LabelKey")
+                && closeDump.contains("Hide Inspector"),
+            "InspectorCloseButton must attach 'Hide Inspector' accessibility label modifier"
+        )
+
+        let modeBar = InspectorModeBar(
+            state: controller.state,
+            todoStore: TodoStore.shared,
+            widgetStore: store,
+            chrome: controller.state.chrome,
+            onClose: {}
+        )
+        let diffSelectedDump = viewDump(modeBar.modeSegment(.diff, allowTruncation: false).renderBody(isHovered: false))
+        let tasksUnselectedDump = viewDump(modeBar.modeSegment(.tasks, allowTruncation: false).renderBody(isHovered: false))
+        XCTAssertTrue(
+            diffSelectedDump.contains("TraitsKey") && diffSelectedDump.contains("Diff, uncommitted changes"),
+            "Selected Diff segment must carry .isSelected trait and dirty-diff accessibility label"
+        )
+        XCTAssertFalse(
+            tasksUnselectedDump.contains("TraitsKey"),
+            "Unselected Tasks segment must not carry .isSelected trait"
+        )
+
+        // Switch mode to .tasks and confirm .isSelected moves from Diff to Tasks.
         controller.mode = .tasks
         controller.view.layoutSubtreeIfNeeded()
+        let diffAfterSwitchDump = viewDump(modeBar.modeSegment(.diff, allowTruncation: false).renderBody(isHovered: false))
+        let tasksAfterSwitchDump = viewDump(modeBar.modeSegment(.tasks, allowTruncation: false).renderBody(isHovered: false))
+        XCTAssertFalse(
+            diffAfterSwitchDump.contains("TraitsKey"),
+            "Deselected Diff segment must drop .isSelected trait after mode switch"
+        )
+        XCTAssertTrue(
+            tasksAfterSwitchDump.contains("TraitsKey"),
+            "Newly selected Tasks segment must carry .isSelected trait after mode switch"
+        )
+
+        controller.mode = .plugin(plugin: "p1", panelId: "one")
+        controller.view.layoutSubtreeIfNeeded()
+        let pluginSelectedDump = viewDump(
+            modeBar.modeSegment(.plugin(plugin: "p1", panelId: "one"), allowTruncation: false).renderBody(isHovered: false)
+        )
+        XCTAssertTrue(
+            pluginSelectedDump.contains("TraitsKey") && pluginSelectedDump.contains("Alpha"),
+            "Selected plugin segment must carry .isSelected trait and sanitized title"
+        )
         controller.teardown()
     }
 
@@ -401,6 +713,27 @@ final class AuditMacOSInspectorPerfTests: XCTestCase {
             "Re-rendering unchanged plugin markdown must hit the pre-parsed cache instead of re-parsing"
         )
 
+        // Canonically equivalent Unicode link paths (composed vs decomposed é) must key by UTF-8 bytes
+        // so each preserves its exact destination URL.
+        let composedMD = "[Menu](https://example.com/caf\u{00E9})"
+        let decomposedMD = "[Menu](https://example.com/cafe\u{0301})"
+        let composedBlocks = PluginWidgetMarkdown.cachedIdentifiedBlocks(for: composedMD)
+        let decomposedBlocks = PluginWidgetMarkdown.cachedIdentifiedBlocks(for: decomposedMD)
+        let expectedComposed = PluginWidgetMarkdown.parse(composedMD)
+        let expectedDecomposed = PluginWidgetMarkdown.parse(decomposedMD)
+        XCTAssertEqual(composedBlocks.map(\.block), expectedComposed)
+        XCTAssertEqual(decomposedBlocks.map(\.block), expectedDecomposed)
+        XCTAssertNotEqual(
+            composedBlocks.map(\.block),
+            decomposedBlocks.map(\.block),
+            "Composed and decomposed Unicode URLs must not collide in the Markdown cache"
+        )
+
+        // Markdown block IDs stay unique even when literal text contains occurrence-like suffixes.
+        let suffixBlocks = PluginWidgetMarkdown.identify(PluginWidgetMarkdown.parse("- x\n- x\n- x#1"))
+        XCTAssertEqual(suffixBlocks.count, 3)
+        XCTAssertEqual(Set(suffixBlocks.map(\.id)).count, 3, "Literal #1 suffix must not collide with duplicate block IDs")
+
         // Markdown cache stays bounded and deduplicates oversized inputs after sanitization.
         let oversizedA = String(repeating: "x", count: PluginWidgetBounds.maxMarkdownBytes + 128) + "A"
         let oversizedB = String(repeating: "x", count: PluginWidgetBounds.maxMarkdownBytes + 128) + "B"
@@ -417,7 +750,8 @@ final class AuditMacOSInspectorPerfTests: XCTestCase {
         }
         XCTAssertLessThanOrEqual(PluginWidgetMarkdown.cacheEntryCountForTesting, 64)
 
-        // Stable node & list item identities survive prepending new siblings and disambiguate duplicates.
+        // Stable node & list item identities survive prepending new siblings, preserve row identity,
+        // and keep occurrence numbers separate from literal content suffixes.
         let baseNodes: [PluginWidgetNode] = [
             .keyValue(key: "Branch", value: "main", tone: .neutral, monospace: true),
             .progress(value: 1, max: 4, label: "Upload", sublabel: "25%", style: .bar, tone: .accent),
@@ -434,10 +768,35 @@ final class AuditMacOSInspectorPerfTests: XCTestCase {
         let prependedIDs = Array(PluginWidgetIdentity.stableNodes(prependedNodes).dropFirst().map(\.id))
         XCTAssertEqual(baseIDs, prependedIDs, "Prepending a sibling or updating live values must preserve node IDs")
 
+        // Prepending a row alongside existing rows with distinct buttons preserves existing row IDs.
+        let rowA: PluginWidgetNode = .row(children: [
+            .button(id: "btn-a", label: "A", icon: nil, style: .secondary, disabled: false, action: nil),
+        ])
+        let rowB: PluginWidgetNode = .row(children: [
+            .button(id: "btn-b", label: "B", icon: nil, style: .secondary, disabled: false, action: nil),
+        ])
+        let rowNew: PluginWidgetNode = .row(children: [
+            .button(id: "btn-new", label: "New", icon: nil, style: .primary, disabled: false, action: nil),
+        ])
+        let originalRowIDs = PluginWidgetIdentity.stableNodes([rowA, rowB]).map(\.id)
+        let prependedRowIDs = Array(PluginWidgetIdentity.stableNodes([rowNew, rowA, rowB]).dropFirst().map(\.id))
+        XCTAssertEqual(originalRowIDs, prependedRowIDs, "Prepending a row must preserve existing row identities")
+
+        // Sibling nodes and list items with literal "#1" suffixes never collide with duplicate disambiguators.
+        let suffixTextNodes: [PluginWidgetNode] = [
+            .text(text: "Build", tone: .neutral, style: .body, multiline: false),
+            .text(text: "Build", tone: .neutral, style: .body, multiline: false),
+            .text(text: "Build#1", tone: .neutral, style: .body, multiline: false),
+        ]
+        XCTAssertEqual(Set(PluginWidgetIdentity.stableNodes(suffixTextNodes).map(\.id)).count, 3)
+
         let itemsA = [
             PluginListItem(id: "job-1", title: "Build", badge: "1/2"),
-            PluginListItem(title: "Dup"),
-            PluginListItem(title: "Dup"),
+            PluginListItem(title: "Build"),
+            PluginListItem(title: "Build"),
+            PluginListItem(title: "Build#1"),
+            PluginListItem(title: "a|b", subtitle: ""),
+            PluginListItem(title: "a", subtitle: "b"),
         ]
         let itemsB = [
             PluginListItem(id: "job-0", title: "Prep"),
@@ -446,6 +805,6 @@ final class AuditMacOSInspectorPerfTests: XCTestCase {
         let stableA = PluginWidgetIdentity.stableListItems(itemsA)
         let stableB = PluginWidgetIdentity.stableListItems(itemsB)
         XCTAssertEqual(stableA[0].id, stableB[1].id, "Explicit PluginListItem.id must remain stable when prepending items")
-        XCTAssertNotEqual(stableA[1].id, stableA[2].id, "Duplicate unnamed items must receive distinct disambiguated IDs")
+        XCTAssertEqual(Set(stableA.map(\.id)).count, itemsA.count, "Duplicate titles, literal suffixes, and delimiter chars must stay unique")
     }
 }

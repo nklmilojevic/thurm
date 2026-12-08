@@ -708,7 +708,10 @@ struct DiffReviewCommentTextView: NSViewRepresentable {
             context.coordinator.suppressTextChange = true
             tv.string = text
             context.coordinator.suppressTextChange = false
-            context.coordinator.updateHeight(deferBindingUpdate: true)
+            let coordinator = context.coordinator
+            DispatchQueue.main.async { [weak coordinator] in
+                coordinator?.updateHeight()
+            }
         }
         if context.coordinator.lastFocusToken != focusToken {
             context.coordinator.lastFocusToken = focusToken
@@ -765,7 +768,7 @@ struct DiffReviewCommentTextView: NSViewRepresentable {
             updateHeight()
         }
 
-        func updateHeight(deferBindingUpdate: Bool = false) {
+        func updateHeight() {
             guard let tv = textView,
                   let layoutManager = tv.layoutManager,
                   let textContainer = tv.textContainer else { return }
@@ -773,16 +776,7 @@ struct DiffReviewCommentTextView: NSViewRepresentable {
             let rect = layoutManager.usedRect(for: textContainer)
             let clamped = min(110, max(28, ceil(rect.height) + 8))
             if abs(parent.measuredHeight - clamped) > 0.5 {
-                if deferBindingUpdate {
-                    DispatchQueue.main.async { [weak self] in
-                        guard let self else { return }
-                        if abs(self.parent.measuredHeight - clamped) > 0.5 {
-                            self.parent.measuredHeight = clamped
-                        }
-                    }
-                } else {
-                    parent.measuredHeight = clamped
-                }
+                parent.measuredHeight = clamped
             }
         }
     }

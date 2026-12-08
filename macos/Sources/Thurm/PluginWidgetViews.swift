@@ -70,8 +70,8 @@ enum PluginWidgetMarkdown {
     }
 
     private static let maxCachedMarkdownEntries = 64
-    @MainActor private static var parsedCache: [String: [IdentifiedBlock]] = [:]
-    @MainActor private static var cacheInsertionOrder: [String] = []
+    @MainActor private static var parsedCache: [Data: [IdentifiedBlock]] = [:]
+    @MainActor private static var cacheInsertionOrder: [Data] = []
     @MainActor private(set) static var cacheMissParseCountForTesting: Int = 0
 
     @MainActor
@@ -83,15 +83,19 @@ enum PluginWidgetMarkdown {
 
     @MainActor
     static func cachedIdentifiedBlocks(for raw: String) -> [IdentifiedBlock] {
-        if raw.utf8.count <= PluginWidgetBounds.maxMarkdownBytes, let cached = parsedCache[raw] {
-            return cached
+        if raw.utf8.count <= PluginWidgetBounds.maxMarkdownBytes {
+            let rawKey = Data(raw.utf8)
+            if let cached = parsedCache[rawKey] {
+                return cached
+            }
         }
         let sanitized = PluginWidgetSanitizer.sanitizeText(
             raw,
             allowMultiline: true,
             maxBytes: PluginWidgetBounds.maxMarkdownBytes
         )
-        if let cached = parsedCache[sanitized] {
+        let cacheKey = Data(sanitized.utf8)
+        if let cached = parsedCache[cacheKey] {
             return cached
         }
         cacheMissParseCountForTesting += 1
@@ -100,8 +104,8 @@ enum PluginWidgetMarkdown {
             cacheInsertionOrder.removeFirst()
             parsedCache.removeValue(forKey: oldest)
         }
-        parsedCache[sanitized] = identified
-        cacheInsertionOrder.append(sanitized)
+        parsedCache[cacheKey] = identified
+        cacheInsertionOrder.append(cacheKey)
         return identified
     }
 
@@ -115,7 +119,7 @@ enum PluginWidgetMarkdown {
             let base = blockKey(block)
             let occurrence = counts[base, default: 0]
             counts[base] = occurrence + 1
-            let id = occurrence == 0 ? base : "\(base)#\(occurrence)"
+            let id = "\(occurrence):\(base)"
             return IdentifiedBlock(id: id, block: block)
         }
     }
@@ -368,7 +372,7 @@ struct StablePluginElement<Element>: Identifiable {
 
 enum PluginWidgetIdentity {
     static func stableNodes(_ nodes: [PluginWidgetNode]) -> [StablePluginElement<PluginWidgetNode>] {
-        disambiguate(nodes, baseKey: nodeBaseKey)
+        disambiguate(nodes) { nodeBaseKey($0, depth: 0) }
     }
 
     static func stableListItems(_ items: [PluginListItem]) -> [StablePluginElement<PluginListItem>] {
@@ -376,7 +380,8 @@ enum PluginWidgetIdentity {
             if let explicit = item.id, !explicit.isEmpty {
                 return "id:\(explicit)"
             }
-            return "item:\(item.title)|\(item.subtitle ?? "")"
+            let sub = item.subtitle ?? ""
+            return "item:\(item.title.utf8.count):\(item.title):\(sub)"
         }
     }
 
@@ -390,17 +395,24 @@ enum PluginWidgetIdentity {
             let base = baseKey(item)
             let occurrence = counts[base, default: 0]
             counts[base] = occurrence + 1
-            let id = occurrence == 0 ? base : "\(base)#\(occurrence)"
+            let id = "\(occurrence):\(base)"
             return StablePluginElement(id: id, element: item)
         }
     }
 
-    private static func nodeBaseKey(_ node: PluginWidgetNode) -> String {
+    private static func nodeBaseKey(_ node: PluginWidgetNode, depth: Int) -> String {
         switch node {
         case .section(let title, _):
             return "section:\(title ?? "")"
-        case .row:
-            return "row"
+        case .row(let children):
+            guard depth < PluginWidgetBounds.maxDepth, !children.isEmpty else {
+                return "row"
+            }
+            let childKeys = children.map { child -> String in
+                let key = nodeBaseKey(child, depth: depth + 1)
+                return "\(key.utf8.count):\(key)"
+            }.joined(separator: ",")
+            return "row(\(children.count))[\(childKeys)]"
         case .text(let text, _, let style, _):
             return "text:\(style.rawValue):\(String(text.prefix(48)))"
         case .markdown(let text):

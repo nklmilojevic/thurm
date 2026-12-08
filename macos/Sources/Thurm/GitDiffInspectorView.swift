@@ -374,6 +374,18 @@ struct GitDiffInspectorHooks {
     var selectedLineIndices: ClosedRange<Int>? = nil
     var onTapDiffLine: ((GitDiffFile, [DiffLine], Int, Bool) -> Void)? = nil
     var inlineComposerView: ((GitDiffFile) -> AnyView)? = nil
+
+    var hasCustomCallbacks: Bool {
+        onReviewFile != nil
+            || onReviewHunk != nil
+            || onOpenInNeovim != nil
+            || onOpenInLeaf != nil
+            || onQuickLook != nil
+            || leafActionTitle != nil
+            || canQuickLook != nil
+            || onTapDiffLine != nil
+            || inlineComposerView != nil
+    }
 }
 
 // MARK: - Appearance Snapshot
@@ -1125,6 +1137,8 @@ private struct DiffFilesListSection: View {
                 let activeSelectionRange = hooks.selectedLineIndices ?? reviewCoordinator.selectedLineIndices
                 let hasAnySelectionAnchor = reviewCoordinator.selectionAnchorIndex != nil || activeSelectionRange != nil
                 let nvimMode = GitDiffQuickActions.neovimOpenMode(for: focusedPane)
+                let coordinatorID = ObjectIdentifier(reviewCoordinator)
+                let hasCustomCallbacks = hooks.hasCustomCallbacks
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 10) {
                         ForEach(diff.files) { file in
@@ -1137,13 +1151,14 @@ private struct DiffFilesListSection: View {
                                 file: file,
                                 diffRevision: state.diffRevision,
                                 focusedPane: focusedPane,
+                                coordinatorID: coordinatorID,
                                 isExpanded: state.expandedFiles.contains(file.id),
                                 activeLineRange: activeLineRange,
                                 hasRangeAnchor: hasRangeAnchor,
                                 nvimMode: nvimMode,
                                 nvimEnabled: nvimEnabled,
                                 appearance: appearance,
-                                hasCustomInlineComposer: hooks.inlineComposerView != nil,
+                                bypassEquatableOptimization: hasCustomCallbacks,
                                 actions: makeCardActions(file: file, diff: diff, focusedPane: focusedPane)
                             )
                             .equatable()
@@ -1313,23 +1328,25 @@ private struct DiffFileCard: View, Equatable {
     let file: GitDiffFile
     let diffRevision: UInt64
     let focusedPane: PaneKey
+    let coordinatorID: ObjectIdentifier
     let isExpanded: Bool
     let activeLineRange: ClosedRange<Int>?
     let hasRangeAnchor: Bool
     let nvimMode: NeovimOpenMode
     let nvimEnabled: Bool
     let appearance: DiffRenderAppearance
-    let hasCustomInlineComposer: Bool
+    let bypassEquatableOptimization: Bool
     let actions: DiffFileCardActions
 
     @State private var copiedFilePath: String? = nil
 
     nonisolated static func == (lhs: DiffFileCard, rhs: DiffFileCard) -> Bool {
-        guard !lhs.hasCustomInlineComposer && !rhs.hasCustomInlineComposer else {
+        guard !lhs.bypassEquatableOptimization && !rhs.bypassEquatableOptimization else {
             return false
         }
         return lhs.diffRevision == rhs.diffRevision
             && lhs.focusedPane == rhs.focusedPane
+            && lhs.coordinatorID == rhs.coordinatorID
             && lhs.isExpanded == rhs.isExpanded
             && lhs.activeLineRange == rhs.activeLineRange
             && lhs.hasRangeAnchor == rhs.hasRangeAnchor
@@ -1450,9 +1467,11 @@ private struct DiffFileCard: View, Equatable {
                     DiffFilePatchHost(
                         file: file,
                         diffRevision: diffRevision,
+                        coordinatorID: coordinatorID,
                         appearance: appearance,
                         activeLineRange: activeLineRange,
                         hasRangeAnchor: hasRangeAnchor,
+                        bypassEquatableOptimization: bypassEquatableOptimization,
                         scrollOffset: actions.scrollOffset,
                         onScrollOffsetChange: actions.onScrollOffsetChange,
                         onReviewHunk: actions.onReviewHunk,
@@ -1556,9 +1575,11 @@ private struct DiffFileCard: View, Equatable {
 private struct DiffFilePatchHost: View, Equatable {
     let file: GitDiffFile
     let diffRevision: UInt64
+    let coordinatorID: ObjectIdentifier
     let appearance: DiffRenderAppearance
     let activeLineRange: ClosedRange<Int>?
     let hasRangeAnchor: Bool
+    let bypassEquatableOptimization: Bool
     let scrollOffset: @MainActor () -> CGPoint?
     let onScrollOffsetChange: @MainActor (CGPoint) -> Void
     let onReviewHunk: @MainActor (DiffLine.HunkHeaderInfo) -> Void
@@ -1567,7 +1588,11 @@ private struct DiffFilePatchHost: View, Equatable {
     @State private var loadedDoc: KeyedHighlightState<ParsedDiffDocument>? = nil
 
     nonisolated static func == (lhs: DiffFilePatchHost, rhs: DiffFilePatchHost) -> Bool {
-        lhs.diffRevision == rhs.diffRevision
+        guard !lhs.bypassEquatableOptimization && !rhs.bypassEquatableOptimization else {
+            return false
+        }
+        return lhs.diffRevision == rhs.diffRevision
+            && lhs.coordinatorID == rhs.coordinatorID
             && lhs.activeLineRange == rhs.activeLineRange
             && lhs.hasRangeAnchor == rhs.hasRangeAnchor
             && lhs.appearance == rhs.appearance
