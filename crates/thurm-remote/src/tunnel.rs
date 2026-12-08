@@ -850,11 +850,19 @@ impl Drop for Supervisor {
     }
 }
 
-struct HoldEnd {
-    reason: String,
-    /// True when the tunnel was dropped by a failed requested probe (wake/network reset or
-    /// client disconnect check), so `run` bypasses accumulated backoff.
-    probe_failed: bool,
+enum HoldOutcome {
+    Ended {
+        reason: String,
+        /// True when the tunnel was dropped by a failed requested probe (wake/network reset or
+        /// client disconnect check), so `run` bypasses accumulated backoff.
+        probe_failed: bool,
+    },
+    Failed {
+        failure: Failure,
+        /// True when a requested wake/restart probe failed during fresh dial, so `run` resets
+        /// accumulated backoff instead of sleeping up to `MAX_BACKOFF`.
+        probe_failed: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -1461,7 +1469,7 @@ impl Inner {
                 Ok(link) => {
                     let connected = Instant::now();
                     let ended = match link {
-                        Link::Ssh(tunnel) => Ok(self.hold(tunnel)),
+                        Link::Ssh(tunnel) => self.hold(tunnel),
                         Link::Tailnet(relay) => self.hold_relay(relay),
                     };
                     let healthy = connected.elapsed() >= HEALTHY_AFTER;
@@ -1471,16 +1479,43 @@ impl Inner {
                     if self.stopped() {
                         break;
                     }
-                    let end = match ended {
-                        Ok(end) => end,
+                    match ended {
+                        HoldOutcome::Ended {
+                            reason,
+                            probe_failed,
+                        } => {
+                            self.set(|s| {
+                                s.phase = Phase::Reconnecting;
+                                s.message = Some(reason);
+                                s.tunnel_pid = None;
+                                s.via = None;
+                            });
+                            // A settings edit, a healthy tunnel dropping (e.g. after sleep), or a
+                            // requested wake/restart probe finding a dead tunnel reconnects
+                            // immediately without waiting out accumulated backoff.
+                            if self.reconfigured.swap(false, Ordering::SeqCst)
+                                || healthy
+                                || probe_failed
+                            {
+                                attempt = 0;
+                                continue;
+                            }
+                        }
                         // The host refused, or its daemon went down: as on the first connection.
-                        Err(f) => {
+                        HoldOutcome::Failed {
+                            failure,
+                            probe_failed,
+                        } => {
                             self.set(|s| {
                                 s.tunnel_pid = None;
                                 s.via = None;
                             });
-                            if self.report(f) {
+                            let restarted = self.report(failure);
+                            if restarted || probe_failed {
                                 attempt = 0;
+                            }
+                            if restarted {
+                                continue;
                             }
                             let delay = backoff(attempt);
                             attempt = attempt.saturating_add(1);
@@ -1491,22 +1526,6 @@ impl Inner {
                             }
                             continue;
                         }
-                    };
-                    self.set(|s| {
-                        s.phase = Phase::Reconnecting;
-                        s.message = Some(end.reason);
-                        s.tunnel_pid = None;
-                        s.via = None;
-                    });
-                    // A settings edit, a healthy tunnel dropping (e.g. after sleep), or a
-                    // requested wake/restart probe finding a dead tunnel reconnects immediately
-                    // without waiting out accumulated backoff.
-                    if self.reconfigured.swap(false, Ordering::SeqCst)
-                        || healthy
-                        || end.probe_failed
-                    {
-                        attempt = 0;
-                        continue;
                     }
                 }
                 Err(Failure::Cancelled) => {
@@ -2215,29 +2234,29 @@ impl Inner {
     /// Watches a connected tailnet relay until a restart or a failed connection finds the
     /// host gone, or stop. Returns why it ended, or a failure classified like a first
     /// connection's (the host refused this Mac, its daemon went down).
-    fn hold_relay(&self, relay: Relay) -> Result<HoldEnd, Failure> {
+    fn hold_relay(&self, relay: Relay) -> HoldOutcome {
         let local = self.local_socket();
         loop {
             let restart = self
                 .wait(Some(Duration::from_millis(500)))
                 .is_some_and(KickMode::should_probe);
             if self.stopped() {
-                return Ok(HoldEnd {
+                return HoldOutcome::Ended {
                     reason: "stopped".into(),
                     probe_failed: false,
-                });
+                };
             }
             if !self.remote.lock().enabled {
-                return Ok(HoldEnd {
+                return HoldOutcome::Ended {
                     reason: "disabled".into(),
                     probe_failed: false,
-                });
+                };
             }
             if self.reconfigured.load(Ordering::SeqCst) {
-                return Ok(HoldEnd {
+                return HoldOutcome::Ended {
                     reason: "the host's settings changed".into(),
                     probe_failed: false,
-                });
+                };
             }
             if let Some(via) = relay.shared.route.lock().take()
                 && self.status.lock().via != Some(via)
@@ -2255,24 +2274,27 @@ impl Inner {
             match ping(&local, PROBE_TIMEOUT) {
                 Ok((_, build)) => self.note_build(build),
                 Err(PingError::Protocol(_)) => {
-                    return Ok(HoldEnd {
+                    return HoldOutcome::Ended {
                         reason: "the daemon there now speaks another protocol".into(),
                         probe_failed: restart,
-                    });
+                    };
                 }
                 Err(e) => {
                     // The fresh connection's own failure says best what happened.
                     let latest = relay.shared.failure.lock().take().or(failed);
                     return match latest {
-                        Some(RelayFailure::Open(e)) => Err(self.tailnet_failure(e)),
-                        Some(RelayFailure::Local(m)) => Ok(HoldEnd {
+                        Some(RelayFailure::Open(e)) => HoldOutcome::Failed {
+                            failure: self.tailnet_failure(e),
+                            probe_failed: restart,
+                        },
+                        Some(RelayFailure::Local(m)) => HoldOutcome::Ended {
                             reason: m,
                             probe_failed: restart,
-                        }),
-                        None => Ok(HoldEnd {
+                        },
+                        None => HoldOutcome::Ended {
                             reason: format!("the connection stopped answering ({e:?})"),
                             probe_failed: restart,
-                        }),
+                        },
                     };
                 }
             }
@@ -2291,11 +2313,11 @@ impl Inner {
 
     /// Watches a connected tunnel until ssh exits, a restart finds it dead, or stop.
     /// Returns why it ended and whether a requested probe triggered the drop.
-    fn hold(&self, mut tunnel: Tunnel) -> HoldEnd {
+    fn hold(&self, mut tunnel: Tunnel) -> HoldOutcome {
         let local = self.local_socket();
         loop {
             if tunnel.wg_tunnel.as_ref().is_some_and(|t| !t.is_alive()) {
-                return HoldEnd {
+                return HoldOutcome::Ended {
                     reason: "WireGuard tunnel closed".into(),
                     probe_failed: false,
                 };
@@ -2307,7 +2329,7 @@ impl Inner {
                 } else {
                     last_line(&err)
                 };
-                return HoldEnd {
+                return HoldOutcome::Ended {
                     reason,
                     probe_failed: false,
                 };
@@ -2316,19 +2338,19 @@ impl Inner {
                 .wait(Some(Duration::from_millis(500)))
                 .is_some_and(KickMode::should_probe);
             if self.stopped() {
-                return HoldEnd {
+                return HoldOutcome::Ended {
                     reason: "stopped".into(),
                     probe_failed: false,
                 };
             }
             if !self.remote.lock().enabled {
-                return HoldEnd {
+                return HoldOutcome::Ended {
                     reason: "disabled".into(),
                     probe_failed: false,
                 };
             }
             if self.reconfigured.load(Ordering::SeqCst) {
-                return HoldEnd {
+                return HoldOutcome::Ended {
                     reason: "the host's settings changed".into(),
                     probe_failed: false,
                 };
@@ -2337,7 +2359,7 @@ impl Inner {
                 match ping(&local, SSH_PROBE_TIMEOUT) {
                     Ok((_, build)) => self.note_build(build),
                     Err(PingError::Protocol(_)) => {
-                        return HoldEnd {
+                        return HoldOutcome::Ended {
                             reason: "the daemon there now speaks another protocol".into(),
                             probe_failed: true,
                         };
@@ -2348,7 +2370,7 @@ impl Inner {
                         {
                             crate::wireguard::WgPool::shared().invalidate_if_same(key, wg);
                         }
-                        return HoldEnd {
+                        return HoldOutcome::Ended {
                             reason: "the connection stopped answering".into(),
                             probe_failed: true,
                         };
@@ -4026,6 +4048,101 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(2),
             "blackholed Hello cancel took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn tailnet_hold_relay_preserves_probe_failed_on_dial_failure() {
+        let dir = scratch("tnprobe");
+        let name = format!("tnp{}", std::process::id());
+        let local = dir.join(format!("{name}.sock"));
+        let dial_sock = dir.join("d.sock");
+        fakes::dial_socket(&dial_sock);
+
+        let remote = RemoteConfig {
+            name: name.clone(),
+            host: "me@fake".into(),
+            tailnet: Some("ws://127.0.0.1:1".into()),
+            enabled: true,
+            ..Default::default()
+        };
+        let make_inner = || Inner {
+            remote: Mutex::new(remote.clone()),
+            ssh: Mutex::new(None),
+            wireguard: Mutex::new(None),
+            status: Mutex::new(Status::new(&remote)),
+            wake: Mutex::new(WakeState::default()),
+            cached_remote_socket: Mutex::new(None),
+            reconfigured: AtomicBool::new(false),
+            settings: AtomicU64::new(0),
+            connecting: Mutex::new(None),
+            cond: Condvar::new(),
+            stop: AtomicBool::new(false),
+            listener: Box::new(|_| {}),
+            write_state: false,
+            remote_dir: Some(dir.clone()),
+        };
+
+        let target = thurm_config::parse_remote_tailnet("ws://127.0.0.1:1").unwrap();
+
+        // 1. Requested wake reset probe whose fresh tailnet dial fails must preserve
+        //    `probe_failed == true` so `run` resets accumulated backoff.
+        let inner = make_inner();
+        let relay = Relay::start(
+            UnixListener::bind(&local).unwrap(),
+            target.clone(),
+            dial_sock.clone(),
+            &name,
+        )
+        .unwrap();
+        inner.wake.lock().pending = Some(KickMode::Reset);
+        let outcome = inner.hold_relay(relay);
+        let _ = std::fs::remove_file(&local);
+        assert!(
+            matches!(
+                outcome,
+                HoldOutcome::Failed {
+                    probe_failed: true,
+                    ..
+                }
+            ),
+            "expected Failed with probe_failed=true on reset probe dial error, got {:?}",
+            match outcome {
+                HoldOutcome::Ended {
+                    reason,
+                    probe_failed,
+                } => format!("Ended({reason}, probe_failed={probe_failed})"),
+                HoldOutcome::Failed {
+                    failure,
+                    probe_failed,
+                } => format!("Failed({failure:?}, probe_failed={probe_failed})"),
+            }
+        );
+
+        // 2. Unrequested background relay failure must keep `probe_failed == false`.
+        let inner2 = make_inner();
+        let relay2 = Relay::start(
+            UnixListener::bind(&local).unwrap(),
+            target,
+            dial_sock,
+            &name,
+        )
+        .unwrap();
+        *relay2.shared.failure.lock() = Some(RelayFailure::Open(OpenError::Connect(
+            ConnectError::Unreachable("dial refused".into()),
+        )));
+        let outcome2 = inner2.hold_relay(relay2);
+        let _ = std::fs::remove_file(&local);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            matches!(
+                outcome2,
+                HoldOutcome::Failed {
+                    probe_failed: false,
+                    ..
+                }
+            ),
+            "expected Failed with probe_failed=false on unrequested relay failure"
         );
     }
 }
