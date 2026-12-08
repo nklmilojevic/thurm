@@ -477,6 +477,7 @@ fn smooth_resize_and_cursor_shader_settings_parse_and_roundtrip() {
     assert!(def.terminal.smooth_resize);
     assert_eq!(def.cursor.shader, CursorShader::None);
     assert!(def.cursor.shader_custom_path.is_empty());
+    assert_eq!(def.cursor.shader_min_distance, 2);
 
     let shipped = Config::parse_strict(DEFAULT_CONFIG_TOML).unwrap();
     assert_eq!(
@@ -514,9 +515,20 @@ fn smooth_resize_and_cursor_shader_settings_parse_and_roundtrip() {
     assert!(Config::parse("[cursor]\nshader = \"invalid_shader\"\n").is_err());
     assert!(Config::parse("[cursor]\nshader_custom_path = \"bad\\u0000path\"\n").is_err());
 
+    for distance in [0u32, 1, 5, 1000] {
+        let cfg = Config::parse(&format!("[cursor]\nshader_min_distance = {distance}\n")).unwrap();
+        assert_eq!(cfg.cursor.shader_min_distance, distance);
+    }
+    for bad in [
+        "[cursor]\nshader_min_distance = -1\n",
+        "[cursor]\nshader_min_distance = 1001\n",
+    ] {
+        assert!(Config::parse(bad).is_err(), "{bad}");
+    }
+
     let parsed = Config::parse(
         "[terminal]\nsmooth_resize = false\n\
-         [cursor]\nshader = \"blaze_tapered\"\nshader_custom_path = \"~/.config/thurm/cursor.glsl\"\n",
+         [cursor]\nshader = \"blaze_tapered\"\nshader_custom_path = \"~/.config/thurm/cursor.glsl\"\nshader_min_distance = 4\n",
     )
     .unwrap();
     assert!(!parsed.terminal.smooth_resize);
@@ -525,6 +537,7 @@ fn smooth_resize_and_cursor_shader_settings_parse_and_roundtrip() {
         parsed.cursor.shader_custom_path,
         "~/.config/thurm/cursor.glsl"
     );
+    assert_eq!(parsed.cursor.shader_min_distance, 4);
 
     let dir = std::env::temp_dir().join(format!("thurm-cursor-shader-settings-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
@@ -540,10 +553,23 @@ fn smooth_resize_and_cursor_shader_settings_parse_and_roundtrip() {
         &serde_json::json!("/tmp/custom_cursor.glsl"),
     )
     .unwrap();
+    settings::set_at(&cfg_path, "cursor.shader_min_distance", &serde_json::json!(5)).unwrap();
     assert!(settings::set_at(
         &cfg_path,
         "cursor.shader_custom_path",
         &serde_json::json!("bad\0path"),
+    )
+    .is_err());
+    assert!(settings::set_at(
+        &cfg_path,
+        "cursor.shader_min_distance",
+        &serde_json::json!(-1),
+    )
+    .is_err());
+    assert!(settings::set_at(
+        &cfg_path,
+        "cursor.shader_min_distance",
+        &serde_json::json!(1001),
     )
     .is_err());
 
@@ -552,6 +578,7 @@ fn smooth_resize_and_cursor_shader_settings_parse_and_roundtrip() {
     assert!(!reloaded.terminal.smooth_resize);
     assert_eq!(reloaded.cursor.shader, CursorShader::Comet);
     assert_eq!(reloaded.cursor.shader_custom_path, "/tmp/custom_cursor.glsl");
+    assert_eq!(reloaded.cursor.shader_min_distance, 5);
 
     let view = settings::view_at(&cfg_path);
     let items = view["settings"].as_array().unwrap();
@@ -559,11 +586,21 @@ fn smooth_resize_and_cursor_shader_settings_parse_and_roundtrip() {
         "terminal.smooth_resize",
         "cursor.shader",
         "cursor.shader_custom_path",
+        "cursor.shader_min_distance",
     ] {
         let item = items.iter().find(|s| s["key"] == key).unwrap();
         assert_eq!(item["source"], "overlay", "{key}");
         assert!(!item["doc"].as_str().unwrap().is_empty(), "{key}");
     }
+    let min_dist = items
+        .iter()
+        .find(|s| s["key"] == "cursor.shader_min_distance")
+        .unwrap();
+    assert_eq!(min_dist["kind"], "int");
+    assert_eq!(min_dist["default"], 2);
+    assert_eq!(min_dist["value"], 5);
+    assert_eq!(min_dist["min"], 0.0);
+    assert_eq!(min_dist["max"], 1000.0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

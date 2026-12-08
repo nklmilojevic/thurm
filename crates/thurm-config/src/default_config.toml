@@ -142,6 +142,8 @@ thickness = 2.0
 shader = "none"
 # Optional path to a custom Shadertoy-compatible GLSL fragment shader (.glsl).
 shader_custom_path = ""
+# Minimum same-line horizontal cursor jump (in cells) that triggers the trail shader (0 = animate every move).
+shader_min_distance = 2
 
 [colors]
 # Built-in: thurm, thurm-light, tokyo-night, catppuccin-mocha, catppuccin-latte,

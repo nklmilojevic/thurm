@@ -337,7 +337,8 @@ tab. It accepts `http://` and `https://` URLs.
   with **Customize Theme** in the command palette.
 - Thurm has these visual settings: smooth row reflow on resize
   (`terminal.smooth_resize`), animated cursor trail shaders (`cursor.shader`
-  presets, or custom GLSL with `cursor.shader_custom_path`), a pulse on copied text
+  presets, custom GLSL with `cursor.shader_custom_path`, and minimum horizontal
+  jump threshold `cursor.shader_min_distance`), a pulse on copied text
   (`terminal.copy_pulse`), rounded selection corners
   (`terminal.selection_corner_radius`), linear glyph blending
   (`colors.linear_blending`), and padding filled with the edge color
