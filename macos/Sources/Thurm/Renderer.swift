@@ -47,6 +47,17 @@ enum PaddingExtendMode: String, Sendable {
     case off, automatic, always
 }
 
+/// Strategy used to pick padding colors when `PaddingExtendMode` is active.
+enum PaddingExtendStyle: Sendable {
+    /// Extend each edge cell's background outward into the adjacent margin.
+    case edgeCells
+    /// Fill outer padding uniformly with the grid's strict-majority (>50%) background color
+    /// when it differs from the terminal's default background. Avoids extruding partial-row
+    /// highlights (such as cursorline) or multi-segment statuslines across large chrome/safe-area
+    /// insets.
+    case dominantBackground
+}
+
 /// Vertical anchor for primary-screen terminal output (`[terminal] terminal_anchor`).
 enum TerminalAnchorMode: String, Sendable {
     case top, bottom
@@ -1629,6 +1640,8 @@ struct RenderParams: MacOSMainActor {
     var colors = ColorAdjustments()
     /// Edge-cell background extension into window padding (`off`, `automatic` in alt-screen, `always`).
     var paddingExtend: PaddingExtendMode = .automatic
+    /// Strategy used when `paddingExtend` is active.
+    var paddingExtendStyle: PaddingExtendStyle = .edgeCells
     /// Linear-space perceptual glyph coverage gamma correction.
     var linearBlending: Bool = false
     /// Selection highlight corner radius in pixels (0 = square; clamped in shader).
@@ -2634,6 +2647,37 @@ final class TerminalRenderer: MacOSMainActor {
         guard dominantRGB != info.background else { return nil }
         return (dominantRGB, adjustedPaddingColor(dominantRGB, defaultBg: info.background,
                                                    foreground: info.foreground, params: p))
+    }
+
+    private func dominantGridBackground(info: thurm_grid_info, cols: Int, visibleRows: Int) -> UInt32? {
+        let totalCells = cols * visibleRows
+        guard totalCells > 0, snapshot.cells.count >= totalCells else { return nil }
+        var candidate: UInt32 = info.background
+        var balance = 0
+        for r in 0..<visibleRows {
+            let base = r * cols
+            for c in 0..<cols {
+                let bg = resolvedCellBackground(in: snapshot.cells, offset: base, col: c, info: info) ?? info.background
+                if balance == 0 {
+                    candidate = bg
+                    balance = 1
+                } else if bg == candidate {
+                    balance += 1
+                } else {
+                    balance -= 1
+                }
+            }
+        }
+        guard candidate != info.background else { return nil }
+        var count = 0
+        for r in 0..<visibleRows {
+            let base = r * cols
+            for c in 0..<cols {
+                let bg = resolvedCellBackground(in: snapshot.cells, offset: base, col: c, info: info) ?? info.background
+                if bg == candidate { count += 1 }
+            }
+        }
+        return count * 2 > totalCells ? candidate : nil
     }
 
     private func resolvedCellBackground(in cells: [thurm_cell],
@@ -4195,6 +4239,29 @@ final class TerminalRenderer: MacOSMainActor {
                 color: rgba(color),
                 kind: QuadKind.solid
             ))
+        }
+
+        if p.paddingExtendStyle == .dominantBackground {
+            guard let bg = dominantGridBackground(info: info, cols: cols, visibleRows: visibleRows) else {
+                return
+            }
+            if anchorY <= 0, gridY0 > 0 {
+                appendClamped(0, 0, vw, gridY0, color: bg)
+            }
+            if bottomEdgeY < vh {
+                appendClamped(0, bottomEdgeY, vw, vh - bottomEdgeY, color: bg)
+            }
+            let sideY0 = max(0, gridY0)
+            let sideY1 = min(vh, bottomEdgeY)
+            if sideY1 > sideY0 {
+                if gridX0 > 0 {
+                    appendClamped(0, sideY0, gridX0, sideY1 - sideY0, color: bg)
+                }
+                if gridX1 < vw {
+                    appendClamped(gridX1, sideY0, vw - gridX1, sideY1 - sideY0, color: bg)
+                }
+            }
+            return
         }
 
         func emitHorizontalBand(y: Float, height: Float, cells: [thurm_cell], offset: Int) {
