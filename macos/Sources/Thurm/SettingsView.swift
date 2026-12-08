@@ -2265,7 +2265,7 @@ private struct ThemeRow: View {
                     choices: choices,
                     onSelect: { choose($0) },
                     onChooseFile: {
-                        if let path = store.chooseThemeFile() { choose(path) }
+                        store.chooseThemeFile(forKey: item.key, isLight: slot == .light, fallbackText: item.text)
                     },
                     maxWidth: 240,
                     accessibilityLabel: slot == .light ? "Light Theme" : "Dark Theme"

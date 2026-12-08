@@ -129,6 +129,7 @@ struct WireGuardSettingsView: View {
                         initialURL: url,
                         existingNames: existingNames,
                         remotes: remotes,
+                        filePanelService: store.filePanelService,
                         onDismiss: { activeSheet = nil }
                     )
                 }
@@ -184,18 +185,49 @@ struct WireGuardSettingsView: View {
         }
     }
 
-    private func chooseConfFile() {
-        let panel = NSOpenPanel()
-        panel.message = "Choose a WireGuard .conf file to import."
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        if let confType = UTType(filenameExtension: "conf") {
-            panel.allowedContentTypes = [confType]
-            panel.allowsOtherFileTypes = true
+    static var confFileOpenOptions: FilePanelService.OpenOptions {
+        let confType = UTType(filenameExtension: "conf")
+        return FilePanelService.OpenOptions(
+            message: "Choose a WireGuard .conf file to import.",
+            allowedContentTypes: confType.map { [$0] },
+            allowsMultipleSelection: false,
+            canChooseFiles: true,
+            canChooseDirectories: false
+        )
+    }
+
+    static func presentConfFilePicker(
+        using filePanelService: FilePanelService,
+        window: NSWindow?,
+        onSelect: @escaping @MainActor (URL) -> Void
+    ) {
+        filePanelService.open(options: confFileOpenOptions, window: window) { urls in
+            guard let url = urls?.first else { return }
+            onSelect(url)
         }
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        activeSheet = .importConf(url)
+    }
+
+    static func applySelectedConfURL(
+        _ url: URL,
+        fileURL: inout URL,
+        failure: inout String?,
+        name: inout String,
+        existingNames: Set<String>
+    ) {
+        fileURL = url
+        failure = nil
+        if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            name = WireGuardProfileRules.uniqueSuggestedName(
+                fromConfFilename: url.path,
+                existing: existingNames
+            )
+        }
+    }
+
+    private func chooseConfFile() {
+        Self.presentConfFilePicker(using: store.filePanelService, window: store.window) { url in
+            activeSheet = .importConf(url)
+        }
     }
 }
 
@@ -342,6 +374,7 @@ private struct ImportWireGuardSheet: View {
     let initialURL: URL
     let existingNames: Set<String>
     @ObservedObject var remotes: RemoteHosts
+    let filePanelService: FilePanelService
     let onDismiss: () -> Void
 
     @Environment(\.settingsTheme) private var theme
@@ -360,11 +393,13 @@ private struct ImportWireGuardSheet: View {
         initialURL: URL,
         existingNames: Set<String>,
         remotes: RemoteHosts,
+        filePanelService: FilePanelService = .shared,
         onDismiss: @escaping () -> Void
     ) {
         self.initialURL = initialURL
         self.existingNames = existingNames
         self.remotes = remotes
+        self.filePanelService = filePanelService
         self.onDismiss = onDismiss
         _fileURL = State(initialValue: initialURL)
         _name = State(initialValue: WireGuardProfileRules.uniqueSuggestedName(
@@ -484,22 +519,13 @@ private struct ImportWireGuardSheet: View {
     }
 
     private func chooseDifferentFile() {
-        let panel = NSOpenPanel()
-        panel.message = "Choose a WireGuard .conf file to import."
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        if let confType = UTType(filenameExtension: "conf") {
-            panel.allowedContentTypes = [confType]
-            panel.allowsOtherFileTypes = true
-        }
-        guard panel.runModal() == .OK, let url = panel.url else { return }
-        fileURL = url
-        failure = nil
-        if trimmedName.isEmpty {
-            name = WireGuardProfileRules.uniqueSuggestedName(
-                fromConfFilename: url.path,
-                existing: existingNames
+        WireGuardSettingsView.presentConfFilePicker(using: filePanelService, window: nil) { url in
+            WireGuardSettingsView.applySelectedConfURL(
+                url,
+                fileURL: &fileURL,
+                failure: &failure,
+                name: &name,
+                existingNames: existingNames
             )
         }
     }
