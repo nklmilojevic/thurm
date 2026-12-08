@@ -2599,6 +2599,7 @@ final class TerminalRenderer: MacOSMainActor {
         cachedRows.removeAll(keepingCapacity: true)
         dirtyRowFlags.removeAll(keepingCapacity: true)
         cachedConfig = nil
+        cachedDominantBg = nil
         lastRebuiltRowCount = 0
         lastDrawParams = nil
         clearResizeTransition()
@@ -2649,35 +2650,106 @@ final class TerminalRenderer: MacOSMainActor {
                                                    foreground: info.foreground, params: p))
     }
 
-    private func dominantGridBackground(info: thurm_grid_info, cols: Int, visibleRows: Int) -> UInt32? {
-        let totalCells = cols * visibleRows
-        guard totalCells > 0, snapshot.cells.count >= totalCells else { return nil }
+    private struct DominantBgCacheKey: Equatable {
+        let revision: UInt64
+        let colLower: Int
+        let colUpper: Int
+        let rowLower: Int
+        let rowUpper: Int
+        let includePeek: Bool
+        let background: UInt32
+        let foreground: UInt32
+        let colors: ColorAdjustments
+    }
+
+    private var cachedDominantBg: (key: DominantBgCacheKey, result: UInt32?)?
+    #if DEBUG
+    private(set) var dominantBgComputeCountForTesting = 0
+    #endif
+
+    private func dominantGridBackground(info: thurm_grid_info,
+                                        cols: Int,
+                                        colRange: Range<Int>,
+                                        rowRange: Range<Int>,
+                                        includePeek: Bool,
+                                        colorAdjustments: ColorAdjustments) -> UInt32? {
+        let visibleCols = colRange.count
+        let visibleRowCount = rowRange.count
+        let peekCount = includePeek ? visibleCols : 0
+        let totalCells = visibleCols * visibleRowCount + peekCount
+        guard totalCells > 0,
+              visibleCols > 0,
+              colRange.upperBound <= cols,
+              rowRange.upperBound * cols <= snapshot.cells.count,
+              !includePeek || snapshot.peekCells.count >= cols else {
+            return nil
+        }
+        let cacheKey = DominantBgCacheKey(
+            revision: snapshot.revision,
+            colLower: colRange.lowerBound,
+            colUpper: colRange.upperBound,
+            rowLower: rowRange.lowerBound,
+            rowUpper: rowRange.upperBound,
+            includePeek: includePeek,
+            background: info.background,
+            foreground: info.foreground,
+            colors: colorAdjustments
+        )
+        if let cached = cachedDominantBg, cached.key == cacheKey {
+            return cached.result
+        }
+        #if DEBUG
+        dominantBgComputeCountForTesting += 1
+        #endif
+
         var candidate: UInt32 = info.background
         var balance = 0
-        for r in 0..<visibleRows {
+        @inline(__always)
+        func vote(_ bg: UInt32) {
+            if balance == 0 {
+                candidate = bg
+                balance = 1
+            } else if bg == candidate {
+                balance += 1
+            } else {
+                balance -= 1
+            }
+        }
+        if includePeek {
+            for c in colRange {
+                vote(resolvedCellBackground(in: snapshot.peekCells, offset: 0, col: c, info: info) ?? info.background)
+            }
+        }
+        for r in rowRange {
             let base = r * cols
-            for c in 0..<cols {
-                let bg = resolvedCellBackground(in: snapshot.cells, offset: base, col: c, info: info) ?? info.background
-                if balance == 0 {
-                    candidate = bg
-                    balance = 1
-                } else if bg == candidate {
-                    balance += 1
-                } else {
-                    balance -= 1
+            for c in colRange {
+                vote(resolvedCellBackground(in: snapshot.cells, offset: base, col: c, info: info) ?? info.background)
+            }
+        }
+        let result: UInt32?
+        if balance > 0, candidate != info.background {
+            var count = 0
+            if includePeek {
+                for c in colRange {
+                    if (resolvedCellBackground(in: snapshot.peekCells, offset: 0, col: c, info: info) ?? info.background) == candidate {
+                        count += 1
+                    }
                 }
             }
-        }
-        guard candidate != info.background else { return nil }
-        var count = 0
-        for r in 0..<visibleRows {
-            let base = r * cols
-            for c in 0..<cols {
-                let bg = resolvedCellBackground(in: snapshot.cells, offset: base, col: c, info: info) ?? info.background
-                if bg == candidate { count += 1 }
+            for r in rowRange {
+                let base = r * cols
+                for c in colRange {
+                    if (resolvedCellBackground(in: snapshot.cells, offset: base, col: c, info: info) ?? info.background) == candidate {
+                        count += 1
+                    }
+                }
             }
+            result = count * 2 > totalCells ? candidate : nil
+        } else {
+            result = nil
         }
-        return count * 2 > totalCells ? candidate : nil
+        cachedDominantBg = (key: cacheKey, result: result)
+        return result
     }
 
     private func resolvedCellBackground(in cells: [thurm_cell],
@@ -4242,7 +4314,28 @@ final class TerminalRenderer: MacOSMainActor {
         }
 
         if p.paddingExtendStyle == .dominantBackground {
-            guard let bg = dominantGridBackground(info: info, cols: cols, visibleRows: visibleRows) else {
+            guard (anchorY <= 0 && gridY0 > 0) || bottomEdgeY < vh || gridX0 > 0 || gridX1 < vw else {
+                return
+            }
+            guard fcw > 0, fch > 0 else { return }
+            let colLower = max(0, min(cols, Int(floor((0 - gridX0) / fcw))))
+            let colUpper = max(colLower, min(cols, Int(ceil((vw - gridX0) / fcw))))
+            let clipY0 = max(0, gridY0)
+            let clipY1 = min(vh, bottomEdgeY)
+            guard clipY1 > clipY0 else { return }
+            let rowLower = max(0, min(visibleRows, Int(floor((clipY0 - gridY0 - p.scrollY) / fch))))
+            let rowUpper = max(rowLower, min(visibleRows, Int(ceil((clipY1 - gridY0 - p.scrollY) / fch))))
+            let includePeek = usePeek
+                && (gridY0 + p.scrollY > clipY0)
+                && (gridY0 - fch + p.scrollY < clipY1)
+            guard let bg = dominantGridBackground(
+                info: info,
+                cols: cols,
+                colRange: colLower..<colUpper,
+                rowRange: rowLower..<rowUpper,
+                includePeek: includePeek,
+                colorAdjustments: p.colors
+            ) else {
                 return
             }
             if anchorY <= 0, gridY0 > 0 {
@@ -4251,15 +4344,11 @@ final class TerminalRenderer: MacOSMainActor {
             if bottomEdgeY < vh {
                 appendClamped(0, bottomEdgeY, vw, vh - bottomEdgeY, color: bg)
             }
-            let sideY0 = max(0, gridY0)
-            let sideY1 = min(vh, bottomEdgeY)
-            if sideY1 > sideY0 {
-                if gridX0 > 0 {
-                    appendClamped(0, sideY0, gridX0, sideY1 - sideY0, color: bg)
-                }
-                if gridX1 < vw {
-                    appendClamped(gridX1, sideY0, vw - gridX1, sideY1 - sideY0, color: bg)
-                }
+            if gridX0 > 0 {
+                appendClamped(0, clipY0, gridX0, clipY1 - clipY0, color: bg)
+            }
+            if gridX1 < vw {
+                appendClamped(gridX1, clipY0, vw - gridX1, clipY1 - clipY0, color: bg)
             }
             return
         }
