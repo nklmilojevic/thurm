@@ -486,6 +486,129 @@ final class RendererPolishTests: XCTestCase {
         XCTAssertEqual(pix.bgra(x: 4, y: 4).r, 0x10)
     }
 
+    func testPaddingExtendDominantBackgroundStyle() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let renderer = TerminalRenderer()
+        let layer = PolishMetalLayer()
+        layer.device = ctx.device
+
+        let padX = 16
+        let padY = 24
+        let cols = 10
+        let rows = 6
+        let cw = shaper.cellWidth
+        let ch = shaper.cellHeight
+        let vw = padX * 2 + cols * cw
+        let vh = padY * 2 + rows * ch
+        layer.drawableSize = CGSize(width: vw, height: vh)
+
+        var info = thurm_grid_info()
+        info.cols = UInt16(cols)
+        info.rows = UInt16(rows)
+        info.foreground = 0xFFFFFF
+        info.background = 0x1E1E2E
+        info.selection_bg = 0xFF00FF
+        info.modes = TermMode.altScreen
+
+        // 1. Default-bg editor with cursorline on row 0 and colored statusline on bottom row:
+        // outer padding stays info.background (no extrusion).
+        var cells = [thurm_cell](repeating: makeCell(bg: 0x1E1E2E, flags: CellFlag.defaultBackground), count: cols * rows)
+        for c in 2..<cols { cells[c] = makeCell(bg: 0x45475A, flags: 0) }
+        for c in 0..<cols { cells[(rows - 1) * cols + c] = makeCell(bg: c < 3 ? 0xA6E3A1 : 0x585B70, flags: 0) }
+        renderer.snapshot.applyTestFrame(info: info, cells: cells)
+
+        var params = makeParams(shaper: shaper, vw: vw, vh: vh, padX: padX, padY: padY, paddingExtend: .automatic)
+        params.paddingExtendStyle = .dominantBackground
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        var pix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(pix.bgra(x: vw / 2, y: 4).r, 0x1E)
+        XCTAssertEqual(pix.bgra(x: padX + 4, y: vh - 4).r, 0x1E)
+
+        // 2. Dominant custom theme bg (>50%) fills all 4 padding edges cleanly without extruding
+        // row 0 cursorline or bottom statusline.
+        var gruvbox = [thurm_cell](repeating: makeCell(bg: 0x282828, flags: 0), count: cols * rows)
+        for c in 2..<cols { gruvbox[c] = makeCell(bg: 0x45475A, flags: 0) }
+        for c in 0..<cols { gruvbox[(rows - 1) * cols + c] = makeCell(bg: 0xA6E3A1, flags: 0) }
+        info.generation &+= 1
+        info.dirty_rows = UInt64.max
+        renderer.snapshot.applyTestFrame(info: info, cells: gruvbox)
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        pix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(pix.bgra(x: vw / 2, y: 4).r, 0x28)
+        XCTAssertEqual(pix.bgra(x: padX + 4, y: vh - 4).r, 0x28)
+        XCTAssertEqual(pix.bgra(x: 4, y: vh / 2).r, 0x28)
+        XCTAssertEqual(pix.bgra(x: vw - 4, y: vh / 2).r, 0x28)
+
+        // Cursor-only redraw on the same snapshot must reuse the cached majority color.
+        let computeCountAfterGruvbox = renderer.dominantBgComputeCountForTesting
+        var blinked = params
+        blinked.cursorOn = !params.cursorOn
+        XCTAssertTrue(renderer.draw(layer: layer, params: blinked))
+        XCTAssertEqual(renderer.dominantBgComputeCountForTesting, computeCountAfterGruvbox)
+
+        // 3. Exact 50/50 split (no strict majority) falls back to info.background.
+        var split = [thurm_cell](repeating: makeCell(bg: 0x282828, flags: 0), count: cols * rows)
+        for r in (rows / 2)..<rows {
+            for c in 0..<cols { split[r * cols + c] = makeCell(bg: 0x404060, flags: 0) }
+        }
+        info.generation &+= 1
+        info.dirty_rows = UInt64.max
+        renderer.snapshot.applyTestFrame(info: info, cells: split)
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        pix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(pix.bgra(x: vw / 2, y: 4).r, 0x1E)
+        XCTAssertEqual(pix.bgra(x: vw / 2, y: vh - 4).r, 0x1E)
+
+        // 4. Clipped viewport excludes offscreen rows/columns from the majority vote.
+        var clippedCells = [thurm_cell](repeating: makeCell(bg: 0x1E1E2E, flags: CellFlag.defaultBackground), count: cols * rows)
+        for r in 2..<rows {
+            for c in 0..<cols {
+                clippedCells[r * cols + c] = makeCell(bg: 0x28A028, flags: 0)
+            }
+        }
+        info.generation &+= 1
+        info.dirty_rows = UInt64.max
+        renderer.snapshot.applyTestFrame(info: info, cells: clippedCells)
+        let clippedVH = padY + 2 * ch
+        layer.drawableSize = CGSize(width: vw, height: clippedVH)
+        var clippedParams = makeParams(shaper: shaper, vw: vw, vh: clippedVH, padX: padX, padY: padY, paddingExtend: .automatic)
+        clippedParams.paddingExtendStyle = .dominantBackground
+        XCTAssertTrue(renderer.draw(layer: layer, params: clippedParams))
+        pix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(pix.bgra(x: 4, y: padY + ch / 2).r, 0x1E, "Clipped offscreen rows must not swing side padding color")
+        XCTAssertEqual(pix.bgra(x: 4, y: padY + ch / 2).g, 0x1E)
+        XCTAssertEqual(pix.bgra(x: 4, y: padY + ch / 2).b, 0x2E)
+
+        // 4b. Clipped columns also excluded from the majority vote.
+        var clippedColsCells = [thurm_cell](repeating: makeCell(bg: 0x1E1E2E, flags: CellFlag.defaultBackground), count: cols * rows)
+        for r in 0..<rows {
+            for c in 3..<cols {
+                clippedColsCells[r * cols + c] = makeCell(bg: 0x28A028, flags: 0)
+            }
+        }
+        info.generation &+= 1
+        info.dirty_rows = UInt64.max
+        renderer.snapshot.applyTestFrame(info: info, cells: clippedColsCells)
+        let clippedVW = padX + 3 * cw
+        layer.drawableSize = CGSize(width: clippedVW, height: vh)
+        var clippedColParams = makeParams(shaper: shaper, vw: clippedVW, vh: vh, padX: padX, padY: padY, paddingExtend: .automatic)
+        clippedColParams.paddingExtendStyle = .dominantBackground
+        XCTAssertTrue(renderer.draw(layer: layer, params: clippedColParams))
+        pix = readTexture(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(pix.bgra(x: 4, y: padY + ch / 2).r, 0x1E, "Clipped offscreen columns must not swing side padding color")
+
+        // 5. Zero-padding viewport covering the full grid skips voting entirely.
+        let exactW = cols * cw
+        let exactH = rows * ch
+        layer.drawableSize = CGSize(width: exactW, height: exactH)
+        var zeroPadParams = makeParams(shaper: shaper, vw: exactW, vh: exactH, padX: 0, padY: 0, paddingExtend: .automatic)
+        zeroPadParams.paddingExtendStyle = .dominantBackground
+        let computeCountBeforeZeroPad = renderer.dominantBgComputeCountForTesting
+        XCTAssertTrue(renderer.draw(layer: layer, params: zeroPadParams))
+        XCTAssertEqual(renderer.dominantBgComputeCountForTesting, computeCountBeforeZeroPad)
+    }
+
     // MARK: - 4. Rounded Selection Corners, Concave Fillets & Fractional Scroll
 
     func testSelectionCornerRadiusClamping() {
