@@ -154,6 +154,7 @@ final class TerminalAccessibility {
 
         struct RowSelection {
             let row: Int
+            let lineStart: Int
             let lineEnd: Int
             let text: String
             let ranges: [NSRange]
@@ -204,6 +205,7 @@ final class TerminalAccessibility {
 
             rowSelections.append(RowSelection(
                 row: r,
+                lineStart: lineStart,
                 lineEnd: lineEnd,
                 text: rowText,
                 ranges: rowRanges,
@@ -216,64 +218,31 @@ final class TerminalAccessibility {
 
         // Merge consecutive stream-selected rows across their separating newline while keeping
         // rectangular/block or discontiguous selections as separate AX ranges.
-        var mergedRanges: [NSRange] = []
-        var openStreamStart: Int?
-        var openStreamEnd: Int?
-        var prevRow: RowSelection?
-
-        func flushStream() {
-            if let start = openStreamStart, let end = openStreamEnd, end > start {
-                mergedRanges.append(NSRange(location: start, length: end - start))
+        var ranges: [NSRange] = []
+        var openRow: Int?
+        for row in rowSelections {
+            let bridgesPrev = openRow == row.row - 1 && row.connectsFromPrev
+            if bridgesPrev, let lastIdx = ranges.indices.last {
+                let prevStart = ranges[lastIdx].location
+                if let first = row.ranges.first, first.location == row.lineStart {
+                    ranges[lastIdx] = NSRange(location: prevStart, length: NSMaxRange(first) - prevStart)
+                    ranges.append(contentsOf: row.ranges.dropFirst())
+                } else {
+                    ranges[lastIdx] = NSRange(location: prevStart, length: row.lineStart - prevStart)
+                    ranges.append(contentsOf: row.ranges)
+                }
+            } else if !row.ranges.isEmpty {
+                ranges.append(contentsOf: row.ranges)
+            } else if row.connectsToNext {
+                ranges.append(NSRange(location: row.lineEnd, length: 0))
             }
-            openStreamStart = nil
-            openStreamEnd = nil
+            openRow = row.connectsToNext ? row.row : nil
         }
 
-        for current in rowSelections {
-            let continuesPrev = prevRow.map {
-                $0.row + 1 == current.row && $0.connectsToNext && current.connectsFromPrev
-            } ?? false
-
-            if continuesPrev {
-                let lineStart = lineStarts[current.row]
-                if openStreamStart == nil, let prev = prevRow {
-                    openStreamStart = prev.lineEnd
-                }
-                if let first = current.ranges.first, first.location == lineStart {
-                    openStreamEnd = NSMaxRange(first)
-                    if current.ranges.count > 1 || !current.connectsToNext {
-                        flushStream()
-                        mergedRanges.append(contentsOf: current.ranges.dropFirst())
-                    }
-                } else {
-                    openStreamEnd = lineStart
-                    if !current.connectsToNext {
-                        flushStream()
-                        mergedRanges.append(contentsOf: current.ranges)
-                    }
-                }
-            } else {
-                flushStream()
-                if current.connectsToNext {
-                    if let last = current.ranges.last {
-                        mergedRanges.append(contentsOf: current.ranges.dropLast())
-                        openStreamStart = last.location
-                        openStreamEnd = NSMaxRange(last)
-                    } else {
-                        openStreamStart = current.lineEnd
-                        openStreamEnd = current.lineEnd
-                    }
-                } else {
-                    mergedRanges.append(contentsOf: current.ranges)
-                }
-            }
-            prevRow = current
-        }
-        flushStream()
-
-        guard !mergedRanges.isEmpty else { return nil }
+        let nonEmptyRanges = ranges.filter { $0.length > 0 }
+        guard !nonEmptyRanges.isEmpty else { return nil }
         let selectedText = rowSelections.map(\.text).joined(separator: "\n")
-        return (selectedText, mergedRanges)
+        return (selectedText, nonEmptyRanges)
     }
 
     /// Speaks new output a moment after it stops arriving, so a burst is one announcement.
