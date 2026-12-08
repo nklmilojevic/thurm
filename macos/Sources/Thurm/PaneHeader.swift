@@ -26,6 +26,7 @@ final class PaneHeader: NSView {
     var pane: PaneKey? { surface.paneKey }
     weak var content: TabContentView?
 
+    private let dragHandle = PaneDragHandle()
     private let icon = NSImageView()
     private let dot = NSView()
     private let title = NSTextField(labelWithString: "")
@@ -53,10 +54,18 @@ final class PaneHeader: NSView {
     private var hasDiffStats = false
     private var hasPluginBadges = false
     private var iconKind: PaneIcon?
+    private var baseLeadingInset: CGFloat = PaneHeader.leading
+    private var headerHovered = false
+    private lazy var dragHandleLeading = dragHandle.leadingAnchor.constraint(
+        equalTo: leadingAnchor,
+        constant: max(2, Self.leading - 2)
+    )
     private lazy var iconLeading = icon.leadingAnchor.constraint(equalTo: leadingAnchor, constant: Self.leading)
     private lazy var pluginBadgeMaxWidth = pluginBadgeStack.widthAnchor.constraint(lessThanOrEqualToConstant: 400)
     static let minDiffBadgeHeaderWidth: CGFloat = 320
     static let minPluginBadgeWidth: CGFloat = 56
+    static let dragHandleWidth: CGFloat = 18
+    static let dragHandleAdvance: CGFloat = 18
 
     struct ProgramBackground: Equatable {
         let rgb: UInt32
@@ -66,20 +75,27 @@ final class PaneHeader: NSView {
     /// Top-edge program background tint when `window.program_header_color` is active.
     var programBackground: ProgramBackground? = nil
     /// Hover-reveal overlay header (`window.pane_headers = "hover"`): paints its own opaque/tinted surface over the terminal grid.
-    var isHoverOverlay = false
-
-    static let leading: CGFloat = 10
-
-    /// Where the icon starts: past the titlebar's controls when they overlap the header.
-    var leadingInset: CGFloat {
-        get { iconLeading.constant }
-        set {
-            if iconLeading.constant != newValue {
-                iconLeading.constant = newValue
-                needsLayout = true
+    var isHoverOverlay = false {
+        didSet {
+            if isHoverOverlay != oldValue {
+                syncDragHandleVisibility()
             }
         }
     }
+
+    static let leading: CGFloat = 10
+
+    var leadingInset: CGFloat {
+        get { baseLeadingInset }
+        set {
+            guard baseLeadingInset != newValue else { return }
+            baseLeadingInset = newValue
+            updateLeadingLayout()
+        }
+    }
+
+    private var canDragPane: Bool { content?.canDragSplitSurface(surface) == true }
+    private var isDragHandleVisible: Bool { !dragHandle.isHidden }
 
     convenience init(pane: PaneKey) {
         self.init(surface: .pane(pane))
@@ -168,13 +184,29 @@ final class PaneHeader: NSView {
             if action == #selector(toggleFloat) { floatButton = b }
             if action == #selector(minimize) { minimizeButton = b }
         }
-        for v in [icon, dot, title, statusLabel, badgeStack, buttons] as [NSView] {
+        dragHandle.isHidden = true
+        dragHandle.onStateChange = { [weak self] in
+            self?.syncDragHandleVisibility()
+        }
+        dragHandle.onDragStart = { [weak self] event in
+            guard let self, let content = self.content else { return }
+            content.focusSurface(self.surface)
+            content.trackPaneDragSurface(self.surface, from: event, allowTabEdges: false)
+        }
+        dragHandle.onDragEnd = { [weak self] in
+            self?.syncHoverWithCurrentPointer()
+        }
+        for v in [dragHandle, icon, dot, title, statusLabel, badgeStack, buttons] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
         }
         let minTitleWidth = title.widthAnchor.constraint(greaterThanOrEqualToConstant: 48)
         minTitleWidth.priority = .defaultHigh
         NSLayoutConstraint.activate([
+            dragHandleLeading,
+            dragHandle.centerYAnchor.constraint(equalTo: centerYAnchor),
+            dragHandle.widthAnchor.constraint(equalToConstant: Self.dragHandleWidth),
+            dragHandle.heightAnchor.constraint(equalToConstant: Self.height),
             iconLeading,
             icon.centerYAnchor.constraint(equalTo: centerYAnchor),
             icon.widthAnchor.constraint(equalToConstant: 15),
@@ -196,6 +228,8 @@ final class PaneHeader: NSView {
             buttons.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
             buttons.centerYAnchor.constraint(equalTo: centerYAnchor),
         ])
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+                                       owner: self))
         update(focused: false)
     }
 
@@ -204,6 +238,92 @@ final class PaneHeader: NSView {
     }
 
     override var isFlipped: Bool { true }
+
+    override func mouseEntered(with event: NSEvent) {
+        setHeaderHovered(true)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        setHeaderHovered(false)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        if window == nil {
+            setHeaderHovered(false)
+        }
+    }
+
+    override var isHidden: Bool {
+        didSet {
+            if isHidden && headerHovered {
+                setHeaderHovered(false)
+            }
+        }
+    }
+
+    private func setHeaderHovered(_ hovering: Bool) {
+        guard headerHovered != hovering else { return }
+        headerHovered = hovering
+        syncDragHandleVisibility()
+    }
+
+    private func syncDragHandleVisibility() {
+        let shouldShow = canDragPane && (headerHovered || isHoverOverlay || dragHandle.isDragging)
+        let revealed = dragHandle.isHidden && shouldShow
+        if dragHandle.isHidden == shouldShow {
+            dragHandle.isHidden = !shouldShow
+        }
+        updateLeadingLayout()
+        if revealed, let window, window.isVisible {
+            let local = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+            let handleRect = CGRect(x: max(2, baseLeadingInset - 2), y: 0, width: Self.dragHandleWidth, height: bounds.height)
+            if handleRect.contains(local) {
+                dragHandle.setHoveredIfIdle()
+            }
+        }
+    }
+
+    private func updateLeadingLayout() {
+        let handleLead = max(2, baseLeadingInset - 2)
+        let iconLead = baseLeadingInset + (isDragHandleVisible ? Self.dragHandleAdvance : 0)
+        var changed = false
+        if dragHandleLeading.constant != handleLead {
+            dragHandleLeading.constant = handleLead
+            changed = true
+        }
+        if iconLeading.constant != iconLead {
+            iconLeading.constant = iconLead
+            changed = true
+        }
+        if changed {
+            needsLayout = true
+        }
+    }
+
+    private func syncHoverWithCurrentPointer() {
+        guard !isHidden, let window, window.isVisible else {
+            setHeaderHovered(false)
+            return
+        }
+        let local = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        setHeaderHovered(bounds.contains(local))
+    }
+
+    private func updateDragHandle(fg: NSColor) {
+        dragHandle.tint = fg.withAlphaComponent(0.45)
+        dragHandle.hoverTint = fg.withAlphaComponent(0.9)
+        dragHandle.hoverFill = fg.withAlphaComponent(0.1)
+        syncDragHandleVisibility()
+    }
+
+    private func appendDragTooltip(floats: Bool) {
+        if floats {
+            toolTip = (toolTip ?? "") + "\nDrag the header, or hold Command + Option and drag inside the pane, to move it."
+        } else if canDragPane {
+            toolTip = (toolTip ?? "") + "\nDrag the handle, or hold Command + Option and drag inside the pane, to move or swap it."
+        }
+    }
 
     override func layout() {
         let shouldHideDiff = !(hasDiffStats && bounds.width >= Self.minDiffBadgeHeaderWidth)
@@ -234,7 +354,7 @@ final class PaneHeader: NSView {
         let visibleButtonCount = buttons.arrangedSubviews.reduce(0) { $0 + ($1.isHidden ? 0 : 1) }
         let buttonsWidth = CGFloat(visibleButtonCount) * 26
         let minTitleReserve = max(48, min(ceil(title.intrinsicContentSize.width), 72))
-        let leftUsed = leadingInset + 15 + 7 + minTitleReserve + 6
+        let leftUsed = baseLeadingInset + (isDragHandleVisible ? Self.dragHandleAdvance : 0) + 15 + 7 + minTitleReserve + 6
         let rightUsed = buttonsWidth + 6 + (visibleButtonCount > 0 ? 6 : 0)
 
         let siblingBadges = [copyBadgeContainer, diffButton, todoButton].filter { !$0.isHidden }
@@ -392,6 +512,26 @@ final class PaneHeader: NSView {
         pluginBadgeStack.pillViewsForTesting
     }
 
+    var isDragHandleVisibleForTesting: Bool {
+        isDragHandleVisible
+    }
+
+    var dragHandleViewForTesting: NSView {
+        dragHandle
+    }
+
+    var iconViewForTesting: NSView {
+        icon
+    }
+
+    func setHeaderHoveringForTesting(_ hovering: Bool) {
+        setHeaderHovered(hovering)
+    }
+
+    func setDragHandleHoveringForTesting(_ hovering: Bool) {
+        dragHandle.setHoveringForTesting(hovering)
+    }
+
     /// Refreshes the icon, title and colors from the surface's info and the theme.
     func update(focused: Bool, copyMode: CopyModeState? = nil) {
         self.focused = focused
@@ -416,15 +556,14 @@ final class PaneHeader: NSView {
             setAccessibilityValue(summary)
             let tipParts = [text, summary].compactMap { $0 }
             toolTip = tipParts.joined(separator: "\n")
-            if floats || content?.canMoveSplitSurface(surface) == true {
-                toolTip = (toolTip ?? "") + "\nHold Command + Option and drag inside the pane to move it."
-            }
+            appendDragTooltip(floats: floats)
 
             let fg = colorFromRGB(cfg.theme.foreground)
             title.textColor = focused ? cfg.chrome.contentPrimary : cfg.chrome.contentSecondary
             statusLabel.textColor = cfg.chrome.contentTertiary
             icon.contentTintColor = fg.withAlphaComponent(focused ? 0.9 : 0.55)
             updateHeaderChromeSurface(cfg: cfg, prog: nil, floats: floats)
+            updateDragHandle(fg: fg)
 
             for case let b as HeaderButton in buttons.arrangedSubviews {
                 if b === chatButton || b === moreButton {
@@ -471,9 +610,7 @@ final class PaneHeader: NSView {
         setAccessibilityValue(summary)
         let tipLines = [text, info?.cwd] + Self.programTooltipLines(info: info).map { Optional($0) }
         toolTip = tipLines.compactMap { $0 }.joined(separator: "\n")
-        if floats || content?.canMoveSplitSurface(surface) == true {
-            toolTip = (toolTip ?? "") + "\nHold Command + Option and drag inside the pane to move it."
-        }
+        appendDragTooltip(floats: floats)
 
         let prog = cfg.programHeaderColor ? programBackground : nil
         let fg: NSColor
@@ -489,6 +626,7 @@ final class PaneHeader: NSView {
             statusLabel.textColor = info?.blockedKind == .permission ? cfg.chrome.warning : cfg.chrome.contentTertiary
         }
         updateHeaderChromeSurface(cfg: cfg, prog: prog, floats: floats)
+        updateDragHandle(fg: fg)
         icon.contentTintColor = fg.withAlphaComponent(focused ? 0.9 : 0.55)
         let chatActive = content?.isChatActive(pane) ?? false
         let showChatToggle = chatActive || SessionManager.shared.supportsAgentChat(for: pane)
@@ -1071,5 +1209,213 @@ private final class HeaderBadgeButton: NSButton {
 
     func setHoveringForTesting(_ hovering: Bool) {
         self.hovering = hovering
+    }
+}
+
+/// Hover-revealed 2x3 grip handle at the leading edge of a movable split `PaneHeader`.
+/// Temporarily pins `window.isMovable = false` while hovered or dragged so titlebar window
+/// dragging in `fullHeight` mode cannot steal a pane drag.
+@MainActor
+private final class PaneDragHandle: NSView {
+    enum InteractionState {
+        case idle
+        case hovered
+        case dragging
+    }
+
+    private static let backdropSize = CGSize(width: 16, height: 22)
+    private static let backdropCornerRadius: CGFloat = 5
+    private static let dotDiameter: CGFloat = 2
+    private static let dotPitch: CGFloat = 4
+
+    var tint: NSColor = .secondaryLabelColor { didSet { refresh() } }
+    var hoverTint: NSColor = .labelColor { didSet { refresh() } }
+    var hoverFill: NSColor = .clear { didSet { refresh() } }
+    var onDragStart: ((NSEvent) -> Void)?
+    var onDragEnd: (() -> Void)?
+    var onStateChange: (() -> Void)?
+
+    private var state: InteractionState = .idle {
+        didSet {
+            guard state != oldValue else { return }
+            syncWindowMovable()
+            refresh()
+            onStateChange?()
+        }
+    }
+
+    var isDragging: Bool { state == .dragging }
+
+    private nonisolated(unsafe) weak var pinnedWindow: NSWindow?
+    private let backdrop = CALayer()
+    private let dotsLayer = CAShapeLayer()
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        wantsLayer = true
+        toolTip = "Drag to reposition pane"
+
+        backdrop.cornerRadius = Self.backdropCornerRadius
+        backdrop.cornerCurve = .continuous
+        layer?.addSublayer(backdrop)
+        layer?.addSublayer(dotsLayer)
+
+        addTrackingArea(NSTrackingArea(rect: .zero, options: [.mouseEnteredAndExited, .activeInActiveApp, .inVisibleRect],
+                                       owner: self))
+        refresh()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) is not supported")
+    }
+
+    deinit {
+        if let window = pinnedWindow, Thread.isMainThread {
+            MainActor.assumeIsolated {
+                window.isMovable = true
+            }
+        }
+    }
+
+    override var isFlipped: Bool { true }
+    override var mouseDownCanMoveWindow: Bool { false }
+
+    override func isAccessibilityElement() -> Bool { true }
+    override func accessibilityRole() -> NSAccessibility.Role? { .handle }
+    override func accessibilityLabel() -> String? { "Drag to reposition pane" }
+
+    override var isHidden: Bool {
+        didSet {
+            if isHidden && state == .hovered {
+                state = .idle
+            }
+            syncWindowMovable()
+            window?.invalidateCursorRects(for: self)
+        }
+    }
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        super.viewWillMove(toWindow: newWindow)
+        if newWindow !== pinnedWindow {
+            releaseWindowMovable()
+        }
+        if newWindow == nil {
+            state = .idle
+        }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        syncWindowMovable()
+    }
+
+    override func resetCursorRects() {
+        guard !isHidden else { return }
+        addCursorRect(bounds, cursor: .openHand)
+    }
+
+    override func layout() {
+        super.layout()
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        backdrop.frame = NSRect(
+            x: (bounds.width - Self.backdropSize.width) / 2,
+            y: (bounds.height - Self.backdropSize.height) / 2,
+            width: Self.backdropSize.width,
+            height: Self.backdropSize.height
+        )
+        dotsLayer.frame = bounds
+        let path = CGMutablePath()
+        let midX = bounds.midX
+        let midY = bounds.midY
+        let halfCol = Self.dotPitch / 2
+        let radius = Self.dotDiameter / 2
+        for colOffset in [-halfCol, halfCol] {
+            for rowIndex in [-1, 0, 1] {
+                let cx = midX + colOffset
+                let cy = midY + CGFloat(rowIndex) * Self.dotPitch
+                path.addEllipse(in: CGRect(x: cx - radius, y: cy - radius, width: Self.dotDiameter, height: Self.dotDiameter))
+            }
+        }
+        dotsLayer.path = path
+        CATransaction.commit()
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        if state == .idle {
+            state = .hovered
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if state == .hovered {
+            state = .idle
+        }
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard !isHidden, let onDragStart else { return }
+        state = .dragging
+        onDragStart(event)
+        syncHoverWithCurrentPointer()
+        onDragEnd?()
+    }
+
+    func syncHoverWithCurrentPointer() {
+        guard !isHidden, let window, window.isVisible else {
+            state = .idle
+            return
+        }
+        let local = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        state = bounds.contains(local) ? .hovered : .idle
+    }
+
+    func setHoveredIfIdle() {
+        if !isHidden && state == .idle {
+            state = .hovered
+        }
+    }
+
+    func setHoveringForTesting(_ hovering: Bool) {
+        if hovering {
+            state = .hovered
+        } else if state == .hovered {
+            state = .idle
+        }
+    }
+
+    private func syncWindowMovable() {
+        let shouldPin = !isHidden && (state == .hovered || state == .dragging)
+        if shouldPin {
+            guard let window else {
+                releaseWindowMovable()
+                return
+            }
+            if pinnedWindow !== window {
+                releaseWindowMovable()
+                if window.isMovable {
+                    window.isMovable = false
+                    pinnedWindow = window
+                }
+            }
+        } else {
+            releaseWindowMovable()
+        }
+    }
+
+    private func releaseWindowMovable() {
+        if let pinnedWindow {
+            pinnedWindow.isMovable = true
+            self.pinnedWindow = nil
+        }
+    }
+
+    private func refresh() {
+        let active = state == .hovered || state == .dragging
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        dotsLayer.fillColor = (active ? hoverTint : tint).cgColor
+        backdrop.backgroundColor = active ? hoverFill.cgColor : nil
+        CATransaction.commit()
     }
 }

@@ -495,6 +495,31 @@ final class TabContentView: NSView {
             || (window as? TerminalWindow)?.tabStrip != nil
     }
 
+    func partitionVisibleFrames() -> (tiled: [(SurfaceKey, CGRect)], occluding: [CGRect]) {
+        let frames = visibleSurfaceFrames
+        let tiledKeys = Set(root.surfaces)
+        let shownCardKeys = Set(shownCards.map(\.surfaceKey))
+        var tiled: [(SurfaceKey, CGRect)] = []
+        var occluding: [CGRect] = []
+        tiled.reserveCapacity(tiledKeys.count)
+        for (id, rect) in frames {
+            if shownCardKeys.contains(id) {
+                occluding.append(rect)
+            } else if tiledKeys.contains(id) {
+                tiled.append((id, rect))
+            }
+        }
+        if let bar = findBar, !bar.isHidden { occluding.append(bar.frame) }
+        if !minimizedBar.isHidden { occluding.append(minimizedBar.frame) }
+        for chip in placedSurfaceChips.values where !chip.isHidden { occluding.append(chip.frame) }
+        for card in pinnedOutputCards {
+            if let view = pinnedOutputViews[card.id], !view.isHidden {
+                occluding.append(view.frame)
+            }
+        }
+        return (tiled, occluding)
+    }
+
     /// Evaluates hover-reveal pane headers at `localPoint` (in `TabContentView` coordinates).
     func updateHeaderHover(at localPoint: CGPoint?) {
         let mode = SessionManager.shared.config.paneHeaders
@@ -505,17 +530,7 @@ final class TabContentView: NSView {
             }
             return
         }
-        let frames = visibleSurfaceFrames
-        let tiled = frames.filter { cardParts[$0.0] == nil }
-        var occluding = frames.filter { cardParts[$0.0] != nil }.map(\.1)
-        if let bar = findBar, !bar.isHidden { occluding.append(bar.frame) }
-        if !minimizedBar.isHidden { occluding.append(minimizedBar.frame) }
-        for chip in placedSurfaceChips.values where !chip.isHidden { occluding.append(chip.frame) }
-        for card in pinnedOutputCards {
-            if let view = pinnedOutputViews[card.id], !view.isHidden {
-                occluding.append(view.frame)
-            }
-        }
+        let (tiled, occluding) = partitionVisibleFrames()
         let suppressed = CommandPalette.shared.isVisible || MenuTrackingMonitor.shared.isTracking
         let next = PaneHeaderHoverPolicy.hoveredPane(
             mode: mode,
@@ -1143,15 +1158,18 @@ final class TabContentView: NSView {
             dockSurface(surface, nextTo: target, direction: direction, share: share)
             return
         }
-        guard surface != target, root.containsSurface(target),
-              let node = splitLeafNode(for: surface),
-              let rest = root.removingSurface(surface), rest.containsSurface(target) else {
+        guard let updated = root.movingSurface(
+            surface,
+            nextTo: target,
+            direction: direction,
+            share: share,
+            autoBalance: SessionManager.shared.config.autoBalance
+        ) else {
             return
         }
         transitionLayout {
             zoomedSurface = nil
-            root = rest.insertingSurface(node, at: target, direction: direction, share: share ?? 0.5)
-            if share == nil && SessionManager.shared.config.autoBalance { root = root.equalized() }
+            root = updated
         }
         window?.invalidateCursorRects(for: self)
     }
@@ -1224,30 +1242,30 @@ final class TabContentView: NSView {
 
     func swapSurfaces(_ a: SurfaceKey, _ b: SurfaceKey) {
         guard containsSurface(a), containsSurface(b), a != b else { return }
-        root = root.swappingSurfaces(a, b)
-        // A card trades places too: with the surface of the splits, or with the other card.
-        if let ia = floating.firstIndex(where: { $0.surfaceKey == a }),
-           let ib = floating.firstIndex(where: { $0.surfaceKey == b }) {
-            let ta = floating[ia].target
-            floating[ia].target = floating[ib].target
-            floating[ib].target = ta
-        } else if let ia = floating.firstIndex(where: { $0.surfaceKey == a }),
-                  let nodeB = splitLeafNode(for: b) {
-            switch nodeB {
-            case .leaf(let pk): floating[ia].target = .pane(pk)
-            case .browser(let spec): floating[ia].target = .browser(spec)
-            case .split: break
-            }
-        } else if let ib = floating.firstIndex(where: { $0.surfaceKey == b }),
-                  let nodeA = splitLeafNode(for: a) {
-            switch nodeA {
-            case .leaf(let pk): floating[ib].target = .pane(pk)
-            case .browser(let spec): floating[ib].target = .browser(spec)
-            case .split: break
+        transitionLayout {
+            root = root.swappingSurfaces(a, b)
+            // A card trades places too: with the surface of the splits, or with the other card.
+            if let ia = floating.firstIndex(where: { $0.surfaceKey == a }),
+               let ib = floating.firstIndex(where: { $0.surfaceKey == b }) {
+                let ta = floating[ia].target
+                floating[ia].target = floating[ib].target
+                floating[ib].target = ta
+            } else if let ia = floating.firstIndex(where: { $0.surfaceKey == a }),
+                      let nodeB = splitLeafNode(for: b) {
+                switch nodeB {
+                case .leaf(let pk): floating[ia].target = .pane(pk)
+                case .browser(let spec): floating[ia].target = .browser(spec)
+                case .split: break
+                }
+            } else if let ib = floating.firstIndex(where: { $0.surfaceKey == b }),
+                      let nodeA = splitLeafNode(for: a) {
+                switch nodeA {
+                case .leaf(let pk): floating[ib].target = .pane(pk)
+                case .browser(let spec): floating[ib].target = .browser(spec)
+                case .split: break
+                }
             }
         }
-        syncViews()
-        layoutPanes()
         window?.invalidateCursorRects(for: self)
     }
 

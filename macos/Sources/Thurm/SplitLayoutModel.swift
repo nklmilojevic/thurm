@@ -152,6 +152,18 @@ indirect enum SplitNode {
         }
     }
 
+    func movingSurface(_ surface: SurfaceKey, nextTo target: SurfaceKey, direction: SplitDirName,
+                       share: CGFloat?, autoBalance: Bool) -> SplitNode? {
+        guard surface != target,
+              let node = leafNode(for: surface),
+              let rest = removingSurface(surface),
+              rest.containsSurface(target) else {
+            return nil
+        }
+        let inserted = rest.insertingSurface(node, at: target, direction: direction, share: share ?? 0.5)
+        return share == nil && autoBalance ? inserted.equalized() : inserted
+    }
+
     /// Exchanges the places of two surfaces (their splits stay where they are).
     func swappingSurfaces(_ a: SurfaceKey, _ b: SurfaceKey) -> SplitNode {
         guard let nodeA = leafNode(for: a), let nodeB = leafNode(for: b), a != b else {
@@ -488,6 +500,28 @@ struct SplitSurfaceDockTarget: Equatable {
     let rect: CGRect
 }
 
+enum SplitPaneDropZone: Equatable, Sendable {
+    case split(SplitDirName)
+    case swap
+}
+
+enum SplitPaneDropTarget: Equatable, Sendable {
+    case tabEdge(SplitDirName, rect: CGRect)
+    case surface(target: SurfaceKey, zone: SplitPaneDropZone, rect: CGRect)
+
+    var rect: CGRect {
+        switch self {
+        case .tabEdge(_, let rect), .surface(_, _, let rect):
+            return rect
+        }
+    }
+
+    var indicatorStyle: DockIndicatorStyle {
+        if case .surface(_, .swap, _) = self { return .swap }
+        return .split
+    }
+}
+
 /// Resolved drop target for a floating card drag step.
 enum SplitCardDropResult: Equatable {
     case dock(SplitDockTarget)
@@ -580,6 +614,57 @@ enum SplitLayoutGeometry {
         frames.min(by: { a, b in
             hypot(a.1.midX - center.x, a.1.midY - center.y) < hypot(b.1.midX - center.x, b.1.midY - center.y)
         })?.0
+    }
+
+    static let paneSwapInsetFraction: CGFloat = 0.28
+
+    static func paneDropZone(at point: CGPoint, in rect: CGRect) -> SplitPaneDropZone {
+        let center = rect.insetBy(dx: rect.width * paneSwapInsetFraction, dy: rect.height * paneSwapInsetFraction)
+        if center.width > 0 && center.height > 0 && center.contains(point) {
+            return .swap
+        }
+        return .split(FloatingGeometry.dockSide(point, in: rect))
+    }
+
+    static func paneDropTarget(
+        at point: CGPoint,
+        excluding surface: SurfaceKey,
+        root: SplitNode,
+        tiledArea: CGRect,
+        tiledFrames: [(SurfaceKey, CGRect)],
+        occludingFrames: [CGRect] = [],
+        gap: CGFloat,
+        autoBalance: Bool = false,
+        allowTabEdges: Bool = false
+    ) -> SplitPaneDropTarget? {
+        guard tiledArea.contains(point),
+              !occludingFrames.contains(where: { $0.contains(point) })
+        else {
+            return nil
+        }
+        if allowTabEdges, let edge = FloatingGeometry.edge(at: point, in: tiledArea) {
+            return .tabEdge(edge, rect: FloatingGeometry.edgeRect(edge, in: tiledArea))
+        }
+        guard let (id, rect) = tiledFrames.first(where: { $0.0 != surface && $0.1.contains(point) }) else {
+            return nil
+        }
+        let zone = paneDropZone(at: point, in: rect)
+        let previewRect: CGRect
+        switch zone {
+        case .swap:
+            previewRect = rect
+        case .split(let side):
+            let proposed = root.movingSurface(
+                surface,
+                nextTo: id,
+                direction: side,
+                share: nil,
+                autoBalance: autoBalance
+            )
+            previewRect = proposed?.surfaceFrames(in: tiledArea, gap: gap).first { $0.0 == surface }?.1
+                ?? FloatingGeometry.dockRect(rect, side: side, gap: gap)
+        }
+        return .surface(target: id, zone: zone, rect: previewRect)
     }
 
     static func surfaceDockTarget(at point: CGPoint, excluding surface: SurfaceKey,
