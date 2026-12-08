@@ -275,6 +275,18 @@ pub fn probe_and_start(
     Ok(parse_probe_and_start(&out))
 }
 
+/// Like [`probe_and_start`], aborting promptly and killing the child `ssh` process when `cancel`
+/// becomes `true`.
+pub fn probe_and_start_cancellable(
+    ssh: &Ssh,
+    configured_socket: Option<&str>,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<(HostInfo, Option<i32>), SshError> {
+    let arg = configured_socket.unwrap_or("");
+    let out = ssh.run_cancellable(PROBE_AND_START, &[arg], None, Duration::from_secs(30), cancel)?;
+    Ok(parse_probe_and_start(&out))
+}
+
 fn parse_probe_and_start(out: &str) -> (HostInfo, Option<i32>) {
     let host = parse_probe(out);
     let mut start_rc = None;

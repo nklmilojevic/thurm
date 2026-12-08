@@ -856,8 +856,14 @@ void thurm_remotes_sync(void);
 /* Close every tunnel (the remote daemons keep their panes). */
 void thurm_remotes_stop(void);
 /* Retry `name` (NULL: all) now; with `restart`, also replace a tunnel that stopped answering
- * (wake from sleep, network change). */
+ * without cancelling an already-in-flight connect attempt. */
 void thurm_remote_kick(const char *name, bool restart);
+/* Retry `name` (NULL: all) now after wake, network recovery, or explicit user retry.
+ * For SSH tunnels: wakes backoff, probes connected tunnels, and cancels any in-flight SSH connect
+ * attempt (including WireGuard pool waits). For tailnet relays: wakes backoff and probes connected
+ * relays (in-flight tailnet dials are not cancelled). For direct hosts: re-emits Ready for
+ * Offline/Ready entries (leaving Connecting, Connected, and global NeedsAttention untouched). */
+void thurm_remote_reset(const char *name);
 
 /* One remote operation, JSON in and out ({"error":"..."} on failure). Free the result.
  * Operations that talk to a host run ssh and block: call them off the main thread.

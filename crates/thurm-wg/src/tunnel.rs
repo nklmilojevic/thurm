@@ -641,7 +641,38 @@ impl WgTunnel {
     pub fn connect(config: WgConfig) -> Result<Self, WgError> {
         config.validate()?;
         let peer_addrs = resolve_endpoint(&config.peer.endpoint)?;
-        let (std_udp, peer_addr) = bind_udp_for_candidates(&peer_addrs)?;
+        Self::connect_with_validated_addrs(config, &peer_addrs)
+    }
+
+    /// Start the userspace WireGuard tunnel using pre-resolved endpoint candidates for the
+    /// initial UDP bind while preserving `config.peer.endpoint` (e.g. a hostname) for future
+    /// [`WgTunnel::rebind`] calls.
+    pub fn connect_with_resolved(
+        config: WgConfig,
+        candidates: &[SocketAddr],
+    ) -> Result<Self, WgError> {
+        config.validate()?;
+        let mut addrs = Vec::with_capacity(candidates.len());
+        for &raw in candidates {
+            let normalized = normalize_socket_addr(raw);
+            if !is_disallowed_special_ip(normalized.ip()) && !addrs.contains(&normalized) {
+                addrs.push(normalized);
+            }
+        }
+        if addrs.is_empty() {
+            return Err(WgError::ResolveFailed(format!(
+                "{} resolved to no usable addresses",
+                config.peer.endpoint
+            )));
+        }
+        Self::connect_with_validated_addrs(config, &addrs)
+    }
+
+    fn connect_with_validated_addrs(
+        config: WgConfig,
+        peer_addrs: &[SocketAddr],
+    ) -> Result<Self, WgError> {
+        let (std_udp, peer_addr) = bind_udp_for_candidates(peer_addrs)?;
         std_udp.set_nonblocking(true)?;
         let initial_local_addr = std_udp.local_addr()?;
 

@@ -780,4 +780,82 @@ final class LifecycleAndSafetyTests: XCTestCase {
         XCTAssertTrue(SidebarHostsPopover.state(host)?.hasPrefix("direct · ") == true)
         XCTAssertEqual(SidebarHostsPopover.state("daemon-box"), TabSidebarViewController.hostState("daemon-box") ?? "connected")
     }
+
+    func testNetworkPathSnapshotFiltersOfflineAndDuplicateUpdatesAndResetsOnRecovery() {
+        let wifi = NetworkPathSnapshot(satisfied: true, interfaces: ["en0"], gateways: ["192.168.1.1"])
+        let wifiDup = NetworkPathSnapshot(satisfied: true, interfaces: ["en0"], gateways: ["192.168.1.1"])
+        let offline = NetworkPathSnapshot(satisfied: false, interfaces: [])
+        let wifiNewGateway = NetworkPathSnapshot(satisfied: true, interfaces: ["en0"], gateways: ["10.0.0.1"])
+        let wifiPreferred = NetworkPathSnapshot(satisfied: true, interfaces: ["en0", "en7"], gateways: ["192.168.1.1"])
+        let ethernetPreferred = NetworkPathSnapshot(satisfied: true, interfaces: ["en7", "en0"], gateways: ["192.168.1.1"])
+
+        // Initial snapshot must never trigger a reset.
+        XCTAssertFalse(NetworkPathSnapshot.shouldResetOnUpdate(previous: nil, current: wifi))
+        XCTAssertFalse(NetworkPathSnapshot.shouldResetOnUpdate(previous: nil, current: offline))
+
+        // Transitioning to offline must NOT trigger a doomed connect attempt.
+        XCTAssertFalse(NetworkPathSnapshot.shouldResetOnUpdate(previous: wifi, current: offline))
+        XCTAssertFalse(NetworkPathSnapshot.shouldResetOnUpdate(previous: offline, current: offline))
+
+        // Duplicate identical satisfied updates must NOT abort an in-flight handshake.
+        XCTAssertFalse(NetworkPathSnapshot.shouldResetOnUpdate(previous: wifi, current: wifiDup))
+
+        // Offline -> satisfied, interface set/preference change, and gateway change must trigger reset.
+        XCTAssertTrue(NetworkPathSnapshot.shouldResetOnUpdate(previous: offline, current: wifi))
+        XCTAssertTrue(NetworkPathSnapshot.shouldResetOnUpdate(previous: wifi, current: ethernetPreferred))
+        XCTAssertTrue(
+            NetworkPathSnapshot.shouldResetOnUpdate(previous: wifiPreferred, current: ethernetPreferred),
+            "switching preferred interface with identical interface set and gateway must trigger reset"
+        )
+        XCTAssertTrue(NetworkPathSnapshot.shouldResetOnUpdate(previous: wifi, current: wifiNewGateway))
+
+        // Direct-host Offline (`reconnecting`) status drops must keep the non-restarting retry kick.
+        XCTAssertTrue(Remotes.shouldKickOnDirectStatusDrop(phase: "reconnecting"))
+        XCTAssertFalse(Remotes.shouldKickOnDirectStatusDrop(phase: "connecting"))
+        XCTAssertFalse(Remotes.shouldKickOnDirectStatusDrop(phase: "needs_attention"))
+        XCTAssertFalse(Remotes.shouldKickOnDirectStatusDrop(phase: "disabled"))
+        XCTAssertFalse(Remotes.shouldKickOnDirectStatusDrop(phase: "stopped"))
+    }
+
+    func testClearTransientRetryBackoffClearsRetriesWhilePreservingAttentionErrors() {
+        let transientHost = "wake-transient-\(UUID().uuidString)"
+        let attentionHost = "wake-attention-\(UUID().uuidString)"
+        defer {
+            Remotes.shared.clearRetryState(transientHost)
+            Remotes.shared.clearRetryState(attentionHost)
+        }
+
+        let transientErr = DirectHostConnectError(kind: .failed, message: "network down", fingerprint: nil, url: nil)
+        var delays: [TimeInterval] = []
+        Remotes.shared.connectDirectFailed(transientHost, transientErr) { _, delay, _ in delays.append(delay) }
+        Remotes.shared.connectDirectFailed(transientHost, transientErr) { _, delay, _ in delays.append(delay) }
+        XCTAssertEqual(delays, [1.0, 2.0])
+        XCTAssertNotNil(Remotes.shared.connectRetries[transientHost])
+
+        let attentionErr = DirectHostConnectError(kind: .authFailed, message: "permission denied", fingerprint: nil, url: nil)
+        Remotes.shared.connectDirectFailed(attentionHost, attentionErr) { _, _, _ in }
+        XCTAssertEqual(Remotes.shared.attentionError(for: attentionHost), attentionErr)
+
+        Remotes.shared.clearTransientRetryBackoff()
+
+        XCTAssertNil(
+            Remotes.shared.connectRetries[transientHost],
+            "wake/path recovery must clear transient retry backoff timers"
+        )
+        XCTAssertEqual(
+            Remotes.shared.attentionError(for: attentionHost),
+            attentionErr,
+            "wake/path recovery must preserve attention-class errors"
+        )
+
+        var postRecoveryDelay: TimeInterval?
+        Remotes.shared.connectDirectFailed(transientHost, transientErr) { _, delay, _ in
+            postRecoveryDelay = delay
+        }
+        XCTAssertEqual(
+            postRecoveryDelay,
+            1.0,
+            "recovery must reset connectFailures so the next transient failure starts at 1s"
+        )
+    }
 }

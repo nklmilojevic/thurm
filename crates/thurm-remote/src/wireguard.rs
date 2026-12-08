@@ -990,9 +990,19 @@ struct PooledTunnel {
     last_used: Instant,
 }
 
+type WgResolveSlot = Arc<Mutex<Option<Result<Vec<SocketAddr>, String>>>>;
+
+struct PendingDns {
+    fingerprint: [u8; 32],
+    generation: u64,
+    result: WgResolveSlot,
+}
+
 struct PoolInner {
     tunnels: HashMap<String, PooledTunnel>,
     in_flight: HashSet<String>,
+    pending_dns: HashMap<String, PendingDns>,
+    next_dns_gen: u64,
     stop: bool,
     reaper_started: bool,
 }
@@ -1019,6 +1029,32 @@ impl Default for WgPool {
     }
 }
 
+/// Maximum concurrent blocking OS DNS lookup threads for WireGuard hostname endpoints.
+const MAX_WG_DNS_THREADS: usize = 8;
+
+/// Outcome of a cancellable [`WgPool::get_or_connect_cancellable`] acquisition.
+#[derive(Debug)]
+pub enum WgAcquire {
+    Connected(Arc<WgTunnel>),
+    Cancelled,
+}
+
+type WgEndpointResolver = dyn Fn(&str, u16) -> Result<Vec<SocketAddr>, WgError> + Send + Sync;
+
+fn default_wg_endpoint_resolver(host: &str, port: u16) -> Result<Vec<SocketAddr>, WgError> {
+    use std::net::ToSocketAddrs;
+    let addrs: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| WgError::ResolveFailed(format!("{host}:{port}: {e}")))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(WgError::ResolveFailed(format!(
+            "{host}:{port} resolved to no usable addresses"
+        )));
+    }
+    Ok(addrs)
+}
+
 impl WgPool {
     /// Global shared pool used by desktop supervisors and mobile connections.
     pub fn shared() -> &'static Self {
@@ -1036,6 +1072,8 @@ impl WgPool {
                 inner: Mutex::new(PoolInner {
                     tunnels: HashMap::new(),
                     in_flight: HashSet::new(),
+                    pending_dns: HashMap::new(),
+                    next_dns_gen: 0,
                     stop: false,
                     reaper_started: false,
                 }),
@@ -1091,12 +1129,193 @@ impl WgPool {
         profile_key: &str,
         config: WgConfig,
     ) -> Result<Arc<WgTunnel>, WgError> {
+        match self.get_or_connect_inner(profile_key, config, None)? {
+            WgAcquire::Connected(tunnel) => Ok(tunnel),
+            WgAcquire::Cancelled => Err(WgError::ConnectTimeout),
+        }
+    }
+
+    /// Like [`WgPool::get_or_connect`], returning [`WgAcquire::Cancelled`] promptly when `cancel`
+    /// becomes `true` while waiting on another consumer's in-flight dial or before returning a
+    /// freshly connected tunnel, without cancelling another borrower's dial.
+    pub fn get_or_connect_cancellable(
+        &self,
+        profile_key: &str,
+        config: WgConfig,
+        cancel: &AtomicBool,
+    ) -> Result<WgAcquire, WgError> {
+        self.get_or_connect_inner(profile_key, config, Some(cancel))
+    }
+
+    /// Wakes threads waiting on an in-flight WireGuard profile dial (for prompt cancellation).
+    pub fn notify_waiters(&self) {
+        let _guard = self.state.inner.lock();
+        self.state.cv.notify_all();
+    }
+
+    fn get_or_connect_inner(
+        &self,
+        profile_key: &str,
+        config: WgConfig,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<WgAcquire, WgError> {
+        self.get_or_connect_with_resolver(
+            profile_key,
+            config,
+            cancel,
+            Arc::new(default_wg_endpoint_resolver),
+        )
+    }
+
+    fn resolve_host_cancellable(
+        &self,
+        profile_key: &str,
+        fingerprint: [u8; 32],
+        endpoint: (String, u16),
+        cancel: &AtomicBool,
+        deadline: Instant,
+        resolver: Arc<WgEndpointResolver>,
+    ) -> Result<Option<Vec<SocketAddr>>, WgError> {
+        let (host, port) = endpoint;
+        static ACTIVE_DNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        struct DnsSlotGuard;
+        impl Drop for DnsSlotGuard {
+            fn drop(&mut self) {
+                ACTIVE_DNS.fetch_sub(1, Ordering::AcqRel);
+            }
+        }
+        if cancel.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+
+        // Join an active lookup for the same (profile_key, fingerprint) if one is already running;
+        // otherwise allocate a bounded DNS slot and start a new generation.
+        let (my_gen, result) = {
+            let mut guard = self.state.inner.lock();
+            if let Some(existing) = guard.pending_dns.get(profile_key)
+                && existing.fingerprint == fingerprint
+            {
+                (existing.generation, Arc::clone(&existing.result))
+            } else {
+                let mut cur = ACTIVE_DNS.load(Ordering::Acquire);
+                loop {
+                    if cur >= MAX_WG_DNS_THREADS {
+                        return Err(WgError::ResolveFailed(
+                            "too many concurrent WireGuard endpoint DNS lookups".into(),
+                        ));
+                    }
+                    match ACTIVE_DNS.compare_exchange_weak(
+                        cur,
+                        cur + 1,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break,
+                        Err(next) => cur = next,
+                    }
+                }
+                guard.next_dns_gen = guard.next_dns_gen.wrapping_add(1).max(1);
+                let my_gen = guard.next_dns_gen;
+                let slot: WgResolveSlot = Arc::new(Mutex::new(None));
+                guard.pending_dns.insert(
+                    profile_key.to_owned(),
+                    PendingDns {
+                        fingerprint,
+                        generation: my_gen,
+                        result: Arc::clone(&slot),
+                    },
+                );
+                let result_bg = Arc::clone(&slot);
+                let state_bg = Arc::clone(&self.state);
+                let key_bg = profile_key.to_owned();
+                if let Err(e) = std::thread::Builder::new()
+                    .name("thurm-wg-dns".into())
+                    .spawn(move || {
+                        let _slot = DnsSlotGuard;
+                        let res = resolver(&host, port).map_err(|err| err.to_string());
+                        *result_bg.lock() = Some(res);
+                        let mut g = state_bg.inner.lock();
+                        if g.pending_dns
+                            .get(&key_bg)
+                            .is_some_and(|p| p.generation == my_gen)
+                        {
+                            g.pending_dns.remove(&key_bg);
+                        }
+                        state_bg.cv.notify_all();
+                    })
+                {
+                    if guard
+                        .pending_dns
+                        .get(profile_key)
+                        .is_some_and(|p| p.generation == my_gen)
+                    {
+                        guard.pending_dns.remove(profile_key);
+                    }
+                    ACTIVE_DNS.fetch_sub(1, Ordering::AcqRel);
+                    return Err(WgError::Io(e));
+                }
+                (my_gen, slot)
+            }
+        };
+
+        let mut guard = self.state.inner.lock();
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                // Detach this generation so a replacement attempt after reset starts fresh
+                // without waiting on stale pre-wake DNS, while any non-cancelled waiter still
+                // holds its own `Arc` clone of `result`.
+                if guard
+                    .pending_dns
+                    .get(profile_key)
+                    .is_some_and(|p| p.generation == my_gen)
+                {
+                    guard.pending_dns.remove(profile_key);
+                }
+                return Ok(None);
+            }
+            if let Some(res) = result.lock().as_ref().cloned() {
+                return res.map(Some).map_err(WgError::ResolveFailed);
+            }
+            let Some(rem) = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|d| !d.is_zero())
+            else {
+                if guard
+                    .pending_dns
+                    .get(profile_key)
+                    .is_some_and(|p| p.generation == my_gen)
+                {
+                    guard.pending_dns.remove(profile_key);
+                }
+                return Err(WgError::ConnectTimeout);
+            };
+            let _ = self.state.cv.wait_for(&mut guard, rem.min(Duration::from_millis(50)));
+        }
+    }
+
+    fn get_or_connect_with_resolver(
+        &self,
+        profile_key: &str,
+        config: WgConfig,
+        cancel: Option<&AtomicBool>,
+        resolver: Arc<WgEndpointResolver>,
+    ) -> Result<WgAcquire, WgError> {
+        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+        if is_cancelled() {
+            return Ok(WgAcquire::Cancelled);
+        }
         let fp = config_fingerprint(&config);
         let wait_deadline = Instant::now() + WG_POOL_WAIT_TIMEOUT;
         let mut stale_to_drop: Vec<Arc<WgTunnel>> = Vec::new();
+        let mut resolved_addrs: Option<Vec<SocketAddr>> = None;
         {
             let mut guard = self.state.inner.lock();
             loop {
+                if is_cancelled() {
+                    drop(guard);
+                    drop(stale_to_drop);
+                    return Ok(WgAcquire::Cancelled);
+                }
                 stale_to_drop.extend(take_idle_locked(&mut guard, self.state.idle_ttl));
                 if let Some(entry) = guard.tunnels.get_mut(profile_key) {
                     if entry.fingerprint == fp && entry.tunnel.is_alive() {
@@ -1104,7 +1323,7 @@ impl WgPool {
                         let tunnel = Arc::clone(&entry.tunnel);
                         drop(guard);
                         drop(stale_to_drop);
-                        return Ok(tunnel);
+                        return Ok(WgAcquire::Connected(tunnel));
                     }
                     if !guard.in_flight.contains(profile_key)
                         && let Some(old) = guard.tunnels.remove(profile_key)
@@ -1113,6 +1332,34 @@ impl WgPool {
                     }
                 }
                 if !guard.in_flight.contains(profile_key) {
+                    // For cancellable dials to a hostname endpoint, resolve DNS outside `in_flight`
+                    // so a reset can release this caller immediately and a replacement dial can
+                    // resolve without waiting on or accepting the stale lookup.
+                    if resolved_addrs.is_none()
+                        && let Some(cancel_tok) = cancel
+                        && let thurm_wg::WgEndpoint::Host { ref host, port } = config.peer.endpoint
+                    {
+                        let host = host.clone();
+                        drop(guard);
+                        match self.resolve_host_cancellable(
+                            profile_key,
+                            fp,
+                            (host, port),
+                            cancel_tok,
+                            wait_deadline,
+                            Arc::clone(&resolver),
+                        )? {
+                            Some(addrs) => {
+                                resolved_addrs = Some(addrs);
+                                guard = self.state.inner.lock();
+                                continue;
+                            }
+                            None => {
+                                drop(stale_to_drop);
+                                return Ok(WgAcquire::Cancelled);
+                            }
+                        }
+                    }
                     while guard.tunnels.len().saturating_add(guard.in_flight.len())
                         >= MAX_POOLED_TUNNELS
                     {
@@ -1137,7 +1384,12 @@ impl WgPool {
                     drop(stale_to_drop);
                     return Err(WgError::ConnectTimeout);
                 };
-                let _ = self.state.cv.wait_for(&mut guard, rem);
+                let slice = if cancel.is_some() {
+                    rem.min(Duration::from_millis(50))
+                } else {
+                    rem
+                };
+                let _ = self.state.cv.wait_for(&mut guard, slice);
             }
         }
         drop(stale_to_drop);
@@ -1158,7 +1410,18 @@ impl WgPool {
             key: profile_key.to_owned(),
         };
 
-        let tunnel = Arc::new(WgTunnel::connect(config)?);
+        if is_cancelled() {
+            return Ok(WgAcquire::Cancelled);
+        }
+        let tunnel = if let Some(addrs) = resolved_addrs {
+            Arc::new(WgTunnel::connect_with_resolved(config, &addrs)?)
+        } else {
+            Arc::new(WgTunnel::connect(config)?)
+        };
+        if is_cancelled() {
+            drop(tunnel);
+            return Ok(WgAcquire::Cancelled);
+        }
         let mut evicted_for_cap: Vec<Arc<WgTunnel>> = Vec::new();
         {
             let mut guard = self.state.inner.lock();
@@ -1170,7 +1433,7 @@ impl WgPool {
                         } else {
                             drop(guard);
                             drop(evicted_for_cap);
-                            return Ok(tunnel);
+                            return Ok(WgAcquire::Connected(tunnel));
                         }
                     }
                 }
@@ -1188,7 +1451,7 @@ impl WgPool {
         }
         drop(evicted_for_cap);
         self.ensure_reaper();
-        Ok(tunnel)
+        Ok(WgAcquire::Connected(tunnel))
     }
 
     /// Evict tunnels that have no external holders (`strong_count == 1`) and have been idle for
@@ -2235,5 +2498,240 @@ mod tests {
             config_fingerprint(&wg_cfg),
             config_fingerprint(&resolved_from_spec)
         );
+    }
+
+    #[test]
+    fn wg_pool_cancellable_waiter_returns_promptly_without_cancelling_inflight() {
+        let pool = Arc::new(WgPool::new());
+        // Simulate another consumer actively dialing `profile:shared`.
+        pool.state.inner.lock().in_flight.insert("profile:shared".into());
+
+        let wg_cfg = WireGuardConfig {
+            endpoint: Some("127.0.0.1:51820".into()),
+            server_public_key: Some("AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=".into()),
+            private_key: Some(RedactedSecret::from(
+                "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+            )),
+            private_key_file: None,
+            preshared_key: None,
+            preshared_key_file: None,
+            address: Some("10.0.10.2/24".into()),
+            mtu: Some(1280),
+            persistent_keepalive_secs: None,
+            allowed_ips: Some(vec!["10.0.10.0/24".into()]),
+            config_file: None,
+        };
+        let cfg = resolve_wg_config("shared", &wg_cfg).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let pool_bg = Arc::clone(&pool);
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            let res = pool_bg
+                .get_or_connect_cancellable("profile:shared", cfg, &cancel_bg)
+                .unwrap();
+            (res, started.elapsed())
+        });
+
+        std::thread::sleep(Duration::from_millis(25));
+        let cancel_at = Instant::now();
+        cancel.store(true, Ordering::Release);
+        pool.notify_waiters();
+
+        let (res, total_elapsed) = waiter.join().unwrap();
+        assert!(matches!(res, WgAcquire::Cancelled), "{res:?}");
+        assert!(
+            cancel_at.elapsed() < Duration::from_secs(1),
+            "cancellable waiter did not wake promptly: {:?}",
+            cancel_at.elapsed()
+        );
+        assert!(total_elapsed < Duration::from_secs(2), "{total_elapsed:?}");
+        assert!(
+            pool.state.inner.lock().in_flight.contains("profile:shared"),
+            "cancelling one waiter must leave the other consumer's in-flight dial intact"
+        );
+        pool.state.inner.lock().in_flight.remove("profile:shared");
+    }
+
+    #[test]
+    fn wg_pool_cancellable_owning_dial_interrupts_blocked_resolver_and_ignores_stale_result() {
+        let pool = Arc::new(WgPool::new());
+        let wg_cfg = WireGuardConfig {
+            endpoint: Some("vpn.example.test:51820".into()),
+            server_public_key: Some("AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=".into()),
+            private_key: Some(RedactedSecret::from(
+                "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+            )),
+            private_key_file: None,
+            preshared_key: None,
+            preshared_key_file: None,
+            address: Some("10.0.10.2/24".into()),
+            mtu: Some(1280),
+            persistent_keepalive_secs: None,
+            allowed_ips: Some(vec!["10.0.10.0/24".into()]),
+            config_file: None,
+        };
+        let cfg = resolve_wg_config("host-dns", &wg_cfg).unwrap();
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let blocked_resolver: Arc<WgEndpointResolver> = Arc::new(move |_host, port| {
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().recv_timeout(Duration::from_secs(10));
+            Ok(vec![SocketAddr::from(([127, 0, 0, 1], port + 1))])
+        });
+
+        let cancel1 = Arc::new(AtomicBool::new(false));
+        let cancel1_bg = Arc::clone(&cancel1);
+        let pool_bg = Arc::clone(&pool);
+        let cfg1 = cfg.clone();
+        let dial1 = std::thread::spawn(move || {
+            pool_bg
+                .get_or_connect_with_resolver(
+                    "profile:host-dns",
+                    cfg1,
+                    Some(&cancel1_bg),
+                    blocked_resolver,
+                )
+                .unwrap()
+        });
+
+        // Wait until the owning dial enters blocking hostname resolution on an initially empty pool.
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("owning dial never entered resolver");
+
+        // Cancel and notify: must release the owning dial immediately without waiting on DNS.
+        let cancel_at = Instant::now();
+        cancel1.store(true, Ordering::Release);
+        pool.notify_waiters();
+        let res1 = dial1.join().unwrap();
+        assert!(matches!(res1, WgAcquire::Cancelled), "{res1:?}");
+        assert!(
+            cancel_at.elapsed() < Duration::from_secs(1),
+            "owning dial stayed blocked on resolver after cancel: {:?}",
+            cancel_at.elapsed()
+        );
+
+        // A replacement dial must resolve and publish immediately while the stale DNS lookup is
+        // still blocked.
+        let fast_resolver: Arc<WgEndpointResolver> =
+            Arc::new(|_host, port| Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))]));
+        let cancel2 = AtomicBool::new(false);
+        let WgAcquire::Connected(t2) = pool
+            .get_or_connect_with_resolver("profile:host-dns", cfg, Some(&cancel2), fast_resolver)
+            .unwrap()
+        else {
+            panic!("replacement dial should connect");
+        };
+
+        // Unblock the stale lookup and confirm it cannot overwrite the newer dial in the pool.
+        assert_eq!(
+            t2.config().peer.endpoint,
+            thurm_wg::WgEndpoint::Host {
+                host: "vpn.example.test".into(),
+                port: 51820,
+            },
+            "cancellable hostname acquisition must preserve hostname for future rebinds"
+        );
+        let _ = release_tx.send(());
+        std::thread::sleep(Duration::from_millis(50));
+        let pooled = pool
+            .state
+            .inner
+            .lock()
+            .tunnels
+            .get("profile:host-dns")
+            .map(|e| Arc::clone(&e.tunnel))
+            .expect("newer tunnel must remain pooled");
+        assert!(
+            Arc::ptr_eq(&pooled, &t2),
+            "stale resolver must not publish over a newer dial"
+        );
+        pool.clear();
+    }
+
+    #[test]
+    fn wg_pool_coalesces_concurrent_dns_lookups_above_worker_cap() {
+        let pool = Arc::new(WgPool::new());
+        let wg_cfg = WireGuardConfig {
+            endpoint: Some("vpn.example.test:51820".into()),
+            server_public_key: Some("AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=".into()),
+            private_key: Some(RedactedSecret::from(
+                "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+            )),
+            private_key_file: None,
+            preshared_key: None,
+            preshared_key_file: None,
+            address: Some("10.0.10.2/24".into()),
+            mtu: Some(1280),
+            persistent_keepalive_secs: None,
+            allowed_ips: Some(vec!["10.0.10.0/24".into()]),
+            config_file: None,
+        };
+        let cfg = resolve_wg_config("shared-host", &wg_cfg).unwrap();
+
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls_bg = Arc::clone(&calls);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let release_rx = Arc::new(Mutex::new(release_rx));
+        let shared_resolver: Arc<WgEndpointResolver> = Arc::new(move |_host, port| {
+            calls_bg.fetch_add(1, Ordering::SeqCst);
+            let _ = entered_tx.send(());
+            let _ = release_rx.lock().recv_timeout(Duration::from_secs(10));
+            Ok(vec![SocketAddr::from(([127, 0, 0, 1], port))])
+        });
+
+        let borrowers = MAX_WG_DNS_THREADS + 4;
+        let mut handles = Vec::with_capacity(borrowers);
+        for _ in 0..borrowers {
+            let pool_bg = Arc::clone(&pool);
+            let cfg_bg = cfg.clone();
+            let resolver_bg = Arc::clone(&shared_resolver);
+            handles.push(std::thread::spawn(move || {
+                let cancel = AtomicBool::new(false);
+                pool_bg
+                    .get_or_connect_with_resolver(
+                        "profile:shared-host",
+                        cfg_bg,
+                        Some(&cancel),
+                        resolver_bg,
+                    )
+                    .unwrap()
+            }));
+        }
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("coalesced resolver never started");
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            1,
+            "all concurrent borrowers for the same profile must share one DNS lookup"
+        );
+
+        let _ = release_tx.send(());
+        let mut tunnels = Vec::with_capacity(borrowers);
+        for h in handles {
+            let WgAcquire::Connected(t) = h.join().unwrap() else {
+                panic!("borrower unexpectedly cancelled");
+            };
+            tunnels.push(t);
+        }
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        for t in &tunnels {
+            assert!(Arc::ptr_eq(t, &tunnels[0]), "all borrowers must share one pooled tunnel");
+            assert_eq!(
+                t.config().peer.endpoint,
+                thurm_wg::WgEndpoint::Host {
+                    host: "vpn.example.test".into(),
+                    port: 51820,
+                }
+            );
+        }
+        pool.clear();
     }
 }
