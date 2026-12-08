@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 // MARK: - Compare Arena Models
@@ -539,12 +540,13 @@ struct CompareArenaView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(theme.tertiaryText)
                 TextField(
-                    "",
+                    "Filter files",
                     text: $model.fileFilter,
-                    prompt: Text("Filter files…").foregroundColor(theme.tertiaryText)
+                    prompt: Text("Filter files…").foregroundStyle(theme.tertiaryText)
                 )
                 .textFieldStyle(.plain)
                 .font(.system(size: 12))
+                .accessibilityLabel("Filter files")
             }
             .padding(.horizontal, 8)
             .padding(.vertical, 5)
@@ -895,12 +897,13 @@ struct CompareArenaView: View {
                     .foregroundStyle(theme.secondaryText)
 
                 TextField(
-                    "",
+                    "Target Branch",
                     text: $model.targetBranch,
-                    prompt: Text("Current branch (default)").foregroundColor(theme.tertiaryText)
+                    prompt: Text("Current branch (default)").foregroundStyle(theme.tertiaryText)
                 )
                 .textFieldStyle(.plain)
                 .font(.system(size: 12, design: .monospaced))
+                .accessibilityLabel("Target Branch")
                 .frame(width: 180)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)

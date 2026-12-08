@@ -133,8 +133,8 @@ struct WireGuardSettingsView: View {
                     )
                 }
             }
-            .environment(\.settingsTheme, store.theme)
-            .preferredColorScheme(store.theme.colorScheme)
+            .environment(\.settingsTheme, theme)
+            .preferredColorScheme(theme.colorScheme)
         }
         .alert(
             pendingDelete?.isReadOnlyOverride == true
@@ -307,6 +307,7 @@ private struct WireGuardRow: View {
 
 /// Password/key input styled identically to `ThemedInputField`.
 private struct ThemedSecureField: View {
+    let label: String
     let placeholder: String
     @Binding var text: String
     var onSubmitAction: (() -> Void)? = nil
@@ -315,9 +316,10 @@ private struct ThemedSecureField: View {
     @FocusState private var isFocused: Bool
 
     var body: some View {
-        SecureField("", text: $text, prompt: Text(placeholder).foregroundColor(theme.tertiaryText))
+        SecureField(label, text: $text, prompt: Text(placeholder).foregroundStyle(theme.tertiaryText))
             .textFieldStyle(.plain)
             .foregroundStyle(theme.primaryText)
+            .accessibilityLabel(label)
             .focused($isFocused)
             .onSubmit { onSubmitAction?() }
             .padding(.horizontal, 10)
@@ -641,6 +643,7 @@ private struct WireGuardEditorSheet: View {
                             formRow("Private key") {
                                 VStack(alignment: .leading, spacing: 4) {
                                     ThemedSecureField(
+                                        label: "Private key",
                                         placeholder: privateKeyPlaceholder,
                                         text: $privateKey
                                     )
@@ -657,6 +660,7 @@ private struct WireGuardEditorSheet: View {
                             formRow("Preshared key") {
                                 HStack(spacing: 8) {
                                     ThemedSecureField(
+                                        label: "Preshared key",
                                         placeholder: presharedKeyPlaceholder,
                                         text: $presharedKey
                                     )

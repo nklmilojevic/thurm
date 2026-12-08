@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 enum NewTaskSheetMode: String, CaseIterable, Identifiable, Sendable {
@@ -49,6 +50,25 @@ enum NewTaskSheet {
     struct BootstrapShieldState: Equatable, Sendable {
         let systemImage: String
         let tone: BootstrapShieldTone
+    }
+
+    struct StableCommandEntry: Identifiable, Equatable, Sendable {
+        struct ID: Hashable, Sendable {
+            let command: String
+            let occurrence: Int
+        }
+
+        let id: ID
+        let command: String
+    }
+
+    static func stableCommandEntries(from commands: [String]) -> [StableCommandEntry] {
+        var counts: [String: Int] = [:]
+        return commands.map { command in
+            let seen = counts[command, default: 0]
+            counts[command] = seen + 1
+            return StableCommandEntry(id: StableCommandEntry.ID(command: command, occurrence: seen), command: command)
+        }
     }
 
     static func bootstrapShieldState(
@@ -410,12 +430,13 @@ struct NewTaskSheetView: View {
                         .foregroundStyle(theme.primaryText)
                         .frame(width: 86, alignment: .leading)
                     TextField(
-                        "",
+                        "Repository",
                         text: $model.repoPath,
-                        prompt: Text("/path/to/repository").foregroundColor(theme.tertiaryText)
+                        prompt: Text("/path/to/repository").foregroundStyle(theme.tertiaryText)
                     )
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5, design: .monospaced))
+                    .accessibilityLabel("Repository")
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                     .background(
@@ -440,6 +461,7 @@ struct NewTaskSheetView: View {
                             .font(.system(size: 11.5, weight: .medium))
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Re-check .thurm.toml")
                     .help("Re-check .thurm.toml")
                 }
 
@@ -524,7 +546,7 @@ struct NewTaskSheetView: View {
                                 .font(.system(size: 12))
                                 .foregroundStyle(theme.secondaryText)
                         } else {
-                            ScrollView(.horizontal, showsIndicators: false) {
+                            ScrollView(.horizontal) {
                                 HStack(spacing: 8) {
                                     ForEach(model.availablePresets, id: \.name) { preset in
                                         let isSelected = model.selectedComparePresets.contains(preset.name)
@@ -553,6 +575,7 @@ struct NewTaskSheetView: View {
                                     }
                                 }
                             }
+                            .scrollIndicators(.hidden)
                         }
                     }
                 }
@@ -565,13 +588,14 @@ struct NewTaskSheetView: View {
                         .foregroundStyle(theme.primaryText)
                         .frame(width: 86, alignment: .leading)
                     TextField(
-                        "",
+                        "Base Ref",
                         text: $model.baseRef,
                         prompt: Text(model.bootstrapInfo.base ?? "HEAD + WIP snapshot (default)")
-                            .foregroundColor(theme.tertiaryText)
+                            .foregroundStyle(theme.tertiaryText)
                     )
                     .textFieldStyle(.plain)
                     .font(.system(size: 12.5, design: .monospaced))
+                    .accessibilityLabel("Base Ref")
                     .padding(.horizontal, 8)
                     .padding(.vertical, 5)
                     .background(
@@ -596,12 +620,13 @@ struct NewTaskSheetView: View {
                     .foregroundStyle(theme.primaryText)
                     .frame(width: 86, alignment: .leading)
                 TextField(
-                    "",
+                    "Branch",
                     text: $model.branch,
-                    prompt: Text("agent/<generated-slug>").foregroundColor(theme.tertiaryText)
+                    prompt: Text("agent/<generated-slug>").foregroundStyle(theme.tertiaryText)
                 )
                 .textFieldStyle(.plain)
                 .font(.system(size: 12.5, design: .monospaced))
+                .accessibilityLabel("Branch")
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
                 .background(
@@ -679,8 +704,8 @@ struct NewTaskSheetView: View {
                         Text("setup:")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(theme.secondaryText)
-                        ForEach(Array(model.bootstrapInfo.setup.enumerated()), id: \.offset) { _, cmd in
-                            Text("  $ \(cmd)")
+                        ForEach(NewTaskSheet.stableCommandEntries(from: model.bootstrapInfo.setup)) { entry in
+                            Text("  $ \(entry.command)")
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(theme.primaryText)
                                 .textSelection(.enabled)
@@ -693,8 +718,8 @@ struct NewTaskSheetView: View {
                         Text("teardown:")
                             .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(theme.secondaryText)
-                        ForEach(Array(model.bootstrapInfo.teardown.enumerated()), id: \.offset) { _, cmd in
-                            Text("  $ \(cmd)")
+                        ForEach(NewTaskSheet.stableCommandEntries(from: model.bootstrapInfo.teardown)) { entry in
+                            Text("  $ \(entry.command)")
                                 .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(theme.primaryText)
                                 .textSelection(.enabled)

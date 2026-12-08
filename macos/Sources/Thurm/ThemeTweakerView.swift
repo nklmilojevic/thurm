@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// Color slots editable in the in-app live Theme Tweaker.
@@ -363,8 +364,9 @@ struct ThemeTweakerView: View {
 
     private func slotRow(_ slot: ThemeColorSlot) -> some View {
         HStack(spacing: 8) {
-            ColorPicker("", selection: binding(for: slot), supportsOpacity: false)
+            ColorPicker(slot.label, selection: binding(for: slot), supportsOpacity: false)
                 .labelsHidden()
+                .accessibilityLabel(slot.label)
             VStack(alignment: .leading, spacing: 1) {
                 Text(slot.label)
                     .font(.callout)
@@ -509,22 +511,40 @@ private struct ThemePreviewSample: View {
 
 /// Observes `SettingsThemeBox` so `ThemeTweakerView` updates live when the active theme changes.
 @MainActor
-private struct ThemeTweakerRootView: View {
+struct ThemeTweakerRootView: View {
     @ObservedObject var themeBox: SettingsThemeBox
     let model: ThemeTweakerModel
     let availableThemes: [ThemeChoice]
     let onSelectBaseThemeName: (String) -> Theme?
     let onDismiss: () -> Void
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.legibilityWeight) private var legibilityWeight
+
+    static func resolvedTheme(
+        base: SettingsTheme,
+        colorSchemeContrast: ColorSchemeContrast,
+        legibilityWeight: LegibilityWeight?
+    ) -> SettingsTheme {
+        base.adapted(
+            increaseContrast: colorSchemeContrast == .increased,
+            boldText: legibilityWeight == .bold
+        )
+    }
 
     var body: some View {
+        let resolvedTheme = Self.resolvedTheme(
+            base: themeBox.theme,
+            colorSchemeContrast: colorSchemeContrast,
+            legibilityWeight: legibilityWeight
+        )
         ThemeTweakerView(
             model: model,
             availableThemes: availableThemes,
             onSelectBaseThemeName: onSelectBaseThemeName,
             onDismiss: onDismiss
         )
-        .environment(\.settingsTheme, themeBox.theme)
-        .preferredColorScheme(themeBox.theme.colorScheme)
+        .environment(\.settingsTheme, resolvedTheme)
+        .preferredColorScheme(resolvedTheme.colorScheme)
     }
 }
 
@@ -577,6 +597,14 @@ final class ThemeTweakerWindowController: NSObject, NSWindowDelegate {
                 self?.close()
             }
         )
+        // Relinquish the previous hidden window's autosave registration before creating a new
+        // window so AppKit allows the replacement window to own the same frame autosave name.
+        if let previous = window {
+            previous.delegate = nil
+            previous.setFrameAutosaveName("")
+            window = nil
+        }
+
         let hosting = NSHostingController(rootView: view)
         hosting.sizingOptions = []
         let win = NSWindow(contentViewController: hosting)
@@ -589,11 +617,15 @@ final class ThemeTweakerWindowController: NSObject, NSWindowDelegate {
         win.delegate = self
         win.setContentSize(NSSize(width: 600, height: 580))
         win.contentMinSize = NSSize(width: 560, height: 540)
-        win.center()
+        if !win.setFrameUsingName(Self.frameAutosaveName) { win.center() }
+        win.setFrameAutosaveName(Self.frameAutosaveName)
         themeBox.theme.apply(to: win)
         window = win
         win.makeKeyAndOrderFront(nil)
     }
+
+    static let frameAutosaveName = "ThemeTweakerWindow"
+    var windowForTesting: NSWindow? { window }
 
     func close() {
         activeModel?.cancelIfNeeded()

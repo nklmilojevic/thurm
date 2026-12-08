@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CoreText
 import CThurm
 import Foundation
@@ -29,16 +30,32 @@ final class FontCatalog: ObservableObject {
     @Published private(set) var snapshot = Snapshot()
     private var loadTask: Task<Void, Never>?
 
+    deinit {
+        loadTask?.cancel()
+    }
+
     func loadIfNeeded() {
         guard !snapshot.isLoaded, loadTask == nil else { return }
-        loadTask = Task.detached(priority: .userInitiated) {
-            let built = Self.buildSnapshot()
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.snapshot = built
-                self.loadTask = nil
+        loadTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard let built = Self.buildSnapshot(), !Task.isCancelled else {
+                await self?.clearLoadTaskIfCancelled()
+                return
             }
+            await self?.finishLoad(built)
         }
+    }
+
+    private func finishLoad(_ built: Snapshot) {
+        guard !Task.isCancelled else {
+            loadTask = nil
+            return
+        }
+        snapshot = built
+        loadTask = nil
+    }
+
+    private func clearLoadTaskIfCancelled() {
+        loadTask = nil
     }
 
     func faces(of family: String) -> [FaceEntry] {
@@ -57,13 +74,13 @@ final class FontCatalog: ObservableObject {
         return Self.uprightStyles(from: Self.loadFamilyFaces(family: family))
     }
 
-    static func filterFamilies(_ families: [String], query: String) -> [String] {
+    nonisolated static func filterFamilies(_ families: [String], query: String) -> [String] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return families }
         return families.filter { $0.localizedCaseInsensitiveContains(q) }
     }
 
-    static func filterFaces(_ faces: [FaceEntry], query: String) -> [FaceEntry] {
+    nonisolated static func filterFaces(_ faces: [FaceEntry], query: String) -> [FaceEntry] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return faces }
         return faces.filter {
@@ -73,8 +90,12 @@ final class FontCatalog: ObservableObject {
         }
     }
 
-    private nonisolated static func buildSnapshot() -> Snapshot {
+    nonisolated static func buildSnapshot(
+        isCancelled: () -> Bool = { Task.isCancelled }
+    ) -> Snapshot? {
+        guard !isCancelled() else { return nil }
         let collection = CTFontCollectionCreateFromAvailableFonts(nil)
+        guard !isCancelled() else { return nil }
         let descriptors = (CTFontCollectionCreateMatchingFontDescriptors(collection) as? [CTFontDescriptor]) ?? []
 
         var monoFamilies = Set<String>()
@@ -83,6 +104,7 @@ final class FontCatalog: ObservableObject {
         var seenFacesByFamily: [String: Set<String>] = [:]
 
         for descriptor in descriptors {
+            guard !isCancelled() else { return nil }
             guard let family = CTFontDescriptorCopyAttribute(descriptor, kCTFontFamilyNameAttribute) as? String,
                   let name = CTFontDescriptorCopyAttribute(descriptor, kCTFontNameAttribute) as? String
             else { continue }
@@ -108,14 +130,17 @@ final class FontCatalog: ObservableObject {
             }
         }
 
+        guard !isCancelled() else { return nil }
         let monospaced = monoFamilies.sorted {
             $0.localizedStandardCompare($1) == .orderedAscending
         }
+        guard !isCancelled() else { return nil }
         let other = allFamilies.subtracting(monoFamilies).sorted {
             $0.localizedStandardCompare($1) == .orderedAscending
         }
 
         for family in facesByFamily.keys {
+            guard !isCancelled() else { return nil }
             facesByFamily[family]?.sort {
                 let cmp = $0.style.localizedStandardCompare($1.style)
                 return cmp == .orderedSame
@@ -127,9 +152,11 @@ final class FontCatalog: ObservableObject {
         var stylesByFamily: [String: [String]] = [:]
         stylesByFamily.reserveCapacity(facesByFamily.count)
         for (family, faces) in facesByFamily {
+            guard !isCancelled() else { return nil }
             stylesByFamily[family] = uprightStyles(from: faces)
         }
 
+        guard !isCancelled() else { return nil }
         return Snapshot(
             monospaced: monospaced,
             other: other,
@@ -220,6 +247,10 @@ final class ThemeCatalog: ObservableObject {
     private var pendingSet = Set<String>()
     private var loadTask: Task<Void, Never>?
 
+    deinit {
+        loadTask?.cancel()
+    }
+
     /// Updates or inserts the cached swatch immediately (e.g. after saving/overwriting a custom theme).
     func update(theme: Theme) {
         swatches[theme.name] = Swatch.from(theme)
@@ -260,32 +291,35 @@ final class ThemeCatalog: ObservableObject {
             pendingSet.remove(name)
         }
 
-        loadTask = Task.detached(priority: .utility) {
+        loadTask = Task.detached(priority: .utility) { [weak self] in
             var batch: [String: Swatch] = [:]
             batch.reserveCapacity(chunk.count)
             for name in chunk {
+                if Task.isCancelled { return }
                 if let theme = Self.loadThemeOffMain(named: name) {
                     batch[name] = Swatch.from(theme)
                 }
             }
-            let finalBatch = batch
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.loadedNames.formUnion(chunk)
-                for (k, v) in finalBatch where self.swatches[k] == nil {
-                    self.swatches[k] = v
-                }
-                self.loadTask = nil
-                self.drainPendingIfNeeded()
-            }
+            guard !Task.isCancelled else { return }
+            await self?.finishBatch(chunk: chunk, batch: batch)
         }
+    }
+
+    private func finishBatch(chunk: [String], batch: [String: Swatch]) {
+        guard !Task.isCancelled else { return }
+        loadedNames.formUnion(chunk)
+        for (k, v) in batch where swatches[k] == nil {
+            swatches[k] = v
+        }
+        loadTask = nil
+        drainPendingIfNeeded()
     }
 
     func swatch(for name: String) -> Swatch? {
         swatches[name]
     }
 
-    static func filterChoices(_ choices: [ThemeChoice], current: String, query: String) -> [ThemeChoice] {
+    nonisolated static func filterChoices(_ choices: [ThemeChoice], current: String, query: String) -> [ThemeChoice] {
         let base: [ThemeChoice]
         if !current.isEmpty, !choices.contains(where: { $0.name == current }) {
             base = [ThemeChoice(name: current, dark: true, own: false)] + choices

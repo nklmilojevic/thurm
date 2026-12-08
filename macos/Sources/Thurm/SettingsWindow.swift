@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CThurm
 import SwiftUI
 
@@ -128,6 +129,9 @@ final class SettingsStore: ObservableObject {
     private var isApplyingHistoryNavigation = false
     private nonisolated(unsafe) var spotlightWork: DispatchWorkItem?
     private nonisolated(unsafe) var daemonObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var accessibilityObserver: NSObjectProtocol?
+    private var lastAppliedTheme: Theme = .fallback
+    private var lastAppliedDisplayP3 = false
     private var spotlightGeneration: UInt64 = 0
     private var soundsLoaded = false
     private var soundsTask: Task<Void, Never>?
@@ -150,6 +154,16 @@ final class SettingsStore: ObservableObject {
                 self.isDaemonConnected = self.isDaemonConnectedProvider()
             }
         }
+        accessibilityObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.applyTheme(self.lastAppliedTheme, displayP3: self.lastAppliedDisplayP3)
+            }
+        }
     }
 
     deinit {
@@ -157,6 +171,9 @@ final class SettingsStore: ObservableObject {
         soundsTask?.cancel()
         if let daemonObserver {
             NotificationCenter.default.removeObserver(daemonObserver)
+        }
+        if let accessibilityObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(accessibilityObserver)
         }
     }
 
@@ -251,6 +268,8 @@ final class SettingsStore: ObservableObject {
 
     /// Applies `nextTheme` to the Settings store and synchronizes the hosting `NSWindow`.
     func applyTheme(_ nextTheme: Theme, displayP3: Bool = false) {
+        lastAppliedTheme = nextTheme
+        lastAppliedDisplayP3 = displayP3
         let resolved = SettingsTheme.from(theme: nextTheme, displayP3: displayP3)
         if self.theme != resolved {
             self.theme = resolved
@@ -261,15 +280,18 @@ final class SettingsStore: ObservableObject {
     /// Loads system & user sound names off `@MainActor` once.
     func loadSystemSoundsIfNeeded() {
         guard !soundsLoaded, soundsTask == nil else { return }
-        soundsTask = Task.detached(priority: .utility) {
+        soundsTask = Task.detached(priority: .utility) { [weak self] in
             let names = SystemSounds.names()
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.systemSounds = names
-                self.soundsLoaded = true
-                self.soundsTask = nil
-            }
+            guard !Task.isCancelled else { return }
+            await self?.finishLoadSystemSounds(names)
         }
+    }
+
+    private func finishLoadSystemSounds(_ names: [String]) {
+        guard !Task.isCancelled else { return }
+        systemSounds = names
+        soundsLoaded = true
+        soundsTask = nil
     }
 
     /// Re-reads the settings from Rust and shows them again.

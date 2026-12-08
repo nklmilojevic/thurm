@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 enum ShortcutRecorderOutcome: Equatable {
@@ -434,6 +435,18 @@ private struct SequencePillsView: View {
     let rawFallback: String
     @Environment(\.settingsTheme) private var theme
 
+    private struct StepItem: Identifiable {
+        let id: String
+        let index: Int
+        let chord: KeyChord
+    }
+
+    private var indexedSteps: [StepItem] {
+        steps.enumerated().map { idx, chord in
+            StepItem(id: "\(idx):\(chord.canonical)", index: idx, chord: chord)
+        }
+    }
+
     var body: some View {
         if steps.isEmpty {
             Text(rawFallback)
@@ -441,13 +454,13 @@ private struct SequencePillsView: View {
                 .foregroundStyle(theme.primaryText)
         } else {
             HStack(spacing: 3) {
-                ForEach(Array(steps.enumerated()), id: \.offset) { idx, step in
-                    if idx > 0 {
+                ForEach(indexedSteps) { item in
+                    if item.index > 0 {
                         Text("\u{203A}")
                             .font(.caption.weight(.bold))
                             .foregroundStyle(theme.secondaryText)
                     }
-                    Text(step.displayString)
+                    Text(item.chord.displayString)
                         .font(.system(.callout, design: .monospaced).weight(.medium))
                         .foregroundStyle(theme.primaryText)
                 }
@@ -563,14 +576,15 @@ struct KeybindingsRows: View {
 
             HStack(spacing: 8) {
                 ThemedInputField(placeholder: "Filter actions or shortcuts\u{2026}", text: $searchText)
-                ThemedPopupPicker(title: filter.rawValue) {
-                    Picker("", selection: $filter) {
+                ThemedPopupPicker(title: filter.rawValue, accessibilityLabel: "Filter keybindings") {
+                    Picker("Filter keybindings", selection: $filter) {
                         ForEach(Filter.allCases) { f in
                             Text(f.rawValue).tag(f)
                         }
                     }
                     .pickerStyle(.inline)
                     .labelsHidden()
+                    .accessibilityLabel("Filter keybindings")
                 }
                 Button("+ Add Sequence") {
                     addingCustom.toggle()

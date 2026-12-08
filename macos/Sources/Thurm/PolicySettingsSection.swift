@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 // MARK: - Live Policy Audit Feed Store
@@ -157,13 +158,26 @@ final class PolicyAuditFeedStore: ObservableObject {
 
 @MainActor
 final class PolicySettingsViewModel: ObservableObject {
+    struct IdentifiedRule: Identifiable, Equatable {
+        let id: UUID
+        var rule: AgentPolicyRule
+    }
+
     @Published var defaultAction: AgentPolicyDefault = .ask
     @Published var auditEnabled: Bool = true
     @Published var auditMaxEntriesText: String = "1000"
     @Published private(set) var source: String = "default"
     @Published private(set) var lockedDefault: AgentPolicyDefault?
-    @Published private(set) var fileDenyRules: [AgentPolicyRule] = []
-    @Published private(set) var editableRules: [AgentPolicyRule] = []
+    @Published private(set) var fileDenyRuleEntries: [IdentifiedRule] = []
+    @Published private(set) var editableRuleEntries: [IdentifiedRule] = []
+
+    var fileDenyRules: [AgentPolicyRule] {
+        fileDenyRuleEntries.map(\.rule)
+    }
+
+    var editableRules: [AgentPolicyRule] {
+        editableRuleEntries.map(\.rule)
+    }
     @Published private(set) var loadError: String?
     @Published var saveError: String?
     @Published private(set) var isSaving = false
@@ -191,9 +205,23 @@ final class PolicySettingsViewModel: ObservableObject {
         auditMaxEntriesText = String(snapshot.auditMaxEntries)
         source = snapshot.source
         lockedDefault = snapshot.lockedDefault
-        fileDenyRules = snapshot.fileDenyRules
-        editableRules = snapshot.rules
+        fileDenyRuleEntries = Self.reconcileEntries(existing: fileDenyRuleEntries, nextRules: snapshot.fileDenyRules)
+        editableRuleEntries = Self.reconcileEntries(existing: editableRuleEntries, nextRules: snapshot.rules)
         loadError = snapshot.error
+    }
+
+    private static func reconcileEntries(
+        existing: [IdentifiedRule],
+        nextRules: [AgentPolicyRule]
+    ) -> [IdentifiedRule] {
+        var available = existing
+        return nextRules.map { rule in
+            if let matchIndex = available.firstIndex(where: { $0.rule == rule }) {
+                let reused = available.remove(at: matchIndex)
+                return IdentifiedRule(id: reused.id, rule: rule)
+            }
+            return IdentifiedRule(id: UUID(), rule: rule)
+        }
     }
 
     func reload() {
@@ -241,39 +269,39 @@ final class PolicySettingsViewModel: ObservableObject {
     }
 
     func addRule(_ rule: AgentPolicyRule, completion: @escaping @MainActor @Sendable (String?) -> Void) {
-        var next = editableRules
-        next.append(rule)
-        saveRulesCandidate(next, completion: completion)
+        var nextEntries = editableRuleEntries
+        nextEntries.append(IdentifiedRule(id: UUID(), rule: rule))
+        saveRulesCandidate(nextEntries, completion: completion)
     }
 
     func updateRule(at index: Int, rule: AgentPolicyRule, completion: @escaping @MainActor @Sendable (String?) -> Void) {
-        guard editableRules.indices.contains(index) else {
+        guard editableRuleEntries.indices.contains(index) else {
             completion("Rule no longer exists.")
             return
         }
-        var next = editableRules
-        next[index] = rule
-        saveRulesCandidate(next, completion: completion)
+        var nextEntries = editableRuleEntries
+        nextEntries[index].rule = rule
+        saveRulesCandidate(nextEntries, completion: completion)
     }
 
     func deleteRule(at index: Int, completion: (@MainActor @Sendable (String?) -> Void)? = nil) {
-        guard editableRules.indices.contains(index) else { return }
-        var next = editableRules
-        next.remove(at: index)
-        saveRulesCandidate(next) { err in
+        guard editableRuleEntries.indices.contains(index) else { return }
+        var nextEntries = editableRuleEntries
+        nextEntries.remove(at: index)
+        saveRulesCandidate(nextEntries) { err in
             completion?(err)
         }
     }
 
     func moveRule(from sourceIndex: Int, to destinationIndex: Int, completion: (@MainActor @Sendable (String?) -> Void)? = nil) {
-        guard editableRules.indices.contains(sourceIndex),
-              editableRules.indices.contains(destinationIndex),
+        guard editableRuleEntries.indices.contains(sourceIndex),
+              editableRuleEntries.indices.contains(destinationIndex),
               sourceIndex != destinationIndex
         else { return }
-        var next = editableRules
-        let item = next.remove(at: sourceIndex)
-        next.insert(item, at: destinationIndex)
-        saveRulesCandidate(next) { err in
+        var nextEntries = editableRuleEntries
+        let item = nextEntries.remove(at: sourceIndex)
+        nextEntries.insert(item, at: destinationIndex)
+        saveRulesCandidate(nextEntries) { err in
             completion?(err)
         }
     }
@@ -285,16 +313,17 @@ final class PolicySettingsViewModel: ObservableObject {
     }
 
     private func saveRulesCandidate(
-        _ nextRules: [AgentPolicyRule],
+        _ nextEntries: [IdentifiedRule],
         completion: @escaping @MainActor @Sendable (String?) -> Void
     ) {
+        let nextRules = nextEntries.map(\.rule)
         saveCandidate(
             defaultAction: defaultAction,
             auditEnabled: auditEnabled,
             rules: nextRules
         ) { [weak self] err in
             if err == nil {
-                self?.editableRules = nextRules
+                self?.editableRuleEntries = nextEntries
             }
             completion(err)
         }
@@ -430,8 +459,8 @@ struct PolicySettingsSection: View {
                     model: model,
                     onDismiss: { activeSheet = nil }
                 )
-                .environment(\.settingsTheme, store.theme)
-                .preferredColorScheme(store.theme.colorScheme)
+                .environment(\.settingsTheme, theme)
+                .preferredColorScheme(theme.colorScheme)
             case .edit(let index, let rule):
                 PolicyRuleEditorSheet(
                     existingIndex: index,
@@ -439,8 +468,8 @@ struct PolicySettingsSection: View {
                     model: model,
                     onDismiss: { activeSheet = nil }
                 )
-                .environment(\.settingsTheme, store.theme)
-                .preferredColorScheme(store.theme.colorScheme)
+                .environment(\.settingsTheme, theme)
+                .preferredColorScheme(theme.colorScheme)
             }
         }
         .alert(
@@ -536,8 +565,8 @@ struct PolicySettingsSection: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                        ThemedPopupPicker(title: model.defaultAction.title) {
-                            Picker("", selection: Binding(
+                        ThemedPopupPicker(title: model.defaultAction.title, accessibilityLabel: "Default action") {
+                            Picker("Default action", selection: Binding(
                                 get: { model.defaultAction },
                                 set: { next in
                                     guard model.isDefaultAllowed(next) else { return }
@@ -553,6 +582,7 @@ struct PolicySettingsSection: View {
                             }
                             .pickerStyle(.inline)
                             .labelsHidden()
+                            .accessibilityLabel("Default action")
                         }
                         .disabled(model.isSaving)
                     }
@@ -575,7 +605,7 @@ struct PolicySettingsSection: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                        Toggle("", isOn: Binding(
+                        Toggle("Record permission audit log", isOn: Binding(
                             get: { model.auditEnabled },
                             set: { model.setAuditEnabled($0) }
                         ))
@@ -583,6 +613,7 @@ struct PolicySettingsSection: View {
                         .toggleStyle(.switch)
                         .controlSize(.small)
                         .tint(theme.accent)
+                        .accessibilityLabel("Record permission audit log")
                         .disabled(model.isSaving)
                     }
                     .padding(.horizontal, 14)
@@ -666,13 +697,13 @@ struct PolicySettingsSection: View {
 
             SettingsCard {
                 VStack(alignment: .leading, spacing: 0) {
-                    if !model.fileDenyRules.isEmpty {
-                        ForEach(Array(model.fileDenyRules.enumerated()), id: \.offset) { index, rule in
+                    if !model.fileDenyRuleEntries.isEmpty {
+                        ForEach(Array(model.fileDenyRuleEntries.enumerated()), id: \.element.id) { index, entry in
                             if index > 0 {
                                 ThemedHairline().padding(.leading, 14)
                             }
                             PolicyRuleRowView(
-                                rule: rule,
+                                rule: entry.rule,
                                 orderLabel: "Floor \(index + 1)",
                                 isLockedFloor: true,
                                 canMoveUp: false,
@@ -684,15 +715,15 @@ struct PolicySettingsSection: View {
                                 onDelete: {}
                             )
                         }
-                        if !model.editableRules.isEmpty {
+                        if !model.editableRuleEntries.isEmpty {
                             ThemedHairline()
                         }
                     }
 
-                    if model.editableRules.isEmpty {
+                    if model.editableRuleEntries.isEmpty {
                         HStack(spacing: 10) {
                             Text(
-                                model.fileDenyRules.isEmpty
+                                model.fileDenyRuleEntries.isEmpty
                                     ? "No policy rules configured. Unmatched prompts follow the fallback default (\(model.defaultAction.title))."
                                     : "No additional rules in settings.toml. Locked config.toml deny rules evaluate first."
                             )
@@ -703,20 +734,20 @@ struct PolicySettingsSection: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 12)
                     } else {
-                        ForEach(Array(model.editableRules.enumerated()), id: \.offset) { index, rule in
+                        ForEach(Array(model.editableRuleEntries.enumerated()), id: \.element.id) { index, entry in
                             if index > 0 {
                                 ThemedHairline().padding(.leading, 14)
                             }
                             PolicyRuleRowView(
-                                rule: rule,
+                                rule: entry.rule,
                                 orderLabel: "#\(index + 1)",
                                 isLockedFloor: false,
                                 canMoveUp: index > 0,
-                                canMoveDown: index + 1 < model.editableRules.count,
+                                canMoveDown: index + 1 < model.editableRuleEntries.count,
                                 isSaving: model.isSaving,
                                 onMoveUp: { model.moveRule(from: index, to: index - 1) },
                                 onMoveDown: { model.moveRule(from: index, to: index + 1) },
-                                onEdit: { activeSheet = .edit(index: index, rule: rule) },
+                                onEdit: { activeSheet = .edit(index: index, rule: entry.rule) },
                                 onDelete: { pendingDeleteIndex = index }
                             )
                         }
@@ -758,8 +789,8 @@ struct PolicySettingsSection: View {
                 VStack(alignment: .leading, spacing: 0) {
                     // Filter bar
                     HStack(spacing: 10) {
-                        ThemedPopupPicker(title: auditFeed.decisionFilter?.title ?? "All Decisions") {
-                            Picker("", selection: Binding(
+                        ThemedPopupPicker(title: auditFeed.decisionFilter?.title ?? "All Decisions", accessibilityLabel: "Filter audit decisions") {
+                            Picker("Filter audit decisions", selection: Binding(
                                 get: { auditFeed.decisionFilter },
                                 set: { next in
                                     auditFeed.decisionFilter = next
@@ -774,6 +805,7 @@ struct PolicySettingsSection: View {
                             }
                             .pickerStyle(.inline)
                             .labelsHidden()
+                            .accessibilityLabel("Filter audit decisions")
                         }
 
                         ThemedInputField(
@@ -789,6 +821,7 @@ struct PolicySettingsSection: View {
                                     .foregroundStyle(theme.secondaryText)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Clear audit filter")
                             .help("Clear audit filter")
                         }
                     }
@@ -931,6 +964,7 @@ private struct PolicyRuleRowView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(isSaving || !canMoveUp)
+                    .accessibilityLabel(SettingsAccessibility.movePolicyRuleUpLabel(ruleName: rule.name, orderLabel: orderLabel))
                     .help("Move rule up")
 
                     Button { onMoveDown() } label: {
@@ -940,11 +974,13 @@ private struct PolicyRuleRowView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(isSaving || !canMoveDown)
+                    .accessibilityLabel(SettingsAccessibility.movePolicyRuleDownLabel(ruleName: rule.name, orderLabel: orderLabel))
                     .help("Move rule down")
 
                     Button("Edit") { onEdit() }
                         .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
                         .disabled(isSaving)
+                        .accessibilityLabel(SettingsAccessibility.editPolicyRuleLabel(ruleName: rule.name, orderLabel: orderLabel))
 
                     Button { onDelete() } label: {
                         Image(systemName: "trash")
@@ -954,6 +990,7 @@ private struct PolicyRuleRowView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(isSaving)
+                    .accessibilityLabel(SettingsAccessibility.deletePolicyRuleLabel(ruleName: rule.name, orderLabel: orderLabel))
                     .help("Delete rule")
                 }
             }
@@ -1064,14 +1101,15 @@ private struct PolicyRuleEditorSheet: View {
                     }
 
                     fieldRow("Action") {
-                        ThemedPopupPicker(title: action.title) {
-                            Picker("", selection: $action) {
+                        ThemedPopupPicker(title: action.title, accessibilityLabel: "Action") {
+                            Picker("Action", selection: $action) {
                                 ForEach(AgentPolicyAction.allCases, id: \.self) { choice in
                                     Text(choice.title).tag(choice)
                                 }
                             }
                             .pickerStyle(.inline)
                             .labelsHidden()
+                            .accessibilityLabel("Action")
                         }
                     }
 
@@ -1105,15 +1143,17 @@ private struct PolicyRuleEditorSheet: View {
 
                     fieldRow("Within Repo") {
                         ThemedPopupPicker(
-                            title: withinRepoMode == 1 ? "Required (true)" : (withinRepoMode == 2 ? "Not required (false)" : "Default (true for Allow)")
+                            title: withinRepoMode == 1 ? "Required (true)" : (withinRepoMode == 2 ? "Not required (false)" : "Default (true for Allow)"),
+                            accessibilityLabel: "Within Repo"
                         ) {
-                            Picker("", selection: $withinRepoMode) {
+                            Picker("Within Repo", selection: $withinRepoMode) {
                                 Text("Default (true for Allow)").tag(0)
                                 Text("Required (true)").tag(1)
                                 Text("Not required (false)").tag(2)
                             }
                             .pickerStyle(.inline)
                             .labelsHidden()
+                            .accessibilityLabel("Within Repo")
                         }
                     }
 

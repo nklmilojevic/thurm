@@ -1,15 +1,101 @@
 import AppKit
 import SwiftUI
 
+/// Speakable VoiceOver and Voice Control labels for Settings controls and icon-only actions.
+enum SettingsAccessibility {
+    static let searchSettingsLabel = "Search Settings"
+    static let clearSearchLabel = "Clear search"
+    static let searchFontsLabel = "Search fonts"
+
+    static func resetLabel(for itemLabel: String, sectionLabel: String? = nil) -> String {
+        if let sectionLabel, !sectionLabel.isEmpty {
+            return "Reset \(itemLabel) in \(sectionLabel)"
+        }
+        return "Reset \(itemLabel)"
+    }
+
+    static func controlLabel(
+        itemLabel: String,
+        sectionLabel: String?,
+        isSearching: Bool,
+        override: String? = nil
+    ) -> String {
+        if let override {
+            return override
+        }
+        if isSearching, let sectionLabel, !sectionLabel.isEmpty {
+            return "\(itemLabel) in \(sectionLabel)"
+        }
+        return itemLabel
+    }
+
+    static func themeChoiceLabel(name: String, own: Bool) -> String {
+        own ? "\(name), Thurm" : name
+    }
+
+    static func policyRuleTargetLabel(ruleName: String, orderLabel: String) -> String {
+        let trimmed = ruleName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return "rule \(orderLabel)"
+        }
+        return "\(trimmed) (\(orderLabel))"
+    }
+
+    static func movePolicyRuleUpLabel(ruleName: String, orderLabel: String) -> String {
+        "Move \(policyRuleTargetLabel(ruleName: ruleName, orderLabel: orderLabel)) up"
+    }
+
+    static func movePolicyRuleDownLabel(ruleName: String, orderLabel: String) -> String {
+        "Move \(policyRuleTargetLabel(ruleName: ruleName, orderLabel: orderLabel)) down"
+    }
+
+    static func editPolicyRuleLabel(ruleName: String, orderLabel: String) -> String {
+        "Edit \(policyRuleTargetLabel(ruleName: ruleName, orderLabel: orderLabel))"
+    }
+
+    static func deletePolicyRuleLabel(ruleName: String, orderLabel: String) -> String {
+        "Delete \(policyRuleTargetLabel(ruleName: ruleName, orderLabel: orderLabel))"
+    }
+
+    static func resetNotificationStateLabel(for state: String) -> String {
+        "Reset \(state) notifications"
+    }
+
+    static func showInSectionLabel(itemLabel: String, sectionLabel: String) -> String {
+        "Show \(itemLabel) in \(sectionLabel)"
+    }
+
+    static func removeSchemeLabel(for scheme: String) -> String {
+        "Remove \(scheme) scheme"
+    }
+
+    static func notificationMatrixCellLabel(stateTitle: String, columnTitle: String) -> String {
+        "\(stateTitle) \(columnTitle)"
+    }
+
+    static func numericValueLabel(for label: String) -> String {
+        "\(label) value"
+    }
+
+    static func colorSourceLabel(for label: String) -> String {
+        "\(label) source"
+    }
+}
+
 /// The settings window's content: a seamless full-height themed sidebar on the left and a
 /// 52pt unified header + calm grouped card canvas on the right (or search results across sections).
 @MainActor
 struct SettingsView: View {
     @ObservedObject var store: SettingsStore
     @FocusState private var searchFocused: Bool
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.legibilityWeight) private var legibilityWeight
 
     var body: some View {
-        let theme = store.theme
+        let theme = store.theme.adapted(
+            increaseContrast: store.theme.increaseContrast || colorSchemeContrast == .increased,
+            boldText: store.theme.boldText || legibilityWeight == .bold
+        )
         HStack(spacing: 0) {
             SettingsSidebar(store: store, searchFocused: $searchFocused)
                 .frame(width: 232)
@@ -80,7 +166,7 @@ private struct SettingsSidebar: View {
 
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 12) {
-                    ForEach(Array(groupedSections.enumerated()), id: \.offset) { _, group in
+                    ForEach(groupedSections, id: \.first?.id) { group in
                         VStack(spacing: 2) {
                             ForEach(group) { section in
                                 let isSelected = store.query.isEmpty && store.selectedSection == section.id
@@ -135,13 +221,14 @@ private struct SettingsSidebar: View {
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(searchFocused.wrappedValue ? theme.accent : theme.secondaryText)
             TextField(
-                "",
+                SettingsAccessibility.searchSettingsLabel,
                 text: $store.query,
-                prompt: Text("Search Settings").foregroundColor(theme.tertiaryText)
+                prompt: Text("Search Settings").foregroundStyle(theme.tertiaryText)
             )
             .textFieldStyle(.plain)
-            .font(.system(size: 12.5))
+            .font(theme.font(size: 12.5))
             .foregroundStyle(theme.primaryText)
+            .accessibilityLabel(SettingsAccessibility.searchSettingsLabel)
             .focused(searchFocused)
             .onExitCommand {
                 if !store.query.isEmpty {
@@ -159,6 +246,7 @@ private struct SettingsSidebar: View {
                         .foregroundStyle(theme.secondaryText)
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(SettingsAccessibility.clearSearchLabel)
                 .help("Clear search (Esc)")
             }
         }
@@ -303,7 +391,7 @@ private struct SidebarSectionRow: View {
         HStack(spacing: 9) {
             SidebarSquircleIcon(sectionID: section.id, symbol: symbol)
             Text(section.label)
-                .font(.system(size: 13, weight: .medium))
+                .font(theme.font(size: 13, weight: .medium))
                 .foregroundStyle(isSelected ? theme.primaryText : theme.primaryText.opacity(0.9))
                 .lineLimit(1)
                 .truncationMode(.tail)
@@ -418,7 +506,7 @@ private struct DetailPane: View {
 
             HStack(spacing: 8) {
                 Text(title)
-                    .font(.system(size: 15, weight: .semibold))
+                    .font(theme.font(size: 15, weight: .semibold))
                     .foregroundStyle(theme.primaryText)
                     .lineLimit(1)
                 if !store.query.isEmpty {
@@ -843,6 +931,7 @@ struct SettingRow: View {
 
                 HStack(spacing: 8) {
                     if !store.query.isEmpty {
+                        let sectionLabel = store.doc?.label(ofSection: item.section) ?? item.section
                         Button {
                             store.selectSearchResult(item)
                         } label: {
@@ -850,7 +939,13 @@ struct SettingRow: View {
                                 .foregroundStyle(theme.accent)
                         }
                         .buttonStyle(.plain)
-                        .help("Show in \(store.doc?.label(ofSection: item.section) ?? item.section)")
+                        .accessibilityLabel(
+                            SettingsAccessibility.showInSectionLabel(
+                                itemLabel: item.label,
+                                sectionLabel: sectionLabel
+                            )
+                        )
+                        .help("Show in \(sectionLabel)")
                     }
                     SettingControl(item: item, store: store)
                         .disabled(item.key == "updates.quiet_update_relaunch" && !downloadAutomaticallyEnabled)
@@ -917,6 +1012,7 @@ private struct SshAgentGroupView: View {
                                 }
                             HStack(spacing: 8) {
                                 if !store.query.isEmpty {
+                                    let sectionLabel = store.doc?.label(ofSection: item.section) ?? item.section
                                     Button {
                                         store.selectSearchResult(item)
                                     } label: {
@@ -924,10 +1020,16 @@ private struct SshAgentGroupView: View {
                                             .foregroundStyle(theme.accent)
                                     }
                                     .buttonStyle(.plain)
-                                    .help("Show in \(store.doc?.label(ofSection: item.section) ?? item.section)")
+                                    .accessibilityLabel(
+                                        SettingsAccessibility.showInSectionLabel(
+                                            itemLabel: item.label,
+                                            sectionLabel: sectionLabel
+                                        )
+                                    )
+                                    .help("Show in \(sectionLabel)")
                                 }
-                                ThemedPopupPicker(title: agentTitle) {
-                                    Picker("", selection: Binding(
+                                ThemedPopupPicker(title: agentTitle, accessibilityLabel: item.label) {
+                                    Picker(item.label, selection: Binding(
                                         get: { item.text },
                                         set: { store.commit(item.key, $0) }
                                     )) {
@@ -940,6 +1042,7 @@ private struct SshAgentGroupView: View {
                                     }
                                     .pickerStyle(.inline)
                                     .labelsHidden()
+                                    .accessibilityLabel(item.label)
                                 }
                                 ResetSlot(item: item, store: store)
                             }
@@ -1026,6 +1129,11 @@ struct ResetSlot: View {
     let store: SettingsStore
     @Environment(\.settingsTheme) private var theme
 
+    var accessibilityLabelText: String {
+        let sectionLabel = store.query.isEmpty ? nil : (store.doc?.label(ofSection: item.section) ?? item.section)
+        return SettingsAccessibility.resetLabel(for: item.label, sectionLabel: sectionLabel)
+    }
+
     var body: some View {
         Group {
             if item.isOverridden {
@@ -1039,6 +1147,7 @@ struct ResetSlot: View {
                         .background(theme.controlFill, in: Circle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel(accessibilityLabelText)
                 .help("Reset to the config.toml or default value")
             } else {
                 Color.clear
@@ -1068,7 +1177,7 @@ private struct RowLabel: View {
         VStack(alignment: .leading, spacing: 2.5) {
             HStack(spacing: 6) {
                 Text(title ?? item.label)
-                    .font(.system(size: 13, weight: .regular))
+                    .font(theme.font(size: 13, weight: .regular))
                     .foregroundStyle(theme.primaryText)
                 if item.isOverridden {
                     Circle()
@@ -1086,7 +1195,7 @@ private struct RowLabel: View {
             let summary = SettingText.summary(item.doc)
             if !summary.isEmpty {
                 Text(summary)
-                    .font(.system(size: 11.5))
+                    .font(theme.font(size: 11.5))
                     .foregroundStyle(theme.secondaryText)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -1098,15 +1207,26 @@ private struct RowLabel: View {
 // MARK: - Controls
 
 /// The control of one setting, by its kind.
-private struct SettingControl: View {
+struct SettingControl: View {
     let item: SettingItem
     let store: SettingsStore
+    var accessibilityLabelOverride: String? = nil
     @Environment(\.settingsTheme) private var theme
+
+    var controlLabel: String {
+        let sectionLabel = store.doc?.label(ofSection: item.section) ?? item.section
+        return SettingsAccessibility.controlLabel(
+            itemLabel: item.label,
+            sectionLabel: sectionLabel,
+            isSearching: !store.query.isEmpty,
+            override: accessibilityLabelOverride
+        )
+    }
 
     var body: some View {
         switch item.kind {
         case .bool:
-            Toggle("", isOn: Binding(
+            Toggle(controlLabel, isOn: Binding(
                 get: { (item.value as? NSNumber)?.boolValue == true },
                 set: { store.commit(item.key, $0) }
             ))
@@ -1114,11 +1234,12 @@ private struct SettingControl: View {
             .toggleStyle(.switch)
             .controlSize(.small)
             .tint(theme.accent)
+            .accessibilityLabel(controlLabel)
         case .int, .float:
             if let lo = item.min, let hi = item.max {
-                RangedNumber(item: item, store: store, range: lo...hi)
+                RangedNumber(item: item, store: store, range: lo...hi, accessibilityLabel: controlLabel)
             } else {
-                TextValue(item: item, store: store, isNumber: true)
+                TextValue(item: item, store: store, isNumber: true, accessibilityLabel: controlLabel)
             }
         case .enum:
             if let segmented = SettingSegmentedCatalog.choices(for: item) {
@@ -1127,13 +1248,15 @@ private struct SettingControl: View {
                     selectedValue: item.text,
                     onSelect: { store.commit(item.key, $0) }
                 )
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel(controlLabel)
             } else {
                 let labelForOption: (String) -> String = item.key == "ai.provider"
                     ? AiSettingsRules.providerLabel
                     : SettingText.optionTitle
                 let pickerTitle = item.text.isEmpty ? "Default" : labelForOption(item.text)
-                ThemedPopupPicker(title: pickerTitle) {
-                    Picker("", selection: Binding(
+                ThemedPopupPicker(title: pickerTitle, accessibilityLabel: controlLabel) {
+                    Picker(controlLabel, selection: Binding(
                         get: { item.text },
                         set: { store.commit(item.key, $0) }
                     )) {
@@ -1143,18 +1266,19 @@ private struct SettingControl: View {
                     }
                     .pickerStyle(.inline)
                     .labelsHidden()
+                    .accessibilityLabel(controlLabel)
                 }
             }
         case .theme:
             EmptyView()
         case .font:
-            FontPicker(item: item, store: store)
+            FontPicker(item: item, store: store, accessibilityLabel: controlLabel)
         case .fontStyle:
-            FontStylePicker(item: item, store: store)
+            FontStylePicker(item: item, store: store, accessibilityLabel: controlLabel)
         case .color:
-            ColorControl(item: item, store: store)
+            ColorControl(item: item, store: store, accessibilityLabel: controlLabel)
         case .text, .list:
-            TextValue(item: item, store: store, isNumber: false)
+            TextValue(item: item, store: store, isNumber: false, accessibilityLabel: controlLabel)
         case .table:
             TableControl(item: item, store: store)
         }
@@ -1167,6 +1291,7 @@ private struct RangedNumber: View {
     let item: SettingItem
     let store: SettingsStore
     let range: ClosedRange<Double>
+    let accessibilityLabel: String
     @State private var value = 0.0
     @State private var text = ""
     @State private var dragging = false
@@ -1178,17 +1303,21 @@ private struct RangedNumber: View {
     private var usesSlider: Bool { item.kind != .int || range.upperBound - range.lowerBound <= 200 }
 
     var body: some View {
+        let valueFieldLabel = SettingsAccessibility.numericValueLabel(for: accessibilityLabel)
         HStack(spacing: 10) {
             if usesSlider {
                 slider
+                    .labelsHidden()
                     .frame(width: 136)
                     .tint(theme.accent)
+                    .accessibilityLabel(accessibilityLabel)
             }
-            TextField("", text: $text)
+            TextField(valueFieldLabel, text: $text)
                 .textFieldStyle(.plain)
-                .font(.system(size: 12, design: .monospaced))
+                .font(theme.font(size: 12, design: .monospaced))
                 .multilineTextAlignment(.trailing)
                 .foregroundStyle(theme.primaryText)
+                .accessibilityLabel(valueFieldLabel)
                 .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .frame(width: 60)
@@ -1206,8 +1335,9 @@ private struct RangedNumber: View {
                     if !isFocused { applyText() }
                 }
             if !usesSlider {
-                Stepper("", value: $value, in: range, step: 1)
+                Stepper(accessibilityLabel, value: $value, in: range, step: 1)
                     .labelsHidden()
+                    .accessibilityLabel(accessibilityLabel)
             }
         }
         .onAppear(perform: sync)
@@ -1224,9 +1354,10 @@ private struct RangedNumber: View {
         // instead.
         if item.kind == .int {
             Slider(value: Binding(get: { value }, set: { value = $0.rounded() }), in: range,
+                   label: { Text(accessibilityLabel) },
                    onEditingChanged: editingChanged)
         } else {
-            Slider(value: $value, in: range, onEditingChanged: editingChanged)
+            Slider(value: $value, in: range, label: { Text(accessibilityLabel) }, onEditingChanged: editingChanged)
         }
     }
 
@@ -1273,6 +1404,7 @@ private struct TextValue: View {
     let item: SettingItem
     let store: SettingsStore
     let isNumber: Bool
+    let accessibilityLabel: String
     @State private var text = ""
     @FocusState private var focused: Bool
     @Environment(\.settingsTheme) private var theme
@@ -1293,13 +1425,14 @@ private struct TextValue: View {
 
     private var field: some View {
         TextField(
-            "",
+            accessibilityLabel,
             text: $text,
-            prompt: Text(item.kind == .list ? "Comma-separated" : "").foregroundColor(theme.tertiaryText)
+            prompt: Text(item.kind == .list ? "Comma-separated" : "").foregroundStyle(theme.tertiaryText)
         )
         .textFieldStyle(.plain)
         .multilineTextAlignment(isNumber ? .trailing : .leading)
         .foregroundStyle(theme.primaryText)
+        .accessibilityLabel(accessibilityLabel)
         .padding(.horizontal, 9)
         .padding(.vertical, 5)
         .frame(width: isNumber ? 86 : 220)
@@ -1344,6 +1477,7 @@ private struct TextValue: View {
 private struct FontPicker: View {
     let item: SettingItem
     let store: SettingsStore
+    let accessibilityLabel: String
     private static let sameAsFamily = "Same as family"
 
     @ObservedObject private var catalog = FontCatalog.shared
@@ -1399,6 +1533,8 @@ private struct FontPicker: View {
             .onHover { isHovered = $0 }
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(accessibilityLabel)
+        .accessibilityValue(selectedLabel)
         .frame(maxWidth: 220, alignment: .trailing)
         .popover(isPresented: $isPresented, arrowEdge: .bottom) {
             FontPickerPopover(
@@ -1430,8 +1566,101 @@ private struct FontPicker: View {
     }
 }
 
+/// Filtered font lists computed once per `FontPickerPopover.body` evaluation.
+/// Hover state lives inside `FontOptionRow`, so pointer hover never re-runs filtering.
+struct FontPickerFilterResult: Equatable {
+    let selectedKey: String
+    let filteredFaces: [FontCatalog.FaceEntry]
+    let filteredMono: [String]
+    let filteredOther: [String]
+    let showSameAsFamily: Bool
+    let showUnknownSelected: Bool
+
+    var hasAnyMatch: Bool {
+        showSameAsFamily
+            || showUnknownSelected
+            || !filteredFaces.isEmpty
+            || !filteredMono.isEmpty
+            || !filteredOther.isEmpty
+    }
+
+    init(
+        currentValue: String,
+        isNullable: Bool,
+        sameAsFamilyLabel: String,
+        faces: [FontCatalog.FaceEntry],
+        snapshot: FontCatalog.Snapshot,
+        query: String
+    ) {
+        let resolvedSelectedKey: String
+        if !isNullable && currentValue.isEmpty {
+            resolvedSelectedKey = snapshot.monospaced.first ?? ""
+        } else {
+            resolvedSelectedKey = currentValue.isEmpty ? sameAsFamilyLabel : currentValue
+        }
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filteredFaces = FontCatalog.filterFaces(faces, query: trimmedQuery)
+        let filteredMono = FontCatalog.filterFamilies(snapshot.monospaced, query: trimmedQuery)
+        let filteredOther = FontCatalog.filterFamilies(snapshot.other, query: trimmedQuery)
+        let hasKnownSelection = resolvedSelectedKey == sameAsFamilyLabel
+            || faces.contains { $0.name == resolvedSelectedKey }
+            || snapshot.monospaced.contains(resolvedSelectedKey)
+            || snapshot.other.contains(resolvedSelectedKey)
+        self.selectedKey = resolvedSelectedKey
+        self.filteredFaces = filteredFaces
+        self.filteredMono = filteredMono
+        self.filteredOther = filteredOther
+        self.showSameAsFamily = isNullable
+            && (trimmedQuery.isEmpty || sameAsFamilyLabel.localizedCaseInsensitiveContains(trimmedQuery))
+        self.showUnknownSelected = !resolvedSelectedKey.isEmpty
+            && !hasKnownSelection
+            && (trimmedQuery.isEmpty || resolvedSelectedKey.localizedCaseInsensitiveContains(trimmedQuery))
+    }
+}
+
 @MainActor
-private struct FontPickerPopover: View {
+private struct FontOptionRow: View {
+    let title: String
+    let isSelected: Bool
+    let onSelect: () -> Void
+
+    @Environment(\.settingsTheme) private var theme
+    @State private var isHovered = false
+
+    var body: some View {
+        Button {
+            onSelect()
+        } label: {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.callout.weight(theme.fontWeight(isSelected ? .semibold : .regular)))
+                    .foregroundStyle(theme.primaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 6)
+                Image(systemName: "checkmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(theme.accent)
+                    .opacity(isSelected ? 1 : 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isSelected ? theme.accentSoft : (isHovered ? theme.sidebarHoverFill : Color.clear))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .onHover { isHovered = $0 }
+    }
+}
+
+@MainActor
+struct FontPickerPopover: View {
     let currentValue: String
     let isNullable: Bool
     let sameAsFamilyLabel: String
@@ -1443,70 +1672,30 @@ private struct FontPickerPopover: View {
 
     @Environment(\.settingsTheme) private var theme
     @FocusState private var searchFocused: Bool
-    @State private var hoveredKey: String?
-
-    private var selectedKey: String {
-        if !isNullable && currentValue.isEmpty {
-            return snapshot.monospaced.first ?? ""
-        }
-        return currentValue.isEmpty ? sameAsFamilyLabel : currentValue
-    }
-
-    private var filteredFaces: [FontCatalog.FaceEntry] {
-        FontCatalog.filterFaces(faces, query: searchText)
-    }
-
-    private var filteredMono: [String] {
-        FontCatalog.filterFamilies(snapshot.monospaced, query: searchText)
-    }
-
-    private var filteredOther: [String] {
-        FontCatalog.filterFamilies(snapshot.other, query: searchText)
-    }
-
-    private var hasKnownSelection: Bool {
-        selectedKey == sameAsFamilyLabel
-            || faces.contains { $0.name == selectedKey }
-            || snapshot.monospaced.contains(selectedKey)
-            || snapshot.other.contains(selectedKey)
-    }
-
-    private var trimmedQuery: String {
-        searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-
-    private var showSameAsFamily: Bool {
-        isNullable && (trimmedQuery.isEmpty || sameAsFamilyLabel.localizedCaseInsensitiveContains(trimmedQuery))
-    }
-
-    private var showUnknownSelected: Bool {
-        !selectedKey.isEmpty
-            && !hasKnownSelection
-            && (trimmedQuery.isEmpty || selectedKey.localizedCaseInsensitiveContains(trimmedQuery))
-    }
-
-    private var hasAnyMatch: Bool {
-        showSameAsFamily
-            || showUnknownSelected
-            || !filteredFaces.isEmpty
-            || !filteredMono.isEmpty
-            || !filteredOther.isEmpty
-    }
 
     var body: some View {
+        let filtered = FontPickerFilterResult(
+            currentValue: currentValue,
+            isNullable: isNullable,
+            sameAsFamilyLabel: sameAsFamilyLabel,
+            faces: faces,
+            snapshot: snapshot,
+            query: searchText
+        )
         VStack(spacing: 0) {
             HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass")
                     .font(.caption)
                     .foregroundStyle(theme.secondaryText)
                 TextField(
-                    "",
+                    SettingsAccessibility.searchFontsLabel,
                     text: $searchText,
-                    prompt: Text("Search fonts\u{2026}").foregroundColor(theme.tertiaryText)
+                    prompt: Text("Search fonts\u{2026}").foregroundStyle(theme.tertiaryText)
                 )
                 .textFieldStyle(.plain)
                 .font(.callout)
                 .foregroundStyle(theme.primaryText)
+                .accessibilityLabel(SettingsAccessibility.searchFontsLabel)
                 .focused($searchFocused)
                 if !searchText.isEmpty {
                     Button {
@@ -1517,6 +1706,7 @@ private struct FontPickerPopover: View {
                             .foregroundStyle(theme.secondaryText)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel(SettingsAccessibility.clearSearchLabel)
                 }
             }
             .padding(.horizontal, 10)
@@ -1542,7 +1732,7 @@ private struct FontPickerPopover: View {
                         .foregroundStyle(theme.secondaryText)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if !hasAnyMatch {
+            } else if !filtered.hasAnyMatch {
                 VStack(spacing: 6) {
                     Text("No matching fonts")
                         .font(.callout.weight(.medium))
@@ -1556,28 +1746,48 @@ private struct FontPickerPopover: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
-                        if showSameAsFamily {
-                            optionRow(id: "same:\(sameAsFamilyLabel)", title: sameAsFamilyLabel, value: sameAsFamilyLabel)
+                        if filtered.showSameAsFamily {
+                            FontOptionRow(
+                                title: sameAsFamilyLabel,
+                                isSelected: sameAsFamilyLabel == filtered.selectedKey,
+                                onSelect: { onSelect(sameAsFamilyLabel) }
+                            )
                         }
-                        if showUnknownSelected {
-                            optionRow(id: "custom:\(selectedKey)", title: selectedKey, value: selectedKey)
+                        if filtered.showUnknownSelected {
+                            FontOptionRow(
+                                title: filtered.selectedKey,
+                                isSelected: true,
+                                onSelect: { onSelect(filtered.selectedKey) }
+                            )
                         }
-                        if !filteredFaces.isEmpty {
+                        if !filtered.filteredFaces.isEmpty {
                             sectionTitle("Faces of \(currentFamily)")
-                            ForEach(filteredFaces, id: \.name) { face in
-                                optionRow(id: "face:\(face.name)", title: face.title, value: face.name)
+                            ForEach(filtered.filteredFaces, id: \.name) { face in
+                                FontOptionRow(
+                                    title: face.title,
+                                    isSelected: face.name == filtered.selectedKey,
+                                    onSelect: { onSelect(face.name) }
+                                )
                             }
                         }
-                        if !filteredMono.isEmpty {
+                        if !filtered.filteredMono.isEmpty {
                             sectionTitle("Monospaced")
-                            ForEach(filteredMono, id: \.self) { family in
-                                optionRow(id: "mono:\(family)", title: family, value: family)
+                            ForEach(filtered.filteredMono, id: \.self) { family in
+                                FontOptionRow(
+                                    title: family,
+                                    isSelected: family == filtered.selectedKey,
+                                    onSelect: { onSelect(family) }
+                                )
                             }
                         }
-                        if !filteredOther.isEmpty {
+                        if !filtered.filteredOther.isEmpty {
                             sectionTitle("All Families")
-                            ForEach(filteredOther, id: \.self) { family in
-                                optionRow(id: "other:\(family)", title: family, value: family)
+                            ForEach(filtered.filteredOther, id: \.self) { family in
+                                FontOptionRow(
+                                    title: family,
+                                    isSelected: family == filtered.selectedKey,
+                                    onSelect: { onSelect(family) }
+                                )
                             }
                         }
                     }
@@ -1601,39 +1811,6 @@ private struct FontPickerPopover: View {
             .padding(.top, 8)
             .padding(.bottom, 2)
     }
-
-    private func optionRow(id: String, title: String, value: String) -> some View {
-        let isSelected = value == selectedKey
-        let isHovered = hoveredKey == id
-        return Button {
-            onSelect(value)
-        } label: {
-            HStack(spacing: 8) {
-                Text(title)
-                    .font(.callout.weight(isSelected ? .semibold : .regular))
-                    .foregroundStyle(theme.primaryText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Spacer(minLength: 6)
-                Image(systemName: "checkmark")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(theme.accent)
-                    .opacity(isSelected ? 1 : 0)
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isSelected ? theme.accentSoft : (isHovered ? theme.sidebarHoverFill : Color.clear))
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .onHover { over in
-            hoveredKey = over ? id : (hoveredKey == id ? nil : hoveredKey)
-        }
-    }
 }
 
 /// The face of the family regular text uses, by style name: the family's upright faces.
@@ -1641,13 +1818,18 @@ private struct FontPickerPopover: View {
 private struct FontStylePicker: View {
     let item: SettingItem
     let store: SettingsStore
+    let accessibilityLabel: String
     @ObservedObject private var catalog = FontCatalog.shared
 
     var body: some View {
         let styles = catalog.styles(of: store.setting("font.family")?.text ?? "")
         let current = item.text
-        return ThemedPopupPicker(title: current.isEmpty ? "Default" : current, isMuted: current.isEmpty) {
-            Picker("", selection: Binding(
+        return ThemedPopupPicker(
+            title: current.isEmpty ? "Default" : current,
+            isMuted: current.isEmpty,
+            accessibilityLabel: accessibilityLabel
+        ) {
+            Picker(accessibilityLabel, selection: Binding(
                 get: { current },
                 set: { store.commit(item.key, $0.isEmpty ? FontStyleRule.defaultValue(fileValue: item.fileValue) : $0) }
             )) {
@@ -1664,6 +1846,7 @@ private struct FontStylePicker: View {
             }
             .pickerStyle(.inline)
             .labelsHidden()
+            .accessibilityLabel(accessibilityLabel)
         }
         .disabled(styles.isEmpty && current.isEmpty)
         .onAppear {
@@ -1679,6 +1862,7 @@ private struct FontStylePicker: View {
 private struct ColorControl: View {
     let item: SettingItem
     let store: SettingsStore
+    let accessibilityLabel: String
     @State private var color = Color.gray
     @Environment(\.settingsTheme) private var theme
 
@@ -1700,9 +1884,10 @@ private struct ColorControl: View {
     }
 
     var body: some View {
+        let sourceLabel = SettingsAccessibility.colorSourceLabel(for: accessibilityLabel)
         HStack(spacing: 8) {
-            ThemedPopupPicker(title: modeTitle, isMuted: mode == .theme) {
-                Picker("", selection: Binding(
+            ThemedPopupPicker(title: modeTitle, isMuted: mode == .theme, accessibilityLabel: sourceLabel) {
+                Picker(sourceLabel, selection: Binding(
                     get: { mode },
                     set: { choose($0) }
                 )) {
@@ -1715,11 +1900,13 @@ private struct ColorControl: View {
                 }
                 .pickerStyle(.inline)
                 .labelsHidden()
+                .accessibilityLabel(sourceLabel)
             }
             switch mode {
             case .custom:
-                ColorPicker("", selection: $color, supportsOpacity: false)
+                ColorPicker(accessibilityLabel, selection: $color, supportsOpacity: false)
                     .labelsHidden()
+                    .accessibilityLabel(accessibilityLabel)
             case .file:
                 swatch(fileColor.flatMap(HexColor.parse).map(nsColor) ?? .gray, opacity: 1)
             case .theme:
@@ -1840,6 +2027,7 @@ private struct TrustedURLSchemesRow: View {
                     }
                 HStack(spacing: 8) {
                     if !store.query.isEmpty {
+                        let sectionLabel = store.doc?.label(ofSection: item.section) ?? item.section
                         Button {
                             store.selectSearchResult(item)
                         } label: {
@@ -1847,12 +2035,19 @@ private struct TrustedURLSchemesRow: View {
                                 .foregroundStyle(theme.accent)
                         }
                         .buttonStyle(.plain)
-                        .help("Show in \(store.doc?.label(ofSection: item.section) ?? item.section)")
+                        .accessibilityLabel(
+                            SettingsAccessibility.showInSectionLabel(
+                                itemLabel: item.label,
+                                sectionLabel: sectionLabel
+                            )
+                        )
+                        .help("Show in \(sectionLabel)")
                     }
                     ThemedInputField(
                         placeholder: "e.g. vscode",
                         text: $draft,
                         width: 170,
+                        accessibilityLabel: item.label,
                         onSubmitAction: { addDraft() }
                     )
                     .onChange(of: draft) { _, _ in validationMessage = nil }
@@ -1864,7 +2059,7 @@ private struct TrustedURLSchemesRow: View {
             }
 
             if !schemes.isEmpty {
-                ScrollView(.horizontal, showsIndicators: false) {
+                ScrollView(.horizontal) {
                     HStack(spacing: 6) {
                         ForEach(schemes, id: \.self) { scheme in
                             HStack(spacing: 5) {
@@ -1879,16 +2074,18 @@ private struct TrustedURLSchemesRow: View {
                                         .foregroundStyle(theme.secondaryText)
                                 }
                                 .buttonStyle(.plain)
+                                .accessibilityLabel(SettingsAccessibility.removeSchemeLabel(for: scheme))
                                 .help("Remove \(scheme):// from trusted schemes")
                             }
                             .padding(.horizontal, 9)
                             .padding(.vertical, 4)
                             .background(theme.controlFill, in: Capsule())
-                            .overlay(Capsule().strokeBorder(theme.cardBorder, lineWidth: 0.75))
+                            .overlay(Capsule().strokeBorder(theme.cardBorder, lineWidth: theme.borderWidth))
                         }
                     }
                     .padding(.vertical, 2)
                 }
+                .scrollIndicators(.hidden)
             }
 
             if let validationMessage {
@@ -1937,6 +2134,7 @@ private struct AiApiKeyRow: View {
 
                 HStack(spacing: 8) {
                     if !store.query.isEmpty {
+                        let sectionLabel = store.doc?.label(ofSection: item.section) ?? item.section
                         Button {
                             store.selectSearchResult(item)
                         } label: {
@@ -1944,16 +2142,23 @@ private struct AiApiKeyRow: View {
                                 .foregroundStyle(theme.accent)
                         }
                         .buttonStyle(.plain)
-                        .help("Show in \(store.doc?.label(ofSection: item.section) ?? item.section)")
+                        .accessibilityLabel(
+                            SettingsAccessibility.showInSectionLabel(
+                                itemLabel: item.label,
+                                sectionLabel: sectionLabel
+                            )
+                        )
+                        .help("Show in \(sectionLabel)")
                     }
 
                     SecureField(
-                        "",
+                        item.label,
                         text: $draft,
-                        prompt: Text(AiSettingsRules.placeholder(for: item)).foregroundColor(theme.tertiaryText)
+                        prompt: Text(AiSettingsRules.placeholder(for: item)).foregroundStyle(theme.tertiaryText)
                     )
                     .textFieldStyle(.plain)
                     .foregroundStyle(theme.primaryText)
+                    .accessibilityLabel(item.label)
                     .padding(.horizontal, 9)
                     .padding(.vertical, 5)
                     .frame(width: 170)
@@ -2038,10 +2243,10 @@ private struct ThemeRow: View {
                 } else {
                     VStack(alignment: .leading, spacing: 2.5) {
                         Text("Dark")
-                            .font(.system(size: 13, weight: .regular))
+                            .font(theme.font(size: 13, weight: .regular))
                             .foregroundStyle(theme.primaryText)
                         Text("Theme used when macOS or Thurm is in dark appearance.")
-                            .font(.system(size: 11.5))
+                            .font(theme.font(size: 11.5))
                             .foregroundStyle(theme.secondaryText)
                     }
                 }
@@ -2062,7 +2267,8 @@ private struct ThemeRow: View {
                     onChooseFile: {
                         if let path = store.chooseThemeFile() { choose(path) }
                     },
-                    maxWidth: 240
+                    maxWidth: 240,
+                    accessibilityLabel: slot == .light ? "Light Theme" : "Dark Theme"
                 )
 
                 if slot == .light {
@@ -2111,7 +2317,7 @@ private struct NotificationMatrix: View {
                 GridRow {
                     let rowItems = items.filter { $0.row == state }
                     Text(stateTitle(state))
-                        .font(.system(size: 13))
+                        .font(theme.font(size: 13))
                         .foregroundStyle(theme.primaryText)
                         .gridColumnAlignment(.leading)
                         .background(
@@ -2125,7 +2331,7 @@ private struct NotificationMatrix: View {
                         cell(state: state, column: column)
                     }
                     if items.contains(where: { $0.row == state && $0.isOverridden }) {
-                        ResetState(key: "notifications.\(state)", store: store)
+                        ResetState(key: "notifications.\(state)", state: state, store: store)
                     } else {
                         Color.clear.frame(width: 20)
                     }
@@ -2137,10 +2343,14 @@ private struct NotificationMatrix: View {
 
     @ViewBuilder private func cell(state: String, column: String) -> some View {
         if let item = items.first(where: { $0.row == state && $0.column == column }) {
+            let cellLabel = SettingsAccessibility.notificationMatrixCellLabel(
+                stateTitle: stateTitle(state),
+                columnTitle: columnTitle(column)
+            )
             if column == "sound" {
-                SoundPicker(item: item, store: store)
+                SoundPicker(item: item, store: store, accessibilityLabel: cellLabel)
             } else {
-                SettingControl(item: item, store: store)
+                SettingControl(item: item, store: store, accessibilityLabelOverride: cellLabel)
             }
         } else {
             Text("")
@@ -2169,6 +2379,7 @@ private struct NotificationMatrix: View {
 
 private struct ResetState: View {
     let key: String
+    let state: String
     let store: SettingsStore
     @Environment(\.settingsTheme) private var theme
 
@@ -2183,6 +2394,7 @@ private struct ResetState: View {
                 .background(theme.controlFill, in: Circle())
         }
         .buttonStyle(.plain)
+        .accessibilityLabel(SettingsAccessibility.resetNotificationStateLabel(for: state))
         .help("Reset this state to the config.toml or default values")
     }
 }
@@ -2191,6 +2403,7 @@ private struct ResetState: View {
 private struct SoundPicker: View {
     let item: SettingItem
     @ObservedObject var store: SettingsStore
+    var accessibilityLabel: String? = nil
 
     private var soundTitle: String {
         switch item.text {
@@ -2201,10 +2414,11 @@ private struct SoundPicker: View {
     }
 
     var body: some View {
+        let label = accessibilityLabel ?? item.label
         let sounds = store.systemSounds
         let known = ["default", "none"] + sounds
-        return ThemedPopupPicker(title: soundTitle, isMuted: item.text == "none") {
-            Picker("", selection: Binding(
+        return ThemedPopupPicker(title: soundTitle, isMuted: item.text == "none", accessibilityLabel: label) {
+            Picker(label, selection: Binding(
                 get: { item.text },
                 set: { store.commit(item.key, $0) }
             )) {
@@ -2222,6 +2436,7 @@ private struct SoundPicker: View {
             }
             .pickerStyle(.inline)
             .labelsHidden()
+            .accessibilityLabel(label)
         }
         .onAppear {
             store.loadSystemSoundsIfNeeded()

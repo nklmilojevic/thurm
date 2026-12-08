@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import QuartzCore
 import SwiftUI
 
@@ -394,6 +395,8 @@ private struct APIEventsTabView: View {
                                 .foregroundStyle(.secondary)
                         }
                         .buttonStyle(.plain)
+                        .accessibilityLabel("Clear search")
+                        .help("Clear search")
                     }
                 }
                 .padding(.horizontal, 8)
@@ -409,6 +412,7 @@ private struct APIEventsTabView: View {
                 .pickerStyle(.segmented)
                 .frame(width: 210)
                 .labelsHidden()
+                .accessibilityLabel("Direction")
 
                 Toggle("Errors", isOn: $store.errorsOnly)
                     .toggleStyle(.checkbox)

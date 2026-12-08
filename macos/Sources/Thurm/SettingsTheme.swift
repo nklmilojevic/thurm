@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// Dynamic, WCAG-checked theme tokens for the macOS Settings and Theme Tweaker windows,
@@ -6,22 +7,24 @@ import SwiftUI
 struct SettingsTheme: Equatable, Sendable {
     let isDark: Bool
     let displayP3: Bool
+    private(set) var increaseContrast: Bool
+    private(set) var boldText: Bool
 
     let windowBackgroundRGBA: ChromeRGBA
     let sidebarBackgroundRGBA: ChromeRGBA
     let cardBackgroundRGBA: ChromeRGBA
-    let cardBorderRGBA: ChromeRGBA
-    let rowDividerRGBA: ChromeRGBA
+    private(set) var cardBorderRGBA: ChromeRGBA
+    private(set) var rowDividerRGBA: ChromeRGBA
     let sidebarSelectionFillRGBA: ChromeRGBA
-    let sidebarSelectionStrokeRGBA: ChromeRGBA
-    let sidebarHoverFillRGBA: ChromeRGBA
-    let controlFillRGBA: ChromeRGBA
-    let controlHoverFillRGBA: ChromeRGBA
+    private(set) var sidebarSelectionStrokeRGBA: ChromeRGBA
+    private(set) var sidebarHoverFillRGBA: ChromeRGBA
+    private(set) var controlFillRGBA: ChromeRGBA
+    private(set) var controlHoverFillRGBA: ChromeRGBA
     let inputBackgroundRGBA: ChromeRGBA
-    let inputBorderRGBA: ChromeRGBA
+    private(set) var inputBorderRGBA: ChromeRGBA
     let primaryTextRGBA: ChromeRGBA
     let secondaryTextRGBA: ChromeRGBA
-    let tertiaryTextRGBA: ChromeRGBA
+    private(set) var tertiaryTextRGBA: ChromeRGBA
     let accentRGBA: ChromeRGBA
     let accentSoftRGBA: ChromeRGBA
     let accentOnSoftRGBA: ChromeRGBA
@@ -42,7 +45,7 @@ struct SettingsTheme: Equatable, Sendable {
     let overridePillFgRGBA: ChromeRGBA
     let segmentedTrackFillRGBA: ChromeRGBA
     let segmentedSelectedFillRGBA: ChromeRGBA
-    let segmentedSelectedStrokeRGBA: ChromeRGBA
+    private(set) var segmentedSelectedStrokeRGBA: ChromeRGBA
     let segmentedSelectedTextRGBA: ChromeRGBA
     let segmentedInactiveTextRGBA: ChromeRGBA
 
@@ -86,6 +89,117 @@ struct SettingsTheme: Equatable, Sendable {
     var segmentedSelectedStroke: Color { Self.swiftUIColor(segmentedSelectedStrokeRGBA, p3: displayP3) }
     var segmentedSelectedText: Color { Self.swiftUIColor(segmentedSelectedTextRGBA, p3: displayP3) }
     var segmentedInactiveText: Color { Self.swiftUIColor(segmentedInactiveTextRGBA, p3: displayP3) }
+
+    /// Standard stroke width for cards and control borders, boosted under Increase Contrast.
+    var borderWidth: CGFloat { increaseContrast ? 1.25 : 0.75 }
+
+    /// Adapts a font weight one step heavier when macOS Bold Text is enabled.
+    func fontWeight(_ standard: Font.Weight) -> Font.Weight {
+        guard boldText else { return standard }
+        switch standard {
+        case .ultraLight, .thin, .light: return .regular
+        case .regular: return .medium
+        case .medium: return .semibold
+        case .semibold: return .bold
+        case .bold: return .heavy
+        case .heavy, .black: return .black
+        default: return .semibold
+        }
+    }
+
+    func font(size: CGFloat, weight: Font.Weight = .regular, design: Font.Design = .default) -> Font {
+        .system(size: size, weight: fontWeight(weight), design: design)
+    }
+
+    /// Returns a copy with updated accessibility display traits (e.g., from SwiftUI environment).
+    func adapted(increaseContrast nextContrast: Bool, boldText nextBold: Bool) -> SettingsTheme {
+        guard nextContrast != increaseContrast || nextBold != boldText else { return self }
+        var result = self
+        result.boldText = nextBold
+        guard nextContrast != increaseContrast else { return result }
+
+        let allSurfaces = [windowBackgroundRGBA, cardBackgroundRGBA, sidebarBackgroundRGBA, sidebarSelectionFillRGBA]
+        let windowLum = Self.relativeLuminance(windowBackgroundRGBA, p3: displayP3)
+        let isMidBrightDark = isDark && windowLum >= 0.175
+        let tertiaryBase = primaryTextRGBA.mixed(isDark && !isMidBrightDark ? 0.52 : 0.54, with: cardBackgroundRGBA)
+        let borderTokens = Self.surfaceBorders(
+            primaryText: primaryTextRGBA,
+            isDark: isDark,
+            increaseContrast: nextContrast
+        )
+        result.increaseContrast = nextContrast
+        result.cardBorderRGBA = borderTokens.cardBorder
+        result.rowDividerRGBA = borderTokens.rowDivider
+        result.sidebarSelectionStrokeRGBA = borderTokens.selectionStroke
+        result.sidebarHoverFillRGBA = borderTokens.sidebarHover
+        result.controlFillRGBA = borderTokens.controlFill
+        result.controlHoverFillRGBA = borderTokens.controlHoverFill
+        result.inputBorderRGBA = borderTokens.inputBorder
+        result.tertiaryTextRGBA = Self.ensureContrast(
+            tertiaryBase,
+            against: allSurfaces,
+            minimum: nextContrast ? 4.5 : 3.0,
+            p3: displayP3
+        )
+        result.segmentedSelectedStrokeRGBA = borderTokens.segmentedSelectedStroke
+        return result
+    }
+
+    private struct SurfaceBorderTokens {
+        let cardBorder: ChromeRGBA
+        let rowDivider: ChromeRGBA
+        let selectionStroke: ChromeRGBA
+        let sidebarHover: ChromeRGBA
+        let controlFill: ChromeRGBA
+        let controlHoverFill: ChromeRGBA
+        let inputBorder: ChromeRGBA
+        let segmentedSelectedStroke: ChromeRGBA
+    }
+
+    private static func surfaceBorders(
+        primaryText: ChromeRGBA,
+        isDark: Bool,
+        increaseContrast: Bool
+    ) -> SurfaceBorderTokens {
+        let cardBorder = primaryText.withAlpha(increaseContrast ? 0.42 : 0.12)
+        let rowDivider = primaryText.withAlpha(increaseContrast ? 0.30 : 0.08)
+        let selectionStroke = isDark
+            ? primaryText.withAlpha(increaseContrast ? 0.48 : 0.16)
+            : primaryText.withAlpha(increaseContrast ? 0.44 : 0.14)
+        let sidebarHover = primaryText.withAlpha(
+            isDark
+                ? (increaseContrast ? 0.12 : 0.065)
+                : (increaseContrast ? 0.10 : 0.055)
+        )
+        let controlFill = primaryText.withAlpha(
+            isDark
+                ? (increaseContrast ? 0.12 : 0.07)
+                : (increaseContrast ? 0.09 : 0.05)
+        )
+        let controlHoverFill = primaryText.withAlpha(
+            isDark
+                ? (increaseContrast ? 0.20 : 0.12)
+                : (increaseContrast ? 0.16 : 0.09)
+        )
+        let inputBorder = primaryText.withAlpha(
+            isDark
+                ? (increaseContrast ? 0.48 : 0.16)
+                : (increaseContrast ? 0.50 : 0.17)
+        )
+        let segmentedSelectedStroke = isDark
+            ? ChromeRGBA(0xFFFFFF).withAlpha(increaseContrast ? 0.45 : 0.18)
+            : primaryText.withAlpha(increaseContrast ? 0.44 : 0.14)
+        return SurfaceBorderTokens(
+            cardBorder: cardBorder,
+            rowDivider: rowDivider,
+            selectionStroke: selectionStroke,
+            sidebarHover: sidebarHover,
+            controlFill: controlFill,
+            controlHoverFill: controlHoverFill,
+            inputBorder: inputBorder,
+            segmentedSelectedStroke: segmentedSelectedStroke
+        )
+    }
 
     // MARK: - AppKit Appearance & Colors
 
@@ -132,7 +246,12 @@ struct SettingsTheme: Equatable, Sendable {
 
     // MARK: - Derivation
 
-    static func from(theme: Theme, displayP3: Bool = false) -> SettingsTheme {
+    static func from(
+        theme: Theme,
+        displayP3: Bool = false,
+        increaseContrast: Bool = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast,
+        boldText: Bool = false
+    ) -> SettingsTheme {
         let isDark = theme.isDark
         let chrome = ChromeColors(
             background: theme.background,
@@ -199,7 +318,7 @@ struct SettingsTheme: Equatable, Sendable {
         let tertiaryText = ensureContrast(
             tertiaryMix,
             against: allSurfaces,
-            minimum: 3.0,
+            minimum: increaseContrast ? 4.5 : 3.0,
             p3: displayP3
         )
 
@@ -230,21 +349,22 @@ struct SettingsTheme: Equatable, Sendable {
         )
         let accentText = contrastingText(on: accent, p3: displayP3)
 
-        let cardBorder = primaryText.withAlpha(0.12)
-        let rowDivider = primaryText.withAlpha(0.08)
-
-        let selectionStroke = isDark
-            ? primaryText.withAlpha(0.16)
-            : primaryText.withAlpha(0.14)
-        let sidebarHover = primaryText.withAlpha(isDark ? 0.065 : 0.055)
-
-        let controlFill = primaryText.withAlpha(isDark ? 0.07 : 0.05)
-        let controlHoverFill = primaryText.withAlpha(isDark ? 0.12 : 0.09)
+        let borderTokens = surfaceBorders(
+            primaryText: primaryText,
+            isDark: isDark,
+            increaseContrast: increaseContrast
+        )
+        let cardBorder = borderTokens.cardBorder
+        let rowDivider = borderTokens.rowDivider
+        let selectionStroke = borderTokens.selectionStroke
+        let sidebarHover = borderTokens.sidebarHover
+        let controlFill = borderTokens.controlFill
+        let controlHoverFill = borderTokens.controlHoverFill
 
         let inputBg = isDark
             ? cardBg.mixed(0.45, with: sidebarBg)
             : cardBg.mixed(0.65, with: ChromeRGBA(0xFFFFFF))
-        let inputBorder = primaryText.withAlpha(isDark ? 0.16 : 0.17)
+        let inputBorder = borderTokens.inputBorder
 
         let danger = ensureContrast(
             chrome.danger ?? ChromeRGBA(isDark ? 0xF38BA8 : 0xCF222E),
@@ -325,9 +445,7 @@ struct SettingsTheme: Equatable, Sendable {
             segmentedTrackFill = cardBg.mixed(0.10, with: ChromeRGBA(0x000000))
             segmentedSelectedFill = cardBg.mixed(0.90, with: ChromeRGBA(0xFFFFFF))
         }
-        let segmentedSelectedStroke = isDark
-            ? ChromeRGBA(0xFFFFFF).withAlpha(0.18)
-            : primaryText.withAlpha(0.14)
+        let segmentedSelectedStroke = borderTokens.segmentedSelectedStroke
         let segmentedSelectedText = ensureContrast(
             primaryText,
             against: [segmentedSelectedFill],
@@ -344,6 +462,8 @@ struct SettingsTheme: Equatable, Sendable {
         return SettingsTheme(
             isDark: isDark,
             displayP3: displayP3,
+            increaseContrast: increaseContrast,
+            boldText: boldText,
             windowBackgroundRGBA: windowBg,
             sidebarBackgroundRGBA: sidebarBg,
             cardBackgroundRGBA: cardBg,
