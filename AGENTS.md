@@ -129,7 +129,7 @@ leave its siblings unprotected.
 Run the checks relevant to every area you touch before pushing:
 
 ```bash
-# Rust tests & lints (run inside nix develop or with toolchain from rust-toolchain.toml)
+# Rust tests & lints (nix develop includes cargo-nextest; outside Nix, install once with `cargo install --locked cargo-nextest`)
 cargo nextest run --workspace --locked
 cargo test --workspace --locked --doc
 cargo clippy --workspace --all-targets --locked -- -D warnings

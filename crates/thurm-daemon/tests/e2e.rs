@@ -138,24 +138,26 @@ impl Env {
     }
 
     fn spawn(&self, mut cmd: Command, vars: &[(&str, &Path)]) -> Daemon {
-        let mut child = cmd
-            .args(["--foreground", "--socket"])
-            .arg(&self.socket)
-            .env("THURM_CONFIG_DIR", self.dir.join("config"))
-            .env("THURM_STATE_DIR", self.dir.join("state"))
-            .env("SHELL", "/bin/sh")
-            // The prompt the tests wait for, `$ ` also as root (CI may run in a root container),
-            // where sh's own is `# `.
-            .env("PS1", "$ ")
-            .env("THURM_LOG", "debug")
-            // The tests' daemon runs outside an app bundle: its UI clients can't be verified.
-            .env("THURM_TRUST_UI_CLIENTS", "1")
-            // Agents' settings (hooks installed on launch) stay in the test directory.
-            .env("CLAUDE_CONFIG_DIR", self.dir.join("claude"))
-            .env("CODEX_HOME", self.dir.join("codex"))
-            .envs(vars.iter().copied())
-            .spawn()
-            .expect("spawn daemon");
+        let mut daemon = Daemon {
+            child: cmd
+                .args(["--foreground", "--socket"])
+                .arg(&self.socket)
+                .env("THURM_CONFIG_DIR", self.dir.join("config"))
+                .env("THURM_STATE_DIR", self.dir.join("state"))
+                .env("SHELL", "/bin/sh")
+                // The prompt the tests wait for, `$ ` also as root (CI may run in a root container),
+                // where sh's own is `# `.
+                .env("PS1", "$ ")
+                .env("THURM_LOG", "debug")
+                // The tests' daemon runs outside an app bundle: its UI clients can't be verified.
+                .env("THURM_TRUST_UI_CLIENTS", "1")
+                // Agents' settings (hooks installed on launch) stay in the test directory.
+                .env("CLAUDE_CONFIG_DIR", self.dir.join("claude"))
+                .env("CODEX_HOME", self.dir.join("codex"))
+                .envs(vars.iter().copied())
+                .spawn()
+                .expect("spawn daemon"),
+        };
         let hello = codec::encode(&Envelope {
             id: 1,
             request: Request::Hello {
@@ -171,15 +173,19 @@ impl Env {
         // queues connect() as soon as `thurmd` binds the socket, before `wireguard.configure` and
         // `server::serve` have finished starting.
         loop {
-            if let Ok(Some(status)) = child.try_wait() {
+            if let Ok(Some(status)) = daemon.child.try_wait() {
                 panic!("daemon exited before accepting requests: {status}");
             }
             if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&self.socket) {
                 let remaining = deadline
                     .saturating_duration_since(Instant::now())
                     .max(Duration::from_millis(1));
-                let _ = stream.set_read_timeout(Some(remaining));
-                let _ = stream.set_write_timeout(Some(remaining));
+                stream
+                    .set_read_timeout(Some(remaining))
+                    .expect("set readiness read timeout");
+                stream
+                    .set_write_timeout(Some(remaining))
+                    .expect("set readiness write timeout");
                 if std::io::Write::write_all(&mut stream, &hello).is_ok()
                     && let Ok(Some(frame)) = codec::read_frame(&mut stream)
                     && matches!(
@@ -196,7 +202,7 @@ impl Env {
             assert!(Instant::now() < deadline, "daemon did not start");
             std::thread::sleep(Duration::from_millis(20));
         }
-        Daemon { child }
+        daemon
     }
 
     fn connect(&self) -> (Arc<Client>, Receiver<Event>) {

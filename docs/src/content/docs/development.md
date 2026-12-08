@@ -38,8 +38,9 @@ for app builds, rendering, signing, notarization, and release setup.
 
 ## Project checks
 
-Run these commands from the repository root, inside `nix develop` or with the
-toolchain from `rust-toolchain.toml`:
+Run these commands from the repository root, inside `nix develop` (which
+includes `cargo-nextest`) or with the toolchain from `rust-toolchain.toml`
+and `cargo install --locked cargo-nextest`:
 
 ```sh
 # Rust workspace tests and lints (including iOS mobile and wasm32 targets)

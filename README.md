@@ -384,7 +384,7 @@ areas are:
 | `shell-integration/`, `completions/` | Shell integration and completion definitions |
 | `docs/` | Documentation site |
 
-Run the Rust checks, then the release script tests:
+Run the Rust checks (inside `nix develop`, or after `cargo install --locked cargo-nextest`), then the release script tests:
 
 ```sh
 cargo nextest run --workspace --locked
