@@ -48,11 +48,12 @@ Hover a split pane's header to reveal the drag handle to the left of its path,
 or hold Cmd+Option and drag inside the pane even when pane headers are hidden.
 Drop over the left, right, top, or bottom edge of another pane to split that
 pane on that side. Drop over the center of another pane to swap the two panes.
-The drop preview shows the new position or swap target, and running programs
-stay alive. Esc, right-click, or dropping outside a valid target cancels the
-drag. A click without a drag does not change the layout. A Cmd+Option click on
-a file's path opens the file in Quick Look. A split pane can move only if
-another split pane remains.
+With Cmd+Option+drag, dropping near an outer edge of the tab gives the pane
+that half of the tab. The drop preview shows the new position or swap target,
+and running programs stay alive. Esc, right-click, or dropping outside a valid
+target cancels the drag. A click without a drag does not change the layout. A
+Cmd+Option click on a file's path opens the file in Quick Look. A split pane
+can move only if another split pane remains.
 
 You can also drag a floating card's header to an edge of the tab to dock it
 there. Normal titlebar dragging and double-clicking keep their window actions.

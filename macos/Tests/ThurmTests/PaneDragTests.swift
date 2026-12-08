@@ -475,15 +475,19 @@ final class PaneDragTests: XCTestCase {
     }
 
     func testHandleDragSplitsTargetOnAllFourEdgesAndPreservesTerminalViews() throws {
-        let cases: [(SplitDirName, (CGRect) -> NSPoint, SplitAxis, Bool, [PaneKey])] = [
-            (.left, { NSPoint(x: $0.minX + 16, y: $0.midY) }, .horizontal, false, [first, second]),
-            (.right, { NSPoint(x: $0.maxX - 16, y: $0.midY) }, .horizontal, true, [second, first]),
-            (.up, { NSPoint(x: $0.midX, y: $0.minY + 16) }, .vertical, false, [first, second]),
-            (.down, { NSPoint(x: $0.midX, y: $0.maxY - 16) }, .vertical, true, [second, first]),
+        let cases: [(SplitDirName, SplitAxis, (CGRect) -> NSPoint, SplitAxis, Bool, [PaneKey])] = [
+            (.left, .vertical, { NSPoint(x: $0.minX + 16, y: $0.midY) }, .horizontal, false, [first, second]),
+            (.right, .horizontal, { NSPoint(x: $0.maxX - 16, y: $0.midY) }, .horizontal, true, [second, first]),
+            (.up, .horizontal, { NSPoint(x: $0.midX, y: $0.minY + 16) }, .vertical, false, [first, second]),
+            (.down, .horizontal, { NSPoint(x: $0.midX, y: $0.maxY - 16) }, .vertical, true, [second, first]),
         ]
 
-        for (dir, pointForRect, expectedAxis, expectedSecond, expectedOrder) in cases {
+        for (dir, initialAxis, pointForRect, expectedAxis, expectedSecond, expectedOrder) in cases {
             try withContent { content, window in
+                if initialAxis != .horizontal {
+                    content.root = .split(axis: initialAxis, ratio: 0.5, first: .leaf(first), second: .leaf(second))
+                    content.layoutPanes()
+                }
                 let firstViewID = ObjectIdentifier(try XCTUnwrap(content.views[first]))
                 let secondViewID = ObjectIdentifier(try XCTUnwrap(content.views[second]))
                 let targetRect = try surfaceFrame(.pane(second), in: content)
@@ -718,9 +722,15 @@ final class PaneDragTests: XCTestCase {
         }
     }
 
-    func testDockIndicatorShowsSplitThenSwapDuringLiveHandleDrag() throws {
+    func testDockIndicatorShowsCommittedSplitPreviewThenSwapDuringLiveHandleDrag() throws {
         try withContent { content, window in
             let targetRect = try surfaceFrame(.pane(second), in: content)
+            let expectedSplitRoot = try XCTUnwrap(
+                content.root.movingSurface(.pane(first), nextTo: .pane(second), direction: .down, share: nil, autoBalance: SessionManager.shared.config.autoBalance)
+            )
+            let expectedSplitRect = try XCTUnwrap(
+                expectedSplitRoot.surfaceFrames(in: content.splitArea, gap: content.splitGap).first { $0.0 == .pane(first) }?.1
+            )
             content.dockIndicator.postsFrameChangedNotifications = true
 
             let observer = DockIndicatorObserver()
@@ -732,7 +742,7 @@ final class PaneDragTests: XCTestCase {
             )
             defer { NotificationCenter.default.removeObserver(observer) }
 
-            let edgePoint = NSPoint(x: targetRect.maxX - 16, y: targetRect.midY)
+            let edgePoint = NSPoint(x: targetRect.midX, y: targetRect.maxY - 16)
             let centerPoint = NSPoint(x: targetRect.midX, y: targetRect.midY)
             try dragHandle(for: .pane(first), in: content, window: window, moves: [edgePoint, centerPoint])
 
@@ -740,7 +750,7 @@ final class PaneDragTests: XCTestCase {
             XCTAssertEqual(observed.count, 2)
             XCTAssertEqual(observed.first?.style, .split)
             XCTAssertEqual(observed.first?.swapBadge, false)
-            XCTAssertEqual(observed.first?.rect, FloatingGeometry.dockRect(targetRect, side: .right, gap: content.splitGap))
+            XCTAssertEqual(observed.first?.rect, expectedSplitRect)
             XCTAssertEqual(observed.last?.style, .swap)
             XCTAssertEqual(observed.last?.swapBadge, true)
             XCTAssertEqual(observed.last?.rect, targetRect)
@@ -749,6 +759,115 @@ final class PaneDragTests: XCTestCase {
             XCTAssertNil(content.dockIndicator.styleForTesting)
             XCTAssertFalse(content.dockIndicator.isSwapBadgeVisibleForTesting)
             XCTAssertEqual(content.root.panes, [second, first])
+        }
+
+        try withContent { content, window in
+            let targetRect = try surfaceFrame(.pane(second), in: content)
+            content.dockIndicator.postsFrameChangedNotifications = true
+            let observer = DockIndicatorObserver()
+            NotificationCenter.default.addObserver(
+                observer,
+                selector: #selector(DockIndicatorObserver.handleFrameDidChange(_:)),
+                name: NSView.frameDidChangeNotification,
+                object: content.dockIndicator
+            )
+            defer { NotificationCenter.default.removeObserver(observer) }
+
+            let downPoint = NSPoint(x: targetRect.midX, y: targetRect.maxY - 16)
+            try dragHandle(for: .pane(first), in: content, window: window, moves: [downPoint])
+            let finalFirstRect = try XCTUnwrap(
+                content.root.surfaceFrames(in: content.splitArea, gap: content.splitGap).first { $0.0 == .pane(first) }?.1
+            )
+            XCTAssertEqual(observer.observed.last?.rect, finalFirstRect)
+        }
+    }
+
+    func testZoomedSplitHidesDragTooltipAndSuppressesPreviewOnCommandOptionDrag() throws {
+        let file = try temporaryFile()
+        try withContent { content, window in
+            content.zoom(first, true)
+            content.finishLayoutMove()
+            content.layoutPanes()
+
+            let header = content.headerForTesting(first) ?? {
+                let h = PaneHeader(pane: first)
+                h.content = content
+                return h
+            }()
+            header.update(focused: true)
+            XCTAssertFalse(header.isDragHandleVisibleForTesting)
+            XCTAssertFalse(header.toolTip?.contains("Command + Option") ?? false)
+
+            var previewed: [String] = []
+            let points = try show(file.path, in: content, pane: first) { previewed.append($0.path) }
+
+            try drag(first, in: content, window: window, modifiers: moveModifiers, start: points.onPath,
+                     end: NSPoint(x: points.onPath.x + 25, y: points.onPath.y))
+            XCTAssertEqual(previewed, [])
+            XCTAssertEqual(content.root.panes, [first, second])
+            XCTAssertEqual(content.zoomedSurface, .pane(first))
+
+            try drag(first, in: content, window: window, modifiers: moveModifiers, start: points.onPath,
+                     clickOnly: true)
+            XCTAssertEqual(previewed, [file.path])
+            XCTAssertEqual(content.zoomedSurface, .pane(first))
+        }
+    }
+
+    func testThreePaneModifierDragWrapsTabEdgeWhileHandleDragSplitsOnlyTarget() throws {
+        let third = PaneKey.local(4)
+        try withContent { content, window in
+            content.root = .split(
+                axis: .horizontal,
+                ratio: 0.4,
+                first: .leaf(first),
+                second: .split(axis: .vertical, ratio: 0.5, first: .leaf(second), second: .leaf(third))
+            )
+            content.layoutPanes()
+
+            let thirdRect = try surfaceFrame(.pane(third), in: content)
+            let rightEdgePoint = NSPoint(x: content.splitArea.maxX - 10, y: thirdRect.midY)
+
+            try drag(first, in: content, window: window, modifiers: moveModifiers, end: rightEdgePoint)
+            guard case .split(.horizontal, _, let leftSubtree, .leaf(let rightPane)) = content.root else {
+                return XCTFail("Expected Cmd+Option drag to wrap remaining tree on the tab right edge")
+            }
+            XCTAssertEqual(leftSubtree.panes, [second, third])
+            XCTAssertEqual(rightPane, first)
+        }
+
+        try withContent { content, window in
+            content.root = .split(
+                axis: .horizontal,
+                ratio: 0.4,
+                first: .leaf(first),
+                second: .split(axis: .vertical, ratio: 0.5, first: .leaf(second), second: .leaf(third))
+            )
+            content.layoutPanes()
+
+            let thirdRect = try surfaceFrame(.pane(third), in: content)
+            let rightEdgePoint = NSPoint(x: content.splitArea.maxX - 10, y: thirdRect.midY)
+
+            try dragHandle(for: .pane(first), in: content, window: window, moves: [rightEdgePoint])
+            guard case .split(.vertical, _, .leaf(let topPane), .split(.horizontal, _, .leaf(let bottomLeft), .leaf(let bottomRight))) = content.root else {
+                return XCTFail("Expected handle drag to split only the target pane on its right edge")
+            }
+            XCTAssertEqual(topPane, second)
+            XCTAssertEqual(bottomLeft, third)
+            XCTAssertEqual(bottomRight, first)
+        }
+    }
+
+    func testForegroundMinimizedChipOccludesDropTargetsBehindIt() throws {
+        try withContent(floating: true) { content, window in
+            XCTAssertTrue(content.minimize(card, true))
+            content.layoutPanes()
+            let chipRect = try XCTUnwrap(content.chipFrame(card))
+            let chipCenter = NSPoint(x: chipRect.midX, y: chipRect.midY)
+
+            try dragHandle(for: .pane(first), in: content, window: window, moves: [chipCenter])
+            XCTAssertEqual(content.root.panes, [first, second])
+            XCTAssertTrue(content.dockIndicator.isHidden)
         }
     }
 }

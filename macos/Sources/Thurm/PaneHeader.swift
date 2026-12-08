@@ -191,7 +191,7 @@ final class PaneHeader: NSView {
         dragHandle.onDragStart = { [weak self] event in
             guard let self, let content = self.content else { return }
             content.focusSurface(self.surface)
-            content.trackPaneDragSurface(self.surface, from: event)
+            content.trackPaneDragSurface(self.surface, from: event, allowTabEdges: false)
         }
         dragHandle.onDragEnd = { [weak self] in
             self?.syncHoverWithCurrentPointer()
@@ -322,8 +322,6 @@ final class PaneHeader: NSView {
             toolTip = (toolTip ?? "") + "\nDrag the header, or hold Command + Option and drag inside the pane, to move it."
         } else if canDragPane {
             toolTip = (toolTip ?? "") + "\nDrag the handle, or hold Command + Option and drag inside the pane, to move or swap it."
-        } else if content?.canMoveSplitSurface(surface) == true {
-            toolTip = (toolTip ?? "") + "\nHold Command + Option and drag inside the pane to move it."
         }
     }
 

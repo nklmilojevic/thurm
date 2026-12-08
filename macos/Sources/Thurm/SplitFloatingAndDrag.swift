@@ -372,12 +372,16 @@ extension TabContentView {
 
     @discardableResult
     func trackPaneDrag(_ pane: PaneKey, from event: NSEvent) -> Bool {
-        trackPaneDragSurface(.pane(pane), from: event)
+        trackPaneDragSurface(.pane(pane), from: event, allowTabEdges: true)
     }
 
     @discardableResult
-    func trackPaneDragSurface(_ surface: SurfaceKey, from event: NSEvent) -> Bool {
-        guard let window, canDragSplitSurface(surface) else { return false }
+    func trackPaneDragSurface(_ surface: SurfaceKey, from event: NSEvent, allowTabEdges: Bool = false) -> Bool {
+        guard let window else { return false }
+        if !canDragSplitSurface(surface) {
+            guard allowTabEdges else { return false }
+            return trackNonDroppableModifierGesture(from: event, in: window)
+        }
         let origin = convert(event.locationInWindow, from: nil)
         var moved = false
         var cancelled = false
@@ -396,14 +400,17 @@ extension TabContentView {
         @MainActor
         func resolveDropTarget(at point: NSPoint) -> SplitPaneDropTarget? {
             let tiled = showsHeaders ? splitArea : paneArea
-            let tiledFrames = visibleSurfaceFrames.filter { root.containsSurface($0.0) }
+            let (tiledFrames, occluding) = partitionVisibleFrames()
             return SplitLayoutGeometry.paneDropTarget(
                 at: point,
                 excluding: surface,
+                root: root,
                 tiledArea: tiled,
                 tiledFrames: tiledFrames,
-                occludingFrames: cardFrames.map(\.1),
-                gap: splitGap
+                occludingFrames: occluding,
+                gap: splitGap,
+                autoBalance: SessionManager.shared.config.autoBalance,
+                allowTabEdges: allowTabEdges
             )
         }
         window.trackEvents(matching: [.leftMouseDragged, .leftMouseUp, .keyDown, .rightMouseDown],
@@ -442,7 +449,7 @@ extension TabContentView {
                     dropTarget = resolveDropTarget(at: p)
                     self.dockIndicator.show(
                         dropTarget?.rect,
-                        style: dropTarget?.zone == .swap ? .swap : .split
+                        style: dropTarget?.indicatorStyle ?? .split
                     )
                 }
             }
@@ -451,15 +458,49 @@ extension TabContentView {
         guard moved, !cancelled, let dropTarget, canDragSplitSurface(surface) else {
             return moved || cancelled
         }
-        switch dropTarget.zone {
-        case .split(let side):
-            moveSurface(surface, nextTo: dropTarget.surface, direction: side, share: nil)
-        case .swap:
-            swapSurfaces(surface, dropTarget.surface)
+        switch dropTarget {
+        case .tabEdge(let edge, _):
+            moveSurfaceToEdge(surface, edge)
+        case .surface(let target, .split(let side), _):
+            moveSurface(surface, nextTo: target, direction: side, share: nil)
+        case .surface(let target, .swap, _):
+            swapSurfaces(surface, target)
         }
         focusSurface(surface)
         SessionManager.shared.scheduleLayoutSave()
         return true
+    }
+
+    private func trackNonDroppableModifierGesture(from event: NSEvent, in window: NSWindow) -> Bool {
+        let origin = convert(event.locationInWindow, from: nil)
+        var moved = false
+        var cancelled = false
+        window.trackEvents(matching: [.leftMouseDragged, .leftMouseUp, .keyDown, .rightMouseDown],
+                           timeout: NSEvent.foreverDuration, mode: .eventTracking) { [weak self] e, stop in
+            MainActor.assumeIsolated {
+                guard let self, let e else {
+                    stop.pointee = true
+                    return
+                }
+                switch e.type {
+                case .leftMouseUp:
+                    stop.pointee = true
+                case .rightMouseDown:
+                    cancelled = true
+                    stop.pointee = true
+                case .keyDown:
+                    guard e.keyCode == 53 else { return }
+                    cancelled = true
+                    stop.pointee = true
+                default:
+                    let p = self.convert(e.locationInWindow, from: nil)
+                    if hypot(p.x - origin.x, p.y - origin.y) >= 3 {
+                        moved = true
+                    }
+                }
+            }
+        }
+        return moved || cancelled
     }
 
     /// Minimizes `pane` to a chip (floating it first when it is in the splits), or brings it back.

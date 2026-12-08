@@ -1272,40 +1272,79 @@ final class MacOSStateModelsTests: XCTestCase {
     func testPaneDropTargetHandlesPreviewRectsAndInvalidRegions() {
         let first = SurfaceKey.pane(.local(1))
         let second = SurfaceKey.pane(.local(2))
+        let third = SurfaceKey.pane(.local(3))
+        let root = SplitNode.split(axis: .horizontal, ratio: 0.5, first: .leaf(.local(1)), second: .leaf(.local(2)))
         let tiledArea = CGRect(x: 8, y: 8, width: 784, height: 584)
-        let leftFrame = CGRect(x: 8, y: 8, width: 388, height: 584)
-        let rightFrame = CGRect(x: 404, y: 8, width: 388, height: 584)
-        let tiledFrames: [(SurfaceKey, CGRect)] = [(first, leftFrame), (second, rightFrame)]
         let gap: CGFloat = 8
+        let tiledFrames = root.surfaceFrames(in: tiledArea, gap: gap)
+        let leftFrame = tiledFrames[0].1
+        let rightFrame = tiledFrames[1].1
 
         let swapTarget = SplitLayoutGeometry.paneDropTarget(
             at: CGPoint(x: rightFrame.midX, y: rightFrame.midY),
             excluding: first,
+            root: root,
             tiledArea: tiledArea,
             tiledFrames: tiledFrames,
             gap: gap
         )
-        XCTAssertEqual(swapTarget, SplitPaneDropTarget(surface: second, zone: .swap, rect: rightFrame))
+        XCTAssertEqual(swapTarget, .surface(target: second, zone: .swap, rect: rightFrame))
 
-        let splitRightTarget = SplitLayoutGeometry.paneDropTarget(
-            at: CGPoint(x: rightFrame.maxX - 20, y: rightFrame.midY),
+        let splitDownTarget = SplitLayoutGeometry.paneDropTarget(
+            at: CGPoint(x: rightFrame.midX, y: rightFrame.maxY - 20),
             excluding: first,
+            root: root,
             tiledArea: tiledArea,
             tiledFrames: tiledFrames,
             gap: gap
         )
+        let expectedDownRoot = root.movingSurface(first, nextTo: second, direction: .down, share: nil, autoBalance: false)!
+        let expectedDownRect = expectedDownRoot.surfaceFrames(in: tiledArea, gap: gap).first { $0.0 == first }!.1
         XCTAssertEqual(
-            splitRightTarget,
-            SplitPaneDropTarget(
-                surface: second,
-                zone: .split(.right),
-                rect: FloatingGeometry.dockRect(rightFrame, side: .right, gap: gap)
-            )
+            splitDownTarget,
+            .surface(target: second, zone: .split(.down), rect: expectedDownRect)
         )
+        XCTAssertEqual(expectedDownRect.width, tiledArea.width, accuracy: 0.5)
+
+        let threeRoot = SplitNode.split(
+            axis: .horizontal,
+            ratio: 0.5,
+            first: .leaf(.local(1)),
+            second: .split(axis: .horizontal, ratio: 0.5, first: .leaf(.local(2)), second: .leaf(.local(3)))
+        )
+        let threeFrames = threeRoot.surfaceFrames(in: tiledArea, gap: gap)
+        let thirdFrame = threeFrames.first { $0.0 == third }!.1
+        let balancedTarget = SplitLayoutGeometry.paneDropTarget(
+            at: CGPoint(x: thirdFrame.maxX - 10, y: thirdFrame.midY),
+            excluding: first,
+            root: threeRoot,
+            tiledArea: tiledArea,
+            tiledFrames: threeFrames,
+            gap: gap,
+            autoBalance: true
+        )
+        let expectedBalancedRoot = threeRoot.movingSurface(first, nextTo: third, direction: .right, share: nil, autoBalance: true)!
+        let expectedBalancedRect = expectedBalancedRoot.surfaceFrames(in: tiledArea, gap: gap).first { $0.0 == first }!.1
+        XCTAssertEqual(
+            balancedTarget,
+            .surface(target: third, zone: .split(.right), rect: expectedBalancedRect)
+        )
+
+        let edgeTarget = SplitLayoutGeometry.paneDropTarget(
+            at: CGPoint(x: tiledArea.maxX - 10, y: tiledArea.midY),
+            excluding: first,
+            root: threeRoot,
+            tiledArea: tiledArea,
+            tiledFrames: threeFrames,
+            gap: gap,
+            allowTabEdges: true
+        )
+        XCTAssertEqual(edgeTarget, .tabEdge(.right, rect: FloatingGeometry.edgeRect(.right, in: tiledArea)))
 
         XCTAssertNil(SplitLayoutGeometry.paneDropTarget(
             at: CGPoint(x: leftFrame.midX, y: leftFrame.midY),
             excluding: first,
+            root: root,
             tiledArea: tiledArea,
             tiledFrames: tiledFrames,
             gap: gap
@@ -1314,6 +1353,7 @@ final class MacOSStateModelsTests: XCTestCase {
         XCTAssertNil(SplitLayoutGeometry.paneDropTarget(
             at: CGPoint(x: 2, y: 300),
             excluding: first,
+            root: root,
             tiledArea: tiledArea,
             tiledFrames: tiledFrames,
             gap: gap
@@ -1321,6 +1361,7 @@ final class MacOSStateModelsTests: XCTestCase {
         XCTAssertNil(SplitLayoutGeometry.paneDropTarget(
             at: CGPoint(x: 900, y: 300),
             excluding: first,
+            root: root,
             tiledArea: tiledArea,
             tiledFrames: tiledFrames,
             gap: gap
@@ -1329,6 +1370,7 @@ final class MacOSStateModelsTests: XCTestCase {
         XCTAssertNil(SplitLayoutGeometry.paneDropTarget(
             at: CGPoint(x: 400, y: 300),
             excluding: first,
+            root: root,
             tiledArea: tiledArea,
             tiledFrames: tiledFrames,
             gap: gap
@@ -1338,6 +1380,7 @@ final class MacOSStateModelsTests: XCTestCase {
         XCTAssertNil(SplitLayoutGeometry.paneDropTarget(
             at: CGPoint(x: rightFrame.midX, y: rightFrame.midY),
             excluding: first,
+            root: root,
             tiledArea: tiledArea,
             tiledFrames: tiledFrames,
             occludingFrames: [floatingCard],
