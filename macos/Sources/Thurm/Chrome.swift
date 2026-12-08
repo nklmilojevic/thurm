@@ -115,6 +115,8 @@ final class DisplayAccessibilityObserver {
         for controller in SessionManager.shared.liveControllers {
             controller.applyConfig()
         }
+        CommandPalette.shared.applyThemeIfOpen()
+        SidebarHostsPopover.shared.applyThemeIfOpen()
     }
 }
 

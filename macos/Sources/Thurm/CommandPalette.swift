@@ -145,9 +145,12 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
     /// The item whose preview ran last, so selecting it again doesn't rerun it.
     private var previewed: String?
     private var filtered: [Item] = []
+    private var currentPlaceholder = "Type a command…"
+    private var currentFooterHint: String?
     private weak var targetWindow: NSWindow?
     /// Test hook for observing VoiceOver announcements posted by the palette.
     var announcementHandlerForTesting: ((String) -> Void)?
+    var backgroundViewForTesting: NSView? { background }
 
     deinit { liveTimer?.invalidate() }
 
@@ -214,6 +217,7 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
         guard isVisible, onQuery != nil else { return }
         allItems = items
         filtered = items
+        currentFooterHint = hint
         footer?.stringValue = hint
         table?.reloadData()
         selectRow(0, announce: false)
@@ -222,6 +226,16 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
             announce(trimmed.isEmpty ? "No matches" : trimmed)
         } else {
             announceFilterResult()
+        }
+    }
+
+    func applyThemeIfOpen() {
+        guard isVisible else { return }
+        let selected = table?.selectedRow ?? -1
+        applyStyle(placeholder: currentPlaceholder, footer: currentFooterHint)
+        table?.reloadData()
+        if selected >= 0, selected < filtered.count {
+            table?.selectRowIndexes(IndexSet(integer: selected), byExtendingSelection: false)
         }
     }
 
@@ -349,6 +363,8 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
 
     /// Terminal theme and font, re-read on every show (themes and fonts change).
     private func applyStyle(placeholder: String, footer hint: String?) {
+        currentPlaceholder = placeholder
+        currentFooterHint = hint
         style = PopupStyle(config: SessionManager.shared.config)
         let prefs = DisplayAccessibilityPreferences.current
         panel?.appearance = NSAppearance(named: SessionManager.shared.config.theme.isDark ? .darkAqua : .aqua)
@@ -612,9 +628,10 @@ private final class PaletteCell: NSView {
     }
 
     func apply(_ style: PopupStyle, selected: Bool) {
+        let shortcutFont = DisplayAccessibilityPreferences.current.systemFont(ofSize: style.detailFont.pointSize)
         title.font = style.font
         detail.font = style.detailFont
-        shortcut.font = .systemFont(ofSize: style.detailFont.pointSize)
+        shortcut.font = shortcutFont
         title.textColor = selected ? style.selectionText : style.text
         let dim = selected ? style.selectionText.withAlphaComponent(0.7) : style.secondary
         detail.textColor = dim
@@ -624,7 +641,7 @@ private final class PaletteCell: NSView {
         paragraph.alignment = .right
         paragraph.lineBreakMode = .byTruncatingTail
         let hint = NSMutableAttributedString(string: shortcut.stringValue, attributes: [
-            .font: NSFont.systemFont(ofSize: style.detailFont.pointSize),
+            .font: shortcutFont,
             .foregroundColor: dim,
             .paragraphStyle: paragraph,
         ])

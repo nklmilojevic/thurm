@@ -82,6 +82,16 @@ final class SidebarHostsPopover: NSObject, NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
         popover = nil
     }
+
+    func applyThemeIfOpen() {
+        guard let popover, popover.isShown else { return }
+        popover.appearance = NSAppearance(named: SessionManager.shared.config.chrome.isDark ? .darkAqua : .aqua)
+        (popover.contentViewController as? HostsListController)?.applyTheme()
+    }
+
+    var activeListControllerForTesting: HostsListController? {
+        popover?.contentViewController as? HostsListController
+    }
 }
 
 /// The popover's list: as tall as its rows, but no taller than `maxHeight`, past which it
@@ -132,6 +142,14 @@ final class HostsListController: NSViewController {
     func focusListView() {
         scrollFocusedRowToVisible()
         view.window?.makeFirstResponder(view)
+    }
+
+    var firstRowTitleFontForTesting: NSFont? {
+        rowViews.first?.titleLabel.font
+    }
+
+    func applyTheme() {
+        for row in rowViews { row.applyTheme() }
     }
 
     override func viewDidAppear() {
@@ -305,6 +323,10 @@ private final class HostChoiceRow: NSView {
     private let action: () -> Void
     private let onHover: (Bool) -> Void
     private let row: SidebarHostsPopover.Row
+    private let checkView: NSImageView
+    private let iconView: NSImageView
+    let titleLabel: NSTextField
+    let detailLabel: NSTextField
     private var hovered = false {
         didSet { if hovered != oldValue { needsDisplay = true } }
     }
@@ -316,31 +338,28 @@ private final class HostChoiceRow: NSView {
         self.row = row
         self.action = action
         self.onHover = onHover
+        let check = NSImageView(image: NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil) ?? NSImage())
+        let icon = NSImageView(image: NSImage(systemSymbolName: row.symbol, accessibilityDescription: nil) ?? NSImage())
+        let title = NSTextField(labelWithString: row.title)
+        let detail = NSTextField(labelWithString: row.detail ?? "")
+        self.checkView = check
+        self.iconView = icon
+        self.titleLabel = title
+        self.detailLabel = detail
         super.init(frame: .zero)
         translatesAutoresizingMaskIntoConstraints = false
         heightAnchor.constraint(equalToConstant: Self.height).isActive = true
-        let chrome = SessionManager.shared.config.chrome
-        let prefs = DisplayAccessibilityPreferences.current
-        let check = NSImageView(image: NSImage(systemSymbolName: "checkmark", accessibilityDescription: nil) ?? NSImage())
         check.symbolConfiguration = .init(pointSize: 11, weight: .semibold)
-        check.contentTintColor = chrome.contentPrimary
         check.isHidden = !row.checked
         check.setAccessibilityElement(false)
-        let icon = NSImageView(image: NSImage(systemSymbolName: row.symbol, accessibilityDescription: nil) ?? NSImage())
         icon.symbolConfiguration = .init(pointSize: 13, weight: .regular)
-        icon.contentTintColor = chrome.contentSecondary
         icon.setAccessibilityElement(false)
-        let title = NSTextField(labelWithString: row.title)
-        title.font = prefs.systemFont(ofSize: NSFont.systemFontSize)
-        title.textColor = chrome.contentPrimary
         title.lineBreakMode = .byTruncatingTail
         title.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
         title.setAccessibilityElement(false)
-        let detail = NSTextField(labelWithString: row.detail ?? "")
-        detail.font = prefs.systemFont(ofSize: NSFont.smallSystemFontSize)
-        detail.textColor = chrome.contentSecondary
         detail.lineBreakMode = .byTruncatingTail
         detail.setAccessibilityElement(false)
+        applyTheme()
         for v in [check, icon, title, detail] as [NSView] {
             v.translatesAutoresizingMaskIntoConstraints = false
             addSubview(v)
@@ -368,6 +387,18 @@ private final class HostChoiceRow: NSView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) is not supported")
+    }
+
+    func applyTheme() {
+        let chrome = SessionManager.shared.config.chrome
+        let prefs = DisplayAccessibilityPreferences.current
+        checkView.contentTintColor = chrome.contentPrimary
+        iconView.contentTintColor = chrome.contentSecondary
+        titleLabel.font = prefs.systemFont(ofSize: NSFont.systemFontSize)
+        titleLabel.textColor = chrome.contentPrimary
+        detailLabel.font = prefs.systemFont(ofSize: NSFont.smallSystemFontSize)
+        detailLabel.textColor = chrome.contentSecondary
+        needsDisplay = true
     }
 
     override func draw(_ dirtyRect: NSRect) {

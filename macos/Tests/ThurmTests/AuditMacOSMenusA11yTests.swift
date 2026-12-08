@@ -365,6 +365,78 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         XCTAssertNotEqual(standardReadable, highContrastReadable)
     }
 
+    func testDisplayAccessibilityObserverRefreshesTerminalFindBarPaletteAndPopover() throws {
+        let cfg = AppConfig()
+        cfg.opacity = 0.65
+        cfg.blur = 16
+        SessionManager.shared.config = cfg
+
+        DisplayAccessibilityPreferences.overrideForTesting = DisplayAccessibilityPreferences(
+            reduceTransparency: false, increaseContrast: false, boldText: false
+        )
+
+        let manager = SessionManager.shared
+        let savedWorkspaces = manager.workspaces
+        manager.workspaces = []
+        let key = PaneKey.local(9004)
+        let ws = manager.makeWorkspace(name: "a11y-observer")
+        let controller = manager.makeController(root: .leaf(key), focused: key, zoomed: nil, title: "A11y", frame: nil)
+        controller.workspaceID = ws.id
+        let win = try XCTUnwrap(controller.window)
+        win.orderBack(nil)
+        defer {
+            CommandPalette.shared.close()
+            if SidebarHostsPopover.shared.activeListControllerForTesting != nil {
+                SidebarHostsPopover.shared.toggle(relativeTo: controller.content)
+            }
+            if !controller.isClosed {
+                controller.closingWithoutConfirmation = true
+                win.close()
+            }
+            manager.workspaces = savedWorkspaces
+        }
+
+        // Open FindBar, CommandPalette, and SidebarHostsPopover before toggling display preferences.
+        controller.content.showFindBar()
+        let findBar = try XCTUnwrap(controller.content.findBar)
+        let initialFindBorderWidth = findBar.layer?.borderWidth ?? 0
+
+        CommandPalette.shared.show(
+            items: [CommandPalette.Item(title: "Split Right", detail: "View", action: {})],
+            over: win,
+            placeholder: "Search…",
+            footer: "1 command"
+        )
+        let paletteBg = try XCTUnwrap(CommandPalette.shared.backgroundViewForTesting)
+        let initialPaletteBorderWidth = paletteBg.layer?.borderWidth ?? 0
+
+        let anchor = NSView(frame: NSRect(x: 10, y: 10, width: 24, height: 24))
+        controller.content.addSubview(anchor)
+        SidebarHostsPopover.shared.toggle(relativeTo: anchor)
+        let hostsController = try XCTUnwrap(SidebarHostsPopover.shared.activeListControllerForTesting)
+        let initialPopoverFontName = hostsController.firstRowTitleFontForTesting?.fontName
+
+        // Flip Reduce Transparency, Increase Contrast, and Bold Text and trigger the observer.
+        DisplayAccessibilityPreferences.overrideForTesting = DisplayAccessibilityPreferences(
+            reduceTransparency: true, increaseContrast: true, boldText: true
+        )
+        DisplayAccessibilityObserver.shared.handleDisplayOptionsChanged()
+
+        // Terminal window + FindBar refreshed.
+        XCTAssertTrue(win.isOpaque)
+        XCTAssertFalse(controller.hasBlurViewForTesting)
+        XCTAssertGreaterThan(findBar.layer?.borderWidth ?? 0, initialFindBorderWidth)
+        XCTAssertEqual(findBar.layer?.backgroundColor?.alpha ?? 0, 1.0, accuracy: 0.001)
+
+        // Open CommandPalette refreshed.
+        XCTAssertGreaterThan(paletteBg.layer?.borderWidth ?? 0, initialPaletteBorderWidth)
+        XCTAssertEqual(paletteBg.layer?.backgroundColor?.alpha ?? 0, 1.0, accuracy: 0.001)
+
+        // Open SidebarHostsPopover refreshed.
+        let updatedPopoverFontName = hostsController.firstRowTitleFontForTesting?.fontName
+        XCTAssertNotEqual(updatedPopoverFontName, initialPopoverFontName)
+    }
+
     // MARK: - 5. SidebarHostsPopover, CommandPalette & FindBar A11y
 
     func testSidebarHostsPopoverKeyboardNavigationFocusAndLongListScroll() throws {
