@@ -366,8 +366,10 @@ extension TabContentView {
     /// A split pane can move if another surface remains in the split tree.
     func canMoveSplit(_ pane: PaneKey) -> Bool { canMoveSplitSurface(.pane(pane)) }
     func canMoveSplitSurface(_ surface: SurfaceKey) -> Bool { root.containsSurface(surface) && root.surfaces.count > 1 }
+    func canDragSplitSurface(_ surface: SurfaceKey) -> Bool {
+        !isFloatingSurface(surface) && zoomedSurface == nil && canMoveSplitSurface(surface)
+    }
 
-    /// Moves a split pane to an edge of the tab or to one side of another pane. Esc cancels.
     @discardableResult
     func trackPaneDrag(_ pane: PaneKey, from event: NSEvent) -> Bool {
         trackPaneDragSurface(.pane(pane), from: event)
@@ -375,14 +377,37 @@ extension TabContentView {
 
     @discardableResult
     func trackPaneDragSurface(_ surface: SurfaceKey, from event: NSEvent) -> Bool {
-        guard let window, canMoveSplitSurface(surface) else { return false }
+        guard let window, canDragSplitSurface(surface) else { return false }
         let origin = convert(event.locationInWindow, from: nil)
         var moved = false
         var cancelled = false
-        var edge: SplitDirName?
-        var target: SplitSurfaceDockTarget?
-        window.trackEvents(matching: [.leftMouseDragged, .leftMouseUp, .keyDown], timeout: NSEvent.foreverDuration,
-                           mode: .eventTracking) { [weak self] e, stop in
+        var dropTarget: SplitPaneDropTarget?
+        var pushedCursor = false
+        defer {
+            if pushedCursor { NSCursor.pop() }
+            if SessionManager.shared.config.paneHeaders == .hover {
+                if window.isVisible {
+                    handlePointerMoved(inWindow: window.mouseLocationOutsideOfEventStream)
+                } else {
+                    updateHeaderHover(at: nil)
+                }
+            }
+        }
+        @MainActor
+        func resolveDropTarget(at point: NSPoint) -> SplitPaneDropTarget? {
+            let tiled = showsHeaders ? splitArea : paneArea
+            let tiledFrames = visibleSurfaceFrames.filter { root.containsSurface($0.0) }
+            return SplitLayoutGeometry.paneDropTarget(
+                at: point,
+                excluding: surface,
+                tiledArea: tiled,
+                tiledFrames: tiledFrames,
+                occludingFrames: cardFrames.map(\.1),
+                gap: splitGap
+            )
+        }
+        window.trackEvents(matching: [.leftMouseDragged, .leftMouseUp, .keyDown, .rightMouseDown],
+                           timeout: NSEvent.foreverDuration, mode: .eventTracking) { [weak self] e, stop in
             MainActor.assumeIsolated {
                 guard let self, let e else {
                     stop.pointee = true
@@ -390,30 +415,47 @@ extension TabContentView {
                 }
                 switch e.type {
                 case .leftMouseUp:
+                    if moved && !cancelled && self.canDragSplitSurface(surface) {
+                        dropTarget = resolveDropTarget(at: self.convert(e.locationInWindow, from: nil))
+                    }
+                    stop.pointee = true
+                case .rightMouseDown:
+                    cancelled = true
                     stop.pointee = true
                 case .keyDown:
                     guard e.keyCode == 53 else { return }
                     cancelled = true
                     stop.pointee = true
                 default:
+                    guard self.canDragSplitSurface(surface) else {
+                        cancelled = true
+                        stop.pointee = true
+                        return
+                    }
                     let p = self.convert(e.locationInWindow, from: nil)
-                    if !moved && hypot(p.x - origin.x, p.y - origin.y) < 3 { return }
-                    moved = true
-                    let tiled = self.showsHeaders ? self.splitArea : self.paneArea
-                    edge = FloatingGeometry.edge(at: p, in: tiled)
-                    target = edge == nil ? self.dockTargetSurface(at: p, excluding: surface) : nil
-                    self.dockIndicator.show(edge.map { FloatingGeometry.edgeRect($0, in: tiled) } ?? target?.rect)
+                    if !moved {
+                        if hypot(p.x - origin.x, p.y - origin.y) < 3 { return }
+                        moved = true
+                        NSCursor.closedHand.push()
+                        pushedCursor = true
+                    }
+                    dropTarget = resolveDropTarget(at: p)
+                    self.dockIndicator.show(
+                        dropTarget?.rect,
+                        style: dropTarget?.zone == .swap ? .swap : .split
+                    )
                 }
             }
         }
         dockIndicator.show(nil)
-        guard moved, !cancelled else { return moved || cancelled }
-        if let edge {
-            moveSurfaceToEdge(surface, edge)
-        } else if let target {
-            moveSurface(surface, nextTo: target.surface, direction: target.side, share: nil)
-        } else {
-            return true
+        guard moved, !cancelled, let dropTarget, canDragSplitSurface(surface) else {
+            return moved || cancelled
+        }
+        switch dropTarget.zone {
+        case .split(let side):
+            moveSurface(surface, nextTo: dropTarget.surface, direction: side, share: nil)
+        case .swap:
+            swapSurfaces(surface, dropTarget.surface)
         }
         focusSurface(surface)
         SessionManager.shared.scheduleLayoutSave()

@@ -1224,30 +1224,30 @@ final class TabContentView: NSView {
 
     func swapSurfaces(_ a: SurfaceKey, _ b: SurfaceKey) {
         guard containsSurface(a), containsSurface(b), a != b else { return }
-        root = root.swappingSurfaces(a, b)
-        // A card trades places too: with the surface of the splits, or with the other card.
-        if let ia = floating.firstIndex(where: { $0.surfaceKey == a }),
-           let ib = floating.firstIndex(where: { $0.surfaceKey == b }) {
-            let ta = floating[ia].target
-            floating[ia].target = floating[ib].target
-            floating[ib].target = ta
-        } else if let ia = floating.firstIndex(where: { $0.surfaceKey == a }),
-                  let nodeB = splitLeafNode(for: b) {
-            switch nodeB {
-            case .leaf(let pk): floating[ia].target = .pane(pk)
-            case .browser(let spec): floating[ia].target = .browser(spec)
-            case .split: break
-            }
-        } else if let ib = floating.firstIndex(where: { $0.surfaceKey == b }),
-                  let nodeA = splitLeafNode(for: a) {
-            switch nodeA {
-            case .leaf(let pk): floating[ib].target = .pane(pk)
-            case .browser(let spec): floating[ib].target = .browser(spec)
-            case .split: break
+        transitionLayout {
+            root = root.swappingSurfaces(a, b)
+            // A card trades places too: with the surface of the splits, or with the other card.
+            if let ia = floating.firstIndex(where: { $0.surfaceKey == a }),
+               let ib = floating.firstIndex(where: { $0.surfaceKey == b }) {
+                let ta = floating[ia].target
+                floating[ia].target = floating[ib].target
+                floating[ib].target = ta
+            } else if let ia = floating.firstIndex(where: { $0.surfaceKey == a }),
+                      let nodeB = splitLeafNode(for: b) {
+                switch nodeB {
+                case .leaf(let pk): floating[ia].target = .pane(pk)
+                case .browser(let spec): floating[ia].target = .browser(spec)
+                case .split: break
+                }
+            } else if let ib = floating.firstIndex(where: { $0.surfaceKey == b }),
+                      let nodeA = splitLeafNode(for: a) {
+                switch nodeA {
+                case .leaf(let pk): floating[ib].target = .pane(pk)
+                case .browser(let spec): floating[ib].target = .browser(spec)
+                case .split: break
+                }
             }
         }
-        syncViews()
-        layoutPanes()
         window?.invalidateCursorRects(for: self)
     }
 
