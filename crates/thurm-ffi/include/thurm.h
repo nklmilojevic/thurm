@@ -856,8 +856,11 @@ void thurm_remotes_sync(void);
 /* Close every tunnel (the remote daemons keep their panes). */
 void thurm_remotes_stop(void);
 /* Retry `name` (NULL: all) now; with `restart`, also replace a tunnel that stopped answering
- * (wake from sleep, network change). */
+ * without cancelling an already-in-flight connect attempt. */
 void thurm_remote_kick(const char *name, bool restart);
+/* Retry `name` (NULL: all) now, check any connected tunnel, and cancel any in-flight connect
+ * attempt (wake from sleep, network recovery, or explicit user retry). */
+void thurm_remote_reset(const char *name);
 
 /* One remote operation, JSON in and out ({"error":"..."} on failure). Free the result.
  * Operations that talk to a host run ssh and block: call them off the main thread.

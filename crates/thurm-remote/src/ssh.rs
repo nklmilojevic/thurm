@@ -303,13 +303,22 @@ impl Ssh {
 
     /// The effective client config for the host (`ssh -G`), for [`check_forwards`].
     pub fn effective_config(&self) -> Result<String, SshError> {
+        self.effective_config_inner(None)
+    }
+
+    /// Like [`Ssh::effective_config`], aborting promptly when `cancel` becomes `true`.
+    pub fn effective_config_cancellable(&self, cancel: &AtomicBool) -> Result<String, SshError> {
+        self.effective_config_inner(Some(cancel))
+    }
+
+    fn effective_config_inner(&self, cancel: Option<&AtomicBool>) -> Result<String, SshError> {
         if self.config == generated_config_path() {
             prepare_dir().map_err(|e| SshError::Attention(format!("ssh config: {e}")))?;
         }
         let args = self.try_base_args().map_err(SshError::Attention)?;
         let mut cmd = Command::new(&self.program);
         cmd.args(args).arg("-G").arg("--").arg(&self.target);
-        run_command(&mut cmd, None, Duration::from_secs(10))
+        run_command_cancellable(&mut cmd, None, Duration::from_secs(10), cancel)
     }
 
     /// `GIT_SSH_COMMAND` for git talking to this host with the same hardening.
@@ -485,12 +494,29 @@ pub fn run_command(
     run_command_cancellable(cmd, input, timeout, None)
 }
 
+fn kill_process_group(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    {
+        let pid = child.id();
+        if pid > 1 && pid <= libc::pid_t::MAX as u32 {
+            unsafe {
+                libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 fn run_command_cancellable(
     cmd: &mut Command,
     input: Option<&[u8]>,
     timeout: Duration,
     cancel: Option<&AtomicBool>,
 ) -> Result<String, SshError> {
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(SshError::Transient("cancelled".into()));
+    }
     cmd.stdin(if input.is_some() {
         Stdio::piped()
     } else {
@@ -498,6 +524,11 @@ fn run_command_cancellable(
     })
     .stdout(Stdio::piped())
     .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
     let mut child = cmd
         .spawn()
         .map_err(|e| SshError::Attention(format!("cannot run ssh: {e}")))?;
@@ -524,8 +555,7 @@ fn run_command_cancellable(
     let mut poll_delay = Duration::from_millis(1);
     let status = loop {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_process_group(&mut child);
             let _ = writer.join();
             let _ = out_t.join();
             let _ = err_t.join();
@@ -538,8 +568,7 @@ fn run_command_cancellable(
                     .checked_duration_since(Instant::now())
                     .filter(|d| !d.is_zero())
                 else {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                    kill_process_group(&mut child);
                     let _ = writer.join();
                     let _ = out_t.join();
                     let _ = err_t.join();
@@ -556,8 +585,7 @@ fn run_command_cancellable(
                 };
             }
             Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_process_group(&mut child);
                 let _ = writer.join();
                 let _ = out_t.join();
                 let _ = err_t.join();
@@ -588,7 +616,6 @@ pub fn classify(stderr: &str) -> SshError {
         "passphrase",
         "password",
         "verification code",
-        "could not resolve hostname",
         "bad configuration option",
         "bad local forwarding",
         "unsupported channel type",
@@ -933,6 +960,10 @@ mod tests {
         assert!(matches!(
             classify("channel 2: open failed: unknown channel type: unsupported channel type"),
             SshError::Attention(m) if m.contains("Tailscale")
+        ));
+        assert!(matches!(
+            classify("ssh: Could not resolve hostname devbox: nodename nor servname provided, or not known"),
+            SshError::Transient(_)
         ));
     }
 }

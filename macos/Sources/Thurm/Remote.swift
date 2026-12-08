@@ -199,6 +199,37 @@ struct SleepGapDetector: Sendable {
     }
 }
 
+/// Snapshot of the active network path used to filter `NWPathMonitor` callbacks so offline
+/// transitions and duplicate satisfied callbacks do not launch doomed connects or abort live ones.
+struct NetworkPathSnapshot: Equatable, Sendable {
+    let satisfied: Bool
+    let interfaces: [String]
+    let gateways: [String]
+
+    init(satisfied: Bool, interfaces: [String], gateways: [String] = []) {
+        self.satisfied = satisfied
+        self.interfaces = interfaces.sorted()
+        self.gateways = gateways.sorted()
+    }
+
+    init(_ path: NWPath) {
+        self.satisfied = path.status == .satisfied
+        self.interfaces = path.availableInterfaces.map(\.name).sorted()
+        self.gateways = path.gateways.map { String(describing: $0) }.sorted()
+    }
+
+    static func shouldResetOnUpdate(
+        previous: NetworkPathSnapshot?,
+        current: NetworkPathSnapshot
+    ) -> Bool {
+        guard let previous else { return false }
+        guard current.satisfied else { return false }
+        return !previous.satisfied
+            || previous.interfaces != current.interfaces
+            || previous.gateways != current.gateways
+    }
+}
+
 /// Every remote host's state in the app. Main thread only.
 @MainActor
 final class Remotes {
@@ -279,7 +310,7 @@ final class Remotes {
     private var connectFailures: [HostId: Int] = [:]
     private var nextRetryToken = 0
     private var pathMonitor: NWPathMonitor?
-    private var sawInitialPath = false
+    private var lastNetworkPath: NetworkPathSnapshot?
     private var started = false
     private var wakeObserver: NSObjectProtocol?
     private var activeObserver: NSObjectProtocol?
@@ -336,45 +367,69 @@ final class Remotes {
         ) { _ in
             MainActor.assumeIsolated { Remotes.shared.checkSleepGap(reason: "active") }
         }
+        lastNetworkPath = nil
         let monitor = NWPathMonitor()
-        monitor.pathUpdateHandler = { _ in
+        monitor.pathUpdateHandler = { path in
+            let snapshot = NetworkPathSnapshot(path)
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { Remotes.shared.handlePathUpdate() }
+                MainActor.assumeIsolated { Remotes.shared.handlePathUpdate(snapshot) }
             }
         }
-        monitor.start(queue: DispatchQueue.global(qos: .utility))
+        monitor.start(queue: DispatchQueue(label: "com.thurm.network-path", qos: .utility))
         pathMonitor = monitor
         syncSleepCheckTimer()
     }
 
-    private func handlePathUpdate() {
-        if !sawInitialPath {
-            sawInitialPath = true
-            return
+    /// Clears pending Swift reconnect backoff timers for hosts not waiting on user attention so
+    /// wake or network recovery reconnects immediately.
+    func clearTransientRetryBackoff() {
+        for host in Array(connectRetries.keys) where directAttentionErrors[host] == nil {
+            connectRetries.removeValue(forKey: host)
         }
-        thurm_remote_kick(nil, true)
-        Core.shared.wakeDirectHosts()
-        checkSleepGap(reason: "path")
+        for host in Array(connectFailures.keys) where directAttentionErrors[host] == nil {
+            connectFailures.removeValue(forKey: host)
+        }
     }
 
-    private func checkSleepGap(reason: String, force: Bool = false) {
+    private func handlePathUpdate(_ snapshot: NetworkPathSnapshot) {
+        let previous = lastNetworkPath
+        lastNetworkPath = snapshot
+        guard NetworkPathSnapshot.shouldResetOnUpdate(previous: previous, current: snapshot) else {
+            return
+        }
+        if !checkSleepGap(reason: "path") {
+            clearTransientRetryBackoff()
+            thurm_remote_reset(nil)
+            Core.shared.wakeDirectHosts()
+            probeConnectedRemotes(reason: "path")
+        }
+    }
+
+    @discardableResult
+    private func checkSleepGap(reason: String, force: Bool = false) -> Bool {
         let gap = sleepGapDetector.check()
-        guard force || gap != nil else { return }
+        guard force || gap != nil else { return false }
         if let gap {
             tlog("sleep gap detected (\(reason)): \(gap)")
         }
-        thurm_remote_kick(nil, true)
+        clearTransientRetryBackoff()
+        thurm_remote_reset(nil)
         Core.shared.wakeDirectHosts()
+        probeConnectedRemotes(reason: reason)
+        return true
+    }
+
+    private func probeConnectedRemotes(reason: String) {
         for host in Core.shared.connectedRemotes {
             let epoch = Core.shared.connectionEpoch(for: host)
             let start = CACurrentMediaTime()
-            Core.shared.requestAsync(object: "Ping", host: host, timeout: 4) { resp in
+            Core.shared.requestAsync(object: "Ping", host: host, timeout: 3) { resp in
                 let elapsedMs = max(0, (CACurrentMediaTime() - start) * 1000)
                 let ok = resp != nil && (resp as? [String: Any])?["error"] == nil
                 DiagnosticsCollector.shared.recordRPC(
                     host: host, method: "Ping", durationMs: elapsedMs,
                     isError: !ok,
-                    summary: ok ? "sleep-check ok" : "sleep-check failed"
+                    summary: ok ? "\(reason)-check ok" : "\(reason)-check failed"
                 )
                 guard Core.shared.isConnected(host),
                       Core.shared.connectionEpoch(for: host) == epoch
@@ -501,7 +556,7 @@ final class Remotes {
                 }
             case "connecting":
                 if Core.shared.isConnected(host) {
-                    connectionLost(host)
+                    connectionLost(host, kickSupervisor: false)
                 }
             case "needs_attention":
                 connectRetries[host] = nil
@@ -515,20 +570,20 @@ final class Remotes {
                     )
                 }
                 if Core.shared.isConnected(host) {
-                    connectionLost(host)
+                    connectionLost(host, kickSupervisor: false)
                 }
             case "disabled", "stopped":
                 connectRetries[host] = nil
                 directAttentionErrors.removeValue(forKey: host)
                 if Core.shared.isConnected(host) {
-                    connectionLost(host)
+                    connectionLost(host, kickSupervisor: false)
                 } else if Core.shared.isConnecting(host) {
                     Core.shared.disconnect(host)
                     HandoffCoordinator.shared.refreshFromSession()
                 }
             default:
                 if Core.shared.isConnected(host) {
-                    connectionLost(host)
+                    connectionLost(host, kickSupervisor: false)
                 }
             }
         } else if s.phase == "connected" {
@@ -567,7 +622,7 @@ final class Remotes {
             // down and up, which must not start the backoff over.
             connectRetries[host] = nil
             if Core.shared.isConnected(host) {
-                connectionLost(host)
+                connectionLost(host, kickSupervisor: false)
             } else if Core.shared.isConnecting(host) {
                 Core.shared.disconnect(host)
                 HandoffCoordinator.shared.refreshFromSession()
@@ -641,7 +696,7 @@ final class Remotes {
     }
 
     /// `host`'s connection dropped (the daemon went away or the tunnel did).
-    func connectionLost(_ host: HostId) {
+    func connectionLost(_ host: HostId, kickSupervisor: Bool = true) {
         DiagnosticsCollector.shared.recordEvent(
             direction: .event, host: host, kind: "Disconnected",
             isError: true, summary: "connection lost"
@@ -659,6 +714,7 @@ final class Remotes {
         updateOverlays(host)
         syncCountdown()
         SessionManager.shared.refreshSidebars()
+        guard kickSupervisor else { return }
         if isDirect {
             // Never clear NeedsAttention automatically after a drop; transient drops kick with restart = false.
             if statuses[host]?.phase != "needs_attention" {
@@ -1605,7 +1661,7 @@ extension SessionManager {
         for host in config.remoteNames where !Core.shared.isConnected(host) {
             items.append(CommandPalette.Item(title: "Reconnect to \(host)", detail: Remotes.shared.phaseLabel(host)) {
                 Remotes.shared.clearRetryState(host)
-                thurm_remote_kick(host, true)
+                thurm_remote_reset(host)
             })
         }
         let focusedHost = c?.focusedPane.host ?? currentHost
@@ -1839,7 +1895,7 @@ extension SessionManager {
         let upgradeDaemon: @MainActor @Sendable () -> Void = {
             guard let d = daemon, jsonBool(d["running"]) == true,
                   jsonString(d["build"]) != Core.buildId else {
-                thurm_remote_kick(host, true)
+                thurm_remote_reset(host)
                 RemoteHosts.shared.recheck(host)
                 return
             }
@@ -1863,7 +1919,7 @@ extension SessionManager {
                         if (r as? [String: Any])?["error"] != nil {
                             SessionManager.shared.remoteError("Could not upgrade the daemon on \(host)", r)
                         }
-                        thurm_remote_kick(host, true)
+                        thurm_remote_reset(host)
                         RemoteHosts.shared.reload()
                         RemoteHosts.shared.recheck(host)
                     }
@@ -2555,7 +2611,7 @@ final class RemoteHosts: ObservableObject {
                             self.runInTab(host, script: terminal, title: title)
                         }
                     }
-                    thurm_remote_kick(host, true)
+                    thurm_remote_reset(host)
                     self.recheck(host)
                 }
             }
@@ -2591,7 +2647,7 @@ final class RemoteHosts: ObservableObject {
 
     func retry(_ host: HostId) {
         Remotes.shared.clearRetryState(host)
-        thurm_remote_kick(host, true)
+        thurm_remote_reset(host)
     }
 
     /// Adds a `mode = "direct"` SSH/Mosh host without running `thurmd` probe or ControlMaster.

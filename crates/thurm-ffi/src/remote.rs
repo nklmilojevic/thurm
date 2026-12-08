@@ -679,10 +679,22 @@ pub extern "C" fn thurm_remotes_stop() {
 }
 
 /// Retry `name` (NULL: every host) now. With `restart`, check a connected tunnel and replace
-/// it when it no longer answers (after wake from sleep or a network change).
+/// it when it no longer answers (without cancelling an already-in-flight connect attempt).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_remote_kick(name: *const c_char, restart: bool) {
     let name = unsafe { opt_str(name) };
+    kick_remotes(name, restart, false);
+}
+
+/// Retry `name` (NULL: every host) now, check any connected tunnel, and cancel any in-flight
+/// connect attempt (wake from sleep, network path recovery, or explicit user retry).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_remote_reset(name: *const c_char) {
+    let name = unsafe { opt_str(name) };
+    kick_remotes(name, true, true);
+}
+
+fn kick_remotes(name: Option<&str>, restart: bool, cancel_in_flight: bool) {
     let (cb_gen, updates) = {
         let mut g = MANAGER.lock();
         let Some(m) = g.as_mut() else {
@@ -690,7 +702,11 @@ pub unsafe extern "C" fn thurm_remote_kick(name: *const c_char, restart: bool) {
         };
         for (n, s) in &m.supervisors {
             if name.is_none_or(|x| x == n) {
-                s.supervisor.kick(restart);
+                if cancel_in_flight {
+                    s.supervisor.reset();
+                } else {
+                    s.supervisor.kick(restart);
+                }
             }
         }
         let mut updates = Vec::new();
@@ -704,7 +720,7 @@ pub unsafe extern "C" fn thurm_remote_kick(name: *const c_char, restart: bool) {
             let should_reset = match d.phase {
                 DirectHostPhase::NeedsAttention => name.is_some() && restart,
                 DirectHostPhase::Offline => true,
-                DirectHostPhase::Ready => name.is_some(),
+                DirectHostPhase::Ready => name.is_some() || cancel_in_flight,
                 DirectHostPhase::Connecting | DirectHostPhase::Connected => false,
             };
             if should_reset {
@@ -4062,8 +4078,19 @@ mod tests {
         }
         std::fs::write(cfg_dir.join("config.toml"), "").unwrap();
 
-        extern "C" fn noop_status(_ctx: *mut c_void, _json: *const c_char) {}
-        unsafe { thurm_remotes_start(Some(noop_status), std::ptr::null_mut()) };
+        let status_emits = Box::new(std::sync::atomic::AtomicUsize::new(0));
+        let status_ctx = (&*status_emits as *const std::sync::atomic::AtomicUsize)
+            .cast_mut()
+            .cast::<c_void>();
+        extern "C" fn count_status(ctx: *mut c_void, _json: *const c_char) {
+            if !ctx.is_null() {
+                unsafe {
+                    (*(ctx.cast::<std::sync::atomic::AtomicUsize>()))
+                        .fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        unsafe { thurm_remotes_start(Some(count_status), status_ctx) };
 
         // 1. AddDirect creates mode = "direct" remote without spawning any Supervisor.
         let add_res = call(serde_json::from_value(json!({
@@ -4145,8 +4172,9 @@ mod tests {
             thurm_config::DirectTransport::Ssh
         );
 
-        // 4. thurm_remote_kick preserves NeedsAttention on global kick, clears on explicit retry,
-        //    and leaves Connected untouched.
+        // 4. thurm_remote_kick / thurm_remote_reset preserve NeedsAttention on global kick/reset,
+        //    clear on explicit retry, re-emit Ready on global reset (avoiding stranding direct hosts
+        //    after Swift backoff clear), and leave Connected untouched.
         update_direct_host_state(
             "lab",
             DirectHostPhase::NeedsAttention,
@@ -4159,13 +4187,28 @@ mod tests {
             MANAGER.lock().as_ref().unwrap().direct_hosts["lab"].phase,
             DirectHostPhase::NeedsAttention
         );
+        unsafe { thurm_remote_reset(std::ptr::null()) };
+        assert_eq!(
+            MANAGER.lock().as_ref().unwrap().direct_hosts["lab"].phase,
+            DirectHostPhase::NeedsAttention
+        );
         let c_lab = CString::new("lab").unwrap();
         unsafe { thurm_remote_kick(c_lab.as_ptr(), true) };
         assert_eq!(
             MANAGER.lock().as_ref().unwrap().direct_hosts["lab"].phase,
             DirectHostPhase::Ready
         );
+        let before_reset = status_emits.load(Ordering::SeqCst);
+        unsafe { thurm_remote_reset(std::ptr::null()) };
+        assert_eq!(
+            status_emits.load(Ordering::SeqCst),
+            before_reset + 1,
+            "global thurm_remote_reset must re-emit Ready so cleared Swift backoff retries"
+        );
         update_direct_host_state("lab", DirectHostPhase::Connected, None, None, Some(42));
+        let before_connected_reset = status_emits.load(Ordering::SeqCst);
+        unsafe { thurm_remote_reset(std::ptr::null()) };
+        assert_eq!(status_emits.load(Ordering::SeqCst), before_connected_reset);
         unsafe { thurm_remote_kick(c_lab.as_ptr(), true) };
         assert_eq!(
             MANAGER.lock().as_ref().unwrap().direct_hosts["lab"].phase,
@@ -4291,8 +4334,19 @@ mod tests {
         assert_eq!(probed_json["trusted"], false);
 
         // 2. Register direct host without pinned host_keys -> unknown_host_key fails closed.
-        extern "C" fn noop_status(_ctx: *mut c_void, _json: *const c_char) {}
-        unsafe { thurm_remotes_start(Some(noop_status), std::ptr::null_mut()) };
+        let status_emits = Box::new(std::sync::atomic::AtomicUsize::new(0));
+        let status_ctx = (&*status_emits as *const std::sync::atomic::AtomicUsize)
+            .cast_mut()
+            .cast::<c_void>();
+        extern "C" fn count_status(ctx: *mut c_void, _json: *const c_char) {
+            if !ctx.is_null() {
+                unsafe {
+                    (*(ctx.cast::<std::sync::atomic::AtomicUsize>()))
+                        .fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+        unsafe { thurm_remotes_start(Some(count_status), status_ctx) };
         call(serde_json::from_value(json!({
             "op": "add_direct",
             "name": "box",

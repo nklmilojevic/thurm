@@ -780,4 +780,57 @@ final class LifecycleAndSafetyTests: XCTestCase {
         XCTAssertTrue(SidebarHostsPopover.state(host)?.hasPrefix("direct · ") == true)
         XCTAssertEqual(SidebarHostsPopover.state("daemon-box"), TabSidebarViewController.hostState("daemon-box") ?? "connected")
     }
+
+    func testNetworkPathSnapshotFiltersOfflineAndDuplicateUpdatesAndResetsOnRecovery() {
+        let wifi = NetworkPathSnapshot(satisfied: true, interfaces: ["en0"], gateways: ["192.168.1.1"])
+        let wifiDup = NetworkPathSnapshot(satisfied: true, interfaces: ["en0"], gateways: ["192.168.1.1"])
+        let offline = NetworkPathSnapshot(satisfied: false, interfaces: [])
+        let wifiNewGateway = NetworkPathSnapshot(satisfied: true, interfaces: ["en0"], gateways: ["10.0.0.1"])
+        let ethernet = NetworkPathSnapshot(satisfied: true, interfaces: ["en7", "en0"], gateways: ["192.168.1.1"])
+
+        // Initial snapshot must never trigger a reset.
+        XCTAssertFalse(NetworkPathSnapshot.shouldResetOnUpdate(previous: nil, current: wifi))
+        XCTAssertFalse(NetworkPathSnapshot.shouldResetOnUpdate(previous: nil, current: offline))
+
+        // Transitioning to offline must NOT trigger a doomed connect attempt.
+        XCTAssertFalse(NetworkPathSnapshot.shouldResetOnUpdate(previous: wifi, current: offline))
+        XCTAssertFalse(NetworkPathSnapshot.shouldResetOnUpdate(previous: offline, current: offline))
+
+        // Duplicate identical satisfied updates must NOT abort an in-flight handshake.
+        XCTAssertFalse(NetworkPathSnapshot.shouldResetOnUpdate(previous: wifi, current: wifiDup))
+
+        // Offline -> satisfied, interface change, and gateway change must trigger reset.
+        XCTAssertTrue(NetworkPathSnapshot.shouldResetOnUpdate(previous: offline, current: wifi))
+        XCTAssertTrue(NetworkPathSnapshot.shouldResetOnUpdate(previous: wifi, current: ethernet))
+        XCTAssertTrue(NetworkPathSnapshot.shouldResetOnUpdate(previous: wifi, current: wifiNewGateway))
+    }
+
+    func testClearTransientRetryBackoffClearsRetriesWhilePreservingAttentionErrors() {
+        let transientHost = "wake-transient-\(UUID().uuidString)"
+        let attentionHost = "wake-attention-\(UUID().uuidString)"
+        defer {
+            Remotes.shared.clearRetryState(transientHost)
+            Remotes.shared.clearRetryState(attentionHost)
+        }
+
+        let transientErr = DirectHostConnectError(kind: .failed, message: "network down", fingerprint: nil, url: nil)
+        Remotes.shared.connectDirectFailed(transientHost, transientErr) { _, _, _ in }
+        XCTAssertNotNil(Remotes.shared.connectRetries[transientHost])
+
+        let attentionErr = DirectHostConnectError(kind: .authFailed, message: "permission denied", fingerprint: nil, url: nil)
+        Remotes.shared.connectDirectFailed(attentionHost, attentionErr) { _, _, _ in }
+        XCTAssertEqual(Remotes.shared.attentionError(for: attentionHost), attentionErr)
+
+        Remotes.shared.clearTransientRetryBackoff()
+
+        XCTAssertNil(
+            Remotes.shared.connectRetries[transientHost],
+            "wake/path recovery must clear transient retry backoff timers"
+        )
+        XCTAssertEqual(
+            Remotes.shared.attentionError(for: attentionHost),
+            attentionErr,
+            "wake/path recovery must preserve attention-class errors"
+        )
+    }
 }
