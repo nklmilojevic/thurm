@@ -1019,6 +1019,13 @@ impl Default for WgPool {
     }
 }
 
+/// Outcome of a cancellable [`WgPool::get_or_connect_cancellable`] acquisition.
+#[derive(Debug)]
+pub enum WgAcquire {
+    Connected(Arc<WgTunnel>),
+    Cancelled,
+}
+
 impl WgPool {
     /// Global shared pool used by desktop supervisors and mobile connections.
     pub fn shared() -> &'static Self {
@@ -1091,12 +1098,51 @@ impl WgPool {
         profile_key: &str,
         config: WgConfig,
     ) -> Result<Arc<WgTunnel>, WgError> {
+        match self.get_or_connect_inner(profile_key, config, None)? {
+            WgAcquire::Connected(tunnel) => Ok(tunnel),
+            WgAcquire::Cancelled => Err(WgError::ConnectTimeout),
+        }
+    }
+
+    /// Like [`WgPool::get_or_connect`], returning [`WgAcquire::Cancelled`] promptly when `cancel`
+    /// becomes `true` while waiting on another consumer's in-flight dial or before returning a
+    /// freshly connected tunnel, without cancelling another borrower's dial.
+    pub fn get_or_connect_cancellable(
+        &self,
+        profile_key: &str,
+        config: WgConfig,
+        cancel: &AtomicBool,
+    ) -> Result<WgAcquire, WgError> {
+        self.get_or_connect_inner(profile_key, config, Some(cancel))
+    }
+
+    /// Wakes threads waiting on an in-flight WireGuard profile dial (for prompt cancellation).
+    pub fn notify_waiters(&self) {
+        let _guard = self.state.inner.lock();
+        self.state.cv.notify_all();
+    }
+
+    fn get_or_connect_inner(
+        &self,
+        profile_key: &str,
+        config: WgConfig,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<WgAcquire, WgError> {
+        let is_cancelled = || cancel.is_some_and(|c| c.load(Ordering::Acquire));
+        if is_cancelled() {
+            return Ok(WgAcquire::Cancelled);
+        }
         let fp = config_fingerprint(&config);
         let wait_deadline = Instant::now() + WG_POOL_WAIT_TIMEOUT;
         let mut stale_to_drop: Vec<Arc<WgTunnel>> = Vec::new();
         {
             let mut guard = self.state.inner.lock();
             loop {
+                if is_cancelled() {
+                    drop(guard);
+                    drop(stale_to_drop);
+                    return Ok(WgAcquire::Cancelled);
+                }
                 stale_to_drop.extend(take_idle_locked(&mut guard, self.state.idle_ttl));
                 if let Some(entry) = guard.tunnels.get_mut(profile_key) {
                     if entry.fingerprint == fp && entry.tunnel.is_alive() {
@@ -1104,7 +1150,7 @@ impl WgPool {
                         let tunnel = Arc::clone(&entry.tunnel);
                         drop(guard);
                         drop(stale_to_drop);
-                        return Ok(tunnel);
+                        return Ok(WgAcquire::Connected(tunnel));
                     }
                     if !guard.in_flight.contains(profile_key)
                         && let Some(old) = guard.tunnels.remove(profile_key)
@@ -1137,7 +1183,12 @@ impl WgPool {
                     drop(stale_to_drop);
                     return Err(WgError::ConnectTimeout);
                 };
-                let _ = self.state.cv.wait_for(&mut guard, rem);
+                let slice = if cancel.is_some() {
+                    rem.min(Duration::from_millis(50))
+                } else {
+                    rem
+                };
+                let _ = self.state.cv.wait_for(&mut guard, slice);
             }
         }
         drop(stale_to_drop);
@@ -1158,6 +1209,9 @@ impl WgPool {
             key: profile_key.to_owned(),
         };
 
+        if is_cancelled() {
+            return Ok(WgAcquire::Cancelled);
+        }
         let tunnel = Arc::new(WgTunnel::connect(config)?);
         let mut evicted_for_cap: Vec<Arc<WgTunnel>> = Vec::new();
         {
@@ -1170,7 +1224,11 @@ impl WgPool {
                         } else {
                             drop(guard);
                             drop(evicted_for_cap);
-                            return Ok(tunnel);
+                            return Ok(if is_cancelled() {
+                                WgAcquire::Cancelled
+                            } else {
+                                WgAcquire::Connected(tunnel)
+                            });
                         }
                     }
                 }
@@ -1188,7 +1246,10 @@ impl WgPool {
         }
         drop(evicted_for_cap);
         self.ensure_reaper();
-        Ok(tunnel)
+        if is_cancelled() {
+            return Ok(WgAcquire::Cancelled);
+        }
+        Ok(WgAcquire::Connected(tunnel))
     }
 
     /// Evict tunnels that have no external holders (`strong_count == 1`) and have been idle for
@@ -2235,5 +2296,58 @@ mod tests {
             config_fingerprint(&wg_cfg),
             config_fingerprint(&resolved_from_spec)
         );
+    }
+
+    #[test]
+    fn wg_pool_cancellable_waiter_returns_promptly_without_cancelling_inflight() {
+        let pool = Arc::new(WgPool::new());
+        // Simulate another consumer actively dialing `profile:shared`.
+        pool.state.inner.lock().in_flight.insert("profile:shared".into());
+
+        let wg_cfg = WireGuardConfig {
+            endpoint: Some("127.0.0.1:51820".into()),
+            server_public_key: Some("AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=".into()),
+            private_key: Some(RedactedSecret::from(
+                "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+            )),
+            private_key_file: None,
+            preshared_key: None,
+            preshared_key_file: None,
+            address: Some("10.0.10.2/24".into()),
+            mtu: Some(1280),
+            persistent_keepalive_secs: None,
+            allowed_ips: Some(vec!["10.0.10.0/24".into()]),
+            config_file: None,
+        };
+        let cfg = resolve_wg_config("shared", &wg_cfg).unwrap();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let pool_bg = Arc::clone(&pool);
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            let res = pool_bg
+                .get_or_connect_cancellable("profile:shared", cfg, &cancel_bg)
+                .unwrap();
+            (res, started.elapsed())
+        });
+
+        std::thread::sleep(Duration::from_millis(25));
+        let cancel_at = Instant::now();
+        cancel.store(true, Ordering::Release);
+        pool.notify_waiters();
+
+        let (res, total_elapsed) = waiter.join().unwrap();
+        assert!(matches!(res, WgAcquire::Cancelled), "{res:?}");
+        assert!(
+            cancel_at.elapsed() < Duration::from_secs(1),
+            "cancellable waiter did not wake promptly: {:?}",
+            cancel_at.elapsed()
+        );
+        assert!(total_elapsed < Duration::from_secs(2), "{total_elapsed:?}");
+        assert!(
+            pool.state.inner.lock().in_flight.contains("profile:shared"),
+            "cancelling one waiter must leave the other consumer's in-flight dial intact"
+        );
+        pool.state.inner.lock().in_flight.remove("profile:shared");
     }
 }

@@ -467,16 +467,20 @@ pub fn generated_config() -> String {
 
 /// Creates the remote directory (0700) and the generated ssh config.
 pub fn prepare_dir() -> std::io::Result<PathBuf> {
+    prepare_dir_in(&thurm_config::remote_dir())
+}
+
+/// Like [`prepare_dir`], rooted at `dir`.
+pub fn prepare_dir_in(dir: &Path) -> std::io::Result<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
-    let dir = thurm_config::remote_dir();
-    std::fs::create_dir_all(&dir)?;
-    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    let path = generated_config_path();
+    std::fs::create_dir_all(dir)?;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    let path = dir.join("ssh_config");
     let want = generated_config();
     if std::fs::read_to_string(&path).ok().as_deref() != Some(want.as_str()) {
         std::fs::write(&path, want)?;
     }
-    Ok(dir)
+    Ok(dir.to_path_buf())
 }
 
 fn dirs_home() -> PathBuf {

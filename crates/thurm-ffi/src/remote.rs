@@ -686,8 +686,12 @@ pub unsafe extern "C" fn thurm_remote_kick(name: *const c_char, restart: bool) {
     kick_remotes(name, restart, false);
 }
 
-/// Retry `name` (NULL: every host) now, check any connected tunnel, and cancel any in-flight
-/// connect attempt (wake from sleep, network path recovery, or explicit user retry).
+/// Retry `name` (NULL: every host) now (wake from sleep, network recovery, or explicit user
+/// retry). For SSH supervisors, cancels any in-flight connect attempt (including WireGuard pool
+/// acquisition), wakes backoff sleeps, and probes connected tunnels. For tailnet supervisors,
+/// wakes backoff sleeps and probes connected relays (does not cancel an in-flight tailnet dial).
+/// For direct hosts, re-emits `Ready` for `Offline`/`Ready` hosts (leaving `Connecting`,
+/// `Connected`, and global `NeedsAttention` untouched).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_remote_reset(name: *const c_char) {
     let name = unsafe { opt_str(name) };

@@ -858,8 +858,11 @@ void thurm_remotes_stop(void);
 /* Retry `name` (NULL: all) now; with `restart`, also replace a tunnel that stopped answering
  * without cancelling an already-in-flight connect attempt. */
 void thurm_remote_kick(const char *name, bool restart);
-/* Retry `name` (NULL: all) now, check any connected tunnel, and cancel any in-flight connect
- * attempt (wake from sleep, network recovery, or explicit user retry). */
+/* Retry `name` (NULL: all) now after wake, network recovery, or explicit user retry.
+ * For SSH tunnels: wakes backoff, probes connected tunnels, and cancels any in-flight SSH connect
+ * attempt (including WireGuard pool waits). For tailnet relays: wakes backoff and probes connected
+ * relays (in-flight tailnet dials are not cancelled). For direct hosts: re-emits Ready for
+ * Offline/Ready entries (leaving Connecting, Connected, and global NeedsAttention untouched). */
 void thurm_remote_reset(const char *name);
 
 /* One remote operation, JSON in and out ({"error":"..."} on failure). Free the result.

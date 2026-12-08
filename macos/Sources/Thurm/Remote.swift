@@ -203,18 +203,20 @@ struct SleepGapDetector: Sendable {
 /// transitions and duplicate satisfied callbacks do not launch doomed connects or abort live ones.
 struct NetworkPathSnapshot: Equatable, Sendable {
     let satisfied: Bool
+    /// Ordered by Network.framework interface preference so switching preferred route (e.g.
+    /// Wi-Fi <-> Ethernet on the same LAN) is detected even with identical interface sets.
     let interfaces: [String]
     let gateways: [String]
 
     init(satisfied: Bool, interfaces: [String], gateways: [String] = []) {
         self.satisfied = satisfied
-        self.interfaces = interfaces.sorted()
+        self.interfaces = interfaces
         self.gateways = gateways.sorted()
     }
 
     init(_ path: NWPath) {
         self.satisfied = path.status == .satisfied
-        self.interfaces = path.availableInterfaces.map(\.name).sorted()
+        self.interfaces = path.availableInterfaces.map(\.name)
         self.gateways = path.gateways.map { String(describing: $0) }.sorted()
     }
 
@@ -397,18 +399,12 @@ final class Remotes {
         guard NetworkPathSnapshot.shouldResetOnUpdate(previous: previous, current: snapshot) else {
             return
         }
-        if !checkSleepGap(reason: "path") {
-            clearTransientRetryBackoff()
-            thurm_remote_reset(nil)
-            Core.shared.wakeDirectHosts()
-            probeConnectedRemotes(reason: "path")
-        }
+        checkSleepGap(reason: "path", force: true)
     }
 
-    @discardableResult
-    private func checkSleepGap(reason: String, force: Bool = false) -> Bool {
+    private func checkSleepGap(reason: String, force: Bool = false) {
         let gap = sleepGapDetector.check()
-        guard force || gap != nil else { return false }
+        guard force || gap != nil else { return }
         if let gap {
             tlog("sleep gap detected (\(reason)): \(gap)")
         }
@@ -416,7 +412,6 @@ final class Remotes {
         thurm_remote_reset(nil)
         Core.shared.wakeDirectHosts()
         probeConnectedRemotes(reason: reason)
-        return true
     }
 
     private func probeConnectedRemotes(reason: String) {
@@ -583,7 +578,7 @@ final class Remotes {
                 }
             default:
                 if Core.shared.isConnected(host) {
-                    connectionLost(host, kickSupervisor: false)
+                    connectionLost(host, kickSupervisor: Self.shouldKickOnDirectStatusDrop(phase: s.phase))
                 }
             }
         } else if s.phase == "connected" {
@@ -693,6 +688,12 @@ final class Remotes {
         connectRetries[host] = nil
         connectFailures[host] = nil
         directAttentionErrors.removeValue(forKey: host)
+    }
+
+    /// Direct hosts in `Offline` (reported as `reconnecting`) do not retry on their own and need
+    /// the non-restarting kick to transition back to `Ready`; other non-connected phases must not.
+    static func shouldKickOnDirectStatusDrop(phase: String) -> Bool {
+        phase == "reconnecting"
     }
 
     /// `host`'s connection dropped (the daemon went away or the tunnel did).

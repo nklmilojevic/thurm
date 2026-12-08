@@ -267,15 +267,31 @@ pub fn hello_stream(
     hello_stream_reusable(stream, timeout, identify).map(|(_, hello)| hello)
 }
 
+fn hello_stream_cancellable(
+    stream: UnixStream,
+    timeout: Duration,
+    identify: bool,
+    cancel: &AtomicBool,
+) -> Result<Hello, PingError> {
+    hello_stream_reusable_inner(stream, timeout, identify, Some(cancel)).map(|(_, hello)| hello)
+}
+
 const MAX_HELLO_SKIP_FRAMES: usize = 64;
 
 struct DeadlineStream<'a> {
     stream: &'a mut UnixStream,
     deadline: Instant,
+    cancel: Option<&'a AtomicBool>,
 }
 
 impl DeadlineStream<'_> {
     fn remaining(&self) -> std::io::Result<Duration> {
+        if self.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                "cancelled",
+            ));
+        }
         let now = Instant::now();
         if now >= self.deadline {
             return Err(std::io::Error::new(
@@ -289,6 +305,27 @@ impl DeadlineStream<'_> {
 
 impl std::io::Read for DeadlineStream<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.cancel.is_some() {
+            loop {
+                let rem = self.remaining()?;
+                let wait_ms = rem
+                    .min(Duration::from_millis(50))
+                    .as_millis()
+                    .clamp(1, i32::MAX as u128) as libc::c_int;
+                let mut fds = [libc::pollfd {
+                    fd: self.stream.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                }];
+                let rc = poll_fds(&mut fds, wait_ms)?;
+                if rc == 0 {
+                    continue;
+                }
+                let rem = self.remaining()?;
+                let _ = self.stream.set_read_timeout(Some(rem));
+                return self.stream.read(buf);
+            }
+        }
         let rem = self.remaining()?;
         let _ = self.stream.set_read_timeout(Some(rem));
         self.stream.read(buf)
@@ -314,9 +351,18 @@ impl std::io::Write for DeadlineStream<'_> {
 /// cleanly. If the optional `Request::DaemonId` exchange fails or times out, returns `(None, Hello)`
 /// so callers never splice a mid-frame or desynchronized stream.
 fn hello_stream_reusable(
+    stream: UnixStream,
+    timeout: Duration,
+    identify: bool,
+) -> Result<(Option<UnixStream>, Hello), PingError> {
+    hello_stream_reusable_inner(stream, timeout, identify, None)
+}
+
+fn hello_stream_reusable_inner(
     mut stream: UnixStream,
     timeout: Duration,
     identify: bool,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(Option<UnixStream>, Hello), PingError> {
     let deadline = Instant::now()
         .checked_add(timeout)
@@ -324,6 +370,7 @@ fn hello_stream_reusable(
     let mut io = DeadlineStream {
         stream: &mut stream,
         deadline,
+        cancel,
     };
     codec::write_message(
         &mut io,
@@ -466,6 +513,17 @@ impl KickMode {
 struct WakeState {
     pending: Option<KickMode>,
     in_flight_cancel: Option<Arc<AtomicBool>>,
+    in_flight_stream: Option<UnixStream>,
+}
+
+struct StreamCancelGuard<'a> {
+    inner: &'a Inner,
+}
+
+impl Drop for StreamCancelGuard<'_> {
+    fn drop(&mut self) {
+        self.inner.wake.lock().in_flight_stream = None;
+    }
 }
 
 struct ConnectCancelGuard<'a> {
@@ -508,6 +566,7 @@ struct Inner {
     stop: AtomicBool,
     listener: Listener,
     write_state: bool,
+    remote_dir: Option<PathBuf>,
 }
 
 /// Where one connection attempt goes, read at once ([`Inner::destination`]).
@@ -549,8 +608,35 @@ impl Supervisor {
         write_state: bool,
         listener: impl Fn(&Status) + Send + Sync + 'static,
     ) -> Supervisor {
+        Self::start_inner(remote, ssh, wireguard, write_state, None, listener)
+    }
+
+    #[cfg(test)]
+    fn start_in_dir(
+        remote: RemoteConfig,
+        ssh: Option<Ssh>,
+        remote_dir: PathBuf,
+        listener: impl Fn(&Status) + Send + Sync + 'static,
+    ) -> Supervisor {
+        Self::start_inner(remote, ssh, None, false, Some(remote_dir), listener)
+    }
+
+    fn start_inner(
+        remote: RemoteConfig,
+        ssh: Option<Ssh>,
+        wireguard: Option<thurm_config::WireGuardConfig>,
+        write_state: bool,
+        remote_dir: Option<PathBuf>,
+        listener: impl Fn(&Status) + Send + Sync + 'static,
+    ) -> Supervisor {
+        let mut initial = Status::new(&remote);
+        if let Some(ref dir) = remote_dir
+            && remote.mode != thurm_config::RemoteMode::Direct
+        {
+            initial.socket = dir.join(format!("{}.sock", remote.name)).display().to_string();
+        }
         let inner = Arc::new(Inner {
-            status: Mutex::new(Status::new(&remote)),
+            status: Mutex::new(initial),
             remote: Mutex::new(remote),
             ssh: Mutex::new(ssh),
             wireguard: Mutex::new(wireguard),
@@ -563,6 +649,7 @@ impl Supervisor {
             stop: AtomicBool::new(false),
             listener: Box::new(listener),
             write_state,
+            remote_dir,
         });
         let run = inner.clone();
         let name = run.remote.lock().name.clone();
@@ -595,24 +682,37 @@ impl Supervisor {
         });
     }
 
-    /// Retry now, check any connected tunnel, and cancel any in-flight connect attempt so a fresh
-    /// connection starts immediately (after sleep wake, network recovery, or explicit retry).
+    /// Retry now and probe any connected tunnel (after sleep wake, network recovery, or explicit
+    /// retry). For SSH supervisors, also cancels any in-flight connect attempt (including
+    /// WireGuard pool waits and Hello handshakes). For tailnet relays, wakes backoff sleeps and
+    /// probes connected relays without cancelling an in-flight tailnet dial.
     pub fn reset(&self) {
         self.signal(KickMode::Reset);
     }
 
     fn signal(&self, mode: KickMode) {
-        let mut w = self.inner.wake.lock();
-        w.pending = Some(match w.pending {
-            Some(prev) => prev.merge(mode),
-            None => mode,
-        });
-        if mode == KickMode::Reset
-            && let Some(ref cancel) = w.in_flight_cancel
-        {
-            cancel.store(true, Ordering::Release);
+        let wake_wg = {
+            let mut w = self.inner.wake.lock();
+            w.pending = Some(match w.pending {
+                Some(prev) => prev.merge(mode),
+                None => mode,
+            });
+            let mut wake_wg = false;
+            if mode == KickMode::Reset {
+                if let Some(ref cancel) = w.in_flight_cancel {
+                    cancel.store(true, Ordering::Release);
+                    wake_wg = true;
+                }
+                if let Some(ref stream) = w.in_flight_stream {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                }
+            }
+            self.inner.cond.notify_all();
+            wake_wg
+        };
+        if wake_wg {
+            crate::wireguard::WgPool::shared().notify_waiters();
         }
-        self.inner.cond.notify_all();
     }
 
     /// The destination settings now in force; a status of a connection made with them, or later
@@ -727,17 +827,34 @@ impl Supervisor {
 
 impl Drop for Supervisor {
     fn drop(&mut self) {
-        let w = self.inner.wake.lock();
-        self.inner.stop.store(true, Ordering::Release);
-        if let Some(ref cancel) = w.in_flight_cancel {
-            cancel.store(true, Ordering::Release);
+        let wake_wg = {
+            let w = self.inner.wake.lock();
+            self.inner.stop.store(true, Ordering::Release);
+            let mut wake_wg = false;
+            if let Some(ref cancel) = w.in_flight_cancel {
+                cancel.store(true, Ordering::Release);
+                wake_wg = true;
+            }
+            if let Some(ref stream) = w.in_flight_stream {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
+            self.inner.cond.notify_all();
+            wake_wg
+        };
+        if wake_wg {
+            crate::wireguard::WgPool::shared().notify_waiters();
         }
-        self.inner.cond.notify_all();
-        drop(w);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
     }
+}
+
+struct HoldEnd {
+    reason: String,
+    /// True when the tunnel was dropped by a failed requested probe (wake/network reset or
+    /// client disconnect check), so `run` bypasses accumulated backoff.
+    probe_failed: bool,
 }
 
 #[derive(Debug)]
@@ -1297,7 +1414,18 @@ impl Inner {
     }
 
     fn local_socket(&self) -> PathBuf {
-        thurm_config::remote_socket_path(&self.remote.lock().name)
+        let name = self.remote.lock().name.clone();
+        match &self.remote_dir {
+            Some(dir) => dir.join(format!("{name}.sock")),
+            None => thurm_config::remote_socket_path(&name),
+        }
+    }
+
+    fn prepare_remote_dir(&self) -> std::io::Result<PathBuf> {
+        match &self.remote_dir {
+            Some(dir) => crate::ssh::prepare_dir_in(dir),
+            None => crate::ssh::prepare_dir(),
+        }
     }
 
     fn run(self: Arc<Self>) {
@@ -1343,8 +1471,8 @@ impl Inner {
                     if self.stopped() {
                         break;
                     }
-                    let reason = match ended {
-                        Ok(reason) => reason,
+                    let end = match ended {
+                        Ok(end) => end,
                         // The host refused, or its daemon went down: as on the first connection.
                         Err(f) => {
                             self.set(|s| {
@@ -1366,14 +1494,17 @@ impl Inner {
                     };
                     self.set(|s| {
                         s.phase = Phase::Reconnecting;
-                        s.message = Some(reason);
+                        s.message = Some(end.reason);
                         s.tunnel_pid = None;
                         s.via = None;
                     });
-                    // A settings edit requests a new destination now, and a tunnel that was
-                    // healthy for >= HEALTHY_AFTER (e.g. before sleep) should reconnect right
-                    // away without sleeping through backoff(0).
-                    if self.reconfigured.swap(false, Ordering::SeqCst) || healthy {
+                    // A settings edit, a healthy tunnel dropping (e.g. after sleep), or a
+                    // requested wake/restart probe finding a dead tunnel reconnects immediately
+                    // without waiting out accumulated backoff.
+                    if self.reconfigured.swap(false, Ordering::SeqCst)
+                        || healthy
+                        || end.probe_failed
+                    {
                         attempt = 0;
                         continue;
                     }
@@ -1478,7 +1609,8 @@ impl Inner {
     fn connect_tailnet(&self, tailnet: &str) -> Result<Relay, Failure> {
         let name = self.remote.lock().name.clone();
         let target = thurm_config::parse_remote_tailnet(tailnet).map_err(Failure::Attention)?;
-        crate::ssh::prepare_dir().map_err(|e| Failure::Attention(e.to_string()))?;
+        self.prepare_remote_dir()
+            .map_err(|e| Failure::Attention(e.to_string()))?;
         let dial_socket = thurm_config::tailnet_dial_socket_path();
         let opened = match tn::open(&target, &dial_socket, thurm_tailnet_client::CONNECT_TIMEOUT) {
             Ok(o) => o,
@@ -1716,11 +1848,32 @@ impl Inner {
             s.remote_build = Some(build);
             s.remote_protocol = Some(version);
             s.upgrade_available = upgrade_available;
-            if daemon_id.is_some() {
-                s.daemon_id = daemon_id;
-            }
+            s.daemon_id = daemon_id;
         });
         Ok(tunnel)
+    }
+
+    fn identify_opt_cancellable(
+        &self,
+        socket: &Path,
+        timeout: Duration,
+        need_daemon_id: bool,
+        cancel: &AtomicBool,
+    ) -> Result<Hello, PingError> {
+        if self.stopped() || cancel.load(Ordering::Acquire) {
+            return Err(PingError::Unreachable("cancelled".into()));
+        }
+        let stream =
+            UnixStream::connect(socket).map_err(|e| PingError::Unreachable(e.to_string()))?;
+        let _guard = {
+            let mut w = self.wake.lock();
+            if self.stopped() || cancel.load(Ordering::Acquire) {
+                return Err(PingError::Unreachable("cancelled".into()));
+            }
+            w.in_flight_stream = stream.try_clone().ok();
+            StreamCancelGuard { inner: self }
+        };
+        hello_stream_cancellable(stream, timeout, need_daemon_id, cancel)
     }
 
     fn connect_ssh(&self, dest: &Destination, cancel: &AtomicBool) -> Result<Tunnel, Failure> {
@@ -1730,7 +1883,8 @@ impl Inner {
             )));
         };
         let configured_socket = dest.socket.clone();
-        crate::ssh::prepare_dir().map_err(|e| Failure::Attention(e.to_string()))?;
+        self.prepare_remote_dir()
+            .map_err(|e| Failure::Attention(e.to_string()))?;
 
         let map_ssh_err = |e: SshError| -> Failure {
             if cancel.load(Ordering::Acquire) && !self.stopped() {
@@ -1754,14 +1908,23 @@ impl Inner {
             let resolved = crate::wireguard::resolve_wg_config(wg_name, wg_cfg)
                 .map_err(Failure::Attention)?;
             let pool_key = format!("profile:{wg_name}");
-            let tunnel = crate::wireguard::WgPool::shared()
-                .get_or_connect(&pool_key, resolved)
+            let tunnel = match crate::wireguard::WgPool::shared()
+                .get_or_connect_cancellable(&pool_key, resolved, cancel)
                 .map_err(|e| match e {
                     thurm_wg::WgError::Config(_) | thurm_wg::WgError::AddressNotAllowed(_) => {
                         Failure::Attention(e.to_string())
                     }
                     other => Failure::Transient(other.to_string()),
-                })?;
+                })? {
+                crate::wireguard::WgAcquire::Connected(tunnel) => tunnel,
+                crate::wireguard::WgAcquire::Cancelled => {
+                    return Err(if self.stopped() {
+                        Failure::Transient("stopped".into())
+                    } else {
+                        Failure::Cancelled
+                    });
+                }
+            };
             let (bridged, bridge) = crate::wireguard::ssh_over_wireguard_from_effective(
                 &ssh,
                 &effective,
@@ -1788,8 +1951,8 @@ impl Inner {
         let local = self.local_socket();
 
         // Fast path: if we already connected to this exact destination before, try forwarding
-        // directly to the cached remote socket in a single SSH handshake. If the remote daemon
-        // actually stopped while offline, fall through to `probe_and_start` immediately.
+        // directly to the cached remote socket in a single SSH handshake. Always refresh DaemonId
+        // on Hello so a replacement host behind the same SSH alias is never misattributed.
         let cached_socket = self
             .cached_remote_socket
             .lock()
@@ -1797,7 +1960,6 @@ impl Inner {
             .filter(|(s, _)| *s == dest.settings)
             .map(|(_, sock)| sock.clone());
         if let Some(remote_socket) = cached_socket {
-            let need_daemon_id = self.status.lock().daemon_id.is_none();
             let mut tunnel = self.spawn_ssh_tunnel(
                 &ssh,
                 &local,
@@ -1806,7 +1968,7 @@ impl Inner {
                 wg_tunnel.clone(),
                 wg_pool_key.clone(),
             )?;
-            match self.await_tunnel(&mut tunnel, &local, need_daemon_id, cancel, true) {
+            match self.await_tunnel(&mut tunnel, &local, true, cancel, true) {
                 Ok(AwaitOutcome::Ready(version, build, capabilities, daemon_id)) => {
                     return self.finish_ssh_tunnel(
                         tunnel,
@@ -1947,8 +2109,14 @@ impl Inner {
                 } else {
                     Duration::from_secs(5)
                 };
-                match identify_opt(local, probe_timeout, need_daemon_id) {
+                match self.identify_opt_cancellable(local, probe_timeout, need_daemon_id, cancel) {
                     Ok(h) => {
+                        if self.stopped() {
+                            return Err(Failure::Transient("stopped".into()));
+                        }
+                        if cancel.load(Ordering::Acquire) {
+                            return Err(Failure::Cancelled);
+                        }
                         return Ok(AwaitOutcome::Ready(
                             h.version,
                             h.build,
@@ -1957,6 +2125,12 @@ impl Inner {
                         ));
                     }
                     Err(PingError::Protocol(v)) => {
+                        if self.stopped() {
+                            return Err(Failure::Transient("stopped".into()));
+                        }
+                        if cancel.load(Ordering::Acquire) {
+                            return Err(Failure::Cancelled);
+                        }
                         return Ok(AwaitOutcome::Ready(v, String::new(), Vec::new(), None));
                     }
                     Err(PingError::Unreachable(_)) if cancel.load(Ordering::Acquire) => {
@@ -2041,20 +2215,29 @@ impl Inner {
     /// Watches a connected tailnet relay until a restart or a failed connection finds the
     /// host gone, or stop. Returns why it ended, or a failure classified like a first
     /// connection's (the host refused this Mac, its daemon went down).
-    fn hold_relay(&self, relay: Relay) -> Result<String, Failure> {
+    fn hold_relay(&self, relay: Relay) -> Result<HoldEnd, Failure> {
         let local = self.local_socket();
         loop {
             let restart = self
                 .wait(Some(Duration::from_millis(500)))
                 .is_some_and(KickMode::should_probe);
             if self.stopped() {
-                return Ok("stopped".into());
+                return Ok(HoldEnd {
+                    reason: "stopped".into(),
+                    probe_failed: false,
+                });
             }
             if !self.remote.lock().enabled {
-                return Ok("disabled".into());
+                return Ok(HoldEnd {
+                    reason: "disabled".into(),
+                    probe_failed: false,
+                });
             }
             if self.reconfigured.load(Ordering::SeqCst) {
-                return Ok("the host's settings changed".into());
+                return Ok(HoldEnd {
+                    reason: "the host's settings changed".into(),
+                    probe_failed: false,
+                });
             }
             if let Some(via) = relay.shared.route.lock().take()
                 && self.status.lock().via != Some(via)
@@ -2072,15 +2255,24 @@ impl Inner {
             match ping(&local, PROBE_TIMEOUT) {
                 Ok((_, build)) => self.note_build(build),
                 Err(PingError::Protocol(_)) => {
-                    return Ok("the daemon there now speaks another protocol".into());
+                    return Ok(HoldEnd {
+                        reason: "the daemon there now speaks another protocol".into(),
+                        probe_failed: restart,
+                    });
                 }
                 Err(e) => {
                     // The fresh connection's own failure says best what happened.
                     let latest = relay.shared.failure.lock().take().or(failed);
                     return match latest {
                         Some(RelayFailure::Open(e)) => Err(self.tailnet_failure(e)),
-                        Some(RelayFailure::Local(m)) => Ok(m),
-                        None => Ok(format!("the connection stopped answering ({e:?})")),
+                        Some(RelayFailure::Local(m)) => Ok(HoldEnd {
+                            reason: m,
+                            probe_failed: restart,
+                        }),
+                        None => Ok(HoldEnd {
+                            reason: format!("the connection stopped answering ({e:?})"),
+                            probe_failed: restart,
+                        }),
                     };
                 }
             }
@@ -2098,38 +2290,57 @@ impl Inner {
     }
 
     /// Watches a connected tunnel until ssh exits, a restart finds it dead, or stop.
-    /// Returns why it ended.
-    fn hold(&self, mut tunnel: Tunnel) -> String {
+    /// Returns why it ended and whether a requested probe triggered the drop.
+    fn hold(&self, mut tunnel: Tunnel) -> HoldEnd {
         let local = self.local_socket();
         loop {
             if tunnel.wg_tunnel.as_ref().is_some_and(|t| !t.is_alive()) {
-                return "WireGuard tunnel closed".into();
+                return HoldEnd {
+                    reason: "WireGuard tunnel closed".into(),
+                    probe_failed: false,
+                };
             }
             if let Some(status) = tunnel.try_wait() {
                 let err = tunnel.stderr();
-                return if err.is_empty() {
+                let reason = if err.is_empty() {
                     format!("ssh exited ({status})")
                 } else {
                     last_line(&err)
+                };
+                return HoldEnd {
+                    reason,
+                    probe_failed: false,
                 };
             }
             let restart = self
                 .wait(Some(Duration::from_millis(500)))
                 .is_some_and(KickMode::should_probe);
             if self.stopped() {
-                return "stopped".into();
+                return HoldEnd {
+                    reason: "stopped".into(),
+                    probe_failed: false,
+                };
             }
             if !self.remote.lock().enabled {
-                return "disabled".into();
+                return HoldEnd {
+                    reason: "disabled".into(),
+                    probe_failed: false,
+                };
             }
             if self.reconfigured.load(Ordering::SeqCst) {
-                return "the host's settings changed".into();
+                return HoldEnd {
+                    reason: "the host's settings changed".into(),
+                    probe_failed: false,
+                };
             }
             if restart {
                 match ping(&local, SSH_PROBE_TIMEOUT) {
                     Ok((_, build)) => self.note_build(build),
                     Err(PingError::Protocol(_)) => {
-                        return "the daemon there now speaks another protocol".into();
+                        return HoldEnd {
+                            reason: "the daemon there now speaks another protocol".into(),
+                            probe_failed: true,
+                        };
                     }
                     Err(_) => {
                         if let (Some(key), Some(wg)) =
@@ -2137,7 +2348,10 @@ impl Inner {
                         {
                             crate::wireguard::WgPool::shared().invalidate_if_same(key, wg);
                         }
-                        return "the connection stopped answering".into();
+                        return HoldEnd {
+                            reason: "the connection stopped answering".into(),
+                            probe_failed: true,
+                        };
                     }
                 }
             }
@@ -2825,6 +3039,7 @@ mod tests {
             stop: AtomicBool::new(false),
             write_state: false,
             listener: Box::new(|_| {}),
+            remote_dir: None,
         };
 
         // 1. Socket creation wakes kqueue/poll and completes without waiting for a 50ms sleep.
@@ -2985,9 +3200,7 @@ mod tests {
     fn dead_ssh_tunnel_wake_probe_fails_fast() {
         let dir = scratch("wakeprobe");
         let name = format!("wp{}", std::process::id());
-        let local_sock = thurm_config::remote_socket_path(&name);
-        let _ = std::fs::remove_file(&local_sock);
-        let _ = std::fs::create_dir_all(local_sock.parent().unwrap());
+        let local_sock = dir.join(format!("{name}.sock"));
 
         // Start a local UnixListener that answers the initial await_tunnel Hello+DaemonId,
         // then blackholes subsequent connections (simulating a NAT-dropped TCP socket after sleep).
@@ -3055,7 +3268,7 @@ mod tests {
                 "#!/bin/sh\n",
                 "for a in \"$@\"; do\n",
                 "  if [ \"$a\" = \"-G\" ]; then echo 'hostname 127.0.0.1'; exit 0; fi\n",
-                "  if [ \"$a\" = \"-N\" ]; then sleep 60; exit 0; fi\n",
+                "  if [ \"$a\" = \"-N\" ]; then exec sleep 60; fi\n",
                 "done\n",
                 "echo 'os=Linux'\n",
                 "echo 'arch=x86_64'\n",
@@ -3074,7 +3287,7 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        let sup = Supervisor::start(remote, Some(ssh), false, move |s| {
+        let sup = Supervisor::start_in_dir(remote, Some(ssh), dir.clone(), move |s| {
             let _ = tx.send(s.clone());
         });
 
@@ -3092,7 +3305,6 @@ mod tests {
         stop_srv.store(true, Ordering::Release);
         drop(sup);
         let _ = srv.join();
-        let _ = std::fs::remove_file(&local_sock);
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(
@@ -3121,7 +3333,7 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        let sup = Supervisor::start(remote, Some(ssh), false, move |s| {
+        let sup = Supervisor::start_in_dir(remote, Some(ssh), dir.clone(), move |s| {
             let _ = tx.send(s.clone());
         });
 
@@ -3187,7 +3399,7 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        let sup = Supervisor::start(remote, Some(ssh), false, |_| {});
+        let sup = Supervisor::start_in_dir(remote, Some(ssh), dir.clone(), |_| {});
         let wait_dl = Instant::now() + Duration::from_secs(5);
         while !started_marker.exists() {
             assert!(Instant::now() < wait_dl, "probe never started");
@@ -3207,9 +3419,7 @@ mod tests {
     fn fast_path_reconnect_skips_probe_and_falls_back_when_daemon_down() {
         let dir = scratch("fastpath");
         let name = format!("fp{}", std::process::id());
-        let local_sock = thurm_config::remote_socket_path(&name);
-        let _ = std::fs::remove_file(&local_sock);
-        let _ = std::fs::create_dir_all(local_sock.parent().unwrap());
+        let local_sock = dir.join(format!("{name}.sock"));
 
         let probe_log = dir.join("probes");
         let tunnel_log = dir.join("tunnels");
@@ -3217,12 +3427,14 @@ mod tests {
         let tunnel_ready_bg = tunnel_ready.clone();
         let daemon_down = Arc::new(AtomicBool::new(false));
         let daemon_down_bg = daemon_down.clone();
+        let daemon_id_val = Arc::new(Mutex::new("daemon-1".to_owned()));
+        let daemon_id_bg = daemon_id_val.clone();
         let stop_srv = Arc::new(AtomicBool::new(false));
         let stop_bg = stop_srv.clone();
         let sock_bg = local_sock.clone();
 
         // Fake tunnel listener that accepts on `local_sock` once `fake-ssh -N` signals ready:
-        // - When `daemon_down == false`, answers Hello normally.
+        // - When `daemon_down == false`, answers Hello and DaemonId normally.
         // - When `daemon_down == true`, closes immediately (simulating OpenSSH channel open failure
         //   when remote thurmd is not running).
         let srv = std::thread::spawn(move || {
@@ -3245,23 +3457,33 @@ mod tests {
                                     drop(conn);
                                     continue;
                                 }
-                                if let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut conn)
+                                while let Ok(Some(env)) =
+                                    codec::read_message::<_, Envelope>(&mut conn)
                                 {
-                                    let _ = codec::write_message(
+                                    let result = match env.request {
+                                        Request::Hello { .. } => Ok(Response::Hello {
+                                            version: PROTOCOL_VERSION,
+                                            daemon_pid: 1,
+                                            restored: false,
+                                            build: thurm_proto::BUILD.into(),
+                                            capabilities: vec![
+                                                thurm_proto::CAP_ACTIVE_SIZE.into(),
+                                                thurm_proto::CAP_DAEMON_ID.into(),
+                                            ],
+                                        }),
+                                        Request::DaemonId => {
+                                            Ok(Response::Text(daemon_id_bg.lock().clone()))
+                                        }
+                                        _ => Ok(Response::Ok),
+                                    };
+                                    if codec::write_message(
                                         &mut conn,
-                                        &ServerMessage::Response {
-                                            id: env.id,
-                                            result: Ok(Response::Hello {
-                                                version: PROTOCOL_VERSION,
-                                                daemon_pid: 1,
-                                                restored: false,
-                                                build: thurm_proto::BUILD.into(),
-                                                capabilities: vec![
-                                                    thurm_proto::CAP_ACTIVE_SIZE.into(),
-                                                ],
-                                            }),
-                                        },
-                                    );
+                                        &ServerMessage::Response { id: env.id, result },
+                                    )
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
                                 }
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -3279,6 +3501,7 @@ mod tests {
         let daemon_down_file = dir.join("daemon-down");
         let info_json = serde_json::to_string(&crate::ThurmInfo {
             socket: "/remote/thurmd.sock".into(),
+            daemon_id: Some("daemon-1".into()),
             ..crate::ThurmInfo::current()
         })
         .unwrap();
@@ -3293,8 +3516,7 @@ mod tests {
                 "      echo 'channel 1: open failed: connect failed: Connection refused' >&2\n",
                 "    fi\n",
                 "    touch '{tunnel_ready}'\n",
-                "    sleep 60\n",
-                "    exit 0\n",
+                "    exec sleep 60\n",
                 "  fi\n",
                 "done\n",
                 "echo 1 >> '{probe_log}'\n",
@@ -3320,13 +3542,14 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        let sup = Supervisor::start(remote, Some(ssh), false, move |s| {
+        let sup = Supervisor::start_in_dir(remote, Some(ssh), dir.clone(), move |s| {
             let _ = tx.send(s.clone());
         });
 
-        // 1. Initial connect: runs probe_and_start once + tunnel once.
+        // 1. Initial connect: runs probe_and_start once + tunnel once, sees daemon-1.
         let s1 = wait_phase(&rx, Phase::Connected, Duration::from_secs(5))
             .expect("initial connect failed");
+        assert_eq!(s1.daemon_id.as_deref(), Some("daemon-1"));
         let count_lines = |p: &Path| {
             std::fs::read_to_string(p)
                 .map(|s| s.lines().count())
@@ -3335,12 +3558,19 @@ mod tests {
         assert_eq!(count_lines(&probe_log), 1);
         assert_eq!(count_lines(&tunnel_log), 1);
 
-        // 2. Tunnel dies while remote daemon is still running: fast-path skips probe_and_start!
+        // 2. Tunnel dies while remote daemon is still running (with a refreshed daemon_id):
+        //    fast-path skips probe_and_start AND refreshes daemon_id to daemon-2!
+        *daemon_id_val.lock() = "daemon-2".into();
         let pid1 = s1.tunnel_pid.expect("tunnel pid 1");
         unsafe { libc::kill(pid1 as libc::pid_t, libc::SIGKILL) };
         let s2 = wait_phase(&rx, Phase::Connected, Duration::from_secs(5))
             .expect("fast-path reconnect failed");
         assert_ne!(s2.tunnel_pid, Some(pid1));
+        assert_eq!(
+            s2.daemon_id.as_deref(),
+            Some("daemon-2"),
+            "fast-path reconnect must refresh daemon_id rather than keeping stale status"
+        );
         assert_eq!(
             count_lines(&probe_log),
             1,
@@ -3351,7 +3581,6 @@ mod tests {
         // 3. Tunnel dies AND remote daemon is down: fast-path detects failure and falls back to probe_and_start!
         daemon_down.store(true, Ordering::Release);
         std::fs::write(&daemon_down_file, b"1").unwrap();
-        // Flip daemon_down back to false as soon as probe_and_start removes down_file.
         let down_file_watch = daemon_down_file.clone();
         let daemon_down_watch = daemon_down.clone();
         let stop_watch = stop_srv.clone();
@@ -3379,7 +3608,6 @@ mod tests {
         drop(sup);
         let _ = watcher.join();
         let _ = srv.join();
-        let _ = std::fs::remove_file(&local_sock);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3387,9 +3615,7 @@ mod tests {
     fn reset_cancels_inflight_connect_and_probe_kick_does_not() {
         let dir = scratch("resetcancel");
         let name = format!("rc{}", std::process::id());
-        let local_sock = thurm_config::remote_socket_path(&name);
-        let _ = std::fs::remove_file(&local_sock);
-        let _ = std::fs::create_dir_all(local_sock.parent().unwrap());
+        let local_sock = dir.join(format!("{name}.sock"));
 
         let started_marker = dir.join("attempt-started");
         let net_up_marker = dir.join("net-up");
@@ -3446,14 +3672,12 @@ mod tests {
             ..crate::ThurmInfo::current()
         })
         .unwrap();
-        // While `net-up` does not exist, probe hangs for 25s (simulating pre-Wi-Fi SYN/DNS stall).
-        // Once `net-up` exists, probe succeeds immediately.
         let script = format!(
             concat!(
                 "#!/bin/sh\n",
                 "for a in \"$@\"; do\n",
                 "  if [ \"$a\" = \"-G\" ]; then echo 'hostname 127.0.0.1'; exit 0; fi\n",
-                "  if [ \"$a\" = \"-N\" ]; then sleep 60; exit 0; fi\n",
+                "  if [ \"$a\" = \"-N\" ]; then exec sleep 60; fi\n",
                 "done\n",
                 "echo 1 >> '{attempt_log}'\n",
                 "touch '{started}'\n",
@@ -3481,18 +3705,16 @@ mod tests {
             enabled: true,
             ..Default::default()
         };
-        let sup = Supervisor::start(remote, Some(ssh), false, move |s| {
+        let sup = Supervisor::start_in_dir(remote, Some(ssh), dir.clone(), move |s| {
             let _ = tx.send(s.clone());
         });
 
-        // Wait for the pre-network-up probe attempt to hang.
         let dl = Instant::now() + Duration::from_secs(5);
         while !started_marker.exists() {
             assert!(Instant::now() < dl, "first attempt never started");
             std::thread::sleep(Duration::from_millis(10));
         }
 
-        // `kick(true)` (Probe mode, e.g. from connectionLost) must NOT cancel the in-flight probe.
         sup.kick(true);
         std::thread::sleep(Duration::from_millis(120));
         let count_after_probe_kick = std::fs::read_to_string(&attempt_log)
@@ -3503,8 +3725,6 @@ mod tests {
             "kick(true) must not cancel an already-in-flight connect attempt"
         );
 
-        // Now network comes up and `reset()` fires: must cancel the hung 25s probe immediately
-        // and connect in < 3s with zero backoff.
         std::fs::write(&net_up_marker, b"1").unwrap();
         let reset_start = Instant::now();
         sup.reset();
@@ -3514,7 +3734,6 @@ mod tests {
         stop_srv.store(true, Ordering::Release);
         drop(sup);
         let _ = srv.join();
-        let _ = std::fs::remove_file(&local_sock);
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(
@@ -3524,6 +3743,289 @@ mod tests {
         assert!(
             elapsed < Duration::from_secs(3),
             "reset reconnect took too long: {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn reset_of_short_lived_tunnel_after_failures_bypasses_backoff() {
+        let dir = scratch("shortlive");
+        let name = format!("sl{}", std::process::id());
+        let local_sock = dir.join(format!("{name}.sock"));
+
+        let allow_connect = dir.join("allow-connect");
+        let blackhole = Arc::new(AtomicBool::new(false));
+        let bh_bg = blackhole.clone();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop_srv.clone();
+        let sock_bg = local_sock.clone();
+        let srv = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while !stop_bg.load(Ordering::Acquire) {
+                if !sock_bg.exists() {
+                    let Ok(ln) = UnixListener::bind(&sock_bg) else {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    };
+                    let _ = ln.set_nonblocking(true);
+                    while !stop_bg.load(Ordering::Acquire) && sock_bg.exists() {
+                        match ln.accept() {
+                            Ok((mut conn, _)) => {
+                                let _ = conn.set_nonblocking(false);
+                                if bh_bg.load(Ordering::Acquire) {
+                                    held.push(conn);
+                                    continue;
+                                }
+                                while let Ok(Some(env)) =
+                                    codec::read_message::<_, Envelope>(&mut conn)
+                                {
+                                    let result = match env.request {
+                                        Request::Hello { .. } => Ok(Response::Hello {
+                                            version: PROTOCOL_VERSION,
+                                            daemon_pid: 1,
+                                            restored: false,
+                                            build: thurm_proto::BUILD.into(),
+                                            capabilities: vec![
+                                                thurm_proto::CAP_ACTIVE_SIZE.into(),
+                                            ],
+                                        }),
+                                        _ => Ok(Response::Ok),
+                                    };
+                                    if codec::write_message(
+                                        &mut conn,
+                                        &ServerMessage::Response { id: env.id, result },
+                                    )
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            drop(held);
+        });
+
+        let info_json = serde_json::to_string(&crate::ThurmInfo {
+            socket: "/remote/thurmd.sock".into(),
+            ..crate::ThurmInfo::current()
+        })
+        .unwrap();
+        let script = format!(
+            concat!(
+                "#!/bin/sh\n",
+                "for a in \"$@\"; do\n",
+                "  if [ \"$a\" = \"-G\" ]; then echo 'hostname 127.0.0.1'; exit 0; fi\n",
+                "  if [ \"$a\" = \"-N\" ]; then exec sleep 60; fi\n",
+                "done\n",
+                "if [ ! -f '{allow}' ]; then\n",
+                "  echo 'ssh: connect to host fake port 22: Connection refused' >&2\n",
+                "  exit 255\n",
+                "fi\n",
+                "echo 'os=Linux'\n",
+                "echo 'arch=x86_64'\n",
+                "echo 'home=/home/me'\n",
+                "echo 'thurm=/usr/bin/thurm'\n",
+                "printf 'info=%s\\n' '{info_json}'\n",
+                "echo 'daemon_start_rc=0'\n",
+            ),
+            allow = allow_connect.display(),
+            info_json = info_json,
+        );
+        let ssh = fake_ssh(&dir, &script);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let remote = RemoteConfig {
+            name: name.clone(),
+            host: "me@fake".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let sup = Supervisor::start_in_dir(remote, Some(ssh), dir.clone(), move |s| {
+            let _ = tx.send(s.clone());
+        });
+
+        // Accumulate backoff >= 4s (attempts 0, 1, 2 -> 1s, 2s, 4s).
+        let dl = Instant::now() + Duration::from_secs(6);
+        let mut saw_backoff = false;
+        while Instant::now() < dl {
+            if let Ok(s) = rx.recv_timeout(Duration::from_millis(200))
+                && let Some(retry_at) = s.retry_at
+                && retry_at.saturating_sub(now_secs()) >= 3
+            {
+                saw_backoff = true;
+                break;
+            }
+        }
+        assert!(saw_backoff, "expected accumulated backoff >= 4s");
+
+        // Let the next scheduled attempt connect naturally (keeping attempt >= 3, < HEALTHY_AFTER).
+        std::fs::write(&allow_connect, b"1").unwrap();
+        let s1 = wait_phase(&rx, Phase::Connected, Duration::from_secs(8))
+            .expect("expected connection after prior failures");
+        let pid1 = s1.tunnel_pid.expect("pid 1");
+
+        // Immediately blackhole the short-lived tunnel and trigger wake reset.
+        // Once the probe fails (~3s), flip blackhole back off and assert it reconnects
+        // immediately without sleeping out the 8s+ accumulated backoff.
+        blackhole.store(true, Ordering::Release);
+        let reset_at = Instant::now();
+        sup.reset();
+        let _reconn = wait_phase(&rx, Phase::Reconnecting, Duration::from_secs(5))
+            .expect("probe should drop dead short-lived tunnel");
+        blackhole.store(false, Ordering::Release);
+        let s2 = wait_phase(&rx, Phase::Connected, Duration::from_secs(3));
+        let total = reset_at.elapsed();
+
+        stop_srv.store(true, Ordering::Release);
+        drop(sup);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let s2 = s2.expect("failed wake probe on short-lived tunnel must bypass backoff");
+        assert_ne!(s2.tunnel_pid, Some(pid1));
+        assert!(
+            total < Duration::from_secs(6),
+            "short-lived tunnel wake probe waited out accumulated backoff: {total:?}"
+        );
+    }
+
+    #[test]
+    fn reset_cancels_blackholed_hello_promptly() {
+        let dir = scratch("bhhello");
+        let name = format!("bh{}", std::process::id());
+        let local_sock = dir.join(format!("{name}.sock"));
+
+        let blackhole = Arc::new(AtomicBool::new(true));
+        let bh_bg = blackhole.clone();
+        let hello_accepted = Arc::new(AtomicBool::new(false));
+        let acc_bg = hello_accepted.clone();
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop_srv.clone();
+        let sock_bg = local_sock.clone();
+        let srv = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while !stop_bg.load(Ordering::Acquire) {
+                if !sock_bg.exists() {
+                    let Ok(ln) = UnixListener::bind(&sock_bg) else {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    };
+                    let _ = ln.set_nonblocking(true);
+                    while !stop_bg.load(Ordering::Acquire) && sock_bg.exists() {
+                        match ln.accept() {
+                            Ok((mut conn, _)) => {
+                                let _ = conn.set_nonblocking(false);
+                                if bh_bg.load(Ordering::Acquire) {
+                                    // Read client Hello and stall forever without replying.
+                                    let _ = codec::read_message::<_, Envelope>(&mut conn);
+                                    acc_bg.store(true, Ordering::Release);
+                                    held.push(conn);
+                                    continue;
+                                }
+                                while let Ok(Some(env)) =
+                                    codec::read_message::<_, Envelope>(&mut conn)
+                                {
+                                    let result = match env.request {
+                                        Request::Hello { .. } => Ok(Response::Hello {
+                                            version: PROTOCOL_VERSION,
+                                            daemon_pid: 1,
+                                            restored: false,
+                                            build: thurm_proto::BUILD.into(),
+                                            capabilities: vec![
+                                                thurm_proto::CAP_ACTIVE_SIZE.into(),
+                                            ],
+                                        }),
+                                        _ => Ok(Response::Ok),
+                                    };
+                                    if codec::write_message(
+                                        &mut conn,
+                                        &ServerMessage::Response { id: env.id, result },
+                                    )
+                                    .is_err()
+                                    {
+                                        break;
+                                    }
+                                }
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(5));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                } else {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            drop(held);
+        });
+
+        let info_json = serde_json::to_string(&crate::ThurmInfo {
+            socket: "/remote/thurmd.sock".into(),
+            ..crate::ThurmInfo::current()
+        })
+        .unwrap();
+        let script = format!(
+            concat!(
+                "#!/bin/sh\n",
+                "for a in \"$@\"; do\n",
+                "  if [ \"$a\" = \"-G\" ]; then echo 'hostname 127.0.0.1'; exit 0; fi\n",
+                "  if [ \"$a\" = \"-N\" ]; then exec sleep 60; fi\n",
+                "done\n",
+                "echo 'os=Linux'\n",
+                "echo 'arch=x86_64'\n",
+                "echo 'home=/home/me'\n",
+                "echo 'thurm=/usr/bin/thurm'\n",
+                "printf 'info=%s\\n' '{info_json}'\n",
+                "echo 'daemon_start_rc=0'\n",
+            ),
+            info_json = info_json,
+        );
+        let ssh = fake_ssh(&dir, &script);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let remote = RemoteConfig {
+            name: name.clone(),
+            host: "me@fake".into(),
+            enabled: true,
+            ..Default::default()
+        };
+        let sup = Supervisor::start_in_dir(remote, Some(ssh), dir.clone(), move |s| {
+            let _ = tx.send(s.clone());
+        });
+
+        // Wait until await_tunnel has sent Hello and is blocked waiting for a reply (5s timeout).
+        let dl = Instant::now() + Duration::from_secs(5);
+        while !hello_accepted.load(Ordering::Acquire) {
+            assert!(Instant::now() < dl, "blackholed Hello never arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // Flip peer healthy and send reset: must interrupt the 5s Hello read and connect in < 2s.
+        blackhole.store(false, Ordering::Release);
+        let reset_at = Instant::now();
+        sup.reset();
+        let connected = wait_phase(&rx, Phase::Connected, Duration::from_secs(2));
+        let elapsed = reset_at.elapsed();
+
+        stop_srv.store(true, Ordering::Release);
+        drop(sup);
+        let _ = srv.join();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            connected.is_some(),
+            "reset did not interrupt blackholed Hello promptly (elapsed={elapsed:?})"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "blackholed Hello cancel took too long: {elapsed:?}"
         );
     }
 }
