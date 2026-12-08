@@ -400,6 +400,10 @@ struct InspectorModeBar: View {
         [.tasks, .diff] + matchingPanels.map { .plugin(plugin: $0.plugin, panelId: $0.id) }
     }
 
+    var closeButton: InspectorCloseButton {
+        InspectorCloseButton(chrome: chrome, onClose: onClose)
+    }
+
     var body: some View {
         HStack(spacing: 8) {
             modeBarContent
@@ -411,7 +415,7 @@ struct InspectorModeBar: View {
 
             Spacer(minLength: 0)
 
-            InspectorCloseButton(chrome: chrome, onClose: onClose)
+            closeButton
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 8)

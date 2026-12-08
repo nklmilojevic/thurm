@@ -42,10 +42,72 @@ final class AuditMacOSInspectorPerfTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(seconds))
     }
 
-    private func viewDump(_ value: Any, maxDepth: Int = 18) -> String {
-        var out = ""
-        Swift.dump(value, to: &out, maxDepth: maxDepth)
-        return out
+    private func extractAccessibility(from value: Any) -> (labels: [String], traitMasks: [(value: UInt64, mask: UInt64)]) {
+        var labels: [String] = []
+        var traitMasks: [(UInt64, UInt64)] = []
+        var visited = Set<ObjectIdentifier>()
+
+        func collectStrings(_ v: Any, into out: inout [String], depth: Int) {
+            guard depth > 0 else { return }
+            if let s = v as? String {
+                out.append(s)
+                return
+            }
+            let mirror = Mirror(reflecting: v)
+            if mirror.displayStyle == .class {
+                let oid = ObjectIdentifier(v as AnyObject)
+                guard visited.insert(oid).inserted else { return }
+            }
+            for child in mirror.children {
+                collectStrings(child.value, into: &out, depth: depth - 1)
+            }
+        }
+
+        func rawInt(_ v: Any) -> UInt64? {
+            if let n = v as? any BinaryInteger { return UInt64(n) }
+            for child in Mirror(reflecting: v).children {
+                if child.label == "rawValue", let n = child.value as? any BinaryInteger {
+                    return UInt64(n)
+                }
+            }
+            return nil
+        }
+
+        func walk(_ v: Any, depth: Int) {
+            guard depth > 0 else { return }
+            let mirror = Mirror(reflecting: v)
+            if mirror.displayStyle == .class {
+                let oid = ObjectIdentifier(v as AnyObject)
+                guard visited.insert(oid).inserted else { return }
+            }
+            let byLabel = Dictionary(
+                mirror.children.compactMap { c in c.label.map { ($0, c.value) } },
+                uniquingKeysWith: { first, _ in first }
+            )
+            if let key = byLabel["key"], let val = byLabel["value"] {
+                let keyType = String(reflecting: type(of: key))
+                if keyType.contains("LabelKey") {
+                    collectStrings(val, into: &labels, depth: 8)
+                    return
+                } else if keyType.contains("TraitsKey") {
+                    let valByLabel = Dictionary(
+                        Mirror(reflecting: val).children.compactMap { c in c.label.map { ($0, c.value) } },
+                        uniquingKeysWith: { first, _ in first }
+                    )
+                    if let tv = valByLabel["value"].flatMap(rawInt),
+                       let tm = valByLabel["mask"].flatMap(rawInt) {
+                        traitMasks.append((tv, tm))
+                    }
+                    return
+                }
+            }
+            for child in mirror.children {
+                walk(child.value, depth: depth - 1)
+            }
+        }
+
+        walk(value, depth: 20)
+        return (labels, traitMasks)
     }
 
     // MARK: - 1. DiffFileCard Observation Isolation & Callback Freshness
@@ -607,14 +669,16 @@ final class AuditMacOSInspectorPerfTests: XCTestCase {
         pumpMainRunLoop(seconds: 0.08)
         XCTAssertEqual(controller.state.availableModes().count, 4)
 
-        // Inspect actual rendered SwiftUI modifiers on InspectorCloseButton and InspectorModeBar segments.
-        let closeDump = viewDump(InspectorCloseButton(chrome: controller.state.chrome, onClose: {}).renderBody(isHovered: false))
-        XCTAssertTrue(
-            closeDump.contains("AccessibilityAttachmentModifier")
-                && closeDump.contains("LabelKey")
-                && closeDump.contains("Hide Inspector"),
-            "InspectorCloseButton must attach 'Hide Inspector' accessibility label modifier"
-        )
+        // Derive the exact SwiftUI bitmask for .isSelected so assertions reject unrelated traits.
+        let selectedRef = extractAccessibility(from: EmptyView().accessibilityAddTraits(.isSelected))
+        let headerRef = extractAccessibility(from: EmptyView().accessibilityAddTraits(.isHeader))
+        let selectedBit = selectedRef.traitMasks.first?.value ?? 0
+        XCTAssertNotEqual(selectedBit, 0)
+        XCTAssertNotEqual(selectedBit, headerRef.traitMasks.first?.value ?? 0)
+
+        func hasSelectedTrait(_ value: Any) -> Bool {
+            extractAccessibility(from: value).traitMasks.contains { ($0.value & selectedBit) == selectedBit }
+        }
 
         let modeBar = InspectorModeBar(
             state: controller.state,
@@ -623,40 +687,35 @@ final class AuditMacOSInspectorPerfTests: XCTestCase {
             chrome: controller.state.chrome,
             onClose: {}
         )
-        let diffSelectedDump = viewDump(modeBar.modeSegment(.diff, allowTruncation: false).renderBody(isHovered: false))
-        let tasksUnselectedDump = viewDump(modeBar.modeSegment(.tasks, allowTruncation: false).renderBody(isHovered: false))
-        XCTAssertTrue(
-            diffSelectedDump.contains("TraitsKey") && diffSelectedDump.contains("Diff, uncommitted changes"),
-            "Selected Diff segment must carry .isSelected trait and dirty-diff accessibility label"
+
+        // Inspect actual AccessibilityProperties attached to InspectorCloseButton (distinct from .help).
+        let closeA11y = extractAccessibility(from: modeBar.closeButton.renderBody(isHovered: false))
+        XCTAssertEqual(
+            closeA11y.labels,
+            ["Hide Inspector"],
+            "InspectorCloseButton must attach exact 'Hide Inspector' accessibilityLabel"
         )
-        XCTAssertFalse(
-            tasksUnselectedDump.contains("TraitsKey"),
-            "Unselected Tasks segment must not carry .isSelected trait"
-        )
+
+        let diffSelectedView = modeBar.modeSegment(.diff, allowTruncation: false).renderBody(isHovered: false)
+        let tasksUnselectedView = modeBar.modeSegment(.tasks, allowTruncation: false).renderBody(isHovered: false)
+        XCTAssertEqual(extractAccessibility(from: diffSelectedView).labels, ["Diff, uncommitted changes"])
+        XCTAssertTrue(hasSelectedTrait(diffSelectedView), "Selected Diff segment must carry .isSelected trait")
+        XCTAssertEqual(extractAccessibility(from: tasksUnselectedView).labels, ["Tasks"])
+        XCTAssertFalse(hasSelectedTrait(tasksUnselectedView), "Unselected Tasks segment must not carry .isSelected trait")
 
         // Switch mode to .tasks and confirm .isSelected moves from Diff to Tasks.
         controller.mode = .tasks
         controller.view.layoutSubtreeIfNeeded()
-        let diffAfterSwitchDump = viewDump(modeBar.modeSegment(.diff, allowTruncation: false).renderBody(isHovered: false))
-        let tasksAfterSwitchDump = viewDump(modeBar.modeSegment(.tasks, allowTruncation: false).renderBody(isHovered: false))
-        XCTAssertFalse(
-            diffAfterSwitchDump.contains("TraitsKey"),
-            "Deselected Diff segment must drop .isSelected trait after mode switch"
-        )
-        XCTAssertTrue(
-            tasksAfterSwitchDump.contains("TraitsKey"),
-            "Newly selected Tasks segment must carry .isSelected trait after mode switch"
-        )
+        let diffAfterSwitch = modeBar.modeSegment(.diff, allowTruncation: false).renderBody(isHovered: false)
+        let tasksAfterSwitch = modeBar.modeSegment(.tasks, allowTruncation: false).renderBody(isHovered: false)
+        XCTAssertFalse(hasSelectedTrait(diffAfterSwitch), "Deselected Diff segment must drop .isSelected trait")
+        XCTAssertTrue(hasSelectedTrait(tasksAfterSwitch), "Newly selected Tasks segment must carry .isSelected trait")
 
         controller.mode = .plugin(plugin: "p1", panelId: "one")
         controller.view.layoutSubtreeIfNeeded()
-        let pluginSelectedDump = viewDump(
-            modeBar.modeSegment(.plugin(plugin: "p1", panelId: "one"), allowTruncation: false).renderBody(isHovered: false)
-        )
-        XCTAssertTrue(
-            pluginSelectedDump.contains("TraitsKey") && pluginSelectedDump.contains("Alpha"),
-            "Selected plugin segment must carry .isSelected trait and sanitized title"
-        )
+        let pluginSelected = modeBar.modeSegment(.plugin(plugin: "p1", panelId: "one"), allowTruncation: false).renderBody(isHovered: false)
+        XCTAssertEqual(extractAccessibility(from: pluginSelected).labels, ["Alpha"])
+        XCTAssertTrue(hasSelectedTrait(pluginSelected), "Selected plugin segment must carry .isSelected trait")
         controller.teardown()
     }
 
@@ -781,6 +840,23 @@ final class AuditMacOSInspectorPerfTests: XCTestCase {
         let originalRowIDs = PluginWidgetIdentity.stableNodes([rowA, rowB]).map(\.id)
         let prependedRowIDs = Array(PluginWidgetIdentity.stableNodes([rowNew, rowA, rowB]).dropFirst().map(\.id))
         XCTAssertEqual(originalRowIDs, prependedRowIDs, "Prepending a row must preserve existing row identities")
+
+        // Updating live status text beside a stable progress ring or button must NOT change the enclosing row ID.
+        let overviewReady: PluginWidgetNode = .row(children: [
+            .progress(value: 1, max: 4, label: "Overview", sublabel: "25%", style: .ring, tone: .accent),
+            .text(text: "Workspace ready", tone: .neutral, style: .caption, multiline: false),
+            .button(id: "refresh", label: "Refresh", icon: nil, style: .secondary, disabled: false, action: nil),
+        ])
+        let overviewWorking: PluginWidgetNode = .row(children: [
+            .progress(value: 2, max: 4, label: "Overview", sublabel: "50%", style: .ring, tone: .accent),
+            .text(text: "Agent actively working", tone: .accent, style: .caption, multiline: false),
+            .button(id: "refresh", label: "Refresh", icon: nil, style: .secondary, disabled: false, action: nil),
+        ])
+        XCTAssertEqual(
+            PluginWidgetIdentity.stableNodes([overviewReady]).map(\.id),
+            PluginWidgetIdentity.stableNodes([overviewWorking]).map(\.id),
+            "Live status text changes beside stable controls must preserve the enclosing row identity"
+        )
 
         // Sibling nodes and list items with literal "#1" suffixes never collide with duplicate disambiguators.
         let suffixTextNodes: [PluginWidgetNode] = [

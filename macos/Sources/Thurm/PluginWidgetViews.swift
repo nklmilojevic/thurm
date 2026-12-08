@@ -405,18 +405,48 @@ enum PluginWidgetIdentity {
         case .section(let title, _):
             return "section:\(title ?? "")"
         case .row(let children):
-            guard depth < PluginWidgetBounds.maxDepth, !children.isEmpty else {
-                return "row"
-            }
-            let childKeys = children.map { child -> String in
-                let key = nodeBaseKey(child, depth: depth + 1)
-                return "\(key.utf8.count):\(key)"
-            }.joined(separator: ",")
-            return "row(\(children.count))[\(childKeys)]"
+            return rowIdentityKey(children, depth: depth)
         case .text(let text, _, let style, _):
             return "text:\(style.rawValue):\(String(text.prefix(48)))"
         case .markdown(let text):
             return "markdown:\(String(text.prefix(48)))"
+        case .keyValue(let key, _, _, _):
+            return "kv:\(key)"
+        case .progress(_, _, let label, _, let style, _):
+            return "progress:\(style.rawValue):\(label ?? "")"
+        case .list(let title, _, _):
+            return "list:\(title ?? "")"
+        case .button(let id, let label, _, _, _, _):
+            return "button:\(id.isEmpty ? label : id)"
+        case .unknown:
+            return "unknown"
+        }
+    }
+
+    private static func rowIdentityKey(_ children: [PluginWidgetNode], depth: Int) -> String {
+        guard depth < PluginWidgetBounds.maxDepth, !children.isEmpty else {
+            return "row"
+        }
+        let childKeys = children.map { child -> String in
+            let key = rowChildIdentityKey(child, depth: depth + 1)
+            return "\(key.utf8.count):\(key)"
+        }.joined(separator: ",")
+        return "row(\(children.count))[\(childKeys)]"
+    }
+
+    /// Derives child identity inside a `.row` from stable semantic identifiers (button IDs,
+    /// progress labels, key-value keys, section/list titles) while using only structural roles
+    /// for volatile text/markdown nodes so live status text updates do not replace the row.
+    private static func rowChildIdentityKey(_ node: PluginWidgetNode, depth: Int) -> String {
+        switch node {
+        case .section(let title, _):
+            return "section:\(title ?? "")"
+        case .row(let children):
+            return rowIdentityKey(children, depth: depth)
+        case .text(_, _, let style, let multiline):
+            return "text:\(style.rawValue):\(multiline ? "m" : "s")"
+        case .markdown:
+            return "markdown"
         case .keyValue(let key, _, _, _):
             return "kv:\(key)"
         case .progress(_, _, let label, _, let style, _):
