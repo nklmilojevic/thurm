@@ -142,6 +142,12 @@ final class TabItem {
     /// keeping the unread indicator visible until focus leaves or the user interacts with a pane.
     var keepUnreadUntilFocusLeavesOrInteracted = false
 
+    var inspector = TabInspectorState()
+
+    func applyTodoInspectorCommand(open: Bool?, list: TodoListKey?, host: HostId?) {
+        inspector.applyTodoCommand(open: open, list: list, host: host)
+    }
+
     var focusedPane: PaneKey { content.focusedPane }
     var host: HostId { content.host }
     var workspaceID: UInt64 { windowController?.workspaceID ?? 0 }
@@ -546,12 +552,23 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
 
     /// Right-side unified inspector drawer (`Tasks | Diff`) for this window.
     private var _inspectorController: InspectorController?
+    private var inspectorPreferredWidth: CGFloat = InspectorController.defaultWidth
+    private var isSyncingInspector = false
     private(set) var inspectorController: InspectorController {
         get {
             if let existing = _inspectorController { return existing }
-            let vc = InspectorController(focusedPane: focusedPane)
+            let vc = InspectorController(focusedPane: focusedPane, mode: selectedTab.inspector.mode)
+            vc.preferredWidth = inspectorPreferredWidth
             vc.onClose = { [weak self] in
                 self?.setInspector(open: false, mode: nil)
+            }
+            vc.onModeChange = { [weak self] mode in
+                guard let self, !self.isSyncingInspector else { return }
+                self.selectedTab.inspector.mode = mode
+            }
+            vc.onPinnedListChange = { [weak self] pinned in
+                guard let self, !self.isSyncingInspector else { return }
+                self.selectedTab.inspector.pinnedList = pinned
             }
             _inspectorController = vc
             return vc
@@ -563,8 +580,16 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     var todoInspector: InspectorController { inspectorController }
 
     var inspectorMode: InspectorMode {
-        get { inspectorController.mode }
-        set { inspectorController.mode = newValue }
+        get { selectedTab.inspector.mode }
+        set {
+            selectedTab.inspector.mode = newValue
+            if let vc = _inspectorController {
+                let wasSyncing = isSyncingInspector
+                isSyncingInspector = true
+                vc.mode = newValue
+                isSyncingInspector = wasSyncing
+            }
+        }
     }
 
     /// Native-tab mode container split (left: `content`, right: `inspectorController`).
@@ -573,8 +598,8 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     private var nativeInspectorOpen = false
 
     var isInspectorOpen: Bool {
-        if let tabSplit { return tabSplit.isInspectorOpen }
-        return nativeInspectorOpen
+        guard !isQuick else { return false }
+        return selectedTab.inspector.isOpen
     }
 
     var isTodoInspectorOpen: Bool {
@@ -597,38 +622,52 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         }
     }
 
-    func setTodoInspector(open: Bool?, list: TodoListKey?, host: HostId?) {
+    func setTodoInspector(open: Bool?, list: TodoListKey?, host: HostId?, for tab: TabItem? = nil) {
         guard !isQuick else { return }
-        if let list, let host {
-            inspectorController.selectList(host: host, key: list)
-        }
-        let targetOpen: Bool
-        if let open {
-            targetOpen = open
-        } else if list != nil {
-            targetOpen = true
-        } else {
-            targetOpen = !(isInspectorOpen && inspectorMode == .tasks)
-        }
-        setInspector(open: targetOpen, mode: targetOpen ? .tasks : nil)
+        let target = tab ?? selectedTab
+        target.applyTodoInspectorCommand(open: open, list: list, host: host)
+        guard target === selectedTab else { return }
+        syncInspectorForSelectedTab(animated: true)
     }
 
-    func setInspector(open: Bool, mode: InspectorMode?) {
+    func setInspector(open: Bool, mode: InspectorMode?, for tab: TabItem? = nil, animated: Bool = true) {
         guard !isQuick else { return }
+        let target = tab ?? selectedTab
+        target.inspector.isOpen = open
         if let mode {
-            inspectorController.mode = mode
+            target.inspector.mode = mode
         }
-        if open {
-            inspectorController.updateFocus(focusedPane)
+        guard target === selectedTab else { return }
+        syncInspectorForSelectedTab(animated: animated)
+    }
+
+    func syncInspectorForSelectedTab(animated: Bool = false) {
+        guard !isQuick else { return }
+        let desired = selectedTab.inspector
+        let wasSyncing = isSyncingInspector
+        isSyncingInspector = true
+        defer { isSyncingInspector = wasSyncing }
+
+        if let vc = desired.isOpen ? inspectorController : _inspectorController {
+            selectedTab.inspector.mode = vc.apply(
+                focusedPane: focusedPane,
+                mode: desired.mode,
+                pinnedList: desired.pinnedList,
+                visible: desired.isOpen
+            )
         }
+        applyInspectorOpen(desired.isOpen, animated: animated)
+    }
+
+    private func applyInspectorOpen(_ open: Bool, animated: Bool) {
         if let tabSplit {
-            tabSplit.setInspectorOpen(open, animated: true)
+            tabSplit.setInspectorOpen(open, animated: animated)
             return
         }
         guard let window else { return }
         nativeInspectorOpen = open
-        inspectorController.setVisible(open)
         if open {
+            inspectorController.setVisible(true)
             if nativeInspectorSplit == nil {
                 let split = NSSplitView(frame: window.contentLayoutRect)
                 split.isVertical = true
@@ -653,14 +692,17 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
                 delegate.isPlacingDivider = false
                 nativeInspectorSplit = split
             }
-        } else if let split = nativeInspectorSplit {
-            split.delegate = nil
-            nativeInspectorSplitDelegate = nil
-            inspectorController.view.removeFromSuperview()
-            content.removeFromSuperview()
-            nativeInspectorSplit = nil
-            content.frame = window.contentLayoutRect
-            window.contentView = content
+        } else {
+            _inspectorController?.setVisible(false)
+            if let split = nativeInspectorSplit {
+                split.delegate = nil
+                nativeInspectorSplitDelegate = nil
+                inspectorController.view.removeFromSuperview()
+                content.removeFromSuperview()
+                nativeInspectorSplit = nil
+                content.frame = window.contentLayoutRect
+                window.contentView = content
+            }
         }
         content.needsLayout = true
         syncCursorEffectOverlay()
@@ -672,7 +714,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     func syncInspectorFocus() {
-        inspectorController.updateFocus(focusedPane)
+        _inspectorController?.updateFocus(focusedPane)
     }
 
     // MARK: Multi-tab hosting (single-window sidebar mode)
@@ -687,11 +729,11 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         tab.applyConfigIfNeeded()
         syncRemoteOverlays(in: tab)
         syncTabMetadata(tab)
+        syncInspectorForSelectedTab(animated: false)
         tabSplit?.setContent(tab.content)
         if changed { cursorEffectRouter.resetForTabSwitch() }
         syncCursorEffectOverlay()
         syncArenaBar()
-        syncTodoInspectorFocus()
 
         if focus, let window, let responder = tab.content.activeResponder(for: tab.content.focusedPane),
            !((window.firstResponder as? NSView)?.isDescendant(of: tab.content) ?? false) {
@@ -764,6 +806,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             next.applyConfigIfNeeded()
             syncRemoteOverlays(in: next)
             syncTabMetadata(next)
+            syncInspectorForSelectedTab(animated: false)
             tabSplit?.setContent(next.content)
             cursorEffectRouter.resetForTabSwitch()
             syncCursorEffectOverlay()
@@ -830,6 +873,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         active.applyConfigIfNeeded()
         syncRemoteOverlays(in: active)
         syncTabMetadata(active)
+        syncInspectorForSelectedTab(animated: false)
         tabSplit?.setContent(active.content)
         cursorEffectRouter.resetForTabSwitch()
         syncCursorEffectOverlay()
@@ -859,6 +903,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         selectedTab.applyConfigIfNeeded()
         syncRemoteOverlays(in: selectedTab)
         syncTabMetadata(selectedTab)
+        syncInspectorForSelectedTab(animated: false)
         tabSplit?.setContent(selectedTab.content)
         cursorEffectRouter.resetForTabSwitch()
         syncCursorEffectOverlay()
@@ -923,7 +968,6 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             // The sidebar runs under the titlebar; the terminal keeps to the safe area.
             window.styleMask.insert(.fullSizeContentView)
             window.titlebarAppearsTransparent = true
-            let wasOpen = nativeInspectorOpen
             if let split = nativeInspectorSplit {
                 split.delegate = nil
                 nativeInspectorSplitDelegate = nil
@@ -940,29 +984,36 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
                 inspector: isQuick ? nil : inspectorController
             )
             split.sidebar.controller = self
+            split.onInspectorCollapsedChanged = { [weak self] collapsed in
+                guard let self, !self.isSyncingInspector else { return }
+                self.selectedTab.inspector.isOpen = !collapsed
+            }
             window.contentViewController = split
             window.sidebarSplitView = split.splitView
             window.suppressTabBar = true
             window.setFrame(frame, display: true)
             tabSplit = split
-            if wasOpen {
-                split.setInspectorOpen(true, animated: false)
-            } else {
-                _inspectorController?.setVisible(false)
-            }
+            syncInspectorForSelectedTab(animated: false)
             window.sidebarCollapsed = split.sidebarCollapsed
             split.sidebar.reload()
         } else {
             let hadSplit = tabSplit != nil
-            let wasOpen = tabSplit?.isInspectorOpen ?? nativeInspectorOpen
             let frame = window.frame
             // Drop the sidebar's toolbar section while its split view still backs it: the
             // titlebar must never have more sections than the window.
             window.suppressTabBar = false
             window.sidebarSplitView = nil
             if hadSplit {
+                tabSplit?.onInspectorCollapsedChanged = nil
                 tabSplit?.detachContent()
-                inspectorController.view.removeFromSuperview()
+                if let oldInspector = _inspectorController {
+                    inspectorPreferredWidth = oldInspector.preferredWidth
+                    oldInspector.onClose = nil
+                    oldInspector.onModeChange = nil
+                    oldInspector.onPinnedListChange = nil
+                    oldInspector.teardown()
+                    _inspectorController = nil
+                }
                 window.contentViewController = nil
                 content.removeFromSuperview()
                 tabSplit = nil
@@ -974,11 +1025,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
                 window.contentView = content
             }
             if hadSplit { window.setFrame(frame, display: true) }
-            if wasOpen && !nativeInspectorOpen {
-                setInspector(open: true, mode: inspectorController.mode)
-            } else if !wasOpen {
-                _inspectorController?.setVisible(false)
-            }
+            syncInspectorForSelectedTab(animated: false)
             if !isQuick, window.tabStrip == nil {
                 let strip = TabStrip()
                 strip.controller = self

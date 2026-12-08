@@ -616,15 +616,22 @@ extension SessionManager {
             let pane = key("pane")
             let list = TodoListKey.decode(d["list"])
             let open = jsonBool(d["open"])
-            let targetController: TerminalWindowController? =
-                pane.flatMap { tab(for: $0)?.windowController }
-                ?? currentRegularController
-                ?? controllers.first(where: { !$0.isQuick })
-            guard let controller = targetController else { return }
-            if let pane {
-                controller.todoInspector.updateFocus(pane)
+            let hostForList = list != nil ? daemon : nil
+            if let pane, let targetTab = tab(for: pane) {
+                if let controller = targetTab.windowController {
+                    controller.setTodoInspector(open: open, list: list, host: hostForList, for: targetTab)
+                } else {
+                    targetTab.applyTodoInspectorCommand(open: open, list: list, host: hostForList)
+                }
+                return
             }
-            controller.setTodoInspector(open: open, list: list, host: list != nil ? daemon : nil)
+            if let pane,
+               let cachedTab = workspaces.compactMap(\.cachedTabs).joined().first(where: { $0.content.views[pane] != nil }) {
+                cachedTab.applyTodoInspectorCommand(open: open, list: list, host: hostForList)
+                return
+            }
+            guard let controller = currentRegularController ?? controllers.first(where: { !$0.isQuick }) else { return }
+            controller.setTodoInspector(open: open, list: list, host: hostForList)
         case "BrowserOpen", "BrowserNavigate", "BrowserClose":
             BrowserManager.shared.handleUiCommand(v.name, payload: d, sourceHost: daemon)
         case "MoveToNewTab":

@@ -9,24 +9,59 @@ enum InspectorMode: Hashable, Sendable {
     case plugin(plugin: String, panelId: String)
 }
 
+struct PinnedTodoList: Equatable, Hashable, Sendable {
+    let host: HostId
+    let key: TodoListKey
+}
+
+struct TabInspectorState: Equatable, Sendable {
+    var isOpen: Bool = false
+    var mode: InspectorMode = .tasks
+    var pinnedList: PinnedTodoList? = nil
+
+    mutating func applyTodoCommand(open: Bool?, list: TodoListKey?, host: HostId?) {
+        if let list, let host {
+            pinnedList = PinnedTodoList(host: host, key: list)
+        }
+        let targetOpen: Bool
+        if let open {
+            targetOpen = open
+        } else if list != nil {
+            targetOpen = true
+        } else {
+            targetOpen = !(isOpen && mode == .tasks)
+        }
+        isOpen = targetOpen
+        if targetOpen {
+            mode = .tasks
+        }
+    }
+}
+
 /// Unified per-window state for the right-side inspector drawer (`Tasks | Diff | Plugin Panels`).
 @MainActor
 @Observable
 final class InspectorState {
     var mode: InspectorMode {
         didSet {
+            guard !batchingUpdates else { return }
             syncDiffActivity()
+            if oldValue != mode {
+                onModeChange?(mode)
+            }
         }
     }
+    @ObservationIgnored var onModeChange: ((InspectorMode) -> Void)?
     var focusedPane: PaneKey {
         didSet {
-            guard oldValue != focusedPane else { return }
+            guard !batchingUpdates, oldValue != focusedPane else { return }
             syncFocusedGitSummary()
             _ = reconcileMode()
         }
     }
     var isVisible: Bool = false {
         didSet {
+            guard !batchingUpdates else { return }
             syncDiffActivity()
         }
     }
@@ -38,6 +73,7 @@ final class InspectorState {
 
     @ObservationIgnored private var syncedTheme: Theme
     @ObservationIgnored private var syncedDisplayP3: Bool
+    @ObservationIgnored private var batchingUpdates = false
 
     var modeBarGitSummaryForTesting: GitInfo? {
         get { focusedGitSummary }
@@ -97,6 +133,44 @@ final class InspectorState {
         }
     }
 
+    @discardableResult
+    func apply(
+        focusedPane pane: PaneKey,
+        mode nextMode: InspectorMode,
+        pinnedList: PinnedTodoList?,
+        visible: Bool
+    ) -> InspectorMode {
+        let wasActive = diffState.isActive
+        let paneChanged = diffState.focusedPane != pane
+        batchingUpdates = true
+        if focusedPane != pane {
+            focusedPane = pane
+        }
+        if todoState.focusedPane != pane {
+            todoState.focusedPane = pane
+        }
+        todoState.pinnedList = pinnedList.map { ($0.host, $0.key) }
+        if mode != nextMode {
+            mode = nextMode
+        }
+        syncFocusedGitSummary()
+        _ = reconcileMode()
+        if isVisible != visible {
+            isVisible = visible
+        }
+        batchingUpdates = false
+
+        let nowActive = isVisible && mode == .diff
+        diffState.isActive = nowActive
+        let paneInfo = SessionManager.shared.panes[pane]
+        if paneChanged {
+            diffState.setFocusedPane(pane, paneInfo: paneInfo, reloadIfActive: nowActive)
+        } else if !wasActive && nowActive {
+            diffState.reloadIfNeeded(paneInfo: paneInfo, force: false)
+        }
+        return mode
+    }
+
     func availableModes() -> [InspectorMode] {
         [.tasks, .diff] + widgetStore.panels(for: focusedPane).map {
             .plugin(plugin: $0.plugin, panelId: $0.id)
@@ -124,6 +198,18 @@ final class InspectorController: NSViewController {
 
     let state: InspectorState
     var onClose: (() -> Void)?
+    var onModeChange: ((InspectorMode) -> Void)? {
+        get { state.onModeChange }
+        set { state.onModeChange = newValue }
+    }
+    var onPinnedListChange: ((PinnedTodoList?) -> Void)? {
+        didSet {
+            let handler = onPinnedListChange
+            state.todoState.onPinnedListChange = handler.map { cb in
+                { pinned in cb(pinned.map { PinnedTodoList(host: $0.host, key: $0.key) }) }
+            }
+        }
+    }
     /// Optional M3 provider supplying quick actions and inline review composer hooks.
     var diffHooksProvider: (@MainActor (GitDiffInspectorState) -> GitDiffInspectorHooks)?
 
@@ -241,6 +327,17 @@ final class InspectorController: NSViewController {
         state.setVisible(false)
         state.diffState.cancelScheduledReload()
         state.diffState.reviewCoordinator.teardown()
+    }
+
+    @discardableResult
+    func apply(
+        focusedPane pane: PaneKey,
+        mode: InspectorMode,
+        pinnedList: PinnedTodoList?,
+        visible: Bool
+    ) -> InspectorMode {
+        lastObservedPaneInfoRevision = AgentStreamStore.shared.paneInfoRevision[pane]
+        return state.apply(focusedPane: pane, mode: mode, pinnedList: pinnedList, visible: visible)
     }
 
     func updateFocus(_ pane: PaneKey) {
