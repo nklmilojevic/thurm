@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.39.0 - 2026-12-08
+
+Thurm now has a new padding extend style. It stops edge highlights from spreading over large top and bottom insets.
+
+### New features
+
+- Adds the `dominantBackground` value for `PaddingExtendStyle`. It fills the outer padding with the dominant background color of the grid. Cursorline and statusline highlights no longer stretch across large top and bottom insets.
+
 ## v0.38.1 - 2026-12-08
 
 This release fixes `Cmd+C` in terminal apps and speeds up SSH reconnects after macOS sleep.
