@@ -263,13 +263,40 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         delegate.closeWindowOrPane(nonClosable)
         XCTAssertEqual(nonClosable.performCloseCalls, 0)
 
-        // Terminal window
+        // Terminal window: routes through closePane and closes the window when its last pane closes.
+        let manager = SessionManager.shared
+        let savedTransport = manager.undoCloseTransport
+        let savedWorkspaces = manager.workspaces
+        var closedPanes: [PaneKey] = []
+        manager.undoCloseTransport = UndoCloseTransport(
+            isConnected: { _ in true },
+            supportsUndoClose: { _ in false },
+            closePaneUndoableAsync: { _, _, completion in completion(false) },
+            closePanesUndoableAsync: { _, _, _, completion in completion(false) },
+            undoCloseAsync: { _, completion in completion(nil) },
+            sendClosePane: { closedPanes.append($0) },
+            currentEventSeq: { _ in 0 }
+        )
+        manager.workspaces = []
+        manager.config.confirmClose = false
         let key = PaneKey.local(9002)
-        let controller = TerminalWindowController(root: .leaf(key), focused: key, zoomed: nil,
-                                                  title: "Main", contentSize: NSSize(width: 400, height: 300))
-        defer { controller.window?.close() }
+        let ws = manager.makeWorkspace(name: "cmdw-test")
+        let controller = manager.makeController(root: .leaf(key), focused: key, zoomed: nil, title: "Main", frame: nil)
+        controller.workspaceID = ws.id
+        defer {
+            if !controller.isClosed {
+                controller.closingWithoutConfirmation = true
+                controller.window?.close()
+            }
+            manager.undoCloseTransport = savedTransport
+            manager.workspaces = savedWorkspaces
+        }
         XCTAssertTrue(delegate.validateCloseCurrent(closeItem, for: controller.window))
         XCTAssertEqual(closeItem.title, "Close Pane")
+        delegate.closeWindowOrPane(controller.window)
+        XCTAssertEqual(closedPanes, [key])
+        XCTAssertTrue(controller.isClosed)
+        XCTAssertFalse(delegate.validateCloseCurrent(closeItem, for: controller.window))
 
         // No window
         XCTAssertFalse(delegate.validateCloseCurrent(closeItem, for: nil))
