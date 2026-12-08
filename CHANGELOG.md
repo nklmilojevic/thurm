@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.38.1 - 2026-12-08
+
+This release fixes `Cmd+C` in terminal apps and speeds up SSH reconnects after macOS sleep.
+
+### Fixes
+
+- Apps that use the Kitty keyboard protocol, such as Codex, now receive `Cmd+C` when no native selection exists. Before, `Cmd+C` did nothing in these apps.
+- Thurm reconnects SSH remote hosts faster after macOS wakes from sleep. Before, reconnects stalled for 10 to 120 seconds.
+
 ## v0.38.0 - 2026-12-07
 
 This release adds Agent Chat, a permission dock, a policy engine, and direct SSH and Mosh hosts. It also fixes clipboard, PATH, and Git safety problems.
