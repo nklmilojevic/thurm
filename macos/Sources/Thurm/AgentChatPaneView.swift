@@ -1559,7 +1559,7 @@ private struct AgentChatBottomStackView: View {
                 focusToken: composerFocusToken,
                 onRegisterTextView: onRegisterComposerTextView,
                 onFocusPane: onFocusPane,
-                onError: { draftState.composerBannerError = $0 },
+                onError: ComposerDraftState.makeErrorReporter(for: draftState),
                 onSend: handleSendOrQueue,
                 onInterrupt: {
                     store.interruptAgent(pane: pane) { err in
@@ -3745,14 +3745,50 @@ struct AgentMacMediaLightboxView: View {
         }
     }
 
+    static let imageSaveQueue = DispatchQueue(
+        label: "com.thurm.agent-media-image-save",
+        qos: .userInitiated
+    )
+
+    static func saveImageOptions(for media: AgentMediaRef) -> FilePanelService.SaveOptions {
+        FilePanelService.SaveOptions(
+            canCreateDirectories: true,
+            nameFieldStringValue: media.displayTitle
+        )
+    }
+
+    static func enqueueImageSave(
+        data: Data,
+        to destination: URL,
+        queue: DispatchQueue = imageSaveQueue,
+        writer: @escaping @Sendable (Data, URL) throws -> Void = { data, url in
+            try data.write(to: url, options: .atomic)
+        }
+    ) {
+        queue.async {
+            try? writer(data, destination)
+        }
+    }
+
+    static func presentSaveImagePanel(
+        for media: AgentMediaRef,
+        data: Data,
+        using filePanelService: FilePanelService = .shared,
+        window: NSWindow? = nil,
+        queue: DispatchQueue = imageSaveQueue,
+        writer: @escaping @Sendable (Data, URL) throws -> Void = { data, url in
+            try data.write(to: url, options: .atomic)
+        }
+    ) {
+        filePanelService.save(options: saveImageOptions(for: media), window: window) { dest in
+            guard let dest else { return }
+            enqueueImageSave(data: data, to: dest, queue: queue, writer: writer)
+        }
+    }
+
     private func saveCurrentImage(media: AgentMediaRef) {
         guard let data = loadedData?.data else { return }
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = media.displayTitle
-        panel.canCreateDirectories = true
-        if panel.runModal() == .OK, let dest = panel.url {
-            try? data.write(to: dest, options: .atomic)
-        }
+        Self.presentSaveImagePanel(for: media, data: data)
     }
 }
 
@@ -4268,43 +4304,72 @@ private struct AgentMacComposerView: View {
     }
 
     private func pickImageFiles() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = true
-        panel.allowedContentTypes = [.png, .jpeg, .webP, .gif, .heic]
-        panel.prompt = "Attach"
-        if panel.runModal() == .OK {
-            attachPasted(dataList: [], urls: panel.urls)
-        }
+        ComposerDraftState.presentImageFilePicker(for: draftState, onError: onError)
     }
 
     private func attachPasted(dataList: [Data], urls: [URL]) {
-        let draft = draftState
+        ComposerDraftState.attach(dataList: dataList, urls: urls, to: draftState, onError: onError)
+    }
+}
+
+extension ComposerDraftState {
+    static let imageAttachmentOpenOptions = FilePanelService.OpenOptions(
+        prompt: "Attach",
+        allowedContentTypes: [.png, .jpeg, .webP, .gif, .heic],
+        allowsMultipleSelection: true,
+        canChooseFiles: true,
+        canChooseDirectories: false
+    )
+
+    static func makeErrorReporter(for draft: ComposerDraftState) -> @MainActor (String) -> Void {
+        { [weak draft] message in
+            draft?.composerBannerError = message
+        }
+    }
+
+    static func presentImageFilePicker(
+        for draft: ComposerDraftState,
+        using filePanelService: FilePanelService = .shared,
+        onError: @escaping @MainActor (String) -> Void
+    ) {
+        filePanelService.open(options: imageAttachmentOpenOptions) { [weak draft] urls in
+            guard let draft, let urls, !urls.isEmpty else { return }
+            attach(dataList: [], urls: urls, to: draft, onError: onError)
+        }
+    }
+
+    static func attach(
+        dataList: [Data],
+        urls: [URL],
+        to draft: ComposerDraftState,
+        onError: @escaping @MainActor (String) -> Void
+    ) {
         for url in urls where url.isFileURL {
-            Task.detached(priority: .userInitiated) {
-                let outcome = AgentChatAttachmentBuilder.loadFileAttachment(at: url)
-                await MainActor.run {
-                    switch outcome {
-                    case .success(let item):
-                        draft.attachments.append(item)
-                    case .failure(let error):
-                        onError(error.localizedDescription)
-                    }
+            Task { @MainActor [weak draft] in
+                let outcome = await Task.detached(priority: .userInitiated) {
+                    AgentChatAttachmentBuilder.loadFileAttachment(at: url)
+                }.value
+                guard let draft else { return }
+                switch outcome {
+                case .success(let item):
+                    draft.attachments.append(item)
+                case .failure(let error):
+                    onError(error.localizedDescription)
                 }
             }
         }
         for data in dataList {
-            Task.detached(priority: .userInitiated) {
+            Task { @MainActor [weak draft] in
                 let filename = "paste-\(UUID().uuidString.prefix(6)).png"
-                let outcome = AgentChatAttachmentBuilder.loadMemoryAttachment(data: data, filename: filename)
-                await MainActor.run {
-                    switch outcome {
-                    case .success(let item):
-                        draft.attachments.append(item)
-                    case .failure(let error):
-                        onError(error.localizedDescription)
-                    }
+                let outcome = await Task.detached(priority: .userInitiated) {
+                    AgentChatAttachmentBuilder.loadMemoryAttachment(data: data, filename: filename)
+                }.value
+                guard let draft else { return }
+                switch outcome {
+                case .success(let item):
+                    draft.attachments.append(item)
+                case .failure(let error):
+                    onError(error.localizedDescription)
                 }
             }
         }

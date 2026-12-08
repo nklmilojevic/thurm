@@ -139,6 +139,7 @@ final class SettingsStore: ObservableObject {
     private let isDaemonConnectedProvider: () -> Bool
     var colorDebounceScheduler: ColorCommitDebouncer.Scheduler = ColorCommitDebouncer.defaultScheduler
     var onCommitForTesting: ((String, Any) -> Void)?
+    var filePanelService: FilePanelService = .shared
     weak var window: NSWindow?
 
     init(isDaemonConnectedProvider: @escaping () -> Bool = { Core.shared.isConnected }) {
@@ -476,15 +477,31 @@ final class SettingsStore: ObservableObject {
         }
     }
 
-    /// A theme file, chosen in an open panel. Nil when the panel is cancelled.
-    func chooseThemeFile() -> String? {
-        let panel = NSOpenPanel()
-        panel.message = "Choose a theme file (Thurm's TOML, or an iTerm2-style palette)."
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = false
-        guard panel.runModal() == .OK, let url = panel.url else { return nil }
-        return url.path
+    static let themeFileOpenOptions = FilePanelService.OpenOptions(
+        message: "Choose a theme file (Thurm's TOML, or an iTerm2-style palette).",
+        allowsMultipleSelection: false,
+        canChooseFiles: true,
+        canChooseDirectories: false
+    )
+
+    /// Presents the theme-file open panel asynchronously as a sheet on `window` when available.
+    func chooseThemeFile(completion: @escaping @MainActor (String?) -> Void) {
+        filePanelService.open(options: Self.themeFileOpenOptions, window: window) { urls in
+            completion(urls?.first?.path)
+        }
+    }
+
+    /// Presents the theme-file open panel as a sheet on `window` and commits the chosen path
+    /// into the requested light/dark slot while preserving the latest sibling slot value.
+    func chooseThemeFile(forKey key: String, isLight: Bool, fallbackText: String) {
+        chooseThemeFile { [weak self] path in
+            guard let self, let path else { return }
+            let latest = ColorThemeSpec.parse(self.setting(key)?.text ?? fallbackText)
+            let encoded = isLight
+                ? ColorThemeSpec.encode(light: path, dark: latest.dark)
+                : ColorThemeSpec.encode(light: latest.light, dark: path)
+            self.commit(key, encoded)
+        }
     }
 
     /// The color a theme gives `key`, for a color that is not set.

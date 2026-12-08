@@ -805,17 +805,20 @@ struct NewTaskSheetView: View {
         host == localHost ? "This Mac" : host
     }
 
-    private func browseRepository() {
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = false
-        panel.canChooseDirectories = true
-        panel.allowsMultipleSelection = false
-        panel.prompt = "Select Repository"
-        let current = model.trimmedRepoPath
-        if !current.isEmpty {
-            panel.directoryURL = URL(fileURLWithPath: current)
-        }
-        if panel.runModal() == .OK, let url = panel.url {
+    static func repositoryOpenOptions(currentPath: String) -> FilePanelService.OpenOptions {
+        FilePanelService.OpenOptions(
+            prompt: "Select Repository",
+            directoryURL: currentPath.isEmpty ? nil : URL(fileURLWithPath: currentPath),
+            allowsMultipleSelection: false,
+            canChooseFiles: false,
+            canChooseDirectories: true
+        )
+    }
+
+    func browseRepository(using filePanelService: FilePanelService = .shared) {
+        let options = Self.repositoryOpenOptions(currentPath: model.trimmedRepoPath)
+        filePanelService.open(options: options) { [weak model] urls in
+            guard let model, let url = urls?.first else { return }
             if model.repoPath == url.path {
                 model.refreshProjectTrust()
             } else {

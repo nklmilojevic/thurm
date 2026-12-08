@@ -832,6 +832,14 @@ extension TerminalView {
         }
     }
 
+    static let insertFilesOpenOptions = FilePanelService.OpenOptions(
+        prompt: "Insert",
+        allowsMultipleSelection: true,
+        canChooseFiles: true,
+        canChooseDirectories: false,
+        resolvesAliases: false
+    )
+
     @objc func insertFiles(_ sender: Any?) {
         closeCompletion()
         guard !isDetached, !isOffline, (!pane.isRemote || hostTakesFiles),
@@ -844,20 +852,9 @@ extension TerminalView {
             pickFiles(handle)
             return
         }
-        let panel = NSOpenPanel()
-        panel.canChooseFiles = true
-        panel.canChooseDirectories = false
-        panel.allowsMultipleSelection = true
-        panel.resolvesAliases = false
-        panel.prompt = "Insert"
-        if let window {
-            panel.beginSheetModal(for: window) { response in
-                guard response == .OK else { return }
-                let urls = panel.urls
-                MainActor.assumeIsolated { handle(urls) }
-            }
-        } else if panel.runModal() == .OK {
-            handle(panel.urls)
+        FilePanelService.shared.open(options: Self.insertFilesOpenOptions, window: window) { urls in
+            guard let urls, !urls.isEmpty else { return }
+            handle(urls)
         }
     }
 
@@ -1041,16 +1038,18 @@ extension TerminalView {
         }
     }
 
-    private func promptAndSaveReplay(_ payload: ReplayCastPayload, defaultName: String) {
-        let panel = NSSavePanel()
-        panel.nameFieldStringValue = defaultName
-        panel.canCreateDirectories = true
-        panel.isExtensionHidden = false
-        if let castType = UTType(filenameExtension: "cast") {
-            panel.allowedContentTypes = [castType]
-        }
-        panel.allowsOtherFileTypes = true
+    static func replaySaveOptions(defaultName: String) -> FilePanelService.SaveOptions {
+        let castType = UTType(filenameExtension: "cast")
+        return FilePanelService.SaveOptions(
+            allowedContentTypes: castType.map { [$0] },
+            allowsOtherFileTypes: true,
+            canCreateDirectories: true,
+            nameFieldStringValue: defaultName,
+            isExtensionHidden: false
+        )
+    }
 
+    func promptAndSaveReplay(_ payload: ReplayCastPayload, defaultName: String) {
         let handleURL: @MainActor (URL) -> Void = { [weak self] destURL in
             Task.detached(priority: .userInitiated) {
                 let result: Result<Void, Error> = Result {
@@ -1071,12 +1070,11 @@ extension TerminalView {
             }
         }
 
-        if let window {
-            panel.beginSheetModal(for: window) { response in
-                guard response == .OK, let destURL = panel.url else { return }
-                MainActor.assumeIsolated { handleURL(destURL) }
-            }
-        } else if panel.runModal() == .OK, let destURL = panel.url {
+        FilePanelService.shared.save(
+            options: Self.replaySaveOptions(defaultName: defaultName),
+            window: window
+        ) { destURL in
+            guard let destURL else { return }
             handleURL(destURL)
         }
     }
