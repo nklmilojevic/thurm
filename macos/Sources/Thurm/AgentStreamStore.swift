@@ -1,8 +1,10 @@
 import AppKit
+import Combine
 import CoreGraphics
 import Darwin
 import Foundation
 import ImageIO
+import Observation
 import UniformTypeIdentifiers
 
 /// Proportional typography scale for macOS Agent Chat, clamped to `10...28` pt relative to `13` pt.
@@ -158,6 +160,257 @@ struct AgentSlashHint: Identifiable, Equatable, Sendable {
     var id: String { command }
 }
 
+/// Scoped theme/typography invalidation carrier observed by Agent Chat views instead of
+/// subscribing to the global `AgentStreamStore.shared` `ObservableObject`.
+@MainActor
+@Observable
+final class AgentChatThemeState {
+    private(set) var revision: UInt64 = 0
+
+    func bump() {
+        revision &+= 1
+    }
+}
+
+/// Scoped per-pane live metadata carrier observed by one `AgentChatPaneView` so background
+/// updates on other panes never invalidate this pane's SwiftUI view tree.
+@MainActor
+@Observable
+final class AgentPaneLiveState {
+    let pane: PaneKey
+    private(set) var paneInfoRevision: UInt64 = 0
+    private(set) var agentStatus: AgentStatus? = nil
+    private(set) var isWorking: Bool = false
+    private(set) var isNeedsUnstructuredInput: Bool = false
+    private(set) var agentName: String = "Agent"
+    private(set) var statusDetail: String? = nil
+    private(set) var gitRoot: String? = nil
+    private(set) var cwd: String? = nil
+    private(set) var queuedPrompt: AgentQueuedPrompt? = nil
+    private(set) var isSending: Bool = false
+
+    init(
+        pane: PaneKey,
+        info: PaneInfo? = nil,
+        queuedPrompt: AgentQueuedPrompt? = nil,
+        isSending: Bool = false
+    ) {
+        self.pane = pane
+        self.queuedPrompt = queuedPrompt
+        self.isSending = isSending
+        sync(info: info, bumpRevision: false)
+    }
+
+    func sync(info: PaneInfo?, bumpRevision: Bool) {
+        let nextStatus = info?.agent?.status
+        if agentStatus != nextStatus { agentStatus = nextStatus }
+
+        let nextWorking = nextStatus == .working
+        if isWorking != nextWorking { isWorking = nextWorking }
+
+        let nextNeedsInput = info?.agent?.status == .needsInput && info?.agent?.permission == nil
+        if isNeedsUnstructuredInput != nextNeedsInput { isNeedsUnstructuredInput = nextNeedsInput }
+
+        let nextName = info?.agent?.name ?? "Agent"
+        if agentName != nextName { agentName = nextName }
+
+        let nextDetail = info?.agent?.statusDetail(blockedKind: info?.blockedKind)
+        if statusDetail != nextDetail { statusDetail = nextDetail }
+
+        let nextGitRoot = info?.git?.root
+        if gitRoot != nextGitRoot { gitRoot = nextGitRoot }
+
+        let nextCwd = info?.cwd
+        if cwd != nextCwd { cwd = nextCwd }
+
+        if bumpRevision {
+            paneInfoRevision &+= 1
+        }
+    }
+
+    func setQueuedPrompt(_ prompt: AgentQueuedPrompt?) {
+        if queuedPrompt != prompt {
+            queuedPrompt = prompt
+        }
+    }
+
+    func setIsSending(_ sending: Bool) {
+        if isSending != sending {
+            isSending = sending
+        }
+    }
+}
+
+/// O(1)-fast-path cache for `AgentChatDisplayItem.turnSummaries(in:gitRoot:cwd:)`.
+/// Retains the previous `Array` value so identical CoW backing storage skips recomputation
+/// without scanning the display item list.
+@MainActor
+final class AgentTurnSummaryCache {
+    private var lastDisplayItems: [AgentChatDisplayItem] = []
+    private var lastGitRoot: String? = nil
+    private var lastCwd: String? = nil
+    private var hasCachedValue = false
+    private var cachedSummaries: [String: AgentTurnSummary] = [:]
+    private(set) var recomputeCount: Int = 0
+
+    func summaries(
+        for displayItems: [AgentChatDisplayItem],
+        gitRoot: String?,
+        cwd: String?
+    ) -> [String: AgentTurnSummary] {
+        if hasCachedValue, lastGitRoot == gitRoot, lastCwd == cwd {
+            let sameStorage = lastDisplayItems.withUnsafeBufferPointer { prev in
+                displayItems.withUnsafeBufferPointer { curr in
+                    prev.count == curr.count && prev.baseAddress == curr.baseAddress
+                }
+            }
+            if sameStorage {
+                return cachedSummaries
+            }
+            if lastDisplayItems == displayItems {
+                lastDisplayItems = displayItems
+                return cachedSummaries
+            }
+        }
+        let computed = AgentChatDisplayItem.turnSummaries(
+            in: displayItems,
+            gitRoot: gitRoot,
+            cwd: cwd
+        )
+        lastDisplayItems = displayItems
+        lastGitRoot = gitRoot
+        lastCwd = cwd
+        cachedSummaries = computed
+        hasCachedValue = true
+        recomputeCount += 1
+        return computed
+    }
+
+    func reset() {
+        lastDisplayItems = []
+        lastGitRoot = nil
+        lastCwd = nil
+        cachedSummaries = [:]
+        hasCachedValue = false
+    }
+}
+
+/// Renderable segment produced by grouping `MarkdownBlock.split(_:)` output for an assistant turn.
+enum AgentAssistantRenderSegment: Identifiable, Equatable, Sendable {
+    case proseRun(id: String, blocks: [MarkdownBlock])
+    case code(id: String, language: String?, body: String)
+    case table(id: String, headers: [String], alignments: [MarkdownBlock.TableAlignment], rows: [[String]])
+    case image(id: String, alt: String, source: String)
+    case rule(id: String)
+
+    var id: String {
+        switch self {
+        case .proseRun(let id, _), .code(let id, _, _), .table(let id, _, _, _),
+             .image(let id, _, _), .rule(let id):
+            return id
+        }
+    }
+}
+
+/// Parsed segments and extracted image sources for one assistant turn body.
+struct AgentParsedAssistantTurn: Equatable, Sendable {
+    let segments: [AgentAssistantRenderSegment]
+    let imageSources: [String]
+}
+
+/// Zero-copy byte-exact wrapper around `String` so caches distinguish canonically equivalent
+/// Unicode forms (e.g. NFC vs NFD) without allocating `Data(text.utf8)` on every lookup.
+struct UTF8ExactStringKey: Hashable, Sendable {
+    let string: String
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.string.utf8.elementsEqual(rhs.string.utf8)
+    }
+
+    nonisolated func hash(into hasher: inout Hasher) {
+        let utf8 = string.utf8
+        hasher.combine(utf8.count)
+        let hashedContiguous = utf8.withContiguousStorageIfAvailable { buf -> Bool in
+            hasher.combine(bytes: UnsafeRawBufferPointer(buf))
+            return true
+        } ?? false
+        if !hashedContiguous {
+            for byte in utf8 {
+                hasher.combine(byte)
+            }
+        }
+    }
+}
+
+/// Bounded cache of parsed assistant Markdown segments so `AgentMacAssistantTurnView` parses
+/// each unique assistant message at most once across body evaluations and scrolls.
+final class AgentAssistantMarkdownCache: @unchecked Sendable {
+    static let shared = AgentAssistantMarkdownCache(maxEntries: 512)
+    static let maxCachedTextBytes = 64 * 1024
+
+    private let cache: BoundedValueCache<UTF8ExactStringKey, AgentParsedAssistantTurn>
+
+    init(maxEntries: Int = 512) {
+        self.cache = BoundedValueCache<UTF8ExactStringKey, AgentParsedAssistantTurn>(maxEntries: maxEntries)
+    }
+
+    var entryCount: Int { cache.entryCount }
+
+    nonisolated static func parseUncached(_ text: String) -> AgentParsedAssistantTurn {
+        let blocks = MarkdownBlock.split(text)
+        var result: [AgentAssistantRenderSegment] = []
+        var imageSources: [String] = []
+        var pendingProse: [MarkdownBlock] = []
+        var idx = 0
+
+        func flushProse() {
+            guard !pendingProse.isEmpty else { return }
+            result.append(.proseRun(id: "p-\(idx)", blocks: pendingProse))
+            pendingProse.removeAll(keepingCapacity: true)
+            idx += 1
+        }
+
+        for block in blocks {
+            switch block {
+            case .prose, .heading, .list, .blockquote:
+                pendingProse.append(block)
+            case .code(let lang, let body):
+                flushProse()
+                result.append(.code(id: "c-\(idx)", language: lang, body: body))
+                idx += 1
+            case .table(let headers, let alignments, let rows):
+                flushProse()
+                result.append(.table(id: "t-\(idx)", headers: headers, alignments: alignments, rows: rows))
+                idx += 1
+            case .image(let alt, let source):
+                flushProse()
+                result.append(.image(id: "i-\(idx)", alt: alt, source: source))
+                imageSources.append(source)
+                idx += 1
+            case .rule:
+                flushProse()
+                result.append(.rule(id: "r-\(idx)"))
+                idx += 1
+            }
+        }
+        flushProse()
+        return AgentParsedAssistantTurn(segments: result, imageSources: imageSources)
+    }
+
+    nonisolated func parsedTurn(for text: String) -> AgentParsedAssistantTurn {
+        guard text.utf8.count <= Self.maxCachedTextBytes else {
+            return Self.parseUncached(text)
+        }
+        return cache.value(forKey: UTF8ExactStringKey(string: text)) {
+            Self.parseUncached(text)
+        }
+    }
+
+    nonisolated func removeAll() {
+        cache.removeAll()
+    }
+}
+
 /// Per-pane coordinator for `CAP_AGENT_STREAM` / `CAP_AGENT_MEDIA` subscriptions, pagination,
 /// permission prompts, media fetching, prompt queuing, and `@file` path completion on macOS.
 @MainActor
@@ -171,9 +424,12 @@ final class AgentStreamStore: ObservableObject {
     @Published private(set) var themeRevision: UInt64 = 0
     @Published private(set) var paneInfoRevision: [PaneKey: UInt64] = [:]
 
+    let themeState = AgentChatThemeState()
+    private var paneStates: [PaneKey: AgentPaneLiveState] = [:]
+    private var turnSummaryCaches: [PaneKey: AgentTurnSummaryCache] = [:]
     private var subscribedPanes: Set<PaneKey> = []
     private var qlTempFilesByPane: [PaneKey: Set<URL>] = [:]
-    private var drainInFlight: Set<PaneKey> = []
+    private(set) var drainInFlight: Set<PaneKey> = []
 
     // MARK: Transport Hooks (overridable in tests)
 
@@ -221,13 +477,51 @@ final class AgentStreamStore: ObservableObject {
         streams[pane]
     }
 
+    func paneState(for pane: PaneKey) -> AgentPaneLiveState {
+        if let existing = paneStates[pane] {
+            return existing
+        }
+        let created = AgentPaneLiveState(
+            pane: pane,
+            info: SessionManager.shared.panes[pane],
+            queuedPrompt: queuedPrompts[pane],
+            isSending: sendingPanes.contains(pane)
+        )
+        paneStates[pane] = created
+        return created
+    }
+
+    func turnSummaryCache(for pane: PaneKey) -> AgentTurnSummaryCache {
+        if let existing = turnSummaryCaches[pane] {
+            return existing
+        }
+        let created = AgentTurnSummaryCache()
+        turnSummaryCaches[pane] = created
+        return created
+    }
+
+    func turnSummaries(
+        for pane: PaneKey,
+        stream: PaneAgentStream,
+        gitRoot: String?,
+        cwd: String?
+    ) -> [String: AgentTurnSummary] {
+        turnSummaryCache(for: pane).summaries(
+            for: stream.displayItems,
+            gitRoot: gitRoot,
+            cwd: cwd
+        )
+    }
+
     func bumpThemeRevision() {
         themeRevision &+= 1
+        themeState.bump()
     }
 
     func notePaneInfoUpdated(_ info: PaneInfo) {
         let key = info.key
         paneInfoRevision[key, default: 0] &+= 1
+        paneStates[key]?.sync(info: info, bumpRevision: true)
         if let permId = info.agent?.permission {
             if pendingPrompts[key]?.promptId != permId {
                 pendingPrompts.removeValue(forKey: key)
@@ -438,19 +732,25 @@ final class AgentStreamStore: ObservableObject {
     // MARK: Sending & Queuing Prompts
 
     func queuePrompt(pane: PaneKey, text: String, attachments: [AgentPendingAttachment]) {
-        queuedPrompts[pane] = AgentQueuedPrompt(text: text, attachments: attachments)
+        let queued = AgentQueuedPrompt(text: text, attachments: attachments)
+        queuedPrompts[pane] = queued
+        paneStates[pane]?.setQueuedPrompt(queued)
     }
 
     func cancelQueuedPrompt(for pane: PaneKey) {
         queuedPrompts.removeValue(forKey: pane)
+        paneStates[pane]?.setQueuedPrompt(nil)
     }
 
     func takeQueuedPromptForEditing(for pane: PaneKey) -> AgentQueuedPrompt? {
-        queuedPrompts.removeValue(forKey: pane)
+        let taken = queuedPrompts.removeValue(forKey: pane)
+        paneStates[pane]?.setQueuedPrompt(nil)
+        return taken
     }
 
     func sendQueuedPromptNow(pane: PaneKey, completion: (@MainActor @Sendable (Result<AgentPromptSubmitOutcome, AgentStoreError>) -> Void)? = nil) {
         guard let queued = queuedPrompts.removeValue(forKey: pane) else { return }
+        paneStates[pane]?.setQueuedPrompt(nil)
         sendPrompt(pane: pane, text: queued.text, attachments: queued.attachments) { result in
             completion?(result)
         }
@@ -461,11 +761,13 @@ final class AgentStreamStore: ObservableObject {
               let queued = queuedPrompts[pane] else { return }
         drainInFlight.insert(pane)
         queuedPrompts.removeValue(forKey: pane)
+        paneStates[pane]?.setQueuedPrompt(nil)
         sendPrompt(pane: pane, text: queued.text, attachments: queued.attachments) { [weak self] result in
             guard let self else { return }
             self.drainInFlight.remove(pane)
             if case .failure = result, self.queuedPrompts[pane] == nil {
                 self.queuedPrompts[pane] = queued
+                self.paneStates[pane]?.setQueuedPrompt(queued)
             }
         }
     }
@@ -511,6 +813,7 @@ final class AgentStreamStore: ObservableObject {
         }
 
         sendingPanes.insert(pane)
+        paneStates[pane]?.setIsSending(true)
         let epoch = connectionEpoch(pane.host)
 
         materializeAttachments(pane: pane, attachments: attachments) { [weak self] resolvedResult in
@@ -520,12 +823,14 @@ final class AgentStreamStore: ObservableObject {
             }
             guard self.connectionEpoch(pane.host) == epoch, self.isConnected(pane.host) else {
                 self.sendingPanes.remove(pane)
+                self.paneStates[pane]?.setIsSending(false)
                 completion(.failure(AgentStoreError(message: "\(pane.host) disconnected")))
                 return
             }
             switch resolvedResult {
             case .failure(let err):
                 self.sendingPanes.remove(pane)
+                self.paneStates[pane]?.setIsSending(false)
                 completion(.failure(err))
             case .success(let paths):
                 let composedText = Self.composePromptText(text: trimmed, attachmentPaths: paths)
@@ -539,6 +844,7 @@ final class AgentStreamStore: ObservableObject {
                         return
                     }
                     self.sendingPanes.remove(pane)
+                    self.paneStates[pane]?.setIsSending(false)
                     if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
                         completion(.failure(AgentStoreError(message: err)))
                         return
@@ -607,7 +913,7 @@ final class AgentStreamStore: ObservableObject {
         }
 
         // Remote host: read any local files off-main, then upload each via `writeTempFileAsync`.
-        Task.detached(priority: .userInitiated) {
+        Task.detached(priority: .userInitiated) { [weak self] in
             var payloads: [(name: String, data: Data)] = []
             for item in attachments {
                 if let data = item.imageData {
@@ -629,12 +935,13 @@ final class AgentStreamStore: ObservableObject {
                 }
             }
             let readyPayloads = payloads
-            await MainActor.run { [weak self] in
-                guard let self else {
+            let store = self
+            await MainActor.run {
+                guard let store else {
                     completion(.failure(AgentStoreError(message: "Cancelled")))
                     return
                 }
-                self.uploadTempPayloads(host: pane.host, payloads: readyPayloads, index: 0, accumulated: [], completion: completion)
+                store.uploadTempPayloads(host: pane.host, payloads: readyPayloads, index: 0, accumulated: [], completion: completion)
             }
         }
     }
@@ -947,13 +1254,26 @@ final class AgentStreamStore: ObservableObject {
         sendingPanes.remove(pane)
         drainInFlight.remove(pane)
         paneInfoRevision.removeValue(forKey: pane)
+        if let state = paneStates.removeValue(forKey: pane) {
+            state.setQueuedPrompt(nil)
+            state.setIsSending(false)
+        }
+        turnSummaryCaches.removeValue(forKey: pane)
         AgentMediaLoader.shared.cancelPane(hostId: pane.host, paneId: pane.id)
         cleanupQLTempFiles(for: pane)
     }
 
     func clearHost(_ host: HostId) {
-        let keys = Set(streams.keys).union(subscribedPanes).union(pendingPrompts.keys).union(queuedPrompts.keys)
-            .union(sendingPanes).union(qlTempFilesByPane.keys)
+        let keys = Set(streams.keys)
+            .union(subscribedPanes)
+            .union(pendingPrompts.keys)
+            .union(queuedPrompts.keys)
+            .union(sendingPanes)
+            .union(qlTempFilesByPane.keys)
+            .union(paneInfoRevision.keys)
+            .union(drainInFlight)
+            .union(paneStates.keys)
+            .union(turnSummaryCaches.keys)
         for key in keys where key.host == host {
             subscribedPanes.remove(key)
             streams.removeValue(forKey: key)
@@ -962,6 +1282,11 @@ final class AgentStreamStore: ObservableObject {
             sendingPanes.remove(key)
             drainInFlight.remove(key)
             paneInfoRevision.removeValue(forKey: key)
+            if let state = paneStates.removeValue(forKey: key) {
+                state.setQueuedPrompt(nil)
+                state.setIsSending(false)
+            }
+            turnSummaryCaches.removeValue(forKey: key)
             cleanupQLTempFiles(for: key)
         }
         AgentMediaLoader.shared.cancelHost(host)
