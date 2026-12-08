@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// Per-window selection state for the right-side todo inspector drawer.
@@ -51,6 +52,7 @@ final class TodoInspectorController: NSViewController {
             onClose: { [weak self] in self?.onClose?() }
         )
         let host = NSHostingController(rootView: root)
+        host.sizingOptions = []
         addChild(host)
         self.hosting = host
         self.view = host.view
@@ -71,6 +73,44 @@ final class TodoInspectorController: NSViewController {
     }
 }
 
+/// Persistent per-inspector inline edit session keyed by `(host, list, itemID)`.
+/// Draft keystrokes live in `draftBox` so only the active editing field observes them
+/// without invalidating `TodoInspectorView` or re-running fuzzy matching, while preserving
+/// an unfinished draft if the row is temporarily collapsed or filtered out.
+@MainActor
+final class TodoEditSession: ObservableObject {
+    struct Target: Equatable, Sendable {
+        let host: HostId
+        let list: TodoListKey
+        let itemID: UInt64
+    }
+
+    @MainActor
+    final class DraftBox: ObservableObject {
+        @Published var text: String = ""
+    }
+
+    @Published private(set) var activeTarget: Target? = nil
+    let draftBox = DraftBox()
+
+    func isEditing(host: HostId, list: TodoListKey, itemID: UInt64) -> Bool {
+        activeTarget == Target(host: host, list: list, itemID: itemID)
+    }
+
+    func beginEditing(host: HostId, list: TodoListKey, item: TodoItem) {
+        let target = Target(host: host, list: list, itemID: item.id)
+        if activeTarget != target {
+            draftBox.text = item.text
+            activeTarget = target
+        }
+    }
+
+    func endEditing() {
+        activeTarget = nil
+        draftBox.text = ""
+    }
+}
+
 // MARK: - SwiftUI Views
 
 struct TodoInspectorView: View {
@@ -82,12 +122,10 @@ struct TodoInspectorView: View {
     @State private var collapsedGroups: Set<String> = []
     @State private var newItemText: String = ""
     @State private var targetGroupTitle: String? = nil
-    @State private var editingItemID: UInt64? = nil
-    @State private var editingText: String = ""
+    @StateObject private var editSession = TodoEditSession()
     @State private var showNewGroupSheet: Bool = false
     @State private var newGroupTitle: String = ""
     @State private var showClearConfirm: Bool = false
-    @State private var hoveredItemID: UInt64? = nil
     @FocusState private var searchFocused: Bool
     @FocusState private var addFocused: Bool
 
@@ -120,10 +158,10 @@ struct TodoInspectorView: View {
                 searchBar
             }
             Divider()
-                .overlay(Color(nsColor: chrome.divider))
+                .overlay { Color(nsColor: chrome.divider) }
             contentArea
             Divider()
-                .overlay(Color(nsColor: chrome.divider))
+                .overlay { Color(nsColor: chrome.divider) }
             footerBar
         }
         .background(Color(nsColor: chrome.surface))
@@ -241,6 +279,7 @@ struct TodoInspectorView: View {
             }
             .buttonStyle(.plain)
             .help("Filter items")
+            .accessibilityLabel("Filter items")
 
             if showCloseButton {
                 Button(action: onClose) {
@@ -251,6 +290,7 @@ struct TodoInspectorView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Hide Todo Inspector")
+                .accessibilityLabel("Hide Todo Inspector")
             }
         }
         .padding(.horizontal, 12)
@@ -280,6 +320,7 @@ struct TodoInspectorView: View {
                         .foregroundStyle(Color(nsColor: chrome.contentTertiary))
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Clear filter")
             }
         }
         .padding(.horizontal, 8)
@@ -292,10 +333,56 @@ struct TodoInspectorView: View {
         .padding(.bottom, 8)
     }
 
+    struct FilteredGroup: Identifiable, Equatable {
+        let id: String
+        let group: TodoGroup
+        let matches: [UInt64: Set<Int>]
+    }
+
+    static func stableGroupKey(title: String, occurrence: Int) -> String {
+        "\(occurrence):\(title)"
+    }
+
+    static func filteredGroups(in list: TodoList, query rawQuery: String) -> [FilteredGroup] {
+        let query = rawQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        var titleCounts: [String: Int] = [:]
+        titleCounts.reserveCapacity(list.groups.count)
+        var out: [FilteredGroup] = []
+        out.reserveCapacity(list.groups.count)
+
+        for g in list.groups {
+            let occurrence = titleCounts[g.title, default: 0]
+            titleCounts[g.title] = occurrence + 1
+            let stableKey = stableGroupKey(title: g.title, occurrence: occurrence)
+
+            if query.isEmpty {
+                out.append(FilteredGroup(id: stableKey, group: g, matches: [:]))
+                continue
+            }
+
+            var matchedItems: [TodoItem] = []
+            var matchMap: [UInt64: Set<Int>] = [:]
+            for item in g.items {
+                if let indices = TodoFuzzyMatch.matchIndices(query: query, in: item.text) {
+                    matchedItems.append(item)
+                    matchMap[item.id] = indices
+                }
+            }
+            if !matchedItems.isEmpty {
+                out.append(FilteredGroup(
+                    id: stableKey,
+                    group: TodoGroup(title: g.title, progress: g.progress, items: matchedItems),
+                    matches: matchMap
+                ))
+            }
+        }
+        return out
+    }
+
     @ViewBuilder
     private var contentArea: some View {
         if let list = activeList, !list.isEmpty {
-            let filtered = filteredGroups(in: list)
+            let filtered = Self.filteredGroups(in: list, query: state.searchText)
             if filtered.isEmpty {
                 VStack(spacing: 8) {
                     Spacer()
@@ -311,8 +398,8 @@ struct TodoInspectorView: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 14) {
-                        ForEach(Array(filtered.enumerated()), id: \.offset) { gi, entry in
-                            groupSection(group: entry.group, groupIndex: gi, matches: entry.matches)
+                        ForEach(filtered) { entry in
+                            groupSection(entry: entry)
                         }
                     }
                     .padding(.horizontal, 12)
@@ -324,39 +411,11 @@ struct TodoInspectorView: View {
         }
     }
 
-    private struct FilteredGroup {
-        let group: TodoGroup
-        let matches: [UInt64: Set<Int>]
-    }
-
-    private func filteredGroups(in list: TodoList) -> [FilteredGroup] {
-        let query = state.searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        if query.isEmpty {
-            return list.groups.map { FilteredGroup(group: $0, matches: [:]) }
-        }
-        var out: [FilteredGroup] = []
-        for g in list.groups {
-            var matchedItems: [TodoItem] = []
-            var matchMap: [UInt64: Set<Int>] = [:]
-            for item in g.items {
-                if let indices = TodoFuzzyMatch.matchIndices(query: query, in: item.text) {
-                    matchedItems.append(item)
-                    matchMap[item.id] = indices
-                }
-            }
-            if !matchedItems.isEmpty {
-                out.append(FilteredGroup(
-                    group: TodoGroup(title: g.title, progress: g.progress, items: matchedItems),
-                    matches: matchMap
-                ))
-            }
-        }
-        return out
-    }
-
     @ViewBuilder
-    private func groupSection(group: TodoGroup, groupIndex: Int, matches: [UInt64: Set<Int>]) -> some View {
-        let collapseKey = "\(groupIndex):\(group.title)"
+    private func groupSection(entry: FilteredGroup) -> some View {
+        let group = entry.group
+        let matches = entry.matches
+        let collapseKey = entry.id
         let isCollapsed = collapsedGroups.contains(collapseKey) && state.searchText.isEmpty
         let progress = group.progressFraction
         let allDone = !group.items.isEmpty && group.items.allSatisfy { $0.status == .done }
@@ -405,169 +464,44 @@ struct TodoInspectorView: View {
             if !isCollapsed {
                 VStack(alignment: .leading, spacing: 3) {
                     ForEach(group.items) { item in
-                        itemRow(item: item, matchedIndices: matches[item.id] ?? [])
-                    }
-                }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func itemRow(item: TodoItem, matchedIndices: Set<Int>) -> some View {
-        let isActive = item.status == .active
-        let isDone = item.status == .done
-        let isHovered = hoveredItemID == item.id
-
-        HStack(alignment: .top, spacing: 8) {
-            Button {
-                store.toggleItem(host: state.activeHost, list: state.activeListKey, id: item.id)
-            } label: {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 4.5, style: .continuous)
-                        .strokeBorder(
-                            isDone
-                                ? Color(nsColor: chrome.info)
-                                : (isActive ? Color(nsColor: chrome.info) : Color(nsColor: chrome.contentTertiary).opacity(0.6)),
-                            lineWidth: 1.4
+                        let isEditing = editSession.isEditing(
+                            host: state.activeHost,
+                            list: state.activeListKey,
+                            itemID: item.id
                         )
-                        .background(
-                            RoundedRectangle(cornerRadius: 4.5, style: .continuous)
-                                .fill(isDone ? Color(nsColor: chrome.info) : Color.clear)
+                        TodoItemRow(
+                            item: item,
+                            matchedIndices: matches[item.id] ?? [],
+                            isEditing: isEditing,
+                            editDraftBox: editSession.draftBox,
+                            chrome: chrome,
+                            onToggle: {
+                                store.toggleItem(host: state.activeHost, list: state.activeListKey, id: item.id)
+                            },
+                            onSetActive: {
+                                store.setStatus(host: state.activeHost, list: state.activeListKey, ids: [item.id], status: .active)
+                            },
+                            onDelete: {
+                                if isEditing {
+                                    editSession.endEditing()
+                                }
+                                store.removeItem(host: state.activeHost, list: state.activeListKey, id: item.id)
+                            },
+                            onBeginEdit: {
+                                editSession.beginEditing(host: state.activeHost, list: state.activeListKey, item: item)
+                            },
+                            onCommitEdit: { updatedText in
+                                store.editItem(host: state.activeHost, list: state.activeListKey, id: item.id, text: updatedText)
+                                editSession.endEditing()
+                            },
+                            onCancelEdit: {
+                                editSession.endEditing()
+                            }
                         )
-                        .frame(width: 15, height: 15)
-                    if isDone {
-                        Image(systemName: "checkmark")
-                            .font(.system(size: 9, weight: .bold))
-                            .foregroundStyle(.white)
-                    } else if isActive {
-                        Circle()
-                            .fill(Color(nsColor: chrome.info))
-                            .frame(width: 5.5, height: 5.5)
                     }
                 }
-                .padding(.top, 1.5)
-            }
-            .buttonStyle(.plain)
-
-            if editingItemID == item.id {
-                TextField("Task text", text: $editingText, onCommit: {
-                    store.editItem(host: state.activeHost, list: state.activeListKey, id: item.id, text: editingText)
-                    editingItemID = nil
-                })
-                .textFieldStyle(.plain)
-                .font(.system(size: 12.5))
-                .onExitCommand { editingItemID = nil }
-            } else {
-                highlightedText(item.text, matched: matchedIndices, done: isDone, active: isActive)
-                    .font(.system(size: 12.5, weight: isActive ? .medium : .regular))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-                    .onTapGesture(count: 2) {
-                        editingText = item.text
-                        editingItemID = item.id
-                    }
-            }
-
-            if isActive {
-                TodoWorkingDots(color: Color(nsColor: chrome.info))
-                    .padding(.top, 5)
-            }
-
-            if isHovered && editingItemID != item.id {
-                HStack(spacing: 3) {
-                    if !isActive && !isDone {
-                        Button {
-                            store.setStatus(host: state.activeHost, list: state.activeListKey, ids: [item.id], status: .active)
-                        } label: {
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 9))
-                                .foregroundStyle(Color(nsColor: chrome.info))
-                                .frame(width: 18, height: 18)
-                        }
-                        .buttonStyle(.plain)
-                        .help("Start task")
-                    }
-                    Button {
-                        store.removeItem(host: state.activeHost, list: state.activeListKey, id: item.id)
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 9, weight: .medium))
-                            .foregroundStyle(Color(nsColor: chrome.contentTertiary))
-                            .frame(width: 18, height: 18)
-                    }
-                    .buttonStyle(.plain)
-                    .help("Remove task")
-                }
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(
-            RoundedRectangle(cornerRadius: 7, style: .continuous)
-                .fill(
-                    isActive
-                        ? Color(nsColor: chrome.info).opacity(chrome.isDark ? 0.18 : 0.12)
-                        : (isHovered ? Color(nsColor: chrome.controlHover) : Color.clear)
-                )
-        )
-        .onHover { hovering in
-            hoveredItemID = hovering ? item.id : (hoveredItemID == item.id ? nil : hoveredItemID)
-        }
-        .contextMenu {
-            if !isActive {
-                Button("Mark Active") {
-                    store.setStatus(host: state.activeHost, list: state.activeListKey, ids: [item.id], status: .active)
-                }
-            }
-            Button(isDone ? "Mark Pending" : "Mark Done") {
-                store.toggleItem(host: state.activeHost, list: state.activeListKey, id: item.id)
-            }
-            Button("Edit") {
-                editingText = item.text
-                editingItemID = item.id
-            }
-            Divider()
-            Button("Delete", role: .destructive) {
-                store.removeItem(host: state.activeHost, list: state.activeListKey, id: item.id)
-            }
-        }
-    }
-
-    private func highlightedText(_ text: String, matched: Set<Int>, done: Bool, active: Bool) -> Text {
-        let baseColor: Color = done
-            ? Color(nsColor: chrome.contentTertiary)
-            : (active ? Color(nsColor: chrome.contentPrimary) : Color(nsColor: chrome.contentPrimary).opacity(0.92))
-        guard !matched.isEmpty else {
-            return Text(text)
-                .foregroundColor(baseColor)
-                .strikethrough(done, color: Color(nsColor: chrome.contentTertiary))
-        }
-        let accent = Color(nsColor: chrome.info)
-        let chars = Array(text)
-        var result = Text("")
-        var runStart = 0
-        var runIsMatch = matched.contains(0)
-        for i in 1...chars.count {
-            let isMatch = i < chars.count ? matched.contains(i) : !runIsMatch
-            if i == chars.count || isMatch != runIsMatch {
-                let slice = String(chars[runStart..<i])
-                let piece: Text
-                if runIsMatch {
-                    piece = Text(slice)
-                        .foregroundColor(accent)
-                        .fontWeight(.bold)
-                        .strikethrough(done, color: Color(nsColor: chrome.contentTertiary))
-                } else {
-                    piece = Text(slice)
-                        .foregroundColor(baseColor)
-                        .strikethrough(done, color: Color(nsColor: chrome.contentTertiary))
-                }
-                result = result + piece
-                runStart = i
-                runIsMatch = isMatch
-            }
-        }
-        return result
     }
 
     private var emptyState: some View {
@@ -629,9 +563,10 @@ struct TodoInspectorView: View {
         VStack(spacing: 6) {
             if showNewGroupSheet {
                 HStack(spacing: 6) {
-                    TextField("Group title…", text: $newGroupTitle, onCommit: submitNewGroup)
+                    TextField("Group title…", text: $newGroupTitle)
                         .textFieldStyle(.plain)
                         .font(.system(size: 12))
+                        .onSubmit(submitNewGroup)
                     Button("Add", action: submitNewGroup)
                         .buttonStyle(.borderedProminent)
                         .controlSize(.mini)
@@ -656,10 +591,11 @@ struct TodoInspectorView: View {
                 Image(systemName: "plus")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(Color(nsColor: chrome.contentTertiary))
-                TextField("Add task…", text: $newItemText, onCommit: submitNewItem)
+                TextField("Add task…", text: $newItemText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 12))
                     .focused($addFocused)
+                    .onSubmit(submitNewItem)
 
                 if let list = activeList, list.summary.active > 0 {
                     Button {
@@ -703,6 +639,202 @@ struct TodoInspectorView: View {
         store.addGroup(host: state.activeHost, list: state.activeListKey, title: title)
         newGroupTitle = ""
         showNewGroupSheet = false
+    }
+}
+
+/// Extracted row view owning local hover state so pointer hover never invalidates
+/// `TodoInspectorView` or re-runs fuzzy matching across the checklist. Active inline edit
+/// drafts live in `TodoEditSession.DraftBox`, observed only while `isEditing` is true.
+@MainActor
+struct TodoItemRow: View {
+    let item: TodoItem
+    let matchedIndices: Set<Int>
+    let isEditing: Bool
+    let editDraftBox: TodoEditSession.DraftBox
+    let chrome: ChromePalette
+    let onToggle: () -> Void
+    let onSetActive: () -> Void
+    let onDelete: () -> Void
+    let onBeginEdit: () -> Void
+    let onCommitEdit: (String) -> Void
+    let onCancelEdit: () -> Void
+
+    @State private var isHovered: Bool = false
+
+    var body: some View {
+        let isActive = item.status == .active
+        let isDone = item.status == .done
+
+        HStack(alignment: .top, spacing: 8) {
+            Button(action: onToggle) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                        .strokeBorder(
+                            isDone
+                                ? Color(nsColor: chrome.info)
+                                : (isActive ? Color(nsColor: chrome.info) : Color(nsColor: chrome.contentTertiary).opacity(0.6)),
+                            lineWidth: 1.4
+                        )
+                        .background(
+                            RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                                .fill(isDone ? Color(nsColor: chrome.info) : Color.clear)
+                        )
+                        .frame(width: 15, height: 15)
+                    if isDone {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 9, weight: .bold))
+                            .foregroundStyle(.white)
+                    } else if isActive {
+                        Circle()
+                            .fill(Color(nsColor: chrome.info))
+                            .frame(width: 5.5, height: 5.5)
+                    }
+                }
+                .padding(.top, 1.5)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel(isDone ? "Mark task pending" : "Mark task done")
+
+            if isEditing {
+                TodoItemInlineEditor(
+                    draftBox: editDraftBox,
+                    onCommit: onCommitEdit,
+                    onCancel: onCancelEdit
+                )
+            } else {
+                Text(Self.highlightedAttributedText(
+                    item.text,
+                    matched: matchedIndices,
+                    done: isDone,
+                    active: isActive,
+                    chrome: chrome
+                ))
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+                .onTapGesture(count: 2) {
+                    onBeginEdit()
+                }
+            }
+
+            if isActive {
+                TodoWorkingDots(color: Color(nsColor: chrome.info))
+                    .padding(.top, 5)
+            }
+
+            if isHovered && !isEditing {
+                HStack(spacing: 3) {
+                    if !isActive && !isDone {
+                        Button(action: onSetActive) {
+                            Image(systemName: "play.fill")
+                                .font(.system(size: 9))
+                                .foregroundStyle(Color(nsColor: chrome.info))
+                                .frame(width: 18, height: 18)
+                        }
+                        .buttonStyle(.plain)
+                        .help("Start task")
+                        .accessibilityLabel("Start task")
+                    }
+                    Button(action: onDelete) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 9, weight: .medium))
+                            .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                            .frame(width: 18, height: 18)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Remove task")
+                    .accessibilityLabel("Remove task")
+                }
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(
+                    isActive
+                        ? Color(nsColor: chrome.info).opacity(chrome.isDark ? 0.18 : 0.12)
+                        : (isHovered ? Color(nsColor: chrome.controlHover) : Color.clear)
+                )
+        )
+        .onHover { hovering in
+            if isHovered != hovering {
+                isHovered = hovering
+            }
+        }
+        .contextMenu {
+            if !isActive {
+                Button("Mark Active", action: onSetActive)
+            }
+            Button(isDone ? "Mark Pending" : "Mark Done", action: onToggle)
+            Button("Edit", action: onBeginEdit)
+            Divider()
+            Button("Delete", role: .destructive, action: onDelete)
+        }
+    }
+
+    static func highlightedAttributedText(
+        _ text: String,
+        matched: Set<Int>,
+        done: Bool,
+        active: Bool,
+        chrome: ChromePalette
+    ) -> AttributedString {
+        let baseColor: Color = done
+            ? Color(nsColor: chrome.contentTertiary)
+            : (active ? Color(nsColor: chrome.contentPrimary) : Color(nsColor: chrome.contentPrimary).opacity(0.92))
+        let baseFont: Font = .system(size: 12.5, weight: active ? .medium : .regular)
+        let strikethrough: Text.LineStyle? = done
+            ? Text.LineStyle(pattern: .solid, color: Color(nsColor: chrome.contentTertiary))
+            : nil
+
+        guard !matched.isEmpty else {
+            var attributed = AttributedString(text)
+            attributed[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = baseFont
+            attributed[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = baseColor
+            if let strikethrough {
+                attributed[AttributeScopes.SwiftUIAttributes.StrikethroughStyleAttribute.self] = strikethrough
+            }
+            return attributed
+        }
+
+        let accent = Color(nsColor: chrome.info)
+        let matchFont: Font = .system(size: 12.5, weight: .bold)
+        let chars = Array(text)
+        var result = AttributedString()
+        var runStart = 0
+        var runIsMatch = matched.contains(0)
+        for i in 1...chars.count {
+            let isMatch = i < chars.count ? matched.contains(i) : !runIsMatch
+            if i == chars.count || isMatch != runIsMatch {
+                var part = AttributedString(String(chars[runStart..<i]))
+                part[AttributeScopes.SwiftUIAttributes.FontAttribute.self] = runIsMatch ? matchFont : baseFont
+                part[AttributeScopes.SwiftUIAttributes.ForegroundColorAttribute.self] = runIsMatch ? accent : baseColor
+                if let strikethrough {
+                    part[AttributeScopes.SwiftUIAttributes.StrikethroughStyleAttribute.self] = strikethrough
+                }
+                result.append(part)
+                runStart = i
+                runIsMatch = isMatch
+            }
+        }
+        return result
+    }
+}
+
+@MainActor
+private struct TodoItemInlineEditor: View {
+    @ObservedObject var draftBox: TodoEditSession.DraftBox
+    let onCommit: (String) -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        TextField("Task text", text: $draftBox.text)
+            .textFieldStyle(.plain)
+            .font(.system(size: 12.5))
+            .onSubmit {
+                onCommit(draftBox.text)
+            }
+            .onExitCommand(perform: onCancel)
     }
 }
 

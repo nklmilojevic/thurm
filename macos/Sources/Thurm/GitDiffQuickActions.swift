@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import QuickLookUI
 import SwiftUI
 
@@ -707,7 +708,10 @@ struct DiffReviewCommentTextView: NSViewRepresentable {
             context.coordinator.suppressTextChange = true
             tv.string = text
             context.coordinator.suppressTextChange = false
-            context.coordinator.updateHeight()
+            let coordinator = context.coordinator
+            DispatchQueue.main.async { [weak coordinator] in
+                coordinator?.updateHeight()
+            }
         }
         if context.coordinator.lastFocusToken != focusToken {
             context.coordinator.lastFocusToken = focusToken
@@ -879,10 +883,10 @@ struct DiffInlineReviewComposer: View {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .fill(Color(nsColor: chrome.canvas))
             )
-            .overlay(
+            .overlay {
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
                     .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.75)
-            )
+            }
 
             HStack(spacing: 8) {
                 if let agent {
