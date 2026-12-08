@@ -1246,4 +1246,102 @@ final class MacOSStateModelsTests: XCTestCase {
         }
         XCTAssertEqual(hops.withLock { $0.count }, 1)
     }
+
+    func testPaneDropZoneClassifiesCenterSwapAndFourSplitEdges() {
+        let rect = CGRect(x: 100, y: 50, width: 400, height: 200)
+
+        XCTAssertEqual(SplitLayoutGeometry.paneDropZone(at: CGPoint(x: 300, y: 150), in: rect), .swap)
+        XCTAssertEqual(SplitLayoutGeometry.paneDropZone(at: CGPoint(x: 213, y: 107), in: rect), .swap)
+        XCTAssertEqual(SplitLayoutGeometry.paneDropZone(at: CGPoint(x: 387, y: 193), in: rect), .swap)
+
+        XCTAssertEqual(SplitLayoutGeometry.paneDropZone(at: CGPoint(x: 120, y: 150), in: rect), .split(.left))
+        XCTAssertEqual(SplitLayoutGeometry.paneDropZone(at: CGPoint(x: 200, y: 150), in: rect), .split(.left))
+        XCTAssertEqual(SplitLayoutGeometry.paneDropZone(at: CGPoint(x: 480, y: 150), in: rect), .split(.right))
+        XCTAssertEqual(SplitLayoutGeometry.paneDropZone(at: CGPoint(x: 400, y: 150), in: rect), .split(.right))
+        XCTAssertEqual(SplitLayoutGeometry.paneDropZone(at: CGPoint(x: 300, y: 70), in: rect), .split(.up))
+        XCTAssertEqual(SplitLayoutGeometry.paneDropZone(at: CGPoint(x: 300, y: 100), in: rect), .split(.up))
+        XCTAssertEqual(SplitLayoutGeometry.paneDropZone(at: CGPoint(x: 300, y: 230), in: rect), .split(.down))
+        XCTAssertEqual(SplitLayoutGeometry.paneDropZone(at: CGPoint(x: 300, y: 200), in: rect), .split(.down))
+
+        let empty = CGRect(x: 10, y: 10, width: 0, height: 0)
+        if case .swap = SplitLayoutGeometry.paneDropZone(at: CGPoint(x: 10, y: 10), in: empty) {
+            XCTFail("Zero-size rect must not resolve to swap")
+        }
+    }
+
+    func testPaneDropTargetHandlesPreviewRectsAndInvalidRegions() {
+        let first = SurfaceKey.pane(.local(1))
+        let second = SurfaceKey.pane(.local(2))
+        let tiledArea = CGRect(x: 8, y: 8, width: 784, height: 584)
+        let leftFrame = CGRect(x: 8, y: 8, width: 388, height: 584)
+        let rightFrame = CGRect(x: 404, y: 8, width: 388, height: 584)
+        let tiledFrames: [(SurfaceKey, CGRect)] = [(first, leftFrame), (second, rightFrame)]
+        let gap: CGFloat = 8
+
+        let swapTarget = SplitLayoutGeometry.paneDropTarget(
+            at: CGPoint(x: rightFrame.midX, y: rightFrame.midY),
+            excluding: first,
+            tiledArea: tiledArea,
+            tiledFrames: tiledFrames,
+            gap: gap
+        )
+        XCTAssertEqual(swapTarget, SplitPaneDropTarget(surface: second, zone: .swap, rect: rightFrame))
+
+        let splitRightTarget = SplitLayoutGeometry.paneDropTarget(
+            at: CGPoint(x: rightFrame.maxX - 20, y: rightFrame.midY),
+            excluding: first,
+            tiledArea: tiledArea,
+            tiledFrames: tiledFrames,
+            gap: gap
+        )
+        XCTAssertEqual(
+            splitRightTarget,
+            SplitPaneDropTarget(
+                surface: second,
+                zone: .split(.right),
+                rect: FloatingGeometry.dockRect(rightFrame, side: .right, gap: gap)
+            )
+        )
+
+        XCTAssertNil(SplitLayoutGeometry.paneDropTarget(
+            at: CGPoint(x: leftFrame.midX, y: leftFrame.midY),
+            excluding: first,
+            tiledArea: tiledArea,
+            tiledFrames: tiledFrames,
+            gap: gap
+        ))
+
+        XCTAssertNil(SplitLayoutGeometry.paneDropTarget(
+            at: CGPoint(x: 2, y: 300),
+            excluding: first,
+            tiledArea: tiledArea,
+            tiledFrames: tiledFrames,
+            gap: gap
+        ))
+        XCTAssertNil(SplitLayoutGeometry.paneDropTarget(
+            at: CGPoint(x: 900, y: 300),
+            excluding: first,
+            tiledArea: tiledArea,
+            tiledFrames: tiledFrames,
+            gap: gap
+        ))
+
+        XCTAssertNil(SplitLayoutGeometry.paneDropTarget(
+            at: CGPoint(x: 400, y: 300),
+            excluding: first,
+            tiledArea: tiledArea,
+            tiledFrames: tiledFrames,
+            gap: gap
+        ))
+
+        let floatingCard = CGRect(x: 450, y: 150, width: 250, height: 250)
+        XCTAssertNil(SplitLayoutGeometry.paneDropTarget(
+            at: CGPoint(x: rightFrame.midX, y: rightFrame.midY),
+            excluding: first,
+            tiledArea: tiledArea,
+            tiledFrames: tiledFrames,
+            occludingFrames: [floatingCard],
+            gap: gap
+        ))
+    }
 }

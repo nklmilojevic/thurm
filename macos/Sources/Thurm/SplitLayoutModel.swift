@@ -488,6 +488,17 @@ struct SplitSurfaceDockTarget: Equatable {
     let rect: CGRect
 }
 
+enum SplitPaneDropZone: Equatable, Sendable {
+    case split(SplitDirName)
+    case swap
+}
+
+struct SplitPaneDropTarget: Equatable, Sendable {
+    let surface: SurfaceKey
+    let zone: SplitPaneDropZone
+    let rect: CGRect
+}
+
 /// Resolved drop target for a floating card drag step.
 enum SplitCardDropResult: Equatable {
     case dock(SplitDockTarget)
@@ -580,6 +591,41 @@ enum SplitLayoutGeometry {
         frames.min(by: { a, b in
             hypot(a.1.midX - center.x, a.1.midY - center.y) < hypot(b.1.midX - center.x, b.1.midY - center.y)
         })?.0
+    }
+
+    static let paneSwapInsetFraction: CGFloat = 0.28
+
+    static func paneDropZone(at point: CGPoint, in rect: CGRect) -> SplitPaneDropZone {
+        let center = rect.insetBy(dx: rect.width * paneSwapInsetFraction, dy: rect.height * paneSwapInsetFraction)
+        if center.width > 0 && center.height > 0 && center.contains(point) {
+            return .swap
+        }
+        return .split(FloatingGeometry.dockSide(point, in: rect))
+    }
+
+    static func paneDropTarget(
+        at point: CGPoint,
+        excluding surface: SurfaceKey,
+        tiledArea: CGRect,
+        tiledFrames: [(SurfaceKey, CGRect)],
+        occludingFrames: [CGRect] = [],
+        gap: CGFloat
+    ) -> SplitPaneDropTarget? {
+        guard tiledArea.contains(point),
+              !occludingFrames.contains(where: { $0.contains(point) }),
+              let (id, rect) = tiledFrames.first(where: { $0.0 != surface && $0.1.contains(point) })
+        else {
+            return nil
+        }
+        let zone = paneDropZone(at: point, in: rect)
+        let previewRect: CGRect
+        switch zone {
+        case .swap:
+            previewRect = rect
+        case .split(let side):
+            previewRect = FloatingGeometry.dockRect(rect, side: side, gap: gap)
+        }
+        return SplitPaneDropTarget(surface: id, zone: zone, rect: previewRect)
     }
 
     static func surfaceDockTarget(at point: CGPoint, excluding surface: SurfaceKey,
