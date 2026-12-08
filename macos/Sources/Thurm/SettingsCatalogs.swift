@@ -37,15 +37,24 @@ final class FontCatalog: ObservableObject {
     func loadIfNeeded() {
         guard !snapshot.isLoaded, loadTask == nil else { return }
         loadTask = Task.detached(priority: .userInitiated) { [weak self] in
-            let built = Self.buildSnapshot()
-            guard !Task.isCancelled else { return }
+            guard let built = Self.buildSnapshot(), !Task.isCancelled else {
+                await self?.clearLoadTaskIfCancelled()
+                return
+            }
             await self?.finishLoad(built)
         }
     }
 
     private func finishLoad(_ built: Snapshot) {
-        guard !Task.isCancelled else { return }
+        guard !Task.isCancelled else {
+            loadTask = nil
+            return
+        }
         snapshot = built
+        loadTask = nil
+    }
+
+    private func clearLoadTaskIfCancelled() {
         loadTask = nil
     }
 
@@ -81,8 +90,12 @@ final class FontCatalog: ObservableObject {
         }
     }
 
-    private nonisolated static func buildSnapshot() -> Snapshot {
+    nonisolated static func buildSnapshot(
+        isCancelled: () -> Bool = { Task.isCancelled }
+    ) -> Snapshot? {
+        guard !isCancelled() else { return nil }
         let collection = CTFontCollectionCreateFromAvailableFonts(nil)
+        guard !isCancelled() else { return nil }
         let descriptors = (CTFontCollectionCreateMatchingFontDescriptors(collection) as? [CTFontDescriptor]) ?? []
 
         var monoFamilies = Set<String>()
@@ -91,6 +104,7 @@ final class FontCatalog: ObservableObject {
         var seenFacesByFamily: [String: Set<String>] = [:]
 
         for descriptor in descriptors {
+            guard !isCancelled() else { return nil }
             guard let family = CTFontDescriptorCopyAttribute(descriptor, kCTFontFamilyNameAttribute) as? String,
                   let name = CTFontDescriptorCopyAttribute(descriptor, kCTFontNameAttribute) as? String
             else { continue }
@@ -116,14 +130,17 @@ final class FontCatalog: ObservableObject {
             }
         }
 
+        guard !isCancelled() else { return nil }
         let monospaced = monoFamilies.sorted {
             $0.localizedStandardCompare($1) == .orderedAscending
         }
+        guard !isCancelled() else { return nil }
         let other = allFamilies.subtracting(monoFamilies).sorted {
             $0.localizedStandardCompare($1) == .orderedAscending
         }
 
         for family in facesByFamily.keys {
+            guard !isCancelled() else { return nil }
             facesByFamily[family]?.sort {
                 let cmp = $0.style.localizedStandardCompare($1.style)
                 return cmp == .orderedSame
@@ -135,9 +152,11 @@ final class FontCatalog: ObservableObject {
         var stylesByFamily: [String: [String]] = [:]
         stylesByFamily.reserveCapacity(facesByFamily.count)
         for (family, faces) in facesByFamily {
+            guard !isCancelled() else { return nil }
             stylesByFamily[family] = uprightStyles(from: faces)
         }
 
+        guard !isCancelled() else { return nil }
         return Snapshot(
             monospaced: monospaced,
             other: other,

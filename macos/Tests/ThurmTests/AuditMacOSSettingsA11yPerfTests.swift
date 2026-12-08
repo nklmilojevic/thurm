@@ -219,11 +219,76 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
 
     // MARK: - 1. P0 Settings & NotificationMatrix & Diagnostics Accessibility Labels
 
-    func testSettingsAccessibilityLabelsAreUniqueAndSpeakable() {
+    func testSettingsAccessibilityLabelsAreUniqueAndSpeakable() throws {
         XCTAssertEqual(SettingsAccessibility.searchSettingsLabel, "Search Settings")
         XCTAssertEqual(SettingsAccessibility.searchFontsLabel, "Search fonts")
         XCTAssertEqual(SettingsAccessibility.clearSearchLabel, "Clear search")
         XCTAssertEqual(SettingsAccessibility.resetLabel(for: "Cursor Blink"), "Reset Cursor Blink")
+        XCTAssertEqual(
+            SettingsAccessibility.resetLabel(for: "Opacity", sectionLabel: "Window"),
+            "Reset Opacity in Window"
+        )
+        XCTAssertEqual(
+            SettingsAccessibility.resetLabel(for: "Opacity", sectionLabel: "Quick Terminal"),
+            "Reset Opacity in Quick Terminal"
+        )
+        XCTAssertEqual(
+            SettingsAccessibility.controlLabel(
+                itemLabel: "Size",
+                sectionLabel: "Fonts",
+                isSearching: false
+            ),
+            "Size"
+        )
+        XCTAssertEqual(
+            SettingsAccessibility.controlLabel(
+                itemLabel: "Size",
+                sectionLabel: "Fonts",
+                isSearching: true
+            ),
+            "Size in Fonts"
+        )
+        XCTAssertEqual(
+            SettingsAccessibility.controlLabel(
+                itemLabel: "Size",
+                sectionLabel: "Quick Terminal",
+                isSearching: true
+            ),
+            "Size in Quick Terminal"
+        )
+        XCTAssertEqual(
+            SettingsAccessibility.controlLabel(
+                itemLabel: "Waiting: Notify",
+                sectionLabel: "Notifications",
+                isSearching: true,
+                override: "Waiting Notify"
+            ),
+            "Waiting Notify"
+        )
+        XCTAssertEqual(
+            SettingsAccessibility.themeChoiceLabel(name: "thurm", own: true),
+            "thurm, Thurm"
+        )
+        XCTAssertEqual(
+            SettingsAccessibility.themeChoiceLabel(name: "Tokyo Night", own: false),
+            "Tokyo Night"
+        )
+        XCTAssertEqual(
+            SettingsAccessibility.movePolicyRuleUpLabel(ruleName: "allow-tests", orderLabel: "#1"),
+            "Move allow-tests (#1) up"
+        )
+        XCTAssertEqual(
+            SettingsAccessibility.movePolicyRuleDownLabel(ruleName: "allow-tests", orderLabel: "#1"),
+            "Move allow-tests (#1) down"
+        )
+        XCTAssertEqual(
+            SettingsAccessibility.editPolicyRuleLabel(ruleName: "allow-tests", orderLabel: "#1"),
+            "Edit allow-tests (#1)"
+        )
+        XCTAssertEqual(
+            SettingsAccessibility.deletePolicyRuleLabel(ruleName: "", orderLabel: "#2"),
+            "Delete rule #2"
+        )
         XCTAssertEqual(SettingsAccessibility.resetNotificationStateLabel(for: "waiting"), "Reset waiting notifications")
         XCTAssertEqual(
             SettingsAccessibility.showInSectionLabel(itemLabel: "Cursor Blink", sectionLabel: "Appearance"),
@@ -252,6 +317,42 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
         XCTAssertTrue(matrixLabels.contains("Waiting Sound"))
         XCTAssertTrue(matrixLabels.contains("Reset waiting notifications"))
 
+        // Search mode disambiguates identically named controls and reset buttons across sections.
+        let searchDoc = try makeCrossSectionSearchFixtureDocument()
+        let searchStore = SettingsStore(isDaemonConnectedProvider: { true })
+        searchStore.loadForTesting(searchDoc, initialSection: "window")
+        let windowOpacity = try XCTUnwrap(searchStore.setting("window.opacity"))
+        let quickOpacity = try XCTUnwrap(searchStore.setting("quick_terminal.opacity"))
+        let fontSize = try XCTUnwrap(searchStore.setting("font.size"))
+        let quickSize = try XCTUnwrap(searchStore.setting("quick_terminal.size"))
+
+        XCTAssertEqual(ResetSlot(item: windowOpacity, store: searchStore).accessibilityLabelText, "Reset Opacity")
+        XCTAssertEqual(SettingControl(item: fontSize, store: searchStore).controlLabel, "Size")
+
+        searchStore.query = "Opacity"
+        XCTAssertEqual(
+            ResetSlot(item: windowOpacity, store: searchStore).accessibilityLabelText,
+            "Reset Opacity in Window"
+        )
+        XCTAssertEqual(
+            ResetSlot(item: quickOpacity, store: searchStore).accessibilityLabelText,
+            "Reset Opacity in Quick Terminal"
+        )
+
+        searchStore.query = "Size"
+        XCTAssertEqual(
+            SettingControl(item: fontSize, store: searchStore).controlLabel,
+            "Size in Fonts"
+        )
+        XCTAssertEqual(
+            SettingControl(item: quickSize, store: searchStore).controlLabel,
+            "Size in Quick Terminal"
+        )
+        XCTAssertEqual(
+            SettingControl(item: fontSize, store: searchStore, accessibilityLabelOverride: "Custom Matrix Label").controlLabel,
+            "Custom Matrix Label"
+        )
+
         // Shared Settings control wrappers carry explicit accessible names independently of placeholder/value.
         var draft = ""
         let binding = Binding(get: { draft }, set: { draft = $0 })
@@ -279,6 +380,99 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
         XCTAssertEqual(themeButton.accessibilityLabel, "Dark Theme")
     }
 
+    private func makeCrossSectionSearchFixtureDocument() throws -> SettingsDocument {
+        let json = """
+        {
+          "config_path": "/tmp/config.toml",
+          "overlay_path": "/tmp/settings.toml",
+          "config_read_only": false,
+          "overlay_exists": true,
+          "sections": [
+            {"id": "window", "label": "Window"},
+            {"id": "fonts", "label": "Fonts"},
+            {"id": "quick_terminal", "label": "Quick Terminal"}
+          ],
+          "settings": [
+            {
+              "key": "window.opacity",
+              "section": "window",
+              "label": "Opacity",
+              "kind": "float",
+              "value": 0.9,
+              "default": 1.0,
+              "file_value": null,
+              "overlay_value": 0.9,
+              "source": "overlay",
+              "doc": "Window opacity.",
+              "options": [],
+              "min": 0.5,
+              "max": 1.0,
+              "row": null,
+              "column": null,
+              "warning": null
+            },
+            {
+              "key": "quick_terminal.opacity",
+              "section": "quick_terminal",
+              "label": "Opacity",
+              "kind": "float",
+              "value": 0.85,
+              "default": 1.0,
+              "file_value": null,
+              "overlay_value": 0.85,
+              "source": "overlay",
+              "doc": "Quick terminal opacity.",
+              "options": [],
+              "min": 0.5,
+              "max": 1.0,
+              "row": null,
+              "column": null,
+              "warning": null
+            },
+            {
+              "key": "font.size",
+              "section": "fonts",
+              "label": "Size",
+              "kind": "float",
+              "value": 13.0,
+              "default": 13.0,
+              "file_value": null,
+              "overlay_value": null,
+              "source": "default",
+              "doc": "Font size.",
+              "options": [],
+              "min": 8.0,
+              "max": 48.0,
+              "row": null,
+              "column": null,
+              "warning": null
+            },
+            {
+              "key": "quick_terminal.size",
+              "section": "quick_terminal",
+              "label": "Size",
+              "kind": "int",
+              "value": 45,
+              "default": 40,
+              "file_value": null,
+              "overlay_value": 45,
+              "source": "overlay",
+              "doc": "Quick terminal height percent.",
+              "options": [],
+              "min": 10,
+              "max": 100,
+              "row": null,
+              "column": null,
+              "warning": null
+            }
+          ],
+          "warnings": [],
+          "error": null
+        }
+        """
+        return try XCTUnwrap(SettingsDocument(json: json))
+    }
+
     func testHostedSettingsViewRendersSectionControlsAndSearchResults() throws {
         let doc = try makeAccessibilityFixtureDocument()
         let store = SettingsStore(isDaemonConnectedProvider: { true })
@@ -288,32 +482,46 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
         defer { window.orderOut(nil) }
         flushHostedLayout(host)
 
-        let promptText: (NSTextField) -> String? = {
-            $0.placeholderString ?? $0.placeholderAttributedString?.string
+        let fieldPromptText: (NSTextField) -> String? = { field in
+            field.placeholderString ?? field.placeholderAttributedString?.string
         }
 
-        // Headless NSHostingView does not materialize SwiftUI AXDescription nodes without an active
-        // VoiceOver/XCUITest AX client, so verify that each section mounts its actual AppKit text
-        // controls (and that RangedNumber's title-only TextField carries its non-empty label).
+        // Verify each section mounts its actual AppKit controls and carries the expected labels.
+        // Note: headless xctest without an active VoiceOver/XCUITest AX client leaves SwiftUI
+        // AXDescription nodes unmaterialized on NSTextField, so we assert AppKit's accessibilityLabel
+        // whenever populated and separately assert SettingControl's resolved accessible label plus
+        // the mounted AppKit field's value and title-backed prompt.
         let appearanceFields = allSubviews(of: host).compactMap { $0 as? NSTextField }
         XCTAssertTrue(
-            appearanceFields.contains { promptText($0) == "Search Settings" },
+            appearanceFields.contains { fieldPromptText($0) == "Search Settings" },
             "Hosted SettingsView must mount the Search Settings field"
         )
-        XCTAssertTrue(
-            appearanceFields.contains { $0.stringValue == "0.9" && promptText($0) == "Window Opacity value" },
-            "Appearance detail pane must mount Window Opacity's labeled numeric field"
+        let opacityField = try XCTUnwrap(
+            appearanceFields.first { $0.stringValue == "0.9" },
+            "Appearance detail pane must mount Window Opacity's numeric field"
+        )
+        if let axLabel = opacityField.accessibilityLabel(), !axLabel.isEmpty {
+            XCTAssertEqual(axLabel, "Window Opacity value")
+        }
+        XCTAssertEqual(fieldPromptText(opacityField), "Window Opacity value")
+        XCTAssertEqual(
+            SettingControl(item: try XCTUnwrap(store.setting("window.opacity")), store: store).controlLabel,
+            "Window Opacity"
         )
 
         store.selectedSection = "terminal"
         flushHostedLayout(host)
         let terminalFields = allSubviews(of: host).compactMap { $0 as? NSTextField }
-        XCTAssertTrue(
-            terminalFields.contains { $0.stringValue == "10000" && promptText($0) == "Scrollback Lines value" },
-            "Terminal detail pane must mount Scrollback Lines's labeled numeric field"
+        let scrollbackField = try XCTUnwrap(
+            terminalFields.first { $0.stringValue == "10000" },
+            "Terminal detail pane must mount Scrollback Lines's numeric field"
         )
+        if let axLabel = scrollbackField.accessibilityLabel(), !axLabel.isEmpty {
+            XCTAssertEqual(axLabel, "Scrollback Lines value")
+        }
+        XCTAssertEqual(fieldPromptText(scrollbackField), "Scrollback Lines value")
         XCTAssertTrue(
-            terminalFields.contains { promptText($0) == "e.g. vscode" },
+            terminalFields.contains { fieldPromptText($0) == "e.g. vscode" },
             "Terminal detail pane must mount the Trusted URL Schemes input"
         )
 
@@ -327,15 +535,23 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
         let searchSecureFields = allSubviews(of: host).compactMap { $0 as? NSSecureTextField }
         XCTAssertTrue(searchSecureFields.isEmpty, "Search for Window Opacity must not mount AI's SecureField")
         let searchFields = allSubviews(of: host).compactMap { $0 as? NSTextField }
-        XCTAssertTrue(
-            searchFields.contains { $0.stringValue == "0.9" && promptText($0) == "Window Opacity value" },
+        let matchedOpacityField = try XCTUnwrap(
+            searchFields.first { $0.stringValue == "0.9" },
             "Search results must mount the matched Window Opacity numeric field"
+        )
+        if let axLabel = matchedOpacityField.accessibilityLabel(), !axLabel.isEmpty {
+            XCTAssertEqual(axLabel, "Window Opacity in Appearance value")
+        }
+        XCTAssertEqual(fieldPromptText(matchedOpacityField), "Window Opacity in Appearance value")
+        XCTAssertEqual(
+            SettingControl(item: try XCTUnwrap(store.setting("window.opacity")), store: store).controlLabel,
+            "Window Opacity in Appearance"
         )
     }
 
-    // MARK: - 2. P1 FontPickerPopover & ThemePickerPopover Cached Filtering
+    // MARK: - 2. P1 FontPickerPopover & ThemePickerPopover First-Render Filtering
 
-    func testFontPickerFilterCacheDefersWorkUntilFirstKeyAndEvaluatesOncePerInputChange() {
+    func testFontPickerPopoverDisplaysLoadedCatalogImmediatelyOnFirstRender() {
         let faces = [
             FontCatalog.FaceEntry(name: "JetBrainsMono-Regular", style: "Regular", title: "JetBrains Mono Regular", isItalic: false),
             FontCatalog.FaceEntry(name: "JetBrainsMono-Bold", style: "Bold", title: "JetBrains Mono Bold", isItalic: false),
@@ -348,11 +564,7 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
             isLoaded: true
         )
 
-        // Cheap initial state performs zero eager filtering before .onChange(initial: true).
-        var cache = FontPickerFilterCache()
-        XCTAssertEqual(cache.evaluationCount, 0)
-
-        let initialKey = FontPickerFilterCache.Key(
+        let initial = FontPickerFilterResult(
             currentValue: "Menlo",
             isNullable: true,
             sameAsFamilyLabel: "Same as family",
@@ -360,19 +572,10 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
             snapshot: snapshot,
             query: ""
         )
-        cache.updateIfNeeded(initialKey)
-        XCTAssertEqual(cache.evaluationCount, 1)
-        XCTAssertEqual(cache.filteredMono, ["JetBrains Mono", "Menlo", "SF Mono"])
-        XCTAssertTrue(cache.hasAnyMatch)
+        XCTAssertEqual(initial.filteredMono, ["JetBrains Mono", "Menlo", "SF Mono"])
+        XCTAssertTrue(initial.hasAnyMatch)
 
-        // Repeated updates with identical key (e.g. pointer hover redraws) do zero work.
-        for _ in 0..<25 {
-            cache.updateIfNeeded(initialKey)
-        }
-        XCTAssertEqual(cache.evaluationCount, 1)
-
-        // Changing query recomputes exactly once.
-        let monoQueryKey = FontPickerFilterCache.Key(
+        let monoQuery = FontPickerFilterResult(
             currentValue: "Menlo",
             isNullable: true,
             sameAsFamilyLabel: "Same as family",
@@ -380,15 +583,38 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
             snapshot: snapshot,
             query: "mono"
         )
-        cache.updateIfNeeded(monoQueryKey)
-        XCTAssertEqual(cache.evaluationCount, 2)
-        XCTAssertEqual(cache.filteredMono, ["JetBrains Mono", "SF Mono"])
-        XCTAssertEqual(cache.filteredFaces.map(\.name), ["JetBrainsMono-Regular", "JetBrainsMono-Bold"])
-        XCTAssertTrue(cache.filteredOther.isEmpty)
-        XCTAssertFalse(cache.showSameAsFamily)
+        XCTAssertEqual(monoQuery.filteredMono, ["JetBrains Mono", "SF Mono"])
+        XCTAssertEqual(monoQuery.filteredFaces.map(\.name), ["JetBrainsMono-Regular", "JetBrainsMono-Bold"])
+        XCTAssertTrue(monoQuery.filteredOther.isEmpty)
+        XCTAssertFalse(monoQuery.showSameAsFamily)
+
+        // Hosting FontPickerPopover with an already-loaded snapshot must render matches on the
+        // very first layout pass (never flashing "No matching fonts").
+        var searchText = ""
+        let popover = FontPickerPopover(
+            currentValue: "Menlo",
+            isNullable: true,
+            sameAsFamilyLabel: "Same as family",
+            currentFamily: "JetBrains Mono",
+            faces: faces,
+            snapshot: snapshot,
+            searchText: Binding(get: { searchText }, set: { searchText = $0 }),
+            onSelect: { _ in }
+        )
+        let (window, host) = renderHostedView(popover, size: NSSize(width: 290, height: 350))
+        defer { window.orderOut(nil) }
+        flushHostedLayout(host)
+
+        let renderedStrings = allSubviews(of: host).compactMap { ($0 as? NSTextField)?.stringValue }
+        XCTAssertFalse(
+            renderedStrings.contains("No matching fonts"),
+            "Loaded FontPickerPopover must not render empty state on initial presentation"
+        )
+        let scrollViews = allSubviews(of: host).compactMap { $0 as? NSScrollView }
+        XCTAssertFalse(scrollViews.isEmpty, "Loaded FontPickerPopover must render the scrollable font list immediately")
     }
 
-    func testThemePickerFilterCacheDefersWorkUntilFirstKeyAndEvaluatesOncePerInputChange() {
+    func testThemePickerPopoverDisplaysMatchesImmediatelyOnFirstRender() {
         let choices = [
             ThemeChoice(name: "thurm", dark: true, own: true),
             ThemeChoice(name: "Tokyo Night", dark: true, own: false),
@@ -396,28 +622,31 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
             ThemeChoice(name: "Solarized Dark", dark: true, own: false),
         ]
 
-        // Cheap initial state performs zero eager filtering in popover init.
-        var cache = ThemePickerFilterCache()
-        XCTAssertEqual(cache.evaluationCount, 0)
+        XCTAssertEqual(ThemeCatalog.filterChoices(choices, current: "thurm", query: "").count, 4)
+        XCTAssertEqual(
+            ThemeCatalog.filterChoices(choices, current: "thurm", query: "latte").map(\.name),
+            ["Catppuccin Latte"]
+        )
 
-        cache.updateIfNeeded(choices: choices, current: "thurm", query: "")
-        XCTAssertEqual(cache.evaluationCount, 1)
-        XCTAssertEqual(cache.filtered.count, 4)
+        var searchText = ""
+        let popover = ThemePickerPopover(
+            currentName: "thurm",
+            choices: choices,
+            searchText: Binding(get: { searchText }, set: { searchText = $0 }),
+            onSelect: { _ in },
+            onChooseFile: nil
+        )
+        let (window, host) = renderHostedView(popover, size: NSSize(width: 310, height: 360))
+        defer { window.orderOut(nil) }
+        flushHostedLayout(host)
 
-        // Identical inputs (e.g. swatch batches or hover transitions) never re-run filtering.
-        for _ in 0..<25 {
-            cache.updateIfNeeded(choices: choices, current: "thurm", query: "")
-        }
-        XCTAssertEqual(cache.evaluationCount, 1)
-
-        // Query change evaluates exactly once.
-        cache.updateIfNeeded(choices: choices, current: "thurm", query: "latte")
-        XCTAssertEqual(cache.evaluationCount, 2)
-        XCTAssertEqual(cache.filtered.map(\.name), ["Catppuccin Latte"])
-
-        // Unchanged query stays cached.
-        cache.updateIfNeeded(choices: choices, current: "thurm", query: "latte")
-        XCTAssertEqual(cache.evaluationCount, 2)
+        let renderedStrings = allSubviews(of: host).compactMap { ($0 as? NSTextField)?.stringValue }
+        XCTAssertFalse(
+            renderedStrings.contains("No matching themes"),
+            "ThemePickerPopover must not render empty state on initial presentation"
+        )
+        let scrollViews = allSubviews(of: host).compactMap { $0 as? NSScrollView }
+        XCTAssertFalse(scrollViews.isEmpty, "ThemePickerPopover must render the scrollable theme list immediately")
     }
 
     // MARK: - 3. P1 PairPhoneSheet Init, Gating & QR Cache
@@ -562,6 +791,34 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
         XCTAssertEqual(cache.key, keyA)
         XCTAssertTrue(cache.image === seededImage)
         XCTAssertEqual(renderCalls.count, 0)
+
+        // Cancellation that happens AFTER off-main QR rendering has already started must still
+        // discard the completed image and leave the seeded cache untouched.
+        let renderEntered = expectation(description: "off-main QR render entered")
+        let releaseRenderer = DispatchSemaphore(value: 0)
+        let inFlightCalls = LockedFlagCounter()
+        let inFlightTask = Task { @MainActor in
+            await PairPhoneQRCache.refreshStep(current: snapshotCache, key: keyB) { key in
+                inFlightCalls.record(isMainThread: Thread.isMainThread)
+                renderEntered.fulfill()
+                releaseRenderer.wait()
+                return PhonePairing.qrCGImage(key.payload, remotes: key.remoteCount)
+            }
+        }
+        await fulfillment(of: [renderEntered], timeout: 5.0)
+        inFlightTask.cancel()
+        releaseRenderer.signal()
+        let inFlightOutcome = await inFlightTask.value
+        if case .unchanged = inFlightOutcome {
+            // expected
+        } else {
+            XCTFail("In-flight cancelled render must return .unchanged after renderer finishes")
+        }
+        cache.apply(inFlightOutcome)
+        XCTAssertEqual(cache.key, keyA)
+        XCTAssertTrue(cache.image === seededImage)
+        XCTAssertEqual(inFlightCalls.count, 1)
+        XCTAssertTrue(inFlightCalls.ranOffMain)
     }
 
     func testPairPhoneQRCGImageEncodesExactPairingPayload() throws {
@@ -605,7 +862,7 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
             }
         )
 
-        let sheet = PairPhoneSheet(remotes: RemoteHosts(), loader: loader)
+        let sheet = PairPhoneSheet(remotes: RemoteHosts(), loader: loader, runAppearanceTasks: false)
         XCTAssertEqual(localDataCounter.count, 0, "PairPhoneSheet.init must not read authorized_keys or /etc/ssh synchronously")
         XCTAssertEqual(hostNameCounter.count, 0, "PairPhoneSheet.init must not query defaultHostName synchronously")
 
@@ -624,9 +881,47 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
         XCTAssertFalse(
             PhonePairing.sheetCanPair(
                 loadingLocalData: true,
+                loadingHost: false,
                 host: "mac.local",
                 port: 22,
                 hostKeys: [],
+                tailnet: "wss://mac.tail1234.ts.net/v1/connect",
+                plain: []
+            )
+        )
+        // Even after local keys finish, an unresolved blank host lookup must withhold the link so
+        // SSH fallback host_keys are not omitted before defaultHostName resolves.
+        XCTAssertFalse(
+            PhonePairing.sheetCanPair(
+                loadingLocalData: false,
+                loadingHost: true,
+                host: "",
+                port: 22,
+                hostKeys: ["SHA256:testkey"],
+                tailnet: "wss://mac.tail1234.ts.net/v1/connect",
+                plain: []
+            )
+        )
+        // If the user explicitly typed a host while initial lookup is still running, pairing is allowed.
+        XCTAssertTrue(
+            PhonePairing.sheetCanPair(
+                loadingLocalData: false,
+                loadingHost: true,
+                host: "custom-mac.local",
+                port: 22,
+                hostKeys: ["SHA256:testkey"],
+                tailnet: "wss://mac.tail1234.ts.net/v1/connect",
+                plain: []
+            )
+        )
+        // Once host discovery completes, intentionally addressless Tailscale pairing is allowed.
+        XCTAssertTrue(
+            PhonePairing.sheetCanPair(
+                loadingLocalData: false,
+                loadingHost: false,
+                host: "",
+                port: 22,
+                hostKeys: ["SHA256:testkey"],
                 tailnet: "wss://mac.tail1234.ts.net/v1/connect",
                 plain: []
             )
@@ -635,6 +930,7 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
         XCTAssertTrue(
             PhonePairing.sheetCanPair(
                 loadingLocalData: false,
+                loadingHost: false,
                 host: "mac.local",
                 port: 22,
                 hostKeys: [],
@@ -840,21 +1136,61 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
         XCTAssertEqual(pickerBuildCount, 1, "ThemedPopupPicker should build and store MenuContent in init")
     }
 
-    func testThemeTweakerWindowPreservesFrameAutosaveAcrossCloseAndReopen() {
+    func testFontCatalogBuildSnapshotExitsEarlyOnCancellation() {
+        XCTAssertNil(FontCatalog.buildSnapshot(isCancelled: { true }))
+
+        var checks = 0
+        let cancelledDuringEnumeration = FontCatalog.buildSnapshot(isCancelled: {
+            checks += 1
+            return checks >= 3
+        })
+        XCTAssertNil(cancelledDuringEnumeration, "FontCatalog.buildSnapshot must abort during descriptor enumeration when cancelled")
+        XCTAssertEqual(checks, 3, "Enumeration must stop on the first cancelled descriptor check")
+    }
+
+    func testThemeTweakerWindowPreservesFrameAutosaveAcrossCloseAndReopen() throws {
+        let autosaveKey = "NSWindow Frame \(ThemeTweakerWindowController.frameAutosaveName)"
+        let previousSavedFrame = UserDefaults.standard.object(forKey: autosaveKey)
+        defer {
+            ThemeTweakerWindowController.shared.close()
+            if let previousSavedFrame {
+                UserDefaults.standard.set(previousSavedFrame, forKey: autosaveKey)
+            } else {
+                UserDefaults.standard.removeObject(forKey: autosaveKey)
+            }
+        }
+        UserDefaults.standard.removeObject(forKey: autosaveKey)
+
         let controller = ThemeTweakerWindowController.shared
         controller.show()
-        XCTAssertEqual(controller.windowForTesting?.frameAutosaveName, ThemeTweakerWindowController.frameAutosaveName)
+        let firstWindow = try XCTUnwrap(controller.windowForTesting)
+        XCTAssertEqual(firstWindow.frameAutosaveName, ThemeTweakerWindowController.frameAutosaveName)
         XCTAssertEqual(ThemeTweakerWindowController.frameAutosaveName, "ThemeTweakerWindow")
+
+        let visible = NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 900)
+        let customFrame = NSRect(
+            x: floor(visible.minX + 73),
+            y: floor(visible.minY + 61),
+            width: 640,
+            height: 610
+        )
+        firstWindow.setFrame(customFrame, display: false)
+        let appliedFirstFrame = firstWindow.frame
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
 
         controller.close()
         controller.show()
-        defer { controller.close() }
 
+        let reopenedWindow = try XCTUnwrap(controller.windowForTesting)
         XCTAssertEqual(
-            controller.windowForTesting?.frameAutosaveName,
+            reopenedWindow.frameAutosaveName,
             ThemeTweakerWindowController.frameAutosaveName,
             "Reopened ThemeTweakerWindow must still own its frameAutosaveName"
         )
+        XCTAssertEqual(reopenedWindow.frame.origin.x, appliedFirstFrame.origin.x, accuracy: 1.0)
+        XCTAssertEqual(reopenedWindow.frame.origin.y, appliedFirstFrame.origin.y, accuracy: 1.0)
+        XCTAssertEqual(reopenedWindow.frame.size.width, appliedFirstFrame.size.width, accuracy: 1.0)
+        XCTAssertEqual(reopenedWindow.frame.size.height, appliedFirstFrame.size.height, accuracy: 1.0)
     }
 
     func testStableCheckIdentityPreventsCollisionsWithLiteralSuffixedIDs() {
@@ -915,6 +1251,7 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
         }
         wait(for: [moveDone], timeout: 2.0)
         XCTAssertEqual(vm.editableRuleEntries.map(\.id), [idB, idA])
+        XCTAssertEqual(vm.editableRules, vm.editableRuleEntries.map(\.rule))
 
         // Editing ruleA in place (changing name and action) keeps its UUID attached.
         let editedA = AgentPolicyRule(name: "ask-tests", action: .ask, tools: ["Bash"])
@@ -925,6 +1262,7 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
         }
         wait(for: [editDone], timeout: 2.0)
         XCTAssertEqual(vm.editableRuleEntries.map(\.id), [idB, idA])
+        XCTAssertEqual(vm.editableRules, vm.editableRuleEntries.map(\.rule))
         XCTAssertEqual(vm.editableRuleEntries[1].rule.name, "ask-tests")
         XCTAssertEqual(vm.editableRuleEntries[1].rule.action, .ask)
     }

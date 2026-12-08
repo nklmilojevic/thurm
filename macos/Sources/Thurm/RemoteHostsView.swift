@@ -415,6 +415,7 @@ extension View {
 private struct RemoteHostSheets: ViewModifier {
     @ObservedObject var store: SettingsStore
     @ObservedObject private var remotes = RemoteHosts.shared
+    @Environment(\.settingsTheme) private var theme
 
     func body(content: Content) -> some View {
         content.sheet(item: $remotes.sheet) { sheet in
@@ -425,8 +426,8 @@ private struct RemoteHostSheets: ViewModifier {
                 case .pairPhone: PairPhoneSheet(remotes: remotes)
                 }
             }
-            .environment(\.settingsTheme, store.theme)
-            .preferredColorScheme(store.theme.colorScheme)
+            .environment(\.settingsTheme, theme)
+            .preferredColorScheme(theme.colorScheme)
         }
     }
 }

@@ -133,8 +133,8 @@ struct WireGuardSettingsView: View {
                     )
                 }
             }
-            .environment(\.settingsTheme, store.theme)
-            .preferredColorScheme(store.theme.colorScheme)
+            .environment(\.settingsTheme, theme)
+            .preferredColorScheme(theme.colorScheme)
         }
         .alert(
             pendingDelete?.isReadOnlyOverride == true

@@ -1186,17 +1186,24 @@ enum PhonePairing {
         return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
     }
 
-    /// Sheet-level pairing readiness: waits for initial local host-key discovery so cached Tailscale
-    /// routes never export a partial pairing link with an empty `host_keys` array.
+    /// Sheet-level pairing readiness: waits for initial local host-key discovery and initial host
+    /// lookup (while the host field is still blank) so cached Tailscale routes never export a
+    /// partial pairing link with `host_keys: []`. Once host discovery finishes, intentionally
+    /// addressless Tailscale pairing remains allowed.
     static func sheetCanPair(
         loadingLocalData: Bool,
+        loadingHost: Bool = false,
         host: String,
         port: Int,
         hostKeys: [String],
         tailnet: String?,
         plain: [String]
     ) -> Bool {
-        !loadingLocalData && canPair(host: host, port: port, hostKeys: hostKeys, tailnet: tailnet, plain: plain)
+        guard !loadingLocalData else { return false }
+        if loadingHost && host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return false
+        }
+        return canPair(host: host, port: port, hostKeys: hostKeys, tailnet: tailnet, plain: plain)
     }
 
     /// Classifies local SSH devices and sync-only writers only after local device discovery finishes,
@@ -1332,6 +1339,7 @@ struct PairPhoneLoader: Sendable {
 struct PairPhoneSheet: View {
     @ObservedObject var remotes: RemoteHosts
     var loader: PairPhoneLoader = .live
+    var runAppearanceTasks: Bool = true
     @State private var host = ""
     @State private var loadingHost = true
     @State private var port = 22
@@ -1399,6 +1407,7 @@ struct PairPhoneSheet: View {
     private var canPair: Bool {
         PhonePairing.sheetCanPair(
             loadingLocalData: loadingLocalData,
+            loadingHost: loadingHost,
             host: host,
             port: port,
             hostKeys: hostKeys,
@@ -1594,6 +1603,7 @@ struct PairPhoneSheet: View {
             qrCache.apply(outcome)
         }
         .onAppear {
+            guard runAppearanceTasks else { return }
             checkRemoteLogin()
             checkCLI()
             loadRemoteHosts()
@@ -1607,6 +1617,7 @@ struct PairPhoneSheet: View {
             }
         }
         .onReceive(NotificationCenter.default.publisher(for: Core.localDaemonConnectionDidChangeNotification)) { _ in
+            guard runAppearanceTasks else { return }
             loadLocalSyncIdentity()
             PhonePairing.flushPendingPushRevokes(for: localHost, completion: {
                 loadTrustedSyncWriters()

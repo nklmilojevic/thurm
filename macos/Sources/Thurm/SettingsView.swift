@@ -7,8 +7,54 @@ enum SettingsAccessibility {
     static let clearSearchLabel = "Clear search"
     static let searchFontsLabel = "Search fonts"
 
-    static func resetLabel(for itemLabel: String) -> String {
-        "Reset \(itemLabel)"
+    static func resetLabel(for itemLabel: String, sectionLabel: String? = nil) -> String {
+        if let sectionLabel, !sectionLabel.isEmpty {
+            return "Reset \(itemLabel) in \(sectionLabel)"
+        }
+        return "Reset \(itemLabel)"
+    }
+
+    static func controlLabel(
+        itemLabel: String,
+        sectionLabel: String?,
+        isSearching: Bool,
+        override: String? = nil
+    ) -> String {
+        if let override {
+            return override
+        }
+        if isSearching, let sectionLabel, !sectionLabel.isEmpty {
+            return "\(itemLabel) in \(sectionLabel)"
+        }
+        return itemLabel
+    }
+
+    static func themeChoiceLabel(name: String, own: Bool) -> String {
+        own ? "\(name), Thurm" : name
+    }
+
+    static func policyRuleTargetLabel(ruleName: String, orderLabel: String) -> String {
+        let trimmed = ruleName.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return "rule \(orderLabel)"
+        }
+        return "\(trimmed) (\(orderLabel))"
+    }
+
+    static func movePolicyRuleUpLabel(ruleName: String, orderLabel: String) -> String {
+        "Move \(policyRuleTargetLabel(ruleName: ruleName, orderLabel: orderLabel)) up"
+    }
+
+    static func movePolicyRuleDownLabel(ruleName: String, orderLabel: String) -> String {
+        "Move \(policyRuleTargetLabel(ruleName: ruleName, orderLabel: orderLabel)) down"
+    }
+
+    static func editPolicyRuleLabel(ruleName: String, orderLabel: String) -> String {
+        "Edit \(policyRuleTargetLabel(ruleName: ruleName, orderLabel: orderLabel))"
+    }
+
+    static func deletePolicyRuleLabel(ruleName: String, orderLabel: String) -> String {
+        "Delete \(policyRuleTargetLabel(ruleName: ruleName, orderLabel: orderLabel))"
     }
 
     static func resetNotificationStateLabel(for state: String) -> String {
@@ -1083,6 +1129,11 @@ struct ResetSlot: View {
     let store: SettingsStore
     @Environment(\.settingsTheme) private var theme
 
+    var accessibilityLabelText: String {
+        let sectionLabel = store.query.isEmpty ? nil : (store.doc?.label(ofSection: item.section) ?? item.section)
+        return SettingsAccessibility.resetLabel(for: item.label, sectionLabel: sectionLabel)
+    }
+
     var body: some View {
         Group {
             if item.isOverridden {
@@ -1096,7 +1147,7 @@ struct ResetSlot: View {
                         .background(theme.controlFill, in: Circle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel(SettingsAccessibility.resetLabel(for: item.label))
+                .accessibilityLabel(accessibilityLabelText)
                 .help("Reset to the config.toml or default value")
             } else {
                 Color.clear
@@ -1156,14 +1207,20 @@ private struct RowLabel: View {
 // MARK: - Controls
 
 /// The control of one setting, by its kind.
-private struct SettingControl: View {
+struct SettingControl: View {
     let item: SettingItem
     let store: SettingsStore
     var accessibilityLabelOverride: String? = nil
     @Environment(\.settingsTheme) private var theme
 
-    private var controlLabel: String {
-        accessibilityLabelOverride ?? item.label
+    var controlLabel: String {
+        let sectionLabel = store.doc?.label(ofSection: item.section) ?? item.section
+        return SettingsAccessibility.controlLabel(
+            itemLabel: item.label,
+            sectionLabel: sectionLabel,
+            isSearching: !store.query.isEmpty,
+            override: accessibilityLabelOverride
+        )
     }
 
     var body: some View {
@@ -1509,25 +1566,15 @@ private struct FontPicker: View {
     }
 }
 
-/// Cached filtered lists for `FontPickerPopover` so pointer hover never re-runs CoreText filtering.
-struct FontPickerFilterCache: Equatable {
-    struct Key: Equatable {
-        let currentValue: String
-        let isNullable: Bool
-        let sameAsFamilyLabel: String
-        let faces: [FontCatalog.FaceEntry]
-        let snapshot: FontCatalog.Snapshot
-        let query: String
-    }
-
-    private(set) var key: Key?
-    private(set) var selectedKey = ""
-    private(set) var filteredFaces: [FontCatalog.FaceEntry] = []
-    private(set) var filteredMono: [String] = []
-    private(set) var filteredOther: [String] = []
-    private(set) var showSameAsFamily = false
-    private(set) var showUnknownSelected = false
-    private(set) var evaluationCount = 0
+/// Filtered font lists computed once per `FontPickerPopover.body` evaluation.
+/// Hover state lives inside `FontOptionRow`, so pointer hover never re-runs filtering.
+struct FontPickerFilterResult: Equatable {
+    let selectedKey: String
+    let filteredFaces: [FontCatalog.FaceEntry]
+    let filteredMono: [String]
+    let filteredOther: [String]
+    let showSameAsFamily: Bool
+    let showUnknownSelected: Bool
 
     var hasAnyMatch: Bool {
         showSameAsFamily
@@ -1537,8 +1584,6 @@ struct FontPickerFilterCache: Equatable {
             || !filteredOther.isEmpty
     }
 
-    init() {}
-
     init(
         currentValue: String,
         isNullable: Bool,
@@ -1547,66 +1592,29 @@ struct FontPickerFilterCache: Equatable {
         snapshot: FontCatalog.Snapshot,
         query: String
     ) {
-        updateIfNeeded(Key(
-            currentValue: currentValue,
-            isNullable: isNullable,
-            sameAsFamilyLabel: sameAsFamilyLabel,
-            faces: faces,
-            snapshot: snapshot,
-            query: query
-        ))
-    }
-
-    mutating func updateIfNeeded(_ nextKey: Key) {
-        guard nextKey != key else { return }
-        key = nextKey
-        let computed = Self.compute(for: nextKey)
-        selectedKey = computed.selectedKey
-        filteredFaces = computed.filteredFaces
-        filteredMono = computed.filteredMono
-        filteredOther = computed.filteredOther
-        showSameAsFamily = computed.showSameAsFamily
-        showUnknownSelected = computed.showUnknownSelected
-        evaluationCount += 1
-    }
-
-    private struct Computed {
-        let selectedKey: String
-        let filteredFaces: [FontCatalog.FaceEntry]
-        let filteredMono: [String]
-        let filteredOther: [String]
-        let showSameAsFamily: Bool
-        let showUnknownSelected: Bool
-    }
-
-    private static func compute(for key: Key) -> Computed {
-        let selectedKey: String
-        if !key.isNullable && key.currentValue.isEmpty {
-            selectedKey = key.snapshot.monospaced.first ?? ""
+        let resolvedSelectedKey: String
+        if !isNullable && currentValue.isEmpty {
+            resolvedSelectedKey = snapshot.monospaced.first ?? ""
         } else {
-            selectedKey = key.currentValue.isEmpty ? key.sameAsFamilyLabel : key.currentValue
+            resolvedSelectedKey = currentValue.isEmpty ? sameAsFamilyLabel : currentValue
         }
-        let trimmedQuery = key.query.trimmingCharacters(in: .whitespacesAndNewlines)
-        let filteredFaces = FontCatalog.filterFaces(key.faces, query: trimmedQuery)
-        let filteredMono = FontCatalog.filterFamilies(key.snapshot.monospaced, query: trimmedQuery)
-        let filteredOther = FontCatalog.filterFamilies(key.snapshot.other, query: trimmedQuery)
-        let hasKnownSelection = selectedKey == key.sameAsFamilyLabel
-            || key.faces.contains { $0.name == selectedKey }
-            || key.snapshot.monospaced.contains(selectedKey)
-            || key.snapshot.other.contains(selectedKey)
-        let showSameAsFamily = key.isNullable
-            && (trimmedQuery.isEmpty || key.sameAsFamilyLabel.localizedCaseInsensitiveContains(trimmedQuery))
-        let showUnknownSelected = !selectedKey.isEmpty
+        let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filteredFaces = FontCatalog.filterFaces(faces, query: trimmedQuery)
+        let filteredMono = FontCatalog.filterFamilies(snapshot.monospaced, query: trimmedQuery)
+        let filteredOther = FontCatalog.filterFamilies(snapshot.other, query: trimmedQuery)
+        let hasKnownSelection = resolvedSelectedKey == sameAsFamilyLabel
+            || faces.contains { $0.name == resolvedSelectedKey }
+            || snapshot.monospaced.contains(resolvedSelectedKey)
+            || snapshot.other.contains(resolvedSelectedKey)
+        self.selectedKey = resolvedSelectedKey
+        self.filteredFaces = filteredFaces
+        self.filteredMono = filteredMono
+        self.filteredOther = filteredOther
+        self.showSameAsFamily = isNullable
+            && (trimmedQuery.isEmpty || sameAsFamilyLabel.localizedCaseInsensitiveContains(trimmedQuery))
+        self.showUnknownSelected = !resolvedSelectedKey.isEmpty
             && !hasKnownSelection
-            && (trimmedQuery.isEmpty || selectedKey.localizedCaseInsensitiveContains(trimmedQuery))
-        return Computed(
-            selectedKey: selectedKey,
-            filteredFaces: filteredFaces,
-            filteredMono: filteredMono,
-            filteredOther: filteredOther,
-            showSameAsFamily: showSameAsFamily,
-            showUnknownSelected: showUnknownSelected
-        )
+            && (trimmedQuery.isEmpty || resolvedSelectedKey.localizedCaseInsensitiveContains(trimmedQuery))
     }
 }
 
@@ -1652,7 +1660,7 @@ private struct FontOptionRow: View {
 }
 
 @MainActor
-private struct FontPickerPopover: View {
+struct FontPickerPopover: View {
     let currentValue: String
     let isNullable: Bool
     let sameAsFamilyLabel: String
@@ -1664,10 +1672,9 @@ private struct FontPickerPopover: View {
 
     @Environment(\.settingsTheme) private var theme
     @FocusState private var searchFocused: Bool
-    @State private var filterCache = FontPickerFilterCache()
 
-    private var filterKey: FontPickerFilterCache.Key {
-        FontPickerFilterCache.Key(
+    var body: some View {
+        let filtered = FontPickerFilterResult(
             currentValue: currentValue,
             isNullable: isNullable,
             sameAsFamilyLabel: sameAsFamilyLabel,
@@ -1675,10 +1682,6 @@ private struct FontPickerPopover: View {
             snapshot: snapshot,
             query: searchText
         )
-    }
-
-    var body: some View {
-        let cache = filterCache
         VStack(spacing: 0) {
             HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass")
@@ -1729,7 +1732,7 @@ private struct FontPickerPopover: View {
                         .foregroundStyle(theme.secondaryText)
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else if !cache.hasAnyMatch {
+            } else if !filtered.hasAnyMatch {
                 VStack(spacing: 6) {
                     Text("No matching fonts")
                         .font(.callout.weight(.medium))
@@ -1743,46 +1746,46 @@ private struct FontPickerPopover: View {
             } else {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
-                        if cache.showSameAsFamily {
+                        if filtered.showSameAsFamily {
                             FontOptionRow(
                                 title: sameAsFamilyLabel,
-                                isSelected: sameAsFamilyLabel == cache.selectedKey,
+                                isSelected: sameAsFamilyLabel == filtered.selectedKey,
                                 onSelect: { onSelect(sameAsFamilyLabel) }
                             )
                         }
-                        if cache.showUnknownSelected {
+                        if filtered.showUnknownSelected {
                             FontOptionRow(
-                                title: cache.selectedKey,
+                                title: filtered.selectedKey,
                                 isSelected: true,
-                                onSelect: { onSelect(cache.selectedKey) }
+                                onSelect: { onSelect(filtered.selectedKey) }
                             )
                         }
-                        if !cache.filteredFaces.isEmpty {
+                        if !filtered.filteredFaces.isEmpty {
                             sectionTitle("Faces of \(currentFamily)")
-                            ForEach(cache.filteredFaces, id: \.name) { face in
+                            ForEach(filtered.filteredFaces, id: \.name) { face in
                                 FontOptionRow(
                                     title: face.title,
-                                    isSelected: face.name == cache.selectedKey,
+                                    isSelected: face.name == filtered.selectedKey,
                                     onSelect: { onSelect(face.name) }
                                 )
                             }
                         }
-                        if !cache.filteredMono.isEmpty {
+                        if !filtered.filteredMono.isEmpty {
                             sectionTitle("Monospaced")
-                            ForEach(cache.filteredMono, id: \.self) { family in
+                            ForEach(filtered.filteredMono, id: \.self) { family in
                                 FontOptionRow(
                                     title: family,
-                                    isSelected: family == cache.selectedKey,
+                                    isSelected: family == filtered.selectedKey,
                                     onSelect: { onSelect(family) }
                                 )
                             }
                         }
-                        if !cache.filteredOther.isEmpty {
+                        if !filtered.filteredOther.isEmpty {
                             sectionTitle("All Families")
-                            ForEach(cache.filteredOther, id: \.self) { family in
+                            ForEach(filtered.filteredOther, id: \.self) { family in
                                 FontOptionRow(
                                     title: family,
-                                    isSelected: family == cache.selectedKey,
+                                    isSelected: family == filtered.selectedKey,
                                     onSelect: { onSelect(family) }
                                 )
                             }
@@ -1796,9 +1799,6 @@ private struct FontPickerPopover: View {
         .background(theme.cardBackground)
         .onAppear {
             searchFocused = true
-        }
-        .onChange(of: filterKey, initial: true) { _, nextKey in
-            filterCache.updateIfNeeded(nextKey)
         }
     }
 
@@ -2243,10 +2243,10 @@ private struct ThemeRow: View {
                 } else {
                     VStack(alignment: .leading, spacing: 2.5) {
                         Text("Dark")
-                            .font(.system(size: 13, weight: .regular))
+                            .font(theme.font(size: 13, weight: .regular))
                             .foregroundStyle(theme.primaryText)
                         Text("Theme used when macOS or Thurm is in dark appearance.")
-                            .font(.system(size: 11.5))
+                            .font(theme.font(size: 11.5))
                             .foregroundStyle(theme.secondaryText)
                     }
                 }

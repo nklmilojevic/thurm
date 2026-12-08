@@ -573,48 +573,6 @@ struct ThemePickerButton: View {
     }
 }
 
-extension ThemeChoice: Equatable {
-    static func == (lhs: ThemeChoice, rhs: ThemeChoice) -> Bool {
-        lhs.name == rhs.name && lhs.dark == rhs.dark && lhs.own == rhs.own
-    }
-}
-
-/// Cached filtered result for `ThemePickerPopover` so pointer hover never re-runs filtering.
-struct ThemePickerFilterCache {
-    struct Key: Equatable {
-        let currentName: String
-        let query: String
-        let choices: [ThemeChoice]
-
-        init(choices: [ThemeChoice], current: String, query: String) {
-            self.currentName = current
-            self.query = query
-            self.choices = choices
-        }
-    }
-
-    private(set) var key: Key?
-    private(set) var filtered: [ThemeChoice] = []
-    private(set) var evaluationCount = 0
-
-    init() {}
-
-    init(choices: [ThemeChoice], current: String, query: String) {
-        updateIfNeeded(Key(choices: choices, current: current, query: query))
-    }
-
-    mutating func updateIfNeeded(_ nextKey: Key) {
-        guard nextKey != key else { return }
-        key = nextKey
-        filtered = ThemeCatalog.filterChoices(nextKey.choices, current: nextKey.currentName, query: nextKey.query)
-        evaluationCount += 1
-    }
-
-    mutating func updateIfNeeded(choices: [ThemeChoice], current: String, query: String) {
-        updateIfNeeded(Key(choices: choices, current: current, query: query))
-    }
-}
-
 @MainActor
 private struct ThemeChoiceRow: View {
     let choice: ThemeChoice
@@ -669,14 +627,14 @@ private struct ThemeChoiceRow: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(label)
+        .accessibilityLabel(SettingsAccessibility.themeChoiceLabel(name: label, own: choice.own))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .onHover { isHovered = $0 }
     }
 }
 
 @MainActor
-private struct ThemePickerPopover: View {
+struct ThemePickerPopover: View {
     let currentName: String
     let choices: [ThemeChoice]
     @Binding var searchText: String
@@ -686,14 +644,9 @@ private struct ThemePickerPopover: View {
     @Environment(\.settingsTheme) private var theme
     @ObservedObject private var catalog = ThemeCatalog.shared
     @FocusState private var searchFocused: Bool
-    @State private var filterCache = ThemePickerFilterCache()
-
-    private var filterKey: ThemePickerFilterCache.Key {
-        ThemePickerFilterCache.Key(choices: choices, current: currentName, query: searchText)
-    }
 
     var body: some View {
-        let filtered = filterCache.filtered
+        let filtered = ThemeCatalog.filterChoices(choices, current: currentName, query: searchText)
         VStack(spacing: 0) {
             HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass")
@@ -787,9 +740,6 @@ private struct ThemePickerPopover: View {
         .onAppear {
             catalog.loadCatalogLazily(for: choices)
             searchFocused = true
-        }
-        .onChange(of: filterKey, initial: true) { _, nextKey in
-            filterCache.updateIfNeeded(nextKey)
         }
     }
 }

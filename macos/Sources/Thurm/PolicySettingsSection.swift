@@ -168,10 +168,16 @@ final class PolicySettingsViewModel: ObservableObject {
     @Published var auditMaxEntriesText: String = "1000"
     @Published private(set) var source: String = "default"
     @Published private(set) var lockedDefault: AgentPolicyDefault?
-    @Published private(set) var fileDenyRules: [AgentPolicyRule] = []
     @Published private(set) var fileDenyRuleEntries: [IdentifiedRule] = []
-    @Published private(set) var editableRules: [AgentPolicyRule] = []
     @Published private(set) var editableRuleEntries: [IdentifiedRule] = []
+
+    var fileDenyRules: [AgentPolicyRule] {
+        fileDenyRuleEntries.map(\.rule)
+    }
+
+    var editableRules: [AgentPolicyRule] {
+        editableRuleEntries.map(\.rule)
+    }
     @Published private(set) var loadError: String?
     @Published var saveError: String?
     @Published private(set) var isSaving = false
@@ -200,9 +206,7 @@ final class PolicySettingsViewModel: ObservableObject {
         source = snapshot.source
         lockedDefault = snapshot.lockedDefault
         fileDenyRuleEntries = Self.reconcileEntries(existing: fileDenyRuleEntries, nextRules: snapshot.fileDenyRules)
-        fileDenyRules = snapshot.fileDenyRules
         editableRuleEntries = Self.reconcileEntries(existing: editableRuleEntries, nextRules: snapshot.rules)
-        editableRules = snapshot.rules
         loadError = snapshot.error
     }
 
@@ -320,7 +324,6 @@ final class PolicySettingsViewModel: ObservableObject {
         ) { [weak self] err in
             if err == nil {
                 self?.editableRuleEntries = nextEntries
-                self?.editableRules = nextRules
             }
             completion(err)
         }
@@ -456,8 +459,8 @@ struct PolicySettingsSection: View {
                     model: model,
                     onDismiss: { activeSheet = nil }
                 )
-                .environment(\.settingsTheme, store.theme)
-                .preferredColorScheme(store.theme.colorScheme)
+                .environment(\.settingsTheme, theme)
+                .preferredColorScheme(theme.colorScheme)
             case .edit(let index, let rule):
                 PolicyRuleEditorSheet(
                     existingIndex: index,
@@ -465,8 +468,8 @@ struct PolicySettingsSection: View {
                     model: model,
                     onDismiss: { activeSheet = nil }
                 )
-                .environment(\.settingsTheme, store.theme)
-                .preferredColorScheme(store.theme.colorScheme)
+                .environment(\.settingsTheme, theme)
+                .preferredColorScheme(theme.colorScheme)
             }
         }
         .alert(
@@ -695,8 +698,7 @@ struct PolicySettingsSection: View {
             SettingsCard {
                 VStack(alignment: .leading, spacing: 0) {
                     if !model.fileDenyRuleEntries.isEmpty {
-                        ForEach(model.fileDenyRuleEntries) { entry in
-                            let index = model.fileDenyRuleEntries.firstIndex(where: { $0.id == entry.id }) ?? 0
+                        ForEach(Array(model.fileDenyRuleEntries.enumerated()), id: \.element.id) { index, entry in
                             if index > 0 {
                                 ThemedHairline().padding(.leading, 14)
                             }
@@ -732,8 +734,7 @@ struct PolicySettingsSection: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 12)
                     } else {
-                        ForEach(model.editableRuleEntries) { entry in
-                            let index = model.editableRuleEntries.firstIndex(where: { $0.id == entry.id }) ?? 0
+                        ForEach(Array(model.editableRuleEntries.enumerated()), id: \.element.id) { index, entry in
                             if index > 0 {
                                 ThemedHairline().padding(.leading, 14)
                             }
@@ -963,6 +964,7 @@ private struct PolicyRuleRowView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(isSaving || !canMoveUp)
+                    .accessibilityLabel(SettingsAccessibility.movePolicyRuleUpLabel(ruleName: rule.name, orderLabel: orderLabel))
                     .help("Move rule up")
 
                     Button { onMoveDown() } label: {
@@ -972,11 +974,13 @@ private struct PolicyRuleRowView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(isSaving || !canMoveDown)
+                    .accessibilityLabel(SettingsAccessibility.movePolicyRuleDownLabel(ruleName: rule.name, orderLabel: orderLabel))
                     .help("Move rule down")
 
                     Button("Edit") { onEdit() }
                         .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
                         .disabled(isSaving)
+                        .accessibilityLabel(SettingsAccessibility.editPolicyRuleLabel(ruleName: rule.name, orderLabel: orderLabel))
 
                     Button { onDelete() } label: {
                         Image(systemName: "trash")
@@ -986,6 +990,7 @@ private struct PolicyRuleRowView: View {
                     }
                     .buttonStyle(.plain)
                     .disabled(isSaving)
+                    .accessibilityLabel(SettingsAccessibility.deletePolicyRuleLabel(ruleName: rule.name, orderLabel: orderLabel))
                     .help("Delete rule")
                 }
             }
