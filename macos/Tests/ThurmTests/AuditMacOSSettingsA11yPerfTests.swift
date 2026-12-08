@@ -251,6 +251,32 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
         XCTAssertTrue(matrixLabels.contains("Waiting Notify"))
         XCTAssertTrue(matrixLabels.contains("Waiting Sound"))
         XCTAssertTrue(matrixLabels.contains("Reset waiting notifications"))
+
+        // Shared Settings control wrappers carry explicit accessible names independently of placeholder/value.
+        var draft = ""
+        let binding = Binding(get: { draft }, set: { draft = $0 })
+        let labeledInput = ThemedInputField(
+            placeholder: "e.g. vscode",
+            text: binding,
+            accessibilityLabel: "Trusted URL Schemes"
+        )
+        XCTAssertEqual(labeledInput.resolvedAccessibilityLabel, "Trusted URL Schemes")
+        let fallbackInput = ThemedInputField(placeholder: "Filter actions…", text: binding)
+        XCTAssertEqual(fallbackInput.resolvedAccessibilityLabel, "Filter actions…")
+
+        let popup = ThemedPopupPicker(title: "System", accessibilityLabel: "SSH Agent") {
+            Text("System")
+        }
+        XCTAssertEqual(popup.accessibilityLabel, "SSH Agent")
+        XCTAssertEqual(popup.title, "System")
+
+        let themeButton = ThemePickerButton(
+            currentName: "thurm",
+            choices: [ThemeChoice(name: "thurm", dark: true, own: true)],
+            onSelect: { _ in },
+            accessibilityLabel: "Dark Theme"
+        )
+        XCTAssertEqual(themeButton.accessibilityLabel, "Dark Theme")
     }
 
     func testHostedSettingsViewRendersSectionControlsAndSearchResults() throws {
@@ -262,52 +288,48 @@ final class AuditMacOSSettingsA11yPerfTests: XCTestCase {
         defer { window.orderOut(nil) }
         flushHostedLayout(host)
 
-        // Appearance renders the sidebar search field AND Window Opacity's numeric TextField ("0.9")
-        // with their accessible names wired through SettingsAccessibility.
+        let promptText: (NSTextField) -> String? = {
+            $0.placeholderString ?? $0.placeholderAttributedString?.string
+        }
+
+        // Headless NSHostingView does not materialize SwiftUI AXDescription nodes without an active
+        // VoiceOver/XCUITest AX client, so verify that each section mounts its actual AppKit text
+        // controls (and that RangedNumber's title-only TextField carries its non-empty label).
         let appearanceFields = allSubviews(of: host).compactMap { $0 as? NSTextField }
         XCTAssertTrue(
-            appearanceFields.contains { $0.accessibilityPlaceholderValue() == "Search Settings" },
-            "Hosted SettingsView must expose Search Settings on the hosted search field"
+            appearanceFields.contains { promptText($0) == "Search Settings" },
+            "Hosted SettingsView must mount the Search Settings field"
         )
         XCTAssertTrue(
-            appearanceFields.contains {
-                $0.stringValue == "0.9" && $0.accessibilityPlaceholderValue() == "Window Opacity value"
-            },
-            "Appearance detail pane must expose 'Window Opacity value' on the hosted numeric control"
+            appearanceFields.contains { $0.stringValue == "0.9" && promptText($0) == "Window Opacity value" },
+            "Appearance detail pane must mount Window Opacity's labeled numeric field"
         )
 
-        // Terminal renders Scrollback Lines numeric field ("10000") with its accessible name and Trusted URL Schemes input.
         store.selectedSection = "terminal"
         flushHostedLayout(host)
         let terminalFields = allSubviews(of: host).compactMap { $0 as? NSTextField }
         XCTAssertTrue(
-            terminalFields.contains {
-                $0.stringValue == "10000" && $0.accessibilityPlaceholderValue() == "Scrollback Lines value"
-            },
-            "Terminal detail pane must expose 'Scrollback Lines value' on the hosted numeric control"
+            terminalFields.contains { $0.stringValue == "10000" && promptText($0) == "Scrollback Lines value" },
+            "Terminal detail pane must mount Scrollback Lines's labeled numeric field"
         )
         XCTAssertTrue(
-            terminalFields.contains { $0.accessibilityPlaceholderValue() == "e.g. vscode" },
-            "Terminal detail pane must render Trusted URL Schemes input"
+            terminalFields.contains { promptText($0) == "e.g. vscode" },
+            "Terminal detail pane must mount the Trusted URL Schemes input"
         )
 
-        // AI renders an NSSecureTextField for API Key.
         store.selectedSection = "ai"
         flushHostedLayout(host)
         let aiSecureFields = allSubviews(of: host).compactMap { $0 as? NSSecureTextField }
-        XCTAssertFalse(aiSecureFields.isEmpty, "AI detail pane must render API Key SecureField")
+        XCTAssertFalse(aiSecureFields.isEmpty, "AI detail pane must mount API Key's SecureField")
 
-        // Search mode filters down to the matching Appearance control with its accessible name and hides AI's SecureField.
         store.query = "Window Opacity"
         flushHostedLayout(host)
         let searchSecureFields = allSubviews(of: host).compactMap { $0 as? NSSecureTextField }
-        XCTAssertTrue(searchSecureFields.isEmpty, "Search for Window Opacity must not show AI SecureField")
+        XCTAssertTrue(searchSecureFields.isEmpty, "Search for Window Opacity must not mount AI's SecureField")
         let searchFields = allSubviews(of: host).compactMap { $0 as? NSTextField }
         XCTAssertTrue(
-            searchFields.contains {
-                $0.stringValue == "0.9" && $0.accessibilityPlaceholderValue() == "Window Opacity value"
-            },
-            "Search results must expose 'Window Opacity value' on the matched numeric control"
+            searchFields.contains { $0.stringValue == "0.9" && promptText($0) == "Window Opacity value" },
+            "Search results must mount the matched Window Opacity numeric field"
         )
     }
 

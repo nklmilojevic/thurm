@@ -326,8 +326,12 @@ struct ThemedInputField: View {
     @Environment(\.settingsTheme) private var theme
     @FocusState private var isFocused: Bool
 
+    var resolvedAccessibilityLabel: String {
+        accessibilityLabel ?? placeholder
+    }
+
     var body: some View {
-        let label = accessibilityLabel ?? placeholder
+        let label = resolvedAccessibilityLabel
         TextField(label, text: $text, prompt: Text(placeholder).foregroundStyle(theme.tertiaryText))
             .textFieldStyle(.plain)
             .multilineTextAlignment(alignment)
