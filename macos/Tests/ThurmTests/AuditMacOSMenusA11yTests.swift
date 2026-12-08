@@ -6,27 +6,24 @@ import XCTest
 @MainActor
 final class AuditMacOSMenusA11yTests: XCTestCase {
     private var savedConfig: AppConfig?
-    private var savedConfirmClose: Bool?
 
     override func setUp() async throws {
         try await super.setUp()
         _ = NSApplication.shared
         savedConfig = SessionManager.shared.config
-        savedConfirmClose = SessionManager.shared.config.confirmClose
+        SessionManager.shared.config = AppConfig()
         DisplayAccessibilityPreferences.overrideForTesting = nil
         TerminalWindowController.persistConfirmCloseForTesting = nil
+        TerminalWindowController.onConfirmClosePersistFailureForTesting = nil
     }
 
     override func tearDown() async throws {
         DisplayAccessibilityPreferences.overrideForTesting = nil
         TerminalWindowController.persistConfirmCloseForTesting = nil
+        TerminalWindowController.onConfirmClosePersistFailureForTesting = nil
         if let savedConfig {
             SessionManager.shared.config = savedConfig
             self.savedConfig = nil
-        }
-        if let savedConfirmClose {
-            SessionManager.shared.config.confirmClose = savedConfirmClose
-            self.savedConfirmClose = nil
         }
         try await super.tearDown()
     }
@@ -38,39 +35,59 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         let editMenu = try XCTUnwrap(main.items.first(where: { $0.submenu?.title == "Edit" })?.submenu)
 
         let undoItem = try XCTUnwrap(editMenu.items.first(where: { $0.title == "Undo" }))
-        XCTAssertEqual(undoItem.action, NSSelectorFromString("undo:"))
+        let undoAction = try XCTUnwrap(undoItem.action)
+        XCTAssertEqual(undoAction, NSSelectorFromString("undo:"))
         XCTAssertEqual(undoItem.keyEquivalent, "z")
         XCTAssertEqual(undoItem.keyEquivalentModifierMask, [.command])
         XCTAssertNil(undoItem.target)
 
         let redoItem = try XCTUnwrap(editMenu.items.first(where: { $0.title == "Redo" }))
-        XCTAssertEqual(redoItem.action, NSSelectorFromString("redo:"))
+        let redoAction = try XCTUnwrap(redoItem.action)
+        XCTAssertEqual(redoAction, NSSelectorFromString("redo:"))
         XCTAssertEqual(redoItem.keyEquivalent, "z")
         XCTAssertEqual(redoItem.keyEquivalentModifierMask, [.command, .shift])
         XCTAssertNil(redoItem.target)
 
         let cutItem = try XCTUnwrap(editMenu.items.first(where: { $0.title == "Cut" }))
-        XCTAssertEqual(cutItem.action, #selector(NSText.cut(_:)))
+        let cutAction = try XCTUnwrap(cutItem.action)
+        XCTAssertEqual(cutAction, #selector(NSText.cut(_:)))
         XCTAssertEqual(cutItem.keyEquivalent, "x")
         XCTAssertEqual(cutItem.keyEquivalentModifierMask, [.command])
         XCTAssertNil(cutItem.target)
 
-        // Verify AppKit text views handle Undo / Redo / Cut through the responder chain.
+        // Verify nil-target responder-chain dispatch on an NSTextView window.
         let win = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 320, height: 180),
                            styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        win.isReleasedWhenClosed = false
+        defer { win.close() }
         let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 300, height: 140))
         tv.allowsUndo = true
         win.contentView = tv
+        win.makeKeyAndOrderFront(nil)
         win.makeFirstResponder(tv)
         tv.insertText("hello", replacementRange: NSRange(location: 0, length: 0))
 
         XCTAssertTrue(win.validateMenuItem(undoItem))
-        _ = win.perform(undoItem.action, with: undoItem)
-        XCTAssertEqual(tv.string, "")
-        XCTAssertTrue(win.validateMenuItem(redoItem))
-        _ = win.perform(redoItem.action, with: redoItem)
-        XCTAssertEqual(tv.string, "hello")
-        XCTAssertTrue(tv.responds(to: cutItem.action))
+        if NSApp.keyWindow === win {
+            XCTAssertTrue(NSApp.sendAction(undoAction, to: nil, from: undoItem))
+            XCTAssertEqual(tv.string, "")
+            XCTAssertTrue(win.validateMenuItem(redoItem))
+            XCTAssertTrue(NSApp.sendAction(redoAction, to: nil, from: redoItem))
+            XCTAssertEqual(tv.string, "hello")
+            tv.setSelectedRange(NSRange(location: 2, length: 3))
+            XCTAssertTrue(NSApp.sendAction(cutAction, to: nil, from: cutItem))
+            XCTAssertEqual(tv.string, "he")
+        } else {
+            // Headless XCTest without window server activation: walk the responder chain from firstResponder.
+            XCTAssertTrue(tv.tryToPerform(undoAction, with: undoItem))
+            XCTAssertEqual(tv.string, "")
+            XCTAssertTrue(win.validateMenuItem(redoItem))
+            XCTAssertTrue(tv.tryToPerform(redoAction, with: redoItem))
+            XCTAssertEqual(tv.string, "hello")
+            tv.setSelectedRange(NSRange(location: 2, length: 3))
+            XCTAssertTrue(tv.tryToPerform(cutAction, with: cutItem))
+            XCTAssertEqual(tv.string, "he")
+        }
 
         // Verify TerminalView does not claim Cut and TerminalWindow auto-disables empty Undo/Redo.
         let key = PaneKey.local(9001)
@@ -143,10 +160,13 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         ws.mouseExited(with: dummyEvent)
         XCTAssertFalse(ws.isHovered)
 
-        // TabTrack exposes .tabGroup and TabPills expose .radioButton, selected state, descriptive label,
-        // press action, and "Close Tab" custom action without requiring hover.
+        // TabTrack exposes itself as an unignored .tabGroup and TabPills expose .radioButton, selected state,
+        // descriptive label, press action, and "Close Tab" custom action without requiring hover.
         let track = strip.tabTrackForTesting
+        XCTAssertTrue(track.isAccessibilityElement())
         XCTAssertEqual(track.accessibilityRole(), .tabGroup)
+        let unignored = NSAccessibility.unignoredChildren(from: [track])
+        XCTAssertTrue(unignored.contains { ($0 as AnyObject) === track })
         track.tabs = [
             TabTrack.Tab(window: nil, title: "zsh", icon: PaneIcon(nil), behind: [], status: .needsInput,
                          selected: true, muted: false, unread: true),
@@ -159,6 +179,7 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         let first = track.pills[0]
         let second = track.pills[1]
         XCTAssertEqual((track.accessibilityTabs() as? [TabPill])?.count, 2)
+        XCTAssertEqual((track.accessibilitySelectedChildren() as? [TabPill])?.count, 1)
 
         XCTAssertTrue(first.isAccessibilityElement())
         XCTAssertEqual(first.accessibilityRole(), .radioButton)
@@ -210,6 +231,7 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
             backing: .buffered,
             defer: false
         )
+        secondary.isReleasedWhenClosed = false
         XCTAssertTrue(delegate.validateCloseCurrent(closeItem, for: secondary))
         XCTAssertEqual(closeItem.title, "Close Window")
         delegate.closeWindowOrPane(secondary)
@@ -222,6 +244,7 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
             backing: .buffered,
             defer: false
         )
+        nonClosable.isReleasedWhenClosed = false
         XCTAssertFalse(delegate.validateCloseCurrent(closeItem, for: nonClosable))
         XCTAssertEqual(closeItem.title, "Close Window")
         delegate.closeWindowOrPane(nonClosable)
@@ -293,7 +316,7 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         let boldFont = boldPrefs.systemFont(ofSize: 13, weight: .regular)
         XCTAssertNotEqual(regularFont.fontName, boldFont.fontName)
 
-        // Shared SwiftUI helpers adapt opacity, stroke width, and legibility weight cleanly.
+        // Shared SwiftUI helpers adapt opacity, stroke width, contrast, and legibility weight cleanly.
         let colors = ChromeColors(background: cfg.theme.background, foreground: cfg.theme.foreground,
                                   cursor: cfg.theme.cursor, palette: cfg.theme.palette, isDark: cfg.theme.isDark)
         XCTAssertEqual(ChromeColors.strokeWidth(increasedContrast: false), 0.75)
@@ -304,11 +327,17 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         XCTAssertEqual(Font.Weight.regular.adapted(for: .regular), .regular)
         XCTAssertEqual(Font.Weight.regular.adapted(for: .bold), .semibold)
         XCTAssertEqual(Font.Weight.semibold.adapted(for: .bold), .bold)
+
+        // readableColor boosts contrast under Increase Contrast (used by SyntaxHighlighter).
+        let midGray = ChromeRGBA(0x6E7681)
+        let standardReadable = colors.readableColor(midGray, on: colors.canvas, minimumContrast: 3.2, increasedContrast: false)
+        let highContrastReadable = colors.readableColor(midGray, on: colors.canvas, minimumContrast: 3.2, increasedContrast: true)
+        XCTAssertNotEqual(standardReadable, highContrastReadable)
     }
 
     // MARK: - 5. SidebarHostsPopover, CommandPalette & FindBar A11y
 
-    func testSidebarHostsPopoverKeyboardNavigation() throws {
+    func testSidebarHostsPopoverKeyboardNavigationFocusAndLongListScroll() throws {
         let rows = [
             SidebarHostsPopover.Row(title: "This Workspace", symbol: "macwindow", detail: nil,
                                     choice: .init(byHost: false, host: nil), checked: false),
@@ -320,11 +349,12 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         var chosen: [SidebarHostsPopover.Choice] = []
         var cancelled = 0
         let controller = HostsListController(rows: rows, choose: { chosen.append($0) }, cancel: { cancelled += 1 })
-        _ = controller.view
+        let scroll = try XCTUnwrap(controller.view as? NSScrollView)
 
-        // Initial focus lands on the checked row with visible highlight.
+        // Initial focus lands on the checked row with visible highlight and AX focused element.
         XCTAssertEqual(controller.focusedIndex, 1)
         XCTAssertTrue(controller.focusedRowIsHighlightedForTesting)
+        XCTAssertTrue((scroll.accessibilityFocusedUIElement as? NSView) === controller.focusedRowViewForTesting)
 
         func key(_ code: UInt16, chars: String = "") throws -> NSEvent {
             try XCTUnwrap(NSEvent.keyEvent(
@@ -336,6 +366,7 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         XCTAssertTrue(controller.handleKeyEvent(try key(125))) // Down
         XCTAssertEqual(controller.focusedIndex, 2)
         XCTAssertTrue(controller.focusedRowIsHighlightedForTesting)
+        XCTAssertTrue((scroll.accessibilityFocusedUIElement as? NSView) === controller.focusedRowViewForTesting)
 
         XCTAssertTrue(controller.handleKeyEvent(try key(36, chars: "\r"))) // Return
         XCTAssertEqual(chosen, [.init(byHost: true, host: "devbox")])
@@ -343,14 +374,25 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         XCTAssertTrue(controller.handleKeyEvent(try key(126))) // Up
         XCTAssertTrue(controller.handleKeyEvent(try key(126))) // Up
         XCTAssertEqual(controller.focusedIndex, 0)
+        XCTAssertTrue((scroll.accessibilityFocusedUIElement as? NSView) === controller.focusedRowViewForTesting)
         XCTAssertTrue(controller.handleKeyEvent(try key(49, chars: " "))) // Space
         XCTAssertEqual(chosen.last, .init(byHost: false, host: nil))
 
         XCTAssertTrue(controller.handleKeyEvent(try key(53, chars: "\u{1b}"))) // Escape
         XCTAssertEqual(cancelled, 1)
+
+        // Long list with an offscreen checked host scrolls the focused row into view on appearance.
+        let hosts = [localHost] + (1...40).map { "host\($0)" }
+        let longRows = SidebarHostsPopover.rows(byHost: true, filter: "host35", allWorkspaces: false, hosts: hosts) { _ in nil }
+        let longController = HostsListController(rows: longRows, maxHeight: 240) { _ in }
+        let longScroll = try XCTUnwrap(longController.view as? NSScrollView)
+        longController.focusListView()
+        let focusedRow = try XCTUnwrap(longController.focusedRowViewForTesting)
+        let rowFrame = focusedRow.convert(focusedRow.bounds, to: longScroll.contentView)
+        XCTAssertTrue(longScroll.contentView.bounds.intersects(rowFrame))
     }
 
-    func testCommandPaletteAnnouncementsAndAccessibilityCancel() throws {
+    func testCommandPaletteAnnouncementsAsyncHintsAndAccessibilityCancel() throws {
         let palette = CommandPalette()
         defer { palette.close() }
         var announcements: [String] = []
@@ -389,10 +431,27 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         XCTAssertTrue(panel.accessibilityPerformCancel())
         XCTAssertFalse(palette.isVisible)
         XCTAssertEqual(cancelled, 1)
+
+        // Asynchronous query mode announces status hints (e.g. "Searching…") instead of "No matching commands".
+        announcements.removeAll()
+        palette.show(items: [], over: nil, placeholder: "Insert path…", footer: "Type to search", onQuery: { _ in })
+        palette.updateSearch(items: [], hint: "Searching…")
+        XCTAssertEqual(announcements.last, "Searching…")
+        palette.updateSearch(items: [CommandPalette.Item(title: "README.md", detail: "docs") {}], hint: "1 file")
+        XCTAssertEqual(announcements.last, "1 match, README.md")
     }
 
-    func testFindBarAccessibilityLabelsAndOutcomeAnnouncements() {
-        let bar = FindBar()
+    func testFindBarAccessibilityLabelsOutcomeAnnouncementsAndDismissal() throws {
+        let key = PaneKey.local(9009)
+        let content = TabContentView(root: .leaf(key), focused: key, zoomed: nil)
+        content.frame = NSRect(x: 0, y: 0, width: 520, height: 320)
+        defer { content.detachAll() }
+
+        content.showFindBar()
+        let bar = try XCTUnwrap(content.findBar)
+        XCTAssertFalse(bar.isHidden)
+        XCTAssertNotNil(bar.superview)
+
         XCTAssertEqual(bar.searchFieldForTesting.accessibilityLabel(), "Find in terminal")
         XCTAssertEqual(bar.previousButtonForTesting.accessibilityLabel(), "Find Previous")
         XCTAssertEqual(bar.nextButtonForTesting.accessibilityLabel(), "Find Next")
@@ -403,15 +462,18 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         bar.handleSearchOutcome(found: false)
         bar.handleSearchOutcome(found: true)
         XCTAssertEqual(announcements, ["No matches", "Match found"])
+
         XCTAssertTrue(bar.accessibilityPerformCancel())
+        XCTAssertTrue(bar.isHidden || bar.superview == nil)
     }
 
     // MARK: - 6. P2 Validation, Sheet Close, KVO Cleanup, AppKitSPI, TerminalWindow & ProcessPanel
 
-    func testSplitAndTabMenuValidationInTerminalAndQuickWindows() throws {
+    func testSplitFloatingAndTabMenuValidationInTerminalAndQuickWindows() throws {
         SessionManager.shared.config.sidebarTabs = true
         let p1 = PaneKey.local(9010)
         let p2 = PaneKey.local(9011)
+        let p3 = PaneKey.local(9012)
 
         // Single-pane, single-tab regular window
         let single = TerminalWindowController(root: .leaf(p1), focused: p1, zoomed: nil,
@@ -421,6 +483,7 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         let zoomItem = NSMenuItem(title: "Zoom Split", action: #selector(TerminalWindowController.toggleZoom(_:)), keyEquivalent: "")
         let eqItem = NSMenuItem(title: "Equalize Splits", action: #selector(TerminalWindowController.equalizeSplits(_:)), keyEquivalent: "")
         let focusLeft = NSMenuItem(title: "Select Split Left", action: #selector(TerminalWindowController.focusLeft(_:)), keyEquivalent: "")
+        let focusRight = NSMenuItem(title: "Select Split Right", action: #selector(TerminalWindowController.focusRight(_:)), keyEquivalent: "")
         let resizeRight = NSMenuItem(title: "Move Divider Right", action: #selector(TerminalWindowController.resizeRight(_:)), keyEquivalent: "")
         let moveUp = NSMenuItem(title: "Move Pane Up", action: #selector(TerminalWindowController.movePaneUp(_:)), keyEquivalent: "")
 
@@ -428,6 +491,7 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         XCTAssertEqual(zoomItem.title, "Zoom Split")
         XCTAssertFalse(single.validateMenuItem(eqItem))
         XCTAssertFalse(single.validateMenuItem(focusLeft))
+        XCTAssertFalse(single.validateMenuItem(focusRight))
         XCTAssertFalse(single.validateMenuItem(resizeRight))
         XCTAssertFalse(single.validateMenuItem(moveUp))
 
@@ -442,13 +506,15 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         XCTAssertFalse(single.validateMenuItem(tab1))
         XCTAssertFalse(single.validateMenuItem(tab9))
 
-        // Add a second tab to single-window controller
+        // Add a second tab with a horizontal split (p1 left, p2 right)
         let secondTab = TabItem(root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(p1), second: .leaf(p2)),
                                 focused: p1, zoomed: nil, title: "Split")
         single.insertTab(secondTab, select: true)
+        single.content.layoutPanes()
         XCTAssertTrue(single.validateMenuItem(zoomItem))
         XCTAssertTrue(single.validateMenuItem(eqItem))
-        XCTAssertTrue(single.validateMenuItem(focusLeft))
+        XCTAssertFalse(single.validateMenuItem(focusLeft))
+        XCTAssertTrue(single.validateMenuItem(focusRight))
         XCTAssertTrue(single.validateMenuItem(resizeRight))
         XCTAssertTrue(single.validateMenuItem(moveUp))
         XCTAssertTrue(single.validateMenuItem(tab1))
@@ -456,10 +522,30 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         XCTAssertFalse(single.validateMenuItem(tab3))
         XCTAssertTrue(single.validateMenuItem(tab9))
 
-        // Zoomed split updates title to "Unzoom Split" and remains enabled.
+        // Zoomed split updates title to "Unzoom Split" and disables directional focus.
         single.content.toggleZoom()
         XCTAssertTrue(single.validateMenuItem(zoomItem))
         XCTAssertEqual(zoomItem.title, "Unzoom Split")
+        XCTAssertFalse(single.validateMenuItem(focusRight))
+
+        // Single tiled pane + visible floating card: Zoom works on focused floating card and
+        // directional focus finds the floating neighbor.
+        let floatCard = FloatingPane(pane: p3, frame: [0.55, 0.1, 0.4, 0.8], zoomed: false)
+        let floatTab = TabItem(root: .leaf(p1), focused: p1, zoomed: nil, floating: [floatCard], title: "Float")
+        single.insertTab(floatTab, select: true)
+        single.content.layoutPanes()
+        XCTAssertTrue(single.validateMenuItem(focusRight))
+        XCTAssertFalse(single.validateMenuItem(focusLeft))
+
+        single.content.focusSurface(.pane(p3))
+        XCTAssertTrue(single.validateMenuItem(zoomItem))
+        XCTAssertEqual(zoomItem.title, "Zoom Split")
+        single.content.toggleZoom()
+        XCTAssertTrue(single.validateMenuItem(zoomItem))
+        XCTAssertEqual(zoomItem.title, "Unzoom Split")
+        single.content.toggleZoom()
+        XCTAssertTrue(single.validateMenuItem(zoomItem))
+        XCTAssertEqual(zoomItem.title, "Zoom Split")
 
         // QuickTerminalWindow disables fullscreen, merge, tear-off, miniaturize, and selectTabByNumber.
         let quick = TerminalWindowController(root: .leaf(p2), focused: p2, zoomed: nil,
@@ -478,30 +564,51 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         }
     }
 
-    func testBusyCloseUsesSheetModalWithSuppressionButtonAndPersistsConfirmClose() throws {
+    func testBusyCloseUsesSheetModalForSelectedAndBackgroundTabsAndHandlesPersistFailure() throws {
         let manager = SessionManager.shared
-        let p = PaneKey.local(9020)
-        manager.panes[p] = PaneInfo(json: [
-            "id": 9020,
-            "title": "vim",
-            "alive": true,
-            "foreground": ["name": "vim"],
+        let savedTransport = manager.undoCloseTransport
+        var closedPanes: [PaneKey] = []
+        manager.undoCloseTransport = UndoCloseTransport(
+            isConnected: { _ in true },
+            supportsUndoClose: { _ in false },
+            closePaneUndoableAsync: { _, _, completion in completion(false) },
+            closePanesUndoableAsync: { _, _, _, completion in completion(false) },
+            undoCloseAsync: { _, completion in completion(nil) },
+            sendClosePane: { closedPanes.append($0) },
+            currentEventSeq: { _ in 0 }
+        )
+        defer { manager.undoCloseTransport = savedTransport }
+
+        let pSelected = PaneKey.local(9020)
+        let pBackground = PaneKey.local(9021)
+        manager.panes[pSelected] = PaneInfo(json: [
+            "id": 9020, "title": "vim", "alive": true, "foreground": ["name": "vim"],
         ], host: localHost)
-        defer { manager.panes.removeValue(forKey: p) }
+        manager.panes[pBackground] = PaneInfo(json: [
+            "id": 9021, "title": "cargo", "alive": true, "foreground": ["name": "cargo"],
+        ], host: localHost)
+        defer {
+            manager.panes.removeValue(forKey: pSelected)
+            manager.panes.removeValue(forKey: pBackground)
+        }
+        manager.config.sidebarTabs = true
         manager.config.confirmClose = true
         manager.askBusyCloseHandlerForTesting = nil
 
-        let controller = TerminalWindowController(root: .leaf(p), focused: p, zoomed: nil,
-                                                  title: "Busy", contentSize: NSSize(width: 400, height: 300))
+        let selectedTab = TabItem(root: .leaf(pSelected), focused: pSelected, zoomed: nil, title: "Selected")
+        let backgroundTab = TabItem(root: .leaf(pBackground), focused: pBackground, zoomed: nil, title: "Background")
+        let controller = TerminalWindowController(tabs: [selectedTab, backgroundTab], selectedIndex: 0,
+                                                  contentSize: NSSize(width: 400, height: 300))
         defer { controller.window?.close() }
         let win = try XCTUnwrap(controller.window)
 
         var presentedAlert: NSAlert?
         var presentedWindow: NSWindow?
         var persistedValues: [Bool] = []
-        TerminalWindowController.persistConfirmCloseForTesting = { persistedValues.append($0) }
+        var persistFailures = 0
+        TerminalWindowController.onConfirmClosePersistFailureForTesting = { persistFailures += 1 }
 
-        // First: cancel keeps confirmClose enabled and window open.
+        // 1. Cancel on selected tab keeps confirmClose enabled and sends no ClosePane.
         controller.presentBusyCloseSheetForTesting = { alert, sheetWindow, completion in
             presentedAlert = alert
             presentedWindow = sheetWindow
@@ -513,16 +620,40 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         XCTAssertEqual(presentedAlert?.showsSuppressionButton, true)
         XCTAssertEqual(presentedAlert?.suppressionButton?.title, "Do not ask again")
         XCTAssertTrue(manager.config.confirmClose)
-        XCTAssertEqual(persistedValues, [])
+        XCTAssertEqual(closedPanes, [])
 
-        // Second: confirm with suppression checked persists confirm_close = false.
-        controller.presentBusyCloseSheetForTesting = { alert, _, completion in
+        // 2. Background hosted tab close also uses the window sheet (no runModal) and handles failed persist cleanly.
+        TerminalWindowController.persistConfirmCloseForTesting = { value, finish in
+            persistedValues.append(value)
+            finish(false)
+        }
+        controller.presentBusyCloseSheetForTesting = { alert, sheetWindow, completion in
+            presentedWindow = sheetWindow
             alert.suppressionButton?.state = .on
             completion(.alertFirstButtonReturn)
         }
+        manager.closeTab(backgroundTab)
+        XCTAssertTrue(presentedWindow === win)
+        XCTAssertEqual(closedPanes, [pBackground])
+        XCTAssertEqual(controller.tabs.count, 1)
+        XCTAssertTrue(controller.selectedTab === selectedTab)
+        // Failed persistence leaves confirmClose enabled and surfaces failure.
+        XCTAssertTrue(manager.config.confirmClose)
+        XCTAssertEqual(persistFailures, 1)
+
+        // 3. Successful persistence updates confirmClose = false and closes selected tab.
+        XCTAssertTrue(TerminalWindowController.didConfirmClosePersist(response: ["Text": "ok"]))
+        XCTAssertFalse(TerminalWindowController.didConfirmClosePersist(response: nil))
+        XCTAssertFalse(TerminalWindowController.didConfirmClosePersist(response: ["Error": "disconnected"]))
+
+        TerminalWindowController.persistConfirmCloseForTesting = { value, finish in
+            persistedValues.append(value)
+            finish(true)
+        }
         XCTAssertFalse(controller.windowShouldClose(win))
         XCTAssertFalse(manager.config.confirmClose)
-        XCTAssertEqual(persistedValues, [false])
+        XCTAssertEqual(persistedValues, [false, false])
+        XCTAssertEqual(closedPanes, [pBackground, pSelected])
     }
 
     func testWindowWillCloseInvalidatesKVOObservations() throws {
@@ -538,7 +669,7 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
 
     private final class NSToolbarItemViewer: NSView {}
 
-    func testAppKitSPIToolbarItemViewerLookupAndEventDrivenTerminalWindowUpdate() {
+    func testAppKitSPIToolbarItemViewerLookupAndEventDrivenTerminalWindowUpdate() async throws {
         let viewer = NSToolbarItemViewer(frame: NSRect(x: 0, y: 0, width: 44, height: 28))
         let button = NSButton(frame: NSRect(x: 4, y: 2, width: 32, height: 24))
         viewer.addSubview(button)
@@ -549,7 +680,7 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         plainParent.addSubview(plainButton)
         XCTAssertNil(AppKitSPI.toolbarItemViewer(for: plainButton))
 
-        // TerminalWindow.update() settles after 3 passes and does not poll unconditionally.
+        // TerminalWindow.update() settles after 3 passes and does not poll even after >0.5s idle.
         let win = TerminalWindow(contentRect: NSRect(x: 0, y: 0, width: 480, height: 320),
                                  styleMask: [.titled, .closable, .resizable],
                                  backing: .buffered, defer: false)
@@ -562,8 +693,9 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         let settledCount = win.tabBarSyncUpdatePassCountForTesting
         XCTAssertEqual(settledCount, 3)
 
-        // Calling update() again without state changes runs zero extra passes.
-        for _ in 0..<20 {
+        // Wait longer than the removed 0.5-second poll interval before invoking unchanged updates.
+        try await Task.sleep(for: .milliseconds(600))
+        for _ in 0..<5 {
             win.update()
         }
         XCTAssertEqual(win.tabBarSyncUpdatePassCountForTesting, settledCount)

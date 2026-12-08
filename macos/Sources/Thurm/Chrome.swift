@@ -1,18 +1,55 @@
 import AppKit
+import os
 
-/// Observed system display accessibility preferences, with a test override for deterministic
-/// unit testing without mutating host macOS settings.
+/// Observed system display accessibility preferences, cached between
+/// `NSWorkspace.accessibilityDisplayOptionsDidChangeNotification` notifications to avoid
+/// repeated workspace and font-descriptor queries on hot redraw paths.
 struct DisplayAccessibilityPreferences: Equatable, Sendable {
     var reduceTransparency: Bool
     var increaseContrast: Bool
     var boldText: Bool
 
+    private struct Storage: Sendable {
+        var override: DisplayAccessibilityPreferences?
+        var cached: DisplayAccessibilityPreferences?
+    }
+
+    private static let storage = OSAllocatedUnfairLock(initialState: Storage())
+
     @MainActor
-    static var overrideForTesting: DisplayAccessibilityPreferences?
+    static var overrideForTesting: DisplayAccessibilityPreferences? {
+        get { storage.withLock { $0.override } }
+        set { storage.withLock { $0.override = newValue } }
+    }
 
     @MainActor
     static var current: DisplayAccessibilityPreferences {
-        if let override = overrideForTesting { return override }
+        if let override = storage.withLock({ $0.override }) {
+            return override
+        }
+        if let cached = storage.withLock({ $0.cached }) {
+            return cached
+        }
+        let sampled = sampleFromSystem()
+        storage.withLock { $0.cached = sampled }
+        return sampled
+    }
+
+    /// Thread-safe snapshot read used by nonisolated chrome helpers (e.g. `SyntaxHighlighter`).
+    static var cachedIncreaseContrast: Bool {
+        storage.withLock { $0.override?.increaseContrast ?? $0.cached?.increaseContrast ?? false }
+    }
+
+    @MainActor
+    @discardableResult
+    static func refreshCache() -> DisplayAccessibilityPreferences {
+        let sampled = sampleFromSystem()
+        storage.withLock { $0.cached = sampled }
+        return sampled
+    }
+
+    @MainActor
+    private static func sampleFromSystem() -> DisplayAccessibilityPreferences {
         let ws = NSWorkspace.shared
         let bold = NSFont.systemFont(ofSize: NSFont.systemFontSize)
             .fontDescriptor.symbolicTraits.contains(.bold)
@@ -40,12 +77,12 @@ struct DisplayAccessibilityPreferences: Equatable, Sendable {
 }
 
 /// Central observer for `NSWorkspace.accessibilityDisplayOptionsDidChangeNotification`.
-/// Reapplies window opacity, backdrop blur, chrome contrast, and text weight across all open
-/// windows whenever macOS display accessibility preferences change.
+/// Refreshes the cached display-preference snapshot and reapplies window opacity, backdrop blur,
+/// chrome contrast, and text weight across all open windows whenever macOS display accessibility
+/// preferences change.
 @MainActor
 final class DisplayAccessibilityObserver {
     static let shared = DisplayAccessibilityObserver()
-    static let didChangeNotification = Notification.Name("ThurmDisplayAccessibilityOptionsChanged")
 
     private nonisolated(unsafe) var workspaceObserver: NSObjectProtocol?
     private(set) var isStarted = false
@@ -61,6 +98,7 @@ final class DisplayAccessibilityObserver {
     func start() {
         guard !isStarted else { return }
         isStarted = true
+        _ = DisplayAccessibilityPreferences.refreshCache()
         workspaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,
             object: nil,
@@ -73,11 +111,10 @@ final class DisplayAccessibilityObserver {
     }
 
     func handleDisplayOptionsChanged() {
-        NotificationCenter.default.post(name: Self.didChangeNotification, object: self)
+        _ = DisplayAccessibilityPreferences.refreshCache()
         for controller in SessionManager.shared.liveControllers {
             controller.applyConfig()
         }
-        QuickTerminal.shared.controller?.applyConfig()
     }
 }
 

@@ -217,7 +217,12 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
         footer?.stringValue = hint
         table?.reloadData()
         selectRow(0, announce: false)
-        announceFilterResult()
+        if items.isEmpty {
+            let trimmed = hint.trimmingCharacters(in: .whitespacesAndNewlines)
+            announce(trimmed.isEmpty ? "No matches" : trimmed)
+        } else {
+            announceFilterResult()
+        }
     }
 
     func setSearchQuery(_ query: String) {
@@ -414,7 +419,13 @@ final class CommandPalette: NSObject, NSTableViewDataSource, NSTableViewDelegate
         guard let table = table else { return }
         guard !filtered.isEmpty else {
             if shouldAnnounce {
-                announce("No matching commands")
+                if onQuery != nil,
+                   let hint = footer?.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !hint.isEmpty {
+                    announce(hint)
+                } else {
+                    announce("No matching commands")
+                }
             }
             return
         }

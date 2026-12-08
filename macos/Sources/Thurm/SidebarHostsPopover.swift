@@ -118,7 +118,19 @@ final class HostsListController: NSViewController {
         rowViews.indices.contains(focusedIndex) && rowViews[focusedIndex].isFocused
     }
 
+    var focusedRowViewForTesting: NSView? {
+        rowViews.indices.contains(focusedIndex) ? rowViews[focusedIndex] : nil
+    }
+
+    func scrollFocusedRowToVisible() {
+        guard rowViews.indices.contains(focusedIndex) else { return }
+        view.layoutSubtreeIfNeeded()
+        let target = rowViews[focusedIndex]
+        target.scrollToVisible(target.bounds)
+    }
+
     func focusListView() {
+        scrollFocusedRowToVisible()
         view.window?.makeFirstResponder(view)
     }
 
@@ -163,6 +175,10 @@ final class HostsListController: NSViewController {
         }
         scroll.onCancel = { [weak self] in
             self?.performCancel()
+        }
+        scroll.focusedAccessibilityRow = { [weak self] in
+            guard let self, self.rowViews.indices.contains(self.focusedIndex) else { return nil }
+            return self.rowViews[self.focusedIndex]
         }
         // Flipped, so the list opens at its first row.
         let list = TopDownView(frame: NSRect(origin: .zero, size: size))
@@ -251,6 +267,7 @@ final class HostsListController: NSViewController {
 private final class HostsListScrollView: NSScrollView {
     var onKeyDown: ((NSEvent) -> Bool)?
     var onCancel: (() -> Void)?
+    var focusedAccessibilityRow: (() -> NSView?)?
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -266,6 +283,13 @@ private final class HostsListScrollView: NSScrollView {
     override func accessibilityPerformCancel() -> Bool {
         onCancel?()
         return true
+    }
+
+    override var accessibilityFocusedUIElement: Any? {
+        if Thread.isMainThread, let row: NSView = MainActor.assumeIsolated({ focusedAccessibilityRow?() }) {
+            return row
+        }
+        return super.accessibilityFocusedUIElement
     }
 }
 

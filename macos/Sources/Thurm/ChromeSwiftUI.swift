@@ -1,8 +1,4 @@
 import SwiftUI
-#if os(macOS)
-import AppKit
-import Combine
-#endif
 
 // MARK: Chrome in SwiftUI
 
@@ -16,16 +12,29 @@ extension ChromeColors {
     /// The accent, or the system's blue for a theme without one.
     var accentColor: Color { accent.map(Color.init(chrome:)) ?? .blue }
 
-    /// Raises `foreground` contrast against `background` to at least `minimumContrast` (WCAG AA 4.5).
+    /// Raises `foreground` contrast against `background` to at least `minimumContrast` (WCAG AA 4.5),
+    /// or WCAG AAA (7.0) when Increase Contrast is active.
     func readableColor(
         _ foreground: ChromeRGBA,
         on background: ChromeRGBA,
-        minimumContrast: Double = 4.5
+        minimumContrast: Double = 4.5,
+        increasedContrast: Bool? = nil
     ) -> Color {
+        let boost: Bool
+        if let increasedContrast {
+            boost = increasedContrast
+        } else {
+            #if os(macOS)
+            boost = DisplayAccessibilityPreferences.cachedIncreaseContrast
+            #else
+            boost = false
+            #endif
+        }
+        let target = boost ? max(minimumContrast, 7.0) : minimumContrast
         let adjusted = ColorAdjuster.contrasted(
             foreground.rgb24,
             over: background.rgb24,
-            minimum: minimumContrast,
+            minimum: target,
             p3: false
         )
         return Color(chrome: ChromeRGBA(adjusted))
@@ -145,92 +154,3 @@ extension Font.Weight {
         }
     }
 }
-
-/// Applies Reduce Transparency and Increase Contrast to a themed SwiftUI container surface.
-struct ChromeAdaptiveSurfaceModifier: ViewModifier {
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var contrast
-
-    let chrome: ChromeColors
-    let raised: Bool
-    let cornerRadius: CGFloat
-    let translucentOpacity: Double
-
-    func body(content: Content) -> some View {
-        let increased = contrast == .increased
-        let fill = raised
-            ? chrome.raisedSurfaceColor(reduceTransparency: reduceTransparency, translucentOpacity: translucentOpacity)
-            : chrome.surfaceColor(reduceTransparency: reduceTransparency, translucentOpacity: translucentOpacity)
-        content
-            .background(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .fill(fill)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                    .strokeBorder(
-                        chrome.strokeColor(increasedContrast: increased),
-                        lineWidth: ChromeColors.strokeWidth(increasedContrast: increased)
-                    )
-            )
-    }
-}
-
-/// Adapts a SwiftUI view's font weight for `@Environment(\.legibilityWeight)`.
-struct ChromeAdaptiveFontWeightModifier: ViewModifier {
-    @Environment(\.legibilityWeight) private var legibilityWeight
-    let baseWeight: Font.Weight
-
-    func body(content: Content) -> some View {
-        content.fontWeight(baseWeight.adapted(for: legibilityWeight))
-    }
-}
-
-extension View {
-    func chromeAdaptiveSurface(
-        _ chrome: ChromeColors,
-        raised: Bool = false,
-        cornerRadius: CGFloat = 8,
-        translucentOpacity: Double = 0.92
-    ) -> some View {
-        modifier(ChromeAdaptiveSurfaceModifier(
-            chrome: chrome,
-            raised: raised,
-            cornerRadius: cornerRadius,
-            translucentOpacity: translucentOpacity
-        ))
-    }
-
-    func chromeLegibleWeight(_ baseWeight: Font.Weight = .regular) -> some View {
-        modifier(ChromeAdaptiveFontWeightModifier(baseWeight: baseWeight))
-    }
-}
-
-#if os(macOS)
-/// Bridges macOS `DisplayAccessibilityObserver` updates into SwiftUI views hosted in AppKit.
-@MainActor
-final class MacDisplayAccessibilityState: ObservableObject {
-    @Published private(set) var preferences: DisplayAccessibilityPreferences
-    private nonisolated(unsafe) var observer: NSObjectProtocol?
-
-    init() {
-        DisplayAccessibilityObserver.shared.start()
-        preferences = DisplayAccessibilityPreferences.current
-        observer = NotificationCenter.default.addObserver(
-            forName: DisplayAccessibilityObserver.didChangeNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            MainActor.assumeIsolated {
-                self?.preferences = DisplayAccessibilityPreferences.current
-            }
-        }
-    }
-
-    deinit {
-        if let observer {
-            NotificationCenter.default.removeObserver(observer)
-        }
-    }
-}
-#endif

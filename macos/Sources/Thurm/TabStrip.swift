@@ -516,7 +516,7 @@ final class TabTrack: NSView {
         addSubview(overflow)
     }
 
-    override func isAccessibilityElement() -> Bool { false }
+    override func isAccessibilityElement() -> Bool { true }
     override func accessibilityRole() -> NSAccessibility.Role? { .tabGroup }
     override func accessibilityLabel() -> String? { "Tabs" }
 
