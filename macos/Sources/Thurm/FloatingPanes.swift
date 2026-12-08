@@ -379,9 +379,23 @@ final class FloatingCardRim: NSView {
     }
 }
 
-/// Where a card dragged with ⌘ would dock: a tinted rectangle over that part of the pane.
+enum DockIndicatorStyle: Equatable {
+    case split
+    case swap
+}
+
 @MainActor
 final class DockIndicator: NSView {
+    private static let minSwapBadgeSize = CGSize(width: 88, height: 44)
+
+    private var currentStyle: DockIndicatorStyle?
+    private let swapBadge = NSView()
+    private let swapIcon = NSImageView()
+    private let swapLabel = NSTextField(labelWithString: "Swap")
+
+    var styleForTesting: DockIndicatorStyle? { currentStyle }
+    var isSwapBadgeVisibleForTesting: Bool { !isHidden && !swapBadge.isHidden }
+
     override init(frame: NSRect) {
         super.init(frame: frame)
         wantsLayer = true
@@ -389,6 +403,38 @@ final class DockIndicator: NSView {
         layer?.cornerCurve = .continuous
         layer?.borderWidth = 2
         isHidden = true
+
+        swapBadge.wantsLayer = true
+        swapBadge.layer?.cornerRadius = 11
+        swapBadge.layer?.cornerCurve = .continuous
+        swapBadge.layer?.borderWidth = 1
+        swapBadge.isHidden = true
+        swapBadge.translatesAutoresizingMaskIntoConstraints = false
+
+        swapIcon.image = NSImage(systemSymbolName: "arrow.left.arrow.right", accessibilityDescription: "Swap")
+        swapIcon.symbolConfiguration = .init(pointSize: 11, weight: .semibold)
+        swapIcon.imageScaling = .scaleProportionallyDown
+        swapIcon.translatesAutoresizingMaskIntoConstraints = false
+
+        swapLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        swapLabel.lineBreakMode = .byClipping
+        swapLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        swapBadge.addSubview(swapIcon)
+        swapBadge.addSubview(swapLabel)
+        addSubview(swapBadge)
+        NSLayoutConstraint.activate([
+            swapBadge.centerXAnchor.constraint(equalTo: centerXAnchor),
+            swapBadge.centerYAnchor.constraint(equalTo: centerYAnchor),
+            swapBadge.heightAnchor.constraint(equalToConstant: 22),
+            swapIcon.leadingAnchor.constraint(equalTo: swapBadge.leadingAnchor, constant: 8),
+            swapIcon.centerYAnchor.constraint(equalTo: swapBadge.centerYAnchor),
+            swapIcon.widthAnchor.constraint(equalToConstant: 13),
+            swapIcon.heightAnchor.constraint(equalToConstant: 13),
+            swapLabel.leadingAnchor.constraint(equalTo: swapIcon.trailingAnchor, constant: 5),
+            swapLabel.trailingAnchor.constraint(equalTo: swapBadge.trailingAnchor, constant: -8),
+            swapLabel.centerYAnchor.constraint(equalTo: swapBadge.centerYAnchor),
+        ])
     }
 
     required init?(coder: NSCoder) {
@@ -398,13 +444,36 @@ final class DockIndicator: NSView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
     func show(_ rect: CGRect?) {
+        show(rect, style: .split)
+    }
+
+    func show(_ rect: CGRect?, style: DockIndicatorStyle) {
         guard let rect else {
             isHidden = true
+            currentStyle = nil
+            swapBadge.isHidden = true
             return
         }
-        let accent = SessionManager.shared.config.chrome.accent
-        layer?.backgroundColor = accent.withAlphaComponent(0.18).cgColor
-        layer?.borderColor = accent.withAlphaComponent(0.7).cgColor
+        currentStyle = style
+        let chrome = SessionManager.shared.config.chrome
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        switch style {
+        case .split:
+            layer?.backgroundColor = chrome.accent.withAlphaComponent(0.18).cgColor
+            layer?.borderColor = chrome.accent.withAlphaComponent(0.7).cgColor
+            swapBadge.isHidden = true
+        case .swap:
+            layer?.backgroundColor = chrome.accent.withAlphaComponent(0.14).cgColor
+            layer?.borderColor = chrome.accent.withAlphaComponent(0.85).cgColor
+            swapBadge.layer?.backgroundColor = chrome.surfaceRaised.cgColor
+            swapBadge.layer?.borderColor = chrome.accent.cgColor
+            swapIcon.contentTintColor = chrome.accent
+            swapLabel.textColor = chrome.contentPrimary
+            swapBadge.isHidden = rect.width < Self.minSwapBadgeSize.width
+                || rect.height < Self.minSwapBadgeSize.height
+        }
+        CATransaction.commit()
         frame = rect
         isHidden = false
     }
