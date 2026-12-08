@@ -177,7 +177,22 @@ final class GitDiffInspectorState {
         scheduledReloadTask = nil
     }
 
+    func handleHostAvailabilityChanged(paneInfo: PaneInfo?) {
+        let previousAvailability = hostAvailability
+        let previousScopes = scopesSupported
+        syncHostAvailability()
+        guard hostAvailability != previousAvailability || scopesSupported != previousScopes else {
+            return
+        }
+        if isActive {
+            reloadIfNeeded(paneInfo: paneInfo, force: false)
+        } else {
+            cancelScheduledReload()
+        }
+    }
+
     func scheduleReloadIfActive(paneInfo: PaneInfo?, delayNs: UInt64 = 150_000_000) {
+        syncHostAvailability()
         guard isActive else {
             cancelScheduledReload()
             return
@@ -522,6 +537,12 @@ struct GitDiffInspectorView: View {
         }
         .onReceive(NotificationCenter.default.publisher(for: DisplayAccessibilityObserver.didChangeNotification)) { _ in
             appearance = DiffRenderAppearance.current(revision: appearance.themeRevision &+ 1)
+        }
+        .onReceive(NotificationCenter.default.publisher(for: Core.localDaemonConnectionDidChangeNotification)) { _ in
+            state.handleHostAvailabilityChanged(paneInfo: SessionManager.shared.panes[state.focusedPane])
+        }
+        .onReceive(RemoteHosts.shared.objectWillChange) { _ in
+            state.handleHostAvailabilityChanged(paneInfo: SessionManager.shared.panes[state.focusedPane])
         }
         .onChange(of: state.diffRevision) { _, _ in
             reviewCoordinator.reconcileWithDiff(state.diff)

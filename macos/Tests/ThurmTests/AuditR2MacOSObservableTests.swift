@@ -333,10 +333,11 @@ final class AuditR2MacOSObservableTests: XCTestCase {
     func testGitDiffInspectorReconnectingSamePaneRefreshesHostedViewFromDisconnectedToReady() {
         let pane = PaneKey.local(502)
         var connected = false
+        var scopes = false
         let state = GitDiffInspectorState(focusedPane: pane)
         state.isConnected = { _ in connected }
         state.supportsGitDiff = { _ in true }
-        state.supportsGitDiffScopes = { _ in true }
+        state.supportsGitDiffScopes = { _ in scopes }
         state.fetchDiff = { _, _, completion in
             let file = GitDiffFile(
                 path: "Sources/Reconnected.swift",
@@ -349,13 +350,23 @@ final class AuditR2MacOSObservableTests: XCTestCase {
         }
         XCTAssertEqual(state.hostAvailability, .disconnected)
 
+        let window = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 380, height: 520),
+            styleMask: [.titled],
+            backing: .buffered,
+            defer: false
+        )
         let host = NSHostingView(rootView: GitDiffInspectorView(state: state))
         host.frame = NSRect(x: 0, y: 0, width: 380, height: 520)
+        window.contentView = host
         host.layoutSubtreeIfNeeded()
         XCTAssertNil(state.diff)
 
-        // Reconnect the same pane and refresh without remounting the hosted view.
+        // Reconnect the local daemon without any manual reload call or view remount:
+        // posting Core.localDaemonConnectionDidChangeNotification must refresh hostAvailability,
+        // scopesSupported, and trigger the diff reload automatically.
         connected = true
+        scopes = true
         let availabilityChanged = OSAllocatedUnfairLock(initialState: false)
         let scopesChanged = OSAllocatedUnfairLock(initialState: false)
         withObservationTracking {
@@ -369,13 +380,57 @@ final class AuditR2MacOSObservableTests: XCTestCase {
             scopesChanged.withLock { $0 = true }
         }
 
-        state.reloadIfNeeded(paneInfo: nil, force: false)
+        NotificationCenter.default.post(name: Core.localDaemonConnectionDidChangeNotification, object: nil)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
         host.layoutSubtreeIfNeeded()
 
-        XCTAssertTrue(availabilityChanged.withLock { $0 }, "Reconnecting must notify hostAvailability observers")
-        XCTAssertTrue(scopesChanged.withLock { $0 }, "Reconnecting must notify canUseScopes observers")
+        XCTAssertTrue(availabilityChanged.withLock { $0 }, "Connection notification must notify hostAvailability observers")
+        XCTAssertTrue(scopesChanged.withLock { $0 }, "Connection notification must notify canUseScopes observers")
         XCTAssertEqual(state.hostAvailability, .ready)
         XCTAssertEqual(state.diff?.files.map(\.path), ["Sources/Reconnected.swift"])
+
+        // Unrelated remote host chatter when local host availability has not changed must not invalidate observers.
+        let spuriousChange = OSAllocatedUnfairLock(initialState: false)
+        withObservationTracking {
+            _ = state.hostAvailability
+            _ = state.canUseScopes
+        } onChange: {
+            spuriousChange.withLock { $0 = true }
+        }
+        RemoteHosts.shared.objectWillChange.send()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.02))
+        XCTAssertFalse(spuriousChange.withLock { $0 }, "Unchanged host availability must not invalidate observers")
+
+        // Remote host reconnect via RemoteHosts.shared.objectWillChange must also refresh without manual reload.
+        let remotePane = PaneKey("audit-r2-remote", 503)
+        var remoteConnected = false
+        let remoteState = GitDiffInspectorState(focusedPane: remotePane)
+        remoteState.isConnected = { _ in remoteConnected }
+        remoteState.supportsGitDiff = { _ in true }
+        remoteState.supportsGitDiffScopes = { _ in true }
+        remoteState.fetchDiff = { _, _, completion in
+            let file = GitDiffFile(
+                path: "Sources/RemoteReconnected.swift",
+                status: .modified,
+                added: 1,
+                removed: 0,
+                patch: "@@ -1 +1 @@\n+remote\n"
+            )
+            completion(.success(GitDiff(root: "/srv/repo", branch: "main", files: [file])))
+        }
+        let remoteHostView = NSHostingView(rootView: GitDiffInspectorView(state: remoteState))
+        remoteHostView.frame = NSRect(x: 0, y: 0, width: 380, height: 520)
+        window.contentView = remoteHostView
+        remoteHostView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(remoteState.hostAvailability, .disconnected)
+
+        remoteConnected = true
+        RemoteHosts.shared.objectWillChange.send()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        remoteHostView.layoutSubtreeIfNeeded()
+        XCTAssertEqual(remoteState.hostAvailability, .ready)
+        XCTAssertEqual(remoteState.diff?.files.map(\.path), ["Sources/RemoteReconnected.swift"])
+        window.contentView = nil
     }
 
     func testTodoInspectorStateAndTodoStoreFineGrainedObservation() {
