@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import CoreText
 import CThurm
 import Foundation
@@ -29,16 +30,23 @@ final class FontCatalog: ObservableObject {
     @Published private(set) var snapshot = Snapshot()
     private var loadTask: Task<Void, Never>?
 
+    deinit {
+        loadTask?.cancel()
+    }
+
     func loadIfNeeded() {
         guard !snapshot.isLoaded, loadTask == nil else { return }
-        loadTask = Task.detached(priority: .userInitiated) {
+        loadTask = Task.detached(priority: .userInitiated) { [weak self] in
             let built = Self.buildSnapshot()
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.snapshot = built
-                self.loadTask = nil
-            }
+            guard !Task.isCancelled else { return }
+            await self?.finishLoad(built)
         }
+    }
+
+    private func finishLoad(_ built: Snapshot) {
+        guard !Task.isCancelled else { return }
+        snapshot = built
+        loadTask = nil
     }
 
     func faces(of family: String) -> [FaceEntry] {
@@ -57,13 +65,13 @@ final class FontCatalog: ObservableObject {
         return Self.uprightStyles(from: Self.loadFamilyFaces(family: family))
     }
 
-    static func filterFamilies(_ families: [String], query: String) -> [String] {
+    nonisolated static func filterFamilies(_ families: [String], query: String) -> [String] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return families }
         return families.filter { $0.localizedCaseInsensitiveContains(q) }
     }
 
-    static func filterFaces(_ faces: [FaceEntry], query: String) -> [FaceEntry] {
+    nonisolated static func filterFaces(_ faces: [FaceEntry], query: String) -> [FaceEntry] {
         let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !q.isEmpty else { return faces }
         return faces.filter {
@@ -220,6 +228,10 @@ final class ThemeCatalog: ObservableObject {
     private var pendingSet = Set<String>()
     private var loadTask: Task<Void, Never>?
 
+    deinit {
+        loadTask?.cancel()
+    }
+
     /// Updates or inserts the cached swatch immediately (e.g. after saving/overwriting a custom theme).
     func update(theme: Theme) {
         swatches[theme.name] = Swatch.from(theme)
@@ -260,32 +272,35 @@ final class ThemeCatalog: ObservableObject {
             pendingSet.remove(name)
         }
 
-        loadTask = Task.detached(priority: .utility) {
+        loadTask = Task.detached(priority: .utility) { [weak self] in
             var batch: [String: Swatch] = [:]
             batch.reserveCapacity(chunk.count)
             for name in chunk {
+                if Task.isCancelled { return }
                 if let theme = Self.loadThemeOffMain(named: name) {
                     batch[name] = Swatch.from(theme)
                 }
             }
-            let finalBatch = batch
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.loadedNames.formUnion(chunk)
-                for (k, v) in finalBatch where self.swatches[k] == nil {
-                    self.swatches[k] = v
-                }
-                self.loadTask = nil
-                self.drainPendingIfNeeded()
-            }
+            guard !Task.isCancelled else { return }
+            await self?.finishBatch(chunk: chunk, batch: batch)
         }
+    }
+
+    private func finishBatch(chunk: [String], batch: [String: Swatch]) {
+        guard !Task.isCancelled else { return }
+        loadedNames.formUnion(chunk)
+        for (k, v) in batch where swatches[k] == nil {
+            swatches[k] = v
+        }
+        loadTask = nil
+        drainPendingIfNeeded()
     }
 
     func swatch(for name: String) -> Swatch? {
         swatches[name]
     }
 
-    static func filterChoices(_ choices: [ThemeChoice], current: String, query: String) -> [ThemeChoice] {
+    nonisolated static func filterChoices(_ choices: [ThemeChoice], current: String, query: String) -> [ThemeChoice] {
         let base: [ThemeChoice]
         if !current.isEmpty, !choices.contains(where: { $0.name == current }) {
             base = [ThemeChoice(name: current, dark: true, own: false)] + choices

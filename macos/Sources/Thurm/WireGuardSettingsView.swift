@@ -315,9 +315,10 @@ private struct ThemedSecureField: View {
     @FocusState private var isFocused: Bool
 
     var body: some View {
-        SecureField("", text: $text, prompt: Text(placeholder).foregroundColor(theme.tertiaryText))
+        SecureField(placeholder, text: $text, prompt: Text(placeholder).foregroundStyle(theme.tertiaryText))
             .textFieldStyle(.plain)
             .foregroundStyle(theme.primaryText)
+            .accessibilityLabel(placeholder)
             .focused($isFocused)
             .onSubmit { onSubmitAction?() }
             .padding(.horizontal, 10)

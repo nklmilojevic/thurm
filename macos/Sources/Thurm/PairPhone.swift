@@ -1169,30 +1169,104 @@ enum PhonePairing {
         remotes > 6 ? "L" : "M"
     }
 
-    static func qrImage(_ text: String, remotes: Int = 0) -> NSImage? {
+    static func qrCGImage(_ text: String, remotes: Int = 0) -> CGImage? {
         guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
         filter.setValue(Data(text.utf8), forKey: "inputMessage")
         filter.setValue(correctionLevel(remotes: remotes), forKey: "inputCorrectionLevel")
         guard let image = filter.outputImage?.transformed(by: CGAffineTransform(scaleX: 8, y: 8)) else {
             return nil
         }
-        let rep = NSCIImageRep(ciImage: image)
-        let out = NSImage(size: rep.size)
-        out.addRepresentation(rep)
-        return out
+        return CIContext().createCGImage(image, from: image.extent)
     }
+
+    static func qrImage(_ text: String, remotes: Int = 0) -> NSImage? {
+        guard let cgImage = qrCGImage(text, remotes: remotes) else { return nil }
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+    }
+}
+
+/// Cache key for the rendered pairing QR code; unrelated UI edits (such as typing in `deviceKey`)
+/// leave this key equal so CoreImage never regenerates the QR code.
+struct PairPhoneQRKey: Equatable, Sendable {
+    let payload: String
+    let remoteCount: Int
+}
+
+/// Holds the most recently generated QR image keyed by `PairPhoneQRKey`.
+struct PairPhoneQRCache {
+    private(set) var key: PairPhoneQRKey?
+    private(set) var image: NSImage?
+    private(set) var generationCount = 0
+
+    func needsRegeneration(for nextKey: PairPhoneQRKey) -> Bool {
+        key != nextKey || image == nil
+    }
+
+    mutating func store(_ nextImage: NSImage?, for nextKey: PairPhoneQRKey) {
+        key = nextKey
+        image = nextImage
+        generationCount += 1
+    }
+
+    mutating func clear() {
+        key = nil
+        image = nil
+    }
+
+    @discardableResult
+    mutating func resolve(
+        for nextKey: PairPhoneQRKey?,
+        generate: (PairPhoneQRKey) -> NSImage?
+    ) -> NSImage? {
+        guard let nextKey else {
+            clear()
+            return nil
+        }
+        if !needsRegeneration(for: nextKey) {
+            return image
+        }
+        let generated = generate(nextKey)
+        store(generated, for: nextKey)
+        return generated
+    }
+}
+
+/// Injectable off-main loader for `PairPhoneSheet` initial disk/host lookups.
+struct PairPhoneLoader: Sendable {
+    struct LocalData: Sendable {
+        let devices: [PhonePairing.Device]
+        let hostKeys: [String]
+        let localizedName: String?
+    }
+
+    let loadLocalData: @Sendable () -> LocalData
+    let loadDefaultHostName: @Sendable () -> String
+
+    static let live = PairPhoneLoader(
+        loadLocalData: {
+            LocalData(
+                devices: PhonePairing.devices(),
+                hostKeys: PhonePairing.hostKeyFingerprints(),
+                localizedName: Host.current().localizedName
+            )
+        },
+        loadDefaultHostName: {
+            PhonePairing.defaultHostName()
+        }
+    )
 }
 
 @MainActor
 struct PairPhoneSheet: View {
     @ObservedObject var remotes: RemoteHosts
+    var loader: PairPhoneLoader = .live
     @State private var host = ""
     @State private var loadingHost = true
     @State private var port = 22
     @State private var deviceKey = ""
     @State private var addingLocalKey = false
     @State private var showSSHKeyStep = false
-    @State private var devices = PhonePairing.devices()
+    @State private var devices: [PhonePairing.Device] = []
     @State private var message: String?
     @State private var remoteLogin: Bool?
     @State private var remoteLoginProbe: NWConnection?
@@ -1212,7 +1286,10 @@ struct PairPhoneSheet: View {
     @State private var trustForHostBookSync = true
     @State private var trustingWriter = false
     @State private var trustedSyncWriters: [PhonePairing.TrustedSyncWriter] = []
-    private let hostKeys = PhonePairing.hostKeyFingerprints()
+    @State private var hostKeys: [String] = []
+    @State private var loadingHostKeys = true
+    @State private var localDisplayName: String?
+    @State private var qrCache = PairPhoneQRCache()
     private let user = NSUserName()
     private let push = SessionManager.shared.config.push
     @ObservedObject private var tailscale = TailscaleService.shared
@@ -1231,11 +1308,16 @@ struct PairPhoneSheet: View {
     }
 
     private var link: String {
-        PhonePairing.payload(name: Host.current().localizedName ?? host, host: host, port: port,
+        PhonePairing.payload(name: localDisplayName ?? host, host: host, port: port,
                              user: user, hostKeys: hostKeys, relay: push.relay, code: push.code,
                              remotes: remoteHosts, tailnet: tailscale.status?.pairingURL,
                              plain: tailscale.status?.pairingPlain ?? [],
                              syncKey: localSyncKey, daemonID: localDaemonID)
+    }
+
+    private var qrPayloadKey: PairPhoneQRKey? {
+        guard canPair else { return nil }
+        return PairPhoneQRKey(payload: link, remoteCount: remoteHosts.filter(\.inCode).count)
     }
 
     private var validPort: Bool {
@@ -1278,7 +1360,7 @@ struct PairPhoneSheet: View {
                       systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange)
             }
-            if loadingHost && host.isEmpty && !canPair {
+            if (loadingHost || loadingHostKeys) && !canPair {
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
                     Text("Finding this Mac's address…").font(.caption).foregroundStyle(.secondary)
@@ -1298,7 +1380,7 @@ struct PairPhoneSheet: View {
                     }
                 }
             }
-            if hostKeys.isEmpty {
+            if !loadingHostKeys && hostKeys.isEmpty {
                 if tailscale.status?.hasTailnetRoute != true {
                     Label("This Mac's ssh host keys could not be read (/etc/ssh).", systemImage: "xmark.octagon")
                         .foregroundStyle(.red)
@@ -1309,12 +1391,18 @@ struct PairPhoneSheet: View {
                 }
             }
             HStack(alignment: .top, spacing: 20) {
-                if canPair, let image = PhonePairing.qrImage(link, remotes: remoteHosts.filter(\.inCode).count) {
-                    Image(nsImage: image)
-                        .interpolation(.none)
-                        .resizable()
-                        .frame(width: 220, height: 220)
-                        .accessibilityLabel("Pairing code")
+                if canPair {
+                    if let key = qrPayloadKey, qrCache.key == key, let image = qrCache.image {
+                        Image(nsImage: image)
+                            .interpolation(.none)
+                            .resizable()
+                            .frame(width: 220, height: 220)
+                            .accessibilityLabel("Pairing code")
+                    } else {
+                        ProgressView()
+                            .frame(width: 220, height: 220)
+                            .accessibilityLabel("Generating pairing code")
+                    }
                 }
                 VStack(alignment: .leading, spacing: 8) {
                     Text("1. In the Thurm app on your iPhone, tap + and scan this code.")
@@ -1382,16 +1470,42 @@ struct PairPhoneSheet: View {
         .onChange(of: port) { _, _ in
             checkRemoteLogin()
         }
-        .onAppear {
-            DispatchQueue.global(qos: .userInitiated).async {
-                let name = PhonePairing.defaultHostName()
-                DispatchQueue.main.async {
-                    MainActor.assumeIsolated {
-                        if host.isEmpty { host = name }
-                        loadingHost = false
-                    }
-                }
+        .task {
+            let loader = self.loader
+            let loaded = await Self.runOffMain {
+                loader.loadLocalData()
             }
+            guard !Task.isCancelled else { return }
+            if devices.isEmpty {
+                devices = loaded.devices
+            }
+            hostKeys = loaded.hostKeys
+            localDisplayName = loaded.localizedName
+            loadingHostKeys = false
+        }
+        .task {
+            let loader = self.loader
+            let name = await Self.runOffMain {
+                loader.loadDefaultHostName()
+            }
+            guard !Task.isCancelled else { return }
+            if host.isEmpty { host = name }
+            loadingHost = false
+        }
+        .task(id: qrPayloadKey) {
+            guard let key = qrPayloadKey else {
+                qrCache.clear()
+                return
+            }
+            guard qrCache.needsRegeneration(for: key) else { return }
+            let cgImage = await Self.runOffMain {
+                PhonePairing.qrCGImage(key.payload, remotes: key.remoteCount)
+            }
+            guard !Task.isCancelled else { return }
+            let image = cgImage.map { NSImage(cgImage: $0, size: NSSize(width: $0.width, height: $0.height)) }
+            qrCache.store(image, for: key)
+        }
+        .onAppear {
             checkRemoteLogin()
             checkCLI()
             loadRemoteHosts()
@@ -1414,6 +1528,18 @@ struct PairPhoneSheet: View {
             remoteLoginGeneration &+= 1
             remoteLoginProbe?.cancel()
             remoteLoginProbe = nil
+        }
+    }
+
+    private static func runOffMain<T: Sendable>(
+        priority: TaskPriority = .userInitiated,
+        operation: @escaping @Sendable () -> T
+    ) async -> T {
+        let worker = Task.detached(priority: priority, operation: operation)
+        return await withTaskCancellationHandler {
+            await worker.value
+        } onCancel: {
+            worker.cancel()
         }
     }
 

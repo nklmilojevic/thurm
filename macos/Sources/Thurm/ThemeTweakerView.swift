@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 /// Color slots editable in the in-app live Theme Tweaker.
@@ -363,8 +364,9 @@ struct ThemeTweakerView: View {
 
     private func slotRow(_ slot: ThemeColorSlot) -> some View {
         HStack(spacing: 8) {
-            ColorPicker("", selection: binding(for: slot), supportsOpacity: false)
+            ColorPicker(slot.label, selection: binding(for: slot), supportsOpacity: false)
                 .labelsHidden()
+                .accessibilityLabel(slot.label)
             VStack(alignment: .leading, spacing: 1) {
                 Text(slot.label)
                     .font(.callout)
@@ -515,16 +517,22 @@ private struct ThemeTweakerRootView: View {
     let availableThemes: [ThemeChoice]
     let onSelectBaseThemeName: (String) -> Theme?
     let onDismiss: () -> Void
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.legibilityWeight) private var legibilityWeight
 
     var body: some View {
+        let resolvedTheme = themeBox.theme.adapted(
+            increaseContrast: themeBox.theme.increaseContrast || colorSchemeContrast == .increased,
+            boldText: themeBox.theme.boldText || legibilityWeight == .bold
+        )
         ThemeTweakerView(
             model: model,
             availableThemes: availableThemes,
             onSelectBaseThemeName: onSelectBaseThemeName,
             onDismiss: onDismiss
         )
-        .environment(\.settingsTheme, themeBox.theme)
-        .preferredColorScheme(themeBox.theme.colorScheme)
+        .environment(\.settingsTheme, resolvedTheme)
+        .preferredColorScheme(resolvedTheme.colorScheme)
     }
 }
 
@@ -589,11 +597,15 @@ final class ThemeTweakerWindowController: NSObject, NSWindowDelegate {
         win.delegate = self
         win.setContentSize(NSSize(width: 600, height: 580))
         win.contentMinSize = NSSize(width: 560, height: 540)
-        win.center()
+        if !win.setFrameUsingName(Self.frameAutosaveName) { win.center() }
+        win.setFrameAutosaveName(Self.frameAutosaveName)
         themeBox.theme.apply(to: win)
         window = win
         win.makeKeyAndOrderFront(nil)
     }
+
+    static let frameAutosaveName = "ThemeTweakerWindow"
+    var windowForTesting: NSWindow? { window }
 
     func close() {
         activeModel?.cancelIfNeeded()

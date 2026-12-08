@@ -644,17 +644,19 @@ private struct HostDetails: View {
                         detailSection("Connection") {
                             SettingsCard {
                                 detailRow("Connect") {
-                                    Toggle("", isOn: Binding(
+                                    Toggle("Connect", isOn: Binding(
                                         get: { host.enabled },
                                         set: { save("enabled", $0) }
                                     ))
                                     .labelsHidden()
                                     .toggleStyle(.switch)
+                                    .accessibilityLabel("Connect")
                                     .help("Off: Thurm keeps the host but doesn't connect to it.")
                                 }
                                 ThemedHairline()
                                 detailRow("SSH target") {
                                     detailInput(
+                                        label: "SSH target",
                                         text: $target,
                                         prompt: host.tailnet == nil ? "me@devbox" : "None (to install and check)",
                                         focused: $targetFocused,
@@ -664,8 +666,8 @@ private struct HostDetails: View {
                                 if host.isDirect {
                                     ThemedHairline()
                                     detailRow("Transport") {
-                                        ThemedPopupPicker(title: host.effectiveTransport.pickerLabel) {
-                                            Picker("", selection: Binding(
+                                        ThemedPopupPicker(title: host.effectiveTransport.pickerLabel, accessibilityLabel: "Transport") {
+                                            Picker("Transport", selection: Binding(
                                                 get: { host.effectiveTransport },
                                                 set: { next in updateDirectTransport(next, host: host) }
                                             )) {
@@ -675,12 +677,14 @@ private struct HostDetails: View {
                                             }
                                             .pickerStyle(.inline)
                                             .labelsHidden()
+                                            .accessibilityLabel("Transport")
                                         }
                                         .help("Mosh uses SSH to bootstrap and switches to UDP; SSH only skips Mosh.")
                                     }
                                     ThemedHairline()
                                     detailRow("User") {
                                         detailInput(
+                                            label: "User",
                                             text: $directUser,
                                             prompt: "From SSH config",
                                             focused: $userFocused,
@@ -690,6 +694,7 @@ private struct HostDetails: View {
                                     ThemedHairline()
                                     detailRow("Identity file") {
                                         detailInput(
+                                            label: "Identity file",
                                             text: $identityFile,
                                             prompt: "~/.ssh/id_ed25519 (optional)",
                                             focused: $identityFocused,
@@ -700,6 +705,7 @@ private struct HostDetails: View {
                                         ThemedHairline()
                                         detailRow("Mosh server") {
                                             detailInput(
+                                                label: "Mosh server",
                                                 text: $moshServer,
                                                 prompt: "mosh-server (optional)",
                                                 focused: $moshServerFocused,
@@ -709,6 +715,7 @@ private struct HostDetails: View {
                                         ThemedHairline()
                                         detailRow("Mosh ports") {
                                             detailInput(
+                                                label: "Mosh ports",
                                                 text: $moshPorts,
                                                 prompt: "60000:61000 (optional)",
                                                 focused: $moshPortsFocused,
@@ -750,6 +757,7 @@ private struct HostDetails: View {
                                     ThemedHairline()
                                     detailRow("Tailscale address") {
                                         detailInput(
+                                            label: "Tailscale address",
                                             text: $tailnet,
                                             prompt: "wss://bastion.tail1234.ts.net",
                                             focused: $tailnetFocused,
@@ -776,8 +784,8 @@ private struct HostDetails: View {
                                 }
                                 ThemedHairline()
                                 detailRow("Clipboard reads") {
-                                    ThemedPopupPicker(title: clipboardLabel(host.clipboardRead)) {
-                                        Picker("", selection: Binding(
+                                    ThemedPopupPicker(title: clipboardLabel(host.clipboardRead), accessibilityLabel: "Clipboard reads") {
+                                        Picker("Clipboard reads", selection: Binding(
                                             get: { host.clipboardRead },
                                             set: { save("clipboard_read", $0) }
                                         )) {
@@ -787,18 +795,20 @@ private struct HostDetails: View {
                                         }
                                         .pickerStyle(.inline)
                                         .labelsHidden()
+                                        .accessibilityLabel("Clipboard reads")
                                     }
                                     .help("Whether programs on this host may read this Mac's clipboard (OSC 52).")
                                 }
                                 if !host.isDirect {
                                     ThemedHairline()
                                     detailRow("Open localhost links through a forward") {
-                                        Toggle("", isOn: Binding(
+                                        Toggle("Open localhost links through a forward", isOn: Binding(
                                             get: { host.forwardLinks },
                                             set: { save("forward_links", $0) }
                                         ))
                                         .labelsHidden()
                                         .toggleStyle(.switch)
+                                        .accessibilityLabel("Open localhost links through a forward")
                                         .help("Cmd-click on a localhost link in this host's panes opens that port of the host "
                                             + "on this Mac. Off: it opens this Mac's own port.")
                                     }
@@ -1032,18 +1042,20 @@ private struct HostDetails: View {
     }
 
     private func detailInput(
+        label: String,
         text: Binding<String>,
         prompt: String,
         focused: FocusState<Bool>.Binding,
         onCommit: @escaping () -> Void
     ) -> some View {
         TextField(
-            "",
+            label,
             text: text,
-            prompt: Text(prompt).foregroundColor(theme.tertiaryText)
+            prompt: Text(prompt).foregroundStyle(theme.tertiaryText)
         )
         .textFieldStyle(.plain)
         .foregroundStyle(theme.primaryText)
+        .accessibilityLabel(label)
         .padding(.horizontal, 9)
         .padding(.vertical, 5)
         .frame(width: 260)
@@ -1068,9 +1080,10 @@ private struct HostDetails: View {
         let profiles = wireguardProfileNames
         ThemedPopupPicker(
             title: host.wireguard ?? "None",
-            isMuted: host.wireguard == nil
+            isMuted: host.wireguard == nil,
+            accessibilityLabel: "WireGuard tunnel"
         ) {
-            Picker("", selection: Binding(
+            Picker("WireGuard tunnel", selection: Binding(
                 get: { host.wireguard ?? "" },
                 set: { selected in
                     guard selected != (host.wireguard ?? "") else { return }
@@ -1097,6 +1110,7 @@ private struct HostDetails: View {
             }
             .pickerStyle(.inline)
             .labelsHidden()
+            .accessibilityLabel("WireGuard tunnel")
         }
         .disabled(profiles.isEmpty && host.wireguard == nil)
         .help(profiles.isEmpty && host.wireguard == nil
@@ -1250,10 +1264,11 @@ private struct HostDetails: View {
             CheckRow(host: name, check: ["id": "ssh", "title": "ssh", "state": "fail", "detail": error],
                      remotes: remotes)
         } else if let list = report?["checks"] as? [[String: Any]] {
+            let entries = StableCheckIdentity.entries(from: list)
             VStack(alignment: .leading, spacing: 8) {
-                ForEach(Array(list.enumerated()), id: \.offset) { idx, check in
-                    if idx > 0 { ThemedHairline() }
-                    CheckRow(host: name, check: check, remotes: remotes)
+                ForEach(entries) { entry in
+                    if entry.id != entries.first?.id { ThemedHairline() }
+                    CheckRow(host: name, check: entry.check, remotes: remotes)
                 }
             }
         } else {
@@ -1350,6 +1365,27 @@ private struct RemoteIconPicker: View {
             }
         }
         .padding(.vertical, 2)
+    }
+}
+
+/// Produces stable, duplicate-safe SwiftUI `ForEach` identities for doctor checks.
+enum StableCheckIdentity {
+    struct Entry: Identifiable {
+        let id: String
+        let check: [String: Any]
+    }
+
+    static func entries(from list: [[String: Any]]) -> [Entry] {
+        var counts: [String: Int] = [:]
+        return list.map { check in
+            let rawID = (check["id"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? (check["title"] as? String).flatMap { $0.isEmpty ? nil : $0 }
+                ?? "check"
+            let seen = counts[rawID, default: 0]
+            counts[rawID] = seen + 1
+            let stableID = seen == 0 ? rawID : "\(rawID)#\(seen)"
+            return Entry(id: stableID, check: check)
+        }
     }
 }
 
@@ -1548,14 +1584,15 @@ private struct AddHostSheet: View {
                         ThemedHairline()
                         formRow("Transport") {
                             Spacer(minLength: 0)
-                            ThemedPopupPicker(title: directTransport.pickerLabel) {
-                                Picker("", selection: $directTransport) {
+                            ThemedPopupPicker(title: directTransport.pickerLabel, accessibilityLabel: "Transport") {
+                                Picker("Transport", selection: $directTransport) {
                                     ForEach(DirectHostTransport.allCases, id: \.self) { t in
                                         Text(t.pickerLabel).tag(t)
                                     }
                                 }
                                 .pickerStyle(.inline)
                                 .labelsHidden()
+                                .accessibilityLabel("Transport")
                             }
                         }
                         ThemedHairline()
@@ -1583,9 +1620,10 @@ private struct AddHostSheet: View {
                             Spacer(minLength: 0)
                             ThemedPopupPicker(
                                 title: selectedWireGuard.isEmpty ? "None" : selectedWireGuard,
-                                isMuted: selectedWireGuard.isEmpty
+                                isMuted: selectedWireGuard.isEmpty,
+                                accessibilityLabel: "WireGuard"
                             ) {
-                                Picker("", selection: $selectedWireGuard) {
+                                Picker("WireGuard", selection: $selectedWireGuard) {
                                     Text("None").tag("")
                                     Divider()
                                     ForEach(wireguardProfiles) { profile in
@@ -1594,6 +1632,7 @@ private struct AddHostSheet: View {
                                 }
                                 .pickerStyle(.inline)
                                 .labelsHidden()
+                                .accessibilityLabel("WireGuard")
                             }
                             .help("Route SSH connections to this host through a configured WireGuard tunnel.")
                         }

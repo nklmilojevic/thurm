@@ -12,11 +12,20 @@ struct WindowDragArea: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {}
 
-    private final class DragView: NSView {
+    final class DragView: NSView {
+        var doubleClickHandler: @MainActor (NSWindow) -> Void = { window in
+            TitlebarDoubleClick.current.perform(on: window)
+        }
+
         override var mouseDownCanMoveWindow: Bool { true }
 
         override func mouseDown(with event: NSEvent) {
-            window?.performDrag(with: event)
+            guard let window else { return }
+            if event.clickCount == 2 {
+                doubleClickHandler(window)
+                return
+            }
+            window.performDrag(with: event)
         }
     }
 }
@@ -27,16 +36,16 @@ struct WindowDragArea: NSViewRepresentable {
 struct SettingsCard<Content: View>: View {
     @Environment(\.settingsTheme) private var theme
     private let padding: CGFloat
-    @ViewBuilder private let content: () -> Content
+    private let content: Content
 
-    init(padding: CGFloat = 0, @ViewBuilder content: @escaping () -> Content) {
+    init(padding: CGFloat = 0, @ViewBuilder content: () -> Content) {
         self.padding = padding
-        self.content = content
+        self.content = content()
     }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            content()
+            content
         }
         .padding(padding)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -46,7 +55,7 @@ struct SettingsCard<Content: View>: View {
         )
         .overlay(
             RoundedRectangle(cornerRadius: 11, style: .continuous)
-                .strokeBorder(theme.cardBorder, lineWidth: 0.75)
+                .strokeBorder(theme.cardBorder, lineWidth: theme.borderWidth)
         )
     }
 }
@@ -65,19 +74,44 @@ struct ThemedHairline: View {
 struct ThemedPopupPicker<MenuContent: View>: View {
     let title: String
     var isMuted: Bool = false
-    @ViewBuilder let menuContent: () -> MenuContent
+    var accessibilityLabel: String? = nil
+    private let menuContent: MenuContent
 
     @Environment(\.settingsTheme) private var theme
     @Environment(\.isEnabled) private var isEnabled
     @State private var isHovered = false
 
+    init(
+        title: String,
+        isMuted: Bool = false,
+        accessibilityLabel: String? = nil,
+        @ViewBuilder menuContent: () -> MenuContent
+    ) {
+        self.title = title
+        self.isMuted = isMuted
+        self.accessibilityLabel = accessibilityLabel
+        self.menuContent = menuContent()
+    }
+
     var body: some View {
+        Group {
+            if let accessibilityLabel {
+                menu
+                    .accessibilityLabel(accessibilityLabel)
+                    .accessibilityValue(title)
+            } else {
+                menu
+            }
+        }
+    }
+
+    private var menu: some View {
         Menu {
-            menuContent()
+            menuContent
         } label: {
             HStack(spacing: 5) {
                 Text(title)
-                    .font(.system(size: 13))
+                    .font(theme.font(size: 13))
                     .foregroundStyle(textColor)
                     .lineLimit(1)
                     .truncationMode(.tail)
@@ -142,7 +176,7 @@ struct ThemedSegmentedControl: View {
                                 .font(.system(size: 10.5, weight: .medium))
                         }
                         Text(choice.label)
-                            .font(.system(size: 12, weight: isSelected ? .medium : .regular))
+                            .font(theme.font(size: 12, weight: isSelected ? .medium : .regular))
                             .lineLimit(1)
                     }
                     .foregroundStyle(isSelected ? theme.segmentedSelectedText : (isHovered ? theme.primaryText : theme.segmentedInactiveText))
@@ -154,7 +188,7 @@ struct ThemedSegmentedControl: View {
                     )
                     .overlay(
                         Capsule()
-                            .strokeBorder(isSelected ? theme.segmentedSelectedStroke : Color.clear, lineWidth: 0.75)
+                            .strokeBorder(isSelected ? theme.segmentedSelectedStroke : Color.clear, lineWidth: theme.borderWidth)
                     )
                     .contentShape(Capsule())
                 }
@@ -287,15 +321,18 @@ struct ThemedInputField: View {
     @Binding var text: String
     var alignment: TextAlignment = .leading
     var width: CGFloat? = nil
+    var accessibilityLabel: String? = nil
     var onSubmitAction: (() -> Void)? = nil
     @Environment(\.settingsTheme) private var theme
     @FocusState private var isFocused: Bool
 
     var body: some View {
-        TextField("", text: $text, prompt: Text(placeholder).foregroundColor(theme.tertiaryText))
+        let label = accessibilityLabel ?? placeholder
+        TextField(label, text: $text, prompt: Text(placeholder).foregroundStyle(theme.tertiaryText))
             .textFieldStyle(.plain)
             .multilineTextAlignment(alignment)
             .foregroundStyle(theme.primaryText)
+            .accessibilityLabel(label)
             .focused($isFocused)
             .onSubmit { onSubmitAction?() }
             .padding(.horizontal, 10)
@@ -439,6 +476,7 @@ struct ThemePickerButton: View {
     let onSelect: (String) -> Void
     var onChooseFile: (() -> Void)? = nil
     var maxWidth: CGFloat = 240
+    var accessibilityLabel: String? = nil
 
     @Environment(\.settingsTheme) private var theme
     @ObservedObject private var catalog = ThemeCatalog.shared
@@ -457,39 +495,15 @@ struct ThemePickerButton: View {
     }
 
     var body: some View {
-        Button {
-            catalog.loadCatalogLazily(for: choices)
-            searchText = ""
-            isPresented = true
-        } label: {
-            HStack(spacing: 7) {
-                ThemeSwatchDots(
-                    swatch: catalog.swatch(for: currentName),
-                    fallbackDark: currentChoice?.dark ?? theme.isDark
-                )
-                Text(displayTitle)
-                    .font(.system(size: 13))
-                    .foregroundStyle(theme.primaryText)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                Image(systemName: "chevron.up.chevron.down")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(theme.secondaryText)
+        Group {
+            if let accessibilityLabel {
+                pickerButton
+                    .accessibilityLabel(accessibilityLabel)
+                    .accessibilityValue(displayTitle)
+            } else {
+                pickerButton
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(isHovered ? theme.controlFill : Color.clear)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .strokeBorder(isHovered ? theme.cardBorder : Color.clear, lineWidth: 0.75)
-            )
-            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-            .onHover { isHovered = $0 }
         }
-        .buttonStyle(.plain)
         .frame(maxWidth: maxWidth, alignment: .trailing)
         .onAppear {
             catalog.loadSwatches(for: [currentName])
@@ -517,6 +531,142 @@ struct ThemePickerButton: View {
             .preferredColorScheme(theme.colorScheme)
         }
     }
+
+    private var pickerButton: some View {
+        Button {
+            catalog.loadCatalogLazily(for: choices)
+            searchText = ""
+            isPresented = true
+        } label: {
+            HStack(spacing: 7) {
+                ThemeSwatchDots(
+                    swatch: catalog.swatch(for: currentName),
+                    fallbackDark: currentChoice?.dark ?? theme.isDark
+                )
+                Text(displayTitle)
+                    .font(theme.font(size: 13))
+                    .foregroundStyle(theme.primaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Image(systemName: "chevron.up.chevron.down")
+                    .font(.system(size: 10, weight: .semibold))
+                    .foregroundStyle(theme.secondaryText)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 4)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isHovered ? theme.controlFill : Color.clear)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .strokeBorder(isHovered ? theme.cardBorder : Color.clear, lineWidth: theme.borderWidth)
+            )
+            .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+            .onHover { isHovered = $0 }
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Cached filtered result for `ThemePickerPopover` so pointer hover never re-runs filtering.
+struct ThemePickerFilterCache {
+    struct ChoiceStamp: Equatable {
+        let name: String
+        let dark: Bool
+        let own: Bool
+    }
+
+    struct Key: Equatable {
+        let currentName: String
+        let query: String
+        let choices: [ChoiceStamp]
+
+        init(choices: [ThemeChoice], current: String, query: String) {
+            self.currentName = current
+            self.query = query
+            self.choices = choices.map { ChoiceStamp(name: $0.name, dark: $0.dark, own: $0.own) }
+        }
+    }
+
+    private(set) var key: Key
+    private(set) var filtered: [ThemeChoice]
+    private(set) var evaluationCount: Int
+
+    init(choices: [ThemeChoice], current: String, query: String) {
+        let initialKey = Key(choices: choices, current: current, query: query)
+        self.key = initialKey
+        self.filtered = ThemeCatalog.filterChoices(choices, current: current, query: query)
+        self.evaluationCount = 1
+    }
+
+    mutating func updateIfNeeded(choices: [ThemeChoice], current: String, query: String) {
+        let nextKey = Key(choices: choices, current: current, query: query)
+        guard nextKey != key else { return }
+        key = nextKey
+        filtered = ThemeCatalog.filterChoices(choices, current: current, query: query)
+        evaluationCount += 1
+    }
+}
+
+@MainActor
+private struct ThemeChoiceRow: View {
+    let choice: ThemeChoice
+    let isSelected: Bool
+    let swatch: ThemeCatalog.Swatch?
+    let onSelect: () -> Void
+
+    @Environment(\.settingsTheme) private var theme
+    @State private var isHovered = false
+
+    private var label: String {
+        choice.name.contains("/")
+            ? URL(fileURLWithPath: choice.name).deletingPathExtension().lastPathComponent
+            : choice.name
+    }
+
+    var body: some View {
+        Button {
+            onSelect()
+        } label: {
+            HStack(spacing: 8) {
+                ThemeSwatchDots(
+                    swatch: swatch,
+                    fallbackDark: choice.dark
+                )
+                Text(label)
+                    .font(.callout.weight(theme.fontWeight(isSelected ? .semibold : .regular)))
+                    .foregroundStyle(theme.primaryText)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 6)
+                if choice.own {
+                    Text("Thurm")
+                        .font(.caption2.weight(.medium))
+                        .foregroundStyle(theme.secondaryText)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(theme.controlFill, in: Capsule())
+                }
+                Image(systemName: "checkmark")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(theme.accent)
+                    .opacity(isSelected ? 1 : 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                    .fill(isSelected ? theme.accentSoft : (isHovered ? theme.sidebarHoverFill : Color.clear))
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .onHover { isHovered = $0 }
+    }
 }
 
 @MainActor
@@ -530,26 +680,47 @@ private struct ThemePickerPopover: View {
     @Environment(\.settingsTheme) private var theme
     @ObservedObject private var catalog = ThemeCatalog.shared
     @FocusState private var searchFocused: Bool
-    @State private var hoveredName: String?
+    @State private var filterCache: ThemePickerFilterCache
 
-    private var filtered: [ThemeChoice] {
-        ThemeCatalog.filterChoices(choices, current: currentName, query: searchText)
+    init(
+        currentName: String,
+        choices: [ThemeChoice],
+        searchText: Binding<String>,
+        onSelect: @escaping (String) -> Void,
+        onChooseFile: (() -> Void)?
+    ) {
+        self.currentName = currentName
+        self.choices = choices
+        self._searchText = searchText
+        self.onSelect = onSelect
+        self.onChooseFile = onChooseFile
+        self._filterCache = State(initialValue: ThemePickerFilterCache(
+            choices: choices,
+            current: currentName,
+            query: searchText.wrappedValue
+        ))
+    }
+
+    private var filterKey: ThemePickerFilterCache.Key {
+        ThemePickerFilterCache.Key(choices: choices, current: currentName, query: searchText)
     }
 
     var body: some View {
+        let filtered = filterCache.filtered
         VStack(spacing: 0) {
             HStack(spacing: 7) {
                 Image(systemName: "magnifyingglass")
                     .font(.caption)
                     .foregroundStyle(theme.secondaryText)
                 TextField(
-                    "",
+                    "Search themes",
                     text: $searchText,
-                    prompt: Text("Search \(choices.count) themes\u{2026}").foregroundColor(theme.tertiaryText)
+                    prompt: Text("Search \(choices.count) themes\u{2026}").foregroundStyle(theme.tertiaryText)
                 )
                 .textFieldStyle(.plain)
                 .font(.callout)
                 .foregroundStyle(theme.primaryText)
+                .accessibilityLabel("Search themes")
                 .focused($searchFocused)
                 if !searchText.isEmpty {
                     Button {
@@ -560,6 +731,7 @@ private struct ThemePickerPopover: View {
                             .foregroundStyle(theme.secondaryText)
                     }
                     .buttonStyle(.plain)
+                    .accessibilityLabel("Clear search")
                 }
             }
             .padding(.horizontal, 10)
@@ -591,51 +763,12 @@ private struct ThemePickerPopover: View {
                 ScrollView {
                     LazyVStack(alignment: .leading, spacing: 2) {
                         ForEach(filtered, id: \.name) { choice in
-                            let isSelected = choice.name == currentName
-                            let isHovered = hoveredName == choice.name
-                            let label = choice.name.contains("/")
-                                ? URL(fileURLWithPath: choice.name).deletingPathExtension().lastPathComponent
-                                : choice.name
-                            Button {
-                                onSelect(choice.name)
-                            } label: {
-                                HStack(spacing: 8) {
-                                    ThemeSwatchDots(
-                                        swatch: catalog.swatch(for: choice.name),
-                                        fallbackDark: choice.dark
-                                    )
-                                    Text(label)
-                                        .font(.callout.weight(isSelected ? .semibold : .regular))
-                                        .foregroundStyle(theme.primaryText)
-                                        .lineLimit(1)
-                                        .truncationMode(.tail)
-                                    Spacer(minLength: 6)
-                                    if choice.own {
-                                        Text("Thurm")
-                                            .font(.caption2.weight(.medium))
-                                            .foregroundStyle(theme.secondaryText)
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 1)
-                                            .background(theme.controlFill, in: Capsule())
-                                    }
-                                    Image(systemName: "checkmark")
-                                        .font(.caption.weight(.semibold))
-                                        .foregroundStyle(theme.accent)
-                                        .opacity(isSelected ? 1 : 0)
-                                }
-                                .padding(.horizontal, 8)
-                                .padding(.vertical, 5)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .background(
-                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                        .fill(isSelected ? theme.accentSoft : (isHovered ? theme.sidebarHoverFill : Color.clear))
-                                )
-                                .contentShape(Rectangle())
-                            }
-                            .buttonStyle(.plain)
-                            .onHover { over in
-                                hoveredName = over ? choice.name : (hoveredName == choice.name ? nil : hoveredName)
-                            }
+                            ThemeChoiceRow(
+                                choice: choice,
+                                isSelected: choice.name == currentName,
+                                swatch: catalog.swatch(for: choice.name),
+                                onSelect: { onSelect(choice.name) }
+                            )
                         }
                     }
                     .padding(6)
@@ -666,7 +799,11 @@ private struct ThemePickerPopover: View {
         .background(theme.cardBackground)
         .onAppear {
             catalog.loadCatalogLazily(for: choices)
+            filterCache.updateIfNeeded(choices: choices, current: currentName, query: searchText)
             searchFocused = true
+        }
+        .onChange(of: filterKey) { _, _ in
+            filterCache.updateIfNeeded(choices: choices, current: currentName, query: searchText)
         }
     }
 }

@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 // MARK: - Live Policy Audit Feed Store
@@ -536,8 +537,8 @@ struct PolicySettingsSection: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                        ThemedPopupPicker(title: model.defaultAction.title) {
-                            Picker("", selection: Binding(
+                        ThemedPopupPicker(title: model.defaultAction.title, accessibilityLabel: "Default action") {
+                            Picker("Default action", selection: Binding(
                                 get: { model.defaultAction },
                                 set: { next in
                                     guard model.isDefaultAllowed(next) else { return }
@@ -553,6 +554,7 @@ struct PolicySettingsSection: View {
                             }
                             .pickerStyle(.inline)
                             .labelsHidden()
+                            .accessibilityLabel("Default action")
                         }
                         .disabled(model.isSaving)
                     }
@@ -575,7 +577,7 @@ struct PolicySettingsSection: View {
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
 
-                        Toggle("", isOn: Binding(
+                        Toggle("Record permission audit log", isOn: Binding(
                             get: { model.auditEnabled },
                             set: { model.setAuditEnabled($0) }
                         ))
@@ -583,6 +585,7 @@ struct PolicySettingsSection: View {
                         .toggleStyle(.switch)
                         .controlSize(.small)
                         .tint(theme.accent)
+                        .accessibilityLabel("Record permission audit log")
                         .disabled(model.isSaving)
                     }
                     .padding(.horizontal, 14)
@@ -667,13 +670,13 @@ struct PolicySettingsSection: View {
             SettingsCard {
                 VStack(alignment: .leading, spacing: 0) {
                     if !model.fileDenyRules.isEmpty {
-                        ForEach(Array(model.fileDenyRules.enumerated()), id: \.offset) { index, rule in
-                            if index > 0 {
+                        ForEach(model.fileDenyRules.indices.map { (id: "floor:\($0):\(model.fileDenyRules[$0].name):\(model.fileDenyRules[$0].action.rawValue)", index: $0, rule: model.fileDenyRules[$0]) }, id: \.id) { entry in
+                            if entry.index > 0 {
                                 ThemedHairline().padding(.leading, 14)
                             }
                             PolicyRuleRowView(
-                                rule: rule,
-                                orderLabel: "Floor \(index + 1)",
+                                rule: entry.rule,
+                                orderLabel: "Floor \(entry.index + 1)",
                                 isLockedFloor: true,
                                 canMoveUp: false,
                                 canMoveDown: false,
@@ -703,21 +706,21 @@ struct PolicySettingsSection: View {
                         .padding(.horizontal, 14)
                         .padding(.vertical, 12)
                     } else {
-                        ForEach(Array(model.editableRules.enumerated()), id: \.offset) { index, rule in
-                            if index > 0 {
+                        ForEach(model.editableRules.indices.map { (id: "rule:\($0):\(model.editableRules[$0].name):\(model.editableRules[$0].action.rawValue)", index: $0, rule: model.editableRules[$0]) }, id: \.id) { entry in
+                            if entry.index > 0 {
                                 ThemedHairline().padding(.leading, 14)
                             }
                             PolicyRuleRowView(
-                                rule: rule,
-                                orderLabel: "#\(index + 1)",
+                                rule: entry.rule,
+                                orderLabel: "#\(entry.index + 1)",
                                 isLockedFloor: false,
-                                canMoveUp: index > 0,
-                                canMoveDown: index + 1 < model.editableRules.count,
+                                canMoveUp: entry.index > 0,
+                                canMoveDown: entry.index + 1 < model.editableRules.count,
                                 isSaving: model.isSaving,
-                                onMoveUp: { model.moveRule(from: index, to: index - 1) },
-                                onMoveDown: { model.moveRule(from: index, to: index + 1) },
-                                onEdit: { activeSheet = .edit(index: index, rule: rule) },
-                                onDelete: { pendingDeleteIndex = index }
+                                onMoveUp: { model.moveRule(from: entry.index, to: entry.index - 1) },
+                                onMoveDown: { model.moveRule(from: entry.index, to: entry.index + 1) },
+                                onEdit: { activeSheet = .edit(index: entry.index, rule: entry.rule) },
+                                onDelete: { pendingDeleteIndex = entry.index }
                             )
                         }
                     }
@@ -758,8 +761,8 @@ struct PolicySettingsSection: View {
                 VStack(alignment: .leading, spacing: 0) {
                     // Filter bar
                     HStack(spacing: 10) {
-                        ThemedPopupPicker(title: auditFeed.decisionFilter?.title ?? "All Decisions") {
-                            Picker("", selection: Binding(
+                        ThemedPopupPicker(title: auditFeed.decisionFilter?.title ?? "All Decisions", accessibilityLabel: "Filter audit decisions") {
+                            Picker("Filter audit decisions", selection: Binding(
                                 get: { auditFeed.decisionFilter },
                                 set: { next in
                                     auditFeed.decisionFilter = next
@@ -774,6 +777,7 @@ struct PolicySettingsSection: View {
                             }
                             .pickerStyle(.inline)
                             .labelsHidden()
+                            .accessibilityLabel("Filter audit decisions")
                         }
 
                         ThemedInputField(
@@ -789,6 +793,7 @@ struct PolicySettingsSection: View {
                                     .foregroundStyle(theme.secondaryText)
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel("Clear audit filter")
                             .help("Clear audit filter")
                         }
                     }
@@ -1064,14 +1069,15 @@ private struct PolicyRuleEditorSheet: View {
                     }
 
                     fieldRow("Action") {
-                        ThemedPopupPicker(title: action.title) {
-                            Picker("", selection: $action) {
+                        ThemedPopupPicker(title: action.title, accessibilityLabel: "Action") {
+                            Picker("Action", selection: $action) {
                                 ForEach(AgentPolicyAction.allCases, id: \.self) { choice in
                                     Text(choice.title).tag(choice)
                                 }
                             }
                             .pickerStyle(.inline)
                             .labelsHidden()
+                            .accessibilityLabel("Action")
                         }
                     }
 
@@ -1105,15 +1111,17 @@ private struct PolicyRuleEditorSheet: View {
 
                     fieldRow("Within Repo") {
                         ThemedPopupPicker(
-                            title: withinRepoMode == 1 ? "Required (true)" : (withinRepoMode == 2 ? "Not required (false)" : "Default (true for Allow)")
+                            title: withinRepoMode == 1 ? "Required (true)" : (withinRepoMode == 2 ? "Not required (false)" : "Default (true for Allow)"),
+                            accessibilityLabel: "Within Repo"
                         ) {
-                            Picker("", selection: $withinRepoMode) {
+                            Picker("Within Repo", selection: $withinRepoMode) {
                                 Text("Default (true for Allow)").tag(0)
                                 Text("Required (true)").tag(1)
                                 Text("Not required (false)").tag(2)
                             }
                             .pickerStyle(.inline)
                             .labelsHidden()
+                            .accessibilityLabel("Within Repo")
                         }
                     }
 
