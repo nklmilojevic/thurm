@@ -137,7 +137,7 @@ final class SessionManager: NSObject, CoreDelegate {
     var exitedCompareGroups: Set<String> = []
     var periodicTimer: Timer?
     var reconnectAttempt = 0
-    var appearanceObservation: NSKeyValueObservation?
+    let systemObservers = SessionSystemObservers()
     var workspaceDisplayObservers: [NSObjectProtocol] = []
     /// The last Hello was refused because the daemon speaks another protocol version.
     var helloRefusedForVersion = false

@@ -1262,6 +1262,8 @@ final class CommandHold {
     private nonisolated(unsafe) var pending: DispatchWorkItem?
     private nonisolated(unsafe) var eventMonitor: Any?
     private nonisolated(unsafe) var resignObserver: NSObjectProtocol?
+    private nonisolated(unsafe) let removeMonitor: (Any) -> Void
+    private nonisolated(unsafe) let removeObserver: (NSObjectProtocol) -> Void
     /// Runs the reveal after the delay; tests run it themselves.
     private let schedule: (DispatchWorkItem) -> Void
 
@@ -1269,17 +1271,29 @@ final class CommandHold {
         self.init(installEventMonitor: true) { DispatchQueue.main.asyncAfter(deadline: .now() + 0.4, execute: $0) }
     }
 
-    init(installEventMonitor: Bool = false, schedule: @escaping (DispatchWorkItem) -> Void) {
+    init(
+        installEventMonitor: Bool = false,
+        addMonitor: (NSEvent.EventTypeMask, @escaping (NSEvent) -> NSEvent?) -> Any? = {
+            NSEvent.addLocalMonitorForEvents(matching: $0, handler: $1)
+        },
+        removeMonitor: @escaping (Any) -> Void = { NSEvent.removeMonitor($0) },
+        addObserver: (Notification.Name, @escaping @Sendable (Notification) -> Void) -> NSObjectProtocol = { name, handler in
+            NotificationCenter.default.addObserver(forName: name, object: nil, queue: nil, using: handler)
+        },
+        removeObserver: @escaping (NSObjectProtocol) -> Void = { NotificationCenter.default.removeObserver($0) },
+        schedule: @escaping (DispatchWorkItem) -> Void
+    ) {
+        self.removeMonitor = removeMonitor
+        self.removeObserver = removeObserver
         self.schedule = schedule
         if installEventMonitor {
-            eventMonitor = NSEvent.addLocalMonitorForEvents(matching: [.flagsChanged, .keyDown]) { [weak self] event in
+            eventMonitor = addMonitor([.flagsChanged, .keyDown]) { [weak self] event in
                 MainActor.assumeIsolated { self?.update(event.type, event.modifierFlags) }
                 return event
             }
         }
         // Posted on the main thread, so the reset runs there without a hop.
-        resignObserver = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification,
-                                                                object: nil, queue: nil) { [weak self] _ in
+        resignObserver = addObserver(NSApplication.didResignActiveNotification) { [weak self] _ in
             MainActor.assumeIsolated { self?.reset() }
         }
     }
@@ -1287,10 +1301,10 @@ final class CommandHold {
     deinit {
         pending?.cancel()
         if let eventMonitor {
-            NSEvent.removeMonitor(eventMonitor)
+            removeMonitor(eventMonitor)
         }
         if let resignObserver {
-            NotificationCenter.default.removeObserver(resignObserver)
+            removeObserver(resignObserver)
         }
     }
 

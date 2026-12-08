@@ -74,9 +74,6 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     var waitingForAuthorizationIdentifiersForTesting: [String]? {
         waitingForAuthorization?.map(\.identifier)
     }
-    func resetWaitingForAuthorizationForTesting(_ requests: [UNNotificationRequest]? = []) {
-        waitingForAuthorization = requests
-    }
     /// Test hook invoked when a pane notification passes gating (before `isAvailable` check).
     var onPostForTesting: ((PaneKey, String, String, String, UInt64?) -> Void)?
     /// Additive test hook receiving the policy `escalated` flag alongside `onPostForTesting`.

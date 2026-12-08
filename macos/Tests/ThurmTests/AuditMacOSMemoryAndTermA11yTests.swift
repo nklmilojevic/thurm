@@ -1,5 +1,6 @@
 import AppKit
 import CThurm
+import os
 import UserNotifications
 import XCTest
 @testable import Thurm
@@ -182,6 +183,10 @@ final class AuditMacOSMemoryAndTermA11yTests: XCTestCase {
 
         XCTAssertEqual(view.accessibilitySelectedText(), "")
         XCTAssertEqual(view.accessibilitySelectedTextRange(), NSRange(location: 16, length: 0))
+        XCTAssertEqual(
+            view.accessibilitySelectedTextRanges()?.map(\.rangeValue),
+            [NSRange(location: 16, length: 0)]
+        )
 
         // 2. Single-row selection returns exact substring and matching UTF-16 range.
         let singleSelected = Set(6...10) // "world" on row 0
@@ -192,11 +197,12 @@ final class AuditMacOSMemoryAndTermA11yTests: XCTestCase {
         XCTAssertEqual(view.accessibilitySelectedText(), "world")
         let singleRange = view.accessibilitySelectedTextRange()
         XCTAssertEqual(singleRange, NSRange(location: 6, length: 5))
+        XCTAssertEqual(view.accessibilitySelectedTextRanges()?.map(\.rangeValue), [singleRange])
         XCTAssertEqual(view.accessibilityString(for: singleRange), "world")
 
-        // 3. Multi-row selection spans rows with newline and matches UTF-16 range.
+        // 3. Multi-row stream selection spans rows with newline and merges into one contiguous UTF-16 range.
         var multiSelected = Set<Int>()
-        for c in 6..<12 { multiSelected.insert(c) }        // row 0: "world"
+        for c in 6..<12 { multiSelected.insert(c) }        // row 0: "world" + trailing col
         for c in 0..<6 { multiSelected.insert(12 + c) }    // row 1: "second"
         (info, cells, clusters) = makeGridCells(lines: ["hello world", "second line"], cols: 12, selected: multiSelected)
         info.generation = 3
@@ -205,13 +211,27 @@ final class AuditMacOSMemoryAndTermA11yTests: XCTestCase {
         XCTAssertEqual(view.accessibilitySelectedText(), "world\nsecond")
         let multiRange = view.accessibilitySelectedTextRange()
         XCTAssertEqual(multiRange, NSRange(location: 6, length: 12))
+        XCTAssertEqual(view.accessibilitySelectedTextRanges()?.map(\.rangeValue), [multiRange])
         XCTAssertEqual(view.accessibilityString(for: multiRange), "world\nsecond")
 
-        // 4. Non-BMP wide emoji uses UTF-16 length (2 units for emoji, +1 for "x").
+        // 4. Rectangular block selection exposes separate AX ranges and keeps singular range exact.
+        // Grid: "abc" (0..2), "\n" (3), "def" (4..6); col 1 selected on both rows ('b' and 'e').
+        (info, cells, clusters) = makeGridCells(lines: ["abc", "def"], cols: 4, selected: [1, 5])
+        info.generation = 4
+        view.renderer.snapshot.applyTestFrame(info: info, cells: cells, rowClusters: clusters)
+
+        XCTAssertEqual(view.accessibilitySelectedText(), "b\ne")
+        let blockRanges = view.accessibilitySelectedTextRanges()?.map(\.rangeValue)
+        XCTAssertEqual(blockRanges, [NSRange(location: 1, length: 1), NSRange(location: 5, length: 1)])
+        XCTAssertEqual(view.accessibilityString(for: NSRange(location: 1, length: 1)), "b")
+        XCTAssertEqual(view.accessibilityString(for: NSRange(location: 5, length: 1)), "e")
+        XCTAssertEqual(view.accessibilitySelectedTextRange(), NSRange(location: 1, length: 1))
+
+        // 5. Non-BMP wide emoji uses UTF-16 length, including selections starting on only the wide spacer.
         var emojiInfo = thurm_grid_info()
         emojiInfo.cols = 6
         emojiInfo.rows = 1
-        emojiInfo.generation = 4
+        emojiInfo.generation = 5
         var emojiCells = (0..<6).map { _ -> thurm_cell in
             var c = thurm_cell()
             c.ch = 32
@@ -230,7 +250,27 @@ final class AuditMacOSMemoryAndTermA11yTests: XCTestCase {
         XCTAssertEqual(view.accessibilitySelectedText(), "😀x")
         XCTAssertEqual(view.accessibilitySelectedTextRange(), NSRange(location: 0, length: 3))
 
-        // 5. SGR 8 A_HIDDEN cells must be blanked in accessibilitySelectedText() and never leak secrets.
+        // Selection on only the trailing spacer cell starts at the emoji's first UTF-16 unit.
+        emojiInfo.generation = 6
+        emojiCells[0].flags = CellFlag.wide
+        emojiCells[1].flags = CellFlag.wideSpacer | CellFlag.selected
+        emojiCells[2].flags = 0
+        view.renderer.snapshot.applyTestFrame(info: emojiInfo, cells: emojiCells)
+
+        XCTAssertEqual(view.accessibilitySelectedText(), "😀")
+        XCTAssertEqual(view.accessibilitySelectedTextRange(), NSRange(location: 0, length: 2))
+        XCTAssertEqual(view.accessibilitySelectedTextRanges()?.map(\.rangeValue), [NSRange(location: 0, length: 2)])
+
+        // Selection starting on the trailing spacer cell and continuing onto 'x'.
+        emojiInfo.generation = 7
+        emojiCells[2].flags = CellFlag.selected
+        view.renderer.snapshot.applyTestFrame(info: emojiInfo, cells: emojiCells)
+
+        XCTAssertEqual(view.accessibilitySelectedText(), "😀x")
+        XCTAssertEqual(view.accessibilitySelectedTextRange(), NSRange(location: 0, length: 3))
+        XCTAssertEqual(view.accessibilityString(for: NSRange(location: 0, length: 3)), "😀x")
+
+        // 6. SGR 8 A_HIDDEN cells must be blanked in accessibilitySelectedText() and never leak secrets.
         let lineWithSecret = "pw: s3cr3t ok"
         let hiddenCols = Set(4..<10) // "s3cr3t"
         let allSelected = Set(0..<lineWithSecret.count)
@@ -240,7 +280,7 @@ final class AuditMacOSMemoryAndTermA11yTests: XCTestCase {
             selected: allSelected,
             hidden: hiddenCols
         )
-        info.generation = 5
+        info.generation = 8
         view.renderer.snapshot.applyTestFrame(info: info, cells: cells, rowClusters: clusters)
 
         let selectedWithHidden = view.accessibilitySelectedText() ?? ""
@@ -255,7 +295,7 @@ final class AuditMacOSMemoryAndTermA11yTests: XCTestCase {
             selected: Set(4..<10),
             hidden: Set(4..<10)
         )
-        info.generation = 6
+        info.generation = 9
         info.cursor_col = 2
         info.cursor_row = 0
         view.renderer.snapshot.applyTestFrame(info: info, cells: cells, rowClusters: clusters)
@@ -263,20 +303,34 @@ final class AuditMacOSMemoryAndTermA11yTests: XCTestCase {
         XCTAssertEqual(view.accessibilitySelectedText(), "")
         XCTAssertEqual(view.accessibilitySelectedTextRange(), NSRange(location: 2, length: 0))
 
-        // 6. Search highlight cells without a user selection do not spoof accessibilitySelectedText().
+        // 7. Search-only highlights report no selection, while selection overlapping a search match is kept.
         (info, cells, clusters) = makeGridCells(
             lines: ["find me"],
             cols: 10,
-            selected: Set(0..<4),
+            selected: [],
             searchMatch: Set(0..<4)
         )
-        info.generation = 7
+        info.generation = 10
         info.cursor_col = 5
         info.cursor_row = 0
         view.renderer.snapshot.applyTestFrame(info: info, cells: cells, rowClusters: clusters)
 
         XCTAssertEqual(view.accessibilitySelectedText(), "")
         XCTAssertEqual(view.accessibilitySelectedTextRange(), NSRange(location: 5, length: 0))
+
+        (info, cells, clusters) = makeGridCells(
+            lines: ["find me"],
+            cols: 10,
+            selected: Set(0..<4),
+            searchMatch: Set(0..<4)
+        )
+        info.generation = 11
+        info.cursor_col = 5
+        info.cursor_row = 0
+        view.renderer.snapshot.applyTestFrame(info: info, cells: cells, rowClusters: clusters)
+
+        XCTAssertEqual(view.accessibilitySelectedText(), "find")
+        XCTAssertEqual(view.accessibilitySelectedTextRange(), NSRange(location: 0, length: 4))
     }
 
     func testTerminalAccessibilityPerPaneLabelsDisambiguateSplitsAndRemoteHosts() throws {
@@ -474,40 +528,102 @@ final class AuditMacOSMemoryAndTermA11yTests: XCTestCase {
     }
 
     func testCommandHoldDeinitCleansUpMonitorAndObserver() {
+        final class Token: NSObject {}
+        let monitorToken = Token()
+        let observerToken = Token()
+        var installedMonitors: [ObjectIdentifier] = []
+        var removedMonitors: [ObjectIdentifier] = []
+        var installedObservers: [(Notification.Name, ObjectIdentifier)] = []
+        var removedObservers: [ObjectIdentifier] = []
+
         weak var weakHold: CommandHold?
         autoreleasepool {
-            let hold = CommandHold(installEventMonitor: true) { work in
+            let hold = CommandHold(
+                installEventMonitor: true,
+                addMonitor: { _, _ in
+                    installedMonitors.append(ObjectIdentifier(monitorToken))
+                    return monitorToken
+                },
+                removeMonitor: { token in
+                    if let obj = token as? Token {
+                        removedMonitors.append(ObjectIdentifier(obj))
+                    }
+                },
+                addObserver: { name, _ in
+                    installedObservers.append((name, ObjectIdentifier(observerToken)))
+                    return observerToken
+                },
+                removeObserver: { token in
+                    removedObservers.append(ObjectIdentifier(token as AnyObject))
+                }
+            ) { work in
                 work.perform()
             }
             weakHold = hold
             hold.update(.flagsChanged, .command)
             XCTAssertTrue(hold.held)
+            XCTAssertEqual(installedMonitors, [ObjectIdentifier(monitorToken)])
+            XCTAssertEqual(installedObservers.map(\.0), [NSApplication.didResignActiveNotification])
+            XCTAssertTrue(removedMonitors.isEmpty)
+            XCTAssertTrue(removedObservers.isEmpty)
         }
-        XCTAssertNil(weakHold, "CommandHold must deallocate cleanly after releasing monitor and observer")
-        NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+        XCTAssertNil(weakHold, "CommandHold must deallocate cleanly")
+        XCTAssertEqual(removedMonitors, [ObjectIdentifier(monitorToken)], "CommandHold.deinit must remove its local NSEvent monitor token once")
+        XCTAssertEqual(removedObservers, [ObjectIdentifier(observerToken)], "CommandHold.deinit must remove its NotificationCenter observer token once")
     }
 
     func testExtensionsDeinitCleansUpObservers() {
+        final class Token: NSObject {}
+        var installed: [(name: Notification.Name, token: Token)] = []
+        var removed: [ObjectIdentifier] = []
+
         weak var weakExt: Extensions?
+        defer { CommandPalette.shared.close() }
         autoreleasepool {
             let ext = Extensions()
             weakExt = ext
-            ext.isAppActive = { false }
             ext.uiReplies = { _ in }
+            ext.addNotificationObserver = { name, _ in
+                let token = Token()
+                installed.append((name, token))
+                return token
+            }
+            ext.removeNotificationObserver = { token in
+                removed.append(ObjectIdentifier(token as AnyObject))
+            }
+
+            // 1. Background request installs didBecomeActiveNotification observer.
+            ext.isAppActive = { false }
             ext.handle(["name": "ui.request", "payload": JSON.encode(["id": 1, "kind": "confirm", "title": "Proceed?"])])
+
+            // 2. Active pick palette installs didResignActiveNotification observer.
+            ext.isAppActive = { true }
+            ext.handle(["name": "ui.request", "payload": JSON.encode([
+                "id": 2,
+                "kind": "pick",
+                "title": "Choose",
+                "items": [["title": "One"]],
+            ])])
+            CommandPalette.shared.close()
+
+            XCTAssertEqual(
+                installed.map(\.name),
+                [NSApplication.didBecomeActiveNotification, NSApplication.didResignActiveNotification]
+            )
+            XCTAssertTrue(removed.isEmpty)
         }
-        XCTAssertNil(weakExt, "Extensions instance must deallocate cleanly and remove its observers")
-        NotificationCenter.default.post(name: NSApplication.didBecomeActiveNotification, object: NSApp)
-        NotificationCenter.default.post(name: NSApplication.didResignActiveNotification, object: NSApp)
+
+        XCTAssertNil(weakExt, "Extensions instance must deallocate cleanly")
+        XCTAssertEqual(
+            Set(removed),
+            Set(installed.map { ObjectIdentifier($0.token) }),
+            "Extensions.deinit must remove both activeObserver and resignObserver tokens"
+        )
+        XCTAssertEqual(removed.count, 2)
     }
 
     func testNotificationsWaitingForAuthorizationIsBoundedToNewest50() {
-        let notifications = Notifications.shared
-        let saved = notifications.waitingForAuthorizationIdentifiersForTesting
-        defer {
-            notifications.resetWaitingForAuthorizationForTesting(saved == nil ? nil : [])
-        }
-        notifications.resetWaitingForAuthorizationForTesting([])
+        let notifications = Notifications()
 
         for i in 0..<75 {
             let content = UNMutableNotificationContent()
@@ -564,36 +680,49 @@ final class AuditMacOSMemoryAndTermA11yTests: XCTestCase {
         XCTAssertEqual(manager.exitedCompareGroups, ["group-alive"])
     }
 
-    func testPrepareForTerminationInvalidatesAppearanceObservationAndSecureInputObserver() {
-        let manager = SessionManager.shared
-        let savedTerminating = manager.isTerminating
-        let savedTransport = manager.terminationTransport
-        let savedAppearance = manager.appearanceObservation
-        defer {
-            manager.isTerminating = savedTerminating
-            manager.terminationTransport = savedTransport
-            manager.appearanceObservation = savedAppearance
+    func testSessionSystemObserversInvalidateAppearanceKVOAndRemoveSecureInputObserver() {
+        final class ObservableSubject: NSObject {
+            @objc dynamic var tick = 0
+        }
+        final class SecureInputProbe: NSObject {
+            var callbackCount = 0
+            @objc func onSecureInput(_: Notification) {
+                callbackCount += 1
+            }
         }
 
-        manager.isTerminating = false
-        manager.terminationTransport = TerminationTransport(
-            clearAgentStreamHost: { _ in },
-            requestShutdownKillPanes: {},
-            stopRemotes: {},
-            clearRetained: {},
-            disconnectAllAndWait: { _ in },
-            releaseSecureInput: {}
-        )
-        manager.appearanceObservation = NSApp.observe(\.effectiveAppearance) { _, _ in }
-        NotificationCenter.default.addObserver(
-            manager,
-            selector: #selector(SessionManager.secureInputChanged(_:)),
-            name: SecureInput.didChangeNotification,
-            object: nil
+        let observers = SessionSystemObservers()
+        let subject = ObservableSubject()
+        let probe = SecureInputProbe()
+        let center = NotificationCenter()
+
+        let kvoCount = OSAllocatedUnfairLock(initialState: 0)
+        let retainedToken = subject.observe(\.tick, options: [.new]) { _, _ in
+            kvoCount.withLock { $0 += 1 }
+        }
+        observers.setAppearanceObservation(retainedToken)
+        observers.registerSecureInputObserver(
+            target: probe,
+            selector: #selector(SecureInputProbe.onSecureInput(_:)),
+            center: center
         )
 
-        manager.prepareForTermination()
+        subject.tick = 1
+        center.post(name: SecureInput.didChangeNotification, object: nil)
+        XCTAssertTrue(observers.hasAppearanceObservationForTesting)
+        XCTAssertEqual(kvoCount.withLock { $0 }, 1)
+        XCTAssertEqual(probe.callbackCount, 1)
 
-        XCTAssertNil(manager.appearanceObservation, "prepareForTermination() must invalidate and nil appearanceObservation")
+        observers.invalidateAll()
+
+        // Keep retainedToken alive to prove invalidate() ran rather than only nilling the reference.
+        withExtendedLifetime(retainedToken) {
+            subject.tick = 2
+        }
+        center.post(name: SecureInput.didChangeNotification, object: nil)
+
+        XCTAssertFalse(observers.hasAppearanceObservationForTesting)
+        XCTAssertEqual(kvoCount.withLock { $0 }, 1, "invalidateAll() must invalidate the KVO token so subsequent changes do not fire")
+        XCTAssertEqual(probe.callbackCount, 1, "invalidateAll() must remove the SecureInput notification observer")
     }
 }

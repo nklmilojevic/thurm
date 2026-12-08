@@ -143,13 +143,20 @@ final class Extensions {
     }
     /// Overrides `hasAction(_:on:)` for `ui.open` Leaf routing in tests.
     var hasHostAction: ((_ name: String, _ host: HostId) -> Bool)?
+    /// Injectable notification observer registration/removal hooks (defaulting to NotificationCenter.default).
+    var addNotificationObserver: (Notification.Name, @escaping @Sendable (Notification) -> Void) -> NSObjectProtocol = { name, handler in
+        NotificationCenter.default.addObserver(forName: name, object: nil, queue: .main, using: handler)
+    }
+    nonisolated(unsafe) var removeNotificationObserver: (NSObjectProtocol) -> Void = {
+        NotificationCenter.default.removeObserver($0)
+    }
 
     deinit {
         if let resignObserver {
-            NotificationCenter.default.removeObserver(resignObserver)
+            removeNotificationObserver(resignObserver)
         }
         if let activeObserver {
-            NotificationCenter.default.removeObserver(activeObserver)
+            removeNotificationObserver(activeObserver)
         }
     }
     /// Whether file transfers are available on `host` (a stand-in in tests).
@@ -1140,9 +1147,7 @@ final class Extensions {
             pending = (host, req)
             NSApp.requestUserAttention(.informationalRequest)
             if activeObserver == nil {
-                activeObserver = NotificationCenter.default.addObserver(
-                    forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
-                ) { [weak self] _ in
+                activeObserver = addNotificationObserver(NSApplication.didBecomeActiveNotification) { [weak self] _ in
                     MainActor.assumeIsolated {
                         guard let self, let p = self.pending else { return }
                         self.pending = nil
@@ -1186,9 +1191,7 @@ final class Extensions {
             // The palette hides when the app loses the focus: the question is answered with
             // nothing then, rather than left waiting behind it.
             if resignObserver == nil {
-                resignObserver = NotificationCenter.default.addObserver(
-                    forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
-                ) { [weak self] _ in
+                resignObserver = addNotificationObserver(NSApplication.didResignActiveNotification) { [weak self] _ in
                     MainActor.assumeIsolated {
                         guard let self, let s = self.shown, s.pick else { return }
                         self.shown = nil
