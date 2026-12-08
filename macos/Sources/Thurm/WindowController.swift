@@ -1225,19 +1225,40 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
         JSON.variant(response)?.name == "Text"
     }
 
-    static func visibleToastHost() -> TerminalView? {
-        if let current = SessionManager.shared.currentController,
-           !current.isClosed,
-           let view = current.content.focusedView,
-           view.window != nil {
+    static func visibleToastHost(
+        current: TerminalWindowController? = SessionManager.shared.currentController,
+        live: [TerminalWindowController] = SessionManager.shared.liveControllers
+    ) -> TerminalView? {
+        func visibleFocusedView(in controller: TerminalWindowController?) -> TerminalView? {
+            guard let controller,
+                  !controller.isClosed,
+                  let view = controller.content.focusedView,
+                  let window = view.window,
+                  window.isVisible,
+                  !window.isMiniaturized,
+                  !view.isHiddenOrHasHiddenAncestor else {
+                return nil
+            }
             return view
         }
-        for controller in SessionManager.shared.liveControllers {
-            if let view = controller.content.focusedView, view.window != nil {
+        if let view = visibleFocusedView(in: current) {
+            return view
+        }
+        for controller in live {
+            if let view = visibleFocusedView(in: controller) {
                 return view
             }
         }
         return nil
+    }
+
+    static func makePersistFailureAlert() -> NSAlert {
+        let failure = NSAlert()
+        failure.alertStyle = .warning
+        failure.messageText = "Could Not Save Preference"
+        failure.informativeText = "Close confirmation remains enabled because the preference could not be saved."
+        failure.addButton(withTitle: "OK")
+        return failure
     }
 
     static func applyBusyCloseSuppressionIfNeeded(
@@ -1258,12 +1279,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
                 if let host {
                     host.showToast("Could not save close-confirmation preference", duration: 3.5)
                 } else {
-                    let failure = NSAlert()
-                    failure.alertStyle = .warning
-                    failure.messageText = "Could Not Save Preference"
-                    failure.informativeText = "Close confirmation could not be saved because the daemon is unavailable."
-                    failure.addButton(withTitle: "OK")
-                    failure.runModal()
+                    makePersistFailureAlert().runModal()
                 }
             }
         }

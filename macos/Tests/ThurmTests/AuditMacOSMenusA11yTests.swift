@@ -640,10 +640,14 @@ final class AuditMacOSMenusA11yTests: XCTestCase {
         XCTAssertEqual(closedPanes, [pBackground])
         XCTAssertEqual(controller.tabs.count, 1)
         XCTAssertTrue(controller.selectedTab === selectedTab)
-        // Failed persistence leaves confirmClose enabled and surfaces failure on a surviving visible host (never the closed tab).
+        // Failed persistence leaves confirmClose enabled, skips hidden/ordered-out windows, and uses a cause-neutral fallback alert.
         XCTAssertTrue(manager.config.confirmClose)
         XCTAssertEqual(failureHosts.count, 1)
         XCTAssertFalse(failureHosts[0] === backgroundTab.content.focusedView)
+        XCTAssertNil(TerminalWindowController.visibleToastHost(current: controller, live: [controller]))
+        let fallbackAlert = TerminalWindowController.makePersistFailureAlert()
+        XCTAssertEqual(fallbackAlert.informativeText,
+                       "Close confirmation remains enabled because the preference could not be saved.")
 
         // 3. Successful persistence updates confirmClose = false and closes selected tab.
         XCTAssertTrue(TerminalWindowController.didConfirmClosePersist(response: ["Text": "ok"]))
