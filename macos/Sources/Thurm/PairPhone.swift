@@ -1232,7 +1232,9 @@ struct PairPhoneSheet: View {
 
     private var link: String {
         PhonePairing.payload(name: Host.current().localizedName ?? host, host: host, port: port,
-                             user: user, hostKeys: hostKeys, relay: push.relay, code: push.code,
+                             user: user, hostKeys: hostKeys,
+                             relay: push.enabled ? push.relay : nil,
+                             code: push.enabled ? push.code : nil,
                              remotes: remoteHosts, tailnet: tailscale.status?.pairingURL,
                              plain: tailscale.status?.pairingPlain ?? [],
                              syncKey: localSyncKey, daemonID: localDaemonID)
