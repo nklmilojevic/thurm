@@ -1522,7 +1522,9 @@ final class TerminalView: NSView, @preconcurrency NSTextInputClient, @preconcurr
                                                            tab: container?.tab,
                                                            localRect: rect,
                                                            color: rgba(cursorRGB),
-                                                           now: frameNow)
+                                                           now: frameNow,
+                                                           gridPosition: CursorGridPosition(col: cursorCol, row: cursorRow),
+                                                           cellSize: CGSize(width: fcw, height: fch))
                     }
                 }
             }

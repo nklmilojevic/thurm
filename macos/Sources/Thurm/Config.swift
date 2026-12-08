@@ -298,6 +298,7 @@ final class AppConfig {
     var cursorThickness: CGFloat = 2
     var cursorShader: CursorShaderPreset = .none
     var cursorShaderCustomPath = ""
+    var cursorShaderMinDistance: Int = CursorEffectTimeline.defaultMinHorizontalDistance
 
     // [terminal]
     var scrollMultiplier: CGFloat = 3
@@ -556,6 +557,8 @@ final class AppConfig {
             if let p = jsonString(cur["shader_custom_path"]) {
                 cursorShaderCustomPath = p
             }
+            cursorShaderMinDistance = min(CursorEffectTimeline.maxMinHorizontalDistance,
+                                          max(0, jsonInt(cur["shader_min_distance"]) ?? cursorShaderMinDistance))
         }
         if let term = c["terminal"] as? [String: Any] {
             smoothScroll = jsonBool(term["smooth_scroll"]) ?? smoothScroll
