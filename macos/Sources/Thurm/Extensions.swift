@@ -1022,21 +1022,31 @@ final class Extensions {
         case prompt
     }
 
-    /// Evaluates `url` against `TerminalURLPolicy`; opens immediately on `.allow` or replies with
-    /// an error on `.deny`, returning `.prompt` when interactive confirmation is required.
+    /// Evaluates `url` against `TerminalURLPolicy`; opens immediately on `.allow` (unless
+    /// `forcePrompt` requires interactive confirmation) or replies with an error on `.deny`,
+    /// returning `.prompt` when interactive confirmation is required.
     private func evaluateCustomURL(
         _ url: URL,
         target: String,
         app: String?,
         host: HostId,
-        question: UIQuestion
+        question: UIQuestion,
+        forcePrompt: Bool = false
     ) -> CustomURLDisposition {
+        let policy = SessionManager.shared.config.customURLSchemes
         switch TerminalURLPolicy.evaluate(
             url,
-            policy: SessionManager.shared.config.customURLSchemes,
+            policy: policy,
             trustedSchemes: SessionManager.shared.config.trustedURLSchemes
         ) {
         case .allow:
+            if forcePrompt {
+                if policy == .never {
+                    sendUiReply(host, question.replyError("custom URL schemes are disabled"))
+                    return .handled
+                }
+                return .prompt
+            }
             let opened = browse(url)
             sendUiReply(host, question.reply(["opened": opened]))
             return .handled
@@ -1078,7 +1088,7 @@ final class Extensions {
             view?.showToast(q.text, duration: 4)
             return
         }
-        var openPlan: (url: URL, paneKey: PaneKey, action: LinkAction, hasLeaf: (String) -> Bool)?
+        var openPlan: (url: URL, paneKey: PaneKey, action: LinkAction, allowAlwaysAllow: Bool)?
         if kind == "open" {
             let resolvedPaneId = q.pane
                 ?? (SessionManager.shared.currentController?.host == host
@@ -1109,7 +1119,7 @@ final class Extensions {
                 case .handled:
                     return
                 case .prompt:
-                    openPlan = (url, paneKey, .ask, hasLeaf)
+                    openPlan = (url, paneKey, .ask, allowAlwaysAllow: true)
                 }
             } else {
                 guard let url = URL(string: q.target), !TerminalURLPolicy.hasUnsafeURLScalars(url) else {
@@ -1152,7 +1162,7 @@ final class Extensions {
                     case .handled:
                         return
                     case .prompt:
-                        openPlan = (url, paneKey, .ask, hasLeaf)
+                        openPlan = (url, paneKey, .ask, allowAlwaysAllow: true)
                     }
                 case .forward:
                     if q.leaf, let action = LeafViewer.browserAction(url: url, hasAction: hasLeaf) {
@@ -1182,16 +1192,25 @@ final class Extensions {
                         sendUiReply(host, q.reply(["opened": true]))
                         return
                     }
-                    openPlan = (url, paneKey, linkAction, hasLeaf)
+                    openPlan = (url, paneKey, linkAction, allowAlwaysAllow: true)
                 case .ask:
-                    switch evaluateCustomURL(url, target: q.target, app: nil, host: host, question: q) {
+                    let isRawRemoteZed = host != localHost
+                        && TerminalURLPolicy.normalizedScheme(of: url) == "zed"
+                    switch evaluateCustomURL(
+                        url,
+                        target: q.target,
+                        app: nil,
+                        host: host,
+                        question: q,
+                        forcePrompt: isRawRemoteZed
+                    ) {
                     case .handled:
                         return
                     case .prompt:
-                        openPlan = (url, paneKey, .ask, hasLeaf)
+                        openPlan = (url, paneKey, .ask, allowAlwaysAllow: !isRawRemoteZed)
                     }
                 case .copyPath:
-                    openPlan = (url, paneKey, linkAction, hasLeaf)
+                    openPlan = (url, paneKey, linkAction, allowAlwaysAllow: true)
                 }
             }
         }
@@ -1318,7 +1337,8 @@ final class Extensions {
                     url: plan.url,
                     scheme: scheme,
                     handlerAppName: handlerName,
-                    sourceHost: host == localHost ? nil : host
+                    sourceHost: host == localHost ? nil : host,
+                    allowAlwaysAllow: plan.allowAlwaysAllow
                 )
                 shown = (host, id, false, { reply(["opened": false]) }, { [weak self, weak alert] in
                     cancelled = true
@@ -1331,35 +1351,20 @@ final class Extensions {
                 })
                 present(alert, over: window) { response in
                     guard !cancelled else { return }
-                    switch response {
-                    case .alertSecondButtonReturn:
-                        let opened: Bool
-                        if q.app == nil, q.leaf,
-                           let action = LeafViewer.webLinkAction(url: plan.url, hasAction: plan.hasLeaf) {
-                            self.runLeafLinkAction(action, plan.paneKey)
-                            opened = true
-                        } else {
-                            opened = self.browse(plan.url)
-                        }
-                        reply(["opened": opened])
-                    case .alertThirdButtonReturn where includesAlwaysAllow:
-                        let opened: Bool
-                        if q.app == nil, q.leaf,
-                           let action = LeafViewer.webLinkAction(url: plan.url, hasAction: plan.hasLeaf) {
-                            self.runLeafLinkAction(action, plan.paneKey)
-                            opened = true
-                        } else {
-                            opened = self.browse(plan.url)
-                        }
-                        if opened,
-                           !TerminalURLPolicy.promptOnlySchemes.contains(scheme),
-                           handlerName != TerminalURLRouter.unknownHandlerName {
-                            self.persistTrustedScheme(scheme)
-                        }
-                        reply(["opened": opened])
-                    default:
+                    let isAlwaysAllow = response == .alertThirdButtonReturn && includesAlwaysAllow
+                    guard response == .alertSecondButtonReturn || isAlwaysAllow else {
                         reply(["opened": false])
+                        return
                     }
+                    let opened = self.browse(plan.url)
+                    if opened,
+                       isAlwaysAllow,
+                       plan.allowAlwaysAllow,
+                       !TerminalURLPolicy.promptOnlySchemes.contains(scheme),
+                       handlerName != TerminalURLRouter.unknownHandlerName {
+                        self.persistTrustedScheme(scheme)
+                    }
+                    reply(["opened": opened])
                 }
             case .copyPath(let path):
                 let alert = NSAlert()

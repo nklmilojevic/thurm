@@ -15259,20 +15259,68 @@ mod ai_and_replay_tests {
             "unexpected error for old desktop + mobile: {err}"
         );
 
-        // 3. Remote desktop client WITH CAP_EXT_OPEN_APP receives `ui.open` with `app: "zed"`,
-        //    even when mobile focused the pane last.
+        // 3. Trusted WireGuard remote desktop negotiates CAP_EXT_OPEN_APP via real Hello.
         let (remote_desktop, rx_remote) = daemon.add_client();
-        remote_desktop.ui.store(true, Ordering::Relaxed);
-        remote_desktop.passive_ui.store(true, Ordering::Relaxed);
-        remote_desktop.ext.store(true, Ordering::Relaxed);
-        remote_desktop.remote_ext_ui.store(true, Ordering::Relaxed);
-        remote_desktop.ext_open_app.store(true, Ordering::Relaxed);
+        *remote_desktop.principal.lock() = Some(thurm_proto::Principal {
+            kind: thurm_proto::PrincipalKind::WireGuard,
+            display: "wg-mac".into(),
+            node: Some("wg-pubkey-1".into()),
+            ..Default::default()
+        });
+        daemon
+            .dispatch(
+                &remote_desktop,
+                Request::Hello {
+                    client: "Mac".into(),
+                    version: PROTOCOL_VERSION,
+                    ui: true,
+                    capabilities: vec![
+                        thurm_proto::CAP_PASSIVE_UI.into(),
+                        thurm_proto::CAP_EXT.into(),
+                        thurm_proto::CAP_EXT_UI.into(),
+                        thurm_proto::CAP_REMOTE_EXT_UI.into(),
+                        thurm_proto::CAP_EXT_OPEN_APP.into(),
+                    ],
+                },
+            )
+            .unwrap();
+        assert!(
+            remote_desktop.remote_ext_ui.load(Ordering::Relaxed),
+            "trusted WireGuard desktop Hello must grant remote_ext_ui"
+        );
+        assert!(
+            remote_desktop.ext_open_app.load(Ordering::Relaxed),
+            "trusted WireGuard desktop Hello must grant ext_open_app"
+        );
 
+        // 4. Mixed-version desktops: when old_desktop (without CAP_EXT_OPEN_APP) last focused
+        //    pane 42, ui.open with app: "zed" must fail with an update error and NEVER redirect
+        //    to remote_desktop.
+        daemon.focus.lock().shown_by(old_desktop.id, 42);
+        let err = daemon
+            .ext_call(
+                &caller,
+                thurm_proto::ext::method::UI_OPEN,
+                serde_json::json!({ "target": "/work/repo", "pane": 42, "app": "zed" }),
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("update Thurm") && err.contains("zed"),
+            "expected update error when pane's desktop lacks CAP_EXT_OPEN_APP: {err}"
+        );
+        assert!(
+            rx_remote.try_recv().is_err(),
+            "must not redirect old desktop's open request to another Mac"
+        );
+
+        // 5. Remote desktop client WITH CAP_EXT_OPEN_APP receives `ui.open` with `app: "zed"`
+        //    when it is showing pane 42, even when mobile focused the pane last.
+        remote_desktop.set_focus(42, true);
         daemon.focus.lock().shown_by(remote_desktop.id, 42);
         daemon.focus.lock().shown_by(mobile.id, 42);
 
         assert_eq!(
-            daemon.open_app_ui_client(Some(42)).unwrap().id,
+            daemon.open_app_ui_client(Some(42), "zed").unwrap().id,
             remote_desktop.id
         );
 

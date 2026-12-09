@@ -1142,7 +1142,7 @@ function thurm.ui.confirm(opts)
 end
 
 function thurm.ui.open(target, opts)
-  local usage = "usage: thurm.ui.open(\"https://...\", { pane = ctx.pane, leaf = false, app = \"zed\" })"
+  local usage = "usage: thurm.ui.open(\"https://...\") or thurm.ui.open(\"src/main.rs\", { pane = ctx.pane, app = \"zed\" })"
   check(type(target) == "string" and target ~= ""
       and (opts == nil or type(opts) == "table"), usage)
   opts = opts or {}

@@ -550,11 +550,7 @@ impl Daemon {
                                     .into(),
                             );
                         }
-                        OriginUi::None => self.open_app_ui_client(pane).ok_or_else(|| {
-                            format!(
-                                "no connected Thurm desktop app supports opening paths in {app_name} (update Thurm)"
-                            )
-                        })?,
+                        OriginUi::None => self.open_app_ui_client(pane, app_name)?,
                     }
                 } else {
                     match self.resolve_origin_ui(client, invocation) {
@@ -2271,41 +2267,58 @@ impl Daemon {
         Self::pick_ui_client(clients, &focused)
     }
 
-    fn is_open_app_ui_client(c: &Client) -> bool {
+    fn is_desktop_ui_client(c: &Client) -> bool {
         !c.gone.load(Ordering::Relaxed)
             && !c.mobile.load(Ordering::Relaxed)
-            && c.ext_open_app.load(Ordering::Relaxed)
             && (c.ext_ui.load(Ordering::Relaxed) || c.remote_ext_ui.load(Ordering::Relaxed))
     }
 
-    /// The trusted desktop UI app that carries out `ui.open` with an `app` target.
-    /// Never routes to mobile clients or clients without [`thurm_proto::CAP_EXT_OPEN_APP`].
-    pub(super) fn open_app_ui_client(&self, pane: Option<PaneId>) -> Option<Arc<Client>> {
-        let clients: Vec<Arc<Client>> = self
+    fn is_open_app_ui_client(c: &Client) -> bool {
+        Self::is_desktop_ui_client(c) && c.ext_open_app.load(Ordering::Relaxed)
+    }
+
+    /// Selects the pane's intended non-mobile desktop UI client, then verifies it supports
+    /// [`thurm_proto::CAP_EXT_OPEN_APP`]. Never routes to mobile clients or redirects an older
+    /// desktop's pane to a different Mac.
+    pub(super) fn open_app_ui_client(
+        &self,
+        pane: Option<PaneId>,
+        app_name: &str,
+    ) -> Result<Arc<Client>, String> {
+        let desktops: Vec<Arc<Client>> = self
             .clients
             .lock()
             .values()
-            .filter(|c| Self::is_open_app_ui_client(c))
+            .filter(|c| Self::is_desktop_ui_client(c))
             .cloned()
             .collect();
-        if let Some(p) = pane {
+        let selected = if let Some(p) = pane {
             let last = self.focus.lock().last_client(p);
-            if let Some(id) = last
-                && let Some(c) = clients.iter().find(|c| c.id == id)
-            {
-                return Some(c.clone());
-            }
-            if let Some(target) = clients
-                .iter()
-                .filter(|c| c.active_panes.lock().focused == Some(p))
-                .min_by_key(|c| (Self::ui_client_rank(c), c.id))
-                .cloned()
-            {
-                return Some(target);
-            }
+            last.and_then(|id| desktops.iter().find(|c| c.id == id).cloned())
+                .or_else(|| {
+                    desktops
+                        .iter()
+                        .filter(|c| c.active_panes.lock().focused == Some(p))
+                        .min_by_key(|c| (Self::ui_client_rank(c), c.id))
+                        .cloned()
+                })
+                .or_else(|| {
+                    let focused = self.focus.lock().focused_clients();
+                    Self::pick_ui_client(desktops, &focused)
+                })
+        } else {
+            let focused = self.focus.lock().focused_clients();
+            Self::pick_ui_client(desktops, &focused)
+        };
+        match selected {
+            Some(c) if c.ext_open_app.load(Ordering::Relaxed) => Ok(c),
+            Some(_) => Err(format!(
+                "the connected Thurm app does not support opening paths in {app_name} (update Thurm)"
+            )),
+            None => Err(format!(
+                "no connected Thurm desktop app supports opening paths in {app_name} (update Thurm)"
+            )),
         }
-        let focused = self.focus.lock().focused_clients();
-        Self::pick_ui_client(clients, &focused)
     }
 
     fn is_browser_ui_client(c: &Client) -> bool {
@@ -2600,8 +2613,9 @@ fn normalize_open_app(raw: Option<String>) -> Result<Option<String>, String> {
     }
 }
 
-/// Lexically normalizes an absolute path, dropping `.` segments and collapsing `..`.
-fn normalize_abs_path(path: &Path) -> PathBuf {
+/// Normalizes an absolute path, dropping `.` segments and resolving symlinks before
+/// collapsing `..` so symlinked directories follow POSIX parent semantics.
+fn resolve_host_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -2609,6 +2623,9 @@ fn normalize_abs_path(path: &Path) -> PathBuf {
             Component::CurDir => {}
             Component::Normal(seg) => out.push(seg),
             Component::ParentDir => {
+                if let Ok(canon) = std::fs::canonicalize(&out) {
+                    out = canon;
+                }
                 if out.parent().is_some() {
                     out.pop();
                 }
@@ -2720,7 +2737,7 @@ fn normalize_open_target_with(
                 ));
             }
             let decoded = decode_file_url_path(path_rest)?;
-            let clean = normalize_abs_path(Path::new(&decoded));
+            let clean = resolve_host_path(Path::new(&decoded));
             let url = percent_encode_file_path(&clean);
             if url.len() > MAX_OPEN_TARGET_BYTES {
                 return Err(format!(
@@ -2745,7 +2762,7 @@ fn normalize_open_target_with(
         }
         base_path.join(expanded)
     };
-    let clean = normalize_abs_path(&abs);
+    let clean = resolve_host_path(&abs);
     if !clean.is_absolute() {
         return Err(format!("cannot resolve {raw:?} to an absolute path"));
     }
@@ -2974,5 +2991,45 @@ mod tests {
         assert!(normalize_open_target_with("file://otherhost/etc/passwd", None, Some("zed")).is_err());
         assert!(normalize_open_target_with("file://localhost", None, Some("zed")).is_err());
         assert!(normalize_open_target_with("main.rs:42", None, Some("zed")).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_target_normalization_resolves_symlinks_before_parent_dir() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("thurm-ext-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let work = base.join("work");
+        let projects = base.join("projects");
+        let repo = projects.join("repo");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(projects.join("README"), b"hello").unwrap();
+        symlink(&repo, work.join("link")).unwrap();
+
+        let base_str = base.to_str().unwrap();
+        let canon_projects = std::fs::canonicalize(&projects).unwrap();
+        assert_eq!(
+            normalize_open_target_with("work/link/../README", Some(base_str), Some("zed")).unwrap(),
+            percent_encode_file_path(&canon_projects.join("README"))
+        );
+        assert_eq!(
+            normalize_open_target_with("work/link/../newfile.rs", Some(base_str), Some("zed"))
+                .unwrap(),
+            percent_encode_file_path(&canon_projects.join("newfile.rs"))
+        );
+        assert_eq!(
+            normalize_open_target_with("work/link/../README:42", Some(base_str), Some("zed"))
+                .unwrap(),
+            percent_encode_file_path(&canon_projects.join("README:42"))
+        );
+        let file_url = format!("file://{base_str}/work/link/../README");
+        assert_eq!(
+            normalize_open_target_with(&file_url, None, Some("zed")).unwrap(),
+            percent_encode_file_path(&canon_projects.join("README"))
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

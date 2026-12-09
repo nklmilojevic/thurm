@@ -348,7 +348,8 @@ final class TerminalURLRouter {
         url: URL,
         scheme: String,
         handlerAppName: String,
-        sourceHost: HostId?
+        sourceHost: HostId?,
+        allowAlwaysAllow: Bool = true
     ) -> (alert: NSAlert, includesAlwaysAllow: Bool) {
         let alert = NSAlert()
         alert.alertStyle = .warning
@@ -370,7 +371,8 @@ final class TerminalURLRouter {
         let openOnceButton = alert.addButton(withTitle: "Open Once")
         openOnceButton.keyEquivalent = ""
 
-        let allowsAlways = !TerminalURLPolicy.promptOnlySchemes.contains(scheme)
+        let allowsAlways = allowAlwaysAllow
+            && !TerminalURLPolicy.promptOnlySchemes.contains(scheme)
             && handlerAppName != unknownHandlerName
         if allowsAlways {
             let alwaysAllowButton = alert.addButton(withTitle: "Always Allow \(schemePrefix)")

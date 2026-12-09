@@ -428,8 +428,9 @@ fn is_web_or_file_url(s: &str) -> bool {
     lower.starts_with("http://") || lower.starts_with("https://") || lower.starts_with("file://")
 }
 
-/// Lexically normalizes an absolute path, dropping `.` segments and collapsing `..`.
-fn normalize_abs_path(path: &Path) -> PathBuf {
+/// Normalizes an absolute path, dropping `.` segments and resolving symlinks before
+/// collapsing `..` so symlinked directories follow POSIX parent semantics.
+fn resolve_host_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for comp in path.components() {
         match comp {
@@ -437,6 +438,9 @@ fn normalize_abs_path(path: &Path) -> PathBuf {
             Component::CurDir => {}
             Component::Normal(seg) => out.push(seg),
             Component::ParentDir => {
+                if let Ok(canon) = std::fs::canonicalize(&out) {
+                    out = canon;
+                }
                 if out.parent().is_some() {
                     out.pop();
                 }
@@ -472,13 +476,21 @@ fn split_line_col(raw: &str) -> (&str, Option<&str>) {
 /// paths are expanded against `cwd` so the daemon gets an exact path regardless of shell OSC 7.
 /// When `app` is set, bare `file:line[:col]` paths are resolved as paths rather than URI schemes.
 /// When `--remote` is in effect, bare paths are sent unchanged for the remote daemon to resolve.
-fn resolve_cli_target(raw: &str, cwd: Option<&Path>, remote: bool, app: Option<&str>) -> String {
-    if remote {
-        return raw.to_owned();
+fn resolve_cli_target(
+    raw: &str,
+    cwd: Option<&Path>,
+    remote: bool,
+    app: Option<&str>,
+) -> Result<String, String> {
+    if app.is_some() && raw.trim().is_empty() {
+        return Err("missing target to open".into());
     }
-    if app.is_some() {
+    if remote {
+        return Ok(raw.to_owned());
+    }
+    if let Some(app_name) = app {
         if has_authority_uri_scheme(raw) {
-            return raw.to_owned();
+            return Ok(raw.to_owned());
         }
         let expand_join = |path_part: &str| -> PathBuf {
             let expanded = thurm_config::expand_home(path_part);
@@ -491,22 +503,36 @@ fn resolve_cli_target(raw: &str, cwd: Option<&Path>, remote: bool, app: Option<&
             }
         };
         let full = expand_join(raw);
-        if full.exists() && full.is_absolute() {
-            return normalize_abs_path(&full).to_string_lossy().into_owned();
+        if full.is_absolute() {
+            let resolved_full = resolve_host_path(&full);
+            if resolved_full.exists() {
+                if split_line_col(raw).1.is_some() {
+                    return Err(format!(
+                        "cannot open literal path {raw:?} in {app_name}: trailing numeric `:line` suffix is ambiguous in zed:// URLs"
+                    ));
+                }
+                let s = resolved_full
+                    .to_str()
+                    .ok_or_else(|| "path is not valid UTF-8".to_owned())?;
+                return Ok(s.to_owned());
+            }
         }
         let (base_raw, suffix) = split_line_col(raw);
         let candidate = expand_join(base_raw);
         if candidate.is_absolute() {
-            let mut resolved = normalize_abs_path(&candidate).to_string_lossy().into_owned();
+            let mut resolved = resolve_host_path(&candidate)
+                .to_str()
+                .ok_or_else(|| "path is not valid UTF-8".to_owned())?
+                .to_owned();
             if let Some(suf) = suffix {
                 resolved.push_str(suf);
             }
-            return resolved;
+            return Ok(resolved);
         }
-        return raw.to_owned();
+        return Ok(raw.to_owned());
     }
     if is_web_or_file_url(raw) {
-        return raw.to_owned();
+        return Ok(raw.to_owned());
     }
     let expanded = thurm_config::expand_home(raw);
     let candidate: PathBuf = if expanded.is_absolute() {
@@ -517,15 +543,15 @@ fn resolve_cli_target(raw: &str, cwd: Option<&Path>, remote: bool, app: Option<&
         expanded.clone()
     };
     if candidate.exists() {
-        return candidate.to_string_lossy().into_owned();
+        return Ok(candidate.to_string_lossy().into_owned());
     }
     if has_uri_scheme(raw) {
-        return raw.to_owned();
+        return Ok(raw.to_owned());
     }
     if candidate.is_absolute() {
-        return candidate.to_string_lossy().into_owned();
+        return Ok(candidate.to_string_lossy().into_owned());
     }
-    raw.to_owned()
+    Ok(raw.to_owned())
 }
 
 pub fn run(
@@ -553,7 +579,7 @@ pub fn run(
     let mut all_opened = true;
 
     for raw in targets {
-        let target = resolve_cli_target(raw, cwd.as_deref(), remote, app);
+        let target = resolve_cli_target(raw, cwd.as_deref(), remote, app)?;
         let mut params = json!({ "target": target });
         if let Some(p) = pane {
             params["pane"] = json!(p);
@@ -702,71 +728,131 @@ mod tests {
 
         // Standard URLs stay untouched.
         assert_eq!(
-            resolve_cli_target("https://example.com/a", Some(&dir), false, None),
+            resolve_cli_target("https://example.com/a", Some(&dir), false, None).unwrap(),
             "https://example.com/a"
         );
         assert_eq!(
-            resolve_cli_target("http://localhost:5173/app", Some(&dir), false, None),
+            resolve_cli_target("http://localhost:5173/app", Some(&dir), false, None).unwrap(),
             "http://localhost:5173/app"
         );
         assert_eq!(
-            resolve_cli_target("mailto:hi@example.com", Some(&dir), false, None),
+            resolve_cli_target("mailto:hi@example.com", Some(&dir), false, None).unwrap(),
             "mailto:hi@example.com"
         );
 
         // Existing local file with a colon resolves to its path, not a URI scheme.
         assert_eq!(
-            resolve_cli_target("note:1.txt", Some(&dir), false, None),
+            resolve_cli_target("note:1.txt", Some(&dir), false, None).unwrap(),
             colon_file.to_string_lossy()
         );
 
         // Non-existent relative path still resolves against cwd when local.
         assert_eq!(
-            resolve_cli_target("sub/file.pdf", Some(&dir), false, None),
+            resolve_cli_target("sub/file.pdf", Some(&dir), false, None).unwrap(),
             dir.join("sub/file.pdf").to_string_lossy()
         );
 
         // Remote mode never resolves against the local cwd.
         assert_eq!(
-            resolve_cli_target("sub/file.pdf", Some(&dir), true, None),
+            resolve_cli_target("sub/file.pdf", Some(&dir), true, None).unwrap(),
             "sub/file.pdf"
         );
         assert_eq!(
-            resolve_cli_target("main.rs:42", Some(&dir), true, Some("zed")),
+            resolve_cli_target("main.rs:42", Some(&dir), true, Some("zed")).unwrap(),
             "main.rs:42"
         );
 
-        // App mode (`--app zed`): resolves `.`, `..`, bare `main.rs:42:10`, preserves literal `note:1`,
+        // App mode (`--app zed`): rejects empty targets, resolves `.`, `..`, bare `main.rs:42:10`,
+        // accepts non-numeric colon filenames like `note:1.txt`, rejects ambiguous literal `note:1`,
         // and passes explicit `scheme://` through unchanged for daemon validation.
         assert_eq!(
-            resolve_cli_target(".", Some(&dir), false, Some("zed")),
-            normalize_abs_path(&dir).to_string_lossy()
+            resolve_cli_target("", Some(&dir), false, Some("zed")).unwrap_err(),
+            "missing target to open"
         );
         assert_eq!(
-            resolve_cli_target("main.rs:42", Some(&dir), false, Some("zed")),
-            format!("{}:42", normalize_abs_path(&dir.join("main.rs")).display())
+            resolve_cli_target("   ", Some(&dir), false, Some("zed")).unwrap_err(),
+            "missing target to open"
         );
         assert_eq!(
-            resolve_cli_target("sub/../main.rs:42:10", Some(&dir), false, Some("zed")),
+            resolve_cli_target(".", Some(&dir), false, Some("zed")).unwrap(),
+            resolve_host_path(&dir).to_string_lossy()
+        );
+        assert_eq!(
+            resolve_cli_target("main.rs:42", Some(&dir), false, Some("zed")).unwrap(),
+            format!("{}:42", resolve_host_path(&dir.join("main.rs")).display())
+        );
+        assert_eq!(
+            resolve_cli_target("sub/../main.rs:42:10", Some(&dir), false, Some("zed")).unwrap(),
             format!(
                 "{}:42:10",
-                normalize_abs_path(&dir.join("main.rs")).display()
+                resolve_host_path(&dir.join("main.rs")).display()
             )
         );
         assert_eq!(
-            resolve_cli_target("note:1", Some(&dir), false, Some("zed")),
-            normalize_abs_path(&literal_colon).to_string_lossy()
+            resolve_cli_target("note:1.txt", Some(&dir), false, Some("zed")).unwrap(),
+            resolve_host_path(&colon_file).to_string_lossy()
+        );
+        let ambig = resolve_cli_target("note:1", Some(&dir), false, Some("zed")).unwrap_err();
+        assert!(
+            ambig.contains("ambiguous in zed:// URLs") && ambig.contains("note:1"),
+            "{ambig}"
         );
         assert_eq!(
-            resolve_cli_target("file:///abs/path", Some(&dir), false, Some("zed")),
+            resolve_cli_target("file:///abs/path", Some(&dir), false, Some("zed")).unwrap(),
             "file:///abs/path"
         );
         assert_eq!(
-            resolve_cli_target("https://example.com", Some(&dir), false, Some("zed")),
+            resolve_cli_target("https://example.com", Some(&dir), false, Some("zed")).unwrap(),
             "https://example.com"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_cli_target_resolves_symlinks_before_parent_dir() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!("thurm-open-symlink-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let work = base.join("work");
+        let projects = base.join("projects");
+        let repo = projects.join("repo");
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&repo).unwrap();
+        let readme = projects.join("README");
+        std::fs::write(&readme, b"hello").unwrap();
+        symlink(&repo, work.join("link")).unwrap();
+
+        let canon_projects = std::fs::canonicalize(&projects).unwrap();
+        assert_eq!(
+            resolve_cli_target("work/link/../README", Some(&base), false, Some("zed")).unwrap(),
+            canon_projects.join("README").to_str().unwrap()
+        );
+        assert_eq!(
+            resolve_cli_target("work/link/../newfile.rs", Some(&base), false, Some("zed")).unwrap(),
+            canon_projects.join("newfile.rs").to_str().unwrap()
+        );
+        assert_eq!(
+            resolve_cli_target("work/link/../README:42", Some(&base), false, Some("zed")).unwrap(),
+            format!("{}:42", canon_projects.join("README").to_str().unwrap())
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_cli_target_rejects_non_utf8_cwd_in_app_mode() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad_cwd = PathBuf::from(OsString::from_vec(b"/tmp/bad\xffdir".to_vec()));
+        let err_dot = resolve_cli_target(".", Some(&bad_cwd), false, Some("zed")).unwrap_err();
+        assert!(err_dot.contains("not valid UTF-8"), "{err_dot}");
+        let err_file =
+            resolve_cli_target("main.rs:42", Some(&bad_cwd), false, Some("zed")).unwrap_err();
+        assert!(err_file.contains("not valid UTF-8"), "{err_file}");
     }
 
     #[test]

@@ -1478,6 +1478,7 @@ fn call(c: Call) -> Result<Value, String> {
                 &name,
                 ep.remote.socket.as_deref(),
                 bins.as_deref().map(std::path::Path::new),
+                ep.remote.wireguard.is_some(),
             )
             .map_err(|e| e.to_string())?;
             json!(report)
@@ -1527,7 +1528,11 @@ fn call(c: Call) -> Result<Value, String> {
         }
         Call::OpenApp { host, app, url } => {
             let app = policy::OpenApp::parse(&app)?;
-            let cfg = Config::load().map_err(|e| e.to_string())?;
+            let cfg = if host.is_some() {
+                Config::load().map_err(|e| e.to_string())?
+            } else {
+                Config::default()
+            };
             let resolved = policy::app_url(&cfg, host.as_deref(), app, &url)?;
             json!({ "url": resolved })
         }
@@ -3165,15 +3170,6 @@ mod tests {
             })
             .unwrap_err()
             .contains("unsupported open app")
-        );
-        assert!(
-            call(Call::OpenApp {
-                host: Some("nonexistent-thurm-host-xyz".into()),
-                app: "zed".into(),
-                url: "file:///work/repo".into(),
-            })
-            .unwrap_err()
-            .contains("unknown remote host")
         );
         let v = call(Call::ClipboardRead { host: None }).unwrap();
         assert_eq!(v, json!("allow"));

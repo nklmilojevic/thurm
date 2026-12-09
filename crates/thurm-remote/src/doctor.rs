@@ -144,8 +144,8 @@ const PROBE: &str = concat!(
     "command -v thurm >/dev/null 2>&1 && echo \"skill=$(HOME=\"$TH\" thurm skill status --json 2>/dev/null | head -n 1)\"; ",
     // No thurm found: C names none, so an empty link text (a file, not a link) matches no
     // pattern and counts as another program's.
-    "C=\"$(command -v thurm 2>/dev/null)\"; B=; [ -n \"$C\" ] && B=\"$(readlink -f \"$C\")\"; C=\"${C:-/ no thurm}\"; S=\"$TH/.local/share/thurm/shims\"; n=0; o=; z=0; zo=0; ",
-    "if [ -L \"$S\" ] || { [ -e \"$S\" ] && [ ! -d \"$S\" ]; }; then :; else ",
+    "C=\"$(command -v thurm 2>/dev/null)\"; B=; [ -n \"$C\" ] && B=\"$(readlink -f \"$C\" 2>/dev/null)\"; C=\"${C:-/ no thurm}\"; S=\"$TH/.local/share/thurm/shims\"; n=0; o=; z=0; zo=0; si=0; ",
+    "if [ -L \"$S\" ] || { [ -e \"$S\" ] && [ ! -d \"$S\" ]; }; then si=1; else ",
     "for t in ",
     clip_tools!(),
     "; do L=\"$S/$t\"; ",
@@ -154,11 +154,11 @@ const PROBE: &str = concat!(
     thurm_link_patterns!(),
     ") ;; *) o=\"$o $t\";; esac; fi; done; ",
     "L=\"$S/zed\"; ",
-    "if [ -L \"$L\" ] && [ -n \"$B\" ] && [ \"$(readlink -f \"$L\" 2>/dev/null)\" = \"$B\" ]; then z=1; ",
+    "if [ -L \"$L\" ] && { { [ -n \"$B\" ] && [ \"$(readlink -f \"$L\" 2>/dev/null)\" = \"$B\" ]; } || { [ -x \"$C\" ] && [ \"$L\" -ef \"$C\" ]; }; }; then z=1; ",
     "elif [ -e \"$L\" ] || [ -L \"$L\" ]; then case \"$(readlink \"$L\" 2>/dev/null)\" in ",
     thurm_link_patterns!(),
     ") ;; *) zo=1;; esac; fi; fi; ",
-    "echo \"shims=$n\"; echo \"shims_other=${o# }\"; echo \"zed_shim=$z\"; [ \"$zo\" = 1 ] && echo \"zed_shim_other=1\"; ",
+    "echo \"shims=$n\"; echo \"shims_other=${o# }\"; echo \"shims_invalid=$si\"; echo \"zed_shim=$z\"; [ \"$zo\" = 1 ] && echo \"zed_shim_other=1\"; ",
     "true"
 );
 
@@ -179,6 +179,8 @@ struct Probe {
     shims: usize,
     /// The ones there that are something else: a file, or a link to another program.
     shims_other: Vec<String>,
+    /// Whether `~/.local/share/thurm/shims` exists as a symlink or non-directory.
+    shims_invalid: bool,
     /// Whether `~/.local/share/thurm/shims/zed` leads to this `thurm`.
     zed_shim: bool,
     /// Whether `~/.local/share/thurm/shims/zed` is another program or regular file.
@@ -200,6 +202,7 @@ fn parse(out: &str) -> Probe {
             "claude_login" => p.claude_login = true,
             "shims" => p.shims = v.parse().unwrap_or(0),
             "shims_other" => p.shims_other = v.split_whitespace().map(str::to_owned).collect(),
+            "shims_invalid" => p.shims_invalid = v == "1",
             "zed_shim" => p.zed_shim = v == "1",
             "zed_shim_other" => p.zed_shim_other = v == "1",
             "hooks" => {
@@ -226,6 +229,7 @@ pub fn run(
     name: &str,
     socket: Option<&str>,
     local_bins: Option<&Path>,
+    wireguard: bool,
 ) -> Result<Report, SshError> {
     let agent_check = ssh_agent_check(&ssh.ssh_agent);
     if agent_check.state == State::Fail {
@@ -236,7 +240,7 @@ pub fn run(
     }
     let plan = install::plan(ssh, socket, local_bins)?;
     let probe = parse(&ssh.run(PROBE, &[], None, Duration::from_secs(60))?);
-    let mut checks = checks(name, &plan, &probe);
+    let mut checks = checks(name, &plan, &probe, wireguard);
     // Right after the daemon: the rest is moot while the app cannot connect.
     let at = checks
         .iter()
@@ -411,7 +415,7 @@ fn offer(label: &str) -> Option<Fix> {
     })
 }
 
-fn checks(name: &str, plan: &Plan, probe: &Probe) -> Vec<Check> {
+fn checks(name: &str, plan: &Plan, probe: &Probe, wireguard: bool) -> Vec<Check> {
     let host = &plan.host;
     let mut out = Vec::new();
 
@@ -696,6 +700,12 @@ fn checks(name: &str, plan: &Plan, probe: &Probe) -> Vec<Check> {
         // An older daemon starts panes without the tools on PATH, installed or not.
         c.state = State::Skip;
         c.detail = format!("the daemon there runs {build}: upgrade it first (Daemon above)");
+    } else if probe.shims_invalid {
+        c.state = State::Warn;
+        c.detail = format!(
+            "~/{} is not a directory; remove it to install the clipboard tools",
+            thurm_proto::CLIP_SHIMS_DIR
+        );
     } else if !probe.shims_other.is_empty() {
         // Not Thurm's to replace: the fix would refuse too.
         c.state = State::Warn;
@@ -724,9 +734,16 @@ fn checks(name: &str, plan: &Plan, probe: &Probe) -> Vec<Check> {
         "zed",
         "Zed CLI shim",
         State::Ok,
-        "zed opens folders and files in this Mac's Zed",
+        "zed opens folders and files in this Mac's Zed in headless panes (without DISPLAY or \
+         WAYLAND_DISPLAY), in bash, zsh and fish with Thurm's shell integration, and in panes \
+         that run a command",
     );
-    if !thurm_there {
+    if wireguard {
+        c.state = State::Skip;
+        c.detail =
+            "not supported on WireGuard remotes (Zed's ssh cannot use Thurm's built-in WireGuard tunnel)"
+                .into();
+    } else if !thurm_there {
         c.state = State::Skip;
         c.detail = "needs Thurm".into();
     } else if !matches!(host.os.as_str(), "Linux" | "Darwin") {
@@ -744,6 +761,12 @@ fn checks(name: &str, plan: &Plan, probe: &Probe) -> Vec<Check> {
     {
         c.state = State::Skip;
         c.detail = format!("the daemon there runs {build}: upgrade it first (Daemon above)");
+    } else if probe.shims_invalid {
+        c.state = State::Warn;
+        c.detail = format!(
+            "~/{} is not a directory; remove it to install the Zed shim",
+            thurm_proto::CLIP_SHIMS_DIR
+        );
     } else if probe.zed_shim_other {
         c.state = State::Warn;
         c.detail = format!(
@@ -757,7 +780,9 @@ fn checks(name: &str, plan: &Plan, probe: &Probe) -> Vec<Check> {
         c.fix = Some(Fix {
             label: "Install".into(),
             confirm: Some(format!(
-                "`zed PATH` in new panes on {name} will open remote folders and files in this Mac's Zed over SSH."
+                "`zed PATH` in new headless panes on {name} (without DISPLAY or WAYLAND_DISPLAY) \
+                 will open remote folders and files in this Mac's Zed over SSH: in bash, zsh and \
+                 fish with Thurm's shell integration, and in panes that run a command."
             )),
         });
     }
@@ -832,9 +857,9 @@ const ZED_SHIM: &str = concat!(
     "TH=\"${THURM_HOME:-$HOME}\"; ",
     "PATH=\"$TH/.local/share/thurm/bin:$TH/.local/bin:${THURM_BASE_PATH:-$HOME/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:$PATH}\"; export PATH; ",
     "B=\"$(command -v thurm)\" || { echo \"Thurm is not installed\" >&2; exit 3; }; C=\"$B\"; ",
-    "R=\"$(readlink -f \"$B\")\"; S=\"$TH/.local/share/thurm/shims\"; L=\"$S/zed\"; ",
+    "R=\"$(readlink -f \"$B\" 2>/dev/null)\"; S=\"$TH/.local/share/thurm/shims\"; L=\"$S/zed\"; ",
     "if [ -L \"$S\" ] || { [ -e \"$S\" ] && [ ! -d \"$S\" ]; }; then echo \"$S is not a directory; remove it to install the Zed shim\" >&2; exit 3; fi; ",
-    "if [ -L \"$L\" ] && [ -n \"$R\" ] && [ \"$(readlink -f \"$L\" 2>/dev/null)\" = \"$R\" ]; then :; ",
+    "if [ -L \"$L\" ] && { { [ -n \"$R\" ] && [ \"$(readlink -f \"$L\" 2>/dev/null)\" = \"$R\" ]; } || [ \"$L\" -ef \"$B\" ]; }; then :; ",
     "elif [ -e \"$L\" ] || [ -L \"$L\" ]; then case \"$(readlink \"$L\" 2>/dev/null)\" in ",
     thurm_link_patterns!(),
     ") ;; *) echo \"$L is another program; remove it to install the Zed shim\" >&2; exit 3;; esac; fi; ",
@@ -1032,7 +1057,7 @@ mod tests {
     #[test]
     fn a_fresh_host_needs_everything() {
         let p = parse("user=me\ncurl=1\nagent_claude=\nagent_codex=\n");
-        let c = checks("pi", &plan(false), &p);
+        let c = checks("pi", &plan(false), &p, false);
         assert_eq!(state(&c, "thurm"), State::Fail);
         assert!(c[0].fix.is_some());
         assert_eq!(state(&c, "daemon"), State::Skip);
@@ -1062,7 +1087,7 @@ mod tests {
         );
         let p = parse(out);
         assert!(p.local_bin && !p.link);
-        let c = checks("pi", &plan(true), &p);
+        let c = checks("pi", &plan(true), &p, false);
         assert_eq!(state(&c, "thurm"), State::Ok);
         assert_eq!(state(&c, "daemon"), State::Ok);
         assert_eq!(state(&c, "path"), State::Warn);
@@ -1088,7 +1113,7 @@ mod tests {
         let mut pl = plan(true);
         pl.host.linger = Some("yes".into());
         let r = Report {
-            checks: checks("pi", &pl, &parse(out)),
+            checks: checks("pi", &pl, &parse(out), false),
             plan: pl,
         };
         assert!(r.healthy(), "{:#?}", r.checks);
@@ -1097,21 +1122,21 @@ mod tests {
 
     #[test]
     fn clipboard_tools_are_offered_on_linux_and_macos_hosts() {
-        let c = checks("pi", &plan(true), &parse("user=me\nshims=0\n"));
+        let c = checks("pi", &plan(true), &parse("user=me\nshims=0\n"), false);
         let clip = c.iter().find(|c| c.id == "clipboard").unwrap();
         assert_eq!(clip.state, State::Warn);
         let fix = clip.fix.as_ref().unwrap();
         assert!(fix.confirm.is_some(), "asked before installing");
         // Some links missing: offered again.
-        let c = checks("pi", &plan(true), &parse("shims=5\n"));
+        let c = checks("pi", &plan(true), &parse("shims=5\n"), false);
         assert_eq!(state(&c, "clipboard"), State::Warn);
-        let c = checks("pi", &plan(true), &parse("shims=6\n"));
+        let c = checks("pi", &plan(true), &parse("shims=6\n"), false);
         assert_eq!(state(&c, "clipboard"), State::Ok);
         // This thurm installed, but an older daemon still runs: its panes would not have them.
         let mut old = plan(true);
         old.daemon.as_mut().unwrap().build = Some("0.0.1+1.abcdef0".into());
         for shims in ["shims=0\n", "shims=6\n"] {
-            let c = checks("pi", &old, &parse(shims));
+            let c = checks("pi", &old, &parse(shims), false);
             let clip = c.iter().find(|c| c.id == "clipboard").unwrap();
             assert_eq!(clip.state, State::Skip, "{shims}");
             assert!(
@@ -1123,30 +1148,30 @@ mod tests {
         // A daemon that is not running starts as this build.
         old.daemon.as_mut().unwrap().running = false;
         assert_eq!(
-            state(&checks("pi", &old, &parse("shims=0\n")), "clipboard"),
+            state(&checks("pi", &old, &parse("shims=0\n"), false), "clipboard"),
             State::Warn
         );
         assert_eq!(
-            state(&checks("pi", &plan(false), &parse("")), "clipboard"),
+            state(&checks("pi", &plan(false), &parse(""), false), "clipboard"),
             State::Skip
         );
         let mut mac = plan(true);
         mac.host.os = "Darwin".into();
-        let c = checks("mac", &mac, &parse("shims=0\n"));
+        let c = checks("mac", &mac, &parse("shims=0\n"), false);
         let clip = c.iter().find(|c| c.id == "clipboard").unwrap();
         assert_eq!(clip.state, State::Warn);
         assert!(clip.fix.as_ref().is_some_and(|f| f.confirm.is_some()));
         assert_eq!(
-            state(&checks("mac", &mac, &parse("shims=5\n")), "clipboard"),
+            state(&checks("mac", &mac, &parse("shims=5\n"), false), "clipboard"),
             State::Warn
         );
         assert_eq!(
-            state(&checks("mac", &mac, &parse("shims=6\n")), "clipboard"),
+            state(&checks("mac", &mac, &parse("shims=6\n"), false), "clipboard"),
             State::Ok
         );
         let mut bsd = plan(true);
         bsd.host.os = "FreeBSD".into();
-        let c = checks("bsd", &bsd, &parse(""));
+        let c = checks("bsd", &bsd, &parse(""), false);
         let clip = c.iter().find(|c| c.id == "clipboard").unwrap();
         assert_eq!(clip.state, State::Skip);
         assert_eq!(clip.detail, "not supported on this host");
@@ -1175,6 +1200,12 @@ mod tests {
         let probed = parse(&String::from_utf8_lossy(&run_script(PROBE, &th).stdout));
         assert_eq!(probed.shims, 0, "must not follow symlinked shims dir");
         assert!(probed.shims_other.is_empty());
+        assert!(probed.shims_invalid, "PROBE must report symlinked shims dir as invalid");
+        let checked = checks("pi", &plan(true), &probed, false);
+        let zed = checked.iter().find(|c| c.id == "zed").unwrap();
+        assert_eq!(zed.state, State::Warn);
+        assert!(zed.fix.is_none(), "must not offer Install when shims dir is a symlink");
+        assert!(zed.detail.contains("not a directory"), "{}", zed.detail);
 
         let out = run_script(SHIMS, &th);
         assert!(!out.status.success(), "SHIMS must reject symlinked dir");
@@ -1191,6 +1222,11 @@ mod tests {
         let probed = parse(&String::from_utf8_lossy(&run_script(PROBE, &th).stdout));
         assert_eq!(probed.shims, 0);
         assert!(probed.shims_other.is_empty());
+        assert!(probed.shims_invalid, "PROBE must report regular file shims path as invalid");
+        let checked = checks("pi", &plan(true), &probed, false);
+        let zed = checked.iter().find(|c| c.id == "zed").unwrap();
+        assert_eq!(zed.state, State::Warn);
+        assert!(zed.fix.is_none());
         let out = run_script(SHIMS, &th);
         assert!(!out.status.success());
         assert!(
@@ -1206,7 +1242,7 @@ mod tests {
     fn other_programs_among_the_clipboard_tools_are_left_alone() {
         let p = parse("shims=4\nshims_other=xclip wl-paste\n");
         assert_eq!(p.shims_other, ["xclip", "wl-paste"]);
-        let c = checks("pi", &plan(true), &p);
+        let c = checks("pi", &plan(true), &p, false);
         let clip = c.iter().find(|c| c.id == "clipboard").unwrap();
         assert_eq!(clip.state, State::Warn);
         assert!(clip.detail.contains("xclip, wl-paste"), "{}", clip.detail);
@@ -1335,7 +1371,7 @@ mod tests {
             "skill=[{\"agent\":\"claude\",\"name\":\"Claude Code\",\"state\":\"missing\",\"present\":true},",
             "{\"agent\":\"agents\",\"name\":\"Codex, OpenCode, Pi\",\"state\":\"missing\",\"present\":false}]\n"
         );
-        let c = checks("pi", &plan(true), &parse(out));
+        let c = checks("pi", &plan(true), &parse(out), false);
         let s = c.iter().find(|c| c.id == "skill").unwrap();
         assert_eq!(s.state, State::Warn);
         assert!(s.detail.contains("Claude Code") && !s.detail.contains("Codex"));
@@ -1346,7 +1382,7 @@ mod tests {
             "\"state\":\"missing\",\"present\":true",
             "\"state\":\"other\",\"present\":true",
         );
-        let c = checks("pi", &plan(true), &parse(&out));
+        let c = checks("pi", &plan(true), &parse(&out), false);
         assert_eq!(state(&c, "skill"), State::Ok);
     }
 
@@ -1357,7 +1393,7 @@ mod tests {
             "skill=[{\"agent\":\"claude\",\"name\":\"Claude Code\",\"state\":\"missing\",\"present\":false},",
             "{\"agent\":\"agents\",\"name\":\"Codex, OpenCode, Pi\",\"state\":\"missing\",\"present\":true}]\n"
         );
-        let c = checks("pi", &plan(true), &parse(out));
+        let c = checks("pi", &plan(true), &parse(out), false);
         let s = c.iter().find(|c| c.id == "skill").unwrap();
         assert_eq!(s.state, State::Warn);
         assert!(s.detail.contains("OpenCode") && !s.detail.contains("Claude"));
@@ -1373,7 +1409,7 @@ mod tests {
             build: Some("0.0.1".into()),
             hot_upgrade: false,
         });
-        let c = checks("pi", &pl, &Probe::default());
+        let c = checks("pi", &pl, &Probe::default(), false);
         let d = c.iter().find(|c| c.id == "daemon").unwrap();
         assert_eq!(d.state, State::Fail);
         let f = d.fix.as_ref().unwrap();
@@ -1470,42 +1506,65 @@ mod tests {
         use std::os::unix::fs::{PermissionsExt, symlink};
 
         // Check states: missing -> Warn with Install confirm, installed -> Ok, other -> Warn no fix,
-        // old daemon / unsupported OS / missing Thurm -> Skip.
-        let c = checks("devbox", &plan(true), &parse("user=me\nzed_shim=0\n"));
+        // old daemon / unsupported OS / missing Thurm / WireGuard -> Skip.
+        let c = checks("devbox", &plan(true), &parse("user=me\nzed_shim=0\n"), false);
         let zed = c.iter().find(|c| c.id == "zed").unwrap();
         assert_eq!(zed.title, "Zed CLI shim");
         assert_eq!(zed.state, State::Warn);
+        let confirm = zed.fix.as_ref().and_then(|f| f.confirm.as_deref()).unwrap();
         assert!(
-            zed.fix
-                .as_ref()
-                .and_then(|f| f.confirm.as_deref())
-                .is_some_and(|msg| msg.contains("devbox"))
+            confirm.contains("devbox")
+                && confirm.contains("DISPLAY")
+                && confirm.contains("shell integration"),
+            "{confirm}"
         );
 
-        let c = checks("devbox", &plan(true), &parse("zed_shim=1\n"));
+        let c = checks("devbox", &plan(true), &parse("zed_shim=1\n"), false);
         let zed = c.iter().find(|c| c.id == "zed").unwrap();
         assert_eq!(zed.state, State::Ok);
         assert!(zed.fix.is_none());
+        assert!(
+            zed.detail.contains("DISPLAY") && zed.detail.contains("shell integration"),
+            "{}",
+            zed.detail
+        );
 
-        let c = checks("devbox", &plan(true), &parse("zed_shim=0\nzed_shim_other=1\n"));
+        // WireGuard remotes skip the Zed shim check regardless of whether the shim is missing or installed.
+        for probe_out in ["user=me\nzed_shim=0\n", "user=me\nzed_shim=1\n"] {
+            let c = checks("wgbox", &plan(true), &parse(probe_out), true);
+            let zed = c.iter().find(|c| c.id == "zed").unwrap();
+            assert_eq!(zed.state, State::Skip, "{probe_out}");
+            assert!(zed.fix.is_none(), "{probe_out}");
+            assert!(zed.detail.contains("WireGuard"), "{}", zed.detail);
+        }
+
+        let c = checks(
+            "devbox",
+            &plan(true),
+            &parse("zed_shim=0\nzed_shim_other=1\n"),
+            false,
+        );
         let zed = c.iter().find(|c| c.id == "zed").unwrap();
         assert_eq!(zed.state, State::Warn);
         assert!(zed.fix.is_none());
         assert!(zed.detail.contains("another program"), "{}", zed.detail);
 
         assert_eq!(
-            state(&checks("devbox", &plan(false), &parse("")), "zed"),
+            state(&checks("devbox", &plan(false), &parse(""), false), "zed"),
             State::Skip
         );
         let mut old = plan(true);
         old.daemon.as_mut().unwrap().build = Some("0.0.1+1.abcdef0".into());
         assert_eq!(
-            state(&checks("devbox", &old, &parse("zed_shim=0\n")), "zed"),
+            state(&checks("devbox", &old, &parse("zed_shim=0\n"), false), "zed"),
             State::Skip
         );
         let mut bsd = plan(true);
         bsd.host.os = "FreeBSD".into();
-        assert_eq!(state(&checks("bsd", &bsd, &parse("")), "zed"), State::Skip);
+        assert_eq!(
+            state(&checks("bsd", &bsd, &parse(""), false), "zed"),
+            State::Skip
+        );
 
         // Real script tests: symlinked shims dir, foreign zed binary, older thurm link, install.
         let th = std::env::temp_dir().join(format!("thurm-zed-shim-doctor-{}", std::process::id()));
@@ -1520,7 +1579,7 @@ mod tests {
         std::fs::create_dir_all(shims.parent().unwrap()).unwrap();
         let probe = || parse(&String::from_utf8_lossy(&run_script(PROBE, &th).stdout));
 
-        // 1. Symlinked shims directory is rejected.
+        // 1. Symlinked shims directory is rejected and reported as shims_invalid=1.
         let target_dir = th.join("real-shims");
         std::fs::create_dir_all(&target_dir).unwrap();
         symlink(&thurm, target_dir.join("zed")).unwrap();
@@ -1528,6 +1587,11 @@ mod tests {
         let p = probe();
         assert!(!p.zed_shim);
         assert!(!p.zed_shim_other);
+        assert!(p.shims_invalid);
+        let c = checks("devbox", &plan(true), &p, false);
+        let zed = c.iter().find(|c| c.id == "zed").unwrap();
+        assert_eq!(zed.state, State::Warn);
+        assert!(zed.fix.is_none());
         let out = run_script(ZED_SHIM, &th);
         assert!(!out.status.success());
         assert!(String::from_utf8_lossy(&out.stderr).contains("not a directory"));
@@ -1550,8 +1614,8 @@ mod tests {
         assert!(probe().zed_shim_other);
         assert!(!run_script(ZED_SHIM, &th).status.success());
 
-        // 3b. Even if `readlink -f` returns empty, `[ -n "$R" ]` prevents matching empty == empty
-        // and overwriting a foreign symlink.
+        // 3b. When `readlink -f` is unavailable/failing, foreign symlinks are still refused,
+        // while a valid installed `zed -> thurm` symlink is recognized via `[ "$L" -ef "$C" ]`.
         assert!(ZED_SHIM.contains("[ -n \"$R\" ] &&"));
         assert!(SHIMS.contains("[ -n \"$R\" ] &&"));
         let fake_bin = th.join("fake-bin");
@@ -1563,14 +1627,12 @@ mod tests {
         )
         .unwrap();
         std::fs::set_permissions(&fake_readlink, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_path = format!("{}:/usr/bin:/bin", fake_bin.display());
         let out = std::process::Command::new("sh")
             .arg("-c")
             .arg(ZED_SHIM)
             .env("THURM_HOME", &th)
-            .env(
-                "THURM_BASE_PATH",
-                format!("{}:/usr/bin:/bin", fake_bin.display()),
-            )
+            .env("THURM_BASE_PATH", &fake_path)
             .output()
             .unwrap();
         assert!(
@@ -1580,6 +1642,49 @@ mod tests {
         assert_eq!(
             std::fs::read_link(shims.join("zed")).unwrap(),
             Path::new("/opt/other/bin/thurm")
+        );
+        let p_foreign = parse(&String::from_utf8_lossy(
+            &std::process::Command::new("sh")
+                .arg("-c")
+                .arg(PROBE)
+                .env("THURM_HOME", &th)
+                .env("THURM_BASE_PATH", &fake_path)
+                .output()
+                .unwrap()
+                .stdout,
+        ));
+        assert!(!p_foreign.zed_shim);
+        assert!(p_foreign.zed_shim_other);
+
+        // Installed `zed -> thurm` symlink is recognized without `readlink -f`.
+        std::fs::remove_file(shims.join("zed")).unwrap();
+        symlink(&thurm, shims.join("zed")).unwrap();
+        let p_installed = parse(&String::from_utf8_lossy(
+            &std::process::Command::new("sh")
+                .arg("-c")
+                .arg(PROBE)
+                .env("THURM_HOME", &th)
+                .env("THURM_BASE_PATH", &fake_path)
+                .output()
+                .unwrap()
+                .stdout,
+        ));
+        assert!(
+            p_installed.zed_shim,
+            "PROBE must recognize installed zed symlink without readlink -f"
+        );
+        assert!(!p_installed.zed_shim_other);
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(ZED_SHIM)
+            .env("THURM_HOME", &th)
+            .env("THURM_BASE_PATH", &fake_path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "ZED_SHIM must accept existing zed -> thurm symlink without readlink -f: {}",
+            String::from_utf8_lossy(&out.stderr)
         );
 
         // 4. Older Thurm link is replaced cleanly by ZED_SHIM, and PROBE reports zed_shim=1.
@@ -1623,7 +1728,7 @@ mod tests {
                 user: bad.to_owned(),
                 ..Default::default()
             };
-            let c = checks("pi", &pl, &p);
+            let c = checks("pi", &pl, &p, false);
             let linger = c.iter().find(|x| x.id == "linger").unwrap();
             let cmd = linger.terminal.as_deref().unwrap();
             assert_eq!(
@@ -1647,7 +1752,7 @@ mod tests {
                 user: good.to_owned(),
                 ..Default::default()
             };
-            let c = checks("pi", &pl, &p);
+            let c = checks("pi", &pl, &p, false);
             let cmd = c
                 .iter()
                 .find(|x| x.id == "linger")
@@ -1670,7 +1775,7 @@ mod tests {
                 thurm_config::SshAgent::Custom,
                 "/tmp/nonexistent-thurm-doctor-agent.sock",
             );
-        let report = run(&ssh, "devbox", None, None).unwrap();
+        let report = run(&ssh, "devbox", None, None, false).unwrap();
         assert_eq!(state(&report.checks, "ssh_agent"), State::Fail);
         assert!(!report.healthy());
     }
@@ -1681,7 +1786,7 @@ mod tests {
 
         // 1. Not installed -> Skip, and no hooks.opencode check.
         let p_none = parse("user=me\nagent_opencode=\n");
-        let c_none = checks("box", &plan(true), &p_none);
+        let c_none = checks("box", &plan(true), &p_none, false);
         assert_eq!(state(&c_none, "agent.opencode"), State::Skip);
         assert!(!c_none.iter().any(|c| c.id == "hooks.opencode"));
 
@@ -1692,7 +1797,7 @@ mod tests {
             "{\"agent\":\"opencode\",\"installed\":0,\"total\":6,\"present\":true}]\n",
             "skill=[{\"agent\":\"agents\",\"name\":\"Codex, OpenCode, Pi\",\"state\":\"missing\",\"present\":true}]\n"
         );
-        let c_missing = checks("box", &plan(true), &parse(out_missing));
+        let c_missing = checks("box", &plan(true), &parse(out_missing), false);
         assert_eq!(state(&c_missing, "agent.opencode"), State::Ok);
         let oc_agent = c_missing.iter().find(|c| c.id == "agent.opencode").unwrap();
         assert_eq!(oc_agent.detail, "/home/me/.opencode/bin/opencode");
@@ -1715,7 +1820,7 @@ mod tests {
             "user=me\nagent_opencode=/usr/local/bin/opencode\n",
             "hooks=[{\"agent\":\"opencode\",\"installed\":2,\"total\":6,\"present\":true}]\n"
         );
-        let c_partial = checks("box", &plan(true), &parse(out_partial));
+        let c_partial = checks("box", &plan(true), &parse(out_partial), false);
         let oc_partial = c_partial.iter().find(|c| c.id == "hooks.opencode").unwrap();
         assert_eq!(oc_partial.state, State::Fail);
         assert_eq!(oc_partial.detail, "2 of 6 installed");
@@ -1731,7 +1836,7 @@ mod tests {
         let mut pl = plan(true);
         pl.host.linger = Some("yes".into());
         let r_ok = Report {
-            checks: checks("box", &pl, &parse(out_ok)),
+            checks: checks("box", &pl, &parse(out_ok), false),
             plan: pl,
         };
         assert_eq!(state(&r_ok.checks, "agent.opencode"), State::Ok);
