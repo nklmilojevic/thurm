@@ -770,6 +770,7 @@ impl Client {
         self.port_events.store(false, Ordering::Relaxed);
         self.todo.store(false, Ordering::Relaxed);
         self.browser.store(false, Ordering::Relaxed);
+        self.ext_open_app.store(false, Ordering::Relaxed);
         self.host_book_sync.store(false, Ordering::Relaxed);
         self.nvim_layout.store(false, Ordering::Relaxed);
         self.nvim_open.store(false, Ordering::Relaxed);
@@ -1519,7 +1520,7 @@ mod tests {
     use thurm_proto::{
         CAP_ACTIVE_SIZE, CAP_AGENT_ACTIVITY, CAP_AGENT_MEDIA, CAP_AGENT_POLICY, CAP_AGENT_STREAM,
         CAP_AGENT_WALL, CAP_BROWSER, CAP_CLIP_QUERY, CAP_CLIP_SPOOL, CAP_DEFLATE, CAP_DEFLATE_V2,
-        CAP_DELTA_ATTACH, CAP_EXT, CAP_EXT_FORWARDS, CAP_EXT_UI, CAP_FLOATING,
+        CAP_DELTA_ATTACH, CAP_EXT, CAP_EXT_FORWARDS, CAP_EXT_OPEN_APP, CAP_EXT_UI, CAP_FLOATING,
         CAP_FLOATING_MINIMIZE, CAP_FLOATING_NEW, CAP_FLOATING_PLACE, CAP_HOST_BOOK_SYNC,
         CAP_IDEMPOTENCY, CAP_LAYOUT_SYNC, CAP_MOBILE, CAP_MOBILE_CLIPBOARD,
         CAP_MOBILE_EXT_FORWARDS, CAP_MOBILE_EXT_UI, CAP_PANE_OWNER, CAP_PANE_PAGER,
@@ -1709,6 +1710,7 @@ mod tests {
             CAP_UNDO_CLOSE,
             CAP_IDEMPOTENCY,
             CAP_BROWSER,
+            CAP_EXT_OPEN_APP,
             CAP_HOST_BOOK_SYNC,
             // Safe presentation caps:
             CAP_DEFLATE,
@@ -1751,6 +1753,7 @@ mod tests {
         assert!(!pending.host_book_sync.load(Ordering::Relaxed));
         assert!(!pending.ext.load(Ordering::Relaxed));
         assert!(!pending.ext_ui.load(Ordering::Relaxed));
+        assert!(!pending.ext_open_app.load(Ordering::Relaxed));
         assert!(!pending.is_local_peer());
         assert!(!pending.is_verified_local_peer());
 

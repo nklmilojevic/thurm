@@ -529,19 +529,46 @@ impl Daemon {
             method::UI_OPEN => {
                 let invocation = opt_u64(&p, "invocation")?;
                 let mut open: ext::Open = params(p)?;
+                open.app = normalize_open_app(open.app)?;
                 let pane = open.pane.or_else(|| self.focused_pane());
                 open.pane = pane;
-                open.target = self.normalize_open_target(&open.target, pane)?;
-                let app = match self.resolve_origin_ui(client, invocation) {
-                    OriginUi::Target(app) => app,
-                    OriginUi::Unsupported => {
-                        return Err(
-                            "this interactive prompt is not supported from the web client".into(),
-                        );
+                open.target =
+                    self.normalize_open_target(&open.target, pane, open.app.as_deref())?;
+                let app = if let Some(ref app_name) = open.app {
+                    match self.resolve_origin_ui(client, invocation) {
+                        OriginUi::Target(origin) => {
+                            if !Self::is_open_app_ui_client(&origin) {
+                                return Err(format!(
+                                    "the connected Thurm app does not support opening paths in {app_name} (update Thurm)"
+                                ));
+                            }
+                            origin
+                        }
+                        OriginUi::Unsupported => {
+                            return Err(
+                                "this interactive prompt is not supported from the web client"
+                                    .into(),
+                            );
+                        }
+                        OriginUi::None => self.open_app_ui_client(pane).ok_or_else(|| {
+                            format!(
+                                "no connected Thurm desktop app supports opening paths in {app_name} (update Thurm)"
+                            )
+                        })?,
                     }
-                    OriginUi::None => self
-                        .open_ui_client(client, invocation, pane)
-                        .ok_or("no Thurm window is open to open it in (or the app is too old)")?,
+                } else {
+                    match self.resolve_origin_ui(client, invocation) {
+                        OriginUi::Target(app) => app,
+                        OriginUi::Unsupported => {
+                            return Err(
+                                "this interactive prompt is not supported from the web client"
+                                    .into(),
+                            );
+                        }
+                        OriginUi::None => self
+                            .open_ui_client(client, invocation, pane)
+                            .ok_or("no Thurm window is open to open it in (or the app is too old)")?,
+                    }
                 };
                 let answer = self.ask(&app, client, false, |id| ext::UiRequest::Open {
                     id,
@@ -2244,6 +2271,43 @@ impl Daemon {
         Self::pick_ui_client(clients, &focused)
     }
 
+    fn is_open_app_ui_client(c: &Client) -> bool {
+        !c.gone.load(Ordering::Relaxed)
+            && !c.mobile.load(Ordering::Relaxed)
+            && c.ext_open_app.load(Ordering::Relaxed)
+            && (c.ext_ui.load(Ordering::Relaxed) || c.remote_ext_ui.load(Ordering::Relaxed))
+    }
+
+    /// The trusted desktop UI app that carries out `ui.open` with an `app` target.
+    /// Never routes to mobile clients or clients without [`thurm_proto::CAP_EXT_OPEN_APP`].
+    pub(super) fn open_app_ui_client(&self, pane: Option<PaneId>) -> Option<Arc<Client>> {
+        let clients: Vec<Arc<Client>> = self
+            .clients
+            .lock()
+            .values()
+            .filter(|c| Self::is_open_app_ui_client(c))
+            .cloned()
+            .collect();
+        if let Some(p) = pane {
+            let last = self.focus.lock().last_client(p);
+            if let Some(id) = last
+                && let Some(c) = clients.iter().find(|c| c.id == id)
+            {
+                return Some(c.clone());
+            }
+            if let Some(target) = clients
+                .iter()
+                .filter(|c| c.active_panes.lock().focused == Some(p))
+                .min_by_key(|c| (Self::ui_client_rank(c), c.id))
+                .cloned()
+            {
+                return Some(target);
+            }
+        }
+        let focused = self.focus.lock().focused_clients();
+        Self::pick_ui_client(clients, &focused)
+    }
+
     fn is_browser_ui_client(c: &Client) -> bool {
         !c.gone.load(Ordering::Relaxed)
             && !c.mobile.load(Ordering::Relaxed)
@@ -2311,14 +2375,20 @@ impl Daemon {
         Ok(answer)
     }
 
-    /// Validates `raw` and converts a host file path (no URI scheme) into a percent-encoded
-    /// `file://` URL, resolving relative paths against `pane`'s working directory.
-    fn normalize_open_target(&self, raw: &str, pane: Option<PaneId>) -> Result<String, String> {
+    /// Validates `raw` and converts a host file path (no URI scheme, or any non-`file://` path
+    /// when `app` is set) into a percent-encoded `file://` URL, resolving relative paths against
+    /// `pane`'s working directory.
+    fn normalize_open_target(
+        &self,
+        raw: &str,
+        pane: Option<PaneId>,
+        app: Option<&str>,
+    ) -> Result<String, String> {
         let cwd = pane
             .and_then(|pid| self.pane(pid))
             .and_then(|p| p.state.lock().info.cwd.clone())
             .filter(|c| !c.is_empty());
-        normalize_open_target_with(raw, cwd.as_deref())
+        normalize_open_target_with(raw, cwd.as_deref(), app)
     }
 
     /// Sends `make(id)` to `app` and waits for its answer.
@@ -2505,14 +2575,29 @@ fn validate_browser_selector(selector: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether `s` begins with a valid RFC 3986 URI scheme (`ALPHA *(ALPHA / DIGIT / "+" / "-" / ".") ":"`).
-fn has_uri_scheme(s: &str) -> bool {
-    let Some((scheme, _)) = s.split_once(':') else {
-        return false;
-    };
+/// Whether `scheme` is a valid RFC 3986 URI scheme (`ALPHA *(ALPHA / DIGIT / "+" / "-" / ".")`).
+fn is_valid_uri_scheme(scheme: &str) -> bool {
     let mut chars = scheme.chars();
     chars.next().is_some_and(|c| c.is_ascii_alphabetic())
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))
+}
+
+/// Whether `s` begins with a valid RFC 3986 URI scheme (`ALPHA *(ALPHA / DIGIT / "+" / "-" / ".") ":"`).
+fn has_uri_scheme(s: &str) -> bool {
+    s.split_once(':')
+        .is_some_and(|(scheme, _)| is_valid_uri_scheme(scheme))
+}
+
+/// Validates and normalizes `ext::Open::app`.
+fn normalize_open_app(raw: Option<String>) -> Result<Option<String>, String> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let normalized = raw.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        thurm_proto::ZED_TOOL => Ok(Some(normalized)),
+        _ => Err(format!("unsupported open app {raw:?}")),
+    }
 }
 
 /// Lexically normalizes an absolute path, dropping `.` segments and collapsing `..`.
@@ -2555,7 +2640,49 @@ fn percent_encode_file_path(path: &Path) -> String {
     out
 }
 
-fn normalize_open_target_with(raw: &str, cwd: Option<&str>) -> Result<String, String> {
+fn decode_file_url_path(path_rest: &str) -> Result<String, String> {
+    let raw_bytes = path_rest.as_bytes();
+    let mut decoded = Vec::with_capacity(1 + raw_bytes.len());
+    decoded.push(b'/');
+    let mut i = 0;
+    while i < raw_bytes.len() {
+        if raw_bytes[i] == b'%' {
+            if i + 2 >= raw_bytes.len() {
+                return Err("file:// URL has an incomplete percent-escape".into());
+            }
+            let hex = std::str::from_utf8(&raw_bytes[i + 1..i + 3])
+                .map_err(|_| "file:// URL has an invalid percent-escape".to_owned())?;
+            let val = u8::from_str_radix(hex, 16)
+                .map_err(|_| "file:// URL has an invalid percent-escape".to_owned())?;
+            if val < 0x20 || val == 0x7F {
+                return Err("file:// path must not contain control bytes".into());
+            }
+            decoded.push(val);
+            i += 3;
+        } else {
+            if raw_bytes[i] < 0x20 || raw_bytes[i] == 0x7F {
+                return Err("file:// path must not contain control bytes".into());
+            }
+            decoded.push(raw_bytes[i]);
+            i += 1;
+        }
+    }
+    let path =
+        String::from_utf8(decoded).map_err(|_| "file:// path is not valid UTF-8".to_owned())?;
+    if path
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err("file:// path must not contain control characters".into());
+    }
+    Ok(path)
+}
+
+fn normalize_open_target_with(
+    raw: &str,
+    cwd: Option<&str>,
+    app: Option<&str>,
+) -> Result<String, String> {
     if raw.trim().is_empty() {
         return Err("missing target to open".into());
     }
@@ -2570,7 +2697,39 @@ fn normalize_open_target_with(raw: &str, cwd: Option<&str>) -> Result<String, St
     {
         return Err("target must not contain control characters".into());
     }
-    if has_uri_scheme(raw) {
+    if let Some(app_name) = app {
+        if let Some((scheme, after)) = raw.split_once("://")
+            && is_valid_uri_scheme(scheme)
+        {
+            if !scheme.eq_ignore_ascii_case("file") {
+                return Err(format!(
+                    "app \"{app_name}\" only accepts file or directory paths"
+                ));
+            }
+            let (authority, path_rest) = after
+                .split_once('/')
+                .ok_or_else(|| format!("app \"{app_name}\" requires an absolute file:// path"))?;
+            if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+                return Err(format!(
+                    "app \"{app_name}\" only accepts local file:// paths"
+                ));
+            }
+            if path_rest.contains('?') || path_rest.contains('#') {
+                return Err(format!(
+                    "app \"{app_name}\" file:// URL must not contain query or fragment components"
+                ));
+            }
+            let decoded = decode_file_url_path(path_rest)?;
+            let clean = normalize_abs_path(Path::new(&decoded));
+            let url = percent_encode_file_path(&clean);
+            if url.len() > MAX_OPEN_TARGET_BYTES {
+                return Err(format!(
+                    "encoded target exceeds maximum length of {MAX_OPEN_TARGET_BYTES} bytes"
+                ));
+            }
+            return Ok(url);
+        }
+    } else if has_uri_scheme(raw) {
         return Ok(raw.to_owned());
     }
     let expanded = thurm_config::expand_home(raw);
@@ -2695,34 +2854,125 @@ mod tests {
     #[test]
     fn open_target_normalization_validates_urls_and_paths() {
         assert_eq!(
-            normalize_open_target_with("https://example.com/a?b=1#c", None).unwrap(),
+            normalize_open_target_with("https://example.com/a?b=1#c", None, None).unwrap(),
             "https://example.com/a?b=1#c"
         );
         assert_eq!(
-            normalize_open_target_with("http://localhost:5173/app", None).unwrap(),
+            normalize_open_target_with("http://localhost:5173/app", None, None).unwrap(),
             "http://localhost:5173/app"
         );
         assert_eq!(
-            normalize_open_target_with("mailto:user@example.com", None).unwrap(),
+            normalize_open_target_with("mailto:user@example.com", None, None).unwrap(),
             "mailto:user@example.com"
         );
         assert_eq!(
-            normalize_open_target_with("/tmp/a b#1%2.pdf", None).unwrap(),
+            normalize_open_target_with("/tmp/a b#1%2.pdf", None, None).unwrap(),
             "file:///tmp/a%20b%231%252.pdf"
         );
         assert_eq!(
-            normalize_open_target_with("src/../README.md", Some("/work/repo")).unwrap(),
+            normalize_open_target_with("src/../README.md", Some("/work/repo"), None).unwrap(),
             "file:///work/repo/README.md"
         );
         assert_eq!(
-            normalize_open_target_with("src/main.rs:42", Some("/work/repo")).unwrap(),
+            normalize_open_target_with("src/main.rs:42", Some("/work/repo"), None).unwrap(),
             "file:///work/repo/src/main.rs%3A42"
         );
-        assert!(normalize_open_target_with("", None).is_err());
-        assert!(normalize_open_target_with("   ", None).is_err());
-        assert!(normalize_open_target_with("https://a\nb", None).is_err());
-        assert!(normalize_open_target_with("https://a\u{2028}b", None).is_err());
-        assert!(normalize_open_target_with(&"a".repeat(MAX_OPEN_TARGET_BYTES + 1), None).is_err());
-        assert!(normalize_open_target_with("notes.md", None).is_err());
+        assert!(normalize_open_target_with("", None, None).is_err());
+        assert!(normalize_open_target_with("   ", None, None).is_err());
+        assert!(normalize_open_target_with("https://a\nb", None, None).is_err());
+        assert!(normalize_open_target_with("https://a\u{2028}b", None, None).is_err());
+        assert!(
+            normalize_open_target_with(&"a".repeat(MAX_OPEN_TARGET_BYTES + 1), None, None).is_err()
+        );
+        assert!(normalize_open_target_with("notes.md", None, None).is_err());
+    }
+
+    #[test]
+    fn open_target_normalization_for_app_zed_accepts_paths_and_rejects_other_schemes() {
+        assert_eq!(
+            normalize_open_app(Some("  ZED ".into())).unwrap(),
+            Some("zed".into())
+        );
+        assert_eq!(normalize_open_app(None).unwrap(), None);
+        assert!(normalize_open_app(Some("bogus".into())).is_err());
+        assert!(normalize_open_app(Some("".into())).is_err());
+
+        assert_eq!(
+            normalize_open_target_with(".", Some("/work/repo"), Some("zed")).unwrap(),
+            "file:///work/repo"
+        );
+        assert_eq!(
+            normalize_open_target_with("src/../lib.rs", Some("/work/repo"), Some("zed")).unwrap(),
+            "file:///work/repo/lib.rs"
+        );
+        // Bare `main.rs:42:10` looks like an RFC 3986 scheme without `app`, but with `app = Some("zed")`
+        // it must resolve as a relative filesystem path.
+        assert_eq!(
+            normalize_open_target_with("main.rs:42:10", Some("/work/repo"), Some("zed")).unwrap(),
+            "file:///work/repo/main.rs%3A42%3A10"
+        );
+        assert_eq!(
+            normalize_open_target_with("file:///abs/path", None, Some("zed")).unwrap(),
+            "file:///abs/path"
+        );
+        assert_eq!(
+            normalize_open_target_with("FILE://localhost/abs/path", None, Some("zed")).unwrap(),
+            "file:///abs/path"
+        );
+        assert_eq!(
+            normalize_open_target_with("file:///work/sub/../main.rs%3A42%3A10", None, Some("zed"))
+                .unwrap(),
+            "file:///work/main.rs%3A42%3A10"
+        );
+        // Dot and parent traversal segments in `file://` URLs are lexically normalized and
+        // re-encoded so no `.` or `..` segments survive downstream.
+        for traversal in [
+            "file:///../attacker@evil.com/work",
+            "file:///%2e%2e/attacker@evil.com/work",
+            "file:///..%2Fattacker@evil.com/work",
+            "file:///a/../../attacker@evil.com/work",
+        ] {
+            let normalized = normalize_open_target_with(traversal, None, Some("zed")).unwrap();
+            assert_eq!(
+                normalized, "file:///attacker%40evil.com/work",
+                "expected normalized path for {traversal}"
+            );
+        }
+        assert_eq!(
+            normalize_open_target_with("file:///./work", None, Some("zed")).unwrap(),
+            "file:///work"
+        );
+        for bad_file_url in [
+            "file:///tmp/%00evil",
+            "file:///tmp/%FF",
+            "file:///tmp/%2",
+            "file:///tmp/a?q=1",
+            "file:///tmp/a#frag",
+        ] {
+            assert!(
+                normalize_open_target_with(bad_file_url, None, Some("zed")).is_err(),
+                "expected error for {bad_file_url:?}"
+            );
+        }
+        assert_eq!(
+            normalize_open_target_with("/work/a b#1?2.rs:9", None, Some("zed")).unwrap(),
+            "file:///work/a%20b%231%3F2.rs%3A9"
+        );
+        for bad in [
+            "https://example.com/a",
+            "http://localhost:5173",
+            "ssh://devbox/work",
+            "zed://ssh/devbox/work",
+            "smb://server/share",
+        ] {
+            let err = normalize_open_target_with(bad, Some("/work/repo"), Some("zed")).unwrap_err();
+            assert_eq!(
+                err, "app \"zed\" only accepts file or directory paths",
+                "{bad}: {err}"
+            );
+        }
+        assert!(normalize_open_target_with("file://otherhost/etc/passwd", None, Some("zed")).is_err());
+        assert!(normalize_open_target_with("file://localhost", None, Some("zed")).is_err());
+        assert!(normalize_open_target_with("main.rs:42", None, Some("zed")).is_err());
     }
 }

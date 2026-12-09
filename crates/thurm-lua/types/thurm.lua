@@ -778,9 +778,10 @@ function thurm.ui.confirm(opts) end
 
 --- Opens a URL (`https://...`, `http://...`, `file://...`) or host file path in the calling
 --- Thurm app (including remote clients, with automatic `localhost` port forwarding).
+--- Set `opts.app = "zed"` to open a host file or directory path in local Zed.
 --- Returns true when opened, false if the user cancelled a confirmation dialog.
 ---@param target string
----@param opts { pane: integer?, leaf: boolean? }?
+---@param opts { pane: integer?, leaf: boolean?, app: string? }?
 ---@return boolean
 function thurm.ui.open(target, opts) end
 

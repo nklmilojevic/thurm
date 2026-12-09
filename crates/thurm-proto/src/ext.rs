@@ -651,6 +651,9 @@ pub struct Open {
     /// Prefer Leaf viewer when available on the pane's host.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub leaf: bool,
+    /// Optional local application to open a host file/directory path in (e.g. `"zed"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app: Option<String>,
 }
 
 /// Parameters of [`method::BROWSER_OPEN`].
@@ -1617,6 +1620,7 @@ mod tests {
                 target: "https://example.com".into(),
                 pane: Some(42),
                 leaf: true,
+                app: None,
             },
         };
         let ov = serde_json::to_value(&open_req).unwrap();
@@ -1625,7 +1629,22 @@ mod tests {
         assert_eq!(ov["target"], "https://example.com");
         assert_eq!(ov["pane"], 42);
         assert_eq!(ov["leaf"], true);
+        assert!(ov.get("app").is_none());
         assert_eq!(serde_json::from_value::<UiRequest>(ov).unwrap(), open_req);
+
+        let app_open_req = UiRequest::Open {
+            id: 10,
+            open: Open {
+                target: "file:///work/repo".into(),
+                pane: Some(42),
+                leaf: false,
+                app: Some("zed".into()),
+            },
+        };
+        let av = serde_json::to_value(&app_open_req).unwrap();
+        assert_eq!(av["kind"], "open");
+        assert_eq!(av["app"], "zed");
+        assert_eq!(serde_json::from_value::<UiRequest>(av).unwrap(), app_open_req);
         assert!(method_blocks(method::UI_OPEN));
     }
 
