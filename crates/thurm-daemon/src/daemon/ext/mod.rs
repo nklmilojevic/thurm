@@ -2709,10 +2709,10 @@ fn has_trailing_numeric_colon(path: &Path) -> bool {
         return false;
     };
     let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    let Some((head, tail)) = name.rsplit_once(':') else {
+    let Some((_, tail)) = name.rsplit_once(':') else {
         return false;
     };
-    !head.is_empty() && is_digits(tail)
+    is_digits(tail)
 }
 
 fn normalize_open_target_with(
@@ -3023,6 +3023,21 @@ mod tests {
                 "{bad}: {err}"
             );
         }
+
+        // Existing literal file named `:42` (empty head before `:`) is still ambiguous in zed://
+        // URLs and must be rejected for both raw paths and file:// URLs.
+        let dir = std::env::temp_dir().join(format!("thurm-open-colon-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let bare_pos = dir.join(":42");
+        std::fs::write(&bare_pos, b"hi").unwrap();
+        let raw_err =
+            normalize_open_target_with(bare_pos.to_str().unwrap(), None, Some("zed")).unwrap_err();
+        assert!(raw_err.contains("ambiguous in zed:// URLs"), "{raw_err}");
+        let file_url = format!("file://{}/%3A42", dir.to_str().unwrap());
+        let url_err = normalize_open_target_with(&file_url, None, Some("zed")).unwrap_err();
+        assert!(url_err.contains("ambiguous in zed:// URLs"), "{url_err}");
+        let _ = std::fs::remove_dir_all(&dir);
         assert!(normalize_open_target_with("file://otherhost/etc/passwd", None, Some("zed")).is_err());
         assert!(normalize_open_target_with("file://localhost", None, Some("zed")).is_err());
         assert!(normalize_open_target_with("main.rs:42", None, Some("zed")).is_err());
