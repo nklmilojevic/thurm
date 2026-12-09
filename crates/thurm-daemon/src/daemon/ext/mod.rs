@@ -2270,16 +2270,23 @@ impl Daemon {
     fn is_desktop_ui_client(c: &Client) -> bool {
         !c.gone.load(Ordering::Relaxed)
             && !c.mobile.load(Ordering::Relaxed)
-            && (c.ext_ui.load(Ordering::Relaxed) || c.remote_ext_ui.load(Ordering::Relaxed))
+            && !c.share_pending.load(Ordering::Relaxed)
+            && !c.share_authenticated.load(Ordering::Relaxed)
+            && (c.ui.load(Ordering::Relaxed)
+                || c.passive_ui.load(Ordering::Relaxed)
+                || c.ext_ui.load(Ordering::Relaxed)
+                || c.remote_ext_ui.load(Ordering::Relaxed))
     }
 
     fn is_open_app_ui_client(c: &Client) -> bool {
-        Self::is_desktop_ui_client(c) && c.ext_open_app.load(Ordering::Relaxed)
+        Self::is_desktop_ui_client(c)
+            && (c.ext_ui.load(Ordering::Relaxed) || c.remote_ext_ui.load(Ordering::Relaxed))
+            && c.ext_open_app.load(Ordering::Relaxed)
     }
 
-    /// Selects the pane's intended non-mobile desktop UI client, then verifies it supports
-    /// [`thurm_proto::CAP_EXT_OPEN_APP`]. Never routes to mobile clients or redirects an older
-    /// desktop's pane to a different Mac.
+    /// Selects the pane's intended non-mobile desktop UI client (including older desktops without
+    /// extension UI support), then verifies it supports [`thurm_proto::CAP_EXT_OPEN_APP`]. Never
+    /// routes to mobile clients or redirects an older desktop's pane to a different Mac.
     pub(super) fn open_app_ui_client(
         &self,
         pane: Option<PaneId>,
@@ -2311,7 +2318,7 @@ impl Daemon {
             Self::pick_ui_client(desktops, &focused)
         };
         match selected {
-            Some(c) if c.ext_open_app.load(Ordering::Relaxed) => Ok(c),
+            Some(c) if Self::is_open_app_ui_client(&c) => Ok(c),
             Some(_) => Err(format!(
                 "the connected Thurm app does not support opening paths in {app_name} (update Thurm)"
             )),
@@ -2695,6 +2702,19 @@ fn decode_file_url_path(path_rest: &str) -> Result<String, String> {
     Ok(path)
 }
 
+/// Whether `path` ends with a trailing numeric `:line` or `:line:col` suffix in its final segment,
+/// which Zed's `zed://` URL parser interprets as an editor position rather than a literal filename.
+fn has_trailing_numeric_colon(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return false;
+    };
+    let is_digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    let Some((head, tail)) = name.rsplit_once(':') else {
+        return false;
+    };
+    !head.is_empty() && is_digits(tail)
+}
+
 fn normalize_open_target_with(
     raw: &str,
     cwd: Option<&str>,
@@ -2738,6 +2758,12 @@ fn normalize_open_target_with(
             }
             let decoded = decode_file_url_path(path_rest)?;
             let clean = resolve_host_path(Path::new(&decoded));
+            if clean.exists() && has_trailing_numeric_colon(&clean) {
+                return Err(format!(
+                    "cannot open literal path {:?} in {app_name}: trailing numeric `:line` suffix is ambiguous in zed:// URLs",
+                    clean.display()
+                ));
+            }
             let url = percent_encode_file_path(&clean);
             if url.len() > MAX_OPEN_TARGET_BYTES {
                 return Err(format!(
@@ -2765,6 +2791,15 @@ fn normalize_open_target_with(
     let clean = resolve_host_path(&abs);
     if !clean.is_absolute() {
         return Err(format!("cannot resolve {raw:?} to an absolute path"));
+    }
+    if let Some(app_name) = app
+        && clean.exists()
+        && has_trailing_numeric_colon(&clean)
+    {
+        return Err(format!(
+            "cannot open literal path {:?} in {app_name}: trailing numeric `:line` suffix is ambiguous in zed:// URLs",
+            clean.display()
+        ));
     }
     let url = percent_encode_file_path(&clean);
     if url.len() > MAX_OPEN_TARGET_BYTES {

@@ -506,14 +506,14 @@ fn resolve_cli_target(
         if full.is_absolute() {
             let resolved_full = resolve_host_path(&full);
             if resolved_full.exists() {
-                if split_line_col(raw).1.is_some() {
-                    return Err(format!(
-                        "cannot open literal path {raw:?} in {app_name}: trailing numeric `:line` suffix is ambiguous in zed:// URLs"
-                    ));
-                }
                 let s = resolved_full
                     .to_str()
                     .ok_or_else(|| "path is not valid UTF-8".to_owned())?;
+                if split_line_col(s).1.is_some() {
+                    return Err(format!(
+                        "cannot open literal path {s:?} in {app_name}: trailing numeric `:line` suffix is ambiguous in zed:// URLs"
+                    ));
+                }
                 return Ok(s.to_owned());
             }
         }
@@ -524,6 +524,11 @@ fn resolve_cli_target(
                 .to_str()
                 .ok_or_else(|| "path is not valid UTF-8".to_owned())?
                 .to_owned();
+            if split_line_col(&resolved).1.is_some() {
+                return Err(format!(
+                    "cannot open literal path {resolved:?} in {app_name}: trailing numeric `:line` suffix is ambiguous in zed:// URLs"
+                ));
+            }
             if let Some(suf) = suffix {
                 resolved.push_str(suf);
             }
@@ -796,6 +801,34 @@ mod tests {
         assert!(
             ambig.contains("ambiguous in zed:// URLs") && ambig.contains("note:1"),
             "{ambig}"
+        );
+        // Trailing `.` or `/` or cwd ending in `:digits` resolves to a path ending in `:digits`
+        // and must also be rejected as ambiguous in zed:// URLs.
+        let colon_dir = dir.join("work:1");
+        std::fs::create_dir_all(&colon_dir).unwrap();
+        let ambig_cwd = resolve_cli_target(".", Some(&colon_dir), false, Some("zed")).unwrap_err();
+        assert!(
+            ambig_cwd.contains("ambiguous in zed:// URLs") && ambig_cwd.contains("work:1"),
+            "{ambig_cwd}"
+        );
+        let ambig_slash =
+            resolve_cli_target("work:1/", Some(&dir), false, Some("zed")).unwrap_err();
+        assert!(
+            ambig_slash.contains("ambiguous in zed:// URLs") && ambig_slash.contains("work:1"),
+            "{ambig_slash}"
+        );
+        let ambig_dot =
+            resolve_cli_target("work:1/.", Some(&dir), false, Some("zed")).unwrap_err();
+        assert!(
+            ambig_dot.contains("ambiguous in zed:// URLs") && ambig_dot.contains("work:1"),
+            "{ambig_dot}"
+        );
+        let ambig_with_line =
+            resolve_cli_target("work:1/.:42", Some(&dir), false, Some("zed")).unwrap_err();
+        assert!(
+            ambig_with_line.contains("ambiguous in zed:// URLs")
+                && ambig_with_line.contains("work:1"),
+            "{ambig_with_line}"
         );
         assert_eq!(
             resolve_cli_target("file:///abs/path", Some(&dir), false, Some("zed")).unwrap(),

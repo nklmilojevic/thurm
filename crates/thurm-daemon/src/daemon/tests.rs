@@ -15313,6 +15313,40 @@ mod ai_and_replay_tests {
             "must not redirect old desktop's open request to another Mac"
         );
 
+        // 4b. Legacy desktop WITHOUT extension UI support (only `ui: true`, no CAP_EXT_UI /
+        //     CAP_REMOTE_EXT_UI) focusing pane 42 must also win the focus decision and return
+        //     an update error instead of redirecting to remote_desktop.
+        let (legacy_desktop, _rx_legacy) = daemon.add_client();
+        daemon
+            .dispatch(
+                &legacy_desktop,
+                Request::Hello {
+                    client: "LegacyMac".into(),
+                    version: PROTOCOL_VERSION,
+                    ui: true,
+                    capabilities: vec![thurm_proto::CAP_PASSIVE_UI.into()],
+                },
+            )
+            .unwrap();
+        assert!(!legacy_desktop.ext_ui.load(Ordering::Relaxed));
+        assert!(!legacy_desktop.remote_ext_ui.load(Ordering::Relaxed));
+        daemon.focus.lock().shown_by(legacy_desktop.id, 42);
+        let err = daemon
+            .ext_call(
+                &caller,
+                thurm_proto::ext::method::UI_OPEN,
+                serde_json::json!({ "target": "/work/repo", "pane": 42, "app": "zed" }),
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("update Thurm") && err.contains("zed"),
+            "expected update error when legacy desktop without ext_ui focused pane 42: {err}"
+        );
+        assert!(
+            rx_remote.try_recv().is_err(),
+            "must not redirect legacy desktop's open request to another Mac"
+        );
+
         // 5. Remote desktop client WITH CAP_EXT_OPEN_APP receives `ui.open` with `app: "zed"`
         //    when it is showing pane 42, even when mobile focused the pane last.
         remote_desktop.set_focus(42, true);
