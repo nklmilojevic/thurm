@@ -284,6 +284,297 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+/// Local application that can open a host file or directory path via its custom URL scheme.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OpenApp {
+    Zed,
+}
+
+impl OpenApp {
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            thurm_proto::ZED_TOOL => Ok(Self::Zed),
+            _ => Err(format!("unsupported open app {raw:?}")),
+        }
+    }
+}
+
+fn is_unsafe_app_url_scalar(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{0890}'..='\u{0891}'
+                | '\u{08E2}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{2064}'
+                | '\u{2066}'..='\u{206F}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{13430}'..='\u{1343F}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0001}'
+                | '\u{E0020}'..='\u{E007F}'
+        )
+}
+
+fn decode_local_file_url(file_url: &str) -> Result<String, String> {
+    if file_url.is_empty() {
+        return Err("missing file:// URL".into());
+    }
+    if file_url.chars().any(is_unsafe_app_url_scalar) {
+        return Err("file URL contains forbidden control or format characters".into());
+    }
+    let Some((scheme, after)) = file_url.split_once("://") else {
+        return Err("expected a file:// URL".into());
+    };
+    if !scheme.eq_ignore_ascii_case("file") {
+        return Err(format!("expected a file:// URL, got {scheme:?}"));
+    }
+    let Some((authority, rest)) = after.split_once('/') else {
+        return Err("file:// URL must include an absolute path".into());
+    };
+    if !authority.is_empty() && !authority.eq_ignore_ascii_case("localhost") {
+        return Err(format!("refusing non-local file:// host {authority:?}"));
+    }
+    if rest.contains('?') || rest.contains('#') {
+        return Err("file:// URL must not contain query or fragment components".into());
+    }
+
+    let raw_bytes = rest.as_bytes();
+    let mut decoded = Vec::with_capacity(1 + raw_bytes.len());
+    decoded.push(b'/');
+    let mut i = 0;
+    while i < raw_bytes.len() {
+        if raw_bytes[i] == b'%' {
+            if i + 2 >= raw_bytes.len() {
+                return Err("file:// URL has an incomplete percent-escape".into());
+            }
+            let hex = std::str::from_utf8(&raw_bytes[i + 1..i + 3])
+                .map_err(|_| "file:// URL has an invalid percent-escape".to_owned())?;
+            let val = u8::from_str_radix(hex, 16)
+                .map_err(|_| "file:// URL has an invalid percent-escape".to_owned())?;
+            if val < 0x20 || val == 0x7F {
+                return Err("file path contains forbidden control bytes".into());
+            }
+            decoded.push(val);
+            i += 3;
+        } else {
+            if raw_bytes[i] < 0x20 || raw_bytes[i] == 0x7F {
+                return Err("file path contains forbidden control bytes".into());
+            }
+            decoded.push(raw_bytes[i]);
+            i += 1;
+        }
+    }
+    let path = String::from_utf8(decoded).map_err(|_| "file path is not valid UTF-8".to_owned())?;
+    if !path.starts_with('/') {
+        return Err("file path must be absolute".into());
+    }
+    if path.chars().any(is_unsafe_app_url_scalar) {
+        return Err("file path contains forbidden control or format characters".into());
+    }
+    if path.split('/').any(|seg| seg == "." || seg == "..") {
+        return Err("file path must not contain '.' or '..' segments".into());
+    }
+    Ok(path)
+}
+
+fn encode_app_path(path: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let bytes = path.as_bytes();
+    let mut out = String::with_capacity(bytes.len());
+    for &b in bytes {
+        if b == b'/'
+            || b == b':'
+            || b.is_ascii_alphanumeric()
+            || matches!(b, b'-' | b'.' | b'_' | b'~')
+        {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+fn encode_ssh_user(user: &str) -> Result<String, String> {
+    if user.is_empty() {
+        return Err("SSH user must not be empty".into());
+    }
+    if user.starts_with('-') {
+        return Err("SSH user must not start with '-'".into());
+    }
+    if user.chars().any(|c| {
+        c.is_whitespace()
+            || is_unsafe_app_url_scalar(c)
+            || matches!(c, '/' | '?' | '#' | '\\' | ':' | '%')
+    }) {
+        return Err("SSH user contains invalid characters".into());
+    }
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(user.len());
+    for &b in user.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'+') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(b >> 4) as usize] as char);
+            out.push(HEX[(b & 0x0F) as usize] as char);
+        }
+    }
+    Ok(out)
+}
+
+fn normalize_ssh_authority(raw: &str, fallback_user: Option<&str>) -> Result<String, String> {
+    let mut s = raw.trim();
+    if s.as_bytes()
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"ssh://"))
+    {
+        s = &s[6..];
+    }
+    if let Some(stripped) = s.strip_suffix('/') {
+        s = stripped;
+    }
+    if s.is_empty() {
+        return Err("SSH host is empty".into());
+    }
+    if s.chars()
+        .any(|c| c.is_whitespace() || is_unsafe_app_url_scalar(c) || matches!(c, '/' | '?' | '#' | '\\'))
+    {
+        return Err("SSH host contains invalid characters".into());
+    }
+
+    let (user_opt, hostport) = match s.rsplit_once('@') {
+        Some((u, hp)) => (Some(encode_ssh_user(u)?), hp),
+        None => (
+            fallback_user
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(encode_ssh_user)
+                .transpose()?,
+            s,
+        ),
+    };
+
+    if hostport.is_empty() {
+        return Err("SSH host is empty".into());
+    }
+    if hostport.starts_with('-') {
+        return Err("SSH host must not start with '-'".into());
+    }
+
+    let normalized_hostport = if hostport.starts_with('[') {
+        let Some(close) = hostport.find(']') else {
+            return Err("SSH host has an unclosed IPv6 bracket".into());
+        };
+        let inner = &hostport[1..close];
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("SSH host has an invalid IPv6 address".into());
+        }
+        let rest = &hostport[close + 1..];
+        if !rest.is_empty() {
+            let port_str = rest
+                .strip_prefix(':')
+                .ok_or_else(|| "SSH host has invalid characters after IPv6 address".to_owned())?;
+            if port_str.is_empty()
+                || !port_str.bytes().all(|b| b.is_ascii_digit())
+                || port_str.parse::<u16>().ok().filter(|&p| p >= 1).is_none()
+            {
+                return Err("SSH port must be 1..=65535".into());
+            }
+        }
+        hostport.to_owned()
+    } else if hostport.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{hostport}]")
+    } else {
+        if hostport.contains('[') || hostport.contains(']') {
+            return Err("SSH host has stray brackets".into());
+        }
+        match hostport.split_once(':') {
+            Some((host, port_str)) => {
+                if host.is_empty() || host.starts_with('-') {
+                    return Err("SSH host is invalid".into());
+                }
+                if !host
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+                {
+                    return Err("SSH host contains invalid characters".into());
+                }
+                if port_str.is_empty()
+                    || !port_str.bytes().all(|b| b.is_ascii_digit())
+                    || port_str.parse::<u16>().ok().filter(|&p| p >= 1).is_none()
+                {
+                    return Err("SSH port must be 1..=65535".into());
+                }
+                format!("{host}:{port_str}")
+            }
+            None => {
+                if !hostport
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+                {
+                    return Err("SSH host contains invalid characters".into());
+                }
+                hostport.to_owned()
+            }
+        }
+    };
+
+    match user_opt {
+        Some(user) => Ok(format!("{user}@{normalized_hostport}")),
+        None => Ok(normalized_hostport),
+    }
+}
+
+/// Builds a local application URL (e.g. `zed://file/<path>` or `zed://ssh/<authority>/<path>`)
+/// for a normalized `file://` path originating from `host` (`None` = local Mac).
+pub fn app_url(
+    cfg: &Config,
+    host: Option<&str>,
+    app: OpenApp,
+    file_url: &str,
+) -> Result<String, String> {
+    let decoded_path = decode_local_file_url(file_url)?;
+    let encoded_path = encode_app_path(&decoded_path);
+    match app {
+        OpenApp::Zed => match host {
+            None => Ok(format!("zed://file{encoded_path}")),
+            Some(name) => {
+                let r = cfg
+                    .remote(name)
+                    .ok_or_else(|| format!("unknown remote host {name:?}"))?;
+                if r.wireguard.is_some() {
+                    return Err(format!(
+                        "{name} connects through Thurm's built-in WireGuard tunnel, which Zed's ssh cannot reach directly"
+                    ));
+                }
+                let target = r.ssh_target().ok_or_else(|| {
+                    format!(
+                        "{name} has no SSH host configured; set `host` under [[remote]] to open it in Zed"
+                    )
+                })?;
+                let authority = normalize_ssh_authority(target, r.user.as_deref())?;
+                Ok(format!("zed://ssh/{authority}{encoded_path}"))
+            }
+        },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -504,5 +795,204 @@ clipboard_read = "never"
             assert_eq!(link(None, blocked), LinkAction::Ignore, "{blocked}");
             assert_eq!(link(r, blocked), LinkAction::Ignore, "{blocked}");
         }
+    }
+
+    #[test]
+    fn app_url_builds_local_and_remote_zed_urls() {
+        assert_eq!(OpenApp::parse("zed").unwrap(), OpenApp::Zed);
+        assert_eq!(OpenApp::parse(" ZED ").unwrap(), OpenApp::Zed);
+        assert!(OpenApp::parse("vscode").is_err());
+
+        let c = Config::parse(
+            r#"
+[wireguard.home]
+private_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+address = "10.0.10.2/32"
+server_public_key = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+endpoint = "198.51.100.1:51820"
+
+[[remote]]
+name = "devbox"
+host = "devbox"
+
+[[remote]]
+name = "userhost"
+host = "alice@devbox.internal"
+
+[[remote]]
+name = "sshurl"
+host = "ssh://alice@devbox.internal:2222"
+
+[[remote]]
+name = "sshurlslash"
+host = "SSH://alice@devbox.internal:2222/"
+
+[[remote]]
+name = "ipv4"
+host = "10.0.0.5"
+
+[[remote]]
+name = "ipv6bare"
+host = "fd00::1"
+
+[[remote]]
+name = "ipv6user"
+host = "alice@fd00::1"
+
+[[remote]]
+name = "ipv6bracket"
+host = "[fd00::1]:2222"
+
+[[remote]]
+name = "tailnetonly"
+tailnet = "box.tail1234.ts.net"
+
+[[remote]]
+name = "wgbox"
+host = "alice@10.0.10.5"
+wireguard = "home"
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            app_url(&c, None, OpenApp::Zed, "file:///Users/nkl/proj").unwrap(),
+            "zed://file/Users/nkl/proj"
+        );
+        assert_eq!(
+            app_url(&c, None, OpenApp::Zed, "file://localhost/Users/nkl/proj").unwrap(),
+            "zed://file/Users/nkl/proj"
+        );
+        assert_eq!(
+            app_url(&c, Some("devbox"), OpenApp::Zed, "file:///work/repo").unwrap(),
+            "zed://ssh/devbox/work/repo"
+        );
+        assert_eq!(
+            app_url(&c, Some("userhost"), OpenApp::Zed, "file:///work/repo").unwrap(),
+            "zed://ssh/alice@devbox.internal/work/repo"
+        );
+        assert_eq!(
+            app_url(&c, Some("sshurl"), OpenApp::Zed, "file:///work/repo").unwrap(),
+            "zed://ssh/alice@devbox.internal:2222/work/repo"
+        );
+        assert_eq!(
+            app_url(&c, Some("sshurlslash"), OpenApp::Zed, "file:///work/repo").unwrap(),
+            "zed://ssh/alice@devbox.internal:2222/work/repo"
+        );
+        assert_eq!(
+            app_url(&c, Some("ipv4"), OpenApp::Zed, "file:///work/repo").unwrap(),
+            "zed://ssh/10.0.0.5/work/repo"
+        );
+        assert_eq!(
+            app_url(&c, Some("ipv6bare"), OpenApp::Zed, "file:///work/repo").unwrap(),
+            "zed://ssh/[fd00::1]/work/repo"
+        );
+        assert_eq!(
+            app_url(&c, Some("ipv6user"), OpenApp::Zed, "file:///work/repo").unwrap(),
+            "zed://ssh/alice@[fd00::1]/work/repo"
+        );
+        assert_eq!(
+            app_url(&c, Some("ipv6bracket"), OpenApp::Zed, "file:///work/repo").unwrap(),
+            "zed://ssh/[fd00::1]:2222/work/repo"
+        );
+
+        // Special characters, unicode, and :line:col preservation.
+        assert_eq!(
+            app_url(
+                &c,
+                Some("devbox"),
+                OpenApp::Zed,
+                "file:///work/my%20dir/a%231%3F2%253/%E2%9C%93/%5Bx%5D/main.rs%3A42%3A10"
+            )
+            .unwrap(),
+            "zed://ssh/devbox/work/my%20dir/a%231%3F2%253/%E2%9C%93/%5Bx%5D/main.rs:42:10"
+        );
+
+        // Errors.
+        assert!(
+            app_url(&c, Some("ghost"), OpenApp::Zed, "file:///work/repo")
+                .unwrap_err()
+                .contains("unknown remote host")
+        );
+        assert!(
+            app_url(&c, Some("tailnetonly"), OpenApp::Zed, "file:///work/repo")
+                .unwrap_err()
+                .contains("no SSH host configured")
+        );
+        assert!(
+            app_url(&c, Some("wgbox"), OpenApp::Zed, "file:///work/repo")
+                .unwrap_err()
+                .contains("WireGuard")
+        );
+        for bad_url in [
+            "https://example.com/a",
+            "file://evilhost/etc/passwd",
+            "file://localhost",
+            "file:///tmp/a?q=1",
+            "file:///tmp/a#frag",
+            "file:///tmp/a\nb",
+            "file:///tmp/a\u{2028}b",
+            "file:///tmp/a\u{202E}b",
+            "file:///tmp/%00evil",
+            "file:///tmp/%E2%80%AEevil",
+            "file:///tmp/%FF",
+            "file:///../attacker@evil.com/work",
+            "file:///%2e%2e/attacker@evil.com/work",
+            "file:///..%2Fattacker@evil.com/work",
+            "file:///a/../../attacker@evil.com/work",
+            "file:///./work",
+            "file:///work/.",
+            "file:///work/..",
+            "",
+        ] {
+            assert!(
+                app_url(&c, None, OpenApp::Zed, bad_url).is_err(),
+                "expected error for {bad_url:?}"
+            );
+            assert!(
+                app_url(&c, Some("devbox"), OpenApp::Zed, bad_url).is_err(),
+                "expected remote error for {bad_url:?}"
+            );
+        }
+
+        // Malicious/invalid SSH authorities fail closed without panicking on multi-byte UTF-8.
+        for bad_host in [
+            "devbox/evil",
+            "devbox?x=1",
+            "devbox#frag",
+            "devbox\\evil",
+            "dev box",
+            "@devbox",
+            "-oProxyCommand=evil",
+            "-Jevil@devbox",
+            "devbox:0",
+            "devbox:99999",
+            "[fd00::1]extra",
+            "[not-ipv6]",
+            "aééé",
+            "😀😀",
+            "séxxxx",
+        ] {
+            let mut bad_cfg = Config::default();
+            bad_cfg.remote.push(thurm_config::RemoteConfig {
+                name: "bad".into(),
+                host: bad_host.into(),
+                ..Default::default()
+            });
+            assert!(
+                app_url(&bad_cfg, Some("bad"), OpenApp::Zed, "file:///work/repo").is_err(),
+                "expected error for host {bad_host:?}"
+            );
+        }
+
+        // Fallback SSH user starting with '-' also fails closed.
+        let mut bad_user_cfg = Config::default();
+        bad_user_cfg.remote.push(thurm_config::RemoteConfig {
+            name: "baduser".into(),
+            host: "devbox".into(),
+            user: Some("-Jevil".into()),
+            ..Default::default()
+        });
+        assert!(app_url(&bad_user_cfg, Some("baduser"), OpenApp::Zed, "file:///work/repo").is_err());
     }
 }

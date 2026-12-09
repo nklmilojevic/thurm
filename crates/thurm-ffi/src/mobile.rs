@@ -4345,6 +4345,9 @@ mod tests {
         assert!(!APP_CAPABILITIES.contains(&thurm_proto::CAP_BROWSER));
         assert!(!REMOTE_CAPABILITIES.contains(&thurm_proto::CAP_BROWSER));
         assert!(!REMOTE_CAPABILITIES_NO_PORTS.contains(&thurm_proto::CAP_BROWSER));
+        assert!(!APP_CAPABILITIES.contains(&thurm_proto::CAP_EXT_OPEN_APP));
+        assert!(!REMOTE_CAPABILITIES.contains(&thurm_proto::CAP_EXT_OPEN_APP));
+        assert!(!REMOTE_CAPABILITIES_NO_PORTS.contains(&thurm_proto::CAP_EXT_OPEN_APP));
     }
 
     #[test]

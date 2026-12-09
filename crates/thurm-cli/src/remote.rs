@@ -657,10 +657,24 @@ fn add_ssh(o: &AddOptions, target: &str, wireguard: Option<&str>, cfg: &Config) 
     mark_added(&o.name);
 
     // The rest the host needs (lingering, PATH, agents, hooks), fixed where you agree.
-    let report = doctor::run(&ssh, &o.name, o.socket.as_deref(), local_bins().as_deref())?;
+    let report = doctor::run(
+        &ssh,
+        &o.name,
+        o.socket.as_deref(),
+        local_bins().as_deref(),
+        wireguard.is_some(),
+    )?;
     print_report(&o.name, target, &report);
     if !settled(&report) {
-        fix_flow(&ssh, target, &o.name, o.socket.as_deref(), &report, o.assume)?;
+        fix_flow(
+            &ssh,
+            target,
+            &o.name,
+            o.socket.as_deref(),
+            &report,
+            o.assume,
+            wireguard.is_some(),
+        )?;
     }
     println!("{}", added_sentence(&o.name, reload_app()));
     Ok(ExitCode::SUCCESS)
@@ -1233,6 +1247,7 @@ fn fix_flow(
     socket: Option<&str>,
     report: &Report,
     assume: Option<bool>,
+    wireguard: bool,
 ) -> Result<Report, Box<dyn std::error::Error>> {
     let tty = std::io::stdin().is_terminal();
     let bins = local_bins();
@@ -1258,7 +1273,7 @@ fn fix_flow(
                 later.push((c.title.clone(), script.clone()));
             }
         }
-        report = doctor::run(ssh, name, socket, bins.as_deref())?;
+        report = doctor::run(ssh, name, socket, bins.as_deref(), wireguard)?;
     }
     println!();
     print_report(name, display_target, &report);
@@ -1398,6 +1413,7 @@ pub fn doctor_cmd(name: Option<&str>, fix: bool, assume: Option<bool>, json: boo
             n,
             ep.remote.socket.as_deref(),
             local_bins().as_deref(),
+            ep.remote.wireguard.is_some(),
         ) {
             Ok(rep) => rep,
             Err(e) => {
@@ -1428,6 +1444,7 @@ pub fn doctor_cmd(name: Option<&str>, fix: bool, assume: Option<bool>, json: boo
                 ep.remote.socket.as_deref(),
                 &report,
                 assume,
+                ep.remote.wireguard.is_some(),
             )?;
             reload_app();
         } else if !settled(&report) {

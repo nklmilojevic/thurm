@@ -411,7 +411,7 @@ fn remote_workspace_over_loopback_ssh() {
 
     // 2b. The doctor: what is left, and the fixes Thurm runs over ssh.
     let bins = Some(w.bins.as_path());
-    let r = doctor::run(&w.ssh, "loop", None, bins).unwrap();
+    let r = doctor::run(&w.ssh, "loop", None, bins, false).unwrap();
     let state = |r: &doctor::Report, id: &str| r.check(id).map(|c| c.state);
     assert_eq!(state(&r, "thurm"), Some(State::Ok), "{:#?}", r.checks);
     assert_eq!(state(&r, "daemon"), Some(State::Ok));
@@ -432,7 +432,7 @@ fn remote_workspace_over_loopback_ssh() {
     let claude = w.base.join("rhome/.local/bin/claude");
     std::fs::write(&claude, "#!/bin/sh\nexit 0\n").unwrap();
     std::fs::set_permissions(&claude, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let r = doctor::run(&w.ssh, "loop", None, bins).unwrap();
+    let r = doctor::run(&w.ssh, "loop", None, bins, false).unwrap();
     assert_eq!(state(&r, "path"), Some(State::Ok));
     assert_eq!(state(&r, "agent.claude"), Some(State::Ok));
     assert_eq!(state(&r, "hooks.claude"), Some(State::Fail));
@@ -446,7 +446,7 @@ fn remote_workspace_over_loopback_ssh() {
     assert!(out.contains("hooks installed"), "{out}");
     let settings = std::fs::read_to_string(w.base.join("rhome/.claude/settings.json")).unwrap();
     assert!(settings.contains("agent-hook claude"));
-    let r = doctor::run(&w.ssh, "loop", None, bins).unwrap();
+    let r = doctor::run(&w.ssh, "loop", None, bins, false).unwrap();
     assert_eq!(state(&r, "hooks.claude"), Some(State::Ok));
     let argv = w.ssh.interactive_argv("exec claude").unwrap();
     assert!(argv.contains(&"-t".to_owned()) && argv.last().unwrap().starts_with("sh -c "));

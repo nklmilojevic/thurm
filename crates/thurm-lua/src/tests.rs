@@ -1840,7 +1840,9 @@ fn ui_open_forwards_target_pane_leaf_and_invocation() {
               run = function(ctx, args)
                 local a = thurm.ui.open("https://example.com", { pane = ctx.pane, leaf = true })
                 local b = thurm.ui.open("https://cancel.example")
-                return { a = a, b = b }
+                local c = thurm.ui.open("src/main.rs:42", { pane = ctx.pane, app = "zed" })
+                local bad_ok = pcall(thurm.ui.open, "src/main.rs", { app = 123 })
+                return { a = a, b = b, c = c, bad_ok = bad_ok }
               end,
             }
         "#
@@ -1863,17 +1865,26 @@ fn ui_open_forwards_target_pane_leaf_and_invocation() {
     );
     let result = res_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     assert_eq!(result["id"], json!(91));
-    assert_eq!(result["result"], json!({ "a": true, "b": false }));
+    assert_eq!(
+        result["result"],
+        json!({ "a": true, "b": false, "c": true, "bad_ok": false })
+    );
 
     let calls = host.calls.lock().unwrap().clone();
-    assert_eq!(calls.len(), 2);
+    assert_eq!(calls.len(), 3);
     assert_eq!(calls[0]["target"], json!("https://example.com"));
     assert_eq!(calls[0]["pane"], json!(12));
     assert_eq!(calls[0]["leaf"], json!(true));
     assert_eq!(calls[0]["invocation"], json!(91));
+    assert!(calls[0].get("app").is_none());
     assert_eq!(calls[1]["target"], json!("https://cancel.example"));
     assert_eq!(calls[1]["invocation"], json!(91));
     assert!(calls[1].get("leaf").is_none());
+    assert!(calls[1].get("app").is_none());
+    assert_eq!(calls[2]["target"], json!("src/main.rs:42"));
+    assert_eq!(calls[2]["pane"], json!(12));
+    assert_eq!(calls[2]["app"], json!("zed"));
+    assert_eq!(calls[2]["invocation"], json!(91));
 }
 
 #[test]

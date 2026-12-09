@@ -15178,4 +15178,221 @@ mod ai_and_replay_tests {
         d.close_pane(pane);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn ext_open_app_negotiates_capability_skips_mobile_and_rejects_old_desktop() {
+        let dir = test_dir("ext-open-app-cap");
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // 1. Daemon Response::Hello advertises CAP_EXT_OPEN_APP; mobile peer claiming it is ignored.
+        let (mobile, _rx_mobile) = daemon.add_client();
+        let Response::Hello { capabilities, .. } = daemon
+            .dispatch(
+                &mobile,
+                Request::Hello {
+                    client: "iOS".into(),
+                    version: PROTOCOL_VERSION,
+                    ui: false,
+                    capabilities: vec![
+                        thurm_proto::CAP_MOBILE.into(),
+                        thurm_proto::CAP_EXT_OPEN_APP.into(),
+                    ],
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected Response::Hello");
+        };
+        assert!(capabilities.iter().any(|c| c == thurm_proto::CAP_EXT_OPEN_APP));
+        assert!(mobile.mobile.load(Ordering::Relaxed));
+        assert!(
+            !mobile.ext_open_app.load(Ordering::Relaxed),
+            "mobile peer must not receive ext_open_app capability"
+        );
+
+        // Unverified local peer claiming CAP_EXT_UI + CAP_EXT_OPEN_APP fails closed.
+        let (unverified, _rx_unverified) = daemon.add_client();
+        daemon
+            .dispatch(
+                &unverified,
+                Request::Hello {
+                    client: "Spoof".into(),
+                    version: PROTOCOL_VERSION,
+                    ui: true,
+                    capabilities: vec![
+                        thurm_proto::CAP_EXT_UI.into(),
+                        thurm_proto::CAP_EXT_OPEN_APP.into(),
+                    ],
+                },
+            )
+            .unwrap();
+        assert!(!unverified.ext_ui.load(Ordering::Relaxed));
+        assert!(!unverified.ext_open_app.load(Ordering::Relaxed));
+
+        // 2. Only an older desktop client (without CAP_EXT_OPEN_APP) + mobile connected:
+        //    `ui.open` with `app: "zed"` must fail closed with an update error.
+        let (old_desktop, _rx_old) = daemon.add_client();
+        old_desktop.ui.store(true, Ordering::Relaxed);
+        old_desktop.ext.store(true, Ordering::Relaxed);
+        old_desktop.ext_ui.store(true, Ordering::Relaxed);
+
+        mobile.mobile_ext_ui.store(true, Ordering::Relaxed);
+        mobile.ext_open_app.store(true, Ordering::Relaxed); // Even if somehow flipped, mobile must never be picked.
+
+        let (caller, _rx_caller) = daemon.add_client();
+        caller.ext.store(true, Ordering::Relaxed);
+
+        let err = daemon
+            .ext_call(
+                &caller,
+                thurm_proto::ext::method::UI_OPEN,
+                serde_json::json!({ "target": "/work/repo", "app": "zed" }),
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("update Thurm") && err.contains("zed"),
+            "unexpected error for old desktop + mobile: {err}"
+        );
+
+        // 3. Trusted WireGuard remote desktop negotiates CAP_EXT_OPEN_APP via real Hello.
+        let (remote_desktop, rx_remote) = daemon.add_client();
+        *remote_desktop.principal.lock() = Some(thurm_proto::Principal {
+            kind: thurm_proto::PrincipalKind::WireGuard,
+            display: "wg-mac".into(),
+            node: Some("wg-pubkey-1".into()),
+            ..Default::default()
+        });
+        daemon
+            .dispatch(
+                &remote_desktop,
+                Request::Hello {
+                    client: "Mac".into(),
+                    version: PROTOCOL_VERSION,
+                    ui: true,
+                    capabilities: vec![
+                        thurm_proto::CAP_PASSIVE_UI.into(),
+                        thurm_proto::CAP_EXT.into(),
+                        thurm_proto::CAP_EXT_UI.into(),
+                        thurm_proto::CAP_REMOTE_EXT_UI.into(),
+                        thurm_proto::CAP_EXT_OPEN_APP.into(),
+                    ],
+                },
+            )
+            .unwrap();
+        assert!(
+            remote_desktop.remote_ext_ui.load(Ordering::Relaxed),
+            "trusted WireGuard desktop Hello must grant remote_ext_ui"
+        );
+        assert!(
+            remote_desktop.ext_open_app.load(Ordering::Relaxed),
+            "trusted WireGuard desktop Hello must grant ext_open_app"
+        );
+
+        // 4. Mixed-version desktops: when old_desktop (without CAP_EXT_OPEN_APP) last focused
+        //    pane 42, ui.open with app: "zed" must fail with an update error and NEVER redirect
+        //    to remote_desktop.
+        daemon.focus.lock().shown_by(old_desktop.id, 42);
+        let err = daemon
+            .ext_call(
+                &caller,
+                thurm_proto::ext::method::UI_OPEN,
+                serde_json::json!({ "target": "/work/repo", "pane": 42, "app": "zed" }),
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("update Thurm") && err.contains("zed"),
+            "expected update error when pane's desktop lacks CAP_EXT_OPEN_APP: {err}"
+        );
+        assert!(
+            rx_remote.try_recv().is_err(),
+            "must not redirect old desktop's open request to another Mac"
+        );
+
+        // 4b. Legacy desktop WITHOUT extension UI support (only `ui: true`, no CAP_EXT_UI /
+        //     CAP_REMOTE_EXT_UI) focusing pane 42 must also win the focus decision and return
+        //     an update error instead of redirecting to remote_desktop.
+        let (legacy_desktop, _rx_legacy) = daemon.add_client();
+        daemon
+            .dispatch(
+                &legacy_desktop,
+                Request::Hello {
+                    client: "LegacyMac".into(),
+                    version: PROTOCOL_VERSION,
+                    ui: true,
+                    capabilities: vec![thurm_proto::CAP_PASSIVE_UI.into()],
+                },
+            )
+            .unwrap();
+        assert!(!legacy_desktop.ext_ui.load(Ordering::Relaxed));
+        assert!(!legacy_desktop.remote_ext_ui.load(Ordering::Relaxed));
+        daemon.focus.lock().shown_by(legacy_desktop.id, 42);
+        let err = daemon
+            .ext_call(
+                &caller,
+                thurm_proto::ext::method::UI_OPEN,
+                serde_json::json!({ "target": "/work/repo", "pane": 42, "app": "zed" }),
+            )
+            .unwrap_err();
+        assert!(
+            err.contains("update Thurm") && err.contains("zed"),
+            "expected update error when legacy desktop without ext_ui focused pane 42: {err}"
+        );
+        assert!(
+            rx_remote.try_recv().is_err(),
+            "must not redirect legacy desktop's open request to another Mac"
+        );
+
+        // 5. Remote desktop client WITH CAP_EXT_OPEN_APP receives `ui.open` with `app: "zed"`
+        //    when it is showing pane 42, even when mobile focused the pane last.
+        remote_desktop.set_focus(42, true);
+        daemon.focus.lock().shown_by(remote_desktop.id, 42);
+        daemon.focus.lock().shown_by(mobile.id, 42);
+
+        assert_eq!(
+            daemon.open_app_ui_client(Some(42), "zed").unwrap().id,
+            remote_desktop.id
+        );
+
+        let d_call = Arc::clone(&daemon);
+        let c_call = Arc::clone(&caller);
+        let t = std::thread::spawn(move || {
+            d_call.ext_call(
+                &c_call,
+                thurm_proto::ext::method::UI_OPEN,
+                serde_json::json!({ "target": "/work/repo", "pane": 42, "app": "zed" }),
+            )
+        });
+
+        let msg = rx_remote
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .unwrap();
+        let ServerMessage::Event(Event::Ext { name, payload }) = msg else {
+            panic!("expected ui.request ext event, got {msg:?}");
+        };
+        assert_eq!(name, thurm_proto::ext::notice::UI_REQUEST);
+        let req_v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(req_v["kind"], "open");
+        assert_eq!(req_v["app"], "zed");
+        assert_eq!(req_v["target"], "file:///work/repo");
+
+        daemon
+            .ext_call(
+                &remote_desktop,
+                thurm_proto::ext::method::UI_REPLY,
+                serde_json::json!({
+                    "id": req_v["id"],
+                    "result": { "opened": true }
+                }),
+            )
+            .unwrap();
+        let res = t.join().unwrap().unwrap();
+        assert_eq!(res["opened"], true);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -308,6 +308,7 @@ thurm scroll --pane ID prev-prompt   # up, down, top, bottom, prev-prompt, next-
 thurm clear --pane ID            # clear its scrollback
 thurm notify "Done" "tests pass" # desktop notification
 thurm open URL|FILE              # open a URL or file in the attached Thurm app (forwards remote localhost)
+thurm open --app zed PATH        # open a local or remote directory/file (including file:line:col) in local Zed
 thurm close ID                   # kill a pane
 ```
 

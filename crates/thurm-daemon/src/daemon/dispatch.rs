@@ -590,6 +590,7 @@ impl Daemon {
                                 thurm_proto::CAP_WIDGET_ACTIONS,
                                 thurm_proto::CAP_PANE_TITLES,
                                 thurm_proto::CAP_BROWSER,
+                                thurm_proto::CAP_EXT_OPEN_APP,
                             ])
                             .map(str::to_owned)
                             .collect(),
@@ -768,6 +769,13 @@ impl Daemon {
                 {
                     client.remote_ext_ui.store(true, Ordering::Relaxed);
                 }
+                if has(thurm_proto::CAP_EXT_OPEN_APP)
+                    && !is_mobile
+                    && (client.ext_ui.load(Ordering::Relaxed)
+                        || client.remote_ext_ui.load(Ordering::Relaxed))
+                {
+                    client.ext_open_app.store(true, Ordering::Relaxed);
+                }
                 if has(thurm_proto::CAP_WIDGET_ACTIONS)
                     && (self.is_trusted_mobile_ui(client)
                         || self.is_trusted_remote_desktop_ui(client)
@@ -823,6 +831,7 @@ impl Daemon {
                             thurm_proto::CAP_WIDGET_ACTIONS,
                             thurm_proto::CAP_PANE_TITLES,
                             thurm_proto::CAP_BROWSER,
+                            thurm_proto::CAP_EXT_OPEN_APP,
                         ])
                         .map(str::to_owned)
                         .collect(),

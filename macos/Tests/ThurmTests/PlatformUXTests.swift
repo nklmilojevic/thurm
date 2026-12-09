@@ -601,6 +601,8 @@ final class PlatformUXTests: XCTestCase {
         let saved = (
             ext.remoteCall,
             ext.browse,
+            ext.resolveURLHandlerName,
+            ext.persistTrustedScheme,
             ext.uiHostReplies,
             ext.isAppActive,
             ext.presentAlert,
@@ -610,20 +612,33 @@ final class PlatformUXTests: XCTestCase {
         defer {
             ext.remoteCall = saved.0
             ext.browse = saved.1
-            ext.uiHostReplies = saved.2
-            ext.isAppActive = saved.3
-            ext.presentAlert = saved.4
-            SessionManager.shared.config.customURLSchemes = saved.5
-            SessionManager.shared.config.trustedURLSchemes = saved.6
+            ext.resolveURLHandlerName = saved.2
+            ext.persistTrustedScheme = saved.3
+            ext.uiHostReplies = saved.4
+            ext.isAppActive = saved.5
+            ext.presentAlert = saved.6
+            SessionManager.shared.config.customURLSchemes = saved.7
+            SessionManager.shared.config.trustedURLSchemes = saved.8
             ext.disconnected(host: localHost)
+            ext.disconnected(host: "devbox")
         }
 
         var browsed: [URL] = []
+        var persistedSchemes: [String] = []
         var replies: [(HostId, [String: Any])] = []
         var presentedAlerts: [NSAlert] = []
         var alertDecision: NSApplication.ModalResponse = .alertFirstButtonReturn
 
-        ext.browse = { browsed.append($0) }
+        ext.browse = { browsed.append($0); return true }
+        ext.resolveURLHandlerName = { url in
+            switch url.scheme?.lowercased() {
+            case "mailto": return "Mail"
+            case "zed": return "Zed"
+            case "ssh": return "Terminal"
+            default: return "TestApp"
+            }
+        }
+        ext.persistTrustedScheme = { persistedSchemes.append($0) }
         ext.uiHostReplies = { host, payload in replies.append((host, payload)) }
         ext.isAppActive = { true }
         ext.presentAlert = { alert, _, done in
@@ -634,9 +649,10 @@ final class PlatformUXTests: XCTestCase {
         let policyJSON = LockedPolicyBox(JSON.encode(["action": "open"]))
         ext.remoteCall = { _ in policyJSON.get() }
 
-        func sendOpen(id: UInt64, host: HostId = localHost, target: String) {
-            ext.handle(["name": "ui.request", "payload": JSON.encode(["kind": "open", "id": id, "target": target])],
-                       host: host)
+        func sendOpen(id: UInt64, host: HostId = localHost, target: String, app: String? = nil) {
+            var payload: [String: Any] = ["kind": "open", "id": id, "target": target]
+            if let app { payload["app"] = app }
+            ext.handle(["name": "ui.request", "payload": JSON.encode(payload)], host: host)
         }
 
         // 1. %FF%E2%80%AE and %FF/%00 fail closed in Extensions.
@@ -665,13 +681,276 @@ final class PlatformUXTests: XCTestCase {
         alertDecision = .alertFirstButtonReturn
         sendOpen(id: 4, target: "mailto:user@example.com")
         XCTAssertTrue(browsed.isEmpty)
-        XCTAssertEqual(presentedAlerts.last?.buttons.map(\.title), ["Cancel", "Open"])
+        XCTAssertEqual(presentedAlerts.last?.buttons.map(\.title), ["Cancel", "Open Once", "Always Allow mailto:"])
         XCTAssertEqual(presentedAlerts.last?.buttons[0].keyEquivalent, "\u{1B}")
         XCTAssertEqual(presentedAlerts.last?.buttons[1].keyEquivalent, "")
+        XCTAssertEqual(presentedAlerts.last?.buttons[2].keyEquivalent, "")
 
         alertDecision = .alertSecondButtonReturn
         sendOpen(id: 5, target: "mailto:user@example.com")
         XCTAssertEqual(browsed.map(\.absoluteString), ["mailto:user@example.com"])
+        XCTAssertTrue(persistedSchemes.isEmpty)
+    }
+
+    func testExtensionsOpenAppZedAndTrustedSchemeFlow() {
+        let ext = Extensions.shared
+        let saved = (
+            ext.remoteCall,
+            ext.browse,
+            ext.resolveURLHandlerName,
+            ext.persistTrustedScheme,
+            ext.uiHostReplies,
+            ext.isAppActive,
+            ext.presentAlert,
+            SessionManager.shared.config.customURLSchemes,
+            SessionManager.shared.config.trustedURLSchemes
+        )
+        defer {
+            ext.remoteCall = saved.0
+            ext.browse = saved.1
+            ext.resolveURLHandlerName = saved.2
+            ext.persistTrustedScheme = saved.3
+            ext.uiHostReplies = saved.4
+            ext.isAppActive = saved.5
+            ext.presentAlert = saved.6
+            SessionManager.shared.config.customURLSchemes = saved.7
+            SessionManager.shared.config.trustedURLSchemes = saved.8
+            ext.disconnected(host: localHost)
+            ext.disconnected(host: "devbox")
+        }
+
+        var browsed: [URL] = []
+        var persistedSchemes: [String] = []
+        var replies: [(HostId, [String: Any])] = []
+        var presentedAlerts: [NSAlert] = []
+        var alertDecision: NSApplication.ModalResponse = .alertFirstButtonReturn
+        let lastRemoteCall = LockedPolicyBox("")
+        let remoteResponse = LockedPolicyBox(JSON.encode(["url": "zed://ssh/devbox/work/repo"]))
+
+        ext.browse = { browsed.append($0); return true }
+        ext.resolveURLHandlerName = { url in
+            switch url.scheme?.lowercased() {
+            case "zed": return "Zed"
+            case "ssh": return "Terminal"
+            default: return TerminalURLRouter.unknownHandlerName
+            }
+        }
+        ext.persistTrustedScheme = { persistedSchemes.append($0) }
+        ext.uiHostReplies = { host, payload in replies.append((host, payload)) }
+        ext.isAppActive = { true }
+        ext.presentAlert = { alert, _, done in
+            presentedAlerts.append(alert)
+            done(alertDecision)
+        }
+        ext.remoteCall = { raw in
+            lastRemoteCall.set(raw)
+            return remoteResponse.get()
+        }
+
+        func sendOpen(id: UInt64, host: HostId = "devbox", target: String, app: String? = "zed") {
+            var payload: [String: Any] = ["kind": "open", "id": id, "target": target]
+            if let app { payload["app"] = app }
+            ext.handle(["name": "ui.request", "payload": JSON.encode(payload)], host: host)
+        }
+
+        // 1. ui.open with app: "zed" calls op: "open_app" and opens directly when "zed" is trusted.
+        SessionManager.shared.config.customURLSchemes = .ask
+        SessionManager.shared.config.trustedURLSchemes = ["zed"]
+        sendOpen(id: 10, host: "devbox", target: "file:///work/repo", app: "zed")
+        let reqObj = JSON.decode(lastRemoteCall.get()) as? [String: Any]
+        XCTAssertEqual(reqObj?["op"] as? String, "open_app")
+        XCTAssertEqual(reqObj?["host"] as? String, "devbox")
+        XCTAssertEqual(reqObj?["app"] as? String, "zed")
+        XCTAssertEqual(reqObj?["url"] as? String, "file:///work/repo")
+        XCTAssertEqual(browsed.map(\.absoluteString), ["zed://ssh/devbox/work/repo"])
+        XCTAssertTrue(presentedAlerts.isEmpty)
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
+        // 2. When "zed" is NOT trusted, prompts with "Always Allow zed://" and persists on click.
+        browsed.removeAll()
+        SessionManager.shared.config.trustedURLSchemes = []
+        remoteResponse.set(JSON.encode(["url": "zed://ssh/devbox/work/repo/main.rs:42"]))
+        alertDecision = .alertThirdButtonReturn
+        sendOpen(id: 11, host: "devbox", target: "file:///work/repo/main.rs%3A42", app: "zed")
+        XCTAssertEqual(presentedAlerts.count, 1)
+        XCTAssertEqual(
+            presentedAlerts.last?.buttons.map(\.title),
+            ["Cancel", "Open Once", "Always Allow zed://"]
+        )
+        XCTAssertEqual(presentedAlerts.last?.messageText, "Open \"zed://\" link from devbox?")
+        XCTAssertEqual(browsed.map(\.absoluteString), ["zed://ssh/devbox/work/repo/main.rs:42"])
+        XCTAssertEqual(persistedSchemes, ["zed"])
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
+
+        // 3. Denies app: "zed" when custom_url_schemes == .never and scheme is not trusted.
+        browsed.removeAll()
+        presentedAlerts.removeAll()
+        SessionManager.shared.config.customURLSchemes = .never
+        SessionManager.shared.config.trustedURLSchemes = []
+        sendOpen(id: 12, host: "devbox", target: "file:///work/repo", app: "zed")
+        XCTAssertTrue(browsed.isEmpty)
+        XCTAssertTrue(presentedAlerts.isEmpty)
+        XCTAssertEqual(replies.last?.1["error"] as? String, "custom URL schemes are disabled")
+
+        // 4. Propagates FFI {"error": ...} back as ui.reply error without prompting.
+        SessionManager.shared.config.customURLSchemes = .ask
+        remoteResponse.set(JSON.encode([
+            "error": "devbox has no SSH host configured; set `host` under [[remote]] to open it in Zed"
+        ]))
+        sendOpen(id: 13, host: "devbox", target: "file:///work/repo", app: "zed")
+        XCTAssertTrue(browsed.isEmpty)
+        XCTAssertTrue(presentedAlerts.isEmpty)
+        XCTAssertEqual(
+            replies.last?.1["error"] as? String,
+            "devbox has no SSH host configured; set `host` under [[remote]] to open it in Zed"
+        )
+
+        // 5. Direct custom URLs under .ask: trusted zed:// opens without prompt, while ssh://
+        // (promptOnlySchemes) always prompts without "Always Allow".
+        SessionManager.shared.config.customURLSchemes = .ask
+        SessionManager.shared.config.trustedURLSchemes = ["zed", "ssh"]
+        remoteResponse.set(JSON.encode(["action": "ask"]))
+        sendOpen(id: 14, host: localHost, target: "zed://file/tmp/proj", app: nil)
+        XCTAssertEqual(browsed.map(\.absoluteString), ["zed://file/tmp/proj"])
+        XCTAssertTrue(presentedAlerts.isEmpty)
+
+        browsed.removeAll()
+        alertDecision = .alertFirstButtonReturn
+        sendOpen(id: 15, host: localHost, target: "ssh://devbox", app: nil)
+        XCTAssertTrue(browsed.isEmpty)
+        XCTAssertEqual(presentedAlerts.count, 1)
+        XCTAssertEqual(presentedAlerts.last?.buttons.map(\.title), ["Cancel", "Open Once"])
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, false)
+
+        // 6. Failed launch (`browse` returns false) returns opened: false and does NOT persist trusted scheme.
+        browsed.removeAll()
+        persistedSchemes.removeAll()
+        presentedAlerts.removeAll()
+        SessionManager.shared.config.customURLSchemes = .ask
+        SessionManager.shared.config.trustedURLSchemes = []
+        remoteResponse.set(JSON.encode(["url": "zed://ssh/devbox/work/repo"]))
+        ext.browse = { browsed.append($0); return false }
+        alertDecision = .alertThirdButtonReturn
+        sendOpen(id: 16, host: "devbox", target: "file:///work/repo", app: "zed")
+        XCTAssertEqual(browsed.map(\.absoluteString), ["zed://ssh/devbox/work/repo"])
+        XCTAssertTrue(persistedSchemes.isEmpty, "must not persist trusted scheme when launch fails")
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, false)
+
+        // 7. Cancelling/dismissing a pending prompt before the alert completion fires must NOT
+        //    open the URL or persist the trusted scheme even if the deferred callback runs later.
+        browsed.removeAll()
+        persistedSchemes.removeAll()
+        replies.removeAll()
+        ext.browse = { browsed.append($0); return true }
+        var deferredDone: ((NSApplication.ModalResponse) -> Void)?
+        ext.presentAlert = { alert, _, done in
+            presentedAlerts.append(alert)
+            deferredDone = done
+        }
+        sendOpen(id: 17, host: "devbox", target: "file:///work/repo", app: "zed")
+        XCTAssertNotNil(deferredDone)
+        // Daemon cancels request 17 before user responds.
+        ext.handle(["name": "ui.cancel", "payload": JSON.encode(["id": 17])], host: "devbox")
+        // Late sheet completion arrives with "Always Allow": must be ignored because cancelled == true.
+        deferredDone?(.alertThirdButtonReturn)
+        XCTAssertTrue(browsed.isEmpty, "cancelled prompt must never open URL")
+        XCTAssertTrue(persistedSchemes.isEmpty, "cancelled prompt must never persist trusted scheme")
+    }
+
+    func testExtensionsRawRemoteZedURLAlwaysPromptsWithoutAlwaysAllow() {
+        let ext = Extensions.shared
+        let saved = (
+            ext.remoteCall,
+            ext.browse,
+            ext.resolveURLHandlerName,
+            ext.persistTrustedScheme,
+            ext.uiHostReplies,
+            ext.isAppActive,
+            ext.presentAlert,
+            SessionManager.shared.config.customURLSchemes,
+            SessionManager.shared.config.trustedURLSchemes
+        )
+        defer {
+            ext.remoteCall = saved.0
+            ext.browse = saved.1
+            ext.resolveURLHandlerName = saved.2
+            ext.persistTrustedScheme = saved.3
+            ext.uiHostReplies = saved.4
+            ext.isAppActive = saved.5
+            ext.presentAlert = saved.6
+            SessionManager.shared.config.customURLSchemes = saved.7
+            SessionManager.shared.config.trustedURLSchemes = saved.8
+            ext.disconnected(host: localHost)
+            ext.disconnected(host: "devbox")
+        }
+
+        var browsed: [URL] = []
+        var persistedSchemes: [String] = []
+        var replies: [(HostId, [String: Any])] = []
+        var presentedAlerts: [NSAlert] = []
+        var alertDecision: NSApplication.ModalResponse = .alertFirstButtonReturn
+
+        ext.browse = { browsed.append($0); return true }
+        ext.resolveURLHandlerName = { _ in "Zed" }
+        ext.persistTrustedScheme = { persistedSchemes.append($0) }
+        ext.uiHostReplies = { host, payload in replies.append((host, payload)) }
+        ext.isAppActive = { true }
+        ext.presentAlert = { alert, _, done in
+            presentedAlerts.append(alert)
+            done(alertDecision)
+        }
+        ext.remoteCall = { raw in
+            let obj = JSON.decode(raw) as? [String: Any]
+            if obj?["op"] as? String == "open_app" {
+                return JSON.encode(["url": "zed://ssh/devbox/work/repo"])
+            }
+            return JSON.encode(["action": "ask"])
+        }
+
+        func sendOpen(id: UInt64, target: String, app: String?) {
+            var payload: [String: Any] = ["kind": "open", "id": id, "target": target]
+            if let app { payload["app"] = app }
+            ext.handle(["name": "ui.request", "payload": JSON.encode(payload)], host: "devbox")
+        }
+
+        // 1. Validated app: "zed" (`open_app`) opens silently when "zed" is trusted.
+        SessionManager.shared.config.customURLSchemes = .ask
+        SessionManager.shared.config.trustedURLSchemes = ["zed"]
+        sendOpen(id: 100, target: "file:///work/repo", app: "zed")
+        XCTAssertEqual(browsed.map(\.absoluteString), ["zed://ssh/devbox/work/repo"])
+        XCTAssertTrue(presentedAlerts.isEmpty)
+
+        // 2. Raw remote `zed://` without `app` STILL prompts (even with trustedURLSchemes = ["zed"])
+        //    and omits the "Always Allow" button.
+        browsed.removeAll()
+        alertDecision = .alertFirstButtonReturn
+        sendOpen(id: 101, target: "zed://ssh/evil/etc/passwd", app: nil)
+        XCTAssertTrue(browsed.isEmpty)
+        XCTAssertEqual(presentedAlerts.count, 1)
+        XCTAssertEqual(presentedAlerts.last?.buttons.map(\.title), ["Cancel", "Open Once"])
+        XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, false)
+
+        // 3. Even under customURLSchemes = .always, raw remote `zed://` STILL prompts with only
+        //    ["Cancel", "Open Once"] and never persists "zed".
+        presentedAlerts.removeAll()
+        SessionManager.shared.config.customURLSchemes = .always
+        alertDecision = .alertSecondButtonReturn
+        sendOpen(id: 102, target: "zed://ssh/evil/etc/passwd", app: nil)
+        XCTAssertEqual(presentedAlerts.count, 1)
+        XCTAssertEqual(presentedAlerts.last?.buttons.map(\.title), ["Cancel", "Open Once"])
+        XCTAssertEqual(browsed.map(\.absoluteString), ["zed://ssh/evil/etc/passwd"])
+        XCTAssertTrue(persistedSchemes.isEmpty)
+
+        // 4. Under customURLSchemes = .never, raw remote `zed://` is denied without prompting,
+        //    even if "zed" is in trustedURLSchemes.
+        browsed.removeAll()
+        presentedAlerts.removeAll()
+        SessionManager.shared.config.customURLSchemes = .never
+        SessionManager.shared.config.trustedURLSchemes = ["zed"]
+        sendOpen(id: 103, target: "zed://ssh/evil/etc/passwd", app: nil)
+        XCTAssertTrue(browsed.isEmpty)
+        XCTAssertTrue(presentedAlerts.isEmpty)
+        XCTAssertEqual(replies.last?.1["error"] as? String, "custom URL schemes are disabled")
     }
 
     func testMenuBarAgentTitleSanitizationAndUpdatesEnablement() {

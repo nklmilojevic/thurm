@@ -536,7 +536,9 @@ pub const CLIP_SPOOL_CHUNK_MAX: u32 = 960 * 1024;
 pub const CLIP_SPOOL_MAX_BYTES: usize = 16 * 1024 * 1024;
 /// The clipboard tools `thurm` stands in for when run under their name.
 pub const CLIP_TOOLS: &[&str] = &["pbcopy", "pbpaste", "xclip", "xsel", "wl-copy", "wl-paste"];
-/// Where `thurm remote doctor` links [`CLIP_TOOLS`] to `thurm`, under the home directory.
+/// The editor CLI tool `thurm` stands in for when run under its name (`zed PATH`).
+pub const ZED_TOOL: &str = "zed";
+/// Where `thurm remote doctor` links [`CLIP_TOOLS`] and [`ZED_TOOL`] to `thurm`, under the home directory.
 pub const CLIP_SHIMS_DIR: &str = ".local/share/thurm/shims";
 
 /// The daemon accepts [`Request::SetPushRules`] to store per-device alert filters and
@@ -551,6 +553,10 @@ pub const CAP_PUSH_START: &str = "push-start";
 /// `UiCommand::BrowserNavigate`, `UiCommand::BrowserClose`, and `ext::UiRequest::Browser*`).
 /// Desktop-only: intentionally omitted from [`CAPABILITIES`].
 pub const CAP_BROWSER: &str = "browser";
+
+/// The desktop UI carries out `ext::UiRequest::Open` with an `app` target (e.g. `app: "zed"`).
+/// Desktop-only: intentionally omitted from [`CAPABILITIES`].
+pub const CAP_EXT_OPEN_APP: &str = "ext-open-app";
 
 /// Maximum UTF-8 byte length accepted for a browser preview URL.
 pub const MAX_BROWSER_URL_BYTES: usize = 8192;
@@ -4898,6 +4904,11 @@ mod tests {
         assert!(
             !CAPABILITIES.contains(&CAP_BROWSER),
             "CAP_BROWSER is desktop-only and must not appear in shared CAPABILITIES"
+        );
+        assert_eq!(CAP_EXT_OPEN_APP, "ext-open-app");
+        assert!(
+            !CAPABILITIES.contains(&CAP_EXT_OPEN_APP),
+            "CAP_EXT_OPEN_APP is desktop-only and must not appear in shared CAPABILITIES"
         );
 
         assert!(validate_browser_id("preview-1_a").is_ok());

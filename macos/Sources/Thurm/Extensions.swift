@@ -129,8 +129,12 @@ final class Extensions {
     private func callRemote(_ object: [String: Any]) -> Any? {
         remoteCall(JSON.encode(object)).flatMap(JSON.decode)
     }
-    /// Opens a link in the browser (a stand-in in tests).
-    var browse: (URL) -> Void = { NSWorkspace.shared.open($0) }
+    /// Opens a link in the browser or custom URL handler, returning whether macOS accepted it (a stand-in in tests).
+    var browse: (URL) -> Bool = { NSWorkspace.shared.open($0) }
+    /// Resolves the macOS application name handling `url` (a stand-in in tests).
+    var resolveURLHandlerName: (URL) -> String = { TerminalURLRouter.shared.resolveHandlerAppName($0) }
+    /// Persists `scheme` into `terminal.trusted_url_schemes` (a stand-in in tests).
+    var persistTrustedScheme: (String) -> Void = { TerminalURLRouter.shared.persistTrustedScheme($0) }
     /// Reveals a local file in Finder (a stand-in in tests).
     var revealFile: (URL) -> Void = { NSWorkspace.shared.activateFileViewerSelecting([$0]) }
     /// Opens a remote host's localhost link via port forwarding (a stand-in in tests).
@@ -953,7 +957,7 @@ final class Extensions {
                     duration: 4)
             }
             if browse, let url = URL(string: link) {
-                self.browse(url)
+                _ = self.browse(url)
             }
             answer(v, nil)
         }
@@ -1013,6 +1017,58 @@ final class Extensions {
         return nil
     }
 
+    private enum CustomURLDisposition {
+        case handled
+        case prompt
+    }
+
+    /// Evaluates `url` against `TerminalURLPolicy`; opens immediately on `.allow` (unless
+    /// `forcePrompt` requires interactive confirmation) or replies with an error on `.deny`,
+    /// returning `.prompt` when interactive confirmation is required.
+    private func evaluateCustomURL(
+        _ url: URL,
+        target: String,
+        app: String?,
+        host: HostId,
+        question: UIQuestion,
+        forcePrompt: Bool = false
+    ) -> CustomURLDisposition {
+        let policy = SessionManager.shared.config.customURLSchemes
+        switch TerminalURLPolicy.evaluate(
+            url,
+            policy: policy,
+            trustedSchemes: SessionManager.shared.config.trustedURLSchemes
+        ) {
+        case .allow:
+            if forcePrompt {
+                if policy == .never {
+                    sendUiReply(host, question.replyError("custom URL schemes are disabled"))
+                    return .handled
+                }
+                return .prompt
+            }
+            let opened = browse(url)
+            sendUiReply(host, question.reply(["opened": opened]))
+            return .handled
+        case .deny(let reason):
+            let message: String
+            switch reason {
+            case .policyNever:
+                message = "custom URL schemes are disabled"
+            case .invalidURL, .unsafeScalars, .blockedScheme:
+                if let app {
+                    message = "cannot open \"\(target)\" in \(app)"
+                } else {
+                    message = "cannot open \"\(target)\""
+                }
+            }
+            sendUiReply(host, question.replyError(message))
+            return .handled
+        case .prompt:
+            return .prompt
+        }
+    }
+
     /// Shows what a plugin on `host` asks for: a toast, a list to pick from, a line to type, or a yes/no.
     private func show(_ req: [String: Any], host: HostId = localHost) {
         guard let q = UIQuestion(req) else { return }
@@ -1032,15 +1088,8 @@ final class Extensions {
             view?.showToast(q.text, duration: 4)
             return
         }
-        var openPlan: (url: URL, paneKey: PaneKey, action: LinkAction, hasLeaf: (String) -> Bool)?
+        var openPlan: (url: URL, paneKey: PaneKey, action: LinkAction, allowAlwaysAllow: Bool)?
         if kind == "open" {
-            guard let url = URL(string: q.target), !TerminalURLPolicy.hasUnsafeURLScalars(url) else {
-                sendUiReply(host, q.replyError("invalid URL: \(q.target)"))
-                return
-            }
-            var linkCall: [String: Any] = ["op": "link", "url": url.absoluteString]
-            if host != localHost { linkCall["host"] = host }
-            let linkAction = LinkAction(json: callRemote(linkCall))
             let resolvedPaneId = q.pane
                 ?? (SessionManager.shared.currentController?.host == host
                     ? SessionManager.shared.currentController?.focusedPane.id
@@ -1052,89 +1101,117 @@ final class Extensions {
                 if let override = self.hasHostAction { return override(name, host) }
                 return self.hasAction(name, on: host)
             }
-            switch linkAction {
-            case .ignore:
-                sendUiReply(host, q.replyError("cannot open \"\(q.target)\""))
-                return
-            case .open:
-                guard let scheme = TerminalURLPolicy.normalizedScheme(of: url),
-                      !TerminalURLPolicy.blockedSchemes.contains(scheme) else {
-                    sendUiReply(host, q.replyError("cannot open \"\(q.target)\""))
+            if let app = q.app {
+                var appCall: [String: Any] = ["op": "open_app", "app": app, "url": q.target]
+                if host != localHost { appCall["host"] = host }
+                let resp = callRemote(appCall) as? [String: Any]
+                guard let resolvedURL = resp.flatMap({ jsonString($0["url"]) }), !resolvedURL.isEmpty else {
+                    let err = resp.flatMap({ jsonString($0["error"]) })
+                        ?? "cannot open \"\(q.target)\" in \(app)"
+                    sendUiReply(host, q.replyError(err))
                     return
                 }
-                if scheme == "http" || scheme == "https" {
-                    guard TerminalURLPolicy.isAllowedWebURL(url) else {
+                guard let url = URL(string: resolvedURL), !TerminalURLPolicy.hasUnsafeURLScalars(url) else {
+                    sendUiReply(host, q.replyError("invalid URL: \(resolvedURL)"))
+                    return
+                }
+                switch evaluateCustomURL(url, target: q.target, app: app, host: host, question: q) {
+                case .handled:
+                    return
+                case .prompt:
+                    openPlan = (url, paneKey, .ask, allowAlwaysAllow: true)
+                }
+            } else {
+                guard let url = URL(string: q.target), !TerminalURLPolicy.hasUnsafeURLScalars(url) else {
+                    sendUiReply(host, q.replyError("invalid URL: \(q.target)"))
+                    return
+                }
+                var linkCall: [String: Any] = ["op": "link", "url": url.absoluteString]
+                if host != localHost { linkCall["host"] = host }
+                let linkAction = LinkAction(json: callRemote(linkCall))
+                switch linkAction {
+                case .ignore:
+                    sendUiReply(host, q.replyError("cannot open \"\(q.target)\""))
+                    return
+                case .open:
+                    guard let scheme = TerminalURLPolicy.normalizedScheme(of: url),
+                          !TerminalURLPolicy.blockedSchemes.contains(scheme) else {
                         sendUiReply(host, q.replyError("cannot open \"\(q.target)\""))
                         return
                     }
-                    if q.leaf, let action = LeafViewer.webLinkAction(url: url, hasAction: hasLeaf) {
+                    if scheme == "http" || scheme == "https" {
+                        guard TerminalURLPolicy.isAllowedWebURL(url) else {
+                            sendUiReply(host, q.replyError("cannot open \"\(q.target)\""))
+                            return
+                        }
+                        let opened: Bool
+                        if q.leaf, let action = LeafViewer.webLinkAction(url: url, hasAction: hasLeaf) {
+                            runLeafLinkAction(action, paneKey)
+                            opened = true
+                        } else {
+                            opened = browse(url)
+                        }
+                        sendUiReply(host, q.reply(["opened": opened]))
+                        return
+                    }
+                    guard scheme == "mailto" && host == localHost else {
+                        sendUiReply(host, q.replyError("cannot open \"\(q.target)\""))
+                        return
+                    }
+                    switch evaluateCustomURL(url, target: q.target, app: nil, host: host, question: q) {
+                    case .handled:
+                        return
+                    case .prompt:
+                        openPlan = (url, paneKey, .ask, allowAlwaysAllow: true)
+                    }
+                case .forward:
+                    if q.leaf, let action = LeafViewer.browserAction(url: url, hasAction: hasLeaf) {
                         runLeafLinkAction(action, paneKey)
                     } else {
-                        browse(url)
+                        openForwardedURL(host, url.absoluteString, SessionManager.shared.view(for: paneKey))
                     }
                     sendUiReply(host, q.reply(["opened": true]))
                     return
-                }
-                guard scheme == "mailto" && host == localHost else {
-                    sendUiReply(host, q.replyError("cannot open \"\(q.target)\""))
-                    return
-                }
-                switch TerminalURLPolicy.evaluate(
-                    url,
-                    policy: SessionManager.shared.config.customURLSchemes,
-                    trustedSchemes: SessionManager.shared.config.trustedURLSchemes
-                ) {
-                case .allow:
-                    browse(url)
-                    sendUiReply(host, q.reply(["opened": true]))
-                case .deny:
-                    sendUiReply(host, q.replyError("custom URL schemes are disabled"))
-                case .prompt:
-                    openPlan = (url, paneKey, .ask, hasLeaf)
-                }
-                if openPlan == nil { return }
-            case .forward:
-                if q.leaf, let action = LeafViewer.browserAction(url: url, hasAction: hasLeaf) {
-                    runLeafLinkAction(action, paneKey)
-                } else {
-                    openForwardedURL(host, url.absoluteString, SessionManager.shared.view(for: paneKey))
-                }
-                sendUiReply(host, q.reply(["opened": true]))
-                return
-            case .reveal(let path):
-                let filePath = path ?? url.path
-                let fileURL = URL(fileURLWithPath: filePath)
-                let isRegularFile = (try? fileURL.resolvingSymlinksInPath()
-                    .resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
-                if q.leaf, isRegularFile,
-                   let action = LeafViewer.fileAction(path: filePath, hasAction: hasLeaf) {
-                    runLeafLinkAction(action, paneKey)
-                } else {
-                    revealFile(fileURL)
-                }
-                sendUiReply(host, q.reply(["opened": true]))
-                return
-            case .copyPath(let path) where q.leaf && !url.hasDirectoryPath:
-                let filePath = path ?? url.path
-                if let action = LeafViewer.fileAction(path: filePath, hasAction: hasLeaf) {
-                    runLeafLinkAction(action, paneKey)
+                case .reveal(let path):
+                    let filePath = path ?? url.path
+                    let fileURL = URL(fileURLWithPath: filePath)
+                    let isRegularFile = (try? fileURL.resolvingSymlinksInPath()
+                        .resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+                    if q.leaf, isRegularFile,
+                       let action = LeafViewer.fileAction(path: filePath, hasAction: hasLeaf) {
+                        runLeafLinkAction(action, paneKey)
+                    } else {
+                        revealFile(fileURL)
+                    }
                     sendUiReply(host, q.reply(["opened": true]))
                     return
+                case .copyPath(let path) where q.leaf && !url.hasDirectoryPath:
+                    let filePath = path ?? url.path
+                    if let action = LeafViewer.fileAction(path: filePath, hasAction: hasLeaf) {
+                        runLeafLinkAction(action, paneKey)
+                        sendUiReply(host, q.reply(["opened": true]))
+                        return
+                    }
+                    openPlan = (url, paneKey, linkAction, allowAlwaysAllow: true)
+                case .ask:
+                    let isRawRemoteZed = host != localHost
+                        && TerminalURLPolicy.normalizedScheme(of: url) == "zed"
+                    switch evaluateCustomURL(
+                        url,
+                        target: q.target,
+                        app: nil,
+                        host: host,
+                        question: q,
+                        forcePrompt: isRawRemoteZed
+                    ) {
+                    case .handled:
+                        return
+                    case .prompt:
+                        openPlan = (url, paneKey, .ask, allowAlwaysAllow: !isRawRemoteZed)
+                    }
+                case .copyPath:
+                    openPlan = (url, paneKey, linkAction, allowAlwaysAllow: true)
                 }
-                openPlan = (url, paneKey, linkAction, hasLeaf)
-            case .ask:
-                guard let scheme = TerminalURLPolicy.normalizedScheme(of: url),
-                      !TerminalURLPolicy.blockedSchemes.contains(scheme) else {
-                    sendUiReply(host, q.replyError("cannot open \"\(q.target)\""))
-                    return
-                }
-                if SessionManager.shared.config.customURLSchemes == .never {
-                    sendUiReply(host, q.replyError("custom URL schemes are disabled"))
-                    return
-                }
-                openPlan = (url, paneKey, linkAction, hasLeaf)
-            case .copyPath:
-                openPlan = (url, paneKey, linkAction, hasLeaf)
             }
         }
         // The app in the background: the question waits until the user comes, rather than
@@ -1244,16 +1321,6 @@ final class Extensions {
                 reply(["opened": false])
                 return
             }
-            let alert = NSAlert()
-            shown = (host, id, false, { reply(["opened": false]) }, { [weak self, weak alert] in
-                cancelled = true
-                guard let self, let alert else { return }
-                if let parent = alert.window.sheetParent {
-                    parent.endSheet(alert.window, returnCode: .cancel)
-                } else if self.modalWindow() === alert.window {
-                    self.abortModal()
-                }
-            })
             switch plan.action {
             case .ask:
                 guard let scheme = TerminalURLPolicy.normalizedScheme(of: plan.url),
@@ -1265,34 +1332,51 @@ final class Extensions {
                     reply(["opened": false])
                     return
                 }
-                let schemePrefix = TerminalURLPolicy.formattedSchemePrefix(scheme, url: plan.url)
-                let handlerName = TerminalURLRouter.shared.resolveHandlerAppName(plan.url)
-                let displayURL = TerminalURLPolicy.sanitizedDisplayString(plan.url.absoluteString)
-                let displayApp = TerminalURLPolicy.sanitizedDisplayString(handlerName, maxScalars: 120)
-                if host != localHost {
-                    let safeHost = TerminalURLPolicy.sanitizedDisplayString(host, maxScalars: 64)
-                    alert.messageText = "Open this link from \(safeHost)?"
-                } else {
-                    alert.messageText = "Open this link?"
-                }
-                alert.informativeText = "\(displayURL)\n\nScheme: \(schemePrefix)\nApplication: \(displayApp)"
-                let cancelButton = alert.addButton(withTitle: "Cancel")
-                cancelButton.keyEquivalent = "\u{1B}"
-                let openButton = alert.addButton(withTitle: "Open")
-                openButton.keyEquivalent = ""
+                let handlerName = resolveURLHandlerName(plan.url)
+                let (alert, includesAlwaysAllow) = TerminalURLRouter.makePromptAlert(
+                    url: plan.url,
+                    scheme: scheme,
+                    handlerAppName: handlerName,
+                    sourceHost: host == localHost ? nil : host,
+                    allowAlwaysAllow: plan.allowAlwaysAllow
+                )
+                shown = (host, id, false, { reply(["opened": false]) }, { [weak self, weak alert] in
+                    cancelled = true
+                    guard let self, let alert else { return }
+                    if let parent = alert.window.sheetParent {
+                        parent.endSheet(alert.window, returnCode: .cancel)
+                    } else if self.modalWindow() === alert.window {
+                        self.abortModal()
+                    }
+                })
                 present(alert, over: window) { response in
-                    guard response == .alertSecondButtonReturn else {
+                    guard !cancelled else { return }
+                    let isAlwaysAllow = response == .alertThirdButtonReturn && includesAlwaysAllow
+                    guard response == .alertSecondButtonReturn || isAlwaysAllow else {
                         reply(["opened": false])
                         return
                     }
-                    if q.leaf, let action = LeafViewer.webLinkAction(url: plan.url, hasAction: plan.hasLeaf) {
-                        self.runLeafLinkAction(action, plan.paneKey)
-                    } else {
-                        self.browse(plan.url)
+                    let opened = self.browse(plan.url)
+                    if opened,
+                       isAlwaysAllow,
+                       plan.allowAlwaysAllow,
+                       !TerminalURLPolicy.promptOnlySchemes.contains(scheme),
+                       handlerName != TerminalURLRouter.unknownHandlerName {
+                        self.persistTrustedScheme(scheme)
                     }
-                    reply(["opened": true])
+                    reply(["opened": opened])
                 }
             case .copyPath(let path):
+                let alert = NSAlert()
+                shown = (host, id, false, { reply(["opened": false]) }, { [weak self, weak alert] in
+                    cancelled = true
+                    guard let self, let alert else { return }
+                    if let parent = alert.window.sheetParent {
+                        parent.endSheet(alert.window, returnCode: .cancel)
+                    } else if self.modalWindow() === alert.window {
+                        self.abortModal()
+                    }
+                })
                 let filePath = path ?? plan.url.path
                 let view = SessionManager.shared.view(for: plan.paneKey)
                 let transfers = canTransferHost(host) && view != nil
@@ -1307,6 +1391,7 @@ final class Extensions {
                 }
                 alert.addButton(withTitle: "Cancel")
                 present(alert, over: window) { response in
+                    guard !cancelled else { return }
                     switch response {
                     case .alertFirstButtonReturn:
                         self.copyRemotePath(filePath)
@@ -1376,6 +1461,7 @@ struct UIQuestion {
     let text: String
     let target: String
     let leaf: Bool
+    let app: String?
     let placeholder: String
     let value: String
     let body: String
@@ -1393,6 +1479,7 @@ struct UIQuestion {
         text = jsonString(req["text"]) ?? ""
         target = jsonString(req["target"]) ?? ""
         leaf = jsonBool(req["leaf"]) == true
+        app = jsonString(req["app"]).flatMap { $0.isEmpty ? nil : $0 }
         placeholder = jsonString(req["placeholder"]) ?? ""
         value = jsonString(req["value"]) ?? ""
         body = jsonString(req["body"]) ?? ""

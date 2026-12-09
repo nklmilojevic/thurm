@@ -896,6 +896,8 @@ void thurm_remote_reset(const char *name);
  *   {"op":"clipboard_write","host":"devbox"|null}         "allow" | "deny"
  *   {"op":"link","host":"devbox"|null,"url":"..."}        {"action":"open"|"ask"|"ignore"} or
  *                                                         {"action":"copy_path","path":"..."}
+ *   {"op":"open_app","host":"devbox"|null,"app":"zed","url":"file:///..."}
+ *                                                         {"url":"zed://ssh/..."} or {"error":"..."}
  *   {"op":"handoff_prepare","host":"devbox","path":"<repo>","branch":null}   handoff
  *   {"op":"handoff_set_pane","id":"...","pane":7}          handoff
  *   {"op":"handoff_fetch","id":"..."}                     handoff (fetched, fetch_error)

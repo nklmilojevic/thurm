@@ -1263,6 +1263,8 @@ pub struct Client {
     pub todo: AtomicBool,
     /// Desktop UI capable of browser preview surfaces ([`thurm_proto::CAP_BROWSER`]).
     pub browser: AtomicBool,
+    /// Desktop UI capable of `ui.open` with an `app` target ([`thurm_proto::CAP_EXT_OPEN_APP`]).
+    pub ext_open_app: AtomicBool,
     /// Subscribed to synchronized host-book updates ([`thurm_proto::CAP_HOST_BOOK_SYNC`]).
     pub host_book_sync: AtomicBool,
     /// Tailnet caller is the tailnet's own owner (only set true by authenticated
@@ -1391,6 +1393,7 @@ impl Client {
             port_events: AtomicBool::new(false),
             todo: AtomicBool::new(false),
             browser: AtomicBool::new(false),
+            ext_open_app: AtomicBool::new(false),
             host_book_sync: AtomicBool::new(false),
             tailnet_owner: AtomicBool::new(false),
             nvim_layout: AtomicBool::new(false),

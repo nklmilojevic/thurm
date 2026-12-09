@@ -819,7 +819,7 @@ enum Cmd {
     },
     /// Open a URL or file in the Thurm app showing this pane (also on a remote host, with
     /// automatic `localhost` port forwarding). Run as `thurm-open`, thurm acts as a single-word
-    /// opener suitable for `$BROWSER=thurm-open`.
+    /// opener suitable for `$BROWSER=thurm-open`. Run as `zed`, thurm opens paths in local Zed.
     Open {
         /// Pane to associate with the open (default: current `$THURM_PANE_ID`, except with `--remote`).
         #[arg(short, long)]
@@ -827,6 +827,9 @@ enum Cmd {
         /// Prefer Leaf when available on the pane's host.
         #[arg(long)]
         leaf: bool,
+        /// Open host file/directory paths in a local application on the attached Thurm app (e.g. `zed`).
+        #[arg(long)]
+        app: Option<String>,
         /// URLs or file paths to open.
         #[arg(required = true)]
         targets: Vec<String>,
@@ -1990,8 +1993,9 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
         Cmd::Open {
             pane,
             leaf,
+            app,
             targets,
-        } => return open::run(c, pane, leaf, &targets, json, remote.is_some()),
+        } => return open::run(c, pane, leaf, app.as_deref(), &targets, json, remote.is_some()),
         Cmd::Todo(args) => return todo::run(c, args, json),
         Cmd::Browser(args) => return browser::run(c, args, json),
         Cmd::Diff(args) => return diff::run_diff(c, args, json),
