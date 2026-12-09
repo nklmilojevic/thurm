@@ -287,7 +287,7 @@ final class ExtensionsTests: XCTestCase {
         }
         // Every open asks for the browser: only one that is answered opens it.
         var browsed: [String] = []
-        ext.browse = { browsed.append($0.absoluteString) }
+        ext.browse = { browsed.append($0.absoluteString); return true }
         let state = Locked<(calls: [String], cancelOnCall: UInt64?, openResultJSON: String)>(([], nil, "{}"))
         ext.remoteCall = { json in
             let op = (JSON.decode(json) as? [String: Any]) ?? [:]
@@ -461,7 +461,7 @@ final class ExtensionsTests: XCTestCase {
         }
         var browsed: [String] = []
         var replies: [[String: Any]] = []
-        ext.browse = { browsed.append($0.absoluteString) }
+        ext.browse = { browsed.append($0.absoluteString); return true }
         ext.forwardReplies = { replies.append($0) }
         func open(_ id: UInt64, while state: Any) {
             let stateJSON = JSON.encode(state)
@@ -905,7 +905,10 @@ final class ExtensionsTests: XCTestCase {
             ext.copyRemotePath,
             ext.uiHostReplies,
             ext.isAppActive,
-            ext.presentAlert
+            ext.presentAlert,
+            ext.resolveURLHandlerName,
+            SessionManager.shared.config.customURLSchemes,
+            SessionManager.shared.config.trustedURLSchemes
         )
         defer {
             ext.remoteCall = saved.0
@@ -919,6 +922,9 @@ final class ExtensionsTests: XCTestCase {
             ext.uiHostReplies = saved.8
             ext.isAppActive = saved.9
             ext.presentAlert = saved.10
+            ext.resolveURLHandlerName = saved.11
+            SessionManager.shared.config.customURLSchemes = saved.12
+            SessionManager.shared.config.trustedURLSchemes = saved.13
             ext.disconnected(host: "devbox")
             ext.disconnected(host: localHost)
         }
@@ -932,7 +938,7 @@ final class ExtensionsTests: XCTestCase {
         var alertDecision: NSApplication.ModalResponse = .alertFirstButtonReturn
         var lastAlertTitle: String?
 
-        ext.browse = { browsed.append($0) }
+        ext.browse = { browsed.append($0); return true }
         ext.revealFile = { revealed.append($0) }
         ext.openForwardedURL = { host, url, _ in forwarded.append((host, url)) }
         ext.runLeafLinkAction = { action, pane in leafActions.append((action, pane)) }
@@ -947,6 +953,9 @@ final class ExtensionsTests: XCTestCase {
             lastAlertTitle = alert.messageText
             done(alertDecision)
         }
+        ext.resolveURLHandlerName = { _ in "Visual Studio Code" }
+        SessionManager.shared.config.customURLSchemes = .ask
+        SessionManager.shared.config.trustedURLSchemes = []
 
         let nextPolicy = Locked<String>(JSON.encode(["action": "open"]))
         ext.remoteCall = { _ in nextPolicy.withLock { $0 } }
@@ -1001,7 +1010,7 @@ final class ExtensionsTests: XCTestCase {
         setPolicy(["action": "ask"])
         alertDecision = .alertSecondButtonReturn
         sendOpen(id: 5, host: "devbox", target: "vscode://file/tmp/a.rs", pane: 447)
-        XCTAssertEqual(lastAlertTitle, "Open this link from devbox?")
+        XCTAssertEqual(lastAlertTitle, "Open \"vscode://\" link from devbox?")
         XCTAssertEqual(browsed.map(\.absoluteString), ["vscode://file/tmp/a.rs"])
         XCTAssertEqual((replies.last?.1["result"] as? [String: Any])?["opened"] as? Bool, true)
 
