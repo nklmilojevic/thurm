@@ -930,6 +930,14 @@ enum Call {
         host: Option<String>,
         url: String,
     },
+    /// Build a local app URL (e.g. `zed://ssh/<host>/<path>` or `zed://file/<path>`) for a
+    /// `ui.open` request carrying `app`.
+    OpenApp {
+        #[serde(default)]
+        host: Option<String>,
+        app: String,
+        url: String,
+    },
     HandoffPrepare {
         host: String,
         path: String,
@@ -1516,6 +1524,12 @@ fn call(c: Call) -> Result<Value, String> {
         Call::Link { host, url } => {
             static LINKS: policy::Links = policy::Links::new();
             json!(LINKS.link(Config::load().ok(), host.as_deref(), &url))
+        }
+        Call::OpenApp { host, app, url } => {
+            let app = policy::OpenApp::parse(&app)?;
+            let cfg = Config::load().map_err(|e| e.to_string())?;
+            let resolved = policy::app_url(&cfg, host.as_deref(), app, &url)?;
+            json!({ "url": resolved })
         }
         Call::HandoffPrepare { host, path, branch } => {
             let ep = host_for(&host)?;
@@ -3090,6 +3104,8 @@ mod tests {
             r#"{"op":"upgrade_daemon","name":"devbox","allow_restart":false}"#,
             r#"{"op":"clipboard_read","host":"devbox"}"#,
             r#"{"op":"link","host":null,"url":"https://x"}"#,
+            r#"{"op":"open_app","host":"devbox","app":"zed","url":"file:///work/repo"}"#,
+            r#"{"op":"open_app","host":null,"app":"zed","url":"file:///tmp/proj"}"#,
             r#"{"op":"handoff_prepare","host":"devbox","path":"/r","branch":null}"#,
             r#"{"op":"handoff_cleanup","id":"a/b/c","force":true}"#,
             r#"{"op":"handoff_list"}"#,
@@ -3134,6 +3150,31 @@ mod tests {
         })
         .unwrap();
         assert_eq!(v, json!({"action": "copy_path", "path": "/etc/hosts"}));
+        let v = call(Call::OpenApp {
+            host: None,
+            app: "zed".into(),
+            url: "file:///tmp/proj/main.rs%3A42".into(),
+        })
+        .unwrap();
+        assert_eq!(v, json!({"url": "zed://file/tmp/proj/main.rs:42"}));
+        assert!(
+            call(Call::OpenApp {
+                host: None,
+                app: "bogus".into(),
+                url: "file:///tmp/proj".into(),
+            })
+            .unwrap_err()
+            .contains("unsupported open app")
+        );
+        assert!(
+            call(Call::OpenApp {
+                host: Some("nonexistent-thurm-host-xyz".into()),
+                app: "zed".into(),
+                url: "file:///work/repo".into(),
+            })
+            .unwrap_err()
+            .contains("unknown remote host")
+        );
         let v = call(Call::ClipboardRead { host: None }).unwrap();
         assert_eq!(v, json!("allow"));
         // A bad key is refused before looking for the host.

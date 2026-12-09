@@ -144,7 +144,7 @@ const PROBE: &str = concat!(
     "command -v thurm >/dev/null 2>&1 && echo \"skill=$(HOME=\"$TH\" thurm skill status --json 2>/dev/null | head -n 1)\"; ",
     // No thurm found: C names none, so an empty link text (a file, not a link) matches no
     // pattern and counts as another program's.
-    "C=\"$(command -v thurm 2>/dev/null)\"; B=; [ -n \"$C\" ] && B=\"$(readlink -f \"$C\")\"; C=\"${C:-/ no thurm}\"; S=\"$TH/.local/share/thurm/shims\"; n=0; o=; ",
+    "C=\"$(command -v thurm 2>/dev/null)\"; B=; [ -n \"$C\" ] && B=\"$(readlink -f \"$C\")\"; C=\"${C:-/ no thurm}\"; S=\"$TH/.local/share/thurm/shims\"; n=0; o=; z=0; zo=0; ",
     "if [ -L \"$S\" ] || { [ -e \"$S\" ] && [ ! -d \"$S\" ]; }; then :; else ",
     "for t in ",
     clip_tools!(),
@@ -152,8 +152,13 @@ const PROBE: &str = concat!(
     "if [ -L \"$L\" ] && [ -n \"$B\" ] && [ \"$(readlink -f \"$L\" 2>/dev/null)\" = \"$B\" ]; then n=$((n+1)); ",
     "elif [ -e \"$L\" ] || [ -L \"$L\" ]; then case \"$(readlink \"$L\" 2>/dev/null)\" in ",
     thurm_link_patterns!(),
-    ") ;; *) o=\"$o $t\";; esac; fi; done; fi; ",
-    "echo \"shims=$n\"; echo \"shims_other=${o# }\"; ",
+    ") ;; *) o=\"$o $t\";; esac; fi; done; ",
+    "L=\"$S/zed\"; ",
+    "if [ -L \"$L\" ] && [ -n \"$B\" ] && [ \"$(readlink -f \"$L\" 2>/dev/null)\" = \"$B\" ]; then z=1; ",
+    "elif [ -e \"$L\" ] || [ -L \"$L\" ]; then case \"$(readlink \"$L\" 2>/dev/null)\" in ",
+    thurm_link_patterns!(),
+    ") ;; *) zo=1;; esac; fi; fi; ",
+    "echo \"shims=$n\"; echo \"shims_other=${o# }\"; echo \"zed_shim=$z\"; [ \"$zo\" = 1 ] && echo \"zed_shim_other=1\"; ",
     "true"
 );
 
@@ -174,6 +179,10 @@ struct Probe {
     shims: usize,
     /// The ones there that are something else: a file, or a link to another program.
     shims_other: Vec<String>,
+    /// Whether `~/.local/share/thurm/shims/zed` leads to this `thurm`.
+    zed_shim: bool,
+    /// Whether `~/.local/share/thurm/shims/zed` is another program or regular file.
+    zed_shim_other: bool,
 }
 
 fn parse(out: &str) -> Probe {
@@ -191,6 +200,8 @@ fn parse(out: &str) -> Probe {
             "claude_login" => p.claude_login = true,
             "shims" => p.shims = v.parse().unwrap_or(0),
             "shims_other" => p.shims_other = v.split_whitespace().map(str::to_owned).collect(),
+            "zed_shim" => p.zed_shim = v == "1",
+            "zed_shim_other" => p.zed_shim_other = v == "1",
             "hooks" => {
                 p.hooks = serde_json::from_str::<Vec<Value>>(v).unwrap_or_default();
             }
@@ -707,6 +718,50 @@ fn checks(name: &str, plan: &Plan, probe: &Probe) -> Vec<Check> {
         });
     }
     out.push(c);
+
+    // Zed CLI shim in panes there (opt-in): `zed PATH` opens remote folders and files in this Mac's Zed.
+    let mut c = check(
+        "zed",
+        "Zed CLI shim",
+        State::Ok,
+        "zed opens folders and files in this Mac's Zed",
+    );
+    if !thurm_there {
+        c.state = State::Skip;
+        c.detail = "needs Thurm".into();
+    } else if !matches!(host.os.as_str(), "Linux" | "Darwin") {
+        c.state = State::Skip;
+        c.detail = "not supported on this host".into();
+    } else if !plan.installed {
+        c.state = State::Skip;
+        c.detail = "needs this build of Thurm".into();
+    } else if let Some(build) = plan
+        .daemon
+        .as_ref()
+        .filter(|d| d.running)
+        .map(|d| d.build.as_deref().unwrap_or("another build"))
+        .filter(|b| !install::same_build(thurm_proto::BUILD, b))
+    {
+        c.state = State::Skip;
+        c.detail = format!("the daemon there runs {build}: upgrade it first (Daemon above)");
+    } else if probe.zed_shim_other {
+        c.state = State::Warn;
+        c.detail = format!(
+            "{} in ~/{} is another program; remove it to install the Zed shim",
+            thurm_proto::ZED_TOOL,
+            thurm_proto::CLIP_SHIMS_DIR
+        );
+    } else if !probe.zed_shim {
+        c.state = State::Warn;
+        c.detail = "not installed: `zed PATH` in panes there does not open in this Mac's Zed".into();
+        c.fix = Some(Fix {
+            label: "Install".into(),
+            confirm: Some(format!(
+                "`zed PATH` in new panes on {name} will open remote folders and files in this Mac's Zed over SSH."
+            )),
+        });
+    }
+    out.push(c);
     out
 }
 
@@ -761,7 +816,7 @@ const SHIMS: &str = concat!(
     clip_tools!(),
     "; do ",
     // A link that leads to this thurm, as the probe counts it (a relative one too), is ours.
-    "if [ -L \"$S/$t\" ] && [ \"$(readlink -f \"$S/$t\" 2>/dev/null)\" = \"$R\" ]; then :; ",
+    "if [ -L \"$S/$t\" ] && [ -n \"$R\" ] && [ \"$(readlink -f \"$S/$t\" 2>/dev/null)\" = \"$R\" ]; then :; ",
     "elif [ -e \"$S/$t\" ] || [ -L \"$S/$t\" ]; then case \"$(readlink \"$S/$t\" 2>/dev/null)\" in ",
     thurm_link_patterns!(),
     ") ;; *) echo \"$S/$t is another program; remove it to install the clipboard tools\" >&2; exit 3;; esac; fi; done; ",
@@ -769,6 +824,22 @@ const SHIMS: &str = concat!(
     "for t in ",
     clip_tools!(),
     "; do ln -sfn \"$B\" \"$S/$t\" || exit 1; done"
+);
+
+/// Links `zed` to `thurm` in the shims directory. Replaces only links to a Thurm install
+/// (`thurm_link_patterns`); anything else there is refused before any link changes.
+const ZED_SHIM: &str = concat!(
+    "TH=\"${THURM_HOME:-$HOME}\"; ",
+    "PATH=\"$TH/.local/share/thurm/bin:$TH/.local/bin:${THURM_BASE_PATH:-$HOME/.nix-profile/bin:/etc/profiles/per-user/$USER/bin:/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:$PATH}\"; export PATH; ",
+    "B=\"$(command -v thurm)\" || { echo \"Thurm is not installed\" >&2; exit 3; }; C=\"$B\"; ",
+    "R=\"$(readlink -f \"$B\")\"; S=\"$TH/.local/share/thurm/shims\"; L=\"$S/zed\"; ",
+    "if [ -L \"$S\" ] || { [ -e \"$S\" ] && [ ! -d \"$S\" ]; }; then echo \"$S is not a directory; remove it to install the Zed shim\" >&2; exit 3; fi; ",
+    "if [ -L \"$L\" ] && [ -n \"$R\" ] && [ \"$(readlink -f \"$L\" 2>/dev/null)\" = \"$R\" ]; then :; ",
+    "elif [ -e \"$L\" ] || [ -L \"$L\" ]; then case \"$(readlink \"$L\" 2>/dev/null)\" in ",
+    thurm_link_patterns!(),
+    ") ;; *) echo \"$L is another program; remove it to install the Zed shim\" >&2; exit 3;; esac; fi; ",
+    "mkdir -p \"$S\" || exit 1; ",
+    "ln -sfn \"$B\" \"$L\" || exit 1"
 );
 
 /// Without a password prompt: logind lets you linger yourself on most distributions, else
@@ -857,6 +928,13 @@ pub fn fix(
         "clipboard" => ssh
             .run(SHIMS, &[], None, Duration::from_secs(30))
             .map(|_| "linked; new panes there have them".into())
+            .map_err(|e| match e {
+                SshError::Remote { stderr, .. } => FixError::Failed(stderr.trim().to_owned()),
+                e => FixError::Ssh(e),
+            }),
+        "zed" => ssh
+            .run(ZED_SHIM, &[], None, Duration::from_secs(30))
+            .map(|_| "linked; new panes there have zed".into())
             .map_err(|e| match e {
                 SshError::Remote { stderr, .. } => FixError::Failed(stderr.trim().to_owned()),
                 e => FixError::Ssh(e),
@@ -1005,7 +1083,7 @@ mod tests {
     fn a_ready_host() {
         let out = concat!(
             "user=me\nlocalbin=1\nlink=1\nagent_claude=/usr/bin/claude\nclaude_login=1\n",
-            "hooks=[{\"agent\":\"claude\",\"installed\":6,\"total\":6}]\nshims=6\n"
+            "hooks=[{\"agent\":\"claude\",\"installed\":6,\"total\":6}]\nshims=6\nzed_shim=1\n"
         );
         let mut pl = plan(true);
         pl.host.linger = Some("yes".into());
@@ -1367,12 +1445,13 @@ mod tests {
 
     #[test]
     fn scripts_are_safe_to_quote() {
-        for s in [PROBE, LINK, LINGER, HOOKS, AGENT_INSTALL, SHIMS] {
+        for s in [PROBE, LINK, LINGER, HOOKS, AGENT_INSTALL, SHIMS, ZED_SHIM] {
             crate::ssh::quote(s).unwrap_or_else(|e| panic!("{e}"));
         }
         assert!(PROBE.contains(PRELUDE) && PROBE.contains(REMOTE_PATH));
         assert!(HOOKS.contains(REMOTE_PATH));
         assert!(SHIMS.contains(REMOTE_PATH));
+        assert!(ZED_SHIM.contains(REMOTE_PATH));
         assert_eq!(
             clip_tools!(),
             thurm_proto::CLIP_TOOLS.join(" "),
@@ -1383,6 +1462,145 @@ mod tests {
         }
         assert!(PROBE.contains(thurm_proto::CLIP_SHIMS_DIR));
         assert!(SHIMS.contains(thurm_proto::CLIP_SHIMS_DIR));
+        assert!(ZED_SHIM.contains(thurm_proto::CLIP_SHIMS_DIR));
+    }
+
+    #[test]
+    fn zed_shim_check_and_install_script_respect_guards_and_symlinks() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        // Check states: missing -> Warn with Install confirm, installed -> Ok, other -> Warn no fix,
+        // old daemon / unsupported OS / missing Thurm -> Skip.
+        let c = checks("devbox", &plan(true), &parse("user=me\nzed_shim=0\n"));
+        let zed = c.iter().find(|c| c.id == "zed").unwrap();
+        assert_eq!(zed.title, "Zed CLI shim");
+        assert_eq!(zed.state, State::Warn);
+        assert!(
+            zed.fix
+                .as_ref()
+                .and_then(|f| f.confirm.as_deref())
+                .is_some_and(|msg| msg.contains("devbox"))
+        );
+
+        let c = checks("devbox", &plan(true), &parse("zed_shim=1\n"));
+        let zed = c.iter().find(|c| c.id == "zed").unwrap();
+        assert_eq!(zed.state, State::Ok);
+        assert!(zed.fix.is_none());
+
+        let c = checks("devbox", &plan(true), &parse("zed_shim=0\nzed_shim_other=1\n"));
+        let zed = c.iter().find(|c| c.id == "zed").unwrap();
+        assert_eq!(zed.state, State::Warn);
+        assert!(zed.fix.is_none());
+        assert!(zed.detail.contains("another program"), "{}", zed.detail);
+
+        assert_eq!(
+            state(&checks("devbox", &plan(false), &parse("")), "zed"),
+            State::Skip
+        );
+        let mut old = plan(true);
+        old.daemon.as_mut().unwrap().build = Some("0.0.1+1.abcdef0".into());
+        assert_eq!(
+            state(&checks("devbox", &old, &parse("zed_shim=0\n")), "zed"),
+            State::Skip
+        );
+        let mut bsd = plan(true);
+        bsd.host.os = "FreeBSD".into();
+        assert_eq!(state(&checks("bsd", &bsd, &parse("")), "zed"), State::Skip);
+
+        // Real script tests: symlinked shims dir, foreign zed binary, older thurm link, install.
+        let th = std::env::temp_dir().join(format!("thurm-zed-shim-doctor-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&th);
+        let bin = th.join(crate::ssh::REMOTE_BIN_DIR);
+        std::fs::create_dir_all(&bin).unwrap();
+        let thurm = bin.join("thurm");
+        std::fs::write(&thurm, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&thurm, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let shims = th.join(thurm_proto::CLIP_SHIMS_DIR);
+        std::fs::create_dir_all(shims.parent().unwrap()).unwrap();
+        let probe = || parse(&String::from_utf8_lossy(&run_script(PROBE, &th).stdout));
+
+        // 1. Symlinked shims directory is rejected.
+        let target_dir = th.join("real-shims");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        symlink(&thurm, target_dir.join("zed")).unwrap();
+        symlink(&target_dir, &shims).unwrap();
+        let p = probe();
+        assert!(!p.zed_shim);
+        assert!(!p.zed_shim_other);
+        let out = run_script(ZED_SHIM, &th);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("not a directory"));
+        std::fs::remove_file(&shims).unwrap();
+
+        // 2. Non-Thurm `zed` file is detected and refused.
+        std::fs::create_dir_all(&shims).unwrap();
+        std::fs::write(shims.join("zed"), "foreign").unwrap();
+        let p = probe();
+        assert!(!p.zed_shim);
+        assert!(p.zed_shim_other);
+        let out = run_script(ZED_SHIM, &th);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("another program"));
+        assert_eq!(std::fs::read_to_string(shims.join("zed")).unwrap(), "foreign");
+
+        // 3. Link to another program named `thurm` is also refused.
+        std::fs::remove_file(shims.join("zed")).unwrap();
+        symlink("/opt/other/bin/thurm", shims.join("zed")).unwrap();
+        assert!(probe().zed_shim_other);
+        assert!(!run_script(ZED_SHIM, &th).status.success());
+
+        // 3b. Even if `readlink -f` returns empty, `[ -n "$R" ]` prevents matching empty == empty
+        // and overwriting a foreign symlink.
+        assert!(ZED_SHIM.contains("[ -n \"$R\" ] &&"));
+        assert!(SHIMS.contains("[ -n \"$R\" ] &&"));
+        let fake_bin = th.join("fake-bin");
+        std::fs::create_dir_all(&fake_bin).unwrap();
+        let fake_readlink = fake_bin.join("readlink");
+        std::fs::write(
+            &fake_readlink,
+            "#!/bin/sh\nif [ \"$1\" = \"-f\" ]; then exit 1; fi\nexec /usr/bin/readlink \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_readlink, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(ZED_SHIM)
+            .env("THURM_HOME", &th)
+            .env(
+                "THURM_BASE_PATH",
+                format!("{}:/usr/bin:/bin", fake_bin.display()),
+            )
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "ZED_SHIM must refuse foreign symlink when readlink -f fails"
+        );
+        assert_eq!(
+            std::fs::read_link(shims.join("zed")).unwrap(),
+            Path::new("/opt/other/bin/thurm")
+        );
+
+        // 4. Older Thurm link is replaced cleanly by ZED_SHIM, and PROBE reports zed_shim=1.
+        std::fs::remove_file(shims.join("zed")).unwrap();
+        symlink(th.join(".nix-profile/bin/thurm"), shims.join("zed")).unwrap();
+        let p = probe();
+        assert!(!p.zed_shim);
+        assert!(!p.zed_shim_other);
+        let out = run_script(ZED_SHIM, &th);
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let p = probe();
+        assert!(p.zed_shim);
+        assert!(!p.zed_shim_other);
+        // Clipboard shims were not touched.
+        assert_eq!(p.shims, 0);
+
+        let _ = std::fs::remove_dir_all(&th);
     }
 
     #[test]
