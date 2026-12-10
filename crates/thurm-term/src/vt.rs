@@ -653,6 +653,11 @@ impl Vt {
             .unwrap_or(0)
     }
 
+    pub fn modify_other_keys_2(&self) -> bool {
+        self.get(ffi::TerminalData::MODIFY_OTHER_KEYS_STATE_2)
+            .unwrap_or(false)
+    }
+
     pub fn title(&self) -> String {
         self.get::<ffi::String>(ffi::TerminalData::TITLE)
             .filter(|s| !s.ptr.is_null() && s.len > 0)

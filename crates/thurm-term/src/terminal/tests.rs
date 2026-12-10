@@ -3157,50 +3157,36 @@ fn scrollback_compression_preserves_content_search_and_scrollback() {
 }
 
 #[test]
-fn key_state_bits_caches_modify_other_keys_2_and_skips_probe_on_plain_output() {
+fn key_state_bits_tracks_modify_other_keys_2() {
     use crate::keys::key_mode as km;
 
     let mut t = term(80, 24);
     assert_eq!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
-    assert_eq!(t.modify_other_keys_probes, 0);
 
-    // Ordinary non-ESC output chunks must not invoke `probe_modify_other_keys_2`.
-    for _ in 0..50 {
-        t.advance(b"plain output line without escapes\r\n");
-        assert_eq!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
-    }
-    assert_eq!(t.modify_other_keys_probes, 0);
-
-    // Enabling modifyOtherKeys=2 via CSI > 4 ; 2 m sets the cached bit on one probe.
     t.advance(b"\x1b[>4;2m");
     assert_ne!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
-    assert_eq!(t.modify_other_keys_probes, 1);
 
-    // Subsequent non-ESC chunks preserve the cached bit with zero additional probes.
-    for _ in 0..50 {
-        t.advance(b"more output without escapes\r\n");
-        assert_ne!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
-    }
-    assert_eq!(t.modify_other_keys_probes, 1);
+    t.advance(b"more output without escapes\r\n");
+    assert_ne!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
 
-    // Disabling modifyOtherKeys via CSI > 4 ; 0 m clears the bit on one probe.
     t.advance(b"\x1b[>4;0m");
     assert_eq!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
-    assert_eq!(t.modify_other_keys_probes, 2);
 
-    // Split CSI across byte-by-byte chunks (even with intermediate `key_state_bits` calls)
-    // must still detect the completion of `CSI > 4 ; 2 m`.
+    // `CSI > 4 ; 2 m` split byte by byte, with reads in between.
     for &b in b"\x1b[>4;2m" {
         t.advance(&[b]);
         let _ = t.key_state_bits();
     }
     assert_ne!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
 
-    // Resetting the terminal invalidates the cache and clears the bit.
-    let probes_before_reset = t.modify_other_keys_probes;
+    // The Kitty keyboard protocol takes precedence.
+    t.advance(b"\x1b[>1u");
+    assert_eq!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
+    t.advance(b"\x1b[<u");
+    assert_ne!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
+
     t.reset();
     assert_eq!(t.key_state_bits() & km::MODIFY_OTHER_KEYS_2, 0);
-    assert_eq!(t.modify_other_keys_probes, probes_before_reset + 1);
 }
 
 #[test]

@@ -181,39 +181,6 @@ impl Encoders {
         })
     }
 
-    pub fn probe_modify_other_keys_2(&mut self, vt: &Vt) -> bool {
-        let ev = self.key_event;
-        let out = unsafe {
-            ffi::ghostty_key_encoder_set_from_terminal(self.key, vt.raw());
-            let none: ffi::KittyKeyFlags = 0;
-            ffi::ghostty_key_encoder_set(
-                self.key,
-                ffi::KeyEncoderOption::KITTY_FLAGS,
-                (&none as *const ffi::KittyKeyFlags).cast(),
-            );
-            let alt = ffi::OptionAsAlt::TRUE;
-            ffi::ghostty_key_encoder_set(
-                self.key,
-                ffi::KeyEncoderOption::MACOS_OPTION_AS_ALT,
-                (&alt as *const ffi::OptionAsAlt::Type).cast(),
-            );
-            ffi::ghostty_key_event_set_action(ev, ffi::KeyAction::PRESS);
-            ffi::ghostty_key_event_set_key(ev, ffi::Key::A);
-            ffi::ghostty_key_event_set_mods(ev, ffi::MODS_ALT);
-            ffi::ghostty_key_event_set_consumed_mods(ev, 0);
-            ffi::ghostty_key_event_set_unshifted_codepoint(ev, 'a' as u32);
-            ffi::ghostty_key_event_set_utf8(
-                ev,
-                ffi::String {
-                    ptr: b"a".as_ptr(),
-                    len: 1,
-                },
-            );
-            encode(|buf, len, out| ffi::ghostty_key_encoder_encode(self.key, ev, buf, len, out))
-        };
-        out == b"\x1b[27;3;97~"
-    }
-
     /// Mouse press/release/motion for an application that grabbed the mouse, if its mode
     /// reports this event.
     pub fn mouse(&mut self, vt: &Vt, ev: &MouseEvent, grid: Grid) -> Option<Vec<u8>> {
