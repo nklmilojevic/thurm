@@ -1890,18 +1890,18 @@ struct RelayShared {
     /// Every accepted local connection, from accept on, so stopping closes each one, even one
     /// still dialing.
     conns: Mutex<HashMap<u64, UnixStream>>,
-    wake_w: Mutex<Option<OwnedFd>>,
+    wake_w: UnixStream,
     preopened: Mutex<Option<Preopened>>,
 }
 
 impl RelayShared {
-    fn new(wake_w: OwnedFd, preopened: Option<Preopened>) -> Self {
+    fn new(wake_w: UnixStream, preopened: Option<Preopened>) -> Self {
         Self {
             stop: AtomicBool::new(false),
             failure: Mutex::new(None),
             route: Mutex::new(None),
             conns: Mutex::new(HashMap::new()),
-            wake_w: Mutex::new(Some(wake_w)),
+            wake_w,
             preopened: Mutex::new(preopened),
         }
     }
@@ -1927,7 +1927,8 @@ impl Relay {
     ) -> std::io::Result<Relay> {
         // Polled, so stopping doesn't wait for a connection.
         listener.set_nonblocking(true)?;
-        let (wake_r, wake_w) = cloexec_nonblocking_pipe()?;
+        let (wake_r, wake_w) = thurm_config::unix_socket_pair()?;
+        wake_r.set_nonblocking(true)?;
         let shared = Arc::new(RelayShared::new(wake_w, preopened));
         let ours = shared.clone();
         let target = Arc::new(target);
@@ -1997,7 +1998,7 @@ impl Relay {
 impl Drop for Relay {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
-        drop(self.shared.wake_w.lock().take());
+        let _ = self.shared.wake_w.shutdown(std::net::Shutdown::Write);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -2099,7 +2100,7 @@ struct SshFrontShared {
     backend: PathBuf,
     preopened: Mutex<Option<UnixStream>>,
     conns: Mutex<Vec<UnixStream>>,
-    wake_w: Mutex<Option<OwnedFd>>,
+    wake_w: UnixStream,
 }
 
 struct SshFrontRelay {
@@ -2126,9 +2127,9 @@ impl SshFrontRelay {
             let _ = std::fs::remove_file(&front_tmp);
             return None;
         }
-        let (wake_r, wake_w) = match cloexec_nonblocking_pipe() {
-            Ok(p) => p,
-            Err(_) => {
+        let (wake_r, wake_w) = match thurm_config::unix_socket_pair() {
+            Ok((r, w)) if r.set_nonblocking(true).is_ok() => (r, w),
+            _ => {
                 let _ = std::fs::remove_file(&front_tmp);
                 return None;
             }
@@ -2150,7 +2151,7 @@ impl SshFrontRelay {
             backend,
             preopened: Mutex::new(Some(pre_stream)),
             conns: Mutex::new(Vec::new()),
-            wake_w: Mutex::new(Some(wake_w)),
+            wake_w,
         });
         let ours = shared.clone();
         let thread = match std::thread::Builder::new()
@@ -2248,7 +2249,7 @@ impl SshFrontRelay {
     fn restore_direct(&mut self) {
         self.shared.stop_accept.store(true, Ordering::Release);
         drop(self.shared.preopened.lock().take());
-        drop(self.shared.wake_w.lock().take());
+        let _ = self.shared.wake_w.shutdown(std::net::Shutdown::Write);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -2263,7 +2264,7 @@ impl Drop for SshFrontRelay {
         self.shared.stop_accept.store(true, Ordering::Release);
         self.shared.shutdown_active.store(true, Ordering::Release);
         drop(self.shared.preopened.lock().take());
-        drop(self.shared.wake_w.lock().take());
+        let _ = self.shared.wake_w.shutdown(std::net::Shutdown::Write);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -6418,7 +6419,7 @@ mod tests {
             "tunnel_stderr_eof_after_drop_survives_sigpipe_default",
             || {
                 let dir = scratch("stderreof");
-                let ssh = fake_ssh(&dir, "#!/bin/sh\nsleep 0.1\n");
+                let ssh = fake_ssh(&dir, "#!/bin/sh\nexec sleep 10\n");
                 let remote = RemoteConfig {
                     name: "eof".into(),
                     host: "me@fake".into(),
@@ -6456,9 +6457,11 @@ mod tests {
                     )
                     .unwrap();
                 let stderr_eof = tunnel.stderr_eof.clone();
-                // Close the read end before the child exits so the stderr thread sees a broken pipe
-                // if it tries to write to `eof_w`.
-                tunnel.eof_r = None;
+                // Close the read end before releasing the child so the stderr thread always
+                // observes EOF after `eof_r` is closed.
+                let eof_r = tunnel.eof_r.take().expect("eof_r present");
+                drop(eof_r);
+                let _ = tunnel.child.kill();
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while !stderr_eof.load(Ordering::Acquire) {
                     assert!(Instant::now() < deadline, "stderr_eof was never set");
