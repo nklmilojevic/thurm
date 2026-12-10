@@ -20,7 +20,7 @@ thurm-direct = { path = "crates/thurm-direct" }
 thurm-tailnet-client = { path = "crates/thurm-tailnet-client" }
 thurm-wg = { path = "crates/thurm-wg" }
 # libghostty-vt (Ghostty's terminal engine): prebuilt for the shipped targets, no Zig needed.
-ghostty-vt-rs-sys = "0.3.1"
+ghostty-vt-rs-sys = "0.4.0"
 bitflags = "2"
 memchr = "2"
 serde = { version = "1", features = ["derive"] }
