@@ -8,6 +8,10 @@
  * Threading: every function may be called from any thread. Callbacks are invoked on a
  * Rust background thread; hop to the main queue before touching AppKit.
  *
+ * Signals: on Unix, the first connect, probe, or remote-management entry point switches
+ * SIGPIPE from SIG_DFL to SIG_IGN once per process so broken pipes/sockets return EPIPE
+ * instead of terminating the host. Any non-default SIGPIPE handler is preserved.
+ *
  * Strings returned as `char *` are heap allocated and must be released with
  * thurm_string_free(). Strings returned as `const char *` are borrowed.
  */

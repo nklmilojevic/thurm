@@ -96,7 +96,7 @@ pub use socket::TAILNET_DIAL_SOCKET;
 #[cfg(unix)]
 pub use socket::{
     default_socket_dir, ensure_private_dir, peer_is_same_user, peer_may_use_daemon, peer_pid,
-    peer_uid, private_dir_ok, socket_path, tailnet_dial_socket_path,
+    peer_uid, private_dir_ok, socket_path, tailnet_dial_socket_path, unix_socket_pair,
 };
 #[cfg(unix)]
 pub use ssh_agent::{

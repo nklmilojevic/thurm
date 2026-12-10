@@ -649,6 +649,7 @@ fn start_with_config(
 /// on every change (on a background thread). Calling it again replaces the callback.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_remotes_start(on_status: thurm_remote_status_cb, ctx: *mut c_void) {
+    crate::ignore_sigpipe();
     start_with_config(on_status, ctx, Config::load().map_err(|e| e.to_string()));
 }
 
@@ -2315,6 +2316,7 @@ pub unsafe extern "C" fn thurm_direct_connect_host(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut crate::thurm_client {
+    crate::ignore_sigpipe();
     let Some(name) = (unsafe { opt_str(host_name) }).map(str::to_owned) else {
         set_direct_err(
             err,
@@ -2627,6 +2629,7 @@ pub unsafe extern "C" fn thurm_direct_probe_host_json(
     host_keys_json: *const c_char,
     err: *mut *mut c_char,
 ) -> *mut c_char {
+    crate::ignore_sigpipe();
     let Some(address) = (unsafe { opt_str(address) })
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -2808,6 +2811,7 @@ pub unsafe extern "C" fn thurm_direct_probe_host_json(
 /// main thread. Free the result.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_remote_call(json: *const c_char) -> *mut c_char {
+    crate::ignore_sigpipe();
     let Some(text) = (unsafe { opt_str(json) }) else {
         return into_c(crate::error_json("invalid string"));
     };
@@ -2829,6 +2833,7 @@ pub unsafe extern "C" fn thurm_remote_add_with_wireguard(
     address: *const c_char,
     wireguard: *const c_char,
 ) -> *mut c_char {
+    crate::ignore_sigpipe();
     let (Some(name), Some(address)) = (unsafe { opt_str(name) }, unsafe { opt_str(address) })
     else {
         return into_c(crate::error_json("invalid host name or address"));

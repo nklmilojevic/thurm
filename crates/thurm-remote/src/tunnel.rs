@@ -1890,12 +1890,12 @@ struct RelayShared {
     /// Every accepted local connection, from accept on, so stopping closes each one, even one
     /// still dialing.
     conns: Mutex<HashMap<u64, UnixStream>>,
-    wake_w: OwnedFd,
+    wake_w: UnixStream,
     preopened: Mutex<Option<Preopened>>,
 }
 
 impl RelayShared {
-    fn new(wake_w: OwnedFd, preopened: Option<Preopened>) -> Self {
+    fn new(wake_w: UnixStream, preopened: Option<Preopened>) -> Self {
         Self {
             stop: AtomicBool::new(false),
             failure: Mutex::new(None),
@@ -1927,7 +1927,8 @@ impl Relay {
     ) -> std::io::Result<Relay> {
         // Polled, so stopping doesn't wait for a connection.
         listener.set_nonblocking(true)?;
-        let (wake_r, wake_w) = cloexec_nonblocking_pipe()?;
+        let (wake_r, wake_w) = thurm_config::unix_socket_pair()?;
+        wake_r.set_nonblocking(true)?;
         let shared = Arc::new(RelayShared::new(wake_w, preopened));
         let ours = shared.clone();
         let target = Arc::new(target);
@@ -1997,14 +1998,7 @@ impl Relay {
 impl Drop for Relay {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
-        let b = [1u8];
-        unsafe {
-            libc::write(
-                self.shared.wake_w.as_raw_fd(),
-                b.as_ptr().cast(),
-                b.len(),
-            );
-        }
+        let _ = self.shared.wake_w.shutdown(std::net::Shutdown::Write);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -2106,7 +2100,7 @@ struct SshFrontShared {
     backend: PathBuf,
     preopened: Mutex<Option<UnixStream>>,
     conns: Mutex<Vec<UnixStream>>,
-    wake_w: OwnedFd,
+    wake_w: UnixStream,
 }
 
 struct SshFrontRelay {
@@ -2133,9 +2127,9 @@ impl SshFrontRelay {
             let _ = std::fs::remove_file(&front_tmp);
             return None;
         }
-        let (wake_r, wake_w) = match cloexec_nonblocking_pipe() {
-            Ok(p) => p,
-            Err(_) => {
+        let (wake_r, wake_w) = match thurm_config::unix_socket_pair() {
+            Ok((r, w)) if r.set_nonblocking(true).is_ok() => (r, w),
+            _ => {
                 let _ = std::fs::remove_file(&front_tmp);
                 return None;
             }
@@ -2255,10 +2249,7 @@ impl SshFrontRelay {
     fn restore_direct(&mut self) {
         self.shared.stop_accept.store(true, Ordering::Release);
         drop(self.shared.preopened.lock().take());
-        let b = [1u8];
-        unsafe {
-            libc::write(self.shared.wake_w.as_raw_fd(), b.as_ptr().cast(), b.len());
-        }
+        let _ = self.shared.wake_w.shutdown(std::net::Shutdown::Write);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -2273,10 +2264,7 @@ impl Drop for SshFrontRelay {
         self.shared.stop_accept.store(true, Ordering::Release);
         self.shared.shutdown_active.store(true, Ordering::Release);
         drop(self.shared.preopened.lock().take());
-        let b = [1u8];
-        unsafe {
-            libc::write(self.shared.wake_w.as_raw_fd(), b.as_ptr().cast(), b.len());
-        }
+        let _ = self.shared.wake_w.shutdown(std::net::Shutdown::Write);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -2825,12 +2813,7 @@ impl Inner {
                             s.drain(..cut);
                         }
                     }
-                    if let Some(ref w) = eof_w {
-                        let b = [1u8];
-                        unsafe {
-                            libc::write(w.as_raw_fd(), b.as_ptr().cast(), b.len());
-                        }
-                    }
+                    drop(eof_w);
                     if let Some(inner) = inner_weak.upgrade() {
                         let _w = inner.wake.lock();
                         eof_flag.store(true, Ordering::Release);
@@ -4849,8 +4832,7 @@ mod tests {
             let mut s = String::new();
             let _ = pipe2.read_to_string(&mut s);
             *sink2.lock() = s;
-            let b = [1u8];
-            unsafe { libc::write(eof_w2.as_raw_fd(), b.as_ptr().cast(), b.len()) };
+            drop(eof_w2);
         });
         let _ = reader2.join();
         let _ = child2.wait();
@@ -6294,5 +6276,232 @@ mod tests {
         assert_eq!(count_after, 2);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn run_in_sigpipe_default_child(fn_name: &str, body: impl FnOnce()) {
+        const SENTINEL: &str = "THURM_SIGPIPE_CHILD";
+        if std::env::var_os(SENTINEL).as_deref() != Some(std::ffi::OsStr::new("1")) {
+            use std::os::unix::process::ExitStatusExt;
+            let exe = std::env::current_exe().expect("current_exe");
+            let test_name = format!(
+                "{}::{fn_name}",
+                module_path!().split_once("::").map_or("", |(_, rest)| rest)
+            );
+            let output = std::process::Command::new(exe)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(SENTINEL, "1")
+                .output()
+                .expect("run SIGPIPE subprocess test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{fn_name} failed under SIG_DFL (status={:?}, signal={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status,
+                output.status.signal()
+            );
+            return;
+        }
+        unsafe {
+            assert_ne!(
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL),
+                libc::SIG_ERR,
+                "reset SIGPIPE to SIG_DFL"
+            );
+        }
+        body();
+    }
+
+    #[test]
+    fn ssh_front_relay_restore_and_drop_survive_sigpipe_default() {
+        run_in_sigpipe_default_child(
+            "ssh_front_relay_restore_and_drop_survive_sigpipe_default",
+            || {
+                let dir = scratch("frontsig");
+                let local = dir.join("box.sock");
+                let ln = UnixListener::bind(&local).unwrap();
+                let stop = Arc::new(AtomicBool::new(false));
+                let stop_bg = stop.clone();
+                ln.set_nonblocking(true).unwrap();
+                let srv = std::thread::spawn(move || {
+                    while !stop_bg.load(Ordering::Acquire) {
+                        match ln.accept() {
+                            Ok((mut conn, _)) => {
+                                let _ = conn.set_nonblocking(false);
+                                std::thread::spawn(move || {
+                                    while let Ok(Some(env)) =
+                                        codec::read_message::<_, Envelope>(&mut conn)
+                                    {
+                                        let result = match env.request {
+                                            Request::Hello { .. } => Ok(Response::Hello {
+                                                version: PROTOCOL_VERSION,
+                                                daemon_pid: 1,
+                                                restored: false,
+                                                build: thurm_proto::BUILD.into(),
+                                                capabilities: vec![
+                                                    thurm_proto::CAP_ACTIVE_SIZE.into(),
+                                                    thurm_proto::CAP_DAEMON_ID.into(),
+                                                ],
+                                            }),
+                                            Request::DaemonId => {
+                                                Ok(Response::Text("front-sig".into()))
+                                            }
+                                            _ => Ok(Response::Ok),
+                                        };
+                                        if codec::write_message(
+                                            &mut conn,
+                                            &ServerMessage::Response { id: env.id, result },
+                                        )
+                                        .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                });
+                            }
+                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                });
+
+                let cancel = AtomicBool::new(false);
+                let make_pre = || {
+                    let stream = UnixStream::connect(&local).unwrap();
+                    let (pre, _) = hello_stream_cancellable_reusable(
+                        stream,
+                        Duration::from_secs(2),
+                        true,
+                        &cancel,
+                    )
+                    .unwrap();
+                    pre.expect("reusable preopened stream")
+                };
+
+                // 1. After the first client connects, `thurm-ssh-front` exits and closes `wake_r`.
+                // Both `restore_direct()` and `Drop` must survive under `SIGPIPE = SIG_DFL`.
+                let mut relay =
+                    SshFrontRelay::install(&local, &local, make_pre()).expect("install relay");
+                let (v1, _) = ping(&local, Duration::from_secs(2)).unwrap();
+                assert_eq!(v1, PROTOCOL_VERSION);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !relay.thread.as_ref().is_some_and(|t| t.is_finished()) {
+                    assert!(Instant::now() < deadline, "thurm-ssh-front did not exit");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                relay.restore_direct();
+                drop(relay);
+
+                // 2. Dropping `SshFrontRelay` directly without `restore_direct()` must also survive.
+                let relay2 =
+                    SshFrontRelay::install(&local, &local, make_pre()).expect("install relay 2");
+                let (v2, _) = ping(&local, Duration::from_secs(2)).unwrap();
+                assert_eq!(v2, PROTOCOL_VERSION);
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while !relay2.thread.as_ref().is_some_and(|t| t.is_finished()) {
+                    assert!(Instant::now() < deadline, "thurm-ssh-front 2 did not exit");
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+                drop(relay2);
+
+                stop.store(true, Ordering::Release);
+                let _ = srv.join();
+                let _ = std::fs::remove_dir_all(&dir);
+            },
+        );
+    }
+
+    #[test]
+    fn tunnel_stderr_eof_after_drop_survives_sigpipe_default() {
+        run_in_sigpipe_default_child(
+            "tunnel_stderr_eof_after_drop_survives_sigpipe_default",
+            || {
+                let dir = scratch("stderreof");
+                let gate = dir.join("release");
+                let ssh = fake_ssh(
+                    &dir,
+                    &format!(
+                        "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.01; done\n",
+                        gate.display()
+                    ),
+                );
+                let remote = RemoteConfig {
+                    name: "eof".into(),
+                    host: "me@fake".into(),
+                    enabled: false,
+                    ..Default::default()
+                };
+                let inner = Arc::new(Inner {
+                    remote: Mutex::new(remote.clone()),
+                    ssh: Mutex::new(Some(ssh.clone())),
+                    wireguard: Mutex::new(None),
+                    status: Mutex::new(Status::new(&remote)),
+                    wake: Mutex::new(WakeState::default()),
+                    cached_remote_socket: Mutex::new(None),
+                    cached_direct_endpoint: Mutex::new(None),
+                    cached_effective_config: Mutex::new(None),
+                    last_hello_ms: AtomicU64::new(0),
+                    reconfigured: AtomicBool::new(false),
+                    settings: AtomicU64::new(0),
+                    connecting: Mutex::new(None),
+                    cond: Condvar::new(),
+                    stop: AtomicBool::new(false),
+                    listener: Box::new(|_| {}),
+                    write_state: false,
+                    remote_dir: Some(dir.clone()),
+                });
+                let mut tunnel = inner
+                    .spawn_ssh_tunnel(
+                        &ssh,
+                        &dir.join("t.sock"),
+                        "/tmp/remote.sock",
+                        None,
+                        None,
+                        None,
+                        None,
+                    )
+                    .unwrap();
+                let stderr_eof = tunnel.stderr_eof.clone();
+                // Close the read end before releasing the child so the stderr thread always
+                // observes EOF after `eof_r` is closed.
+                let eof_r = tunnel.eof_r.take().expect("eof_r present");
+                drop(eof_r);
+                std::fs::write(&gate, b"1").unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !stderr_eof.load(Ordering::Acquire) {
+                    assert!(Instant::now() < deadline, "stderr_eof was never set");
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                drop(tunnel);
+                let _ = std::fs::remove_dir_all(&dir);
+            },
+        );
+    }
+
+    #[test]
+    fn relay_drop_after_accept_thread_exits_survives_sigpipe_default() {
+        run_in_sigpipe_default_child(
+            "relay_drop_after_accept_thread_exits_survives_sigpipe_default",
+            || {
+                let dir = scratch("relaysig");
+                let local = dir.join("l.sock");
+                let target = thurm_config::parse_remote_tailnet("ws://127.0.0.1:1").unwrap();
+                let mut relay = Relay::start(
+                    UnixListener::bind(&local).unwrap(),
+                    target,
+                    dir.join("d.sock"),
+                    "sigpipe",
+                )
+                .unwrap();
+                // Force the accept thread to exit and drop `wake_r` before `Relay::drop` runs.
+                relay.shared.stop.store(true, Ordering::Release);
+                let _ = UnixStream::connect(&local);
+                relay.thread.take().unwrap().join().unwrap();
+                drop(relay);
+                let _ = std::fs::remove_dir_all(&dir);
+            },
+        );
     }
 }

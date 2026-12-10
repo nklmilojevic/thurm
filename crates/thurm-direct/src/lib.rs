@@ -828,8 +828,8 @@ fn serve_with_session(
     fd_backed: bool,
     wg: Option<(Arc<thurm_wg::WgTunnel>, bool)>,
 ) -> Result<(UnixStream, Direct), DirectError> {
-    let (ours, theirs) =
-        UnixStream::pair().map_err(|e| DirectError::Failed(format!("socket pair: {e}")))?;
+    let (ours, theirs) = thurm_config::unix_socket_pair()
+        .map_err(|e| DirectError::Failed(format!("socket pair: {e}")))?;
     let reader = theirs
         .try_clone()
         .map_err(|e| DirectError::Failed(format!("socket pair: {e}")))?;

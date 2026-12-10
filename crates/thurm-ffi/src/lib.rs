@@ -1054,6 +1054,29 @@ pub(crate) fn error_json(e: impl std::fmt::Display) -> String {
     serde_json::json!({ "error": e.to_string() }).to_string()
 }
 
+/// Ignores `SIGPIPE` once per process when its disposition is still `SIG_DFL`, so broken
+/// pipes/sockets return `EPIPE` instead of killing host processes (like `Thurm.app` on macOS
+/// or iOS) without overriding an explicit handler installed by an embedding host.
+pub(crate) fn ignore_sigpipe() {
+    #[cfg(unix)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: `sigaction` with a null `act` pointer only queries the current disposition;
+            // installing `SIG_IGN` when it is `SIG_DFL` matches Rust's standard runtime default
+            // while preserving any host-installed handler.
+            unsafe {
+                let mut cur: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(libc::SIGPIPE, std::ptr::null(), &mut cur) == 0
+                    && cur.sa_sigaction == libc::SIG_DFL
+                {
+                    libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+                }
+            }
+        });
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_connect(
     daemon_path: *const c_char,
@@ -1063,6 +1086,7 @@ pub unsafe extern "C" fn thurm_connect(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
+    crate::ignore_sigpipe();
     let socket = thurm_config::socket_path();
     #[cfg(feature = "desktop")]
     let caps: &[&str] = &[
@@ -1101,6 +1125,7 @@ pub unsafe extern "C" fn thurm_connect_socket(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
+    crate::ignore_sigpipe();
     let Some(socket) = (unsafe { opt_str(socket) }) else {
         if !err.is_null() {
             unsafe { *err = into_c("no socket".into()) };
@@ -14806,5 +14831,142 @@ command_glob = "sudo *"
 
         unsafe { thurm_disconnect(client) };
         server.join().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ffi_entry_ignores_sigpipe_under_sig_dfl() {
+        const SENTINEL: &str = "THURM_FFI_SIGPIPE_CHILD";
+        if std::env::var_os(SENTINEL).as_deref() != Some(std::ffi::OsStr::new("1")) {
+            use std::os::unix::process::ExitStatusExt;
+            let exe = std::env::current_exe().expect("current_exe");
+            let test_name = format!(
+                "{}::ffi_entry_ignores_sigpipe_under_sig_dfl",
+                module_path!().split_once("::").map_or("", |(_, rest)| rest)
+            );
+            let output = std::process::Command::new(exe)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(SENTINEL, "1")
+                .output()
+                .expect("run SIGPIPE FFI subprocess test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "SIGPIPE FFI subprocess test failed (status={:?}, signal={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status,
+                output.status.signal()
+            );
+            return;
+        }
+
+        unsafe {
+            assert_ne!(
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL),
+                libc::SIG_ERR,
+                "reset SIGPIPE to SIG_DFL"
+            );
+        }
+
+        let missing = CString::new(format!(
+            "/tmp/thurm-nonexistent-sigpipe-{}.sock",
+            std::process::id()
+        ))
+        .unwrap();
+        let client_name = CString::new("sigpipe-test").unwrap();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let client = unsafe {
+            thurm_connect_socket(
+                missing.as_ptr(),
+                std::ptr::null(),
+                client_name.as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(client.is_null(), "nonexistent socket must not connect");
+        if !err.is_null() {
+            unsafe { thurm_string_free(err) };
+        }
+
+        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::sigaction(libc::SIGPIPE, std::ptr::null(), &mut sa) };
+        assert_eq!(rc, 0, "sigaction(SIGPIPE) failed");
+        assert_eq!(
+            sa.sa_sigaction,
+            libc::SIG_IGN,
+            "thurm_connect_socket must install SIG_IGN for SIGPIPE"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ffi_entry_preserves_custom_sigpipe_handler() {
+        const SENTINEL: &str = "THURM_FFI_CUSTOM_SIGPIPE_CHILD";
+        if std::env::var_os(SENTINEL).as_deref() != Some(std::ffi::OsStr::new("1")) {
+            use std::os::unix::process::ExitStatusExt;
+            let exe = std::env::current_exe().expect("current_exe");
+            let test_name = format!(
+                "{}::ffi_entry_preserves_custom_sigpipe_handler",
+                module_path!().split_once("::").map_or("", |(_, rest)| rest)
+            );
+            let output = std::process::Command::new(exe)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(SENTINEL, "1")
+                .output()
+                .expect("run custom SIGPIPE FFI subprocess test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "custom SIGPIPE FFI subprocess test failed (status={:?}, signal={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status,
+                output.status.signal()
+            );
+            return;
+        }
+
+        extern "C" fn custom_handler(_sig: libc::c_int) {}
+        let handler_addr = custom_handler as *const () as libc::sighandler_t;
+        unsafe {
+            assert_ne!(
+                libc::signal(libc::SIGPIPE, handler_addr),
+                libc::SIG_ERR,
+                "install custom SIGPIPE handler"
+            );
+        }
+
+        let missing = CString::new(format!(
+            "/tmp/thurm-nonexistent-custom-sigpipe-{}.sock",
+            std::process::id()
+        ))
+        .unwrap();
+        let client_name = CString::new("sigpipe-custom-test").unwrap();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        let client = unsafe {
+            thurm_connect_socket(
+                missing.as_ptr(),
+                std::ptr::null(),
+                client_name.as_ptr(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(client.is_null(), "nonexistent socket must not connect");
+        if !err.is_null() {
+            unsafe { thurm_string_free(err) };
+        }
+
+        let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::sigaction(libc::SIGPIPE, std::ptr::null(), &mut sa) };
+        assert_eq!(rc, 0, "sigaction(SIGPIPE) failed");
+        assert_eq!(
+            sa.sa_sigaction, handler_addr,
+            "thurm_connect_socket must preserve a preinstalled custom SIGPIPE handler"
+        );
     }
 }

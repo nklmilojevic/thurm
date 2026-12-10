@@ -2404,8 +2404,8 @@ impl Session {
                      AllowStreamLocalForwarding; Tailscale SSH needs 1.98 or later)"
                 ))
             })?;
-        let (ours, theirs) =
-            UnixStream::pair().map_err(|e| SshError::Attention(format!("socket pair: {e}")))?;
+        let (ours, theirs) = thurm_config::unix_socket_pair()
+            .map_err(|e| SshError::Attention(format!("socket pair: {e}")))?;
         theirs
             .set_nonblocking(true)
             .map_err(|e| SshError::Attention(format!("socket pair: {e}")))?;
