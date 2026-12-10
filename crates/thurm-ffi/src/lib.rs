@@ -1068,7 +1068,6 @@ pub(crate) fn ignore_sigpipe() {
             unsafe {
                 let mut cur: libc::sigaction = std::mem::zeroed();
                 if libc::sigaction(libc::SIGPIPE, std::ptr::null(), &mut cur) == 0
-                    && (cur.sa_flags & libc::SA_SIGINFO) == 0
                     && cur.sa_sigaction == libc::SIG_DFL
                 {
                     libc::signal(libc::SIGPIPE, libc::SIG_IGN);

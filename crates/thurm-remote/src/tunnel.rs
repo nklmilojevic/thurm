@@ -6419,7 +6419,14 @@ mod tests {
             "tunnel_stderr_eof_after_drop_survives_sigpipe_default",
             || {
                 let dir = scratch("stderreof");
-                let ssh = fake_ssh(&dir, "#!/bin/sh\nexec sleep 10\n");
+                let gate = dir.join("release");
+                let ssh = fake_ssh(
+                    &dir,
+                    &format!(
+                        "#!/bin/sh\nwhile [ ! -e '{}' ]; do sleep 0.01; done\n",
+                        gate.display()
+                    ),
+                );
                 let remote = RemoteConfig {
                     name: "eof".into(),
                     host: "me@fake".into(),
@@ -6461,7 +6468,7 @@ mod tests {
                 // observes EOF after `eof_r` is closed.
                 let eof_r = tunnel.eof_r.take().expect("eof_r present");
                 drop(eof_r);
-                let _ = tunnel.child.kill();
+                std::fs::write(&gate, b"1").unwrap();
                 let deadline = Instant::now() + Duration::from_secs(5);
                 while !stderr_eof.load(Ordering::Acquire) {
                     assert!(Instant::now() < deadline, "stderr_eof was never set");
