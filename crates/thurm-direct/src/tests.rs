@@ -3698,3 +3698,45 @@ fn direct_serve_wg_talks_to_real_mosh_server_when_installed() {
     let _ = udp_bridge.join();
     let _ = bridge_thread.join();
 }
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn direct_socket_sets_so_nosigpipe() {
+    use std::ffi::{c_int, c_void};
+    use std::os::fd::AsRawFd;
+
+    const SOL_SOCKET: c_int = 0xffff;
+    const SO_NOSIGPIPE: c_int = 0x1022;
+    unsafe extern "C" {
+        fn getsockopt(
+            socket: c_int,
+            level: c_int,
+            option_name: c_int,
+            option_value: *mut c_void,
+            option_len: *mut u32,
+        ) -> c_int;
+    }
+
+    let key = TestKey::new(1);
+    let server = ssh_server(&key);
+    let (stream, _direct) = super::serve(direct_target(&server, Mode::Ssh), key).unwrap();
+
+    let mut val: c_int = 0;
+    let mut len = std::mem::size_of::<c_int>() as u32;
+    let rc = unsafe {
+        getsockopt(
+            stream.as_raw_fd(),
+            SOL_SOCKET,
+            SO_NOSIGPIPE,
+            (&mut val as *mut c_int).cast(),
+            &mut len,
+        )
+    };
+    assert_eq!(
+        rc,
+        0,
+        "getsockopt(SO_NOSIGPIPE) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    assert_ne!(val, 0, "direct transport socket must set SO_NOSIGPIPE");
+}

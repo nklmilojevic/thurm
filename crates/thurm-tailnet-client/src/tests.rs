@@ -1108,3 +1108,31 @@ fn secondary_streams_share_session_relay_and_shut_down_cleanly() {
     assert_eq!(s3.read(&mut eof).unwrap(), 0);
     assert_eq!(s_tls.read(&mut eof).unwrap(), 0);
 }
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn relay_socket_sets_so_nosigpipe() {
+    use std::os::fd::AsRawFd;
+
+    let server = server_rt();
+    let url = echo_server(&server);
+    let (stream, _session) = open_test(&url, CONNECT_TIMEOUT).unwrap();
+    let mut val: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            (&mut val as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    assert_eq!(
+        rc,
+        0,
+        "getsockopt(SO_NOSIGPIPE) failed: {}",
+        std::io::Error::last_os_error()
+    );
+    assert_ne!(val, 0, "tailnet relay socket must set SO_NOSIGPIPE");
+}
