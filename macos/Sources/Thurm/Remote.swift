@@ -29,6 +29,8 @@ struct RemoteStatus: Sendable {
     var transport: String
     /// For a tailnet host once connected: "node" (Thurm's own Tailscale) or "system".
     var via: String?
+    /// PID of the supervising `ssh` process for an SSH tunnel, when connected.
+    var tunnelPid: UInt64?
 
     init(
         name: String,
@@ -43,7 +45,8 @@ struct RemoteStatus: Sendable {
         arch: String? = nil,
         linger: String? = nil,
         transport: String = "ssh",
-        via: String? = nil
+        via: String? = nil,
+        tunnelPid: UInt64? = nil
     ) {
         self.name = name
         self.host = host
@@ -58,6 +61,7 @@ struct RemoteStatus: Sendable {
         self.linger = linger
         self.transport = transport
         self.via = via
+        self.tunnelPid = tunnelPid
     }
 
     init?(json: Any?) {
@@ -75,6 +79,7 @@ struct RemoteStatus: Sendable {
         linger = jsonString(d["linger"])
         transport = jsonString(d["transport"]) ?? "ssh"
         via = jsonString(d["via"])
+        tunnelPid = jsonUInt64(d["tunnel_pid"])
     }
 
     /// How the host is reached, for its details.
@@ -199,6 +204,51 @@ struct SleepGapDetector: Sendable {
     }
 }
 
+/// Coalesces rapid duplicate macOS wake notifications (`didWake` + `screensDidWake` often fire
+/// within tens of milliseconds of each other on lid open) so the second notification does not
+/// cancel the in-flight probe/reconnect started by the first, while tracking a short post-wake
+/// window during which a duplicate `.satisfied` `NWPathMonitor` update (same Wi-Fi SSID after
+/// DHCP renewal) can still wake disconnected hosts.
+struct WakeResetCoalescer: Sendable {
+    let wakeCooldown: Duration
+    let postWakePathWindow: Duration
+    private var lastWakeResetAt: ContinuousClock.Instant?
+    private var postWakeDeadline: ContinuousClock.Instant?
+
+    init(
+        wakeCooldown: Duration = .seconds(2),
+        postWakePathWindow: Duration = .seconds(15)
+    ) {
+        self.wakeCooldown = wakeCooldown
+        self.postWakePathWindow = postWakePathWindow
+    }
+
+    /// Returns `true` if a wake-triggered reset should run now. Network-path changes (`isPathChange`)
+    /// always bypass the wake cooldown because a new route supersedes an in-flight dial.
+    mutating func shouldTriggerReset(
+        isPathChange: Bool,
+        now: ContinuousClock.Instant = .now
+    ) -> Bool {
+        if isPathChange {
+            postWakeDeadline = nil
+            return true
+        }
+        if let last = lastWakeResetAt, (now - last) < wakeCooldown {
+            return false
+        }
+        lastWakeResetAt = now
+        postWakeDeadline = now + postWakePathWindow
+        return true
+    }
+
+    /// Returns `true` when we are within the post-wake window and a `.satisfied` path update
+    /// (even with identical interface/gateway on the same Wi-Fi SSID) should wake disconnected hosts.
+    func isInPostWakePathWindow(now: ContinuousClock.Instant = .now) -> Bool {
+        guard let deadline = postWakeDeadline else { return false }
+        return now <= deadline
+    }
+}
+
 /// Snapshot of the active network path used to filter `NWPathMonitor` callbacks so offline
 /// transitions and duplicate satisfied callbacks do not launch doomed connects or abort live ones.
 struct NetworkPathSnapshot: Equatable, Sendable {
@@ -315,9 +365,11 @@ final class Remotes {
     private var lastNetworkPath: NetworkPathSnapshot?
     private var started = false
     private var wakeObserver: NSObjectProtocol?
+    private var screenWakeObserver: NSObjectProtocol?
     private var activeObserver: NSObjectProtocol?
     private var sleepCheckTimer: Timer?
     private var sleepGapDetector = SleepGapDetector()
+    private var wakeCoalescer = WakeResetCoalescer()
     private var hostBookDelegateProxy: HostBookEventDelegateProxy?
     private var localConnectionObserver: NSObjectProtocol?
 
@@ -331,6 +383,7 @@ final class Remotes {
         guard !started else { return }
         started = true
         sleepGapDetector = SleepGapDetector()
+        wakeCoalescer = WakeResetCoalescer()
         reloadHandoffs()
         Core.shared.refreshDirectHostsFromConfig()
         thurm_remotes_start(remoteStatusCallback, nil)
@@ -354,13 +407,21 @@ final class Remotes {
             RemoteHosts.shared.refreshHostBook(syncFromConfig: false)
         }
         // After sleep or on another network, a tunnel may look alive and be dead: check now
-        // rather than after ssh's keepalive gives up.
+        // rather than after ssh's keepalive gives up. Observe both `didWake` and `screensDidWake`
+        // so lid open after macOS Dark Wake / Power Nap still triggers immediate recovery.
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
         ) { _ in
             MainActor.assumeIsolated { Remotes.shared.checkSleepGap(reason: "wake", force: true) }
+        }
+        screenWakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            MainActor.assumeIsolated { Remotes.shared.checkSleepGap(reason: "screen-wake", force: true) }
         }
         activeObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
@@ -396,15 +457,38 @@ final class Remotes {
     private func handlePathUpdate(_ snapshot: NetworkPathSnapshot) {
         let previous = lastNetworkPath
         lastNetworkPath = snapshot
-        guard NetworkPathSnapshot.shouldResetOnUpdate(previous: previous, current: snapshot) else {
+        if NetworkPathSnapshot.shouldResetOnUpdate(previous: previous, current: snapshot) {
+            checkSleepGap(reason: "path", force: true, isPathChange: true)
             return
         }
-        checkSleepGap(reason: "path", force: true)
+        // On wake onto the same Wi-Fi SSID, macOS often emits a duplicate `.satisfied` update with
+        // identical interface/gateway once DHCP/DNS finishes renewing. Wake any host that is still
+        // disconnected without disturbing already-connected hosts.
+        if snapshot.satisfied, wakeCoalescer.isInPostWakePathWindow() {
+            resetDisconnectedHostsAfterWake()
+        }
     }
 
-    private func checkSleepGap(reason: String, force: Bool = false) {
+    private func resetDisconnectedHostsAfterWake() {
+        let disconnected = statuses.values.filter { s in
+            !Core.shared.isConnected(s.name)
+                && !Core.shared.isConnecting(s.name)
+                && directAttentionErrors[s.name] == nil
+                && !["needs_attention", "not_installed", "upgrade_needed", "disabled", "stopped"]
+                    .contains(s.phase)
+        }
+        guard !disconnected.isEmpty else { return }
+        for s in disconnected {
+            connectRetries.removeValue(forKey: s.name)
+            connectFailures.removeValue(forKey: s.name)
+            thurm_remote_reset(s.name)
+        }
+    }
+
+    private func checkSleepGap(reason: String, force: Bool = false, isPathChange: Bool = false) {
         let gap = sleepGapDetector.check()
         guard force || gap != nil else { return }
+        guard wakeCoalescer.shouldTriggerReset(isPathChange: isPathChange) else { return }
         if let gap {
             tlog("sleep gap detected (\(reason)): \(gap)")
         }
@@ -469,6 +553,10 @@ final class Remotes {
         if let obs = wakeObserver {
             NSWorkspace.shared.notificationCenter.removeObserver(obs)
             wakeObserver = nil
+        }
+        if let obs = screenWakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            screenWakeObserver = nil
         }
         if let obs = activeObserver {
             NotificationCenter.default.removeObserver(obs)
@@ -582,6 +670,14 @@ final class Remotes {
                 }
             }
         } else if s.phase == "connected" {
+            // If the supervisor seamlessly replaced the underlying SSH tunnel process, drop any
+            // stale client attached to the old tunnel so we reconnect immediately to the new one.
+            if Core.shared.isConnected(host),
+               let oldPid = before?.tunnelPid,
+               let newPid = s.tunnelPid,
+               oldPid != newPid {
+                connectionLost(host, kickSupervisor: false)
+            }
             if !Core.shared.isConnected(host), connectRetries[host] == nil {
                 let targetSocket = s.socket
                 let connectStart = CACurrentMediaTime()

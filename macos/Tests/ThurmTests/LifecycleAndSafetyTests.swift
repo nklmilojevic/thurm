@@ -858,4 +858,44 @@ final class LifecycleAndSafetyTests: XCTestCase {
             "recovery must reset connectFailures so the next transient failure starts at 1s"
         )
     }
+
+    func testWakeResetCoalescerDebouncesDuplicateWakeNotificationsAndAllowsPathChanges() {
+        let t0 = ContinuousClock.Instant.now
+        var coalescer = WakeResetCoalescer(
+            wakeCooldown: .seconds(2),
+            postWakePathWindow: .seconds(15)
+        )
+
+        XCTAssertFalse(coalescer.isInPostWakePathWindow(now: t0))
+
+        // First wake triggers reset and opens the post-wake same-SSID path window.
+        XCTAssertTrue(coalescer.shouldTriggerReset(isPathChange: false, now: t0))
+        XCTAssertTrue(coalescer.isInPostWakePathWindow(now: t0 + .seconds(1)))
+
+        // Rapid `screensDidWake` arriving 50ms after `didWake` is coalesced so it cannot cancel
+        // the in-flight probe/reconnect.
+        XCTAssertFalse(coalescer.shouldTriggerReset(isPathChange: false, now: t0 + .milliseconds(50)))
+        XCTAssertFalse(coalescer.shouldTriggerReset(isPathChange: false, now: t0 + .milliseconds(1500)))
+
+        // A genuine network path change always bypasses wake cooldown immediately.
+        XCTAssertTrue(coalescer.shouldTriggerReset(isPathChange: true, now: t0 + .milliseconds(200)))
+        XCTAssertFalse(coalescer.isInPostWakePathWindow(now: t0 + .milliseconds(200)))
+
+        // After wakeCooldown elapses, a subsequent screen-wake triggers reset again.
+        XCTAssertTrue(coalescer.shouldTriggerReset(isPathChange: false, now: t0 + .seconds(3)))
+        XCTAssertTrue(coalescer.isInPostWakePathWindow(now: t0 + .seconds(10)))
+        XCTAssertFalse(coalescer.isInPostWakePathWindow(now: t0 + .seconds(20)))
+    }
+
+    func testRemoteStatusDecodesTunnelPid() {
+        let status = RemoteStatus(json: [
+            "name": "devbox",
+            "host": "me@devbox",
+            "phase": "connected",
+            "socket": "/tmp/devbox.sock",
+            "transport": "ssh",
+            "tunnel_pid": NSNumber(value: 42424),
+        ])
+        XCTAssertEqual(status?.tunnelPid, 42424)
+    }
 }

@@ -150,6 +150,13 @@ impl Ssh {
     /// Fails closed when a non-`System` SSH agent is selected and its socket cannot be resolved
     /// or verified.
     pub fn try_base_args(&self) -> Result<Vec<String>, String> {
+        self.try_base_args_with_connect_timeout(15)
+    }
+
+    fn try_base_args_with_connect_timeout(
+        &self,
+        connect_timeout_secs: u64,
+    ) -> Result<Vec<String>, String> {
         let mut a = vec!["-F".to_owned(), self.config.display().to_string()];
         a.extend(self.extra.iter().cloned());
         if self.ssh_agent.agent != thurm_config::SshAgent::System {
@@ -161,6 +168,7 @@ impl Ssh {
             a.push("-o".into());
             a.push(format_identity_agent_option(&sock)?);
         }
+        let connect_timeout = format!("ConnectTimeout={}", connect_timeout_secs.max(1));
         for o in [
             "BatchMode=yes",
             "ForwardAgent=no",
@@ -172,9 +180,9 @@ impl Ssh {
             // A Host block's `RemoteCommand` (`tmux new -A`) can't be combined with the
             // commands Thurm runs ("Cannot execute command-line and remote command").
             "RemoteCommand=none",
-            "ServerAliveInterval=15",
-            "ServerAliveCountMax=3",
-            "ConnectTimeout=15",
+            "ServerAliveInterval=10",
+            "ServerAliveCountMax=2",
+            connect_timeout.as_str(),
         ] {
             a.push("-o".into());
             a.push(o.into());
@@ -243,8 +251,19 @@ impl Ssh {
     /// can't bind is a warning, not a tunnel that fails forever (the tunnel is up once its
     /// socket answers).
     pub fn try_tunnel_command(&self, local: &Path, remote: &str) -> Result<Command, String> {
+        self.try_tunnel_command_with_timeout(local, remote, None)
+    }
+
+    /// Like [`Ssh::try_tunnel_command`], optionally overriding OpenSSH's `ConnectTimeout`
+    /// (which bounds TCP connect and SSH banner exchange before userauth/agent signing).
+    pub fn try_tunnel_command_with_timeout(
+        &self,
+        local: &Path,
+        remote: &str,
+        connect_timeout_secs: Option<u64>,
+    ) -> Result<Command, String> {
         let mut cmd = Command::new(&self.program);
-        cmd.args(self.try_base_args()?)
+        cmd.args(self.try_base_args_with_connect_timeout(connect_timeout_secs.unwrap_or(15))?)
             .args([
                 "-N",
                 "-T",

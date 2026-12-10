@@ -846,13 +846,30 @@ fn remote_workspace_over_loopback_ssh() {
     assert!(forward.wait().unwrap().success());
     assert!(std::net::TcpStream::connect(("127.0.0.1", fwd_port)).is_err());
 
-    // 5. The tunnel dies: reconnect with backoff; the remote pane is still there.
+    // 5. The tunnel dies: reconnect; the remote pane is still there.
     let pid = s.tunnel_pid.expect("tunnel pid");
+    let before = watch.seen.lock().len();
     unsafe {
         kill(pid as i32, 9);
     }
-    watch.wait(&sup, Phase::Reconnecting, 10);
-    let s = watch.wait(&sup, Phase::Connected, 30);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let s = loop {
+        let saw_reconnecting = watch.seen.lock()[before..]
+            .iter()
+            .any(|s| s.phase == Phase::Reconnecting);
+        let s = sup.status();
+        if saw_reconnecting && s.phase == Phase::Connected && s.tunnel_pid != Some(pid) {
+            break s;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "waited for Reconnecting -> Connected with new pid; now {:?}: {:?}\nhistory: {:?}",
+            s.phase,
+            s.message,
+            watch.seen.lock().iter().map(|s| s.phase).collect::<Vec<_>>()
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
     assert_ne!(s.tunnel_pid, Some(pid));
     let c = connect(&local);
     wait_screen(&c, pane, "remote-42");
