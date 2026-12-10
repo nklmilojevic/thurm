@@ -1,5 +1,28 @@
 # Changelog
 
+## v0.40.0 - 2026-12-10
+
+This release lets you open remote folders in local Zed. It also adds pane drag handles and fixes macOS crashes, memory leaks, and accessibility issues.
+
+### New features
+- Run `zed .` in a remote pane to open that folder in Zed on your Mac. Run `thurm remote doctor` to add the `zed` shim.
+- Hover a pane header and drag its handle to swap panes. Drop on a pane edge to split that pane.
+- The Tasks and Inspector sidebar now opens and closes per tab. Each tab keeps its own mode and pinned list.
+- Short horizontal cursor moves no longer show a trail. Set `cursor.shader_min_distance` to `0` to show a trail on every move.
+
+### Fixes
+- Thurm no longer quits with SIGPIPE after sleep or wake on macOS.
+- Remote panes reconnect about 70% faster after sleep or wake. Remote work resumes sooner.
+- Display links, observers, and caches now release when panes and windows close. Memory use stays lower over time.
+- VoiceOver reads the selected terminal text and the correct pane name.
+- The Edit menu includes Undo, Redo, and Cut. `⌘W` closes the pane or window that has focus.
+- File open and save dialogs now appear as sheets on their window. They no longer block other windows.
+- Settings and Pair iPhone controls have clearer labels for VoiceOver and Voice Control.
+
+### Other changes
+- Agent chat, the attention inbox, and the inspector redraw less often.
+- Font and theme pickers no longer lag when the pointer moves over them.
+
 ## v0.39.0 - 2026-12-08
 
 Thurm now has a new padding extend style. It stops edge highlights from spreading over large top and bottom insets.
