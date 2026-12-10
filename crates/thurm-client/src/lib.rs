@@ -18,6 +18,7 @@ use parking_lot::{Condvar, Mutex};
 
 pub mod stream;
 
+pub use thurm_config::unix_socket_pair;
 pub use thurm_proto as proto;
 use thurm_proto::{Envelope, Event, PROTOCOL_VERSION, Request, Response, ServerMessage, codec};
 

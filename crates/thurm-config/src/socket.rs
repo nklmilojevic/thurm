@@ -226,6 +226,43 @@ fn uid() -> u32 {
     unsafe { libc::getuid() }
 }
 
+/// Creates an unnamed connected Unix stream socket pair.
+///
+/// On Apple platforms, sets `SO_NOSIGPIPE` on both ends so writes after the peer closes return
+/// `EPIPE` instead of delivering `SIGPIPE` (unlike `UnixStream::connect`, `UnixStream::pair` does
+/// not set `SO_NOSIGPIPE`).
+#[cfg(unix)]
+pub fn unix_socket_pair()
+-> std::io::Result<(std::os::unix::net::UnixStream, std::os::unix::net::UnixStream)> {
+    let (a, b) = std::os::unix::net::UnixStream::pair()?;
+    #[cfg(target_vendor = "apple")]
+    {
+        set_nosigpipe(&a)?;
+        set_nosigpipe(&b)?;
+    }
+    Ok((a, b))
+}
+
+#[cfg(target_vendor = "apple")]
+fn set_nosigpipe(stream: &std::os::unix::net::UnixStream) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let one: libc::c_int = 1;
+    let rc = unsafe {
+        libc::setsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_NOSIGPIPE,
+            (&one as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -318,5 +355,72 @@ mod tests {
         );
         #[cfg(target_os = "macos")]
         assert!(!dir.starts_with("/tmp"), "{}", dir.display());
+    }
+
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn unix_socket_pair_sets_so_nosigpipe_and_survives_sigpipe_default() {
+        const SENTINEL: &str = "THURM_CONFIG_SOCKPAIR_SIGPIPE_CHILD";
+        if std::env::var_os(SENTINEL).as_deref() != Some(std::ffi::OsStr::new("1")) {
+            use std::os::unix::process::ExitStatusExt;
+            let exe = std::env::current_exe().expect("current_exe");
+            let test_name = format!(
+                "{}::unix_socket_pair_sets_so_nosigpipe_and_survives_sigpipe_default",
+                module_path!().split_once("::").map_or("", |(_, rest)| rest)
+            );
+            let output = std::process::Command::new(exe)
+                .args(["--exact", &test_name, "--nocapture"])
+                .env(SENTINEL, "1")
+                .output()
+                .expect("run unix_socket_pair SIGPIPE subprocess test");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "unix_socket_pair SIGPIPE test failed (status={:?}, signal={:?})\nstdout:\n{stdout}\nstderr:\n{stderr}",
+                output.status,
+                output.status.signal()
+            );
+            return;
+        }
+
+        use std::io::Write as _;
+        use std::os::fd::AsRawFd;
+
+        unsafe {
+            assert_ne!(
+                libc::signal(libc::SIGPIPE, libc::SIG_DFL),
+                libc::SIG_ERR,
+                "reset SIGPIPE to SIG_DFL"
+            );
+        }
+
+        let check_nosigpipe = |s: &std::os::unix::net::UnixStream| {
+            let mut val: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            let rc = unsafe {
+                libc::getsockopt(
+                    s.as_raw_fd(),
+                    libc::SOL_SOCKET,
+                    libc::SO_NOSIGPIPE,
+                    (&mut val as *mut libc::c_int).cast(),
+                    &mut len,
+                )
+            };
+            assert_eq!(rc, 0, "getsockopt(SO_NOSIGPIPE) failed");
+            assert_ne!(val, 0, "unix_socket_pair must set SO_NOSIGPIPE");
+        };
+
+        let (mut a, b) = unix_socket_pair().unwrap();
+        check_nosigpipe(&a);
+        check_nosigpipe(&b);
+        drop(b);
+        let err = a.write_all(b"ping").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
+
+        let (a2, mut b2) = unix_socket_pair().unwrap();
+        drop(a2);
+        let err = b2.write_all(b"pong").unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::BrokenPipe);
     }
 }

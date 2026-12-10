@@ -653,6 +653,7 @@ pub unsafe extern "C" fn thurm_ssh_connect_fd_with_auth(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
+    crate::ignore_sigpipe();
     let Some(fd) = take_open_fd(fd) else {
         let _key_guard = KeyCtxGuard::new(key.ctx, key_drop);
         let (_auth_guard, _) = build_auth_options(auth, false);
@@ -688,6 +689,7 @@ unsafe fn ssh_connect_inner(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
+    crate::ignore_sigpipe();
     let key_guard = KeyCtxGuard::new(key.ctx, key_drop);
     let (_auth_guard, mut auth_opts) = build_auth_options(auth, false);
     if auth_has_direct_only_fields(auth) {
@@ -936,6 +938,7 @@ pub unsafe extern "C" fn thurm_tailnet_connect(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
+    crate::ignore_sigpipe();
     let Some(url) = (unsafe { opt_str(url) }).map(str::to_owned) else {
         set_err(err, "no address".into());
         return std::ptr::null_mut();
@@ -993,6 +996,7 @@ pub unsafe extern "C" fn thurm_tailnet_connect_plain(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
+    crate::ignore_sigpipe();
     let Some(url) = (unsafe { opt_str(url) }).map(str::to_owned) else {
         set_err(err, "no address".into());
         return std::ptr::null_mut();
@@ -1179,6 +1183,7 @@ unsafe fn tailnet_connect_fd(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
+    crate::ignore_sigpipe();
     let dial_guard = DialCtxGuard::new(dial_ctx, dial_drop);
     let dialer = match dial_fd {
         Some(cb) => Some(Arc::new(FdDialer {
@@ -1527,6 +1532,7 @@ fn probe_opened_tailnet(
 /// thread. Returns heap-allocated JSON freed with `thurm_string_free()`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_tailnet_probe(url: *const c_char, timeout_ms: u32) -> *mut c_char {
+    crate::ignore_sigpipe();
     let Some(raw_url) = (unsafe { opt_str(url) }) else {
         return into_c(probe_status_json("not_thurm", None, "no address", true));
     };
@@ -1554,6 +1560,7 @@ pub unsafe extern "C" fn thurm_tailnet_probe_fd(
     url: *const c_char,
     timeout_ms: u32,
 ) -> *mut c_char {
+    crate::ignore_sigpipe();
     if fd < 0 {
         return into_c(probe_status_json("not_thurm", None, "no socket", true));
     }
@@ -1757,6 +1764,7 @@ pub unsafe extern "C" fn thurm_direct_connect_fd_with_auth(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
+    crate::ignore_sigpipe();
     let Some(fd) = take_open_fd(fd) else {
         let _key_guard = KeyCtxGuard::new(key.ctx, key_drop);
         let (_auth_guard, _) = build_auth_options(auth, false);
@@ -1795,6 +1803,7 @@ unsafe fn direct_connect_inner(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
+    crate::ignore_sigpipe();
     let key_guard = KeyCtxGuard::new(key.ctx, key_drop);
     let _auth_guard = if auth.is_null() {
         None

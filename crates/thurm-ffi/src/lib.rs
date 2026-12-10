@@ -1054,6 +1054,22 @@ pub(crate) fn error_json(e: impl std::fmt::Display) -> String {
     serde_json::json!({ "error": e.to_string() }).to_string()
 }
 
+/// Ignores `SIGPIPE` once per process so broken pipes/sockets return `EPIPE` instead of killing
+/// host processes (like `Thurm.app` on macOS or iOS) that start with `SIGPIPE = SIG_DFL`.
+pub(crate) fn ignore_sigpipe() {
+    #[cfg(unix)]
+    {
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| {
+            // SAFETY: `SIG_IGN` is a valid disposition for `SIGPIPE`; installing it once
+            // process-wide matches Rust's standard runtime default.
+            unsafe {
+                libc::signal(libc::SIGPIPE, libc::SIG_IGN);
+            }
+        });
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_connect(
     daemon_path: *const c_char,
@@ -1063,6 +1079,7 @@ pub unsafe extern "C" fn thurm_connect(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
+    crate::ignore_sigpipe();
     let socket = thurm_config::socket_path();
     #[cfg(feature = "desktop")]
     let caps: &[&str] = &[
@@ -1101,6 +1118,7 @@ pub unsafe extern "C" fn thurm_connect_socket(
     ctx: *mut c_void,
     err: *mut *mut c_char,
 ) -> *mut thurm_client {
+    crate::ignore_sigpipe();
     let Some(socket) = (unsafe { opt_str(socket) }) else {
         if !err.is_null() {
             unsafe { *err = into_c("no socket".into()) };

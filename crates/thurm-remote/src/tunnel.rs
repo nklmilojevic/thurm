@@ -1890,7 +1890,7 @@ struct RelayShared {
     /// Every accepted local connection, from accept on, so stopping closes each one, even one
     /// still dialing.
     conns: Mutex<HashMap<u64, UnixStream>>,
-    wake_w: OwnedFd,
+    wake_w: Mutex<Option<OwnedFd>>,
     preopened: Mutex<Option<Preopened>>,
 }
 
@@ -1901,7 +1901,7 @@ impl RelayShared {
             failure: Mutex::new(None),
             route: Mutex::new(None),
             conns: Mutex::new(HashMap::new()),
-            wake_w,
+            wake_w: Mutex::new(Some(wake_w)),
             preopened: Mutex::new(preopened),
         }
     }
@@ -1997,14 +1997,7 @@ impl Relay {
 impl Drop for Relay {
     fn drop(&mut self) {
         self.shared.stop.store(true, Ordering::Release);
-        let b = [1u8];
-        unsafe {
-            libc::write(
-                self.shared.wake_w.as_raw_fd(),
-                b.as_ptr().cast(),
-                b.len(),
-            );
-        }
+        drop(self.shared.wake_w.lock().take());
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -2106,7 +2099,7 @@ struct SshFrontShared {
     backend: PathBuf,
     preopened: Mutex<Option<UnixStream>>,
     conns: Mutex<Vec<UnixStream>>,
-    wake_w: OwnedFd,
+    wake_w: Mutex<Option<OwnedFd>>,
 }
 
 struct SshFrontRelay {
@@ -2157,7 +2150,7 @@ impl SshFrontRelay {
             backend,
             preopened: Mutex::new(Some(pre_stream)),
             conns: Mutex::new(Vec::new()),
-            wake_w,
+            wake_w: Mutex::new(Some(wake_w)),
         });
         let ours = shared.clone();
         let thread = match std::thread::Builder::new()
@@ -2255,10 +2248,7 @@ impl SshFrontRelay {
     fn restore_direct(&mut self) {
         self.shared.stop_accept.store(true, Ordering::Release);
         drop(self.shared.preopened.lock().take());
-        let b = [1u8];
-        unsafe {
-            libc::write(self.shared.wake_w.as_raw_fd(), b.as_ptr().cast(), b.len());
-        }
+        drop(self.shared.wake_w.lock().take());
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -2273,10 +2263,7 @@ impl Drop for SshFrontRelay {
         self.shared.stop_accept.store(true, Ordering::Release);
         self.shared.shutdown_active.store(true, Ordering::Release);
         drop(self.shared.preopened.lock().take());
-        let b = [1u8];
-        unsafe {
-            libc::write(self.shared.wake_w.as_raw_fd(), b.as_ptr().cast(), b.len());
-        }
+        drop(self.shared.wake_w.lock().take());
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
@@ -2825,12 +2812,7 @@ impl Inner {
                             s.drain(..cut);
                         }
                     }
-                    if let Some(ref w) = eof_w {
-                        let b = [1u8];
-                        unsafe {
-                            libc::write(w.as_raw_fd(), b.as_ptr().cast(), b.len());
-                        }
-                    }
+                    drop(eof_w);
                     if let Some(inner) = inner_weak.upgrade() {
                         let _w = inner.wake.lock();
                         eof_flag.store(true, Ordering::Release);
@@ -4849,8 +4831,7 @@ mod tests {
             let mut s = String::new();
             let _ = pipe2.read_to_string(&mut s);
             *sink2.lock() = s;
-            let b = [1u8];
-            unsafe { libc::write(eof_w2.as_raw_fd(), b.as_ptr().cast(), b.len()) };
+            drop(eof_w2);
         });
         let _ = reader2.join();
         let _ = child2.wait();
