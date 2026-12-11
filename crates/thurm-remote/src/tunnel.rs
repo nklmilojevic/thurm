@@ -736,6 +736,7 @@ pub enum Transport {
     #[serde(rename = "wireguard")]
     WireGuard,
     Direct,
+    Iroh,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
@@ -855,10 +856,12 @@ impl Status {
 fn transport_of(remote: &RemoteConfig) -> Transport {
     if remote.mode == thurm_config::RemoteMode::Direct {
         Transport::Direct
-    } else if remote.wireguard.is_some() {
-        Transport::WireGuard
     } else if remote.tailnet.is_some() {
         Transport::Tailnet
+    } else if remote.iroh.is_some() {
+        Transport::Iroh
+    } else if remote.wireguard.is_some() {
+        Transport::WireGuard
     } else {
         Transport::Ssh
     }
@@ -959,13 +962,25 @@ fn hello_stream_cancellable(
 
 const MAX_HELLO_SKIP_FRAMES: usize = 64;
 
-struct DeadlineStream<'a> {
+pub(crate) struct DeadlineStream<'a> {
     stream: &'a mut UnixStream,
     deadline: Instant,
     cancel: Option<&'a AtomicBool>,
 }
 
-impl DeadlineStream<'_> {
+impl<'a> DeadlineStream<'a> {
+    pub(crate) fn new(
+        stream: &'a mut UnixStream,
+        deadline: Instant,
+        cancel: Option<&'a AtomicBool>,
+    ) -> Self {
+        Self {
+            stream,
+            deadline,
+            cancel,
+        }
+    }
+
     fn remaining(&self) -> std::io::Result<Duration> {
         if self.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err(std::io::Error::new(
@@ -1031,7 +1046,7 @@ impl std::io::Write for DeadlineStream<'_> {
 /// read/write timeouts before returning `(Some(stream), Hello)` so the stream can be spliced
 /// cleanly. If the optional `Request::DaemonId` exchange fails or times out, returns `(None, Hello)`
 /// so callers never splice a mid-frame or desynchronized stream.
-fn hello_stream_reusable(
+pub(crate) fn hello_stream_reusable(
     stream: UnixStream,
     timeout: Duration,
     identify: bool,
@@ -1174,7 +1189,7 @@ pub enum PingError {
     Protocol(u32),
 }
 
-fn mismatched_protocol(error: &str) -> Option<u32> {
+pub(crate) fn mismatched_protocol(error: &str) -> Option<u32> {
     let rest = error.split("protocol mismatch: daemon ").nth(1)?;
     rest.split(|c: char| !c.is_ascii_digit())
         .next()?
@@ -1276,6 +1291,7 @@ struct Inner {
     listener: Listener,
     write_state: bool,
     remote_dir: Option<PathBuf>,
+    iroh_override: Option<(thurm_iroh::IrohClient, thurm_iroh::IrohTarget)>,
 }
 
 /// Where one connection attempt goes, read at once ([`Inner::destination`]).
@@ -1285,6 +1301,7 @@ struct Destination {
     ssh: Option<Ssh>,
     socket: Option<String>,
     tailnet: Option<String>,
+    iroh: Option<thurm_config::IrohRemoteTarget>,
     wireguard_name: Option<String>,
     wireguard_config: Option<thurm_config::WireGuardConfig>,
 }
@@ -1317,7 +1334,29 @@ impl Supervisor {
         write_state: bool,
         listener: impl Fn(&Status) + Send + Sync + 'static,
     ) -> Supervisor {
-        Self::start_inner(remote, ssh, wireguard, write_state, None, listener)
+        Self::start_inner(remote, ssh, wireguard, write_state, None, None, listener)
+    }
+
+    /// Starts supervising an Iroh remote with an explicit [`thurm_iroh::IrohClient`] and
+    /// [`thurm_iroh::IrohTarget`] (used for deterministic offline loopback tests).
+    #[doc(hidden)]
+    pub fn start_with_iroh(
+        remote: RemoteConfig,
+        remote_dir: Option<PathBuf>,
+        write_state: bool,
+        client: thurm_iroh::IrohClient,
+        target: thurm_iroh::IrohTarget,
+        listener: impl Fn(&Status) + Send + Sync + 'static,
+    ) -> Supervisor {
+        Self::start_inner(
+            remote,
+            None,
+            None,
+            write_state,
+            remote_dir,
+            Some((client, target)),
+            listener,
+        )
     }
 
     #[cfg(test)]
@@ -1327,7 +1366,7 @@ impl Supervisor {
         remote_dir: PathBuf,
         listener: impl Fn(&Status) + Send + Sync + 'static,
     ) -> Supervisor {
-        Self::start_inner(remote, ssh, None, false, Some(remote_dir), listener)
+        Self::start_inner(remote, ssh, None, false, Some(remote_dir), None, listener)
     }
 
     fn start_inner(
@@ -1336,6 +1375,7 @@ impl Supervisor {
         wireguard: Option<thurm_config::WireGuardConfig>,
         write_state: bool,
         remote_dir: Option<PathBuf>,
+        iroh_override: Option<(thurm_iroh::IrohClient, thurm_iroh::IrohTarget)>,
         listener: impl Fn(&Status) + Send + Sync + 'static,
     ) -> Supervisor {
         let mut initial = Status::new(&remote);
@@ -1362,6 +1402,7 @@ impl Supervisor {
             listener: Box::new(listener),
             write_state,
             remote_dir,
+            iroh_override,
         });
         let run = inner.clone();
         let name = run.remote.lock().name.clone();
@@ -1425,6 +1466,18 @@ impl Supervisor {
         if wake_wg {
             crate::wireguard::WgPool::shared().notify_waiters();
         }
+        if mode.should_probe() {
+            let is_iroh = {
+                let r = self.inner.remote.lock();
+                r.tailnet.is_none() && r.iroh.is_some()
+            };
+            if is_iroh {
+                crate::iroh::notify_iroh_network_change();
+                if let Some((ref client, _)) = self.inner.iroh_override {
+                    client.network_change();
+                }
+            }
+        }
     }
 
     /// The destination settings now in force; a status of a connection made with them, or later
@@ -1466,6 +1519,7 @@ impl Supervisor {
             let moved = cur.host != remote.host
                 || cur.socket != remote.socket
                 || cur.tailnet != remote.tailnet
+                || cur.iroh != remote.iroh
                 || cur.wireguard != remote.wireguard
                 || *cur_wg != wireguard;
             let changed = moved || cur.enabled != remote.enabled;
@@ -1718,7 +1772,7 @@ fn cloexec_nonblocking_pipe() -> std::io::Result<(OwnedFd, OwnedFd)> {
     Ok((r, w))
 }
 
-fn poll_fds(fds: &mut [libc::pollfd], timeout_ms: libc::c_int) -> std::io::Result<libc::c_int> {
+pub(crate) fn poll_fds(fds: &mut [libc::pollfd], timeout_ms: libc::c_int) -> std::io::Result<libc::c_int> {
     loop {
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout_ms) };
         if rc >= 0 {
@@ -1860,6 +1914,7 @@ impl TunnelWaiter {
 enum Link {
     Ssh(Tunnel),
     Tailnet(Relay),
+    Iroh(crate::iroh::IrohRelay),
 }
 
 /// A tailnet host's tunnel: each connection to the local socket gets its own connection over
@@ -2009,7 +2064,7 @@ impl Drop for Relay {
     }
 }
 
-fn preopened_healthy(stream: &UnixStream) -> bool {
+pub(crate) fn preopened_healthy(stream: &UnixStream) -> bool {
     let mut fds = [libc::pollfd {
         fd: stream.as_raw_fd(),
         events: libc::POLLIN | libc::POLLERR | libc::POLLHUP,
@@ -2276,7 +2331,7 @@ impl Drop for SshFrontRelay {
 }
 
 /// Copies both ways until either side ends, then closes both.
-fn splice(a: UnixStream, b: UnixStream) {
+pub(crate) fn splice(a: UnixStream, b: UnixStream) {
     let (Ok(mut a_rd), Ok(mut b_rd)) = (a.try_clone(), b.try_clone()) else {
         return;
     };
@@ -2379,6 +2434,7 @@ impl Inner {
                         let ended = match current {
                             Link::Ssh(tunnel) => self.hold(tunnel),
                             Link::Tailnet(relay) => self.hold_relay(relay),
+                            Link::Iroh(relay) => self.hold_iroh_relay(relay),
                         };
                         if let HoldOutcome::Replaced(new_tunnel) = ended {
                             attempt = 0;
@@ -2586,6 +2642,22 @@ impl Inner {
         }
     }
 
+    /// Registers a cancellation token for an active post-connect health probe without clearing
+    /// any already-queued kick in `WakeState::pending`.
+    fn begin_probe_cancel(&self) -> ConnectCancelGuard<'_> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut w = self.wake.lock();
+        if self.stopped() || self.reconfigured.load(Ordering::SeqCst) {
+            cancel.store(true, Ordering::Release);
+        } else {
+            w.in_flight_cancel = Some(cancel.clone());
+        }
+        ConnectCancelGuard {
+            inner: self,
+            cancel,
+        }
+    }
+
     /// The destination now: its ssh target, socket, tailnet address and settings number, all
     /// read under the one lock `update` changes them under.
     fn destination(&self) -> Destination {
@@ -2596,6 +2668,7 @@ impl Inner {
             ssh: self.ssh.lock().clone(),
             socket: remote.socket.clone(),
             tailnet: remote.tailnet.clone(),
+            iroh: remote.iroh.clone(),
             wireguard_name: remote.wireguard.clone(),
             wireguard_config: wg_cfg,
         }
@@ -2612,18 +2685,119 @@ impl Inner {
         let guard = self.begin_connect();
         let dest = self.destination();
         *self.connecting.lock() = Some(dest.clone());
+        let remote_name = self.remote.lock().name.clone();
         if dest.tailnet.is_some() && dest.wireguard_name.is_some() {
             return Err(Failure::Attention(format!(
                 "remote {:?} cannot combine tailnet and wireguard transports",
-                self.remote.lock().name
+                remote_name
             )));
         }
-        match &dest.tailnet {
-            Some(t) => self.connect_tailnet(t).map(Link::Tailnet),
-            None => self
-                .connect_ssh(&dest, &guard.cancel, attempt)
-                .map(Link::Ssh),
+        if dest.tailnet.is_some() && dest.iroh.is_some() {
+            return Err(Failure::Attention(format!(
+                "remote {:?} cannot combine tailnet and iroh transports",
+                remote_name
+            )));
         }
+        if dest.iroh.is_some() && dest.wireguard_name.is_some() {
+            return Err(Failure::Attention(format!(
+                "remote {:?} cannot combine iroh and wireguard transports",
+                remote_name
+            )));
+        }
+        if self.remote.lock().mode == thurm_config::RemoteMode::Direct && dest.iroh.is_some() {
+            return Err(Failure::Attention(format!(
+                "remote {:?} cannot combine mode = \"direct\" with iroh transport",
+                remote_name
+            )));
+        }
+        if let Some(t) = &dest.tailnet {
+            self.connect_tailnet(t).map(Link::Tailnet)
+        } else if let Some(iroh) = &dest.iroh {
+            self.connect_iroh(iroh, &guard.cancel).map(Link::Iroh)
+        } else {
+            self.connect_ssh(&dest, &guard.cancel, attempt)
+                .map(Link::Ssh)
+        }
+    }
+
+    /// Probes the daemon over a dedicated Iroh QUIC stream (`Hello` + `DaemonId` + `Ping`),
+    /// closes the probe stream, and starts an [`crate::iroh::IrohRelay`] on the local socket so
+    /// each accepted local client gets a fresh QUIC stream.
+    fn connect_iroh(
+        &self,
+        iroh: &thurm_config::IrohRemoteTarget,
+        cancel: &AtomicBool,
+    ) -> Result<crate::iroh::IrohRelay, Failure> {
+        if self.stopped() || cancel.load(Ordering::Acquire) {
+            return Err(Failure::Cancelled);
+        }
+        let name = self.remote.lock().name.clone();
+        let (client, target) = match &self.iroh_override {
+            Some((client, target)) => (client.clone(), target.clone()),
+            None => {
+                let target =
+                    crate::iroh::target_from_config(iroh).map_err(Failure::Attention)?;
+                let client =
+                    crate::iroh::shared_iroh_client().map_err(Failure::Attention)?;
+                (client, target)
+            }
+        };
+        self.prepare_remote_dir()
+            .map_err(|e| Failure::Attention(e.to_string()))?;
+        let checked = match crate::iroh::probe_connect_cancellable(
+            &client,
+            &target,
+            crate::iroh::CONNECT_TIMEOUT,
+            Some(cancel),
+        ) {
+            Ok(c) => c,
+            Err(crate::iroh::ProbeError::Cancelled) => return Err(Failure::Cancelled),
+            Err(crate::iroh::ProbeError::CapacityExhausted) => {
+                return Err(Failure::Transient(format!(
+                    "connecting to {name} over Iroh failed: peer stream capacity full"
+                )));
+            }
+            Err(crate::iroh::ProbeError::Failed(e)) => {
+                client.disconnect_peer(&target.endpoint_id());
+                return Err(Failure::Transient(format!(
+                    "connecting to {name} over Iroh failed: {e}"
+                )));
+            }
+        };
+        if self.stopped() || cancel.load(Ordering::Acquire) {
+            return Err(Failure::Cancelled);
+        }
+        if !checked.is_compatible() {
+            return Err(Failure::Upgrade(
+                crate::iroh::incompatible_protocol_message(&name, checked.protocol),
+            ));
+        }
+        let local = self.local_socket();
+        let _ = std::fs::remove_file(&local);
+        let listener = UnixListener::bind(&local)
+            .map_err(|e| Failure::Attention(format!("{}: {e}", local.display())))?;
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o600))
+                .map_err(|e| Failure::Attention(format!("{}: {e}", local.display())))?;
+        }
+        let relay =
+            crate::iroh::IrohRelay::start_at(listener, Some(local), client, target, &name)
+                .map_err(|e| Failure::Attention(format!("starting the iroh relay: {e}")))?;
+        let upgrade_available = !crate::install::same_build(thurm_proto::BUILD, &checked.build);
+        self.set(|s| {
+            s.tunnel_pid = None;
+            s.phase = Phase::Connected;
+            s.settings = self.connected_settings();
+            s.message = None;
+            s.retry_at = None;
+            s.remote_build = Some(checked.build);
+            s.remote_protocol = Some(checked.protocol);
+            s.upgrade_available = upgrade_available;
+            s.via = None;
+            s.daemon_id = checked.daemon_id;
+        });
+        Ok(relay)
     }
 
     /// Opens one connection over the tailnet to check the daemon there, then relays the local
@@ -3437,6 +3611,119 @@ impl Inner {
                     2 => Duration::from_millis(5),
                     _ => Duration::from_millis(10),
                 };
+            }
+        }
+    }
+
+    /// Watches a connected Iroh relay until a wake/probe or a failed dial finds the peer gone,
+    /// or the supervisor stops.
+    fn hold_iroh_relay(&self, relay: crate::iroh::IrohRelay) -> HoldOutcome {
+        loop {
+            let restart = self
+                .wait(Some(Duration::from_millis(500)))
+                .is_some_and(KickMode::should_probe);
+            if self.stopped() {
+                return HoldOutcome::Ended {
+                    reason: "stopped".into(),
+                    probe_failed: false,
+                };
+            }
+            if !self.remote.lock().enabled {
+                return HoldOutcome::Ended {
+                    reason: "disabled".into(),
+                    probe_failed: false,
+                };
+            }
+            if self.reconfigured.load(Ordering::SeqCst) {
+                return HoldOutcome::Ended {
+                    reason: "the host's settings changed".into(),
+                    probe_failed: false,
+                };
+            }
+            if !relay.local_socket_intact() {
+                // Local Unix socket was unlinked or replaced: promptly rebind the local relay
+                // without disconnecting the healthy pooled QUIC connection.
+                return HoldOutcome::Ended {
+                    reason: "local iroh relay socket disappeared".into(),
+                    probe_failed: true,
+                };
+            }
+            let failed = relay.take_failure();
+            if !restart && failed.is_none() {
+                continue;
+            }
+            if restart {
+                crate::iroh::notify_iroh_network_change();
+                relay.notify_network_change();
+            }
+            // Probe directly via IrohClient with a supervisor-owned cancellation token so health
+            // checks never consume a local relay slot, tolerate saturated QUIC stream credit, and
+            // cancel promptly on Supervisor drop/reset without evicting the pooled peer.
+            let probe_guard = self.begin_probe_cancel();
+            let probe_res = relay.probe(PROBE_TIMEOUT, &probe_guard.cancel);
+            drop(probe_guard);
+            match probe_res {
+                Ok(checked) if checked.is_compatible() => {
+                    if !relay.local_socket_intact() {
+                        return HoldOutcome::Ended {
+                            reason: "local iroh relay socket disappeared".into(),
+                            probe_failed: true,
+                        };
+                    }
+                    self.note_build(checked.build);
+                }
+                Ok(_) => {
+                    return HoldOutcome::Ended {
+                        reason: "the daemon there now speaks another protocol".into(),
+                        probe_failed: restart,
+                    };
+                }
+                Err(crate::iroh::ProbeError::CapacityExhausted) => {
+                    // Pooled QUIC connection is alive but stream capacity is temporarily full:
+                    // treat as inconclusive without disconnecting healthy active streams.
+                    if !relay.local_socket_intact() {
+                        return HoldOutcome::Ended {
+                            reason: "local iroh relay socket disappeared".into(),
+                            probe_failed: true,
+                        };
+                    }
+                }
+                Err(crate::iroh::ProbeError::Cancelled) => {
+                    // Never disconnect the pooled peer on cancellation; inspect why we cancelled.
+                    if self.stopped() {
+                        return HoldOutcome::Ended {
+                            reason: "stopped".into(),
+                            probe_failed: false,
+                        };
+                    }
+                    if !self.remote.lock().enabled {
+                        return HoldOutcome::Ended {
+                            reason: "disabled".into(),
+                            probe_failed: false,
+                        };
+                    }
+                    if self.reconfigured.load(Ordering::SeqCst) {
+                        return HoldOutcome::Ended {
+                            reason: "the host's settings changed".into(),
+                            probe_failed: false,
+                        };
+                    }
+                }
+                Err(crate::iroh::ProbeError::Failed(e)) => {
+                    relay.disconnect_peer();
+                    let latest = relay.take_failure().or(failed);
+                    let reason = match latest {
+                        Some(crate::iroh::IrohRelayFailure::Open(m)) => {
+                            format!("iroh connection failed: {m}")
+                        }
+                        Some(crate::iroh::IrohRelayFailure::Local(m)) => m,
+                        None => format!("the connection stopped answering ({e})"),
+                    };
+                    return HoldOutcome::Ended {
+                        reason,
+                        probe_failed: restart,
+                    };
+                }
             }
         }
     }
@@ -4757,6 +5044,7 @@ mod tests {
             write_state: false,
             listener: Box::new(|_| {}),
             remote_dir: None,
+            iroh_override: None,
         };
 
         // 1. Socket creation wakes kqueue/poll and completes without waiting for a 50ms sleep.
@@ -5782,6 +6070,7 @@ mod tests {
             listener: Box::new(|_| {}),
             write_state: false,
             remote_dir: Some(dir.clone()),
+            iroh_override: None,
         };
 
         let target = thurm_config::parse_remote_tailnet("ws://127.0.0.1:1").unwrap();
@@ -6259,6 +6548,7 @@ mod tests {
             listener: Box::new(|_| {}),
             write_state: false,
             remote_dir: Some(dir.clone()),
+            iroh_override: None,
         };
         let cancel = AtomicBool::new(false);
         let eff1 = inner.verified_effective_config(&ssh, 0, &cancel).unwrap();
@@ -6451,6 +6741,7 @@ mod tests {
                     listener: Box::new(|_| {}),
                     write_state: false,
                     remote_dir: Some(dir.clone()),
+                    iroh_override: None,
                 });
                 let mut tunnel = inner
                     .spawn_ssh_tunnel(

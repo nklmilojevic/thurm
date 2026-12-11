@@ -147,6 +147,62 @@ pub fn write_setting(key: &str, value: &str) -> Result<(), String> {
     edit_config(|text| with_setting(text, key, value))
 }
 
+/// Persists a batch of `(key, toml_value_literal)` settings as a single atomic config edit.
+///
+/// Chooses one destination under `.settings.toml.lock`: uses `settings.toml` whenever `config.toml`
+/// is read-only, any key is `ai.api_key`, or `settings.toml` already overrides any requested key;
+/// otherwise edits `config.toml` directly. Validates the full resulting configuration before
+/// writing so partial updates never hit disk.
+pub fn write_settings(updates: &[(&str, &str)]) -> Result<(), String> {
+    if updates.is_empty() {
+        return Ok(());
+    }
+    let config = config_path();
+    let _lock = overlay::lock_beside(&config)?;
+    let overlay_text = overlay::read(&overlay::path_beside(&config)).unwrap_or_default();
+    let use_overlay = config_read_only(&config)
+        || updates
+            .iter()
+            .any(|&(k, _)| k == "ai.api_key" || overlay::holds(&overlay_text, k));
+    if use_overlay {
+        let mut batch = Vec::with_capacity(updates.len());
+        for &(key, value) in updates {
+            let literal = if key == "ai.api_key" {
+                let parsed: toml_edit::Value =
+                    value.parse().map_err(|e: toml_edit::TomlError| {
+                        format!("{key}: invalid TOML value ({})", e.message())
+                    })?;
+                match parsed.as_str() {
+                    Some(s) if s.trim().is_empty() => None,
+                    _ => Some(value),
+                }
+            } else {
+                Some(value)
+            };
+            batch.push((key, literal));
+        }
+        return overlay::write_batch_locked(&config, &batch);
+    }
+
+    let path = ensure_default_config().map_err(|e| e.to_string())?;
+    let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let mut out = text;
+    for &(key, value) in updates {
+        out = with_setting(&out, key, value)?;
+    }
+    let has_secrets = overlay::has_inline_secrets(&out);
+    let res = if has_secrets {
+        replace_file_private(&path, out.as_bytes())
+    } else {
+        replace_file(&path, out.as_bytes())
+    }
+    .map_err(|e| format!("{}: {e}", path.display()));
+    if has_secrets {
+        crate::wireguard::zeroize_string(&mut out);
+    }
+    res
+}
+
 /// Whether the settings overlay beside `config` sets `key`. An overlay that can't be read is
 /// skipped by loading too (with a warning), so it holds nothing here either.
 pub(crate) fn overlay_holds(config: &Path, key: &str) -> bool {

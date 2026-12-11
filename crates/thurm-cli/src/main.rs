@@ -14,6 +14,7 @@ mod diff;
 mod events;
 mod ext;
 mod hook_pgrp;
+mod iroh;
 mod layouts;
 mod mcp;
 mod migrate;
@@ -124,11 +125,12 @@ enum RemoteCmd {
     /// Pass `--mode direct` for plain SSH/Mosh hosts without `thurmd`.
     Add {
         name: String,
-        /// The host's address. With --tailnet, its ssh target, still used to install, check
-        /// and hand off; its host is the peer's name when --tailnet has none. With --mode direct,
-        /// user@host, host:port, [::1]:port, ssh://user@host:port, or an ssh Host alias.
-        #[arg(value_name = "ADDRESS")]
-        address: String,
+        /// The host's address. Required unless `--iroh` is set. With `--tailnet` or `--iroh`,
+        /// its ssh target, still used to install, check and hand off; its host is the peer's name
+        /// when `--tailnet` has none. With `--mode direct`, user@host, host:port, [::1]:port,
+        /// ssh://user@host:port, or an ssh Host alias.
+        #[arg(value_name = "ADDRESS", required_unless_present = "iroh")]
+        address: Option<String>,
         /// The daemon's socket there (default: what `thurm socket-path` prints there).
         #[arg(long)]
         socket: Option<String>,
@@ -138,11 +140,17 @@ enum RemoteCmd {
         /// this Mac's Tailscale.
         #[arg(long, num_args = 0..=1, default_missing_value = "", value_name = "PEER|URL")]
         tailnet: Option<String>,
+        /// Reach the daemon peer-to-peer over Iroh QUIC using its 64-char hex EndpointId.
+        #[arg(long, value_name = "ENDPOINT_ID", conflicts_with = "tailnet")]
+        iroh: Option<String>,
+        /// Optional custom `https://` Iroh relay URL (requires `--iroh`).
+        #[arg(long, value_name = "URL", requires = "iroh")]
+        iroh_relay: Option<String>,
         /// Sidebar icon for this host (e.g. mac-studio, mac-mini, macbook, server, or an SF Symbol).
         #[arg(long, value_name = "ICON")]
         icon: Option<String>,
         /// Route SSH connections to this host through a `[wireguard.<profile>]` tunnel.
-        #[arg(long, value_name = "PROFILE", conflicts_with = "tailnet")]
+        #[arg(long, value_name = "PROFILE", conflicts_with_all = ["tailnet", "iroh"])]
         wireguard: Option<String>,
         /// Connection mode: `thurmd` (remote daemon, default) or `direct` (pure-Rust SSH/Mosh).
         #[arg(long, value_enum, default_value_t = CliRemoteMode::Thurmd)]
@@ -725,6 +733,11 @@ enum Cmd {
         #[command(subcommand)]
         action: tailscale::TailscaleCmd,
     },
+    /// Serve this daemon peer-to-peer over Iroh QUIC and manage authorized peers.
+    Iroh {
+        #[command(subcommand)]
+        action: iroh::IrohCmd,
+    },
     /// Pair the phone with this host directly: a QR code (and link) for the Thurm app, with this
     /// daemon's Tailscale address. Needs `thurm tailscale on`; the phone connects over Tailscale,
     /// signed in to the same account.
@@ -1300,6 +1313,11 @@ fn run(cli: Cli) -> R {
                     .into(),
             );
         }
+        if matches!(cli.cmd, Cmd::Iroh { .. }) {
+            return Err(
+                "iroh commands manage this machine's local daemon and config; drop --remote".into(),
+            );
+        }
     }
     match cli.cmd {
         Cmd::Events { pane, filter } => events::run(remote.as_deref(), pane, &filter),
@@ -1310,6 +1328,12 @@ fn run(cli: Cli) -> R {
         Cmd::Tailscale {
             action: tailscale::TailscaleCmd::Nc { host, port },
         } => tailscale::nc(&host, port),
+        Cmd::Iroh {
+            action:
+                action @ (iroh::IrohCmd::Id { client: true }
+                | iroh::IrohCmd::Enable { .. }
+                | iroh::IrohCmd::Disable),
+        } => iroh::run_local(action, json),
         Cmd::Attach { pane } => attach::run(pane, remote.as_deref(), json),
         Cmd::Clip { action } => clip::run(action, remote.is_some()),
         Cmd::Cp { force, paths } => cp::run(&paths, force, json),
@@ -1329,6 +1353,8 @@ fn run(cli: Cli) -> R {
                 address,
                 socket,
                 tailnet,
+                iroh,
+                iroh_relay,
                 icon,
                 wireguard,
                 mode,
@@ -1342,9 +1368,11 @@ fn run(cli: Cli) -> R {
                 no,
             } => remote::add(remote::AddOptions {
                 name,
-                address,
+                address: address.unwrap_or_default(),
                 socket,
                 tailnet,
+                iroh,
+                iroh_relay,
                 icon,
                 wireguard,
                 mode: mode.into(),
@@ -2817,6 +2845,7 @@ fn run_connected(c: &Client, cmd: Cmd, json: bool, remote: Option<&str>) -> R {
         }
         Cmd::Layout { action } => return layouts::run(c, action),
         Cmd::Tailscale { action } => return tailscale::run(c, action, json),
+        Cmd::Iroh { action } => return iroh::run_connected(c, action, json),
         Cmd::Share(args) => return share::run(c, args, json),
         Cmd::Whoami => return tailscale::whoami(c, json),
         Cmd::Pair { name, link } => return pair::run(c, name, link, json),
@@ -3978,6 +4007,168 @@ mod tests {
                 "--add",
                 "--yes",
                 "--no",
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn iroh_subcommands_and_remote_add_iroh_parse() {
+        let valid_id = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+
+        let status = Cli::try_parse_from(["thurm", "iroh", "status", "--json"]).unwrap();
+        assert!(status.json);
+        assert!(matches!(
+            status.cmd,
+            Cmd::Iroh {
+                action: iroh::IrohCmd::Status
+            }
+        ));
+
+        let id_daemon = Cli::try_parse_from(["thurm", "iroh", "id"]).unwrap();
+        assert!(matches!(
+            id_daemon.cmd,
+            Cmd::Iroh {
+                action: iroh::IrohCmd::Id { client: false }
+            }
+        ));
+
+        let id_client = Cli::try_parse_from(["thurm", "iroh", "id", "--client"]).unwrap();
+        assert!(matches!(
+            id_client.cmd,
+            Cmd::Iroh {
+                action: iroh::IrohCmd::Id { client: true }
+            }
+        ));
+
+        let enable = Cli::try_parse_from([
+            "thurm",
+            "iroh",
+            "enable",
+            "--relay",
+            "https://relay.example.com",
+            "--no-discovery",
+        ])
+        .unwrap();
+        assert!(matches!(
+            enable.cmd,
+            Cmd::Iroh {
+                action: iroh::IrohCmd::Enable {
+                    relay: Some(ref r),
+                    no_discovery: true,
+                    discovery: false,
+                }
+            } if r == "https://relay.example.com"
+        ));
+
+        let enable_disc = Cli::try_parse_from(["thurm", "iroh", "enable", "--discovery"]).unwrap();
+        assert!(matches!(
+            enable_disc.cmd,
+            Cmd::Iroh {
+                action: iroh::IrohCmd::Enable {
+                    relay: None,
+                    no_discovery: false,
+                    discovery: true,
+                }
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["thurm", "iroh", "enable", "--no-discovery", "--discovery"])
+                .is_err()
+        );
+
+        let disable = Cli::try_parse_from(["thurm", "iroh", "disable"]).unwrap();
+        assert!(matches!(
+            disable.cmd,
+            Cmd::Iroh {
+                action: iroh::IrohCmd::Disable
+            }
+        ));
+
+        let auth =
+            Cli::try_parse_from(["thurm", "iroh", "authorize", "iphone", valid_id]).unwrap();
+        assert!(matches!(
+            auth.cmd,
+            Cmd::Iroh {
+                action: iroh::IrohCmd::Authorize {
+                    ref name,
+                    ref endpoint_id,
+                }
+            } if name == "iphone" && endpoint_id == valid_id
+        ));
+
+        let revoke = Cli::try_parse_from(["thurm", "iroh", "revoke", "iphone"]).unwrap();
+        assert!(matches!(
+            revoke.cmd,
+            Cmd::Iroh {
+                action: iroh::IrohCmd::Revoke { ref name }
+            } if name == "iphone"
+        ));
+
+        let add_iroh_only = Cli::try_parse_from([
+            "thurm",
+            "remote",
+            "add",
+            "studio",
+            "--iroh",
+            valid_id,
+            "--iroh-relay",
+            "https://relay.example.com",
+        ])
+        .unwrap();
+        assert!(matches!(
+            add_iroh_only.cmd,
+            Cmd::Remote {
+                action: RemoteCmd::Add {
+                    ref name,
+                    address: None,
+                    iroh: Some(ref id),
+                    iroh_relay: Some(ref relay),
+                    ..
+                }
+            } if name == "studio" && id == valid_id && relay == "https://relay.example.com"
+        ));
+
+        // Missing both ADDRESS and --iroh must fail; --iroh-relay without --iroh must fail;
+        // combining --iroh with --tailnet or --wireguard must fail.
+        assert!(Cli::try_parse_from(["thurm", "remote", "add", "studio"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "thurm",
+                "remote",
+                "add",
+                "studio",
+                "user@host",
+                "--iroh-relay",
+                "https://relay.example.com",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "thurm",
+                "remote",
+                "add",
+                "studio",
+                "user@host",
+                "--iroh",
+                valid_id,
+                "--tailnet",
+                "mini",
+            ])
+            .is_err()
+        );
+        assert!(
+            Cli::try_parse_from([
+                "thurm",
+                "remote",
+                "add",
+                "studio",
+                "user@host",
+                "--iroh",
+                valid_id,
+                "--wireguard",
+                "home",
             ])
             .is_err()
         );

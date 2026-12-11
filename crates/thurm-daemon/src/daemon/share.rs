@@ -983,6 +983,7 @@ impl Daemon {
             | Request::TailscaleRename { .. }
             | Request::IrohStatus
             | Request::IrohAuthorizePeer { .. }
+            | Request::IrohRevokePeer { .. }
             | Request::TailnetDiscover(_)
             | Request::HostBookGet
             | Request::HostBookSyncPush(_)
@@ -1066,9 +1067,7 @@ impl Daemon {
                     if let Some(s) = c.socket.lock().as_ref() {
                         let _ = s.shutdown(std::net::Shutdown::Read);
                     }
-                    if let Some(s) = c.wg_socket.lock().as_ref() {
-                        let _ = s.shutdown(std::net::Shutdown::Both);
-                    }
+                    c.shutdown_remote();
                 }
             }
             for peer_id in peer_ids {

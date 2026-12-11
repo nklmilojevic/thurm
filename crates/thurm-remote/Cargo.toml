@@ -12,6 +12,7 @@ thurm-config.workspace = true
 thurm-client.workspace = true
 thurm-tailnet-client.workspace = true
 thurm-wg.workspace = true
+thurm-iroh.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 parking_lot.workspace = true

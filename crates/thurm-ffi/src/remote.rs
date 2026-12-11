@@ -1856,6 +1856,7 @@ fn call(c: Call) -> Result<Value, String> {
             let candidate = add::Candidate {
                 ssh_target: entry.ssh_target().map(str::to_owned),
                 tailnet: entry.tailnet.clone(),
+                iroh_endpoint_id: entry.iroh.as_ref().map(|i| i.endpoint_id.clone()),
                 daemon_id: entry.daemon_id.clone(),
             };
             add::check_new(&entry.name, &candidate, &cfg.remote).map_err(|e| e.to_string())?;
@@ -2197,6 +2198,7 @@ fn add_ssh(
     let candidate = add::Candidate {
         ssh_target: Some(target.to_owned()),
         tailnet: None,
+        iroh_endpoint_id: None,
         daemon_id: host.info.as_ref().and_then(|i| i.daemon_id.clone()),
     };
     add::check_new(name, &candidate, &cfg.remote)?;

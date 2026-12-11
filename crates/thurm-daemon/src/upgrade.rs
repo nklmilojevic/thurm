@@ -307,15 +307,9 @@ pub fn perform(
     };
     // Stop reading the PTYs and parse what was read: the terminals are then serialized with
     // nothing lost, and the output that follows stays in the kernel for the new image. Readers
-    // resume if we return (the upgrade didn't happen).
-    struct Resume<'a>(&'a Daemon);
-    impl Drop for Resume<'_> {
-        fn drop(&mut self) {
-            self.0.set_handing_over(false);
-            self.0.resume_readers();
-        }
-    }
-    let _resume = Resume(daemon);
+    // resume and any listener reload deferred during handoff is replayed if we return (the
+    // upgrade didn't happen).
+    let _resume = begin_handoff_abort_guard(daemon);
     if !daemon.quiesce_readers(QUIESCE_STALL, QUIESCE_LIMIT) {
         // Going on would drop what they read; the next upgrade request can try again.
         log::warn!("upgrade aborted: pane readers did not stop in time");
@@ -351,6 +345,7 @@ pub fn perform(
     }
     daemon.drain_and_reap_undo_quarantine_for_upgrade();
     let _restore_wg = stop_wireguard_with_abort_guard(daemon);
+    let _restore_iroh = stop_iroh_with_abort_guard(daemon);
     // From here to the exec no process may start: it would inherit the fds made inheritable
     // below, the key's among them.
     let _spawning = pty::SPAWN_LOCK.lock();
@@ -403,20 +398,44 @@ pub fn perform(
     let _ = std::fs::remove_file(&path);
 }
 
+struct ResumeOnAbort<'a>(&'a Daemon);
+
+impl Drop for ResumeOnAbort<'_> {
+    fn drop(&mut self) {
+        self.0.set_handing_over(false);
+        self.0.reapply_deferred_listener_configs();
+        self.0.resume_readers();
+    }
+}
+
+pub(crate) fn begin_handoff_abort_guard(daemon: &Daemon) -> impl Drop + '_ {
+    ResumeOnAbort(daemon)
+}
+
 struct RestoreWireGuardOnAbort<'a>(&'a Daemon);
 
 impl Drop for RestoreWireGuardOnAbort<'_> {
     fn drop(&mut self) {
-        let cfg = self.0.config.read().wireguard_listen.clone();
-        if let Err(e) = self.0.wireguard.configure(&cfg) {
-            log::warn!("failed to restart wireguard listener after upgrade abort: {e}");
-        }
+        self.0.restore_wireguard_after_upgrade_abort();
     }
 }
 
 pub(crate) fn stop_wireguard_with_abort_guard(daemon: &Daemon) -> impl Drop + '_ {
     daemon.wireguard.stop();
     RestoreWireGuardOnAbort(daemon)
+}
+
+struct RestoreIrohOnAbort<'a>(&'a Daemon);
+
+impl Drop for RestoreIrohOnAbort<'_> {
+    fn drop(&mut self) {
+        self.0.restore_iroh_after_upgrade_abort();
+    }
+}
+
+pub(crate) fn stop_iroh_with_abort_guard(daemon: &Daemon) -> impl Drop + '_ {
+    daemon.iroh.suspend_for_upgrade();
+    RestoreIrohOnAbort(daemon)
 }
 
 /// `N` random bytes from the system.

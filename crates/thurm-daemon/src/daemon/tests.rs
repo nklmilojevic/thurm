@@ -12863,16 +12863,16 @@ fn wireguard_evict_slow_reader_and_revoke_phone_close_wg_socket() {
         .set_read_timeout(Some(Duration::from_secs(2)))
         .unwrap();
     let (slow, _rx) = daemon.add_client();
-    *slow.wg_socket.lock() = Some(srv_tcp);
+    *slow.remote_stream.lock() = Some(RemoteStreamHandle::WireGuard(srv_tcp));
     slow.evict_slow_reader(Vec::new());
     let mut buf = [0u8; 16];
     let n = cli_tcp.read(&mut buf).unwrap_or(0);
-    assert_eq!(n, 0, "evict_slow_reader must close wg_socket");
+    assert_eq!(n, 0, "evict_slow_reader must close remote_stream");
     drop(cli_tcp);
     wg_tun.shutdown();
     wg_srv.shutdown();
 
-    // 2. RevokePhone closes mobile client's wg_socket and marks revoked.
+    // 2. RevokePhone closes mobile client's remote_stream and marks revoked.
     let (wg_srv2, wg_tun2, mut cli_tcp2, srv_tcp2, _) = free_loopback_wg_pair();
     cli_tcp2
         .set_read_timeout(Some(Duration::from_secs(2)))
@@ -12886,7 +12886,7 @@ fn wireguard_evict_slow_reader_and_revoke_phone_close_wg_socket() {
         via: Some("wireguard".into()),
         ..Default::default()
     });
-    *mobile_wg.wg_socket.lock() = Some(srv_tcp2);
+    *mobile_wg.remote_stream.lock() = Some(RemoteStreamHandle::WireGuard(srv_tcp2));
 
     let (local_cli, _rx_l) = daemon.add_client();
     let _ = daemon.dispatch(
@@ -15423,30 +15423,79 @@ mod ai_and_replay_tests {
                 result: Ok(Response::IrohStatus(s))
             }) if !s.enabled && !s.running
         ));
+        let peer_sk = thurm_iroh::generate_secret_key();
+        let peer_id = peer_sk.public().to_string();
         daemon.handle(
             &local,
             2,
             Request::IrohAuthorizePeer {
                 name: "iphone".into(),
-                endpoint_id: "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6"
-                    .into(),
+                endpoint_id: peer_id.clone(),
             },
         );
         assert!(matches!(
             rx_local.try_recv(),
             Ok(ServerMessage::Response {
                 id: 2,
-                result: Err(e)
-            }) if e.contains("not yet enabled")
+                result: Ok(Response::IrohStatus(s))
+            }) if s.paired_peers.len() == 1 && s.paired_peers[0].endpoint_id == peer_id
         ));
+
+        for (kind, via) in [
+            (thurm_proto::PrincipalKind::Tailscale, "node"),
+            (thurm_proto::PrincipalKind::WireGuard, "wireguard"),
+            (thurm_proto::PrincipalKind::Iroh, "iroh"),
+        ] {
+            let (remote_cli, rx_remote) = daemon.add_client();
+            *remote_cli.principal.lock() = Some(thurm_proto::Principal {
+                kind,
+                display: "remote-caller".into(),
+                node: Some(peer_id.clone()),
+                via: Some(via.into()),
+                ..Default::default()
+            });
+            daemon.handle(&remote_cli, 3, Request::IrohStatus);
+            assert!(matches!(
+                rx_remote.try_recv(),
+                Ok(ServerMessage::Response {
+                    id: 3,
+                    result: Err(e)
+                }) if e.contains("not allowed")
+            ));
+            daemon.handle(
+                &remote_cli,
+                4,
+                Request::IrohAuthorizePeer {
+                    name: "x".into(),
+                    endpoint_id: peer_id.clone(),
+                },
+            );
+            assert!(matches!(
+                rx_remote.try_recv(),
+                Ok(ServerMessage::Response {
+                    id: 4,
+                    result: Err(e)
+                }) if e.contains("not allowed")
+            ));
+            daemon.handle(
+                &remote_cli,
+                5,
+                Request::IrohRevokePeer { name: "x".into() },
+            );
+            assert!(matches!(
+                rx_remote.try_recv(),
+                Ok(ServerMessage::Response {
+                    id: 5,
+                    result: Err(e)
+                }) if e.contains("not allowed")
+            ));
+        }
 
         let (iroh_client, rx_iroh) = daemon.add_client();
         *iroh_client.principal.lock() = Some(thurm_proto::Principal {
             kind: thurm_proto::PrincipalKind::Iroh,
             display: "iphone".into(),
-            node: Some(
-                "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6".into(),
-            ),
+            node: Some(peer_id),
             via: Some("iroh".into()),
             ..Default::default()
         });
@@ -15497,6 +15546,195 @@ mod ai_and_replay_tests {
             assert!(!iroh_anon.is_trusted_remote_desktop_ui_with(true, |_| true));
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iroh_handle_iroh_client_rejects_ingress_magic() {
+        use std::io::Read as _;
+
+        let dir = test_dir("iroh-reject-ingress");
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let server_sk = thurm_iroh::generate_secret_key();
+        let client_sk = thurm_iroh::generate_secret_key();
+        let peer_id = thurm_iroh::PeerId::from_inner(client_sk.public());
+        let (iroh_srv, accept) =
+            thurm_iroh::IrohServerHandle::start(thurm_iroh::IrohServerConfig {
+                secret_key: server_sk,
+                relay_url: None,
+                discovery: false,
+                disable_relay: true,
+                initial_peers: vec![thurm_iroh::PeerMeta {
+                    id: peer_id,
+                    name: Some("peer-1".into()),
+                    source: thurm_iroh::PeerSource::Paired,
+                }],
+            })
+            .expect("start loopback iroh server");
+        let target = thurm_iroh::IrohTarget::from_endpoint_addr(&iroh_srv.addr()).expect("target");
+        let client = thurm_iroh::IrohClient::start_with_config(thurm_iroh::IrohClientConfig {
+            secret_key: client_sk,
+            relay_url: None,
+            discovery: false,
+            disable_relay: true,
+        })
+        .expect("start loopback iroh client");
+
+        let d_handle = Arc::clone(&daemon);
+        let peer_id_str = peer_id.to_string();
+        let srv_thread = std::thread::spawn(move || {
+            let srv_stream = accept
+                .accept_timeout(Duration::from_secs(5))
+                .expect("accept iroh stream");
+            let principal = thurm_proto::Principal {
+                kind: thurm_proto::PrincipalKind::Iroh,
+                display: "peer-1".into(),
+                node: Some(peer_id_str),
+                via: Some("iroh".into()),
+                ..Default::default()
+            };
+            crate::server::handle_iroh_client(d_handle, srv_stream, principal);
+        });
+
+        let mut cli_stream = client
+            .open_stream(&target, Duration::from_secs(5))
+            .expect("open iroh stream");
+        cli_stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        let spoof = thurm_proto::Principal {
+            kind: thurm_proto::PrincipalKind::Peer,
+            uid: Some(0),
+            display: "root".into(),
+            ..Default::default()
+        };
+        let _ = thurm_proto::tailnet::write_ingress(&mut cli_stream, &spoof);
+        let mut buf = [0u8; 32];
+        match cli_stream.read(&mut buf) {
+            Ok(0) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::UnexpectedEof
+                ) => {}
+            other => panic!(
+                "handle_iroh_client must close INGRESS_MAGIC connection (not timeout): {other:?}"
+            ),
+        }
+
+        srv_thread.join().unwrap();
+        assert!(daemon.clients.lock().is_empty());
+        drop(cli_stream);
+        client.shutdown();
+        iroh_srv.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iroh_handle_iroh_client_fails_closed_on_empty_node_and_wrong_kind() {
+        use std::io::Read as _;
+
+        let dir = test_dir("iroh-empty-node");
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let server_sk = thurm_iroh::generate_secret_key();
+        let client_sk = thurm_iroh::generate_secret_key();
+        let peer_id = thurm_iroh::PeerId::from_inner(client_sk.public());
+        let (iroh_srv, accept) =
+            thurm_iroh::IrohServerHandle::start(thurm_iroh::IrohServerConfig {
+                secret_key: server_sk,
+                relay_url: None,
+                discovery: false,
+                disable_relay: true,
+                initial_peers: vec![thurm_iroh::PeerMeta {
+                    id: peer_id,
+                    name: Some("peer-1".into()),
+                    source: thurm_iroh::PeerSource::Paired,
+                }],
+            })
+            .expect("start loopback iroh server");
+        let target = thurm_iroh::IrohTarget::from_endpoint_addr(&iroh_srv.addr()).expect("target");
+        let client = thurm_iroh::IrohClient::start_with_config(thurm_iroh::IrohClientConfig {
+            secret_key: client_sk,
+            relay_url: None,
+            discovery: false,
+            disable_relay: true,
+        })
+        .expect("start loopback iroh client");
+
+        for bad_principal in [
+            thurm_proto::Principal {
+                kind: thurm_proto::PrincipalKind::Iroh,
+                node: None,
+                ..Default::default()
+            },
+            thurm_proto::Principal {
+                kind: thurm_proto::PrincipalKind::Iroh,
+                node: Some(String::new()),
+                ..Default::default()
+            },
+            thurm_proto::Principal {
+                kind: thurm_proto::PrincipalKind::Peer,
+                node: Some(peer_id.to_string()),
+                ..Default::default()
+            },
+        ] {
+            let d_handle = Arc::clone(&daemon);
+            let mut cli_stream = client
+                .open_stream(&target, Duration::from_secs(5))
+                .expect("open stream");
+            cli_stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            // Send a valid Hello frame (not garbage bytes) so the test proves the invalid
+            // principal guard rejects the connection rather than frame decoding.
+            thurm_proto::codec::write_message(
+                &mut cli_stream,
+                &thurm_proto::Envelope {
+                    id: 1,
+                    request: Request::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        client: "invalid-principal-test".into(),
+                        ui: false,
+                        capabilities: Vec::new(),
+                    },
+                },
+            )
+            .unwrap();
+            let srv_stream = accept
+                .accept_timeout(Duration::from_secs(5))
+                .expect("accept stream");
+            crate::server::handle_iroh_client(d_handle, srv_stream, bad_principal);
+            let mut buf = [0u8; 16];
+            match cli_stream.read(&mut buf) {
+                Ok(0) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) => {}
+                other => panic!(
+                    "handle_iroh_client must reject invalid principal with EOF/close (not timeout): {other:?}"
+                ),
+            }
+            assert!(daemon.clients.lock().is_empty());
+        }
+
+        client.shutdown();
+        iroh_srv.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

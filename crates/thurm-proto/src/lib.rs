@@ -40,7 +40,8 @@ pub use share::{
     validate_share_label, validate_share_secret, validate_share_ttl,
 };
 pub use tailnet::{
-    IngressPreamble, IrohPeerInfo, IrohStatus, Principal, PrincipalKind, TailscaleStatus,
+    IngressPreamble, IrohPeerInfo, IrohRevokeOutcome, IrohStatus, Principal, PrincipalKind,
+    TailscaleStatus,
 };
 pub use todo::{
     TODO_MAX_GROUPS, TODO_MAX_ITEMS, TODO_MAX_LISTS, TODO_MAX_NAME_BYTES, TODO_MAX_TEXT_BYTES,
@@ -1516,6 +1517,9 @@ pub enum Request {
         name: String,
         endpoint_id: String,
     },
+    /// Revoke paired Iroh peer(s) matching `name` on this daemon. Local-only.
+    /// Answers [`Response::IrohRevokeOutcome`].
+    IrohRevokePeer { name: String },
 }
 
 /// Extended action for [`Request::AnswerPermissionWith`].
@@ -1836,6 +1840,8 @@ pub enum Response {
     /// Status of the daemon's Iroh peer-to-peer QUIC listener ([`Request::IrohStatus`],
     /// [`Request::IrohAuthorizePeer`]).
     IrohStatus(IrohStatus),
+    /// Result of revoking paired Iroh peer(s) ([`Request::IrohRevokePeer`]).
+    IrohRevokeOutcome(IrohRevokeOutcome),
 }
 
 /// Redacted asciicast v2 (`.cast`) session recording returned by [`Request::ExportReplay`]
@@ -5649,7 +5655,7 @@ mod tests {
             serde_json::to_string(v).unwrap()
         }
 
-        // Pin Postcard variant tags (LEB128 varint for enum indices 134 and 135) for wire stability.
+        // Pin Postcard variant tags (LEB128 varint for enum indices 134, 135, 136) for wire stability.
         let reqs = [
             (134u32, Request::IrohStatus),
             (
@@ -5658,6 +5664,12 @@ mod tests {
                     name: "iphone".into(),
                     endpoint_id:
                         "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6".into(),
+                },
+            ),
+            (
+                136u32,
+                Request::IrohRevokePeer {
+                    name: "iphone".into(),
                 },
             ),
         ];
@@ -5704,5 +5716,18 @@ mod tests {
         assert_eq!(bytes[0], 54u8);
         let back: Response = postcard::from_bytes(&bytes).unwrap();
         assert_eq!(to_json(&back), to_json(&resp));
+
+        let revoke_resp = Response::IrohRevokeOutcome(IrohRevokeOutcome {
+            removed_paired: 1,
+            revoked_endpoint_ids: Vec::new(),
+            still_statically_allowed: vec![
+                "1111111111111111111111111111111111111111111111111111111111111111".into(),
+            ],
+            status: IrohStatus::default(),
+        });
+        let revoke_bytes = postcard::to_allocvec(&revoke_resp).unwrap();
+        assert_eq!(revoke_bytes[0], 55u8);
+        let revoke_back: Response = postcard::from_bytes(&revoke_bytes).unwrap();
+        assert_eq!(to_json(&revoke_back), to_json(&revoke_resp));
     }
 }

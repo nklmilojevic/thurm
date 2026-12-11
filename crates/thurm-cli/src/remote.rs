@@ -175,6 +175,10 @@ pub struct AddOptions {
     pub socket: Option<String>,
     /// `--tailnet`: `Some("")` without a value (the target is the peer's name).
     pub tailnet: Option<String>,
+    /// Peer-to-peer Iroh EndpointId (`--iroh`).
+    pub iroh: Option<String>,
+    /// Optional custom `https://` Iroh relay URL (`--iroh-relay`).
+    pub iroh_relay: Option<String>,
     /// Sidebar icon for this host (`--icon`).
     pub icon: Option<String>,
     /// Named `[wireguard.<profile>]` tunnel profile (`--wireguard`).
@@ -225,7 +229,13 @@ pub fn add(o: AddOptions) -> R {
     {
         return Err(unknown_wireguard_error(&cfg, wg).into());
     }
+    if o.iroh_relay.is_some() && o.iroh.is_none() {
+        return Err("--iroh-relay requires --iroh".into());
+    }
     if o.mode == RemoteMode::Direct {
+        if o.iroh.is_some() {
+            return Err("--iroh requires --mode thurmd (not --mode direct)".into());
+        }
         return add_direct(&o, wireguard.as_deref(), &cfg);
     }
     if o.transport.is_some()
@@ -242,6 +252,18 @@ pub fn add(o: AddOptions) -> R {
     }
     if o.tailnet.is_some() && wireguard.is_some() {
         return Err("cannot combine tailnet and wireguard transports".into());
+    }
+    if o.tailnet.is_some() && o.iroh.is_some() {
+        return Err("cannot combine tailnet and iroh transports".into());
+    }
+    if o.iroh.is_some() && wireguard.is_some() {
+        return Err("cannot combine iroh and wireguard transports".into());
+    }
+    if let Some(endpoint_id) = &o.iroh {
+        return add_iroh(&o, endpoint_id, o.iroh_relay.as_deref(), &cfg.remote);
+    }
+    if o.address.trim().is_empty() {
+        return Err("an address or --iroh <endpoint_id> is required".into());
     }
     if let Some(tailnet) = &o.tailnet {
         return add_tailnet(&o, tailnet, &cfg.remote);
@@ -641,6 +663,7 @@ fn add_ssh(o: &AddOptions, target: &str, wireguard: Option<&str>, cfg: &Config) 
     let mut candidate = Candidate {
         ssh_target: Some(target.to_owned()),
         tailnet: None,
+        iroh_endpoint_id: None,
         daemon_id: host.info.as_ref().and_then(|i| i.daemon_id.clone()),
     };
     // Before installing anything on a host that would be refused.
@@ -766,6 +789,116 @@ fn add_tailnet(o: &AddOptions, tailnet: &str, saved: &[RemoteConfig]) -> R {
         );
     }
     println!("{}", added_sentence(&o.name, reload_app()));
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `thurm remote add NAME --iroh ENDPOINT_ID [--iroh-relay URL]` (with optional SSH address):
+/// validates and saves an Iroh `[[remote]]` entry cleanly (allowing an empty SSH host).
+fn build_iroh_remote_config(
+    o: &AddOptions,
+    endpoint_id: &str,
+    relay_url: Option<&str>,
+) -> Result<RemoteConfig, String> {
+    let canonical_id = thurm_config::validate_iroh_endpoint_id(endpoint_id)?;
+    let canonical_relay = relay_url
+        .map(thurm_config::validate_iroh_relay_url)
+        .transpose()?;
+    let target = thurm_config::IrohRemoteTarget {
+        endpoint_id: canonical_id,
+        relay_url: canonical_relay,
+    };
+    thurm_config::validate_iroh_remote(&target)?;
+    let ssh_host = o.address.trim();
+    if !ssh_host.is_empty() {
+        Ssh::new(ssh_host)?;
+    }
+    let entry = RemoteConfig {
+        name: o.name.clone(),
+        host: ssh_host.to_owned(),
+        socket: o.socket.clone(),
+        iroh: Some(target),
+        icon: normalized_icon(o.icon.as_deref()),
+        ..Default::default()
+    };
+    entry.validate()?;
+    Ok(entry)
+}
+
+fn add_iroh(
+    o: &AddOptions,
+    endpoint_id: &str,
+    relay_url: Option<&str>,
+    saved: &[RemoteConfig],
+) -> R {
+    add_iroh_with(
+        o,
+        endpoint_id,
+        relay_url,
+        saved,
+        thurm_remote::iroh::check,
+        reload_app,
+    )
+}
+
+fn add_iroh_with(
+    o: &AddOptions,
+    endpoint_id: &str,
+    relay_url: Option<&str>,
+    saved: &[RemoteConfig],
+    probe_fn: impl FnOnce(
+        &thurm_config::IrohRemoteTarget,
+        Duration,
+    ) -> Result<thurm_remote::iroh::Checked, String>,
+    reload_fn: impl FnOnce() -> bool,
+) -> R {
+    let mut entry = build_iroh_remote_config(o, endpoint_id, relay_url)?;
+    let target = entry
+        .iroh
+        .as_ref()
+        .expect("build_iroh_remote_config sets iroh")
+        .clone();
+    // Reject duplicates before dialing the network.
+    let pre_candidate = Candidate {
+        ssh_target: entry.ssh_target().map(str::to_owned),
+        tailnet: None,
+        iroh_endpoint_id: Some(target.endpoint_id.clone()),
+        daemon_id: None,
+    };
+    add::check_new(&o.name, &pre_candidate, saved).map_err(failed)?;
+
+    println!("Connecting to {} over Iroh …", target.endpoint_id);
+    let checked = probe_fn(&target, thurm_remote::iroh::CONNECT_TIMEOUT).map_err(|e| {
+        format!(
+            "cannot reach {} over Iroh: {e}\n  \
+             check the EndpointId, confirm `thurm iroh enable` is running there, \
+             and authorize this machine (`thurm iroh id --client` -> `thurm iroh authorize`)",
+            target.endpoint_id
+        )
+    })?;
+    if entry.ssh_target().is_none()
+        && !checked.is_compatible()
+        && let Some(e) =
+            add::protocol_problem(&target.endpoint_id, checked.protocol, &checked.build)
+    {
+        return Err(failed(e));
+    }
+    let candidate = add::iroh_candidate(&checked, entry.ssh_target().map(str::to_owned));
+    add::check_new(&o.name, &candidate, saved).map_err(failed)?;
+
+    entry.daemon_id = candidate.daemon_id;
+    let file = thurm_config::edit_remotes(|text| thurm_config::with_remote_added(text, &entry))?;
+    println!("Added [[remote]] {} to {}", o.name, file.display());
+    mark_added(&o.name);
+    if entry.ssh_target().is_some() && !checked.is_compatible() {
+        println!(
+            "note: its daemon speaks protocol {}, this Thurm {}: install this build there \
+             over ssh with `thurm remote install {}`",
+            checked.protocol,
+            thurm_proto::PROTOCOL_VERSION,
+            o.name
+        );
+    }
+    println!("{}", added_sentence(&o.name, reload_fn()));
     Ok(ExitCode::SUCCESS)
 }
 
@@ -1091,10 +1224,11 @@ pub fn edit(o: EditOptions) -> R {
     Ok(ExitCode::SUCCESS)
 }
 
-/// The host's ssh target, or its tailnet address when it has none.
+/// The host's ssh target, or its tailnet/iroh address when it has none.
 fn host_label(r: &RemoteConfig) -> &str {
     r.ssh_target()
         .or(r.tailnet.as_deref())
+        .or(r.iroh.as_ref().map(|i| i.endpoint_id.as_str()))
         .unwrap_or("no address")
 }
 
@@ -1103,17 +1237,20 @@ fn transport_label(r: &RemoteConfig, s: Option<&Status>) -> String {
     if r.mode == RemoteMode::Direct {
         return format!("direct ({})", direct_transport_label(r.effective_transport()));
     }
+    if r.tailnet.is_some() {
+        return match s.and_then(|s| s.via) {
+            Some(thurm_remote::tailnet::Via::Node) => "tailnet (node)".into(),
+            Some(thurm_remote::tailnet::Via::System) => "tailnet (app)".into(),
+            None => "tailnet".into(),
+        };
+    }
+    if r.iroh.is_some() {
+        return "iroh".into();
+    }
     if let Some(wg) = &r.wireguard {
         return format!("wireguard ({wg})");
     }
-    if r.tailnet.is_none() {
-        return "ssh".into();
-    }
-    match s.and_then(|s| s.via) {
-        Some(thurm_remote::tailnet::Via::Node) => "tailnet (node)".into(),
-        Some(thurm_remote::tailnet::Via::System) => "tailnet (app)".into(),
-        None => "tailnet".into(),
-    }
+    "ssh".into()
 }
 
 /// Offers to install our build (and replace the daemon) when the host needs it. Returns what was
@@ -1501,10 +1638,12 @@ fn remote_list_json_value(r: &RemoteConfig, s: Option<&Status>) -> serde_json::V
         .then(|| direct_transport_toml_name(r.effective_transport()));
     let transport = if r.mode == RemoteMode::Direct {
         "direct"
-    } else if r.wireguard.is_some() {
-        "wireguard"
     } else if r.tailnet.is_some() {
         "tailnet"
+    } else if r.iroh.is_some() {
+        "iroh"
+    } else if r.wireguard.is_some() {
+        "wireguard"
     } else {
         "ssh"
     };
@@ -1513,6 +1652,7 @@ fn remote_list_json_value(r: &RemoteConfig, s: Option<&Status>) -> serde_json::V
         "host": r.host,
         "enabled": r.enabled,
         "tailnet": r.tailnet,
+        "iroh": r.iroh,
         "wireguard": r.wireguard,
         "mode": mode,
         "direct_transport": direct_transport,
@@ -1580,6 +1720,34 @@ pub fn list(json: bool) -> R {
     Ok(ExitCode::SUCCESS)
 }
 
+fn thurmd_status_json(r: &RemoteConfig, s: Option<&Status>) -> serde_json::Value {
+    serde_json::json!({
+        "name": r.name,
+        "host": r.host,
+        "mode": "thurmd",
+        "transport": transport_label(r, s),
+        "tailnet": r.tailnet,
+        "iroh": r.iroh,
+        "wireguard": r.wireguard,
+        "status": s,
+    })
+}
+
+fn format_thurmd_status_header(r: &RemoteConfig, s: Option<&Status>) -> Vec<String> {
+    let mut lines = vec![format!("{} ({})", r.name, host_label(r))];
+    if let Some(url) = &r.tailnet {
+        lines.push(format!("  via:      {} {url}", transport_label(r, s)));
+    } else if let Some(iroh) = &r.iroh {
+        lines.push(format!("  via:      iroh {}", iroh.endpoint_id));
+        if let Some(relay) = &iroh.relay_url {
+            lines.push(format!("  relay:    {relay}"));
+        }
+    } else if let Some(wg) = &r.wireguard {
+        lines.push(format!("  via:      wireguard ({wg})"));
+    }
+    lines
+}
+
 pub fn status(name: Option<&str>, probe: bool, json: bool) -> R {
     let Some(name) = name else {
         if probe {
@@ -1610,24 +1778,11 @@ pub fn status(name: Option<&str>, probe: bool, json: bool) -> R {
         .into());
     }
     if json {
-        println!(
-            "{}",
-            serde_json::json!({
-                "name": r.name,
-                "host": r.host,
-                "mode": "thurmd",
-                "tailnet": r.tailnet,
-                "wireguard": r.wireguard,
-                "status": s,
-            })
-        );
+        println!("{}", thurmd_status_json(&r, s.as_ref()));
         return Ok(ExitCode::SUCCESS);
     }
-    println!("{} ({})", r.name, host_label(&r));
-    if let Some(url) = &r.tailnet {
-        println!("  via:      {} {url}", transport_label(&r, s.as_ref()));
-    } else if let Some(wg) = &r.wireguard {
-        println!("  via:      wireguard ({wg})");
+    for line in format_thurmd_status_header(&r, s.as_ref()) {
+        println!("{line}");
     }
     match s {
         None => println!("  not connected: Thurm is not running (or has not tried yet)"),
@@ -2498,6 +2653,7 @@ fn add_discovered_peer(
     let candidate = Candidate {
         ssh_target: None,
         tailnet: Some(url.to_owned()),
+        iroh_endpoint_id: None,
         daemon_id: peer.daemon_id.clone(),
     };
     if let Err(e) = add::check_new(&name, &candidate, &cfg.remote) {
@@ -3582,6 +3738,201 @@ mod tests {
             let table = format_discovered_peers_table(&[mini_peer]);
             assert!(table.contains("mini"), "{table}");
             assert!(table.contains("ready"), "{table}");
+        });
+    }
+
+    #[test]
+    fn remote_add_iroh_probes_saves_rejects_duplicates_and_formats_status() {
+        struct RemoteDirGuard(Option<std::ffi::OsString>);
+        impl Drop for RemoteDirGuard {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(v) => unsafe { std::env::set_var("THURM_REMOTE_DIR", v) },
+                    None => unsafe { std::env::remove_var("THURM_REMOTE_DIR") },
+                }
+            }
+        }
+
+        let valid_id = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+        let other_id = "1111111111111111111111111111111111111111111111111111111111111111";
+        crate::wireguard::test_support::with_temp_config_dir("iroh-add", |dir| {
+            let remote_dir = dir.join("remote-cache");
+            std::fs::create_dir_all(&remote_dir).unwrap();
+            let _remote_dir_guard = RemoteDirGuard(std::env::var_os("THURM_REMOTE_DIR"));
+            unsafe {
+                std::env::set_var("THURM_REMOTE_DIR", &remote_dir);
+            }
+
+            // 1. Failing probe aborts before saving anything to config.
+            let unreachable = add_iroh_with(
+                &AddOptions {
+                    name: "offline".into(),
+                    iroh: Some(valid_id.into()),
+                    ..Default::default()
+                },
+                valid_id,
+                None,
+                &[],
+                |_, _| Err("peer did not answer Hello".into()),
+                || false,
+            );
+            assert!(unreachable.is_err(), "unreachable iroh probe must fail");
+            assert!(Config::load().unwrap().remote("offline").is_none());
+
+            // 2. Successful probe saves Iroh-only remote + daemon_id + marks added in isolated dir.
+            let mut reloaded = false;
+            let code = add_iroh_with(
+                &AddOptions {
+                    name: "studio".into(),
+                    address: String::new(),
+                    iroh: Some(valid_id.into()),
+                    iroh_relay: Some("https://relay.example.com".into()),
+                    ..Default::default()
+                },
+                valid_id,
+                Some("https://relay.example.com"),
+                &[],
+                |target, _| {
+                    assert_eq!(target.endpoint_id, valid_id);
+                    assert_eq!(
+                        target.relay_url.as_deref(),
+                        Some("https://relay.example.com")
+                    );
+                    Ok(thurm_remote::iroh::Checked {
+                        endpoint_id: target.endpoint_id.clone(),
+                        relay_url: target.relay_url.clone(),
+                        protocol: thurm_proto::PROTOCOL_VERSION,
+                        build: thurm_proto::BUILD.into(),
+                        daemon_id: Some("daemon-studio-1".into()),
+                        compatible: true,
+                    })
+                },
+                || {
+                    reloaded = true;
+                    false
+                },
+            )
+            .expect("add iroh-only remote");
+            assert_eq!(code, ExitCode::SUCCESS);
+            assert!(reloaded);
+            assert!(remote_dir.join("studio.added").exists());
+            assert!(thurm_config::take_remote_added("studio"));
+
+            let saved_cfg = Config::load().unwrap();
+            let saved = saved_cfg.remote("studio").unwrap().clone();
+            assert!(saved.ssh_target().is_none());
+            assert_eq!(saved.daemon_id.as_deref(), Some("daemon-studio-1"));
+            let iroh = saved.iroh.as_ref().expect("iroh target saved");
+            assert_eq!(iroh.endpoint_id, valid_id);
+            assert_eq!(iroh.relay_url.as_deref(), Some("https://relay.example.com"));
+            assert_eq!(host_label(&saved), valid_id);
+            assert_eq!(transport_label(&saved, None), "iroh");
+            let list_json = remote_list_json_value(&saved, None);
+            assert_eq!(list_json["transport"], "iroh");
+            assert_eq!(list_json["iroh"]["endpoint_id"], valid_id);
+
+            // 3. Named remote status JSON & header include Iroh transport and relay details.
+            let status_json = thurmd_status_json(&saved, None);
+            assert_eq!(status_json["transport"], "iroh");
+            assert_eq!(status_json["iroh"]["endpoint_id"], valid_id);
+            assert_eq!(
+                status_json["iroh"]["relay_url"],
+                "https://relay.example.com"
+            );
+            let header = format_thurmd_status_header(&saved, None).join("\n");
+            assert!(header.contains(&format!("via:      iroh {valid_id}")), "{header}");
+            assert!(
+                header.contains("relay:    https://relay.example.com"),
+                "{header}"
+            );
+
+            // 4. Duplicate Iroh endpoint_id under a different name is rejected before probing.
+            let mut probe_called = false;
+            let dup = add_iroh_with(
+                &AddOptions {
+                    name: "studio-dup".into(),
+                    iroh: Some(valid_id.into()),
+                    ..Default::default()
+                },
+                valid_id,
+                None,
+                &saved_cfg.remote,
+                |_, _| {
+                    probe_called = true;
+                    unreachable!("duplicate endpoint_id should fail before probing");
+                },
+                || false,
+            );
+            let dup_err = dup
+                .expect_err("duplicate iroh endpoint_id must be rejected")
+                .to_string();
+            assert!(
+                dup_err.contains("same host") && dup_err.contains("studio"),
+                "{dup_err}"
+            );
+            assert!(!probe_called);
+
+            // 5. Duplicate daemon_id under a different endpoint_id is also rejected.
+            let dup_daemon = add_iroh_with(
+                &AddOptions {
+                    name: "studio-same-daemon".into(),
+                    iroh: Some(other_id.into()),
+                    ..Default::default()
+                },
+                other_id,
+                None,
+                &saved_cfg.remote,
+                |target, _| {
+                    Ok(thurm_remote::iroh::Checked {
+                        endpoint_id: target.endpoint_id.clone(),
+                        relay_url: None,
+                        protocol: thurm_proto::PROTOCOL_VERSION,
+                        build: thurm_proto::BUILD.into(),
+                        daemon_id: Some("daemon-studio-1".into()),
+                        compatible: true,
+                    })
+                },
+                || false,
+            );
+            assert!(dup_daemon.is_err(), "duplicate daemon_id must be rejected");
+
+            // 6. Invalid endpoint_id, insecure relay_url, and conflicting flags are rejected.
+            assert!(
+                add(AddOptions {
+                    name: "bad-id".into(),
+                    iroh: Some("not-a-hex-id".into()),
+                    ..Default::default()
+                })
+                .is_err()
+            );
+            assert!(
+                add(AddOptions {
+                    name: "bad-relay".into(),
+                    iroh: Some(valid_id.into()),
+                    iroh_relay: Some("http://insecure.example.com".into()),
+                    ..Default::default()
+                })
+                .is_err()
+            );
+            assert!(
+                add(AddOptions {
+                    name: "direct-iroh".into(),
+                    address: "user@host".into(),
+                    mode: RemoteMode::Direct,
+                    iroh: Some(valid_id.into()),
+                    ..Default::default()
+                })
+                .is_err()
+            );
+            assert!(
+                add(AddOptions {
+                    name: "relay-only".into(),
+                    address: "user@host".into(),
+                    iroh_relay: Some("https://relay.example.com".into()),
+                    ..Default::default()
+                })
+                .is_err()
+            );
         });
     }
 }

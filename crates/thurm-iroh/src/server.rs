@@ -135,7 +135,8 @@ impl IrohServerHandle {
         Self::start_with_limits(cfg, MAX_TRACKED_CONNS_PER_PEER, MAX_ACCEPT_BACKLOG)
     }
 
-    pub(crate) fn start_with_limits(
+    #[doc(hidden)]
+    pub fn start_with_limits(
         cfg: IrohServerConfig,
         max_tracked_conns_per_peer: usize,
         max_accept_backlog: usize,

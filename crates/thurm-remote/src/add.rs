@@ -553,6 +553,17 @@ pub fn tailnet_candidate(c: &Checked) -> Candidate {
     Candidate {
         ssh_target: None,
         tailnet: Some(c.url.clone()),
+        iroh_endpoint_id: None,
+        daemon_id: c.daemon_id.clone(),
+    }
+}
+
+/// An Iroh daemon [`crate::iroh::check`] found, as the host to add.
+pub fn iroh_candidate(c: &crate::iroh::Checked, ssh_target: Option<String>) -> Candidate {
+    Candidate {
+        ssh_target,
+        tailnet: None,
+        iroh_endpoint_id: Some(c.endpoint_id.clone()),
         daemon_id: c.daemon_id.clone(),
     }
 }
@@ -563,6 +574,8 @@ pub struct Candidate {
     pub ssh_target: Option<String>,
     /// Its tailnet address.
     pub tailnet: Option<String>,
+    /// Its canonical Iroh EndpointId.
+    pub iroh_endpoint_id: Option<String>,
     /// Its daemon's identifier, when it said one.
     pub daemon_id: Option<String>,
 }
@@ -575,8 +588,14 @@ fn tailnet_key(value: &str) -> Option<(String, u16)> {
     }
 }
 
+/// Canonical Iroh EndpointId key (lowercase 64-char hex), if valid.
+fn iroh_key(value: &str) -> Option<String> {
+    thurm_config::validate_iroh_endpoint_id(&value.trim().to_ascii_lowercase()).ok()
+}
+
 /// The saved host that `candidate` is, if any: the same daemon (by identifier; one that is
-/// unknown on either side never matches), the same ssh target, or the same tailnet address.
+/// unknown on either side never matches), the same ssh target, the same tailnet address, or the
+/// same Iroh EndpointId.
 /// `known_id` gives a saved host's identifier: the one recorded when it was added, else the
 /// one its connection last reported.
 pub fn same_host(
@@ -587,6 +606,7 @@ pub fn same_host(
     let id = candidate.daemon_id.as_deref().filter(|i| !i.is_empty());
     let target = candidate.ssh_target.as_deref().map(str::trim);
     let tailnet = candidate.tailnet.as_deref().and_then(tailnet_key);
+    let iroh = candidate.iroh_endpoint_id.as_deref().and_then(iroh_key);
     saved
         .iter()
         .find(|r| {
@@ -595,6 +615,13 @@ pub fn same_host(
                 || tailnet
                     .as_ref()
                     .is_some_and(|k| r.tailnet.as_deref().and_then(tailnet_key).as_ref() == Some(k))
+                || iroh.as_ref().is_some_and(|k| {
+                    r.iroh
+                        .as_ref()
+                        .and_then(|i| iroh_key(&i.endpoint_id))
+                        .as_ref()
+                        == Some(k)
+                })
         })
         .map(|r| r.name.clone())
 }
@@ -767,9 +794,30 @@ mod tests {
         let other = Candidate {
             ssh_target: Some("you@devbox".into()),
             tailnet: Some("ws://100.64.0.9:7297".into()),
+            iroh_endpoint_id: None,
             daemon_id: Some("dddd".into()),
         };
         assert_eq!(same_host(&other, &list, known), None);
+
+        // Matching Iroh endpoint_id is detected regardless of hex case.
+        let iroh_id = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+        let mut with_iroh = list.clone();
+        with_iroh.push(RemoteConfig {
+            name: "studio".into(),
+            iroh: Some(thurm_config::IrohRemoteTarget {
+                endpoint_id: iroh_id.into(),
+                relay_url: None,
+            }),
+            ..Default::default()
+        });
+        let dup_iroh = Candidate {
+            iroh_endpoint_id: Some(iroh_id.to_ascii_uppercase()),
+            ..Default::default()
+        };
+        assert_eq!(
+            same_host(&dup_iroh, &with_iroh, known).as_deref(),
+            Some("studio")
+        );
         let e = AddError::SameHost {
             name: "box2".into(),
             other: "devbox".into(),
