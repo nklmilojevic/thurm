@@ -436,7 +436,17 @@ pub(crate) fn probe_health_cancellable(
     let mut probe_stream = client
         .open_probe_stream(target, rem, cancel)
         .map_err(|e| map_open_err(target, e))?;
-    probe_on_stream(&mut probe_stream, target, deadline, cancel)
+    match probe_on_stream(&mut probe_stream, target, deadline, cancel) {
+        Ok(checked) => Ok(checked),
+        Err(ProbeError::Cancelled) => Err(ProbeError::Cancelled),
+        Err(err) => {
+            if probe_stream.is_fallback_capacity_exhausted() {
+                Err(ProbeError::CapacityExhausted)
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 fn probe_on_stream(

@@ -4095,6 +4095,10 @@ pub struct Daemon {
     /// Set when [`Daemon::apply_config`] skips WireGuard/Iroh listener reconfiguration because an
     /// in-place upgrade handoff is underway, so abort cleanup replays the latest stored config.
     pub(super) listener_reload_deferred: AtomicBool,
+    /// Serializes `apply_config`'s config publication + listener-config apply/defer decision with
+    /// upgrade-abort replay (`reapply_deferred_listener_configs` and abort restore guards) so an
+    /// older replay snapshot can never overwrite a newer concurrent reload.
+    pub(super) listener_config_lock: Mutex<()>,
     /// Signalled (with `resume_tickets`' lock) when an upgrade gives up: redemptions waiting
     /// for its outcome go on.
     pub(super) handover_ended: parking_lot::Condvar,
@@ -4519,6 +4523,7 @@ impl Daemon {
             resume_save_due: AtomicBool::new(false),
             handing_over: AtomicBool::new(false),
             listener_reload_deferred: AtomicBool::new(false),
+            listener_config_lock: Mutex::new(()),
             handover_ended: parking_lot::Condvar::new(),
             resume_tickets: Mutex::new(Vec::new()),
             restored: AtomicBool::new(false),
@@ -5442,12 +5447,29 @@ impl Daemon {
 
     /// Replays any WireGuard/Iroh listener configuration skipped while `handing_over` was set.
     pub fn reapply_deferred_listener_configs(&self) {
+        let _guard = self.listener_config_lock.lock();
         if self.listener_reload_deferred.swap(false, Ordering::SeqCst) {
             let (wg_cfg, iroh_cfg) = {
                 let c = self.config.read();
                 (c.wireguard_listen.clone(), c.iroh_listen.clone())
             };
             self.apply_listener_configs(&wg_cfg, &iroh_cfg);
+        }
+    }
+
+    pub(crate) fn restore_wireguard_after_upgrade_abort(&self) {
+        let _guard = self.listener_config_lock.lock();
+        let cfg = self.config.read().wireguard_listen.clone();
+        if let Err(e) = self.wireguard.configure(&cfg) {
+            log::warn!("failed to restart wireguard listener after upgrade abort: {e}");
+        }
+    }
+
+    pub(crate) fn restore_iroh_after_upgrade_abort(&self) {
+        let _guard = self.listener_config_lock.lock();
+        let cfg = self.config.read().iroh_listen.clone();
+        if let Err(e) = self.iroh.resume_after_upgrade_abort(&cfg) {
+            log::warn!("failed to restart iroh listener after upgrade abort: {e}");
         }
     }
 
@@ -5501,16 +5523,23 @@ impl Daemon {
         let audit_max_entries = cfg.agents.policy.audit_max_entries;
         let wg_cfg = cfg.wireguard_listen.clone();
         let iroh_cfg = cfg.iroh_listen.clone();
-        *self.config.write() = cfg;
-        if self.handing_over.load(Ordering::SeqCst) {
-            self.listener_reload_deferred.store(true, Ordering::SeqCst);
-            // Re-check after publishing `self.config` and `listener_reload_deferred` so an
-            // upgrade abort that cleared `handing_over` concurrently cannot miss this reload.
-            if !self.handing_over.load(Ordering::SeqCst) {
-                self.reapply_deferred_listener_configs();
+        {
+            let _guard = self.listener_config_lock.lock();
+            *self.config.write() = cfg;
+            if self.handing_over.load(Ordering::SeqCst) {
+                self.listener_reload_deferred.store(true, Ordering::SeqCst);
+                // Re-check after publishing `self.config` and `listener_reload_deferred` so an
+                // upgrade abort that cleared `handing_over` concurrently cannot miss this reload.
+                if !self.handing_over.load(Ordering::SeqCst)
+                    && self.listener_reload_deferred.swap(false, Ordering::SeqCst)
+                {
+                    self.apply_listener_configs(&wg_cfg, &iroh_cfg);
+                }
+            } else {
+                // Any previously deferred reload is superseded by this newer config.
+                self.listener_reload_deferred.store(false, Ordering::SeqCst);
+                self.apply_listener_configs(&wg_cfg, &iroh_cfg);
             }
-        } else {
-            self.apply_listener_configs(&wg_cfg, &iroh_cfg);
         }
         self.persist_scrollback_epoch.fetch_add(1, Ordering::SeqCst);
         let early_old_store = (!new_persist_sb_enabled)

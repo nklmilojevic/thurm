@@ -228,7 +228,10 @@ impl IrohServer {
         }
         if !cfg.enabled {
             stop_active(&mut state.active);
-            state.config_peers.clear();
+            // Preserve valid static peer metadata even while the listener is stopped so
+            // `revoke_peer_named` still reports endpoints that remain allowed in
+            // `[[iroh.listen.peers]]` once the listener is re-enabled.
+            state.config_peers = parse_config_peers_best_effort(&cfg.peers);
             state.last_error = None;
             return (Ok(()), DisconnectPolicy::AllIroh);
         }
@@ -240,6 +243,7 @@ impl IrohServer {
             }
             Err(e) => {
                 stop_active(&mut state.active);
+                state.config_peers = parse_config_peers_best_effort(&cfg.peers);
                 state.last_error = Some(e.clone());
                 (Err(e), DisconnectPolicy::AllIroh)
             }
@@ -513,6 +517,27 @@ fn status_from_state(state: &IrohState) -> IrohStatus {
         paired_peers,
         error: state.last_error.clone(),
     }
+}
+
+fn parse_config_peers_best_effort(peers: &[thurm_config::IrohListenPeerConfig]) -> Vec<PeerMeta> {
+    let mut out = Vec::with_capacity(peers.len());
+    for peer in peers {
+        let Ok(id) = PeerId::from_str(peer.endpoint_id.trim()) else {
+            continue;
+        };
+        let name = peer
+            .name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        out.push(PeerMeta {
+            id,
+            name,
+            source: PeerSource::Config,
+        });
+    }
+    out
 }
 
 /// Merges static config peers and paired peers. Config peers take precedence and are never
@@ -2284,6 +2309,164 @@ mod tests {
         }
 
         client.shutdown();
+        daemon.notify_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revoke_peer_reports_static_config_peer_even_when_listener_is_disabled() {
+        let dir = temp_dir("disabled-static-revoke");
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let peer_sk = thurm_iroh::generate_secret_key();
+        let peer_id = PeerId::from_inner(peer_sk.public());
+        let peer_id_str = peer_id.to_string();
+
+        let disabled_cfg = IrohListenConfig {
+            enabled: false,
+            secret_key_file: None,
+            relay_url: None,
+            discovery: false,
+            peers: vec![thurm_config::IrohListenPeerConfig {
+                endpoint_id: peer_id_str.clone(),
+                name: Some("static-laptop".into()),
+            }],
+        };
+        daemon
+            .iroh
+            .configure_offline(&disabled_cfg)
+            .expect("configure disabled with static peer");
+        assert!(!daemon.iroh.is_running());
+
+        daemon
+            .iroh
+            .authorize_peer("laptop", &peer_id_str)
+            .expect("authorize overlapping paired peer");
+
+        let outcome = daemon
+            .iroh
+            .revoke_peer_named("laptop")
+            .expect("revoke paired peer while listener disabled");
+        assert_eq!(outcome.removed_paired_count, 1);
+        assert!(
+            outcome.disconnected_ids.is_empty(),
+            "statically allowed peer must not be classified as fully revoked"
+        );
+        assert_eq!(
+            outcome.still_statically_allowed,
+            vec![peer_id],
+            "still_statically_allowed must report static config peer even while listener is disabled"
+        );
+
+        let enabled_cfg = IrohListenConfig {
+            enabled: true,
+            ..disabled_cfg
+        };
+        daemon
+            .iroh
+            .configure_offline(&enabled_cfg)
+            .expect("re-enable iroh listener");
+        let addr = daemon.iroh.local_addr().expect("local addr");
+        let target = IrohTarget::from_endpoint_addr(&addr).expect("target");
+        let client = offline_client(peer_sk);
+        let mut stream = client
+            .open_stream(&target, Duration::from_secs(5))
+            .expect("static peer should still connect after re-enabling listener");
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        codec::write_message(
+            &mut stream,
+            &Envelope {
+                id: 1,
+                request: Request::Hello {
+                    version: thurm_proto::PROTOCOL_VERSION,
+                    client: "static-laptop".into(),
+                    ui: false,
+                    capabilities: Vec::new(),
+                },
+            },
+        )
+        .unwrap();
+        let reply: ServerMessage = codec::read_message(&mut stream).unwrap().unwrap();
+        assert!(matches!(
+            reply,
+            ServerMessage::Response {
+                id: 1,
+                result: Ok(Response::Hello { .. })
+            }
+        ));
+
+        client.shutdown();
+        daemon.notify_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upgrade_abort_replay_cannot_overwrite_newer_disabling_reload() {
+        let dir = temp_dir("abort-replay-order");
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let mut cfg_enabled = Config::default();
+        cfg_enabled.iroh_listen.enabled = true;
+        cfg_enabled.iroh_listen.discovery = false;
+        let cfg_disabled = Config::default();
+
+        // Case 1: newer disabling apply_config runs AFTER handing_over is cleared and BEFORE
+        // reapply_deferred_listener_configs acquires listener_config_lock.
+        daemon.set_handing_over(true);
+        daemon.apply_config(cfg_enabled.clone());
+        assert!(!daemon.iroh.is_running());
+
+        daemon.set_handing_over(false);
+        daemon.apply_config(cfg_disabled.clone());
+        daemon.reapply_deferred_listener_configs();
+        assert!(
+            !daemon.iroh.status().enabled && !daemon.iroh.is_running(),
+            "stale deferred replay must not re-enable listener after newer disabling apply_config"
+        );
+
+        // Case 2: concurrent abort replay and newer disabling apply_config racing on the lock
+        // must always converge to the newer disabled config.
+        for _ in 0..3 {
+            daemon.set_handing_over(true);
+            daemon.apply_config(cfg_enabled.clone());
+            let gate = std::sync::Arc::new(std::sync::Barrier::new(3));
+            let d1 = Arc::clone(&daemon);
+            let g1 = Arc::clone(&gate);
+            let t_replay = std::thread::spawn(move || {
+                g1.wait();
+                d1.set_handing_over(false);
+                d1.reapply_deferred_listener_configs();
+            });
+            let d2 = Arc::clone(&daemon);
+            let g2 = Arc::clone(&gate);
+            let c2 = cfg_disabled.clone();
+            let t_disable = std::thread::spawn(move || {
+                g2.wait();
+                // Wait until handing_over is cleared so this represents the post-abort disable.
+                while d2.handing_over.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                d2.apply_config(c2);
+            });
+            gate.wait();
+            t_replay.join().unwrap();
+            t_disable.join().unwrap();
+            assert!(
+                !daemon.iroh.status().enabled && !daemon.iroh.is_running(),
+                "concurrent abort replay and disabling apply_config must leave listener disabled"
+            );
+        }
+
         daemon.notify_shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

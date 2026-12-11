@@ -416,10 +416,7 @@ struct RestoreWireGuardOnAbort<'a>(&'a Daemon);
 
 impl Drop for RestoreWireGuardOnAbort<'_> {
     fn drop(&mut self) {
-        let cfg = self.0.config.read().wireguard_listen.clone();
-        if let Err(e) = self.0.wireguard.configure(&cfg) {
-            log::warn!("failed to restart wireguard listener after upgrade abort: {e}");
-        }
+        self.0.restore_wireguard_after_upgrade_abort();
     }
 }
 
@@ -432,10 +429,7 @@ struct RestoreIrohOnAbort<'a>(&'a Daemon);
 
 impl Drop for RestoreIrohOnAbort<'_> {
     fn drop(&mut self) {
-        let cfg = self.0.config.read().iroh_listen.clone();
-        if let Err(e) = self.0.iroh.resume_after_upgrade_abort(&cfg) {
-            log::warn!("failed to restart iroh listener after upgrade abort: {e}");
-        }
+        self.0.restore_iroh_after_upgrade_abort();
     }
 }
 

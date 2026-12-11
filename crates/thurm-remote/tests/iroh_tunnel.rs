@@ -894,6 +894,149 @@ fn iroh_wake_probe_survives_full_quic_stream_capacity() {
 }
 
 #[test]
+fn iroh_wake_probe_preserves_pooled_streams_when_capped_server_rejects_fallback() {
+    let dir = temp_dir("capped-fallback");
+    let server_sk = thurm_iroh::generate_secret_key();
+    let client_sk = thurm_iroh::generate_secret_key();
+    let client_id = PeerId::from_inner(client_sk.public());
+
+    // Cap per-peer tracked connections to 1 so any ephemeral fallback probe connection is
+    // rejected in `after_handshake` with `CLOSE_TOO_MANY_CONNS` while the pooled connection stays
+    // open.
+    let (server, accept) = IrohServerHandle::start_with_limits(
+        IrohServerConfig {
+            secret_key: server_sk,
+            relay_url: None,
+            discovery: false,
+            disable_relay: true,
+            initial_peers: vec![PeerMeta {
+                id: client_id,
+                name: Some("mac-capped".into()),
+                source: PeerSource::Config,
+            }],
+        },
+        1,
+        64,
+    )
+    .expect("start capped loopback iroh server");
+    let target = IrohTarget::from_endpoint_addr(&server.addr()).expect("target");
+    let client = IrohClient::start_with_config(IrohClientConfig {
+        secret_key: client_sk,
+        relay_url: None,
+        discovery: false,
+        disable_relay: true,
+    })
+    .expect("start loopback iroh client");
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let served = Arc::new(AtomicUsize::new(0));
+    let conn_log = Arc::new(Mutex::new(Vec::new()));
+    let daemon = spawn_fake_daemon(
+        accept,
+        Arc::clone(&stop),
+        Arc::clone(&served),
+        "daemon-capped",
+        Arc::clone(&conn_log),
+    );
+
+    let remote = RemoteConfig {
+        name: "capped".into(),
+        host: String::new(),
+        iroh: Some(IrohRemoteTarget {
+            endpoint_id: server.endpoint_id().to_string(),
+            relay_url: None,
+        }),
+        ..Default::default()
+    };
+    let sup = Supervisor::start_with_iroh(
+        remote,
+        Some(dir.clone()),
+        false,
+        client.clone(),
+        target.clone(),
+        |_| {},
+    );
+    wait_for(&sup, |s| s.phase == Phase::Connected);
+
+    // Saturate the single pooled QUIC connection's bidi stream credit.
+    let mut held_streams = Vec::with_capacity(100);
+    let mut hit_capacity = false;
+    for _ in 0..110 {
+        let mut s = match client.open_stream(&target, Duration::from_millis(250)) {
+            Ok(s) => s,
+            Err(thurm_iroh::IrohError::Timeout) => {
+                hit_capacity = true;
+                break;
+            }
+            Err(e) => panic!("unexpected open_stream error while filling capacity: {e}"),
+        };
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+        codec::write_message(
+            &mut s,
+            &Envelope {
+                id: 1,
+                request: Request::Hello {
+                    version: PROTOCOL_VERSION,
+                    client: "sat-capped".into(),
+                    ui: false,
+                    capabilities: Vec::new(),
+                },
+            },
+        )
+        .unwrap();
+        let _: ServerMessage = codec::read_message(&mut s).unwrap().unwrap();
+        held_streams.push(s);
+    }
+    assert!(
+        hit_capacity && held_streams.len() >= 90,
+        "expected pooled QUIC connection to saturate around 100 streams (opened {}, hit_capacity={hit_capacity})",
+        held_streams.len()
+    );
+
+    // Trigger a wake probe while saturated against the 1-connection-per-peer capped server.
+    // The fallback connection is rejected with CLOSE_TOO_MANY_CONNS; the supervisor must classify
+    // it as CapacityExhausted and keep the pooled connection and its active streams intact.
+    sup.kick(true);
+    std::thread::sleep(Duration::from_millis(750));
+    assert_eq!(
+        sup.status().phase,
+        Phase::Connected,
+        "capped fallback rejection must not tear down a healthy saturated pooled connection"
+    );
+
+    for (i, s) in held_streams.iter_mut().take(5).enumerate() {
+        codec::write_message(
+            s,
+            &Envelope {
+                id: 2 + i as u64,
+                request: Request::Ping,
+            },
+        )
+        .unwrap();
+        let pong: ServerMessage = codec::read_message(s).unwrap().unwrap();
+        assert!(
+            matches!(
+                pong,
+                ServerMessage::Response {
+                    result: Ok(Response::Ok),
+                    ..
+                }
+            ),
+            "existing pooled stream must still answer Ping after capped fallback probe: {pong:?}"
+        );
+    }
+
+    drop(held_streams);
+    drop(sup);
+    stop.store(true, Ordering::Release);
+    client.shutdown();
+    server.shutdown();
+    daemon.join().unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn iroh_supervisor_drop_cancels_stalled_post_connect_health_probe() {
     let dir = temp_dir("stall-probe");
     let server_sk = thurm_iroh::generate_secret_key();

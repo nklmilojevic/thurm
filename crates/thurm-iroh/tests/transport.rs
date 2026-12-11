@@ -671,3 +671,57 @@ fn from_endpoint_addr_preserves_multiple_relay_hints_and_matches_iroh_relay_pars
         );
     }
 }
+
+#[test]
+fn detach_peer_keeps_existing_stream_alive_while_next_dial_reconnects() {
+    let client_key = generate_secret_key();
+    let client_id = PeerId::from_inner(client_key.public());
+    let (server, accept) = loopback_server(vec![PeerMeta {
+        id: client_id,
+        name: Some("detach-peer".into()),
+        source: PeerSource::Paired,
+    }]);
+    let client = loopback_client(client_key);
+    let target = loopback_target(&server);
+
+    let mut cli1 = client
+        .open_stream(&target, Duration::from_secs(5))
+        .expect("open stream 1");
+    cli1.write_all(b"one").unwrap();
+    let mut srv1 = accept.accept_timeout(Duration::from_secs(5)).unwrap();
+    let mut buf = [0u8; 3];
+    srv1.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"one");
+
+    // Detach removes the pool slot without closing the active QUIC connection.
+    client.detach_peer(&target.endpoint_id());
+
+    // Stream 1 must remain fully functional after detach_peer.
+    cli1.write_all(b"two").unwrap();
+    srv1.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"two");
+    srv1.write_all(b"ack").unwrap();
+    cli1.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"ack");
+
+    // A subsequent dial must open cleanly on a fresh pooled connection while stream 1 stays live.
+    let mut cli2 = client
+        .open_stream(&target, Duration::from_secs(5))
+        .expect("open stream 2 after detach");
+    cli2.write_all(b"new").unwrap();
+    let mut srv2 = accept.accept_timeout(Duration::from_secs(5)).unwrap();
+    srv2.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"new");
+
+    // Stream 1 still works concurrently with the new connection.
+    cli1.write_all(b"end").unwrap();
+    srv1.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"end");
+
+    drop(cli1);
+    drop(cli2);
+    drop(srv1);
+    drop(srv2);
+    client.shutdown();
+    server.shutdown();
+}
