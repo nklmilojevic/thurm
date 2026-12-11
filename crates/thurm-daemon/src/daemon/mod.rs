@@ -1961,7 +1961,11 @@ impl Client {
                 .is_some_and(|pid| {
                     is_tailnet_helper(pid) || (!ext::verifies_its_app() && unverified_allowed)
                 }),
-            Some((thurm_proto::PrincipalKind::WireGuard, _, has_node)) => has_node,
+            Some((
+                thurm_proto::PrincipalKind::WireGuard | thurm_proto::PrincipalKind::Iroh,
+                _,
+                has_node,
+            )) => has_node,
             Some((thurm_proto::PrincipalKind::Peer, uid, _))
                 if uid == Some(unsafe { libc::getuid() }) =>
             {
@@ -2032,7 +2036,11 @@ impl Client {
                 }
                 None => true,
             },
-            Some((thurm_proto::PrincipalKind::WireGuard, _, has_node)) => has_node,
+            Some((
+                thurm_proto::PrincipalKind::WireGuard | thurm_proto::PrincipalKind::Iroh,
+                _,
+                has_node,
+            )) => has_node,
             Some((thurm_proto::PrincipalKind::Peer, uid, _))
                 if uid == Some(unsafe { libc::getuid() }) =>
             {
@@ -2885,6 +2893,24 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                 Response::ShareSession(s) => 96usize
                     .saturating_add(s.share_id.as_ref().map_or(0, String::len))
                     .max(256),
+                Response::IrohStatus(s) => {
+                    let peers: usize = s
+                        .paired_peers
+                        .iter()
+                        .map(|p| {
+                            48usize
+                                .saturating_add(p.name.as_ref().map_or(0, String::len))
+                                .saturating_add(p.endpoint_id.len())
+                                .saturating_add(p.source.len())
+                        })
+                        .sum();
+                    128usize
+                        .saturating_add(s.endpoint_id.as_ref().map_or(0, String::len))
+                        .saturating_add(s.relay_url.as_ref().map_or(0, String::len))
+                        .saturating_add(s.error.as_ref().map_or(0, String::len))
+                        .saturating_add(peers)
+                        .max(256)
+                }
             };
             (false, w)
         }
@@ -6226,6 +6252,7 @@ mod host_book_tests {
             enabled: true,
             clipboard_read: Default::default(),
             tailnet: None,
+            iroh: None,
             daemon_id: None,
             forward_links: true,
             icon: None,

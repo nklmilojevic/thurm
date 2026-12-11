@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+exclude = ["patches/n0-dns-resolver"]
 
 [workspace.package]
 version = "0.40.0"
@@ -19,6 +20,7 @@ thurm-mosh = { path = "crates/thurm-mosh" }
 thurm-direct = { path = "crates/thurm-direct" }
 thurm-tailnet-client = { path = "crates/thurm-tailnet-client" }
 thurm-wg = { path = "crates/thurm-wg" }
+thurm-iroh = { path = "crates/thurm-iroh" }
 # libghostty-vt (Ghostty's terminal engine): prebuilt for the shipped targets, no Zig needed.
 ghostty-vt-rs-sys = "0.4.0"
 bitflags = "2"
@@ -49,6 +51,11 @@ signal-hook = "0.4"
 # msgpack values, for Neovim's RPC (thurm-nvim).
 rmpv = "1.3"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+
+[patch.crates-io]
+# Patch n0-dns-resolver 0.1.2 so iOS targets read live DNS servers via public
+# libresolv (<resolv.h>) instead of linking private SCDynamicStore symbols.
+n0-dns-resolver = { path = "patches/n0-dns-resolver" }
 
 [profile.release]
 lto = "thin"

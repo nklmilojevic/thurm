@@ -36,7 +36,10 @@ pub(super) enum IdempotencyScope {
     WireGuardPeer {
         pubkey: String,
     },
-    /// Fallback when a connection lacks a verified OS uid, Tailscale, or WireGuard identity.
+    IrohPeer {
+        endpoint_id: String,
+    },
+    /// Fallback when a connection lacks a verified OS uid, Tailscale, WireGuard, or Iroh identity.
     Connection(u64),
 }
 
@@ -98,6 +101,17 @@ impl IdempotencyScope {
             {
                 Some(pubkey) => Self::WireGuardPeer {
                     pubkey: pubkey.to_owned(),
+                },
+                None => Self::Connection(client_id),
+            },
+            PrincipalKind::Iroh => match p
+                .node
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(endpoint_id) => Self::IrohPeer {
+                    endpoint_id: endpoint_id.to_owned(),
                 },
                 None => Self::Connection(client_id),
             },

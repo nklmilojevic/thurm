@@ -52,6 +52,30 @@ pub enum PrincipalKind {
     Tailscale,
     /// A WireGuard peer authenticated by its Curve25519 static public key.
     WireGuard,
+    /// An Iroh peer authenticated by its Ed25519 EndpointId over QUIC.
+    Iroh,
+}
+
+/// One allowlisted peer reported by [`IrohStatus`].
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct IrohPeerInfo {
+    pub name: Option<String>,
+    pub endpoint_id: String,
+    /// Where this peer entry came from (`"config"` or `"paired"`).
+    pub source: String,
+}
+
+/// The state of serving over Iroh peer-to-peer QUIC, as [`crate::Request::IrohStatus`] answers.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct IrohStatus {
+    pub enabled: bool,
+    pub running: bool,
+    pub endpoint_id: Option<String>,
+    pub relay_url: Option<String>,
+    pub paired_peers: Vec<IrohPeerInfo>,
+    pub error: Option<String>,
 }
 
 /// The state of serving over Tailscale, as `TailscaleStatus` answers and
@@ -326,6 +350,7 @@ mod tests {
         for json in [
             &br#"{"kind":"peer","uid":0,"display":"root"}"#[..],
             &br#"{"kind":"wire_guard","uid":0,"node":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","display":"wg"}"#[..],
+            &br#"{"kind":"iroh","uid":0,"node":"ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6","display":"iroh"}"#[..],
         ] {
             let mut buf = (json.len() as u32).to_le_bytes().to_vec();
             buf.extend_from_slice(json);
@@ -346,6 +371,7 @@ mod tests {
             postcard::to_stdvec(&PrincipalKind::WireGuard).unwrap(),
             vec![2]
         );
+        assert_eq!(postcard::to_stdvec(&PrincipalKind::Iroh).unwrap(), vec![3]);
         let p = Principal {
             kind: PrincipalKind::WireGuard,
             display: "alice".into(),
@@ -358,6 +384,49 @@ mod tests {
         assert_eq!(postcard::from_bytes::<Principal>(&bytes).unwrap(), p);
         let json = serde_json::to_string(&p).unwrap();
         assert_eq!(serde_json::from_str::<Principal>(&json).unwrap(), p);
+
+        let iroh_p = Principal {
+            kind: PrincipalKind::Iroh,
+            display: "phone".into(),
+            node: Some("ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6".into()),
+            via: Some("iroh".into()),
+            ..Default::default()
+        };
+        let iroh_bytes = postcard::to_stdvec(&iroh_p).unwrap();
+        assert_eq!(
+            postcard::from_bytes::<Principal>(&iroh_bytes).unwrap(),
+            iroh_p
+        );
+        let iroh_json = serde_json::to_string(&iroh_p).unwrap();
+        assert_eq!(
+            serde_json::from_str::<Principal>(&iroh_json).unwrap(),
+            iroh_p
+        );
+    }
+
+    #[test]
+    fn iroh_status_roundtrips_postcard_and_json() {
+        let status = IrohStatus {
+            enabled: true,
+            running: true,
+            endpoint_id: Some(
+                "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6".into(),
+            ),
+            relay_url: Some("https://relay.example.com".into()),
+            paired_peers: vec![IrohPeerInfo {
+                name: Some("iphone".into()),
+                endpoint_id: "1111111111111111111111111111111111111111111111111111111111111111"
+                    .into(),
+                source: "paired".into(),
+            }],
+            error: None,
+        };
+        let bytes = postcard::to_stdvec(&status).unwrap();
+        assert_eq!(postcard::from_bytes::<IrohStatus>(&bytes).unwrap(), status);
+        let json = serde_json::to_string(&status).unwrap();
+        assert_eq!(serde_json::from_str::<IrohStatus>(&json).unwrap(), status);
+        let default_from_empty: IrohStatus = serde_json::from_str("{}").unwrap();
+        assert_eq!(default_from_empty, IrohStatus::default());
     }
 
     #[test]

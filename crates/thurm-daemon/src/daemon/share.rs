@@ -981,6 +981,8 @@ impl Daemon {
             | Request::TailscaleLogin
             | Request::TailscaleLogout
             | Request::TailscaleRename { .. }
+            | Request::IrohStatus
+            | Request::IrohAuthorizePeer { .. }
             | Request::TailnetDiscover(_)
             | Request::HostBookGet
             | Request::HostBookSyncPush(_)

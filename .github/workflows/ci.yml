@@ -59,9 +59,9 @@ jobs:
             fi >> "$GITHUB_OUTPUT"
           }
           # Everything the crates build, embed or test with, and this workflow.
-          rust='crates/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|shell-integration/|completions/|skills/|examples/plugins/leaf/init\.lua$|licenses/|config\.example\.toml$|macos/Resources/fonts/|scripts/(third-party-licenses|flaky-tests)\.py$|\.config/nextest\.toml$|\.github/workflows/ci\.yml$'
+          rust='crates/|patches/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|shell-integration/|completions/|skills/|examples/plugins/leaf/init\.lua$|licenses/|config\.example\.toml$|macos/Resources/fonts/|scripts/(third-party-licenses|flaky-tests)\.py$|\.config/nextest\.toml$|\.github/workflows/ci\.yml$'
           area rust "^($rust)"
-          area macos '^(macos/(Sources/|Tests/|Resources/|Package\.(swift|resolved)$|release/extract-appintents\.sh$)|crates/thurm-ffi/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'
+          area macos '^(macos/(Sources/|Tests/|Resources/|Package\.(swift|resolved)$|release/extract-appintents\.sh$)|crates/thurm-ffi/|patches/|Cargo\.(toml|lock)$|rust-toolchain\.toml$|\.github/workflows/ci\.yml$)'
           area release-scripts '^(macos/build\.sh$|macos/compile-icon\.sh$|macos/package-dmg\.sh$|macos/release/|\.github/workflows/ci\.yml$)'
           area app-icon '^(macos/Resources/AppIcon\.icon/|macos/compile-icon\.sh$|macos/build\.sh$|\.github/workflows/ci\.yml$)'
           area docs '^(docs/|config\.example\.toml$|\.github/workflows/ci\.yml$)'

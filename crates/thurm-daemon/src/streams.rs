@@ -113,7 +113,7 @@ fn same_principal(a: &Principal, b: &Principal) -> bool {
                                     .is_some_and(|r| l.eq_ignore_ascii_case(r))
                         }))
             }
-            PrincipalKind::WireGuard => {
+            PrincipalKind::WireGuard | PrincipalKind::Iroh => {
                 a.node.as_deref().is_some_and(|k| !k.is_empty()) && a.node == b.node
             }
         }
@@ -864,5 +864,53 @@ mod tests {
         assert!(!same_principal(&wg(None), &wg(None)));
         assert!(!same_principal(&wg(Some("")), &wg(Some(""))));
         assert!(!same_principal(&wg(Some("PubKeyA=")), &peer(501)));
+    }
+
+    #[test]
+    fn same_principal_for_iroh_requires_matching_non_empty_endpoint_id() {
+        fn iroh(node: Option<&str>) -> Principal {
+            Principal {
+                kind: thurm_proto::PrincipalKind::Iroh,
+                display: "iphone".into(),
+                node: node.map(str::to_owned),
+                via: Some("iroh".into()),
+                ..Default::default()
+            }
+        }
+        fn wg(node: Option<&str>) -> Principal {
+            Principal {
+                kind: thurm_proto::PrincipalKind::WireGuard,
+                display: "wg".into(),
+                node: node.map(str::to_owned),
+                via: Some("wireguard".into()),
+                ..Default::default()
+            }
+        }
+        let id_a = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+        let id_b = "1111111111111111111111111111111111111111111111111111111111111111";
+
+        assert!(same_principal(&iroh(Some(id_a)), &iroh(Some(id_a))));
+        assert!(!same_principal(&iroh(Some(id_a)), &iroh(Some(id_b))));
+        assert!(!same_principal(&iroh(None), &iroh(None)));
+        assert!(!same_principal(&iroh(Some("")), &iroh(Some(""))));
+        assert!(!same_principal(&iroh(Some(id_a)), &iroh(None)));
+        assert!(!same_principal(&iroh(Some(id_a)), &iroh(Some(""))));
+        // Same node string on a different transport must never match.
+        assert!(!same_principal(&iroh(Some(id_a)), &wg(Some(id_a))));
+        assert!(!same_principal(&iroh(Some(id_a)), &peer(501)));
+
+        // Stream ticket reserve/claim enforces PrincipalKind::Iroh identity boundaries.
+        let s = Streams::with_ttl(Duration::from_secs(60));
+        let (t_ok, _) = s.reserve(Kind::Tcp { port: 1 }, 1, iroh(Some(id_a))).unwrap();
+        let (r, _open) = s.claim(&t_ok, &iroh(Some(id_a))).unwrap();
+        assert_eq!(r.kind, Kind::Tcp { port: 1 });
+
+        let (t_mismatch, _) = s.reserve(Kind::Tcp { port: 1 }, 1, iroh(Some(id_a))).unwrap();
+        assert!(s.claim(&t_mismatch, &iroh(Some(id_b))).is_err());
+        // Failed claim consumes the ticket.
+        assert!(s.claim(&t_mismatch, &iroh(Some(id_a))).is_err());
+
+        let (t_none, _) = s.reserve(Kind::Tcp { port: 1 }, 1, iroh(None)).unwrap();
+        assert!(s.claim(&t_none, &iroh(None)).is_err());
     }
 }

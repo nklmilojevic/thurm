@@ -9,6 +9,7 @@ use crate::policy::PolicyAction;
 use crate::resume::{ResumeProgramsMode, resume_rule_warnings};
 use crate::schema::{AiConfig, ConfigError, HookEvent};
 use crate::themes::ThemeSpec;
+use crate::iroh::validate_iroh_listen;
 use crate::wireguard::{REDACTED_SENTINEL, validate_wireguard_listen, validate_wireguard_profile};
 
 /// The theme chosen in this process when the config file cannot record it (read-only, e.g.
@@ -345,6 +346,7 @@ impl Config {
             validate_wireguard_profile(name, wg)?;
         }
         validate_wireguard_listen(&self.wireguard_listen)?;
+        validate_iroh_listen(&self.iroh_listen)?;
         let mut seen = std::collections::HashSet::new();
         for r in &self.remote {
             r.validate()?;

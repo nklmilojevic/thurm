@@ -162,7 +162,9 @@ fn client_is_remote(client: &Client) -> bool {
     client.principal.lock().as_ref().is_some_and(|p| {
         matches!(
             p.kind,
-            thurm_proto::PrincipalKind::Tailscale | thurm_proto::PrincipalKind::WireGuard
+            thurm_proto::PrincipalKind::Tailscale
+                | thurm_proto::PrincipalKind::WireGuard
+                | thurm_proto::PrincipalKind::Iroh
         )
     })
 }

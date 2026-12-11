@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::edit::{check_edit, config_read_only, edit_config, overlay_holds};
+use crate::iroh::{IrohRemoteTarget, validate_iroh_remote};
 use crate::overlay;
 use crate::paths::config_path;
 
@@ -53,9 +54,12 @@ pub struct RemoteConfig {
     /// installing, the doctor and handoff, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailnet: Option<String>,
+    /// Reach the daemon peer-to-peer over Iroh QUIC (`mode = "thurmd"` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh: Option<IrohRemoteTarget>,
     /// The daemon's identifier as it was when the host was added, to refuse adding the same
-    /// daemon under a second name. Dropped when the host's `host`, `tailnet` or `socket` is
-    /// changed ([`with_remote_setting`]).
+    /// daemon under a second name. Dropped when the host's `host`, `tailnet`, `iroh`, `socket`,
+    /// `wireguard`, or `mode` is changed ([`with_remote_setting`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_id: Option<String>,
     /// Cmd-click on a `localhost` link in this host's panes opens it through a forward of that
@@ -102,6 +106,7 @@ impl Default for RemoteConfig {
             enabled: true,
             clipboard_read: ClipboardRead::default(),
             tailnet: None,
+            iroh: None,
             daemon_id: None,
             forward_links: true,
             icon: None,
@@ -287,6 +292,7 @@ impl RemoteConfig {
             enabled: record.enabled,
             clipboard_read: ClipboardRead::Ask,
             tailnet,
+            iroh: None,
             daemon_id: record
                 .daemon_id
                 .as_deref()
@@ -337,11 +343,14 @@ impl RemoteConfig {
                 self.name, wg_name
             ));
         }
+        if let Some(iroh) = &self.iroh {
+            validate_iroh_remote(iroh).map_err(|e| format!("remote {:?}: {e}", self.name))?;
+        }
         match self.mode {
             RemoteMode::Thurmd => {
-                if self.host.trim().is_empty() && self.tailnet.is_none() {
+                if self.host.trim().is_empty() && self.tailnet.is_none() && self.iroh.is_none() {
                     return Err(format!(
-                        "remote {:?} needs a host (its ssh target) or a tailnet address",
+                        "remote {:?} needs a host (its ssh target), a tailnet address, or an iroh target",
                         self.name
                     ));
                 }
@@ -388,6 +397,12 @@ impl RemoteConfig {
                 if self.tailnet.is_some() {
                     return Err(format!(
                         "remote {:?} with mode = \"direct\" cannot set a tailnet daemon URL (put *.ts.net in host instead)",
+                        self.name
+                    ));
+                }
+                if self.iroh.is_some() {
+                    return Err(format!(
+                        "remote {:?} with mode = \"direct\" cannot set an iroh target (iroh requires mode = \"thurmd\")",
                         self.name
                     ));
                 }
@@ -840,6 +855,14 @@ pub fn with_remote_added(text: &str, remote: &RemoteConfig) -> Result<String, St
     if let Some(tailnet) = &remote.tailnet {
         t["tailnet"] = toml_edit::value(tailnet.as_str());
     }
+    if let Some(iroh) = &remote.iroh {
+        let mut inline = toml_edit::InlineTable::new();
+        inline.insert("endpoint_id", iroh.endpoint_id.as_str().into());
+        if let Some(relay_url) = &iroh.relay_url {
+            inline.insert("relay_url", relay_url.as_str().into());
+        }
+        t["iroh"] = toml_edit::Item::Value(toml_edit::Value::InlineTable(inline));
+    }
     if !remote.enabled {
         t["enabled"] = toml_edit::value(false);
     }
@@ -978,13 +1001,18 @@ pub fn with_remote_setting(
         .ok_or_else(|| format!("no remote named {name:?}"))?;
     // Another destination: the daemon recorded when it was added may not be the one there, so
     // it is forgotten; the next connection says which daemon is (see `saved_daemon_id`).
-    let old = table
-        .get(key)
-        .and_then(toml_edit::Item::as_str)
-        .unwrap_or("");
-    if matches!(key, "host" | "tailnet" | "socket" | "wireguard" | "mode")
-        && old.trim() != value.as_str().unwrap_or("").trim()
-    {
+    let destination_changed = match key {
+        "host" | "tailnet" | "socket" | "wireguard" | "mode" => {
+            let old = table
+                .get(key)
+                .and_then(toml_edit::Item::as_str)
+                .unwrap_or("");
+            old.trim() != value.as_str().unwrap_or("").trim()
+        }
+        "iroh" => !iroh_setting_matches(table.get("iroh"), &value),
+        _ => false,
+    };
+    if destination_changed {
         table.remove("daemon_id");
     }
     if matches!(
@@ -1001,6 +1029,24 @@ pub fn with_remote_setting(
     let out = doc.to_string();
     check_edit(text, &out)?;
     Ok(out)
+}
+
+fn iroh_setting_matches(old: Option<&toml_edit::Item>, new: &toml_edit::Value) -> bool {
+    fn field<'a>(tbl: &'a dyn toml_edit::TableLike, key: &str) -> Option<&'a str> {
+        tbl.get(key)
+            .and_then(toml_edit::Item::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+    let (Some(old_tbl), Some(new_tbl)) = (
+        old.and_then(toml_edit::Item::as_table_like),
+        new.as_inline_table(),
+    ) else {
+        return false;
+    };
+    old_tbl.len() == new_tbl.len()
+        && field(old_tbl, "endpoint_id") == field(new_tbl, "endpoint_id")
+        && field(old_tbl, "relay_url") == field(new_tbl, "relay_url")
 }
 
 /// Rewrites the `[[remote]]` hosts with `edit` (see [`with_remote_added`]). They are in
@@ -1474,5 +1520,75 @@ host = "me@localbox.example"
         let mut deleted = rec;
         deleted.deleted = true;
         assert!(RemoteConfig::from_synced_record(&deleted).is_err());
+    }
+
+    #[test]
+    fn with_remote_setting_clears_daemon_id_when_iroh_target_changes() {
+        let id_a = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+        let id_b = "1111111111111111111111111111111111111111111111111111111111111111";
+        let initial = RemoteConfig {
+            name: "studio".into(),
+            daemon_id: Some("d-orig".into()),
+            iroh: Some(IrohRemoteTarget {
+                endpoint_id: id_a.into(),
+                relay_url: Some("https://relay-a.example.com".into()),
+            }),
+            ..Default::default()
+        };
+        let toml_text = with_remote_added("", &initial).unwrap();
+        assert!(toml_text.contains("daemon_id = \"d-orig\""), "{toml_text}");
+
+        // Setting the exact same Iroh target preserves daemon_id.
+        let same = with_remote_setting(
+            &toml_text,
+            "studio",
+            "iroh",
+            &format!("{{ endpoint_id = \"{id_a}\", relay_url = \"https://relay-a.example.com\" }}"),
+        )
+        .unwrap();
+        assert_eq!(
+            Config::parse(&same).unwrap().remote[0].daemon_id.as_deref(),
+            Some("d-orig")
+        );
+
+        // Changing endpoint_id clears daemon_id.
+        let changed_id = with_remote_setting(
+            &toml_text,
+            "studio",
+            "iroh",
+            &format!("{{ endpoint_id = \"{id_b}\", relay_url = \"https://relay-a.example.com\" }}"),
+        )
+        .unwrap();
+        assert_eq!(Config::parse(&changed_id).unwrap().remote[0].daemon_id, None);
+
+        // Changing relay_url also clears daemon_id.
+        let changed_relay = with_remote_setting(
+            &toml_text,
+            "studio",
+            "iroh",
+            &format!("{{ endpoint_id = \"{id_a}\", relay_url = \"https://relay-b.example.com\" }}"),
+        )
+        .unwrap();
+        assert_eq!(
+            Config::parse(&changed_relay).unwrap().remote[0].daemon_id,
+            None
+        );
+
+        // Adding an Iroh target to an existing SSH remote clears daemon_id too.
+        let ssh_only = RemoteConfig {
+            name: "box".into(),
+            host: "me@box".into(),
+            daemon_id: Some("d-ssh".into()),
+            ..Default::default()
+        };
+        let ssh_toml = with_remote_added("", &ssh_only).unwrap();
+        let with_iroh = with_remote_setting(
+            &ssh_toml,
+            "box",
+            "iroh",
+            &format!("{{ endpoint_id = \"{id_a}\" }}"),
+        )
+        .unwrap();
+        assert_eq!(Config::parse(&with_iroh).unwrap().remote[0].daemon_id, None);
     }
 }

@@ -8,6 +8,7 @@ mod agents;
 mod agy;
 mod edit;
 pub mod hooks;
+mod iroh;
 mod keybindings;
 mod load;
 mod migrate;
@@ -39,6 +40,11 @@ pub use agents::{AgentDef, builtin_agents};
 pub use edit::{
     config_read_only, edit_config, replace_file, replace_file_private, value_literal,
     with_setting, with_theme, write_setting, write_theme,
+};
+pub use iroh::{
+    IROH_MAX_LISTEN_PEERS, IROH_MAX_RELAY_URL_BYTES, IrohListenConfig, IrohListenPeerConfig,
+    IrohRemoteTarget, validate_iroh_endpoint_id, validate_iroh_listen, validate_iroh_relay_url,
+    validate_iroh_remote,
 };
 pub use keybindings::{
     ConflictKind, KeybindingConflict, MAX_SEQUENCE_STEPS, find_keybinding_conflicts,
@@ -149,6 +155,8 @@ pub struct Config {
     pub wireguard: std::collections::BTreeMap<String, WireGuardConfig>,
     /// Direct userspace WireGuard daemon listener (`[wireguard.listen]`).
     pub wireguard_listen: WireGuardListenConfig,
+    /// Peer-to-peer Iroh QUIC daemon listener (`[iroh.listen]`).
+    pub iroh_listen: IrohListenConfig,
     /// Plugins in the config directory's `plugins/` (`[plugins]`).
     pub plugins: PluginsConfig,
     /// Extra key bindings: `"cmd+shift+d" = "split_down"`.
@@ -225,6 +233,17 @@ impl Serialize for WireGuardSectionRef<'_> {
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
+struct IrohSection {
+    listen: IrohListenConfig,
+}
+
+#[derive(Serialize)]
+struct IrohSectionRef<'a> {
+    listen: &'a IrohListenConfig,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
 struct ConfigWire {
     config_version: usize,
     ssh_agent: SshAgent,
@@ -245,6 +264,7 @@ struct ConfigWire {
     push: PushConfig,
     tailscale: TailscaleConfig,
     wireguard: WireGuardSection,
+    iroh: IrohSection,
     plugins: PluginsConfig,
     keybindings: std::collections::BTreeMap<String, String>,
     commands: Vec<CommandConfig>,
@@ -273,6 +293,7 @@ struct ConfigWireRef<'a> {
     push: &'a PushConfig,
     tailscale: &'a TailscaleConfig,
     wireguard: WireGuardSectionRef<'a>,
+    iroh: IrohSectionRef<'a>,
     plugins: &'a PluginsConfig,
     keybindings: &'a std::collections::BTreeMap<String, String>,
     commands: &'a Vec<CommandConfig>,
@@ -304,6 +325,9 @@ impl Serialize for Config {
             wireguard: WireGuardSectionRef {
                 listen: &self.wireguard_listen,
                 profiles: &self.wireguard,
+            },
+            iroh: IrohSectionRef {
+                listen: &self.iroh_listen,
             },
             plugins: &self.plugins,
             keybindings: &self.keybindings,
@@ -339,6 +363,7 @@ impl<'de> Deserialize<'de> for Config {
             tailscale: w.tailscale,
             wireguard: w.wireguard.profiles,
             wireguard_listen: w.wireguard.listen,
+            iroh_listen: w.iroh.listen,
             plugins: w.plugins,
             keybindings: w.keybindings,
             commands: w.commands,

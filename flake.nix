@@ -109,6 +109,7 @@
                 ./Cargo.toml
                 ./Cargo.lock
                 ./crates
+                ./patches
                 ./shell-integration
                 ./completions
                 # crates/thurm-cli/src/skill.rs includes skills/thurm/SKILL.md.
@@ -124,9 +125,20 @@
             # The suites need PTYs and sshd; CI runs them.
             doCheck = false;
           };
-          # Only Cargo.toml and Cargo.lock reach it (crane replaces the sources with stubs), so it
-          # stays the same, and cached, until a dependency changes.
-          cargoArtifacts = craneLib.buildDepsOnly common;
+          # Only Cargo.toml, Cargo.lock, and ./patches reach it (crane replaces workspace sources with
+          # stubs), so it stays cached until a dependency or path-patched crate changes.
+          cargoArtifacts = craneLib.buildDepsOnly (
+            common
+            // {
+              # patches/n0-dns-resolver is a path-patched dependency (`[patch.crates-io]`): crane's
+              # dummy source would stub its `src/lib.rs`, breaking `iroh-dns` during `buildDepsOnly`.
+              extraDummyScript = ''
+                rm -rf $out/patches
+                cp -r ${./patches} $out/patches
+                chmod -R u+w $out/patches
+              '';
+            }
+          );
         in
         craneLib.buildPackage (
           common

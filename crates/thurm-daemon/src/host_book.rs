@@ -256,6 +256,11 @@ pub fn resolve_mac_remotes(remotes: &[RemoteConfig], local_book_id: &str) -> Vec
         if r.mode != RemoteMode::Thurmd {
             continue;
         }
+        // Legacy Host Book records carry SSH and tailnet routes only; skip Iroh-only remotes
+        // that have neither route so we never export an unroutable entry.
+        if r.ssh_target().is_none() && r.tailnet_target().is_none() {
+            continue;
+        }
         let name = r.name.trim();
         if name.is_empty()
             || name.eq_ignore_ascii_case(thurm_config::LOCAL_HOST)
@@ -1817,5 +1822,38 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&state_dir);
+    }
+
+    #[test]
+    fn resolve_mac_remotes_excludes_iroh_only_remotes_from_legacy_host_book() {
+        let endpoint_id =
+            "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6".to_owned();
+        let remotes = vec![
+            RemoteConfig {
+                name: "iroh-only".into(),
+                iroh: Some(thurm_config::IrohRemoteTarget {
+                    endpoint_id: endpoint_id.clone(),
+                    relay_url: Some("https://relay.example.com".into()),
+                }),
+                ..Default::default()
+            },
+            RemoteConfig {
+                name: "dual-route".into(),
+                tailnet: Some("wss://dual.tail1234.ts.net/v1/connect".into()),
+                iroh: Some(thurm_config::IrohRemoteTarget {
+                    endpoint_id,
+                    relay_url: None,
+                }),
+                ..Default::default()
+            },
+        ];
+
+        let resolved = resolve_mac_remotes(&remotes, "local-book-id");
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].name, "dual-route");
+        assert_eq!(
+            resolved[0].tailnet_url.as_deref(),
+            Some("wss://dual.tail1234.ts.net/v1/connect")
+        );
     }
 }
