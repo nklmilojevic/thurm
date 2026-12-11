@@ -6,6 +6,7 @@
 //! BSD `libresolv` (`res_9_ninit`, `res_9_getservers`, `res_9_ndestroy`) is a
 //! public SDK API that returns the live DNS nameservers configured by the OS.
 
+use std::ffi::CStr;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 use super::{Config, DnsProtocol, Hosts, Nameserver};
@@ -13,10 +14,34 @@ use super::{Config, DnsProtocol, Hosts, Nameserver};
 /// Maximum number of nameservers to query from `res_9_getservers`.
 const MAX_SERVERS: usize = 16;
 
-/// Opaque, 8-byte-aligned backing buffer for Apple's `struct __res_9_state`
-/// (552 bytes on `arm64-apple-ios`, padded generously to 1024 bytes).
-#[repr(C, align(8))]
-struct Res9State([u64; 128]);
+/// Matches `MAXNS` in Apple's `<resolv.h>`.
+const MAX_NS: usize = 3;
+
+/// Matches `MAXDNSRCH` in Apple's `<resolv.h>`.
+const MAX_DNSRCH: usize = 6;
+
+/// Matches the leading ABI of Apple's `struct __res_9_state` (`<resolv.h>`, 552 bytes on
+/// `arm64-apple-ios`, padded generously to 1024 bytes) up through `dnsrch` and `defdname` so we
+/// can read configured DNS search domains without invoking private frameworks.
+#[repr(C)]
+struct Res9State {
+    retrans: libc::c_int,
+    retry: libc::c_int,
+    options: libc::c_ulong,
+    nscount: libc::c_int,
+    nsaddr_list: [libc::sockaddr_in; MAX_NS],
+    id: libc::c_ushort,
+    dnsrch: [*mut libc::c_char; MAX_DNSRCH + 1],
+    defdname: [libc::c_char; 256],
+    _tail: [u64; 80],
+}
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(std::mem::offset_of!(Res9State, dnsrch) == 72);
+    assert!(std::mem::offset_of!(Res9State, defdname) == 128);
+    assert!(std::mem::size_of::<Res9State>() >= 552);
+};
 
 /// Matches Apple's `union res_9_sockaddr_union` (128 bytes in `<resolv.h>`).
 #[repr(C)]
@@ -49,9 +74,11 @@ impl Drop for ResStateGuard {
     }
 }
 
-/// Reads the live system DNS nameservers via `libresolv`.
+/// Reads the live system DNS nameservers, search domains, and hosts file via `libresolv`.
 pub(super) fn read_system_dns() -> Result<Config, std::io::Error> {
-    let mut state = Res9State([0u64; 128]);
+    // SAFETY: `Res9State` is a `#[repr(C)]` struct of integers, pointers, `sockaddr_in`, and
+    // arrays thereof, for which all-zeroes is a valid initial representation.
+    let mut state: Res9State = unsafe { std::mem::zeroed() };
     // SAFETY: `state` is zero-initialized, 8-byte aligned, and large enough for
     // `struct __res_9_state`.
     let rc = unsafe { res_9_ninit(&mut state) };
@@ -110,10 +137,25 @@ pub(super) fn read_system_dns() -> Result<Config, std::io::Error> {
         nameservers.push(Nameserver::new(addr, DnsProtocol::Udp));
     }
 
+    let mut search_domains = Vec::new();
+    for &ptr in &guard.0.dnsrch[..MAX_DNSRCH] {
+        if ptr.is_null() {
+            break;
+        }
+        // SAFETY: `res_9_ninit` populates `dnsrch` with NUL-terminated C strings valid until
+        // `res_9_ndestroy` runs when `guard` drops.
+        if let Ok(domain) = unsafe { CStr::from_ptr(ptr) }.to_str() {
+            let domain = domain.trim();
+            if !domain.is_empty() {
+                search_domains.push(domain.to_owned());
+            }
+        }
+    }
+
     Ok(Config {
         nameservers,
-        search_domains: Vec::new(),
+        search_domains,
         ndots: None,
-        hosts: Hosts::default(),
+        hosts: Hosts::from_system(),
     })
 }
