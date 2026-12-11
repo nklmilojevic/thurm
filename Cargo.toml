@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/*"]
+exclude = ["patches/n0-dns-resolver"]
 
 [workspace.package]
 version = "0.40.0"
@@ -49,6 +50,11 @@ signal-hook = "0.4"
 # msgpack values, for Neovim's RPC (thurm-nvim).
 rmpv = "1.3"
 rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", "prefer-post-quantum", "std", "tls12", "logging"] }
+
+[patch.crates-io]
+# Patch n0-dns-resolver 0.1.2 so iOS targets read live DNS servers via public
+# libresolv (<resolv.h>) instead of linking private SCDynamicStore symbols.
+n0-dns-resolver = { path = "patches/n0-dns-resolver" }
 
 [profile.release]
 lto = "thin"

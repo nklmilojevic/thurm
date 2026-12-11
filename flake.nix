@@ -109,6 +109,7 @@
                 ./Cargo.toml
                 ./Cargo.lock
                 ./crates
+                ./patches
                 ./shell-integration
                 ./completions
                 # crates/thurm-cli/src/skill.rs includes skills/thurm/SKILL.md.
