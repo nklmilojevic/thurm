@@ -25,7 +25,7 @@ struct RemoteStatus: Sendable {
     var os: String?
     var arch: String?
     var linger: String?
-    /// "ssh", "tailnet", or "wireguard".
+    /// "ssh", "tailnet", "wireguard", "iroh", or "direct".
     var transport: String
     /// For a tailnet host once connected: "node" (Thurm's own Tailscale) or "system".
     var via: String?
@@ -615,13 +615,7 @@ final class Remotes {
         statuses[s.name] = s
         let host = s.name
         Core.shared.setDirectHost(host, isDirect: s.transport == "direct")
-        let transport: TransportKind
-        switch s.transport {
-        case "tailnet": transport = .tailnet
-        case "ssh": transport = .ssh
-        case "direct": transport = .direct
-        default: transport = .unknown
-        }
+        let transport = TransportKind(remoteTransport: s.transport)
         let healthState: ConnectionHealthState = s.phase == "connected"
             ? .connected
             : ((s.phase == "connecting" || s.phase == "reconnecting") ? .reconnecting : .disconnected)

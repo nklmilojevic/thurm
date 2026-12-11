@@ -1672,7 +1672,7 @@ private struct AddHostSheet: View {
                         ThemedInputField(
                             placeholder: mode == .direct
                                 ? "me@server.example.com:2222 or SSH alias"
-                                : (isIrohMode ? "Optional SSH target (for install/checks)" : "me@devbox, or bastion.tail1234.ts.net"),
+                                : (isIrohMode ? "Optional SSH target (for install/checks/admin)" : "me@devbox, or bastion.tail1234.ts.net"),
                             text: $address
                         )
                     }
@@ -1701,6 +1701,10 @@ private struct AddHostSheet: View {
                                     text: $irohRelayUrl
                                 )
                             }
+                            Text("Enter the destination daemon's EndpointId above. Before connecting, copy this Mac's Desktop Client EndpointId in Settings › Remotes › Iroh and authorize it on the destination daemon (`thurm iroh authorize`). An optional SSH address is used only for install, checks, and pairing administration — Thurm does not automatically fall back to SSH when Iroh fails.")
+                                .font(.caption)
+                                .foregroundStyle(theme.secondaryText)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                     }
                     if mode == .direct {

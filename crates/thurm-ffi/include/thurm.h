@@ -1292,8 +1292,9 @@ thurm_client *thurm_iroh_connect(const char *target_json, const char *client_nam
  * client) that the host network path changed (wake from sleep or interface switch). */
 void thurm_iroh_network_change(void);
 
-/* Close and evict any pooled Iroh connection to `endpoint_id` (64-char lowercase hex). Safe to
- * call with NULL or an unrecognized id. */
+/* Close and evict the seed-initialized FFI client's pooled connection to `endpoint_id`
+ * (64-char lowercase hex). Does not affect the desktop workspace pool. Safe to call with NULL
+ * or an unrecognized id. */
 void thurm_iroh_disconnect_peer(const char *endpoint_id);
 
 /* Return this machine's local Iroh client EndpointId (64-char lowercase hex; free with

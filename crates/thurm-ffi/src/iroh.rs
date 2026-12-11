@@ -98,8 +98,7 @@ pub unsafe extern "C" fn thurm_iroh_generate_seed(out_seed_32: *mut u8) -> bool 
     }
     let sk = thurm_iroh::generate_secret_key();
     let raw = Zeroizing::new(sk.to_bytes());
-    let dst = unsafe { std::slice::from_raw_parts_mut(out_seed_32, 32) };
-    dst.copy_from_slice(&*raw);
+    unsafe { std::ptr::copy_nonoverlapping(raw.as_ptr(), out_seed_32, raw.len()) };
     true
 }
 
@@ -159,7 +158,8 @@ pub extern "C" fn thurm_iroh_network_change() {
     thurm_remote::iroh::notify_iroh_network_change();
 }
 
-/// Drops and closes any pooled Iroh connection to `endpoint_id` on the process-wide FFI client.
+/// Closes and evicts the seed-initialized FFI client's pooled connection to `endpoint_id`.
+/// Does not affect `thurm-remote`'s separate desktop workspace pool.
 /// Invalid or NULL `endpoint_id` values are ignored safely.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn thurm_iroh_disconnect_peer(endpoint_id: *const c_char) {
@@ -222,8 +222,9 @@ mod tests {
     fn generate_seed_rejects_null_and_writes_valid_seed() {
         assert!(!unsafe { thurm_iroh_generate_seed(std::ptr::null_mut()) });
 
-        let mut seed = [0u8; 32];
-        assert!(unsafe { thurm_iroh_generate_seed(seed.as_mut_ptr()) });
+        let mut seed = std::mem::MaybeUninit::<[u8; 32]>::uninit();
+        assert!(unsafe { thurm_iroh_generate_seed(seed.as_mut_ptr().cast::<u8>()) });
+        let seed = unsafe { seed.assume_init() };
         assert!(seed.iter().any(|&b| b != 0), "generated seed must be non-zero");
         assert!(thurm_iroh::secret_key_from_bytes(seed).is_ok());
     }
@@ -273,12 +274,76 @@ mod tests {
         assert_eq!(first.len(), 64);
         assert!(thurm_config::validate_iroh_endpoint_id(&first).is_ok());
 
-        // Calling again with the same seed reuses the client and returns the exact same ID.
+        // Establish a live loopback connection using the original client before re-initializing.
+        let original_client = client_slot()
+            .lock()
+            .clone()
+            .expect("client initialized");
+        let client_peer = original_client.endpoint_id();
+        let server_sk = thurm_iroh::generate_secret_key();
+        let (server, accept_stream) = thurm_iroh::IrohServerHandle::start(
+            thurm_iroh::IrohServerConfig {
+                secret_key: server_sk,
+                relay_url: None,
+                discovery: false,
+                disable_relay: true,
+                initial_peers: vec![thurm_iroh::PeerMeta {
+                    id: client_peer,
+                    name: Some("test-client".into()),
+                    source: thurm_iroh::PeerSource::Paired,
+                }],
+            },
+        )
+        .expect("start loopback server");
+        let direct_addrs: Vec<std::net::SocketAddr> =
+            server.addr().ip_addrs().copied().collect();
+        let target = thurm_iroh::IrohTarget::new(server.endpoint_id(), None)
+            .expect("valid target")
+            .with_direct_addrs(direct_addrs);
+        let server_thread = std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let mut stream = accept_stream.accept().expect("accept loopback stream");
+            let mut buf = [0u8; 4];
+            stream.read_exact(&mut buf).expect("read ping");
+            assert_eq!(&buf, b"ping");
+            stream.write_all(b"pong").expect("write pong");
+            stream.flush().expect("flush pong");
+            // Keep stream open until client finishes post-reinit check.
+            stream.read_exact(&mut buf).expect("read ping2");
+            assert_eq!(&buf, b"more");
+            stream.write_all(b"good").expect("write good");
+            stream.flush().expect("flush good");
+        });
+        let mut live_stream = original_client
+            .open_stream(&target, std::time::Duration::from_secs(5))
+            .expect("open loopback stream before reinit");
+        {
+            use std::io::{Read as _, Write as _};
+            live_stream.write_all(b"ping").unwrap();
+            live_stream.flush().unwrap();
+            let mut resp = [0u8; 4];
+            live_stream.read_exact(&mut resp).unwrap();
+            assert_eq!(&resp, b"pong");
+        }
+
+        // Calling again with the same seed must reuse the existing client endpoint without
+        // shutting it down or interrupting established connections.
         let mut id2: *mut c_char = std::ptr::null_mut();
         assert!(unsafe { thurm_iroh_init(seed.as_ptr(), 32, &mut id2, &mut err) });
         assert!(err.is_null());
         let second = take_c_string(id2);
         assert_eq!(first, second);
+        {
+            use std::io::{Read as _, Write as _};
+            live_stream.write_all(b"more").expect("existing stream stays alive after same-seed reinit");
+            live_stream.flush().unwrap();
+            let mut resp = [0u8; 4];
+            live_stream.read_exact(&mut resp).expect("existing stream still receives after same-seed reinit");
+            assert_eq!(&resp, b"good");
+        }
+        drop(live_stream);
+        server_thread.join().expect("server thread finished");
+        server.shutdown();
 
         // Network change and disconnect peer on null/invalid/valid IDs do not panic.
         thurm_iroh_network_change();

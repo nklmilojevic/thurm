@@ -624,6 +624,43 @@ impl RemoteDaemonSession {
         }
     }
 
+    /// Queries `Request::IrohStatus` on this session, returning the full status or an error.
+    pub fn iroh_status(&self) -> Result<thurm_proto::IrohStatus, String> {
+        match self
+            .client
+            .request_timeout(Request::IrohStatus, Some(CLEANUP_TIMEOUT))
+        {
+            Ok(Response::IrohStatus(status)) => Ok(status),
+            Ok(other) => Err(format!("unexpected daemon response: {other:?}")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Queries `Request::IrohStatus` on this session and verifies that the daemon's reported
+    /// `endpoint_id` matches `expected_endpoint_id`. Fails closed if missing or mismatched.
+    pub fn verify_iroh_endpoint(
+        &self,
+        expected_endpoint_id: &str,
+    ) -> Result<thurm_proto::IrohStatus, String> {
+        let expected = thurm_config::validate_iroh_endpoint_id(expected_endpoint_id)?;
+        let status = self.iroh_status()?;
+        let actual = status
+            .endpoint_id
+            .as_deref()
+            .and_then(|id| thurm_config::validate_iroh_endpoint_id(id).ok());
+        match actual {
+            Some(ref id) if id == &expected => Ok(status),
+            Some(id) => Err(format!(
+                "daemon identity mismatch: administrative connection reached Iroh endpoint {id}, \
+                 expected {expected}"
+            )),
+            None => Err(format!(
+                "daemon identity mismatch: administrative connection did not report an Iroh \
+                 endpoint_id (expected {expected})"
+            )),
+        }
+    }
+
     /// Queries `Request::IrohStatus` on this session, tolerating older daemons that do not
     /// implement it (returning `None`).
     pub fn query_iroh(&self) -> Option<PairingIroh> {
@@ -637,15 +674,21 @@ impl RemoteDaemonSession {
     }
 
     /// Authorizes an Iroh peer (`name`, `endpoint_id`) on this session's daemon via
-    /// `Request::IrohAuthorizePeer`, validating inputs before sending.
+    /// `Request::IrohAuthorizePeer`, validating inputs before sending. When
+    /// `expected_daemon_endpoint_id` is given, verifies `Request::IrohStatus` on the same session
+    /// matches it before mutating the allowlist.
     pub fn authorize_iroh_peer(
         &self,
         name: &str,
         endpoint_id: &str,
+        expected_daemon_endpoint_id: Option<&str>,
     ) -> Result<thurm_proto::IrohStatus, String> {
         let trimmed_name = name.trim();
         validate_device_name(trimmed_name)?;
         let canonical_id = thurm_config::validate_iroh_endpoint_id(endpoint_id)?;
+        if let Some(expected) = expected_daemon_endpoint_id {
+            self.verify_iroh_endpoint(expected)?;
+        }
         match self.client.request_timeout(
             Request::IrohAuthorizePeer {
                 name: trimmed_name.to_owned(),
@@ -657,6 +700,21 @@ impl RemoteDaemonSession {
             Ok(other) => Err(format!("unexpected daemon response: {other:?}")),
             Err(e) => Err(e.to_string()),
         }
+    }
+
+    /// Revokes `device` via `Request::RevokePhone` on this session, first verifying
+    /// `expected_daemon_endpoint_id` via `Request::IrohStatus` when provided.
+    pub fn revoke_phone_checked(
+        &self,
+        device: &str,
+        expected_daemon_endpoint_id: Option<&str>,
+    ) -> Result<(), String> {
+        let trimmed_device = device.trim();
+        validate_device_name(trimmed_device)?;
+        if let Some(expected) = expected_daemon_endpoint_id {
+            self.verify_iroh_endpoint(expected)?;
+        }
+        self.revoke_phone(trimmed_device)
     }
 }
 
@@ -709,35 +767,99 @@ pub fn query_iroh_on_socket(socket: &Path) -> Option<PairingIroh> {
     session.query_iroh()
 }
 
-/// Validates `name` and `endpoint_id`, connects to `socket`, and sends
+/// Queries `Request::IrohStatus` on a local-peer daemon socket, optionally verifying that the
+/// daemon's reported `endpoint_id` matches `expected_daemon_endpoint_id`.
+pub fn iroh_status_on_socket(
+    socket: &Path,
+    expected_daemon_endpoint_id: Option<&str>,
+) -> Result<thurm_proto::IrohStatus, String> {
+    let expected = expected_daemon_endpoint_id
+        .map(thurm_config::validate_iroh_endpoint_id)
+        .transpose()?;
+    let client = cleanup_client(socket)?;
+    let session = RemoteDaemonSession::from_client(client);
+    match expected.as_deref() {
+        Some(exp) => session.verify_iroh_endpoint(exp),
+        None => session.iroh_status(),
+    }
+}
+
+/// Opens a short-lived SSH tunnel to the remote host's daemon socket via [`connect_remote_daemon`]
+/// and queries `Request::IrohStatus`, optionally verifying `expected_daemon_endpoint_id`.
+pub fn iroh_status_on_remote(
+    ssh: &Ssh,
+    host_label: &str,
+    configured_socket: Option<&str>,
+    expected_daemon_endpoint_id: Option<&str>,
+) -> Result<thurm_proto::IrohStatus, String> {
+    let expected = expected_daemon_endpoint_id
+        .map(thurm_config::validate_iroh_endpoint_id)
+        .transpose()?;
+    let session = connect_remote_daemon(ssh, host_label, configured_socket)?;
+    match expected.as_deref() {
+        Some(exp) => session.verify_iroh_endpoint(exp),
+        None => session.iroh_status(),
+    }
+}
+
+/// Validates `name` and `endpoint_id`, connects to `socket`, optionally verifies
+/// `expected_daemon_endpoint_id` via `Request::IrohStatus`, and sends
 /// `Request::IrohAuthorizePeer { name, endpoint_id }`.
 pub fn authorize_iroh_peer_on_socket(
     socket: &Path,
     name: &str,
     endpoint_id: &str,
+    expected_daemon_endpoint_id: Option<&str>,
 ) -> Result<thurm_proto::IrohStatus, String> {
     let trimmed_name = name.trim();
     validate_device_name(trimmed_name)?;
     let canonical_id = thurm_config::validate_iroh_endpoint_id(endpoint_id)?;
+    let expected = expected_daemon_endpoint_id
+        .map(thurm_config::validate_iroh_endpoint_id)
+        .transpose()?;
     let client = cleanup_client(socket)?;
     let session = RemoteDaemonSession::from_client(client);
-    session.authorize_iroh_peer(trimmed_name, &canonical_id)
+    session.authorize_iroh_peer(trimmed_name, &canonical_id, expected.as_deref())
 }
 
 /// Validates `name` and `endpoint_id`, opens a short-lived SSH tunnel to the remote host's daemon
-/// socket via [`connect_remote_daemon`], and sends `Request::IrohAuthorizePeer`.
+/// socket via [`connect_remote_daemon`], verifies `expected_daemon_endpoint_id` via
+/// `Request::IrohStatus` when provided, and sends `Request::IrohAuthorizePeer`.
 pub fn authorize_iroh_peer_on_remote(
     ssh: &Ssh,
     host_label: &str,
     configured_socket: Option<&str>,
     name: &str,
     endpoint_id: &str,
+    expected_daemon_endpoint_id: Option<&str>,
 ) -> Result<thurm_proto::IrohStatus, String> {
     let trimmed_name = name.trim();
     validate_device_name(trimmed_name)?;
     let canonical_id = thurm_config::validate_iroh_endpoint_id(endpoint_id)?;
+    let expected = expected_daemon_endpoint_id
+        .map(thurm_config::validate_iroh_endpoint_id)
+        .transpose()?;
     let session = connect_remote_daemon(ssh, host_label, configured_socket)?;
-    session.authorize_iroh_peer(trimmed_name, &canonical_id)
+    session.authorize_iroh_peer(trimmed_name, &canonical_id, expected.as_deref())
+}
+
+/// Opens a short-lived SSH tunnel to the remote host's daemon socket via [`connect_remote_daemon`],
+/// verifies `expected_daemon_endpoint_id` via `Request::IrohStatus` when provided, and sends
+/// `Request::RevokePhone { name: device }`.
+pub fn revoke_phone_on_remote(
+    ssh: &Ssh,
+    host_label: &str,
+    configured_socket: Option<&str>,
+    device: &str,
+    expected_daemon_endpoint_id: Option<&str>,
+) -> Result<(), String> {
+    let trimmed_device = device.trim();
+    validate_device_name(trimmed_device)?;
+    let expected = expected_daemon_endpoint_id
+        .map(thurm_config::validate_iroh_endpoint_id)
+        .transpose()?;
+    let session = connect_remote_daemon(ssh, host_label, configured_socket)?;
+    session.revoke_phone_checked(trimmed_device, expected.as_deref())
 }
 
 /// Connects to the `thurmd` that `ssh` reaches, for push cleanup: through `ssh` itself (never a
@@ -2262,13 +2384,138 @@ mod tests {
         assert_eq!(query_iroh_on_socket(&sock), None);
 
         // Invalid inputs fail closed before opening any socket.
-        assert!(authorize_iroh_peer_on_socket(&sock, "bad'name", phone_id).is_err());
-        assert!(authorize_iroh_peer_on_socket(&sock, "iPhone-7f3a", "not-hex").is_err());
+        assert!(authorize_iroh_peer_on_socket(&sock, "bad'name", phone_id, None).is_err());
+        assert!(authorize_iroh_peer_on_socket(&sock, "iPhone-7f3a", "not-hex", None).is_err());
 
         // Round 2: valid authorize_iroh_peer_on_socket succeeds.
-        let status = authorize_iroh_peer_on_socket(&sock, "iPhone-7f3a", phone_id).unwrap();
+        let status = authorize_iroh_peer_on_socket(&sock, "iPhone-7f3a", phone_id, None).unwrap();
         assert_eq!(status.paired_peers.len(), 1);
         assert_eq!(status.paired_peers[0].endpoint_id, phone_id);
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_iroh_endpoint_fails_closed_before_mutating_wrong_daemon() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use thurm_proto::{Envelope, PROTOCOL_VERSION, ServerMessage, codec};
+
+        let expected_id = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+        let wrong_id = "2222222222222222222222222222222222222222222222222222222222222222";
+        let phone_id = "1b4b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef";
+
+        let dir = std::env::temp_dir().join(format!("thurm-pair-iroh-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let authorize_calls = Arc::new(AtomicUsize::new(0));
+        let revoke_calls = Arc::new(AtomicUsize::new(0));
+        let auth_c = Arc::clone(&authorize_calls);
+        let rev_c = Arc::clone(&revoke_calls);
+
+        let server = std::thread::spawn(move || {
+            for round in 0..5 {
+                let (mut stream, _) = listener.accept().unwrap();
+                while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut stream) {
+                    let result = match env.request {
+                        Request::Hello { .. } => Ok(Response::Hello {
+                            version: PROTOCOL_VERSION,
+                            daemon_pid: std::process::id(),
+                            restored: false,
+                            build: "test".into(),
+                            capabilities: thurm_proto::CAPABILITIES
+                                .iter()
+                                .map(|s| (*s).to_owned())
+                                .collect(),
+                        }),
+                        Request::IrohStatus => {
+                            let reported = match round {
+                                0 | 3 => Some(wrong_id.to_owned()),
+                                1 => None,
+                                _ => Some(expected_id.to_owned()),
+                            };
+                            Ok(Response::IrohStatus(thurm_proto::IrohStatus {
+                                enabled: true,
+                                running: reported.is_some(),
+                                endpoint_id: reported,
+                                relay_url: None,
+                                paired_peers: vec![],
+                                error: None,
+                            }))
+                        }
+                        Request::IrohAuthorizePeer { name, endpoint_id } => {
+                            auth_c.fetch_add(1, Ordering::SeqCst);
+                            Ok(Response::IrohStatus(thurm_proto::IrohStatus {
+                                enabled: true,
+                                running: true,
+                                endpoint_id: Some(expected_id.into()),
+                                relay_url: None,
+                                paired_peers: vec![thurm_proto::IrohPeerInfo {
+                                    name: Some(name),
+                                    endpoint_id,
+                                    source: "paired".into(),
+                                }],
+                                error: None,
+                            }))
+                        }
+                        Request::RevokePhone { .. } => {
+                            rev_c.fetch_add(1, Ordering::SeqCst);
+                            Ok(Response::Ok)
+                        }
+                        other => Err(format!("unexpected request: {other:?}")),
+                    };
+                    if codec::write_message(
+                        &mut stream,
+                        &ServerMessage::Response { id: env.id, result },
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Round 0: mismatched daemon endpoint_id -> fails closed without calling IrohAuthorizePeer.
+        let err = authorize_iroh_peer_on_socket(&sock, "iPhone", phone_id, Some(expected_id))
+            .unwrap_err();
+        assert!(err.contains("mismatch"), "{err}");
+        assert_eq!(authorize_calls.load(Ordering::SeqCst), 0);
+
+        // Round 1: daemon without endpoint_id -> fails closed without calling IrohAuthorizePeer.
+        let err = authorize_iroh_peer_on_socket(&sock, "iPhone", phone_id, Some(expected_id))
+            .unwrap_err();
+        assert!(err.contains("did not report"), "{err}");
+        assert_eq!(authorize_calls.load(Ordering::SeqCst), 0);
+
+        // Round 2: matching daemon endpoint_id -> authorizes cleanly.
+        let status =
+            authorize_iroh_peer_on_socket(&sock, "iPhone", phone_id, Some(expected_id)).unwrap();
+        assert_eq!(authorize_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(status.paired_peers.len(), 1);
+
+        // Round 3: revoke_phone_checked rejects mismatched daemon without calling RevokePhone.
+        let client3 = cleanup_client(&sock).unwrap();
+        let session3 = RemoteDaemonSession::from_client(client3);
+        let err = session3
+            .revoke_phone_checked("iPhone", Some(expected_id))
+            .unwrap_err();
+        assert!(err.contains("mismatch"), "{err}");
+        assert_eq!(revoke_calls.load(Ordering::SeqCst), 0);
+        drop(session3);
+
+        // Round 4: revoke_phone_checked succeeds when daemon endpoint_id matches.
+        let client4 = cleanup_client(&sock).unwrap();
+        let session4 = RemoteDaemonSession::from_client(client4);
+        session4
+            .revoke_phone_checked("iPhone", Some(expected_id))
+            .unwrap();
+        assert_eq!(revoke_calls.load(Ordering::SeqCst), 1);
+        drop(session4);
 
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);

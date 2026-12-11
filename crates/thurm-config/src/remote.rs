@@ -334,6 +334,18 @@ impl RemoteConfig {
                 self.name
             ));
         }
+        if self.tailnet.is_some() && self.iroh.is_some() {
+            return Err(format!(
+                "remote {:?} cannot combine tailnet and iroh transports",
+                self.name
+            ));
+        }
+        if self.iroh.is_some() && self.wireguard.is_some() {
+            return Err(format!(
+                "remote {:?} cannot combine iroh and wireguard transports",
+                self.name
+            ));
+        }
         if let Some(wg_name) = &self.wireguard
             && (wg_name.trim() != wg_name
                 || crate::wireguard::validate_wireguard_name(wg_name).is_err())
@@ -1039,6 +1051,9 @@ pub fn with_remote_setting(
 }
 
 fn iroh_setting_matches(old: Option<&toml_edit::Item>, new: &toml_edit::Value) -> bool {
+    if old.is_none() && new.as_str().is_some_and(|s| s.trim().is_empty()) {
+        return true;
+    }
     fn field<'a>(tbl: &'a dyn toml_edit::TableLike, key: &str) -> Option<&'a str> {
         tbl.get(key)
             .and_then(toml_edit::Item::as_str)
@@ -1589,6 +1604,13 @@ host = "me@localbox.example"
             ..Default::default()
         };
         let ssh_toml = with_remote_added("", &ssh_only).unwrap();
+        // Clearing an already-absent Iroh target on an SSH-only remote is a no-op and preserves daemon_id.
+        let noop_clear = with_remote_setting(&ssh_toml, "box", "iroh", "\"\"").unwrap();
+        assert_eq!(
+            Config::parse(&noop_clear).unwrap().remote[0].daemon_id.as_deref(),
+            Some("d-ssh")
+        );
+
         let with_iroh = with_remote_setting(
             &ssh_toml,
             "box",
@@ -1597,5 +1619,63 @@ host = "me@localbox.example"
         )
         .unwrap();
         assert_eq!(Config::parse(&with_iroh).unwrap().remote[0].daemon_id, None);
+
+        // Clearing a present Iroh target on an SSH+Iroh remote removes iroh and clears daemon_id.
+        let ssh_and_iroh = RemoteConfig {
+            name: "dual".into(),
+            host: "me@dual".into(),
+            daemon_id: Some("d-dual".into()),
+            iroh: Some(IrohRemoteTarget {
+                endpoint_id: id_a.into(),
+                relay_url: None,
+            }),
+            ..Default::default()
+        };
+        let dual_toml = with_remote_added("", &ssh_and_iroh).unwrap();
+        let cleared_iroh = with_remote_setting(&dual_toml, "dual", "iroh", "\"\"").unwrap();
+        let parsed = &Config::parse(&cleared_iroh).unwrap().remote[0];
+        assert!(parsed.iroh.is_none());
+        assert_eq!(parsed.daemon_id, None);
+    }
+
+    #[test]
+    fn remote_validate_rejects_iroh_combined_with_tailnet_or_wireguard() {
+        let id_a = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+
+        let tailnet_remote = RemoteConfig {
+            name: "tsbox".into(),
+            tailnet: Some("tsbox.tail1234.ts.net".into()),
+            ..Default::default()
+        };
+        let ts_toml = with_remote_added("", &tailnet_remote).unwrap();
+        let err = with_remote_setting(
+            &ts_toml,
+            "tsbox",
+            "iroh",
+            &format!("{{ endpoint_id = \"{id_a}\" }}"),
+        )
+        .unwrap_err();
+        assert!(err.contains("cannot combine tailnet and iroh"), "{err}");
+
+        let wg_toml = r#"
+[wireguard.home]
+endpoint = "203.0.113.1:51820"
+private_key = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+server_public_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+client_ip = "10.99.0.2/32"
+
+[[remote]]
+name = "wgbox"
+host = "me@10.99.0.1"
+wireguard = "home"
+"#;
+        let err = with_remote_setting(
+            wg_toml,
+            "wgbox",
+            "iroh",
+            &format!("{{ endpoint_id = \"{id_a}\" }}"),
+        )
+        .unwrap_err();
+        assert!(err.contains("cannot combine iroh and wireguard"), "{err}");
     }
 }

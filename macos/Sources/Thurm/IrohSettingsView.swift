@@ -39,6 +39,69 @@ struct IrohPeerEntry: Identifiable, Equatable, Hashable, Sendable {
         let source = jsonString(d["source"]) ?? "paired"
         self.init(name: name, endpointId: endpointId, source: source)
     }
+
+    /// Groups paired peers that share a `name` into one revocable group (matching the daemon's
+    /// name-scoped `IrohRevokePeer` semantics) while keeping config-managed and unnamed peers
+    /// as individual non-revocable rows.
+    static func displayGroups(from peers: [IrohPeerEntry]) -> [IrohPeerDisplayGroup] {
+        var groups: [IrohPeerDisplayGroup] = []
+        var pairedIndexByName: [String: Int] = [:]
+        for peer in peers {
+            if peer.isPaired,
+               let rawName = peer.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !rawName.isEmpty {
+                if let idx = pairedIndexByName[rawName] {
+                    if !groups[idx].endpointIds.contains(peer.endpointId) {
+                        groups[idx].endpointIds.append(peer.endpointId)
+                    }
+                } else {
+                    pairedIndexByName[rawName] = groups.count
+                    groups.append(IrohPeerDisplayGroup(
+                        id: "paired:\(rawName)",
+                        name: rawName,
+                        endpointIds: [peer.endpointId],
+                        isPaired: true,
+                        canRevoke: true
+                    ))
+                }
+            } else {
+                groups.append(IrohPeerDisplayGroup(
+                    id: peer.id,
+                    name: peer.displayName,
+                    endpointIds: [peer.endpointId],
+                    isPaired: peer.isPaired,
+                    canRevoke: false
+                ))
+            }
+        }
+        return groups
+    }
+}
+
+/// Display row/group for Authorized Peers in Iroh Settings, reflecting the daemon's name-wide
+/// revocation scope when multiple paired EndpointIds share a name.
+struct IrohPeerDisplayGroup: Identifiable, Equatable, Sendable {
+    var id: String
+    var name: String
+    var endpointIds: [String]
+    var isPaired: Bool
+    var canRevoke: Bool
+
+    var revokeConfirmationTitle: String {
+        if endpointIds.count > 1 {
+            return "Revoke all \(endpointIds.count) keys for \(name)?"
+        }
+        return "Revoke \(name)?"
+    }
+
+    var revokeConfirmationMessage: String {
+        if endpointIds.count > 1 {
+            let ids = endpointIds.map(IrohPeerEntry.abbreviatedEndpointId).joined(separator: ", ")
+            return "Iroh revocation applies to every paired key named \(name). This removes all \(endpointIds.count) EndpointIds (\(ids)) from the Iroh allowlist and closes their active Iroh sessions."
+        }
+        let idSuffix = endpointIds.first.map { " (\(IrohPeerEntry.abbreviatedEndpointId($0)))" } ?? ""
+        return "This removes \(name)\(idSuffix) from the Iroh allowlist and closes its active Iroh sessions."
+    }
 }
 
 /// What the daemon reports of serving over Iroh peer-to-peer QUIC (`IrohStatus` in `thurm-proto`).
@@ -97,39 +160,110 @@ struct IrohStatusModel: Equatable, Sendable {
 }
 
 /// Manages the local daemon's Iroh peer-to-peer QUIC status (`Request::IrohStatus`), peer
-/// authorization (`Request::IrohAuthorizePeer`), revocation (`Request::RevokePhone`), and the
-/// local desktop client's EndpointId (`thurm_iroh_client_endpoint_id`).
+/// authorization (`Request::IrohAuthorizePeer`), Iroh-scoped revocation (`Request::IrohRevokePeer`),
+/// and the local desktop client's EndpointId (`thurm_iroh_client_endpoint_id`).
 @MainActor
 final class IrohService: ObservableObject {
     static let shared = IrohService()
 
     @Published private(set) var status: IrohStatusModel?
     @Published private(set) var clientEndpointId: String?
+    @Published private(set) var clientEndpointError: String?
     @Published private(set) var unavailable: String?
     @Published var failure: String?
 
-    func refresh() {
-        refreshClientEndpointId()
-        guard Core.shared.isConnected(localHost) else {
-            unavailable = "Thurm's daemon is not connected."
-            return
-        }
-        Core.shared.requestAsync(object: "IrohStatus", host: localHost, timeout: 10) { [weak self] resp in
-            self?.answered(resp)
-        }
-    }
+    private let isConnected: @MainActor (HostId) -> Bool
+    private let connectionEpoch: @MainActor (HostId) -> Int
+    private let sendRequest: @MainActor (_ object: Any, _ host: HostId, _ timeout: TimeInterval, _ completion: @escaping @MainActor @Sendable (Any?) -> Void) -> Void
+    private let loadClientEndpointId: @Sendable () -> Result<String, RemoteCallError>
+    private var statusRequestGeneration: UInt64 = 0
+    private var clientIdGeneration: UInt64 = 0
 
-    func refreshClientEndpointId() {
-        DispatchQueue.global(qos: .userInitiated).async {
+    init(
+        isConnected: @escaping @MainActor (HostId) -> Bool = { Core.shared.isConnected($0) },
+        connectionEpoch: @escaping @MainActor (HostId) -> Int = { Core.shared.connectionEpoch(for: $0) },
+        sendRequest: @escaping @MainActor (_ object: Any, _ host: HostId, _ timeout: TimeInterval, _ completion: @escaping @MainActor @Sendable (Any?) -> Void) -> Void = { obj, host, timeout, completion in
+            Core.shared.requestAsync(object: obj, host: host, timeout: timeout, completion: completion)
+        },
+        loadClientEndpointId: @escaping @Sendable () -> Result<String, RemoteCallError> = {
             var errPtr: UnsafeMutablePointer<CChar>?
             let raw = thurm_iroh_client_endpoint_id(&errPtr)
             let id = raw.map { String(cString: $0) }
+            let errText = errPtr.map { String(cString: $0) }
             if let raw { thurm_string_free(raw) }
             if let errPtr { thurm_string_free(errPtr) }
+            if let id, let valid = PhonePairing.validIrohEndpointId(id) {
+                return .success(valid)
+            }
+            return .failure(RemoteCallError(errText ?? "Could not load the desktop client EndpointId."))
+        }
+    ) {
+        self.isConnected = isConnected
+        self.connectionEpoch = connectionEpoch
+        self.sendRequest = sendRequest
+        self.loadClientEndpointId = loadClientEndpointId
+    }
+
+    func refresh() {
+        refreshClientEndpointId()
+        refreshStatus()
+    }
+
+    /// Refreshes daemon Iroh status without repeating desktop client key lookup.
+    func refreshStatus() {
+        statusRequestGeneration &+= 1
+        let gen = statusRequestGeneration
+        guard isConnected(localHost) else {
+            status = nil
+            failure = nil
+            unavailable = "Thurm's daemon is not connected."
+            return
+        }
+        let epoch = connectionEpoch(localHost)
+        sendRequest("IrohStatus", localHost, 10) { [weak self] resp in
+            self?.answered(resp, epoch: epoch, generation: gen)
+        }
+    }
+
+    /// Invalidates cached listener status immediately when the local daemon disconnects so pairing
+    /// never advertises a stale local Iroh route.
+    func handleLocalDisconnect() {
+        statusRequestGeneration &+= 1
+        status = nil
+        failure = nil
+        unavailable = "Thurm's daemon is not connected."
+    }
+
+    /// Surfaces a `ReloadConfig` RPC error so the card never displays a stale status as if it
+    /// reflected the newly edited listener settings.
+    func noteReloadFailure(_ message: String) {
+        statusRequestGeneration &+= 1
+        status = nil
+        unavailable = nil
+        failure = "Could not apply Iroh settings: \(message)"
+    }
+
+    func refreshClientEndpointId() {
+        clientIdGeneration &+= 1
+        let gen = clientIdGeneration
+        let loader = loadClientEndpointId
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result = loader()
             DispatchQueue.main.async {
-                MainActor.assumeIsolated {
-                    if let id, let valid = PhonePairing.validIrohEndpointId(id) {
-                        self.clientEndpointId = valid
+                MainActor.assumeIsolated { [weak self] in
+                    guard let self, self.clientIdGeneration == gen else { return }
+                    switch result {
+                    case .success(let id):
+                        if let valid = PhonePairing.validIrohEndpointId(id) {
+                            self.clientEndpointId = valid
+                            self.clientEndpointError = nil
+                        } else {
+                            self.clientEndpointId = nil
+                            self.clientEndpointError = "Desktop client EndpointId has an invalid format."
+                        }
+                    case .failure(let err):
+                        self.clientEndpointId = nil
+                        self.clientEndpointError = err.message
                     }
                 }
             }
@@ -150,18 +284,24 @@ final class IrohService: ObservableObject {
             completion("Invalid Iroh EndpointId.")
             return
         }
-        guard Core.shared.isConnected(localHost) else {
+        guard isConnected(localHost) else {
             completion("This Mac's Thurm daemon is not connected.")
             return
         }
+        let epoch = connectionEpoch(localHost)
         let req: [String: Any] = [
             "IrohAuthorizePeer": [
                 "name": trimmed,
                 "endpoint_id": validId,
             ],
         ]
-        Core.shared.requestAsync(object: req, host: localHost, timeout: 15) { [weak self] resp in
+        sendRequest(req, localHost, 15) { [weak self] resp in
             guard let self else { return }
+            guard self.connectionEpoch(localHost) == epoch, self.isConnected(localHost) else {
+                self.handleLocalDisconnect()
+                completion("This Mac's Thurm daemon disconnected.")
+                return
+            }
             if let error = (resp as? [String: Any])?["error"] as? String {
                 self.failure = error
                 completion(error)
@@ -169,6 +309,7 @@ final class IrohService: ObservableObject {
             }
             if let v = JSON.variant(resp), v.name == "IrohStatus",
                let parsed = IrohStatusModel(json: v.payload) {
+                self.statusRequestGeneration &+= 1
                 self.unavailable = nil
                 self.failure = nil
                 self.status = parsed
@@ -181,52 +322,94 @@ final class IrohService: ObservableObject {
         }
     }
 
+    /// Revokes Iroh access for `name` via `Request::IrohRevokePeer` without phone-wide `RevokePhone`
+    /// side effects (leaving SSH/Tailscale sessions, push registrations, and Host-Book Sync intact).
     func revokePeer(
         name: String,
         completion: @escaping @MainActor @Sendable (String?) -> Void
     ) {
-        let pendingStore = PhonePairing.PendingPushRevokesStore.shared
-        do {
-            try pendingStore.insert(name, host: localHost)
-        } catch {
-            let err = "Could not record revocation for \(name) (\(error.localizedDescription))."
+        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard PhonePairing.isValidDeviceName(trimmed) else {
+            let err = "Invalid peer name."
             failure = err
             completion(err)
             return
         }
-        PhonePairing.requestRevokePhone(name, on: localHost, timeout: 15) { [weak self] result in
-            MainActor.assumeIsolated {
-                switch result {
-                case .success:
-                    pendingStore.remove(name, host: localHost)
-                    self?.failure = nil
-                    self?.refresh()
-                    completion(nil)
-                case .failure(let why):
-                    let err = "Could not revoke \(name) now; queued cleanup to retry when connected (\(why))."
-                    self?.failure = err
-                    completion(err)
-                }
+        guard isConnected(localHost) else {
+            let err = "This Mac's Thurm daemon is not connected."
+            status = nil
+            unavailable = err
+            failure = err
+            completion(err)
+            return
+        }
+        let epoch = connectionEpoch(localHost)
+        let req: [String: Any] = [
+            "IrohRevokePeer": [
+                "name": trimmed,
+            ],
+        ]
+        sendRequest(req, localHost, 15) { [weak self] resp in
+            guard let self else { return }
+            guard self.connectionEpoch(localHost) == epoch, self.isConnected(localHost) else {
+                self.handleLocalDisconnect()
+                completion("This Mac's Thurm daemon disconnected.")
+                return
+            }
+            if let error = (resp as? [String: Any])?["error"] as? String {
+                self.failure = error
+                completion(error)
+                return
+            }
+            if let v = JSON.variant(resp), v.name == "IrohStatus",
+               let parsed = IrohStatusModel(json: v.payload) {
+                self.statusRequestGeneration &+= 1
+                self.unavailable = nil
+                self.failure = nil
+                self.status = parsed
+                completion(nil)
+            } else {
+                let err = "The daemon did not answer IrohRevokePeer."
+                self.failure = err
+                completion(err)
             }
         }
     }
 
-    private func answered(_ resp: Any?) {
+    private func answered(_ resp: Any?, epoch: Int, generation: UInt64) {
+        guard connectionEpoch(localHost) == epoch, isConnected(localHost) else {
+            if !isConnected(localHost) {
+                status = nil
+                unavailable = "Thurm's daemon is not connected."
+            }
+            return
+        }
+        guard generation == statusRequestGeneration else { return }
         guard let resp else {
+            status = nil
+            failure = nil
             unavailable = "Thurm's daemon is not connected."
             return
         }
         if let error = (resp as? [String: Any])?["error"] as? String {
+            status = nil
             if error.contains("does not know the request") {
+                failure = nil
                 unavailable = "This Mac's session daemon is older than the app and does not support Iroh yet."
             } else {
+                unavailable = nil
                 failure = error
             }
             return
         }
         guard let v = JSON.variant(resp), v.name == "IrohStatus",
               let parsed = IrohStatusModel(json: v.payload)
-        else { return }
+        else {
+            status = nil
+            unavailable = nil
+            failure = "The daemon returned an unreadable Iroh status."
+            return
+        }
         unavailable = nil
         failure = nil
         status = parsed
@@ -241,7 +424,7 @@ struct IrohSettingsRows: View {
     @ObservedObject var store: SettingsStore
     @ObservedObject private var service = IrohService.shared
     @Environment(\.settingsTheme) private var theme
-    @State private var pendingRevoke: IrohPeerEntry?
+    @State private var pendingRevoke: IrohPeerDisplayGroup?
 
     private var enabledItem: SettingItem? {
         items.first { $0.key == "iroh.listen.enabled" }
@@ -261,20 +444,21 @@ struct IrohSettingsRows: View {
                     .padding(.vertical, 10)
                     .id(enabledItem.key)
                     .settingSpotlight(isSpotlit: store.spotlightKey == enabledItem.key, theme: theme)
-                    .onChange(of: jsonBool(enabledItem.value) ?? false) { _, _ in
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) {
-                            service.refresh()
-                        }
-                    }
             }
 
             if let reason = service.unavailable {
                 insetDivider
-                Text(reason)
-                    .font(.system(size: 13))
-                    .foregroundStyle(theme.secondaryText)
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 10)
+                HStack(spacing: 12) {
+                    Text(reason)
+                        .font(.system(size: 13))
+                        .foregroundStyle(theme.secondaryText)
+                        .fixedSize(horizontal: false, vertical: true)
+                    Spacer(minLength: 12)
+                    Button("Refresh") { service.refresh() }
+                        .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
             } else if let s = service.status {
                 insetDivider
                 HStack(spacing: 12) {
@@ -310,6 +494,18 @@ struct IrohSettingsRows: View {
                     insetDivider
                     endpointIdRow(label: "Daemon EndpointId", endpointId: daemonId, helpText: "Copy Daemon EndpointId")
                 }
+            } else {
+                insetDivider
+                HStack(spacing: 12) {
+                    Text(service.failure == nil ? "Loading Iroh status\u{2026}" : "Iroh status unavailable.")
+                        .font(.system(size: 13))
+                        .foregroundStyle(theme.secondaryText)
+                    Spacer(minLength: 12)
+                    Button("Refresh") { service.refresh() }
+                        .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
             }
 
             if let clientId = service.clientEndpointId {
@@ -319,6 +515,25 @@ struct IrohSettingsRows: View {
                     endpointId: clientId,
                     helpText: "Copy Desktop Client EndpointId (authorize on remote daemons for desktop-to-desktop Iroh)"
                 )
+            } else if let clientErr = service.clientEndpointError {
+                insetDivider
+                HStack(spacing: 12) {
+                    Label {
+                        Text("Desktop Client EndpointId unavailable: \(clientErr)")
+                            .foregroundStyle(theme.primaryText)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } icon: {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .foregroundStyle(theme.warningOnSoft)
+                    }
+                    .font(.system(size: 12.5))
+                    Spacer(minLength: 12)
+                    Button("Retry") { service.refreshClientEndpointId() }
+                        .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
             }
 
             if let discoveryItem {
@@ -340,42 +555,49 @@ struct IrohSettingsRows: View {
             }
 
             if let peers = service.status?.pairedPeers, !peers.isEmpty {
+                let groups = IrohPeerEntry.displayGroups(from: peers)
                 insetDivider
                 VStack(alignment: .leading, spacing: 8) {
                     Text("Authorized Peers")
                         .font(.system(size: 12.5, weight: .semibold))
                         .foregroundStyle(theme.primaryText)
-                    ForEach(peers) { peer in
-                        HStack(spacing: 10) {
-                            VStack(alignment: .leading, spacing: 2) {
+                    ForEach(groups) { group in
+                        HStack(alignment: .top, spacing: 10) {
+                            VStack(alignment: .leading, spacing: 4) {
                                 HStack(spacing: 6) {
-                                    Text(peer.displayName)
+                                    Text(group.name)
                                         .font(.system(size: 13, weight: .medium))
                                         .foregroundStyle(theme.primaryText)
-                                    Text(peer.isPaired ? "Paired" : "config.toml")
+                                    Text(group.isPaired
+                                         ? (group.endpointIds.count > 1 ? "Paired · \(group.endpointIds.count) keys" : "Paired")
+                                         : "config.toml")
                                         .font(.system(size: 10.5, weight: .medium))
                                         .foregroundStyle(theme.secondaryText)
                                         .padding(.horizontal, 6)
                                         .padding(.vertical, 1.5)
                                         .background(theme.controlFill, in: Capsule())
                                 }
-                                Text(IrohPeerEntry.abbreviatedEndpointId(peer.endpointId))
-                                    .font(.system(size: 11, design: .monospaced))
-                                    .foregroundStyle(theme.secondaryText)
-                                    .textSelection(.enabled)
+                                ForEach(group.endpointIds, id: \.self) { endpointId in
+                                    HStack(spacing: 6) {
+                                        Text(IrohPeerEntry.abbreviatedEndpointId(endpointId))
+                                            .font(.system(size: 11, design: .monospaced))
+                                            .foregroundStyle(theme.secondaryText)
+                                            .textSelection(.enabled)
+                                        Button {
+                                            PasteboardCache.shared.writeString(endpointId)
+                                        } label: {
+                                            Image(systemName: "doc.on.doc")
+                                                .foregroundStyle(theme.secondaryText)
+                                        }
+                                        .buttonStyle(.borderless)
+                                        .help("Copy Peer EndpointId")
+                                    }
+                                }
                             }
                             Spacer(minLength: 8)
-                            Button {
-                                PasteboardCache.shared.writeString(peer.endpointId)
-                            } label: {
-                                Image(systemName: "doc.on.doc")
-                                    .foregroundStyle(theme.secondaryText)
-                            }
-                            .buttonStyle(.borderless)
-                            .help("Copy Peer EndpointId")
-                            if peer.isPaired, let name = peer.name, !name.isEmpty {
-                                Button("Revoke", role: .destructive) {
-                                    pendingRevoke = peer
+                            if group.canRevoke {
+                                Button(group.endpointIds.count > 1 ? "Revoke All" : "Revoke", role: .destructive) {
+                                    pendingRevoke = group
                                 }
                                 .buttonStyle(ThemedActionButtonStyle(variant: .secondary))
                             }
@@ -406,22 +628,22 @@ struct IrohSettingsRows: View {
             service.refresh()
         }
         .alert(
-            "Revoke \(pendingRevoke?.displayName ?? "peer")?",
+            pendingRevoke?.revokeConfirmationTitle ?? "Revoke peer?",
             isPresented: Binding(
                 get: { pendingRevoke != nil },
                 set: { if !$0 { pendingRevoke = nil } }
             )
         ) {
-            Button("Revoke", role: .destructive) {
-                guard let peer = pendingRevoke, let name = peer.name else { return }
+            Button(pendingRevoke?.endpointIds.count ?? 1 > 1 ? "Revoke All" : "Revoke", role: .destructive) {
+                guard let group = pendingRevoke else { return }
                 pendingRevoke = nil
-                service.revokePeer(name: name) { _ in }
+                service.revokePeer(name: group.name) { _ in }
             }
             Button("Cancel", role: .cancel) {
                 pendingRevoke = nil
             }
         } message: {
-            Text("This removes \(pendingRevoke?.displayName ?? "this peer") from the Iroh allowlist and closes its active sessions.")
+            Text(pendingRevoke?.revokeConfirmationMessage ?? "This removes this peer from the Iroh allowlist and closes its active Iroh sessions.")
         }
     }
 
