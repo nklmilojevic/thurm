@@ -12,10 +12,31 @@ struct IrohPeerEntry: Identifiable, Equatable, Hashable, Sendable {
     var id: String { "\(source):\(name ?? ""):\(endpointId)" }
 
     var displayName: String {
-        if let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
-            return name
+        if let raw = name {
+            let trimmed = Self.trimmedPreservingScalars(raw)
+            if !trimmed.isEmpty {
+                return trimmed
+            }
         }
         return Self.abbreviatedEndpointId(endpointId)
+    }
+
+    /// Trims leading and trailing Unicode whitespace scalars without applying Unicode canonical
+    /// normalization or stripping format scalars (such as U+200D ZWJ).
+    static func trimmedPreservingScalars(_ raw: String) -> String {
+        let scalars = Array(raw.unicodeScalars)
+        var start = 0
+        var end = scalars.count
+        while start < end && scalars[start].properties.isWhitespace { start += 1 }
+        while end > start && scalars[end - 1].properties.isWhitespace { end -= 1 }
+        return String(String.UnicodeScalarView(scalars[start..<end]))
+    }
+
+    /// Byte-exact normalized UTF-8 key matching the daemon's `normalize_device_name(name.trim())`:
+    /// trims leading/trailing whitespace scalars and replaces ASCII space (`0x20`) with ASCII
+    /// hyphen (`0x2D`) without Unicode canonical equivalence folding.
+    static func normalizedNameUTF8Key(_ trimmed: String) -> [UInt8] {
+        trimmed.utf8.map { $0 == 0x20 ? 0x2D : $0 }
     }
 
     var isPaired: Bool { source == "paired" }
@@ -40,24 +61,27 @@ struct IrohPeerEntry: Identifiable, Equatable, Hashable, Sendable {
         self.init(name: name, endpointId: endpointId, source: source)
     }
 
-    /// Groups paired peers that share a `name` into one revocable group (matching the daemon's
-    /// name-scoped `IrohRevokePeer` semantics) while keeping config-managed and unnamed peers
-    /// as individual non-revocable rows.
+    /// Groups paired peers whose daemon-normalized UTF-8 name bytes match into one revocable group
+    /// (matching the daemon's byte-exact `normalize_device_name(name.trim())` scope for
+    /// `IrohRevokePeer`), while keeping canonically equivalent Unicode spellings with distinct
+    /// UTF-8 bytes, config-managed peers, and unnamed peers as distinct rows.
     static func displayGroups(from peers: [IrohPeerEntry]) -> [IrohPeerDisplayGroup] {
         var groups: [IrohPeerDisplayGroup] = []
-        var pairedIndexByName: [String: Int] = [:]
+        var pairedIndexByKey: [[UInt8]: Int] = [:]
         for peer in peers {
             if peer.isPaired,
-               let rawName = peer.name?.trimmingCharacters(in: .whitespacesAndNewlines),
+               let rawName = peer.name.map(Self.trimmedPreservingScalars),
                !rawName.isEmpty {
-                if let idx = pairedIndexByName[rawName] {
+                let keyBytes = Self.normalizedNameUTF8Key(rawName)
+                if let idx = pairedIndexByKey[keyBytes] {
                     if !groups[idx].endpointIds.contains(peer.endpointId) {
                         groups[idx].endpointIds.append(peer.endpointId)
                     }
                 } else {
-                    pairedIndexByName[rawName] = groups.count
+                    pairedIndexByKey[keyBytes] = groups.count
+                    let hexId = keyBytes.map { String(format: "%02x", $0) }.joined()
                     groups.append(IrohPeerDisplayGroup(
-                        id: "paired:\(rawName)",
+                        id: "paired:\(hexId)",
                         name: rawName,
                         endpointIds: [peer.endpointId],
                         isPaired: true,
@@ -297,9 +321,13 @@ final class IrohService: ObservableObject {
         ]
         sendRequest(req, localHost, 15) { [weak self] resp in
             guard let self else { return }
-            guard self.connectionEpoch(localHost) == epoch, self.isConnected(localHost) else {
+            guard self.isConnected(localHost) else {
                 self.handleLocalDisconnect()
                 completion("This Mac's Thurm daemon disconnected.")
+                return
+            }
+            guard self.connectionEpoch(localHost) == epoch else {
+                completion("This Mac's Thurm daemon reconnected before the operation completed.")
                 return
             }
             if let error = (resp as? [String: Any])?["error"] as? String {
@@ -328,8 +356,8 @@ final class IrohService: ObservableObject {
         name: String,
         completion: @escaping @MainActor @Sendable (String?) -> Void
     ) {
-        let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard PhonePairing.isValidDeviceName(trimmed) else {
+        let trimmed = IrohPeerEntry.trimmedPreservingScalars(name)
+        guard !trimmed.isEmpty else {
             let err = "Invalid peer name."
             failure = err
             completion(err)
@@ -351,9 +379,13 @@ final class IrohService: ObservableObject {
         ]
         sendRequest(req, localHost, 15) { [weak self] resp in
             guard let self else { return }
-            guard self.connectionEpoch(localHost) == epoch, self.isConnected(localHost) else {
+            guard self.isConnected(localHost) else {
                 self.handleLocalDisconnect()
                 completion("This Mac's Thurm daemon disconnected.")
+                return
+            }
+            guard self.connectionEpoch(localHost) == epoch else {
+                completion("This Mac's Thurm daemon reconnected before the operation completed.")
                 return
             }
             if let error = (resp as? [String: Any])?["error"] as? String {

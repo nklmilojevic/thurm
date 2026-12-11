@@ -175,6 +175,25 @@ pub unsafe extern "C" fn thurm_iroh_disconnect_peer(endpoint_id: *const c_char) 
     }
 }
 
+/// Detaches the seed-initialized FFI client's pooled connection slot for `endpoint_id` without
+/// closing active QUIC streams, so existing streams stay alive while subsequent dials establish a
+/// fresh connection (e.g., with an updated relay hint).
+/// Does not affect `thurm-remote`'s separate desktop workspace pool.
+/// Invalid or NULL `endpoint_id` values are ignored safely.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn thurm_iroh_detach_peer(endpoint_id: *const c_char) {
+    let Some(raw) = (unsafe { opt_str(endpoint_id) }) else {
+        return;
+    };
+    let Ok(peer_id) = PeerId::from_str(raw) else {
+        return;
+    };
+    let client = client_slot().lock().clone();
+    if let Some(client) = client {
+        client.detach_peer(&peer_id);
+    }
+}
+
 /// Returns the local Iroh client's canonical 64-character lowercase hex EndpointId (free with
 /// [`crate::thurm_string_free`]), or NULL with `*err` set on failure.
 ///
@@ -345,16 +364,122 @@ mod tests {
         server_thread.join().expect("server thread finished");
         server.shutdown();
 
-        // Network change and disconnect peer on null/invalid/valid IDs do not panic.
+        // Network change, detach peer, and disconnect peer on null/invalid/valid IDs do not panic.
         thurm_iroh_network_change();
         unsafe {
+            thurm_iroh_detach_peer(std::ptr::null());
             thurm_iroh_disconnect_peer(std::ptr::null());
             let bad = std::ffi::CString::new("not-a-peer-id").unwrap();
+            thurm_iroh_detach_peer(bad.as_ptr());
             thurm_iroh_disconnect_peer(bad.as_ptr());
             let good = std::ffi::CString::new(first.clone()).unwrap();
+            thurm_iroh_detach_peer(good.as_ptr());
             thurm_iroh_disconnect_peer(good.as_ptr());
         }
 
+        reset_for_test();
+    }
+
+    #[test]
+    fn detach_peer_keeps_existing_stream_alive_while_evicting_pool_slot() {
+        let _guard = test_serial_lock().lock();
+        reset_for_test();
+
+        // Calling detach before init is a safe no-op.
+        unsafe {
+            thurm_iroh_detach_peer(std::ptr::null());
+        }
+
+        let mut seed = [0u8; 32];
+        assert!(unsafe { thurm_iroh_generate_seed(seed.as_mut_ptr()) });
+        let mut id_ptr: *mut c_char = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        assert!(unsafe { thurm_iroh_init(seed.as_ptr(), 32, &mut id_ptr, &mut err) });
+        assert!(err.is_null());
+        let _ = take_c_string(id_ptr);
+
+        let client = client_slot().lock().clone().expect("client initialized");
+        let client_peer = client.endpoint_id();
+        let server_sk = thurm_iroh::generate_secret_key();
+        let (server, accept_stream) = thurm_iroh::IrohServerHandle::start(
+            thurm_iroh::IrohServerConfig {
+                secret_key: server_sk,
+                relay_url: None,
+                discovery: false,
+                disable_relay: true,
+                initial_peers: vec![thurm_iroh::PeerMeta {
+                    id: client_peer,
+                    name: Some("detach-test".into()),
+                    source: thurm_iroh::PeerSource::Paired,
+                }],
+            },
+        )
+        .expect("start loopback server");
+        let server_id_str = server.endpoint_id().to_string();
+        let direct_addrs: Vec<std::net::SocketAddr> =
+            server.addr().ip_addrs().copied().collect();
+        let target = thurm_iroh::IrohTarget::new(server.endpoint_id(), None)
+            .expect("valid target")
+            .with_direct_addrs(direct_addrs);
+
+        let server_thread = std::thread::spawn(move || {
+            use std::io::{Read as _, Write as _};
+            let mut s1 = accept_stream.accept().expect("accept stream 1");
+            let mut buf = [0u8; 4];
+            s1.read_exact(&mut buf).expect("read ping1");
+            assert_eq!(&buf, b"one1");
+            s1.write_all(b"ack1").expect("write ack1");
+            s1.flush().expect("flush ack1");
+
+            // After detach, a second stream is opened while s1 remains alive.
+            let mut s2 = accept_stream.accept().expect("accept stream 2");
+            s2.read_exact(&mut buf).expect("read ping2");
+            assert_eq!(&buf, b"two2");
+            s2.write_all(b"ack2").expect("write ack2");
+            s2.flush().expect("flush ack2");
+
+            // s1 must still be able to exchange data after detach.
+            s1.read_exact(&mut buf).expect("read s1 after detach");
+            assert_eq!(&buf, b"live");
+            s1.write_all(b"good").expect("write s1 after detach");
+            s1.flush().expect("flush s1 after detach");
+        });
+
+        use std::io::{Read as _, Write as _};
+        let mut s1 = client
+            .open_stream(&target, std::time::Duration::from_secs(5))
+            .expect("open stream 1");
+        s1.write_all(b"one1").unwrap();
+        s1.flush().unwrap();
+        let mut resp = [0u8; 4];
+        s1.read_exact(&mut resp).unwrap();
+        assert_eq!(&resp, b"ack1");
+
+        // Detach the pooled peer slot via FFI.
+        let c_server_id = std::ffi::CString::new(server_id_str).unwrap();
+        unsafe { thurm_iroh_detach_peer(c_server_id.as_ptr()) };
+
+        // Opening a fresh stream succeeds on a new connection while s1 stays open.
+        let mut s2 = client
+            .open_stream(&target, std::time::Duration::from_secs(5))
+            .expect("open stream 2 after detach");
+        s2.write_all(b"two2").unwrap();
+        s2.flush().unwrap();
+        s2.read_exact(&mut resp).unwrap();
+        assert_eq!(&resp, b"ack2");
+        drop(s2);
+
+        // Original stream s1 is still alive!
+        s1.write_all(b"live")
+            .expect("existing stream stays alive after thurm_iroh_detach_peer");
+        s1.flush().unwrap();
+        s1.read_exact(&mut resp)
+            .expect("existing stream still receives after thurm_iroh_detach_peer");
+        assert_eq!(&resp, b"good");
+
+        drop(s1);
+        server_thread.join().expect("server thread finished");
+        server.shutdown();
         reset_for_test();
     }
 }

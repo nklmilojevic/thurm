@@ -1297,6 +1297,12 @@ void thurm_iroh_network_change(void);
  * or an unrecognized id. */
 void thurm_iroh_disconnect_peer(const char *endpoint_id);
 
+/* Detach the seed-initialized FFI client's pooled connection slot for `endpoint_id` without
+ * closing active QUIC streams, so existing streams stay alive while subsequent dials establish
+ * a fresh connection (e.g. with an updated relay hint). Safe to call with NULL or an
+ * unrecognized id. */
+void thurm_iroh_detach_peer(const char *endpoint_id);
+
 /* Return this machine's local Iroh client EndpointId (64-char lowercase hex; free with
  * `thurm_string_free()`), or NULL with `*err` set on failure. On desktop, reads or creates
  * `<config_dir>/iroh-client.key` (`0600`). */

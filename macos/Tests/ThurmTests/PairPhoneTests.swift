@@ -1514,6 +1514,7 @@ final class PairPhoneTests: XCTestCase {
             host: "studio",
             device: "iPhone",
             viaManagementRoute: true,
+            expectedDaemonId: "daemon-studio-1",
             expectedDaemonEndpointId: validIrohIdA,
             expectedJournalHostKey: "remote:studio\0me@studio:22\0"
         )
@@ -1545,5 +1546,425 @@ final class PairPhoneTests: XCTestCase {
         XCTAssertEqual(managementTargets, [target])
         XCTAssertEqual(store.pending(for: "studio"), [])
         XCTAssertNil(store.managementTarget(for: "iPhone", host: "studio"))
+    }
+
+    @MainActor
+    func testRequestRevokeRemotePhoneViaManagementRequiresExpectedDaemonIdAndPassesIt() {
+        // 1. Missing expectedDaemonId fails closed without invoking remoteCallRaw.
+        var rawCalls = 0
+        var missingResult: PhonePairing.CleanupResult?
+        let missingTarget = PhonePairing.PendingPushRevokesStore.PendingRevokeTarget(
+            host: "studio",
+            device: "iPhone",
+            viaManagementRoute: true,
+            expectedDaemonId: nil,
+            expectedDaemonEndpointId: validIrohIdA,
+            expectedJournalHostKey: "remote:studio\0me@studio:22\0"
+        )
+        PhonePairing.requestRevokeRemotePhoneViaManagement(
+            target: missingTarget,
+            remoteCallRaw: { _ in
+                rawCalls += 1
+                return #"{"ok":true}"#
+            },
+            done: { missingResult = $0 }
+        )
+        XCTAssertEqual(rawCalls, 0, "must fail closed before calling remoteCallRaw when expectedDaemonId is missing")
+        if case .failure(let msg) = missingResult {
+            XCTAssertTrue(msg.contains("expected_daemon_id"), msg)
+        } else {
+            XCTFail("expected failure for missing expectedDaemonId, got \(String(describing: missingResult))")
+        }
+
+        // 2. Present expectedDaemonId is sent over FFI alongside management pins (and succeeds
+        // even when expectedDaemonEndpointId is nil or listener is disabled).
+        let exp = expectation(description: "management revoke rpc")
+        var capturedReqJSON: String?
+        var okResult: PhonePairing.CleanupResult?
+        let validTarget = PhonePairing.PendingPushRevokesStore.PendingRevokeTarget(
+            host: "studio",
+            device: "iPhone",
+            viaManagementRoute: true,
+            expectedDaemonId: "daemon-studio-42",
+            expectedDaemonEndpointId: validIrohIdA,
+            expectedJournalHostKey: "remote:studio\0me@studio:22\0"
+        )
+        PhonePairing.requestRevokeRemotePhoneViaManagement(
+            target: validTarget,
+            remoteCallRaw: { req in
+                capturedReqJSON = req
+                return #"{"ok":true,"daemon_id":"daemon-studio-42"}"#
+            },
+            done: { res in
+                okResult = res
+                exp.fulfill()
+            }
+        )
+        wait(for: [exp], timeout: 2)
+        if case .success = okResult {} else {
+            XCTFail("expected success, got \(String(describing: okResult))")
+        }
+        let decoded = capturedReqJSON.flatMap(JSON.decode) as? [String: Any]
+        XCTAssertEqual(decoded?["op"] as? String, "revoke_remote_phone")
+        XCTAssertEqual(decoded?["expected_daemon_id"] as? String, "daemon-studio-42")
+        XCTAssertEqual(decoded?["expected_daemon_endpoint_id"] as? String, validIrohIdA)
+        XCTAssertEqual(decoded?["expected_journal_host_key"] as? String, "remote:studio\0me@studio:22\0")
+    }
+
+    func testIrohPeerDisplayGroupsUseByteExactKeysAndDaemonSpaceNormalization() {
+        let precomposed = "Caf\u{00E9}"   // NFC: 43 61 66 c3 a9
+        let decomposed = "Cafe\u{0301}"   // NFD: 43 61 66 65 cc 81
+        XCTAssertEqual(precomposed, decomposed, "Swift String equality folds NFC/NFD")
+        XCTAssertNotEqual(Array(precomposed.utf8), Array(decomposed.utf8))
+
+        let peers = [
+            IrohPeerEntry(name: precomposed, endpointId: validIrohIdA, source: "paired"),
+            IrohPeerEntry(name: decomposed, endpointId: validIrohIdB, source: "paired"),
+        ]
+        let groups = IrohPeerEntry.displayGroups(from: peers)
+        XCTAssertEqual(groups.count, 2, "canonically equivalent spellings with distinct UTF-8 bytes must not merge")
+        XCTAssertNotEqual(groups[0].id, groups[1].id, "group IDs must be byte-derived so SwiftUI ForEach never collides")
+        XCTAssertEqual(Array(groups[0].name.utf8), Array(precomposed.utf8), "original NFC spelling preserved for RPC")
+        XCTAssertEqual(Array(groups[1].name.utf8), Array(decomposed.utf8), "original NFD spelling preserved for RPC")
+        XCTAssertEqual(groups[0].endpointIds, [validIrohIdA])
+        XCTAssertEqual(groups[1].endpointIds, [validIrohIdB])
+        XCTAssertTrue(groups[0].canRevoke)
+        XCTAssertTrue(groups[1].canRevoke)
+
+        // Daemon's normalize_device_name (trim + ASCII space-to-hyphen) groups space/hyphen variants.
+        let spaceHyphenPeers = [
+            IrohPeerEntry(name: "  My iPhone ", endpointId: validIrohIdA, source: "paired"),
+            IrohPeerEntry(name: "My-iPhone", endpointId: validIrohIdB, source: "paired"),
+        ]
+        let merged = IrohPeerEntry.displayGroups(from: spaceHyphenPeers)
+        XCTAssertEqual(merged.count, 1)
+        XCTAssertEqual(merged[0].endpointIds, [validIrohIdA, validIrohIdB])
+        XCTAssertEqual(merged[0].name, "My iPhone")
+    }
+
+    @MainActor
+    func testIrohServiceRevokePeerAllowsNonEmptyDaemonReportedNamesIncludingZWJ() {
+        let idA = validIrohIdA
+        var sentObjects: [Any] = []
+        var capturedCompletion: (@MainActor @Sendable (Any?) -> Void)?
+        let service = IrohService(
+            isConnected: { _ in true },
+            connectionEpoch: { _ in 1 },
+            sendRequest: { obj, _, _, completion in
+                sentObjects.append(obj)
+                capturedCompletion = completion
+            },
+            loadClientEndpointId: { .success(idA) }
+        )
+
+        let zwjName = "Alex\u{200D}iPhone"
+        // Authorization still enforces the stricter registration validator.
+        var authErr: String?
+        service.authorizePeer(name: zwjName, endpointId: validIrohIdB) { authErr = $0 }
+        XCTAssertEqual(authErr, "Invalid device name.")
+        XCTAssertTrue(sentObjects.isEmpty)
+
+        // Revocation rejects empty/whitespace-only names.
+        var emptyErr: String?
+        service.revokePeer(name: "   \t\n ") { emptyErr = $0 }
+        XCTAssertEqual(emptyErr, "Invalid peer name.")
+        XCTAssertTrue(sentObjects.isEmpty)
+
+        // Revocation sends daemon-reported peer name containing U+200D unchanged in IrohRevokePeer.
+        var revokeErr: String? = "sentinel"
+        service.revokePeer(name: zwjName) { revokeErr = $0 }
+        let req = sentObjects.last as? [String: Any]
+        let payload = req?["IrohRevokePeer"] as? [String: Any]
+        XCTAssertEqual(payload?["name"] as? String, zwjName)
+        XCTAssertEqual(Array((payload?["name"] as? String ?? "").utf8), Array(zwjName.utf8))
+        capturedCompletion?([
+            "IrohRevokeOutcome": [
+                "removed_paired": 1,
+                "revoked_endpoint_ids": [validIrohIdB],
+                "still_statically_allowed": [],
+                "status": [
+                    "enabled": true,
+                    "running": true,
+                    "endpoint_id": validIrohIdA,
+                    "paired_peers": [],
+                ],
+            ],
+        ])
+        XCTAssertNil(revokeErr)
+    }
+
+    @MainActor
+    func testIrohServiceStaleEpochMutationDoesNotWipeLiveEpochRefreshOrStatus() {
+        let idA = validIrohIdA
+        var connected = true
+        var epoch = 1
+        var completions: [@MainActor @Sendable (Any?) -> Void] = []
+
+        let service = IrohService(
+            isConnected: { _ in connected },
+            connectionEpoch: { _ in epoch },
+            sendRequest: { _, _, _, completion in
+                completions.append(completion)
+            },
+            loadClientEndpointId: { .success(idA) }
+        )
+
+        // Scenario A: Old authorizePeer & revokePeer callbacks arrive AFTER new epoch's
+        // refreshStatus() has STARTED (in-flight). Neither may call handleLocalDisconnect() or
+        // bump statusRequestGeneration.
+        var staleAuthErr: String?
+        service.authorizePeer(name: "iPhone", endpointId: validIrohIdB) { staleAuthErr = $0 }
+        let oldAuthCompletion = completions.removeLast()
+
+        var staleRevokeErr: String?
+        service.revokePeer(name: "iPhone") { staleRevokeErr = $0 }
+        let oldRevokeCompletion = completions.removeLast()
+
+        // Daemon reconnects under epoch 2 and starts a fresh status refresh.
+        epoch = 2
+        connected = true
+        service.refreshStatus()
+        let newRefreshCompletion = completions.removeLast()
+
+        // Deliver old epoch-1 mutation replies while epoch-2 refresh is still in-flight.
+        oldAuthCompletion(["IrohStatus": ["enabled": true, "running": true, "endpoint_id": validIrohIdA]])
+        XCTAssertNotNil(staleAuthErr)
+        XCTAssertNil(service.unavailable, "stale-epoch reply on live connection must not mark unavailable")
+        XCTAssertNil(service.failure)
+
+        oldRevokeCompletion(["IrohStatus": ["enabled": true, "running": true, "endpoint_id": validIrohIdA]])
+        XCTAssertNotNil(staleRevokeErr)
+        XCTAssertNil(service.unavailable, "stale-epoch reply on live connection must not mark unavailable")
+        XCTAssertNil(service.failure)
+
+        // Now deliver epoch-2's refresh reply: must be accepted (statusRequestGeneration NOT bumped!).
+        newRefreshCompletion([
+            "IrohStatus": [
+                "enabled": true,
+                "running": true,
+                "endpoint_id": validIrohIdA,
+                "paired_peers": [],
+            ],
+        ])
+        XCTAssertEqual(service.status?.endpointId, validIrohIdA)
+        XCTAssertNil(service.unavailable)
+        XCTAssertNil(service.failure)
+
+        // Scenario B: Old mutation callbacks delivered AFTER new epoch's refresh has COMPLETED
+        // leave the completed status untouched.
+        var staleAuthAfterErr: String?
+        service.authorizePeer(name: "iPad", endpointId: validIrohIdB) { staleAuthAfterErr = $0 }
+        let epoch2AuthCompletion = completions.removeLast()
+
+        var staleRevokeAfterErr: String?
+        service.revokePeer(name: "iPad") { staleRevokeAfterErr = $0 }
+        let epoch2RevokeCompletion = completions.removeLast()
+
+        epoch = 3
+        service.refreshStatus()
+        let epoch3RefreshCompletion = completions.removeLast()
+        epoch3RefreshCompletion([
+            "IrohStatus": [
+                "enabled": true,
+                "running": true,
+                "endpoint_id": validIrohIdB,
+                "paired_peers": [],
+            ],
+        ])
+        XCTAssertEqual(service.status?.endpointId, validIrohIdB)
+
+        epoch2AuthCompletion(nil)
+        epoch2RevokeCompletion(nil)
+        XCTAssertNotNil(staleAuthAfterErr)
+        XCTAssertNotNil(staleRevokeAfterErr)
+        XCTAssertEqual(service.status?.endpointId, validIrohIdB, "completed new-epoch status must stay intact")
+        XCTAssertNil(service.unavailable)
+        XCTAssertNil(service.failure)
+
+        // Scenario C: When actually disconnected, mutation callback calls handleLocalDisconnect().
+        var discErr: String?
+        service.revokePeer(name: "iPad") { discErr = $0 }
+        let discCompletion = completions.removeLast()
+        connected = false
+        discCompletion(nil)
+        XCTAssertNotNil(discErr)
+        XCTAssertNil(service.status)
+        XCTAssertNotNil(service.unavailable)
+    }
+
+    @MainActor
+    func testPendingPushRevokesStorePreservesDistinctDestinationsForSameAliasAndDevice() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let file = dir.appendingPathComponent("pending.json")
+        let store = PhonePairing.PendingPushRevokesStore(file: file)
+
+        let targetA = PhonePairing.PendingPushRevokesStore.PendingRevokeTarget(
+            host: "studio",
+            device: "iPhone",
+            viaManagementRoute: true,
+            expectedDaemonId: "daemon-A",
+            expectedDaemonEndpointId: validIrohIdA,
+            expectedJournalHostKey: "remote:studio\0me@host-a:22\0"
+        )
+        let targetB = PhonePairing.PendingPushRevokesStore.PendingRevokeTarget(
+            host: "studio",
+            device: "iPhone",
+            viaManagementRoute: true,
+            expectedDaemonId: "daemon-B",
+            expectedDaemonEndpointId: validIrohIdB,
+            expectedJournalHostKey: "remote:studio\0me@host-b:22\0"
+        )
+
+        // 1. Queue revoke for destination A (fails offline, stays persisted).
+        var resA: PhonePairing.RevokeResult?
+        PhonePairing.revokeIrohOnlyWithPushCleanup(
+            name: "iPhone",
+            on: "studio",
+            managementTarget: targetA,
+            pendingStore: store,
+            revokePhone: { _, _, done in done(.failure("host-a offline")) },
+            completion: { resA = $0 }
+        )
+        if case .revokedKeyPushPending = resA {} else {
+            XCTFail("expected revokedKeyPushPending for targetA, got \(String(describing: resA))")
+        }
+
+        // 2. Repoint alias "studio" to destination B and submit a revoke for the same device "iPhone"
+        //    (fails initially so both are queued simultaneously).
+        var resB: PhonePairing.RevokeResult?
+        PhonePairing.revokeIrohOnlyWithPushCleanup(
+            name: "iPhone",
+            on: "studio",
+            managementTarget: targetB,
+            pendingStore: store,
+            revokePhone: { _, _, done in done(.failure("host-b offline")) },
+            completion: { resB = $0 }
+        )
+        if case .revokedKeyPushPending = resB {} else {
+            XCTFail("expected revokedKeyPushPending for targetB, got \(String(describing: resB))")
+        }
+
+        // Reload from disk and verify BOTH distinct destinations are preserved.
+        let reloaded = PhonePairing.PendingPushRevokesStore(file: file)
+        XCTAssertEqual(Set(reloaded.managementTargets(for: "studio")), Set([targetA, targetB]))
+        XCTAssertEqual(reloaded.cachedPendingCount, 2)
+
+        // 3. Flush while alias points to destination B: targetB succeeds and is removed, while
+        //    targetA fails with mismatch and remains preserved!
+        var seenFirstFlush: [PhonePairing.PendingPushRevokesStore.PendingRevokeTarget] = []
+        var flush1Done = false
+        PhonePairing.flushPendingPushRevokes(
+            for: "studio",
+            pendingStore: reloaded,
+            isConnected: { _ in false },
+            revokeViaManagement: { t, done in
+                seenFirstFlush.append(t)
+                if t == targetB {
+                    done(.success)
+                } else {
+                    done(.failure("daemon identity mismatch"))
+                }
+            },
+            completion: { flush1Done = true }
+        )
+        XCTAssertTrue(flush1Done)
+        XCTAssertEqual(Set(seenFirstFlush), Set([targetA, targetB]))
+        XCTAssertEqual(reloaded.managementTargets(for: "studio"), [targetA])
+        XCTAssertEqual(reloaded.cachedPendingCount, 1)
+
+        // 4. Flush again when destination A is reachable: targetA completes independently.
+        var seenSecondFlush: [PhonePairing.PendingPushRevokesStore.PendingRevokeTarget] = []
+        var flush2Done = false
+        PhonePairing.flushPendingPushRevokes(
+            for: "studio",
+            pendingStore: reloaded,
+            isConnected: { _ in false },
+            revokeViaManagement: { t, done in
+                seenSecondFlush.append(t)
+                done(.success)
+            },
+            completion: { flush2Done = true }
+        )
+        XCTAssertTrue(flush2Done)
+        XCTAssertEqual(seenSecondFlush, [targetA])
+        XCTAssertEqual(reloaded.managementTargets(for: "studio"), [])
+        XCTAssertEqual(reloaded.pending(for: "studio"), [])
+        XCTAssertEqual(reloaded.cachedPendingCount, 0)
+    }
+
+    @MainActor
+    func testOptionalLocalSSHKeyHandlerInstallsSSHKeyEvenWhenActiveQRRoutesHaveNoSSH() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let authKeys = dir.appendingPathComponent("authorized_keys")
+        let pendingStore = PhonePairing.PendingPushRevokesStore(file: dir.appendingPathComponent("pending.json"))
+
+        // Confirm route-scoped submitDeviceRegistration refuses local SSH write on Tailscale-only Mac.
+        var routeScopedLocalCalls = 0
+        PhonePairing.submitDeviceRegistration(
+            text: deviceKey,
+            localHasSSH: false,
+            localHasTailnet: true,
+            localHasIroh: false,
+            remotes: [],
+            shouldTrustSync: false,
+            addLocalSSH: { _, _, done in routeScopedLocalCalls += 1; done(.added(replaced: false)) },
+            trustLocalSync: { _, _, done in done(.success) },
+            authorizeLocalIroh: { _, _, done in done(nil) },
+            authorizeRemoteSSH: { _, _, done in done(.added) },
+            authorizeRemoteIroh: { _, _, _, done in done(nil) },
+            onMessage: { _ in },
+            onClearInput: {},
+            onRemoteResult: { _, _ in },
+            onBusyChanged: { _ in }
+        )
+        XCTAssertEqual(routeScopedLocalCalls, 0, "route-scoped submitDeviceRegistration must stay route-scoped")
+
+        // Dedicated optional SSH handler rejects non-SSH (Iroh-only) input.
+        var invalidMsg: String?
+        var invalidCleared = false
+        PhonePairing.submitOptionalLocalSSHKey(
+            text: "thurm-iroh:\(validIrohIdA) iPhone",
+            addLocalSSH: { _, _, done in XCTFail("must not call addLocalSSH for non-SSH input"); done(.added(replaced: false)) },
+            onMessage: { invalidMsg = $0 },
+            onClearInput: { invalidCleared = true },
+            onBusyChanged: { _ in }
+        )
+        XCTAssertNotNil(invalidMsg)
+        XCTAssertFalse(invalidCleared)
+
+        // Dedicated optional SSH handler installs the key into authorized_keys, clears input, and refreshes devices.
+        var cleared = false
+        var refreshed = false
+        var busyHistory: [Bool] = []
+        var message: String?
+        PhonePairing.submitOptionalLocalSSHKey(
+            text: deviceKey,
+            addLocalSSH: { key, device, done in
+                PhonePairing.addWithPushCleanup(
+                    key: key,
+                    device: device,
+                    to: authKeys,
+                    pendingStore: pendingStore,
+                    daemonReady: { nil },
+                    revokePhone: { _, revokeDone in revokeDone(.success) },
+                    completion: done
+                )
+            },
+            onMessage: { message = $0 },
+            onClearInput: { cleared = true },
+            onDevicesRefreshed: { refreshed = true },
+            onBusyChanged: { busyHistory.append($0) }
+        )
+        XCTAssertTrue(cleared)
+        XCTAssertTrue(refreshed)
+        XCTAssertEqual(busyHistory, [true, false])
+        XCTAssertTrue(message?.contains("Added iPhone on this Mac") == true, String(describing: message))
+        XCTAssertEqual(PhonePairing.devices(in: authKeys).map(\.name), ["iPhone"])
     }
 }

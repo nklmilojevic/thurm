@@ -705,8 +705,9 @@ enum PhonePairing {
             cacheLock.unlock()
         }
 
-        private func updateCachedCount(_ byHost: [HostId: Set<String>]) {
-            let total = byHost.values.reduce(0) { $0 + $1.count }
+        private func updateCachedCount(_ state: StoreState) {
+            let directTotal = state.byHost.values.reduce(0) { $0 + $1.count }
+            let total = directTotal + state.managementTargets.count
             cacheLock.lock()
             cachedCount = total
             hydrationAttempted = true
@@ -715,18 +716,47 @@ enum PhonePairing {
 
         /// Pinned management-route destination metadata for a queued remote `RevokePhone` retry so
         /// retries go through the verified SSH administrative tunnel (never an Iroh/Tailnet tunnel)
-        /// and fail closed if the remote alias is later pointed at a different daemon.
+        /// and fail closed if the remote alias or configured socket is later pointed at a different
+        /// daemon.
         struct PendingRevokeTarget: Codable, Equatable, Hashable, Sendable {
             var host: HostId
             var device: String
             var viaManagementRoute: Bool
+            var expectedDaemonId: String?
             var expectedDaemonEndpointId: String?
             var expectedJournalHostKey: String?
+
+            init(
+                host: HostId,
+                device: String,
+                viaManagementRoute: Bool,
+                expectedDaemonId: String? = nil,
+                expectedDaemonEndpointId: String? = nil,
+                expectedJournalHostKey: String? = nil
+            ) {
+                self.host = host
+                self.device = device
+                self.viaManagementRoute = viaManagementRoute
+                self.expectedDaemonId = expectedDaemonId
+                self.expectedDaemonEndpointId = expectedDaemonEndpointId
+                self.expectedJournalHostKey = expectedJournalHostKey
+            }
+
+            fileprivate var sortKey: (String, String, String, String, String, Int) {
+                (
+                    host,
+                    device,
+                    expectedDaemonId ?? "",
+                    expectedDaemonEndpointId ?? "",
+                    expectedJournalHostKey ?? "",
+                    viaManagementRoute ? 1 : 0
+                )
+            }
         }
 
         private struct StoreState: Codable {
             var byHost: [HostId: Set<String>]
-            var managementTargets: [HostId: [String: PendingRevokeTarget]]
+            var managementTargets: [PendingRevokeTarget]
 
             private enum CodingKeys: String, CodingKey {
                 case v
@@ -736,7 +766,7 @@ enum PhonePairing {
 
             init(
                 byHost: [HostId: Set<String>] = [:],
-                managementTargets: [HostId: [String: PendingRevokeTarget]] = [:]
+                managementTargets: [PendingRevokeTarget] = []
             ) {
                 self.byHost = byHost
                 self.managementTargets = managementTargets
@@ -749,19 +779,42 @@ enum PhonePairing {
                 for (h, names) in rawByHost where !names.isEmpty {
                     mapped[h] = Set(names)
                 }
-                self.byHost = mapped
-                let rawTargets = try c.decodeIfPresent([String: [String: PendingRevokeTarget]].self, forKey: .managementTargets) ?? [:]
-                self.managementTargets = rawTargets
+                if let list = try? c.decodeIfPresent([PendingRevokeTarget].self, forKey: .managementTargets) {
+                    var deduped: [PendingRevokeTarget] = []
+                    for target in list where !deduped.contains(target) {
+                        deduped.append(target)
+                    }
+                    self.managementTargets = deduped
+                    self.byHost = mapped
+                } else {
+                    // Backward compatibility with v2 map keyed by [host: [device: target]], which
+                    // mirrored management targets into `by_host`.
+                    let rawTargets = try c.decodeIfPresent([String: [String: PendingRevokeTarget]].self, forKey: .managementTargets) ?? [:]
+                    var migrated: [PendingRevokeTarget] = []
+                    for (_, perDevice) in rawTargets {
+                        for (_, target) in perDevice {
+                            if !migrated.contains(target) {
+                                migrated.append(target)
+                            }
+                            if var names = mapped[target.host] {
+                                names.remove(target.device)
+                                mapped[target.host] = names.isEmpty ? nil : names
+                            }
+                        }
+                    }
+                    self.managementTargets = migrated.sorted { $0.sortKey < $1.sortKey }
+                    self.byHost = mapped
+                }
             }
 
             func encode(to encoder: Encoder) throws {
                 var c = encoder.container(keyedBy: CodingKeys.self)
-                try c.encode(2, forKey: .v)
+                try c.encode(3, forKey: .v)
                 let encodedHosts = byHost.filter { !$0.value.isEmpty }.mapValues { $0.sorted() }
                 try c.encode(encodedHosts, forKey: .byHost)
-                let encodedTargets = managementTargets.filter { !$0.value.isEmpty }
-                if !encodedTargets.isEmpty {
-                    try c.encode(encodedTargets, forKey: .managementTargets)
+                if !managementTargets.isEmpty {
+                    let sortedTargets = managementTargets.sorted { $0.sortKey < $1.sortKey }
+                    try c.encode(sortedTargets, forKey: .managementTargets)
                 }
             }
         }
@@ -770,25 +823,28 @@ enum PhonePairing {
         /// an error: it may hold other phones' cleanups, so it is neither guessed at nor written over.
         private func loadState() throws -> StoreState {
             guard let data = try PhonePairing.readRegularFileData(file) else {
-                updateCachedCount([:])
-                return StoreState()
+                let empty = StoreState()
+                updateCachedCount(empty)
+                return empty
             }
-            if let v2 = try? JSONDecoder().decode(StoreState.self, from: data) {
-                updateCachedCount(v2.byHost)
-                return v2
+            if let vState = try? JSONDecoder().decode(StoreState.self, from: data) {
+                updateCachedCount(vState)
+                return vState
             }
             if let byHost = try? JSONDecoder().decode([String: [String]].self, from: data) {
                 var out: [HostId: Set<String>] = [:]
                 for (host, names) in byHost where !names.isEmpty {
                     out[host] = Set(names)
                 }
-                updateCachedCount(out)
-                return StoreState(byHost: out)
+                let state = StoreState(byHost: out)
+                updateCachedCount(state)
+                return state
             }
             let legacy = try JSONDecoder().decode([String].self, from: data)
             let out = legacy.isEmpty ? [:] : [localHost: Set(legacy)]
-            updateCachedCount(out)
-            return StoreState(byHost: out)
+            let state = StoreState(byHost: out)
+            updateCachedCount(state)
+            return state
         }
 
         private func load() throws -> [HostId: Set<String>] {
@@ -802,20 +858,30 @@ enum PhonePairing {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.sortedKeys]
             let data: Data
-            if state.managementTargets.values.allSatisfy(\.isEmpty) {
+            if state.managementTargets.isEmpty {
                 let encoded = state.byHost.filter { !$0.value.isEmpty }.mapValues { $0.sorted() }
                 data = try encoder.encode(encoded)
             } else {
                 data = try encoder.encode(state)
             }
             try PhonePairing.writeAtomicSecure(data, to: file)
-            updateCachedCount(state.byHost)
+            updateCachedCount(state)
         }
 
         func contains(_ device: String, host: HostId = localHost) throws -> Bool {
             lock.lock()
             defer { lock.unlock() }
-            return try loadState().byHost[host]?.contains(device) ?? false
+            let state = try loadState()
+            if state.byHost[host]?.contains(device) == true {
+                return true
+            }
+            return state.managementTargets.contains { $0.host == host && $0.device == device }
+        }
+
+        func contains(_ target: PendingRevokeTarget) throws -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return try loadState().managementTargets.contains(target)
         }
 
         func insert(_ device: String, host: HostId = localHost) throws {
@@ -829,42 +895,61 @@ enum PhonePairing {
             }
         }
 
+        /// Records a pinned management target keyed by its full target identity (alias, device,
+        /// route flag, `expectedDaemonId`, `expectedDaemonEndpointId`, `expectedJournalHostKey`).
+        /// Never overwrites an existing queued revoke for a different destination.
         func insert(_ target: PendingRevokeTarget) throws {
             lock.lock()
             defer { lock.unlock() }
             var state = try loadState()
-            var names = state.byHost[target.host] ?? []
-            let insertedName = names.insert(target.device).inserted
-            state.byHost[target.host] = names
-            var hostTargets = state.managementTargets[target.host] ?? [:]
-            let changedTarget = hostTargets[target.device] != target
-            hostTargets[target.device] = target
-            state.managementTargets[target.host] = hostTargets
-            if insertedName || changedTarget {
+            if !state.managementTargets.contains(target) {
+                state.managementTargets.append(target)
                 try saveState(state)
             }
+        }
+
+        func managementTargets(for host: HostId) -> [PendingRevokeTarget] {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let state = try? loadState() else { return [] }
+            return state.managementTargets
+                .filter { $0.host == host }
+                .sorted { $0.sortKey < $1.sortKey }
         }
 
         func managementTarget(for device: String, host: HostId) -> PendingRevokeTarget? {
             lock.lock()
             defer { lock.unlock() }
-            return (try? loadState())?.managementTargets[host]?[device]
+            return (try? loadState())?.managementTargets.first { $0.host == host && $0.device == device }
         }
 
+        func directPending(for host: HostId) -> [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            return (try? loadState().byHost[host]).map { $0.sorted() } ?? []
+        }
+
+        /// Removes only the unpinned direct revoke entry for `(host, device)`, preserving any
+        /// pinned management targets for other destinations.
         func remove(_ device: String, host: HostId = localHost) {
             lock.lock()
             defer { lock.unlock() }
             guard var state = try? loadState() else { return }
-            var changed = false
             if var names = state.byHost[host], names.remove(device) != nil {
                 state.byHost[host] = names.isEmpty ? nil : names
-                changed = true
+                try? saveState(state)
             }
-            if var targets = state.managementTargets[host], targets.removeValue(forKey: device) != nil {
-                state.managementTargets[host] = targets.isEmpty ? nil : targets
-                changed = true
-            }
-            if changed {
+        }
+
+        /// Removes only the exact completed management target entry, preserving other pinned
+        /// destinations queued under the same alias or device name.
+        func remove(_ target: PendingRevokeTarget) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard var state = try? loadState() else { return }
+            let before = state.managementTargets.count
+            state.managementTargets.removeAll { $0 == target }
+            if state.managementTargets.count != before {
                 try? saveState(state)
             }
         }
@@ -872,15 +957,24 @@ enum PhonePairing {
         func pending(for host: HostId) -> [String] {
             lock.lock()
             defer { lock.unlock() }
-            return (try? loadState().byHost[host]).map { $0.sorted() } ?? []
+            guard let state = try? loadState() else { return [] }
+            var names = state.byHost[host] ?? []
+            for target in state.managementTargets where target.host == host {
+                names.insert(target.device)
+            }
+            return names.sorted()
         }
 
         func allPending() -> [(host: HostId, device: String)] {
             lock.lock()
             defer { lock.unlock() }
-            guard let byHost = try? loadState().byHost else { return [] }
-            return byHost.keys.sorted().flatMap { host in
-                (byHost[host] ?? []).sorted().map { (host: host, device: $0) }
+            guard let state = try? loadState() else { return [] }
+            var merged: [HostId: Set<String>] = state.byHost
+            for target in state.managementTargets {
+                merged[target.host, default: []].insert(target.device)
+            }
+            return merged.keys.sorted().flatMap { host in
+                (merged[host] ?? []).sorted().map { (host: host, device: $0) }
             }
         }
     }
@@ -1030,31 +1124,31 @@ enum PhonePairing {
         }
     }
 
-    private struct PendingRevokeKey: Hashable, Sendable {
-        let host: HostId
-        let device: String
+    private enum PendingFlushItem: Hashable, Sendable {
+        case direct(host: HostId, device: String)
+        case management(PendingPushRevokesStore.PendingRevokeTarget)
     }
 
     private final class PendingFlushTracker: @unchecked Sendable {
-        // Synchronizes the active `(host, device)` revoke flush set across callers.
+        // Synchronizes the active revoke flush set across callers keyed by full target identity.
         private let lock = NSLock()
-        private var active: Set<PendingRevokeKey> = []
+        private var active: Set<PendingFlushItem> = []
 
-        func claim(_ candidates: [String], host: HostId) -> [String] {
+        func claim(_ candidates: [PendingFlushItem]) -> [PendingFlushItem] {
             lock.lock()
             defer { lock.unlock() }
-            var claimed: [String] = []
-            for name in candidates {
-                if active.insert(PendingRevokeKey(host: host, device: name)).inserted {
-                    claimed.append(name)
+            var claimed: [PendingFlushItem] = []
+            for item in candidates {
+                if active.insert(item).inserted {
+                    claimed.append(item)
                 }
             }
             return claimed
         }
 
-        func finish(_ name: String, host: HostId) {
+        func finish(_ item: PendingFlushItem) {
             lock.lock()
-            active.remove(PendingRevokeKey(host: host, device: name))
+            active.remove(item)
             lock.unlock()
         }
     }
@@ -1129,10 +1223,11 @@ enum PhonePairing {
     ) {
         let wasPending: Bool
         do {
-            wasPending = try pendingStore.contains(device, host: host)
             if let managementTarget {
+                wasPending = try pendingStore.contains(managementTarget)
                 try pendingStore.insert(managementTarget)
             } else {
+                wasPending = try pendingStore.contains(device, host: host)
                 try pendingStore.insert(device, host: host)
             }
         } catch {
@@ -1142,13 +1237,23 @@ enum PhonePairing {
         revokeRemoteKey(host, device) { keyResult in
             switch keyResult {
             case .failure(let error):
-                if !wasPending { pendingStore.remove(device, host: host) }
+                if !wasPending {
+                    if let managementTarget {
+                        pendingStore.remove(managementTarget)
+                    } else {
+                        pendingStore.remove(device, host: host)
+                    }
+                }
                 completion(.failed("Could not revoke \(device) on \(host): its key still works. \(error.localizedDescription)"))
             case .success:
                 revokePhone(host, device) { cleanupResult in
                     switch cleanupResult {
                     case .success:
-                        pendingStore.remove(device, host: host)
+                        if let managementTarget {
+                            pendingStore.remove(managementTarget)
+                        } else {
+                            pendingStore.remove(device, host: host)
+                        }
                         completion(.revoked)
                     case .failure(let why):
                         completion(.revokedKeyPushPending("Revoked \(device) on \(host)'s key, but it may still get notifications: \(why)"))
@@ -1159,17 +1264,26 @@ enum PhonePairing {
     }
 
     /// Sends `RevokePhone` to a remote daemon over its verified local-peer SSH management tunnel
-    /// (`op: "revoke_remote_phone"`), never over an Iroh or Tailnet tunnel.
+    /// (`op: "revoke_remote_phone"`), never over an Iroh or Tailnet tunnel. Fails closed if
+    /// `expectedDaemonId` is missing or empty.
     @MainActor
     static func requestRevokeRemotePhoneViaManagement(
         target: PendingPushRevokesStore.PendingRevokeTarget,
         remoteCallRaw: @escaping @Sendable (String) -> String? = { Core.shared.remoteCallRaw($0) },
         done: @escaping @MainActor @Sendable (CleanupResult) -> Void
     ) {
+        guard let expectedDaemonId = target.expectedDaemonId?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !expectedDaemonId.isEmpty
+        else {
+            done(.failure("daemon identity mismatch: expected_daemon_id is required to revoke on \(target.host)"))
+            return
+        }
         var req: [String: Any] = [
             "op": "revoke_remote_phone",
             "name": target.host,
             "device": target.device,
+            "expected_daemon_id": expectedDaemonId,
         ]
         if let expectedId = target.expectedDaemonEndpointId, !expectedId.isEmpty {
             req["expected_daemon_endpoint_id"] = expectedId
@@ -1196,6 +1310,7 @@ enum PhonePairing {
 
     /// Retries any unconfirmed `RevokePhone` calls recorded for `host` once `host` is connected
     /// (or over the pinned SSH management route for entries bound to `viaManagementRoute`).
+    /// Each pinned management destination is tracked and completed independently.
     @MainActor
     static func flushPendingPushRevokes(
         for host: HostId,
@@ -1210,15 +1325,20 @@ enum PhonePairing {
         completion: (() -> Void)? = nil
     ) {
         let connected = isConnected(host)
-        let pendingNames = pendingStore.pending(for: host)
-        let eligible = pendingNames.filter { name in
-            if let target = pendingStore.managementTarget(for: name, host: host),
-               target.viaManagementRoute {
-                return true
+        var eligible: [PendingFlushItem] = []
+        if connected {
+            for name in pendingStore.directPending(for: host) {
+                eligible.append(.direct(host: host, device: name))
             }
-            return connected
         }
-        let toFlush = flushTracker.claim(eligible, host: host)
+        for target in pendingStore.managementTargets(for: host) {
+            if target.viaManagementRoute {
+                eligible.append(.management(target))
+            } else if connected {
+                eligible.append(.management(target))
+            }
+        }
+        let toFlush = flushTracker.claim(eligible)
 
         guard !toFlush.isEmpty else {
             completion?()
@@ -1226,22 +1346,32 @@ enum PhonePairing {
         }
 
         let countdown = FlushCountdown(toFlush.count)
-        for name in toFlush {
-            if let target = pendingStore.managementTarget(for: name, host: host),
-               target.viaManagementRoute {
-                revokeViaManagement(target) { result in
-                    if case .success = result {
-                        pendingStore.remove(name, host: host)
+        for item in toFlush {
+            switch item {
+            case .management(let target):
+                if target.viaManagementRoute {
+                    revokeViaManagement(target) { result in
+                        if case .success = result {
+                            pendingStore.remove(target)
+                        }
+                        flushTracker.finish(item)
+                        if countdown.decrementAndIsZero() { completion?() }
                     }
-                    flushTracker.finish(name, host: host)
-                    if countdown.decrementAndIsZero() { completion?() }
+                } else {
+                    revokePhone(target.host, target.device) { result in
+                        if case .success = result {
+                            pendingStore.remove(target)
+                        }
+                        flushTracker.finish(item)
+                        if countdown.decrementAndIsZero() { completion?() }
+                    }
                 }
-            } else {
-                revokePhone(host, name) { result in
+            case .direct(let targetHost, let name):
+                revokePhone(targetHost, name) { result in
                     if case .success = result {
-                        pendingStore.remove(name, host: host)
+                        pendingStore.remove(name, host: targetHost)
                     }
-                    flushTracker.finish(name, host: host)
+                    flushTracker.finish(item)
                     if countdown.decrementAndIsZero() { completion?() }
                 }
             }
@@ -1776,7 +1906,11 @@ enum PhonePairing {
         revokePhone(host, name) { result in
             switch result {
             case .success:
-                pendingStore.remove(name, host: host)
+                if let managementTarget {
+                    pendingStore.remove(managementTarget)
+                } else {
+                    pendingStore.remove(name, host: host)
+                }
                 completion(.revoked)
             case .failure(let why):
                 completion(.revokedKeyPushPending("Could not revoke \(name) now; queued cleanup to retry when connected (\(why))."))
@@ -2081,6 +2215,40 @@ enum PhonePairing {
             runLocalSyncIfRequested("Authorized \(device) for selected remote hosts")
         }
         dispatchRemotes()
+    }
+
+    /// Dedicated SSH-only handler for the optional "Add SSH device key (optional — not needed over
+    /// Tailscale)" disclosure row: parses a single SSH key via `parseDeviceKey` and installs it
+    /// locally via `addLocalSSH` (`addWithPushCleanup`) regardless of whether SSH is advertised in
+    /// the current QR routes.
+    @MainActor
+    static func submitOptionalLocalSSHKey(
+        text: String,
+        addLocalSSH: @escaping (_ key: String, _ device: String, _ done: @escaping @MainActor @Sendable (LocalKeyAddResult) -> Void) -> Void,
+        onMessage: @escaping @MainActor (String) -> Void,
+        onClearInput: @escaping @MainActor () -> Void,
+        onDevicesRefreshed: @escaping @MainActor () -> Void = {},
+        onBusyChanged: @escaping @MainActor (Bool) -> Void
+    ) {
+        guard let parsed = parseDeviceKey(text) else {
+            onMessage("Paste a valid SSH device key (`ecdsa-sha2-nistp256 … thurm-ios:<device>`).")
+            return
+        }
+        onBusyChanged(true)
+        addLocalSSH(parsed.key, parsed.device) { result in
+            onBusyChanged(false)
+            switch result {
+            case .added(let replaced):
+                let base = replaced
+                    ? "Replaced \(parsed.device) on this Mac"
+                    : "Added \(parsed.device) on this Mac"
+                onMessage("\(base). The app can connect over SSH if needed.")
+                onClearInput()
+                onDevicesRefreshed()
+            case .failed(let why):
+                onMessage(why)
+            }
+        }
     }
 }
 
@@ -2429,7 +2597,7 @@ struct PairPhoneSheet: View {
                     VStack(alignment: .leading, spacing: 8) {
                         Text("Only needed if you later add an SSH fallback address.")
                             .font(.caption).foregroundStyle(.secondary)
-                        deviceKeyInputRow
+                        optionalSSHKeyInputRow
                     }
                     .padding(.top, 4)
                 }
@@ -2573,6 +2741,15 @@ struct PairPhoneSheet: View {
         }
     }
 
+    private var optionalSSHKeyInputRow: some View {
+        HStack {
+            TextField("ecdsa-sha2-nistp256 AAAA… thurm-ios:iPhone", text: $deviceKey)
+                .font(.system(.caption, design: .monospaced))
+            Button("Add SSH Key") { addOptionalLocalSSHKey() }
+                .disabled(addingLocalKey || PhonePairing.parseDeviceKey(deviceKey) == nil)
+        }
+    }
+
     // MARK: Remote hosts
 
     @ViewBuilder private var remoteHostRows: some View {
@@ -2697,6 +2874,14 @@ struct PairPhoneSheet: View {
         let isLocalPeerTunnel = statusInfo?.phase == "connected"
             && (statusInfo?.transport == "ssh" || statusInfo?.transport == "wireguard")
         if isLocalPeerTunnel {
+            Core.shared.requestAsync(object: "DaemonId", host: name, timeout: 10) { resp in
+                if let v = JSON.variant(resp), v.name == "Text",
+                   let did = jsonString(v.payload)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !did.isEmpty,
+                   let i = remoteHosts.firstIndex(where: { $0.name == name }) {
+                    remoteHosts[i].daemonId = did
+                }
+            }
             Core.shared.requestAsync(object: "IrohStatus", host: name, timeout: 10) { resp in
                 if let error = (resp as? [String: Any])?["error"] as? String {
                     if !error.contains("does not know the request") {
@@ -2718,8 +2903,13 @@ struct PairPhoneSheet: View {
             return
         }
 
-        // Active tunnel is Iroh, Tailnet, or offline: query via verified SSH administrative tunnel.
+        // Active tunnel is Iroh, Tailnet, or offline: query via verified non-starting SSH
+        // administrative tunnel (never starts a stopped remote daemon).
         var req: [String: Any] = ["op": "remote_iroh_status", "name": name]
+        if let expectedDid = host.daemonId?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !expectedDid.isEmpty {
+            req["expected_daemon_id"] = expectedDid
+        }
         if let expectedId = host.irohEndpointId {
             req["expected_daemon_endpoint_id"] = expectedId
         }
@@ -2734,6 +2924,11 @@ struct PairPhoneSheet: View {
                             remoteIrohUnavailable[name] = "Could not load Iroh peers on \(name): \(err)"
                         }
                         return
+                    }
+                    if let did = jsonString(r?["daemon_id"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !did.isEmpty,
+                       let i = remoteHosts.firstIndex(where: { $0.name == name }) {
+                        remoteHosts[i].daemonId = did
                     }
                     guard let statusPayload = r?["status"],
                           let status = IrohStatusModel(json: statusPayload)
@@ -3017,6 +3212,33 @@ struct PairPhoneSheet: View {
         )
     }
 
+    private func addOptionalLocalSSHKey() {
+        guard !addingLocalKey else { return }
+        PhonePairing.submitOptionalLocalSSHKey(
+            text: deviceKey,
+            addLocalSSH: { key, device, done in
+                PhonePairing.addWithPushCleanup(
+                    key: key,
+                    device: device,
+                    daemonReady: {
+                        Core.shared.isConnected(localHost) ? nil : "this Mac's Thurm daemon is not connected"
+                    },
+                    revokePhone: { name, revokeDone in
+                        PhonePairing.requestRevokePhone(name, on: localHost, timeout: 20, done: revokeDone)
+                    },
+                    completion: { result in
+                        devices = PhonePairing.devices()
+                        done(result)
+                    }
+                )
+            },
+            onMessage: { message = $0 },
+            onClearInput: { deviceKey = "" },
+            onDevicesRefreshed: { devices = PhonePairing.devices() },
+            onBusyChanged: { addingLocalKey = $0 }
+        )
+    }
+
     private func authorizeIrohPeer(
         device: String,
         endpointId: String,
@@ -3124,10 +3346,19 @@ struct PairPhoneSheet: View {
                 message = "Cannot revoke \(device.name) on \(device.host) without an SSH management route; run `thurm iroh revoke --name \(device.name)` on \(device.host)."
                 return
             }
+            guard let expectedDaemonId = remoteHost.daemonId?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !expectedDaemonId.isEmpty
+            else {
+                message = "Cannot revoke \(device.name) on \(device.host): remote daemon identity has not been verified yet."
+                loadIroh(on: remoteHost)
+                return
+            }
             let target = PhonePairing.PendingPushRevokesStore.PendingRevokeTarget(
                 host: device.host,
                 device: device.name,
                 viaManagementRoute: true,
+                expectedDaemonId: expectedDaemonId,
                 expectedDaemonEndpointId: remoteHost.irohEndpointId,
                 expectedJournalHostKey: remoteHost.managementKey
             )
@@ -3151,12 +3382,22 @@ struct PairPhoneSheet: View {
             return
         }
 
+        if needsManagementRoute, let remoteHost, remoteHost.canManageIroh {
+            let trimmedDid = remoteHost.daemonId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if trimmedDid.isEmpty {
+                message = "Cannot revoke \(device.name) on \(device.host): remote daemon identity has not been verified yet."
+                loadIroh(on: remoteHost)
+                return
+            }
+        }
+
         let managementTarget: PhonePairing.PendingPushRevokesStore.PendingRevokeTarget? =
             (needsManagementRoute && remoteHost?.canManageIroh == true)
             ? PhonePairing.PendingPushRevokesStore.PendingRevokeTarget(
                 host: device.host,
                 device: device.name,
                 viaManagementRoute: true,
+                expectedDaemonId: remoteHost?.daemonId?.trimmingCharacters(in: .whitespacesAndNewlines),
                 expectedDaemonEndpointId: remoteHost?.irohEndpointId,
                 expectedJournalHostKey: remoteHost?.managementKey
             )
