@@ -25,6 +25,7 @@ pub mod git_safety;
 pub mod handoff;
 pub mod handoff_bundle;
 pub mod install;
+pub mod iroh;
 pub mod pairing;
 pub mod policy;
 pub mod ssh;

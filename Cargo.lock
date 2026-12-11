@@ -4547,6 +4547,7 @@ dependencies = [
  "sha2",
  "thurm-client",
  "thurm-config",
+ "thurm-iroh",
  "thurm-proto",
  "thurm-tailnet-client",
  "thurm-wg",
