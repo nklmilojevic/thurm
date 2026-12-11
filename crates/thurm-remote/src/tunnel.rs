@@ -2642,6 +2642,22 @@ impl Inner {
         }
     }
 
+    /// Registers a cancellation token for an active post-connect health probe without clearing
+    /// any already-queued kick in `WakeState::pending`.
+    fn begin_probe_cancel(&self) -> ConnectCancelGuard<'_> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut w = self.wake.lock();
+        if self.stopped() || self.reconfigured.load(Ordering::SeqCst) {
+            cancel.store(true, Ordering::Release);
+        } else {
+            w.in_flight_cancel = Some(cancel.clone());
+        }
+        ConnectCancelGuard {
+            inner: self,
+            cancel,
+        }
+    }
+
     /// The destination now: its ssh target, socket, tailnet address and settings number, all
     /// read under the one lock `update` changes them under.
     fn destination(&self) -> Destination {
@@ -2728,7 +2744,7 @@ impl Inner {
         };
         self.prepare_remote_dir()
             .map_err(|e| Failure::Attention(e.to_string()))?;
-        let checked = match crate::iroh::probe_target_cancellable(
+        let checked = match crate::iroh::probe_connect_cancellable(
             &client,
             &target,
             crate::iroh::CONNECT_TIMEOUT,
@@ -2736,6 +2752,11 @@ impl Inner {
         ) {
             Ok(c) => c,
             Err(crate::iroh::ProbeError::Cancelled) => return Err(Failure::Cancelled),
+            Err(crate::iroh::ProbeError::CapacityExhausted) => {
+                return Err(Failure::Transient(format!(
+                    "connecting to {name} over Iroh failed: peer stream capacity full"
+                )));
+            }
             Err(crate::iroh::ProbeError::Failed(e)) => {
                 client.disconnect_peer(&target.endpoint_id());
                 return Err(Failure::Transient(format!(
@@ -2746,7 +2767,7 @@ impl Inner {
         if self.stopped() || cancel.load(Ordering::Acquire) {
             return Err(Failure::Cancelled);
         }
-        if checked.protocol != PROTOCOL_VERSION || checked.build.is_empty() {
+        if !checked.is_compatible() {
             return Err(Failure::Upgrade(
                 crate::iroh::incompatible_protocol_message(&name, checked.protocol),
             ));
@@ -2760,8 +2781,9 @@ impl Inner {
             std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o600))
                 .map_err(|e| Failure::Attention(format!("{}: {e}", local.display())))?;
         }
-        let relay = crate::iroh::IrohRelay::start(listener, client, target, &name)
-            .map_err(|e| Failure::Attention(format!("starting the iroh relay: {e}")))?;
+        let relay =
+            crate::iroh::IrohRelay::start_at(listener, Some(local), client, target, &name)
+                .map_err(|e| Failure::Attention(format!("starting the iroh relay: {e}")))?;
         let upgrade_available = !crate::install::same_build(thurm_proto::BUILD, &checked.build);
         self.set(|s| {
             s.tunnel_pid = None;
@@ -3618,6 +3640,14 @@ impl Inner {
                     probe_failed: false,
                 };
             }
+            if !relay.local_socket_intact() {
+                // Local Unix socket was unlinked or replaced: promptly rebind the local relay
+                // without disconnecting the healthy pooled QUIC connection.
+                return HoldOutcome::Ended {
+                    reason: "local iroh relay socket disappeared".into(),
+                    probe_failed: true,
+                };
+            }
             let failed = relay.take_failure();
             if !restart && failed.is_none() {
                 continue;
@@ -3626,12 +3656,20 @@ impl Inner {
                 crate::iroh::notify_iroh_network_change();
                 relay.notify_network_change();
             }
-            // Probe directly via IrohClient so health checks never consume a local relay
-            // concurrency slot (`MAX_RELAY_CONNS`).
-            match relay.probe(PROBE_TIMEOUT) {
-                Ok(checked)
-                    if checked.protocol == PROTOCOL_VERSION && !checked.build.is_empty() =>
-                {
+            // Probe directly via IrohClient with a supervisor-owned cancellation token so health
+            // checks never consume a local relay slot, tolerate saturated QUIC stream credit, and
+            // cancel promptly on Supervisor drop/reset without evicting the pooled peer.
+            let probe_guard = self.begin_probe_cancel();
+            let probe_res = relay.probe(PROBE_TIMEOUT, &probe_guard.cancel);
+            drop(probe_guard);
+            match probe_res {
+                Ok(checked) if checked.is_compatible() => {
+                    if !relay.local_socket_intact() {
+                        return HoldOutcome::Ended {
+                            reason: "local iroh relay socket disappeared".into(),
+                            probe_failed: true,
+                        };
+                    }
                     self.note_build(checked.build);
                 }
                 Ok(_) => {
@@ -3640,11 +3678,36 @@ impl Inner {
                         probe_failed: restart,
                     };
                 }
+                Err(crate::iroh::ProbeError::CapacityExhausted) => {
+                    // Pooled QUIC connection is alive but stream capacity is temporarily full:
+                    // treat as inconclusive without disconnecting healthy active streams.
+                    if !relay.local_socket_intact() {
+                        return HoldOutcome::Ended {
+                            reason: "local iroh relay socket disappeared".into(),
+                            probe_failed: true,
+                        };
+                    }
+                }
                 Err(crate::iroh::ProbeError::Cancelled) => {
-                    return HoldOutcome::Ended {
-                        reason: "stopped".into(),
-                        probe_failed: false,
-                    };
+                    // Never disconnect the pooled peer on cancellation; inspect why we cancelled.
+                    if self.stopped() {
+                        return HoldOutcome::Ended {
+                            reason: "stopped".into(),
+                            probe_failed: false,
+                        };
+                    }
+                    if !self.remote.lock().enabled {
+                        return HoldOutcome::Ended {
+                            reason: "disabled".into(),
+                            probe_failed: false,
+                        };
+                    }
+                    if self.reconfigured.load(Ordering::SeqCst) {
+                        return HoldOutcome::Ended {
+                            reason: "the host's settings changed".into(),
+                            probe_failed: false,
+                        };
+                    }
                 }
                 Err(crate::iroh::ProbeError::Failed(e)) => {
                     relay.disconnect_peer();

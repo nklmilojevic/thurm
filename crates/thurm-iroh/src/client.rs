@@ -1,9 +1,11 @@
 //! Reusable Iroh QUIC client endpoint with per-peer connection pooling and [`StreamOpener`].
 
 use std::collections::HashMap;
+use std::ops::{Deref, DerefMut};
 use std::os::unix::net::UnixStream;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use iroh::endpoint::{Connection, VarInt, presets};
 use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
@@ -17,6 +19,54 @@ use crate::bridge::bridge_bidi_stream;
 use crate::error::IrohError;
 use crate::server::parse_optional_relay;
 use crate::types::{IrohTarget, PeerId};
+
+/// Maximum time a health probe waits for bidi stream credit on a saturated pooled QUIC connection
+/// before falling back to a dedicated ephemeral probe connection.
+const PROBE_POOLED_CREDIT_WAIT: Duration = Duration::from_millis(200);
+
+async fn wait_cancel(cancel: Option<&AtomicBool>) {
+    match cancel {
+        Some(flag) => {
+            while !flag.load(Ordering::Acquire) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }
+        None => std::future::pending::<()>().await,
+    }
+}
+
+/// Bidirectional stream opened by [`IrohClient::open_probe_stream`].
+///
+/// When the probe had to open an ephemeral QUIC connection (because the pooled data connection's
+/// bidirectional stream credit was saturated), dropping this guard closes that ephemeral
+/// connection immediately so server-side per-peer tracking slots are never leaked.
+#[derive(Debug)]
+pub struct IrohProbeStream {
+    stream: UnixStream,
+    ephemeral_conn: Option<Connection>,
+}
+
+impl Deref for IrohProbeStream {
+    type Target = UnixStream;
+
+    fn deref(&self) -> &Self::Target {
+        &self.stream
+    }
+}
+
+impl DerefMut for IrohProbeStream {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.stream
+    }
+}
+
+impl Drop for IrohProbeStream {
+    fn drop(&mut self) {
+        if let Some(conn) = self.ephemeral_conn.take() {
+            conn.close(VarInt::from_u32(crate::CLOSE_SHUTDOWN), b"probe-done");
+        }
+    }
+}
 
 /// Maximum number of distinct peers kept in the client's connection pool.
 const MAX_POOLED_PEERS: usize = 64;
@@ -209,12 +259,22 @@ impl IrohClient {
         target: &IrohTarget,
         timeout: Duration,
     ) -> Result<UnixStream, IrohError> {
-        if self
-            .inner
-            .closed
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
+        self.open_stream_cancellable(target, timeout, None)
+    }
+
+    /// Like [`Self::open_stream`], cooperatively aborting within ~20 ms if `cancel` is set without
+    /// evicting any healthy pooled peer connection.
+    pub fn open_stream_cancellable(
+        &self,
+        target: &IrohTarget,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<UnixStream, IrohError> {
+        if self.inner.closed.load(Ordering::Acquire) {
             return Err(IrohError::Closed);
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(IrohError::Cancelled);
         }
 
         let peer_id = target.endpoint_id();
@@ -229,16 +289,52 @@ impl IrohClient {
                 tokio::select! {
                     biased;
                     _ = shutdown_rx.wait_for(|&closed| closed) => Err(IrohError::Closed),
+                    () = wait_cancel(cancel) => Err(IrohError::Cancelled),
                     dial = async {
-                        let mut guard = slot.lock().await;
-                        if let Some(existing) = guard.as_ref() {
-                            if existing.close_reason().is_none()
-                                && let Ok((send, recv)) = existing.open_bi().await
-                            {
+                        // Clone any healthy pooled connection without holding `slot` across
+                        // `open_bi().await`, so stream-credit waits never serialize unrelated callers.
+                        let existing_conn = {
+                            let mut guard = slot.lock().await;
+                            match guard.as_ref() {
+                                Some(c) if c.close_reason().is_none() => Some(c.clone()),
+                                Some(_) => {
+                                    *guard = None;
+                                    None
+                                }
+                                None => None,
+                            }
+                        };
+                        if let Some(existing) = existing_conn {
+                            if let Ok((send, recv)) = existing.open_bi().await {
                                 return bridge_bidi_stream(&rt_handle, send, recv)
                                     .map_err(IrohError::Io);
                             }
-                            *guard = None;
+                            let mut guard = slot.lock().await;
+                            if guard
+                                .as_ref()
+                                .is_some_and(|c| c.stable_id() == existing.stable_id())
+                            {
+                                *guard = None;
+                            }
+                        }
+
+                        let mut guard = slot.lock().await;
+                        if let Some(existing) = guard.as_ref()
+                            && existing.close_reason().is_none()
+                        {
+                            let existing = existing.clone();
+                            drop(guard);
+                            if let Ok((send, recv)) = existing.open_bi().await {
+                                return bridge_bidi_stream(&rt_handle, send, recv)
+                                    .map_err(IrohError::Io);
+                            }
+                            let mut g = slot.lock().await;
+                            if g.as_ref()
+                                .is_some_and(|c| c.stable_id() == existing.stable_id())
+                            {
+                                *g = None;
+                            }
+                            guard = g;
                         }
 
                         let conn = endpoint
@@ -252,6 +348,124 @@ impl IrohClient {
                         *guard = Some(conn);
                         bridge_bidi_stream(&rt_handle, send, recv).map_err(IrohError::Io)
                     } => dial,
+                }
+            })
+            .await;
+
+            match res {
+                Ok(inner) => inner,
+                Err(_) => Err(IrohError::Timeout),
+            }
+        })
+    }
+
+    /// Opens a bidirectional QUIC stream dedicated to a health probe against `target`.
+    ///
+    /// Tries the pooled connection first with a short credit wait (`PROBE_POOLED_CREDIT_WAIT`).
+    /// When the pooled connection is still open (`close_reason().is_none()`) but its QUIC
+    /// bidirectional stream credit is saturated (e.g. 100 active streams), leaves the pooled
+    /// connection intact and dials a short-lived ephemeral probe connection that closes on drop.
+    /// Returns [`IrohError::StreamCapacity`] if the server's per-peer connection cap rejects the
+    /// ephemeral probe while the pooled connection remains open.
+    pub fn open_probe_stream(
+        &self,
+        target: &IrohTarget,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<IrohProbeStream, IrohError> {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(IrohError::Closed);
+        }
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(IrohError::Cancelled);
+        }
+
+        let deadline = Instant::now()
+            .checked_add(timeout)
+            .unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
+        let peer_id = target.endpoint_id();
+        let addr = target.to_endpoint_addr();
+        let slot = self.inner.peer_slot(peer_id);
+        let endpoint = self.inner.endpoint.clone();
+        let rt_handle = self.inner.handle.clone();
+        let mut shutdown_rx = self.inner.shutdown_rx.clone();
+
+        self.inner.handle.block_on(async move {
+            let res = tokio::time::timeout(timeout, async move {
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.wait_for(|&closed| closed) => Err(IrohError::Closed),
+                    () = wait_cancel(cancel) => Err(IrohError::Cancelled),
+                    probe = async {
+                        let existing = slot
+                            .try_lock()
+                            .ok()
+                            .and_then(|g| g.as_ref().cloned())
+                            .filter(|c| c.close_reason().is_none());
+
+                        let mut pooled_saturated = false;
+                        if let Some(ref conn) = existing {
+                            let rem = deadline
+                                .checked_duration_since(Instant::now())
+                                .unwrap_or(Duration::ZERO);
+                            let credit_wait = rem.min(PROBE_POOLED_CREDIT_WAIT);
+                            if !credit_wait.is_zero() {
+                                match tokio::time::timeout(credit_wait, conn.open_bi()).await {
+                                    Ok(Ok((send, recv))) => {
+                                        let stream = bridge_bidi_stream(&rt_handle, send, recv)
+                                            .map_err(IrohError::Io)?;
+                                        return Ok(IrohProbeStream {
+                                            stream,
+                                            ephemeral_conn: None,
+                                        });
+                                    }
+                                    Ok(Err(_)) => {}
+                                    Err(_) if conn.close_reason().is_none() => {
+                                        pooled_saturated = true;
+                                    }
+                                    Err(_) => {}
+                                }
+                            } else if conn.close_reason().is_none() {
+                                pooled_saturated = true;
+                            }
+                        }
+
+                        // Pooled connection is missing, closed, locked, or out of QUIC bidi stream
+                        // credit: open a short-lived ephemeral QUIC connection for the probe so we
+                        // never stall behind or tear down healthy data streams.
+                        let probe_conn = match endpoint.connect(addr, ALPN).await {
+                            Ok(c) => c,
+                            Err(e) => {
+                                let msg = e.to_string();
+                                if pooled_saturated
+                                    && existing
+                                        .as_ref()
+                                        .is_some_and(|c| c.close_reason().is_none())
+                                    && (msg.contains("too many connections")
+                                        || msg.contains("0x429")
+                                        || msg.contains("1065"))
+                                {
+                                    return Err(IrohError::StreamCapacity);
+                                }
+                                return Err(IrohError::Connect(msg));
+                            }
+                        };
+                        match probe_conn.open_bi().await {
+                            Ok((send, recv)) => {
+                                let stream = bridge_bidi_stream(&rt_handle, send, recv)
+                                    .map_err(IrohError::Io)?;
+                                Ok(IrohProbeStream {
+                                    stream,
+                                    ephemeral_conn: Some(probe_conn),
+                                })
+                            }
+                            Err(e) => {
+                                probe_conn
+                                    .close(VarInt::from_u32(crate::CLOSE_SHUTDOWN), b"probe-err");
+                                Err(IrohError::Stream(e.to_string()))
+                            }
+                        }
+                    } => probe,
                 }
             })
             .await;

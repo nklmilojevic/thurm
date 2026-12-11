@@ -78,6 +78,23 @@ pub struct IrohStatus {
     pub error: Option<String>,
 }
 
+/// Result of [`crate::Request::IrohRevokePeer`], distinguishing removed pairings from endpoints
+/// whose access was actually revoked (as opposed to endpoints still statically allowlisted in
+/// `[[iroh.listen.peers]]`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct IrohRevokeOutcome {
+    /// Number of paired entries removed from `iroh-peers.json`.
+    pub removed_paired: usize,
+    /// Endpoint IDs removed from the live allowlist and disconnected.
+    pub revoked_endpoint_ids: Vec<String>,
+    /// Endpoint IDs whose pairing was removed, but that remain allowlisted via static
+    /// `[[iroh.listen.peers]]` entries (and therefore were not disconnected).
+    pub still_statically_allowed: Vec<String>,
+    /// Updated listener status snapshot.
+    pub status: IrohStatus,
+}
+
 /// The state of serving over Tailscale, as `TailscaleStatus` answers and
 /// `TailscaleStatusChanged` reports.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq, Eq)]

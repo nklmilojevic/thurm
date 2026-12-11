@@ -307,15 +307,9 @@ pub fn perform(
     };
     // Stop reading the PTYs and parse what was read: the terminals are then serialized with
     // nothing lost, and the output that follows stays in the kernel for the new image. Readers
-    // resume if we return (the upgrade didn't happen).
-    struct Resume<'a>(&'a Daemon);
-    impl Drop for Resume<'_> {
-        fn drop(&mut self) {
-            self.0.set_handing_over(false);
-            self.0.resume_readers();
-        }
-    }
-    let _resume = Resume(daemon);
+    // resume and any listener reload deferred during handoff is replayed if we return (the
+    // upgrade didn't happen).
+    let _resume = begin_handoff_abort_guard(daemon);
     if !daemon.quiesce_readers(QUIESCE_STALL, QUIESCE_LIMIT) {
         // Going on would drop what they read; the next upgrade request can try again.
         log::warn!("upgrade aborted: pane readers did not stop in time");
@@ -402,6 +396,20 @@ pub fn perform(
     restore_cloexec(&fds);
     close_key();
     let _ = std::fs::remove_file(&path);
+}
+
+struct ResumeOnAbort<'a>(&'a Daemon);
+
+impl Drop for ResumeOnAbort<'_> {
+    fn drop(&mut self) {
+        self.0.set_handing_over(false);
+        self.0.reapply_deferred_listener_configs();
+        self.0.resume_readers();
+    }
+}
+
+pub(crate) fn begin_handoff_abort_guard(daemon: &Daemon) -> impl Drop + '_ {
+    ResumeOnAbort(daemon)
 }
 
 struct RestoreWireGuardOnAbort<'a>(&'a Daemon);

@@ -876,6 +876,7 @@ fn add_iroh_with(
         )
     })?;
     if entry.ssh_target().is_none()
+        && !checked.is_compatible()
         && let Some(e) =
             add::protocol_problem(&target.endpoint_id, checked.protocol, &checked.build)
     {
@@ -888,9 +889,7 @@ fn add_iroh_with(
     let file = thurm_config::edit_remotes(|text| thurm_config::with_remote_added(text, &entry))?;
     println!("Added [[remote]] {} to {}", o.name, file.display());
     mark_added(&o.name);
-    if entry.ssh_target().is_some()
-        && (checked.protocol != thurm_proto::PROTOCOL_VERSION || checked.build.is_empty())
-    {
+    if entry.ssh_target().is_some() && !checked.is_compatible() {
         println!(
             "note: its daemon speaks protocol {}, this Thurm {}: install this build there \
              over ssh with `thurm remote install {}`",
@@ -3805,6 +3804,7 @@ mod tests {
                         protocol: thurm_proto::PROTOCOL_VERSION,
                         build: thurm_proto::BUILD.into(),
                         daemon_id: Some("daemon-studio-1".into()),
+                        compatible: true,
                     })
                 },
                 || {
@@ -3889,6 +3889,7 @@ mod tests {
                         protocol: thurm_proto::PROTOCOL_VERSION,
                         build: thurm_proto::BUILD.into(),
                         daemon_id: Some("daemon-studio-1".into()),
+                        compatible: true,
                     })
                 },
                 || false,

@@ -1464,11 +1464,11 @@ impl Daemon {
                         0
                     }
                 };
-                let iroh_count = match self.iroh.revoke_named_ids(&name) {
-                    Ok(revoked_iroh) => {
-                        if !revoked_iroh.is_empty() {
+                let iroh_count = match self.iroh.revoke_peer_named(&name) {
+                    Ok(res) => {
+                        if !res.disconnected_ids.is_empty() {
                             let revoked_nodes: std::collections::HashSet<String> =
-                                revoked_iroh.iter().map(ToString::to_string).collect();
+                                res.disconnected_ids.iter().map(ToString::to_string).collect();
                             for c in &clients {
                                 let matches_revoked = c.principal.lock().as_ref().is_some_and(|p| {
                                     p.kind == thurm_proto::PrincipalKind::Iroh
@@ -1482,7 +1482,10 @@ impl Daemon {
                                 }
                             }
                         }
-                        revoked_iroh.len()
+                        if let Some(durability_err) = res.durability_error {
+                            errors.push(format!("iroh revocation durability failed: {durability_err}"));
+                        }
+                        res.disconnected_ids.len()
                     }
                     Err(e) => {
                         errors.push(format!("iroh revocation failed: {e}"));
@@ -1565,9 +1568,8 @@ impl Daemon {
                     return Err("peer name cannot be empty".into());
                 }
                 let res = self.iroh.revoke_peer_named(trimmed)?;
-                if res.removed_paired_count == 0 {
-                    return Err(format!("no paired iroh peer named {trimmed:?}"));
-                }
+                // Always disconnect newly-revoked sessions before returning any post-rename
+                // durability error so live memory/connections match the published registry.
                 if !res.disconnected_ids.is_empty() {
                     let revoked_nodes: std::collections::HashSet<String> =
                         res.disconnected_ids.iter().map(ToString::to_string).collect();
@@ -1583,7 +1585,28 @@ impl Daemon {
                         }
                     }
                 }
-                Ok(Response::IrohStatus(res.status))
+                if let Some(durability_err) = res.durability_error {
+                    return Err(durability_err);
+                }
+                if res.removed_paired_count == 0 {
+                    return Err(format!("no paired iroh peer named {trimmed:?}"));
+                }
+                let revoked_endpoint_ids = res
+                    .disconnected_ids
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                let still_statically_allowed = res
+                    .still_statically_allowed
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect();
+                Ok(Response::IrohRevokeOutcome(thurm_proto::IrohRevokeOutcome {
+                    removed_paired: res.removed_paired_count,
+                    revoked_endpoint_ids,
+                    still_statically_allowed,
+                    status: res.status,
+                }))
             }
             Request::Whoami => Ok(Response::Whoami(
                 client.principal.lock().clone().unwrap_or_default(),

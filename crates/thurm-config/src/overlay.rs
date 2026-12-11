@@ -394,29 +394,45 @@ fn names_options(table: &Table) -> bool {
 /// the result would not load the setting.
 pub fn write(config: &Path, key: &str, literal: Option<&str>) -> Result<(), String> {
     let _lock = lock_beside(config)?;
+    write_batch_locked(config, &[(key, literal)])
+}
+
+/// Applies all `(key, literal)` updates to the overlay beside `config` in one atomic write,
+/// validating the merged result before touching disk. Caller must hold [`lock_beside`].
+pub(crate) fn write_batch_locked(
+    config: &Path,
+    updates: &[(&str, Option<&str>)],
+) -> Result<(), String> {
     let file = path_beside(config);
-    let text = read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
-    let is_secret = crate::edit::is_secret_key(key);
-    let value = literal
-        .map(|l| {
-            l.parse::<toml_edit::Value>()
-                .map_err(|e: toml_edit::TomlError| {
-                    if is_secret {
-                        format!("{key}: invalid TOML value ({})", e.message())
-                    } else {
-                        format!("{l:?}: {e}")
-                    }
-                })
-        })
-        .transpose()?;
-    let mut out = edit(&text, key, value)?;
+    let mut out = read(&file).map_err(|e| format!("{}: {e}", file.display()))?;
+    for &(key, literal) in updates {
+        let is_secret = crate::edit::is_secret_key(key);
+        let value = literal
+            .map(|l| {
+                l.parse::<toml_edit::Value>()
+                    .map_err(|e: toml_edit::TomlError| {
+                        if is_secret {
+                            format!("{key}: invalid TOML value ({})", e.message())
+                        } else {
+                            format!("{l:?}: {e}")
+                        }
+                    })
+            })
+            .transpose()?;
+        out = edit(&out, key, value)?;
+    }
     let has_secrets = has_inline_secrets(&out);
     let result = (|| {
         let base = read(config).map_err(|e| format!("{}: {e}", config.display()))?;
-        let warnings = merge(&base, &out)?.warnings;
-        let prefix = format!("settings.toml: {key} ");
-        if let Some(w) = warnings.iter().find(|w| w.starts_with(&prefix)) {
-            return Err(w.clone());
+        let merged = merge(&base, &out)?;
+        for &(key, _) in updates {
+            let prefix = format!("settings.toml: {key} ");
+            if let Some(w) = merged.warnings.iter().find(|w| w.starts_with(&prefix)) {
+                return Err(w.clone());
+            }
+            if merged.rejected.iter().any(|r| r == "*" || r == key) {
+                return Err(format!("settings.toml: {key} rejected during merge"));
+            }
         }
         if let Some(dir) = file.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;

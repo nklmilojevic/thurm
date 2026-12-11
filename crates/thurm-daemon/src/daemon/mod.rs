@@ -1214,6 +1214,10 @@ pub struct Client {
     pub socket: Mutex<Option<std::os::unix::net::UnixStream>>,
     /// The remote transport stream (WireGuard or Iroh), to drop from outside its reader.
     pub remote_stream: Mutex<Option<RemoteStreamHandle>>,
+    /// Generation of the [`crate::iroh::IrohServer`] listener that accepted this Iroh client
+    /// (`0` for non-Iroh clients). Used to sweep retired listeners without touching replacement
+    /// listener sessions.
+    pub iroh_generation: AtomicU64,
     /// The connecting process, for a local peer (see [`Client::is_local_cli`]).
     pub peer_pid: Mutex<Option<u32>>,
     /// Dropped by `RevokePhone`: it may no longer register for push or follow an agent.
@@ -1384,6 +1388,7 @@ impl Client {
             push_device: Mutex::new(None),
             socket: Mutex::new(None),
             remote_stream: Mutex::new(None),
+            iroh_generation: AtomicU64::new(0),
             revoked: AtomicBool::new(false),
             active_size: AtomicBool::new(false),
             pane_pager: AtomicBool::new(false),
@@ -2916,28 +2921,39 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                 Response::ShareSession(s) => 96usize
                     .saturating_add(s.share_id.as_ref().map_or(0, String::len))
                     .max(256),
-                Response::IrohStatus(s) => {
-                    let peers: usize = s
-                        .paired_peers
+                Response::IrohStatus(s) => iroh_status_weight(s),
+                Response::IrohRevokeOutcome(o) => {
+                    let ids: usize = o
+                        .revoked_endpoint_ids
                         .iter()
-                        .map(|p| {
-                            48usize
-                                .saturating_add(p.name.as_ref().map_or(0, String::len))
-                                .saturating_add(p.endpoint_id.len())
-                                .saturating_add(p.source.len())
-                        })
+                        .chain(o.still_statically_allowed.iter())
+                        .map(|id| 24usize.saturating_add(id.len()))
                         .sum();
-                    128usize
-                        .saturating_add(s.endpoint_id.as_ref().map_or(0, String::len))
-                        .saturating_add(s.relay_url.as_ref().map_or(0, String::len))
-                        .saturating_add(s.error.as_ref().map_or(0, String::len))
-                        .saturating_add(peers)
-                        .max(256)
+                    iroh_status_weight(&o.status).saturating_add(ids)
                 }
             };
             (false, w)
         }
     }
+}
+
+fn iroh_status_weight(s: &thurm_proto::IrohStatus) -> usize {
+    let peers: usize = s
+        .paired_peers
+        .iter()
+        .map(|p| {
+            48usize
+                .saturating_add(p.name.as_ref().map_or(0, String::len))
+                .saturating_add(p.endpoint_id.len())
+                .saturating_add(p.source.len())
+        })
+        .sum();
+    128usize
+        .saturating_add(s.endpoint_id.as_ref().map_or(0, String::len))
+        .saturating_add(s.relay_url.as_ref().map_or(0, String::len))
+        .saturating_add(s.error.as_ref().map_or(0, String::len))
+        .saturating_add(peers)
+        .max(256)
 }
 
 fn share_info_weight(share: &thurm_proto::ShareInfo) -> usize {
@@ -4076,6 +4092,9 @@ pub struct Daemon {
     /// typed and no ticket redeemed (see [`Daemon::set_handing_over`]). Changed only under
     /// `resume_tickets`' lock, which redemption holds while it checks it.
     pub(super) handing_over: AtomicBool,
+    /// Set when [`Daemon::apply_config`] skips WireGuard/Iroh listener reconfiguration because an
+    /// in-place upgrade handoff is underway, so abort cleanup replays the latest stored config.
+    pub(super) listener_reload_deferred: AtomicBool,
     /// Signalled (with `resume_tickets`' lock) when an upgrade gives up: redemptions waiting
     /// for its outcome go on.
     pub(super) handover_ended: parking_lot::Condvar,
@@ -4499,6 +4518,7 @@ impl Daemon {
             session_dirty: AtomicBool::new(false),
             resume_save_due: AtomicBool::new(false),
             handing_over: AtomicBool::new(false),
+            listener_reload_deferred: AtomicBool::new(false),
             handover_ended: parking_lot::Condvar::new(),
             resume_tickets: Mutex::new(Vec::new()),
             restored: AtomicBool::new(false),
@@ -5407,6 +5427,30 @@ impl Daemon {
             })
     }
 
+    fn apply_listener_configs(
+        &self,
+        wg_cfg: &thurm_config::WireGuardListenConfig,
+        iroh_cfg: &thurm_config::IrohListenConfig,
+    ) {
+        if let Err(e) = self.wireguard.configure(wg_cfg) {
+            log::warn!("wireguard listener configuration failed: {e}");
+        }
+        if let Err(e) = self.iroh.configure(iroh_cfg) {
+            log::warn!("iroh listener configuration failed: {e}");
+        }
+    }
+
+    /// Replays any WireGuard/Iroh listener configuration skipped while `handing_over` was set.
+    pub fn reapply_deferred_listener_configs(&self) {
+        if self.listener_reload_deferred.swap(false, Ordering::SeqCst) {
+            let (wg_cfg, iroh_cfg) = {
+                let c = self.config.read();
+                (c.wireguard_listen.clone(), c.iroh_listen.clone())
+            };
+            self.apply_listener_configs(&wg_cfg, &iroh_cfg);
+        }
+    }
+
     pub fn apply_config(&self, cfg: Config) {
         let (
             ai_changed,
@@ -5453,17 +5497,21 @@ impl Daemon {
         self.push.set_enabled(!cfg.push.relay.is_empty());
         self.push.set_configured_relay(&cfg.push.relay);
         self.tailnet.configure(&cfg.tailscale);
-        if !self.handing_over.load(Ordering::SeqCst) {
-            if let Err(e) = self.wireguard.configure(&cfg.wireguard_listen) {
-                log::warn!("wireguard listener configuration failed: {e}");
-            }
-            if let Err(e) = self.iroh.configure(&cfg.iroh_listen) {
-                log::warn!("iroh listener configuration failed: {e}");
-            }
-        }
         let session_titles = cfg.agents.session_titles;
         let audit_max_entries = cfg.agents.policy.audit_max_entries;
+        let wg_cfg = cfg.wireguard_listen.clone();
+        let iroh_cfg = cfg.iroh_listen.clone();
         *self.config.write() = cfg;
+        if self.handing_over.load(Ordering::SeqCst) {
+            self.listener_reload_deferred.store(true, Ordering::SeqCst);
+            // Re-check after publishing `self.config` and `listener_reload_deferred` so an
+            // upgrade abort that cleared `handing_over` concurrently cannot miss this reload.
+            if !self.handing_over.load(Ordering::SeqCst) {
+                self.reapply_deferred_listener_configs();
+            }
+        } else {
+            self.apply_listener_configs(&wg_cfg, &iroh_cfg);
+        }
         self.persist_scrollback_epoch.fetch_add(1, Ordering::SeqCst);
         let early_old_store = (!new_persist_sb_enabled)
             .then(|| self.persistent_seal.lock().take())

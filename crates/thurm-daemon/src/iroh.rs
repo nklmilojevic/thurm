@@ -74,10 +74,17 @@ pub struct IrohRevokeResult {
     /// Revoked `PeerId`s that are no longer allowed by static `[iroh.listen.peers]` either
     /// (and therefore must have active daemon sessions disconnected).
     pub disconnected_ids: Vec<PeerId>,
+    /// `PeerId`s whose pairing was removed, but that remain allowlisted by static
+    /// `[[iroh.listen.peers]]`.
+    pub still_statically_allowed: Vec<PeerId>,
+    /// Set when `renameat` published the updated `iroh-peers.json` on disk (so live state was
+    /// reconciled), but directory `fsync` failed and crash durability is unconfirmed.
+    pub durability_error: Option<String>,
 }
 
 enum DisconnectPolicy {
     AllIroh,
+    RetiredIroh { before_gen: u64 },
     NotIn(HashSet<String>),
 }
 
@@ -86,6 +93,7 @@ pub struct IrohServer {
     daemon: OnceLock<Weak<Daemon>>,
     active_clients: Arc<AtomicUsize>,
     data_dir: PathBuf,
+    next_generation: AtomicU64,
     lifecycle: Mutex<IrohState>,
 }
 
@@ -103,6 +111,7 @@ impl IrohServer {
             daemon: OnceLock::new(),
             active_clients,
             data_dir,
+            next_generation: AtomicU64::new(1),
             lifecycle: Mutex::new(IrohState::default()),
         }
     }
@@ -191,6 +200,9 @@ impl IrohServer {
                 }
                 match &policy {
                     DisconnectPolicy::AllIroh => true,
+                    DisconnectPolicy::RetiredIroh { before_gen } => {
+                        c.iroh_generation.load(Ordering::Acquire) < *before_gen
+                    }
                     DisconnectPolicy::NotIn(allowed) => {
                         !p.node.as_deref().is_some_and(|n| allowed.contains(n))
                     }
@@ -304,6 +316,7 @@ impl IrohServer {
         let (handle, accept_stream) = started.map_err(|e| format!("start iroh listener: {e}"))?;
         let handle = Arc::new(handle);
 
+        let generation = self.next_generation.fetch_add(1, Ordering::AcqRel);
         let stop = Arc::new(AtomicBool::new(false));
         let daemon = self.daemon.get().cloned().unwrap_or_default();
         let active_clients = Arc::clone(&self.active_clients);
@@ -311,7 +324,7 @@ impl IrohServer {
         let accept_thread = match std::thread::Builder::new()
             .name("iroh-accept".into())
             .spawn(move || {
-                accept_loop(daemon, active_clients, accept_stream, thread_stop);
+                accept_loop(daemon, active_clients, accept_stream, thread_stop, generation);
             }) {
             Ok(t) => t,
             Err(e) => {
@@ -332,7 +345,9 @@ impl IrohServer {
             stop,
             accept_thread: Some(accept_thread),
         });
-        Ok(DisconnectPolicy::AllIroh)
+        Ok(DisconnectPolicy::RetiredIroh {
+            before_gen: generation,
+        })
     }
 
     /// Returns a snapshot of the Iroh listener status and allowlisted peers.
@@ -366,12 +381,16 @@ impl IrohServer {
         let canonical_id = peer_id.to_string();
 
         let mut state = self.lifecycle.lock();
-        let paired_peers = upsert_paired_peer(&self.data_dir, trimmed_name, &canonical_id)?;
+        let (paired_peers, durability_error) =
+            upsert_paired_peer(&self.data_dir, trimmed_name, &canonical_id)?;
         state.paired_peers = paired_peers;
         state.paired_loaded = true;
         if let Some(active) = state.active.as_ref() {
             let merged = merge_peers(&state.config_peers, &state.paired_peers);
             active.handle.set_peers(merged);
+        }
+        if let Some(err) = durability_error {
+            return Err(err);
         }
         Ok(status_from_state(&state))
     }
@@ -387,19 +406,29 @@ impl IrohServer {
                 status: status_from_state(&state),
                 removed_paired_count: 0,
                 disconnected_ids: Vec::new(),
+                still_statically_allowed: Vec::new(),
+                durability_error: None,
             });
         }
-        let (paired_peers, removed_ids, removed_paired_count) =
-            remove_paired_peers_named(&self.data_dir, &target)?;
-        state.paired_peers = paired_peers;
+        let removed = remove_paired_peers_named(&self.data_dir, &target)?;
+        state.paired_peers = removed.paired_peers;
         state.paired_loaded = true;
 
         let merged = merge_peers(&state.config_peers, &state.paired_peers);
         let still_allowed: HashSet<PeerId> = merged.iter().map(|p| p.id).collect();
-        let disconnected_ids: Vec<PeerId> = removed_ids
-            .into_iter()
-            .filter(|id| !still_allowed.contains(id))
-            .collect();
+        let mut seen_removed = HashSet::new();
+        let mut disconnected_ids = Vec::new();
+        let mut still_statically_allowed = Vec::new();
+        for id in removed.removed_ids {
+            if !seen_removed.insert(id) {
+                continue;
+            }
+            if still_allowed.contains(&id) {
+                still_statically_allowed.push(id);
+            } else {
+                disconnected_ids.push(id);
+            }
+        }
 
         if let Some(active) = state.active.as_ref() {
             active.handle.set_peers(merged);
@@ -409,24 +438,33 @@ impl IrohServer {
         }
         Ok(IrohRevokeResult {
             status: status_from_state(&state),
-            removed_paired_count,
+            removed_paired_count: removed.removed_count,
             disconnected_ids,
+            still_statically_allowed,
+            durability_error: removed.durability_error,
         })
     }
 
     /// Revokes every paired peer matching `name`, returning the number of removed paired entries.
     #[allow(dead_code)]
     pub fn revoke_named(&self, name: &str) -> Result<usize, String> {
-        self.revoke_peer_named(name)
-            .map(|res| res.removed_paired_count)
+        let res = self.revoke_peer_named(name)?;
+        if let Some(err) = res.durability_error {
+            return Err(err);
+        }
+        Ok(res.removed_paired_count)
     }
 
     /// Same as [`Self::revoke_peer_named`], returning the [`PeerId`]s that were actually removed
     /// from the merged allowlist (excluding statically allowed endpoints) so callers can shut
     /// down matching daemon client handles.
+    #[allow(dead_code)]
     pub fn revoke_named_ids(&self, name: &str) -> Result<Vec<PeerId>, String> {
-        self.revoke_peer_named(name)
-            .map(|res| res.disconnected_ids)
+        let res = self.revoke_peer_named(name)?;
+        if let Some(err) = res.durability_error {
+            return Err(err);
+        }
+        Ok(res.disconnected_ids)
     }
 
     /// Stops the active Iroh listener, if any, and waits for its accept thread to exit.
@@ -511,6 +549,7 @@ fn accept_loop(
     active_clients: Arc<AtomicUsize>,
     accept_stream: IrohAcceptStream,
     stop: Arc<AtomicBool>,
+    generation: u64,
 ) {
     while !stop.load(Ordering::Acquire) {
         match accept_stream.accept_timeout(ACCEPT_POLL_INTERVAL) {
@@ -558,7 +597,12 @@ fn accept_loop(
                     .name("iroh-client".into())
                     .spawn(move || {
                         let _slot = slot;
-                        crate::server::handle_iroh_client(daemon, stream, principal);
+                        crate::server::handle_iroh_client_with_generation(
+                            daemon,
+                            stream,
+                            principal,
+                            generation,
+                        );
                     })
                 {
                     log::warn!("failed to spawn iroh-client thread: {e}");
@@ -789,14 +833,30 @@ fn load_or_create_default_key(data_dir: &Path) -> Result<SecretKey, String> {
         ));
     }
 
-    if unsafe { libc::fsync(dir_fd.as_raw_fd()) } != 0 {
-        return Err(format!(
-            "sync directory {}: {}",
-            data_dir.display(),
-            io::Error::last_os_error()
-        ));
+    if let Err(e) = fsync_dir_fd(&dir_fd) {
+        return Err(format!("sync directory {}: {e}", data_dir.display()));
     }
     Ok(generated)
+}
+
+#[cfg(test)]
+static FAIL_NEXT_DIR_FSYNC: AtomicBool = AtomicBool::new(false);
+
+fn fsync_dir_fd(dir_fd: &OwnedFd) -> io::Result<()> {
+    #[cfg(test)]
+    if FAIL_NEXT_DIR_FSYNC.swap(false, Ordering::SeqCst) {
+        return Err(io::Error::other("injected post-rename directory fsync failure"));
+    }
+    loop {
+        if unsafe { libc::fsync(dir_fd.as_raw_fd()) } == 0 {
+            return Ok(());
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        return Err(err);
+    }
 }
 
 fn ensure_data_dir(dir: &Path) -> io::Result<()> {
@@ -971,8 +1031,19 @@ fn read_stored_peers_locked(dir_fd: &OwnedFd) -> Result<Vec<StoredPeer>, String>
     Ok(entries)
 }
 
-fn write_stored_peers_locked(dir_fd: &OwnedFd, entries: &[StoredPeer]) -> Result<(), String> {
-    let data = serde_json::to_vec_pretty(entries).map_err(|e| format!("encode {PEERS_FILE}: {e}"))?;
+enum PersistError {
+    /// Failed before `renameat`; the on-disk registry was not modified.
+    BeforePublish(String),
+    /// `renameat` succeeded (new registry is published on disk), but directory `fsync` failed.
+    PostPublishSync(String),
+}
+
+fn write_stored_peers_locked(
+    dir_fd: &OwnedFd,
+    entries: &[StoredPeer],
+) -> Result<(), PersistError> {
+    let data = serde_json::to_vec_pretty(entries)
+        .map_err(|e| PersistError::BeforePublish(format!("encode {PEERS_FILE}: {e}")))?;
     let c_dst = CString::new(PEERS_FILE).expect("static peers filename");
     let mut dst_st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe {
@@ -985,19 +1056,21 @@ fn write_stored_peers_locked(dir_fd: &OwnedFd, entries: &[StoredPeer]) -> Result
     } == 0
     {
         if (dst_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-            return Err(format!(
+            return Err(PersistError::BeforePublish(format!(
                 "refusing to replace symlinked or non-regular {PEERS_FILE}"
-            ));
+            )));
         }
         if dst_st.st_uid != unsafe { libc::geteuid() } {
-            return Err(format!(
+            return Err(PersistError::BeforePublish(format!(
                 "refusing to replace {PEERS_FILE} owned by another user"
-            ));
+            )));
         }
     } else {
         let err = io::Error::last_os_error();
         if err.kind() != io::ErrorKind::NotFound {
-            return Err(format!("stat {PEERS_FILE}: {err}"));
+            return Err(PersistError::BeforePublish(format!(
+                "stat {PEERS_FILE}: {err}"
+            )));
         }
     }
 
@@ -1028,13 +1101,17 @@ fn write_stored_peers_locked(dir_fd: &OwnedFd, entries: &[StoredPeer]) -> Result
             if err.kind() == io::ErrorKind::AlreadyExists {
                 continue;
             }
-            return Err(format!("create temp {PEERS_FILE}: {err}"));
+            return Err(PersistError::BeforePublish(format!(
+                "create temp {PEERS_FILE}: {err}"
+            )));
         }
-        created.ok_or_else(|| format!("exhausted temp filenames for {PEERS_FILE}"))?
+        created.ok_or_else(|| {
+            PersistError::BeforePublish(format!("exhausted temp filenames for {PEERS_FILE}"))
+        })?
     };
 
     let mut file = File::from(tmp_fd);
-    let res = (|| -> io::Result<()> {
+    let publish_res = (|| -> io::Result<()> {
         if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
             return Err(io::Error::last_os_error());
         }
@@ -1053,16 +1130,20 @@ fn write_stored_peers_locked(dir_fd: &OwnedFd, entries: &[StoredPeer]) -> Result
         {
             return Err(io::Error::last_os_error());
         }
-        if unsafe { libc::fsync(dir_fd.as_raw_fd()) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
         Ok(())
     })();
-    if let Err(e) = res {
+    if let Err(e) = publish_res {
         unsafe {
             libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
         }
-        return Err(format!("write {PEERS_FILE}: {e}"));
+        return Err(PersistError::BeforePublish(format!(
+            "write {PEERS_FILE}: {e}"
+        )));
+    }
+    if let Err(e) = fsync_dir_fd(dir_fd) {
+        return Err(PersistError::PostPublishSync(format!(
+            "updated {PEERS_FILE} on disk, but directory sync failed (crash durability unconfirmed): {e}"
+        )));
     }
     Ok(())
 }
@@ -1129,7 +1210,7 @@ fn upsert_paired_peer(
     data_dir: &Path,
     name: &str,
     canonical_endpoint_id: &str,
-) -> Result<Vec<PeerMeta>, String> {
+) -> Result<(Vec<PeerMeta>, Option<String>), String> {
     ensure_data_dir(data_dir).map_err(|e| format!("prepare {}: {e}", data_dir.display()))?;
     let dir_fd = open_dir_nofollow(data_dir)
         .map_err(|e| format!("open {}: {e}", data_dir.display()))?;
@@ -1153,17 +1234,34 @@ fn upsert_paired_peer(
     }
     // Validate the full resulting registry before writing it back to disk.
     let metas = stored_to_peer_metas(&entries)?;
-    write_stored_peers_locked(&dir_fd, &entries)?;
-    Ok(metas)
+    match write_stored_peers_locked(&dir_fd, &entries) {
+        Ok(()) => Ok((metas, None)),
+        Err(PersistError::PostPublishSync(err)) => Ok((metas, Some(err))),
+        Err(PersistError::BeforePublish(err)) => Err(err),
+    }
+}
+
+struct RemoveOutcome {
+    paired_peers: Vec<PeerMeta>,
+    removed_ids: Vec<PeerId>,
+    removed_count: usize,
+    durability_error: Option<String>,
 }
 
 fn remove_paired_peers_named(
     data_dir: &Path,
     normalized_name: &str,
-) -> Result<(Vec<PeerMeta>, Vec<PeerId>, usize), String> {
+) -> Result<RemoveOutcome, String> {
     let dir_fd = match open_dir_nofollow(data_dir) {
         Ok(fd) => fd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new(), 0)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(RemoveOutcome {
+                paired_peers: Vec::new(),
+                removed_ids: Vec::new(),
+                removed_count: 0,
+                durability_error: None,
+            });
+        }
         Err(e) => return Err(format!("open {}: {e}", data_dir.display())),
     };
     let c_peers = CString::new(PEERS_FILE).expect("static peers filename");
@@ -1179,7 +1277,12 @@ fn remove_paired_peers_named(
     {
         let err = io::Error::last_os_error();
         if err.kind() == io::ErrorKind::NotFound {
-            return Ok((Vec::new(), Vec::new(), 0));
+            return Ok(RemoveOutcome {
+                paired_peers: Vec::new(),
+                removed_ids: Vec::new(),
+                removed_count: 0,
+                durability_error: None,
+            });
         }
         return Err(format!("stat {PEERS_FILE}: {err}"));
     }
@@ -1200,10 +1303,21 @@ fn remove_paired_peers_named(
     let removed_count = before.saturating_sub(entries.len());
     // Validate remaining entries before rewriting the registry.
     let metas = stored_to_peer_metas(&entries)?;
-    if removed_count > 0 {
-        write_stored_peers_locked(&dir_fd, &entries)?;
-    }
-    Ok((metas, removed_ids, removed_count))
+    let durability_error = if removed_count > 0 {
+        match write_stored_peers_locked(&dir_fd, &entries) {
+            Ok(()) => None,
+            Err(PersistError::PostPublishSync(err)) => Some(err),
+            Err(PersistError::BeforePublish(err)) => return Err(err),
+        }
+    } else {
+        None
+    };
+    Ok(RemoveOutcome {
+        paired_peers: metas,
+        removed_ids,
+        removed_count,
+        durability_error,
+    })
 }
 
 #[cfg(test)]
@@ -1789,8 +1903,12 @@ mod tests {
             rx_local.recv_timeout(Duration::from_secs(2)),
             Ok(ServerMessage::Response {
                 id: 3,
-                result: Ok(Response::IrohStatus(s))
-            }) if s.paired_peers.len() == 1 && s.paired_peers[0].source == "config"
+                result: Ok(Response::IrohRevokeOutcome(ref o))
+            }) if o.removed_paired == 1
+                && o.revoked_endpoint_ids.is_empty()
+                && o.still_statically_allowed == vec![peer_id.clone()]
+                && o.status.paired_peers.len() == 1
+                && o.status.paired_peers[0].source == "config"
         ));
         assert!(
             !other_mobile.revoked.load(Ordering::SeqCst),
@@ -1939,6 +2057,233 @@ mod tests {
             "iroh peer must still be revoked when push storage fails"
         );
 
+        daemon.notify_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn early_upgrade_abort_replays_deferred_iroh_disable() {
+        let dir = temp_dir("early-upgrade-abort");
+        let enabled_cfg = Config {
+            iroh_listen: IrohListenConfig {
+                enabled: true,
+                secret_key_file: None,
+                relay_url: None,
+                discovery: false,
+                peers: Vec::new(),
+            },
+            ..Default::default()
+        };
+        let daemon = Daemon::new(
+            enabled_cfg.clone(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        daemon
+            .iroh
+            .configure_offline(&enabled_cfg.iroh_listen)
+            .expect("start iroh listener");
+        assert!(daemon.iroh.is_running());
+
+        {
+            // Simulate `upgrade::perform` failing after `set_handing_over(true)` and before
+            // `stop_iroh_with_abort_guard` is installed.
+            let _resume = crate::upgrade::begin_handoff_abort_guard(&daemon);
+            daemon.set_handing_over(true);
+
+            let mut disabled_cfg = enabled_cfg.clone();
+            disabled_cfg.iroh_listen.enabled = false;
+            daemon.apply_config(disabled_cfg);
+            assert!(
+                daemon.iroh.is_running(),
+                "reload during handing_over must defer listener reconfiguration"
+            );
+        }
+
+        // Dropping `_resume` clears `handing_over` and replays the deferred listener disable.
+        assert!(
+            !daemon.iroh.is_running(),
+            "early upgrade abort must replay deferred iroh disable"
+        );
+        assert!(!daemon.iroh.status().enabled);
+
+        daemon.notify_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retired_iroh_disconnect_policy_preserves_replacement_listener_clients() {
+        let dir = temp_dir("gen-sweep");
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let peer_id = thurm_iroh::generate_secret_key().public().to_string();
+
+        let (old_client, _rx_old) = daemon.add_client();
+        old_client.iroh_generation.store(1, Ordering::Release);
+        *old_client.principal.lock() = Some(Principal {
+            kind: PrincipalKind::Iroh,
+            display: "old".into(),
+            node: Some(peer_id.clone()),
+            via: Some("iroh".into()),
+            ..Default::default()
+        });
+
+        let (new_client, _rx_new) = daemon.add_client();
+        new_client.iroh_generation.store(2, Ordering::Release);
+        *new_client.principal.lock() = Some(Principal {
+            kind: PrincipalKind::Iroh,
+            display: "new".into(),
+            node: Some(peer_id),
+            via: Some("iroh".into()),
+            ..Default::default()
+        });
+
+        daemon
+            .iroh
+            .apply_disconnect_policy(DisconnectPolicy::RetiredIroh { before_gen: 2 });
+
+        assert!(
+            old_client.revoked.load(Ordering::SeqCst),
+            "retired listener client (gen 1) must be disconnected"
+        );
+        assert!(
+            !new_client.revoked.load(Ordering::SeqCst),
+            "replacement listener client (gen 2) must NOT be disconnected"
+        );
+
+        daemon.notify_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn post_rename_dir_sync_failure_still_reconciles_gate_and_disconnects_revoked_peer() {
+        let dir = temp_dir("post-rename-fsync");
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let cfg = IrohListenConfig {
+            enabled: true,
+            secret_key_file: None,
+            relay_url: None,
+            discovery: false,
+            peers: Vec::new(),
+        };
+        daemon.iroh.configure_offline(&cfg).expect("start iroh");
+        let addr = daemon.iroh.local_addr().expect("local addr");
+        let target = IrohTarget::from_endpoint_addr(&addr).expect("target");
+
+        let peer_sk = thurm_iroh::generate_secret_key();
+        let peer_id = peer_sk.public().to_string();
+        let client = offline_client(peer_sk);
+
+        daemon
+            .iroh
+            .authorize_peer("laptop", &peer_id)
+            .expect("authorize peer");
+
+        let mut stream = client
+            .open_stream(&target, Duration::from_secs(5))
+            .expect("connect authorized peer");
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        codec::write_message(
+            &mut stream,
+            &Envelope {
+                id: 1,
+                request: Request::Hello {
+                    version: thurm_proto::PROTOCOL_VERSION,
+                    client: "laptop".into(),
+                    ui: false,
+                    capabilities: Vec::new(),
+                },
+            },
+        )
+        .unwrap();
+        let _: ServerMessage = codec::read_message(&mut stream).unwrap().unwrap();
+
+        let (local, rx_local) = daemon.add_client();
+        *local.principal.lock() = Some(Principal {
+            kind: PrincipalKind::Peer,
+            uid: Some(unsafe { libc::getuid() }),
+            display: "local".into(),
+            ..Default::default()
+        });
+
+        // Inject a directory fsync failure AFTER renameat publishes the updated iroh-peers.json.
+        FAIL_NEXT_DIR_FSYNC.store(true, Ordering::SeqCst);
+        daemon.handle(
+            &local,
+            42,
+            Request::IrohRevokePeer {
+                name: "laptop".into(),
+            },
+        );
+        let reply = rx_local.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            matches!(
+                reply,
+                ServerMessage::Response {
+                    id: 42,
+                    result: Err(ref e)
+                } if e.contains("directory sync failed")
+            ),
+            "expected post-rename durability error to be reported: {reply:?}"
+        );
+
+        // Even though dir fsync failed, the live gate and active stream MUST be reconciled with
+        // the published on-disk registry (peer removed & stream closed).
+        assert!(
+            daemon.iroh.status().paired_peers.is_empty(),
+            "live status must reflect published removal after post-rename fsync failure"
+        );
+        let mut buf = [0u8; 16];
+        match stream.read(&mut buf) {
+            Ok(0) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::UnexpectedEof
+                ) => {}
+            other => panic!(
+                "revoked stream must close despite post-rename dir fsync failure, got {other:?}"
+            ),
+        }
+
+        // Reconnect must also be rejected because PeerGate was updated.
+        client.disconnect_peer(&target.endpoint_id());
+        if let Ok(mut s2) = client.open_stream(&target, Duration::from_secs(3)) {
+            let _ = s2.set_read_timeout(Some(Duration::from_secs(2)));
+            let _ = s2.set_write_timeout(Some(Duration::from_secs(2)));
+            let _ = codec::write_message(
+                &mut s2,
+                &Envelope {
+                    id: 2,
+                    request: Request::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        client: "laptop-after-fsync-fail".into(),
+                        ui: false,
+                        capabilities: Vec::new(),
+                    },
+                },
+            );
+            let reply: Result<Option<ServerMessage>, _> = codec::read_message(&mut s2);
+            assert!(
+                matches!(reply, Ok(None) | Err(_)),
+                "peer must not reconnect after post-rename fsync failure: {reply:?}"
+            );
+        }
+
+        client.shutdown();
         daemon.notify_shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

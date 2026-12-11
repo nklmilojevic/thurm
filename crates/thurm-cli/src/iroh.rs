@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use clap::Subcommand;
 use thurm_client::{Client, ConnectOptions};
-use thurm_proto::{IrohStatus, Request, Response};
+use thurm_proto::{IrohRevokeOutcome, IrohStatus, Request, Response};
 
 type R = Result<ExitCode, Box<dyn std::error::Error>>;
 
@@ -154,7 +154,7 @@ pub fn run_connected(c: &Client, action: IrohCmd, json: bool) -> R {
         }
         IrohCmd::Revoke { name } => {
             let name = validate_revoke_name(&name)?;
-            let Response::IrohStatus(status) = c.request_timeout(
+            let Response::IrohRevokeOutcome(outcome) = c.request_timeout(
                 Request::IrohRevokePeer { name: name.clone() },
                 Some(TIMEOUT),
             )?
@@ -164,14 +164,10 @@ pub fn run_connected(c: &Client, action: IrohCmd, json: bool) -> R {
             if json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "revoked": name,
-                        "status": status,
-                    }))?
+                    serde_json::to_string_pretty(&format_revoke_json(&name, &outcome))?
                 );
             } else {
-                println!("Revoked peer {name}.");
-                print!("{}", describe_status(&status));
+                print!("{}", format_revoke_text(&name, &outcome));
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -203,19 +199,68 @@ fn persist_iroh_listen_enabled(
     if let Some(url) = relay_url {
         thurm_config::validate_iroh_relay_url(url)?;
     }
-    thurm_config::write_setting("iroh.listen.enabled", "true")?;
+    let mut owned: Vec<(&str, String)> = vec![("iroh.listen.enabled", "true".to_owned())];
     if let Some(d) = discovery {
-        thurm_config::write_setting("iroh.listen.discovery", if d { "true" } else { "false" })?;
+        owned.push((
+            "iroh.listen.discovery",
+            if d { "true" } else { "false" }.to_owned(),
+        ));
     }
     if let Some(url) = relay_url {
-        let lit = toml_edit::Value::from(url).to_string();
-        thurm_config::write_setting("iroh.listen.relay_url", &lit)?;
+        owned.push((
+            "iroh.listen.relay_url",
+            toml_edit::Value::from(url).to_string(),
+        ));
     }
-    Ok(())
+    let refs: Vec<(&str, &str)> = owned.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    thurm_config::write_settings(&refs)
 }
 
 fn persist_iroh_listen_disabled() -> Result<(), String> {
-    thurm_config::write_setting("iroh.listen.enabled", "false")
+    thurm_config::write_settings(&[("iroh.listen.enabled", "false")])
+}
+
+fn format_revoke_json(name: &str, outcome: &IrohRevokeOutcome) -> serde_json::Value {
+    serde_json::json!({
+        "name": name,
+        "removed_paired": outcome.removed_paired,
+        "revoked": outcome.still_statically_allowed.is_empty(),
+        "revoked_endpoint_ids": outcome.revoked_endpoint_ids,
+        "still_statically_allowed": outcome.still_statically_allowed,
+        "status": outcome.status,
+    })
+}
+
+fn format_revoke_text(name: &str, outcome: &IrohRevokeOutcome) -> String {
+    let mut out = String::new();
+    if outcome.still_statically_allowed.is_empty() {
+        out.push_str(&format!("Revoked peer {name}.\n"));
+    } else if outcome.revoked_endpoint_ids.is_empty() {
+        out.push_str(&format!(
+            "Removed pairing {name}, but access was NOT revoked.\n"
+        ));
+        out.push_str(&format!(
+            "warning: endpoint(s) remain statically allowlisted in [[iroh.listen.peers]]: {}\n",
+            outcome.still_statically_allowed.join(", ")
+        ));
+        out.push_str(
+            "Edit config.toml to remove those [[iroh.listen.peers]] entries and reload the daemon to disconnect and revoke access.\n",
+        );
+    } else {
+        out.push_str(&format!(
+            "Removed pairing {name} and revoked access for {}.\n",
+            outcome.revoked_endpoint_ids.join(", ")
+        ));
+        out.push_str(&format!(
+            "warning: endpoint(s) remain statically allowlisted in [[iroh.listen.peers]]: {}\n",
+            outcome.still_statically_allowed.join(", ")
+        ));
+        out.push_str(
+            "Edit config.toml to remove those [[iroh.listen.peers]] entries and reload the daemon to disconnect and revoke access.\n",
+        );
+    }
+    out.push_str(&describe_status(&outcome.status));
+    out
 }
 
 fn finish_enable_disable(enabled: bool, status: Option<IrohStatus>, json: bool) -> R {
@@ -575,5 +620,96 @@ endpoint_id = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6"
         });
         assert!(errored.contains("iroh: enabled (not running)"));
         assert!(errored.contains("error: key permissions too open"));
+    }
+
+    #[test]
+    fn persist_enable_with_options_is_atomic_over_readonly_base_and_overlay() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        crate::wireguard::test_support::with_temp_config_dir("iroh-ro-batch", |dir| {
+            let base_path = dir.join("config.toml");
+            let overlay_path = dir.join("settings.toml");
+            std::fs::write(&base_path, "[iroh.listen]\ndiscovery = true\n").unwrap();
+            std::fs::set_permissions(&base_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+            std::fs::write(&overlay_path, "[iroh.listen]\nenabled = false\n").unwrap();
+
+            // Invalid relay URL must fail BEFORE modifying settings.toml.
+            assert!(
+                persist_iroh_listen_enabled(Some("http://insecure.example.com"), Some(false))
+                    .is_err()
+            );
+            assert!(
+                !thurm_config::Config::load().unwrap().iroh_listen.enabled,
+                "failed enable must not leave enabled=true committed"
+            );
+
+            // `enable --no-discovery --relay ...` must commit all options atomically to
+            // settings.toml even when config.toml is read-only and discovery is inherited from it.
+            persist_iroh_listen_enabled(Some("https://relay.example.com"), Some(false))
+                .expect("atomic overlay batch write must succeed over read-only config.toml");
+
+            let effective = thurm_config::Config::load().unwrap();
+            assert!(effective.iroh_listen.enabled);
+            assert!(
+                !effective.iroh_listen.discovery,
+                "discovery = false must be committed alongside enabled = true"
+            );
+            assert_eq!(
+                effective.iroh_listen.relay_url.as_deref(),
+                Some("https://relay.example.com")
+            );
+            // Read-only base remained untouched.
+            assert_eq!(
+                std::fs::read_to_string(&base_path).unwrap(),
+                "[iroh.listen]\ndiscovery = true\n"
+            );
+
+            // Restore writable perms before tempdir cleanup.
+            std::fs::set_permissions(&base_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        });
+    }
+
+    #[test]
+    fn revoke_formatting_distinguishes_unpairing_from_revoking_static_access() {
+        let ep = "1111111111111111111111111111111111111111111111111111111111111111".to_owned();
+        // Pairing name ("macbook") differs from static [[iroh.listen.peers]] name ("ops-key").
+        let static_still_allowed = IrohRevokeOutcome {
+            removed_paired: 1,
+            revoked_endpoint_ids: Vec::new(),
+            still_statically_allowed: vec![ep.clone()],
+            status: IrohStatus {
+                enabled: true,
+                running: true,
+                paired_peers: vec![IrohPeerInfo {
+                    name: Some("ops-key".into()),
+                    endpoint_id: ep.clone(),
+                    source: "config".into(),
+                }],
+                ..Default::default()
+            },
+        };
+        let text = format_revoke_text("macbook", &static_still_allowed);
+        assert!(text.contains("access was NOT revoked"), "{text}");
+        assert!(text.contains(&ep), "{text}");
+        assert!(text.contains("[[iroh.listen.peers]]"), "{text}");
+        let json = format_revoke_json("macbook", &static_still_allowed);
+        assert_eq!(json["revoked"], false);
+        assert_eq!(json["removed_paired"], 1);
+        assert_eq!(json["still_statically_allowed"], serde_json::json!([ep]));
+        assert_eq!(json["revoked_endpoint_ids"], serde_json::json!([]));
+
+        let fully_revoked = IrohRevokeOutcome {
+            removed_paired: 1,
+            revoked_endpoint_ids: vec![ep.clone()],
+            still_statically_allowed: Vec::new(),
+            status: IrohStatus::default(),
+        };
+        let ok_text = format_revoke_text("macbook", &fully_revoked);
+        assert!(ok_text.contains("Revoked peer macbook."), "{ok_text}");
+        assert!(!ok_text.contains("NOT revoked"), "{ok_text}");
+        let ok_json = format_revoke_json("macbook", &fully_revoked);
+        assert_eq!(ok_json["revoked"], true);
+        assert_eq!(ok_json["revoked_endpoint_ids"], serde_json::json!([ep]));
+        assert_eq!(ok_json["still_statically_allowed"], serde_json::json!([]));
     }
 }

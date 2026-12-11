@@ -11,9 +11,9 @@ use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+use std::os::unix::fs::{DirBuilderExt as _, FileTypeExt as _, MetadataExt as _};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -349,10 +349,11 @@ fn open_dir_nofollow(dir: &Path) -> io::Result<OwnedFd> {
     Ok(owned)
 }
 
-/// Failure from [`probe_target_cancellable`].
+/// Failure from [`probe_connect_cancellable`] or [`probe_health_cancellable`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ProbeError {
     Cancelled,
+    CapacityExhausted,
     Failed(String),
 }
 
@@ -366,78 +367,31 @@ pub struct Checked {
     pub build: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub daemon_id: Option<String>,
+    /// True when the daemon's `Hello` passed `thurm_proto::hello_compatible` and answered `Ping`.
+    pub compatible: bool,
 }
 
-fn open_stream_cancellable(
-    client: &IrohClient,
-    target: &IrohTarget,
-    deadline: Instant,
-    cancel: Option<&AtomicBool>,
-) -> Result<UnixStream, ProbeError> {
-    let check_rem = || -> Result<Duration, ProbeError> {
-        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-            return Err(ProbeError::Cancelled);
-        }
-        deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or_else(|| ProbeError::Failed("iroh probe timed out".to_owned()))
-    };
-
-    let rem = check_rem()?;
-    if cancel.is_none() {
-        return client
-            .open_stream(target, rem)
-            .map_err(|e| ProbeError::Failed(format!("dial iroh peer {}: {e}", target.endpoint_id())));
-    }
-
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    let dial_client = client.clone();
-    let dial_target = target.clone();
-    std::thread::Builder::new()
-        .name("thurm-iroh-dial".into())
-        .spawn(move || {
-            let res = dial_client.open_stream(&dial_target, rem);
-            let _ = tx.send(res);
-        })
-        .map_err(|e| ProbeError::Failed(format!("spawn iroh dial thread: {e}")))?;
-
-    loop {
-        let slice = check_rem()?.min(Duration::from_millis(50));
-        match rx.recv_timeout(slice) {
-            Ok(Ok(stream)) => {
-                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                    return Err(ProbeError::Cancelled);
-                }
-                return Ok(stream);
-            }
-            Ok(Err(e)) => {
-                client.disconnect_peer(&target.endpoint_id());
-                return Err(ProbeError::Failed(format!(
-                    "dial iroh peer {}: {e}",
-                    target.endpoint_id()
-                )));
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
-                    client.disconnect_peer(&target.endpoint_id());
-                    return Err(ProbeError::Cancelled);
-                }
-            }
-            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                client.disconnect_peer(&target.endpoint_id());
-                return Err(ProbeError::Failed("iroh dial worker terminated".into()));
-            }
-        }
+impl Checked {
+    /// Whether this probed daemon can talk to this build (`hello_compatible` + non-empty build).
+    pub fn is_compatible(&self) -> bool {
+        self.compatible && !self.build.is_empty()
     }
 }
 
-/// Probes an Iroh peer daemon by opening a fresh bidirectional QUIC stream and exchanging
-/// `Request::Hello`, optional `Request::DaemonId`, and mandatory `Request::Ping` (`Response::Ok`),
-/// enforcing the original `timeout` deadline across the entire exchange and honoring `cancel`.
+fn map_open_err(target: &IrohTarget, e: thurm_iroh::IrohError) -> ProbeError {
+    match e {
+        thurm_iroh::IrohError::Cancelled => ProbeError::Cancelled,
+        thurm_iroh::IrohError::StreamCapacity => ProbeError::CapacityExhausted,
+        other => ProbeError::Failed(format!("dial iroh peer {}: {other}", target.endpoint_id())),
+    }
+}
+
+/// Probes an Iroh peer daemon for initial connection using the pooled stream opener (warming the
+/// per-peer QUIC connection), enforcing `timeout` across `Hello` + `DaemonId` + `Ping` and
+/// honoring `cancel` without evicting pooled peers on cancellation.
 ///
 /// The probe stream is always dropped on return and never reused for local client sessions.
-pub(crate) fn probe_target_cancellable(
+pub(crate) fn probe_connect_cancellable(
     client: &IrohClient,
     target: &IrohTarget,
     timeout: Duration,
@@ -446,15 +400,57 @@ pub(crate) fn probe_target_cancellable(
     let deadline = Instant::now()
         .checked_add(timeout)
         .unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(ProbeError::Cancelled);
+    }
+    let rem = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| ProbeError::Failed("iroh probe timed out".to_owned()))?;
+    let mut stream = client
+        .open_stream_cancellable(target, rem, cancel)
+        .map_err(|e| map_open_err(target, e))?;
+    probe_on_stream(&mut stream, target, deadline, cancel)
+}
 
-    let mut stream = open_stream_cancellable(client, target, deadline, cancel)?;
-    let mut io = crate::tunnel::DeadlineStream::new(&mut stream, deadline, cancel);
+/// Probes an already-connected Iroh peer daemon for health checks using
+/// [`IrohClient::open_probe_stream`], which falls back to a short-lived ephemeral QUIC connection
+/// when the pooled connection's bidirectional stream credit is full so healthy data streams are
+/// never torn down.
+pub(crate) fn probe_health_cancellable(
+    client: &IrohClient,
+    target: &IrohTarget,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<Checked, ProbeError> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(ProbeError::Cancelled);
+    }
+    let rem = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| ProbeError::Failed("iroh probe timed out".to_owned()))?;
+    let mut probe_stream = client
+        .open_probe_stream(target, rem, cancel)
+        .map_err(|e| map_open_err(target, e))?;
+    probe_on_stream(&mut probe_stream, target, deadline, cancel)
+}
+
+fn probe_on_stream(
+    stream: &mut UnixStream,
+    target: &IrohTarget,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> Result<Checked, ProbeError> {
+    let mut io = crate::tunnel::DeadlineStream::new(stream, deadline, cancel);
 
     let classify_io = |e: io::Error, what: &str| -> ProbeError {
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             return ProbeError::Cancelled;
         }
-        client.disconnect_peer(&target.endpoint_id());
         ProbeError::Failed(format!("{what}: {e}"))
     };
 
@@ -492,10 +488,10 @@ pub(crate) fn probe_target_cancellable(
                         protocol: version,
                         build: String::new(),
                         daemon_id: None,
+                        compatible: false,
                     });
                 }
                 Ok(other) => {
-                    client.disconnect_peer(&target.endpoint_id());
                     return Err(ProbeError::Failed(format!(
                         "iroh peer {} answered Hello with unexpected {other:?}",
                         target.endpoint_id()
@@ -509,10 +505,10 @@ pub(crate) fn probe_target_cancellable(
                             protocol: v,
                             build: String::new(),
                             daemon_id: None,
+                            compatible: false,
                         });
                     }
                     None => {
-                        client.disconnect_peer(&target.endpoint_id());
                         return Err(ProbeError::Failed(format!(
                             "iroh peer {} rejected Hello: {e}",
                             target.endpoint_id()
@@ -523,7 +519,6 @@ pub(crate) fn probe_target_cancellable(
             Ok(Some(_)) => {
                 skipped += 1;
                 if skipped >= 64 {
-                    client.disconnect_peer(&target.endpoint_id());
                     return Err(ProbeError::Failed(
                         "iroh peer sent too many frames before Hello reply".into(),
                     ));
@@ -533,7 +528,6 @@ pub(crate) fn probe_target_cancellable(
                 if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                     return Err(ProbeError::Cancelled);
                 }
-                client.disconnect_peer(&target.endpoint_id());
                 return Err(ProbeError::Failed(format!(
                     "iroh peer {} closed connection during Hello",
                     target.endpoint_id()
@@ -568,7 +562,6 @@ pub(crate) fn probe_target_cancellable(
                 Ok(Some(_)) => {
                     did_skipped += 1;
                     if did_skipped >= 32 {
-                        client.disconnect_peer(&target.endpoint_id());
                         return Err(ProbeError::Failed(
                             "iroh peer sent too many frames before DaemonId reply".into(),
                         ));
@@ -578,7 +571,6 @@ pub(crate) fn probe_target_cancellable(
                     if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                         return Err(ProbeError::Cancelled);
                     }
-                    client.disconnect_peer(&target.endpoint_id());
                     return Err(ProbeError::Failed(
                         "iroh peer closed connection during DaemonId".into(),
                     ));
@@ -608,7 +600,6 @@ pub(crate) fn probe_target_cancellable(
                 id: 3,
                 result: Ok(other),
             })) => {
-                client.disconnect_peer(&target.endpoint_id());
                 return Err(ProbeError::Failed(format!(
                     "iroh peer answered Ping with unexpected {other:?}"
                 )));
@@ -617,13 +608,11 @@ pub(crate) fn probe_target_cancellable(
                 id: 3,
                 result: Err(e),
             })) => {
-                client.disconnect_peer(&target.endpoint_id());
                 return Err(ProbeError::Failed(format!("iroh peer rejected Ping: {e}")));
             }
             Ok(Some(_)) => {
                 ping_skipped += 1;
                 if ping_skipped >= 32 {
-                    client.disconnect_peer(&target.endpoint_id());
                     return Err(ProbeError::Failed(
                         "iroh peer sent too many frames before Ping reply".into(),
                     ));
@@ -633,7 +622,6 @@ pub(crate) fn probe_target_cancellable(
                 if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
                     return Err(ProbeError::Cancelled);
                 }
-                client.disconnect_peer(&target.endpoint_id());
                 return Err(ProbeError::Failed(
                     "iroh peer closed connection during Ping".into(),
                 ));
@@ -648,6 +636,7 @@ pub(crate) fn probe_target_cancellable(
         protocol: version,
         build,
         daemon_id,
+        compatible: true,
     })
 }
 
@@ -658,9 +647,13 @@ pub fn probe_target(
     target: &IrohTarget,
     timeout: Duration,
 ) -> Result<Checked, String> {
-    probe_target_cancellable(client, target, timeout, None).map_err(|e| match e {
+    probe_connect_cancellable(client, target, timeout, None).map_err(|e| match e {
         ProbeError::Cancelled => "iroh probe cancelled".to_owned(),
-        ProbeError::Failed(m) => m,
+        ProbeError::CapacityExhausted => "iroh peer stream capacity temporarily exhausted".to_owned(),
+        ProbeError::Failed(m) => {
+            client.disconnect_peer(&target.endpoint_id());
+            m
+        }
     })
 }
 
@@ -719,6 +712,7 @@ struct IrohRelayShared {
 pub struct IrohRelay {
     shared: Arc<IrohRelayShared>,
     thread: Option<std::thread::JoinHandle<()>>,
+    socket_identity: Option<(PathBuf, u64, u64)>,
 }
 
 impl IrohRelay {
@@ -729,6 +723,24 @@ impl IrohRelay {
         target: IrohTarget,
         name: &str,
     ) -> io::Result<Self> {
+        Self::start_at(listener, None, client, target, name)
+    }
+
+    /// Starts relaying connections accepted on `listener` bound at `local_path` (recording its
+    /// `(dev, ino)` so health checks can detect if the socket path is unlinked or replaced).
+    pub(crate) fn start_at(
+        listener: UnixListener,
+        local_path: Option<PathBuf>,
+        client: IrohClient,
+        target: IrohTarget,
+        name: &str,
+    ) -> io::Result<Self> {
+        let socket_identity = local_path
+            .map(|p| {
+                let meta = std::fs::symlink_metadata(&p)?;
+                Ok::<_, io::Error>((p, meta.dev(), meta.ino()))
+            })
+            .transpose()?;
         listener.set_nonblocking(true)?;
         let (wake_r, wake_w) = thurm_config::unix_socket_pair()?;
         wake_r.set_nonblocking(true)?;
@@ -811,6 +823,18 @@ impl IrohRelay {
         Ok(Self {
             shared,
             thread: Some(thread),
+            socket_identity,
+        })
+    }
+
+    /// Returns `true` when the relay's bound local Unix socket still exists at its original path
+    /// with the same `(dev, ino)` file identity.
+    pub(crate) fn local_socket_intact(&self) -> bool {
+        let Some((ref path, expected_dev, expected_ino)) = self.socket_identity else {
+            return true;
+        };
+        std::fs::symlink_metadata(path).is_ok_and(|m| {
+            m.file_type().is_socket() && m.dev() == expected_dev && m.ino() == expected_ino
         })
     }
 
@@ -818,10 +842,11 @@ impl IrohRelay {
         self.shared.failure.lock().take()
     }
 
-    /// Probes the remote Iroh daemon directly via [`IrohClient`], without consuming a local
-    /// relay connection slot.
-    pub(crate) fn probe(&self, timeout: Duration) -> Result<Checked, ProbeError> {
-        probe_target_cancellable(&self.shared.client, &self.shared.target, timeout, Some(&self.shared.stop))
+    /// Probes the remote Iroh daemon directly via [`IrohClient::open_probe_stream`], without
+    /// consuming a local relay connection slot or tearing down saturated data connections, and
+    /// honoring `cancel`.
+    pub(crate) fn probe(&self, timeout: Duration, cancel: &AtomicBool) -> Result<Checked, ProbeError> {
+        probe_health_cancellable(&self.shared.client, &self.shared.target, timeout, Some(cancel))
     }
 
     pub fn notify_network_change(&self) {

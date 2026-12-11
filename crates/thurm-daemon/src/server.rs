@@ -436,20 +436,32 @@ fn handle_wg_client_with_timeouts(
         None,
         None,
         false,
+        0,
         handshake_deadline,
         timeouts,
     );
 }
 
+#[cfg(test)]
 pub fn handle_iroh_client(
     daemon: Arc<Daemon>,
     stream: thurm_iroh::IrohStream,
     principal: thurm_proto::Principal,
 ) {
+    handle_iroh_client_with_generation(daemon, stream, principal, 0);
+}
+
+pub fn handle_iroh_client_with_generation(
+    daemon: Arc<Daemon>,
+    stream: thurm_iroh::IrohStream,
+    principal: thurm_proto::Principal,
+    iroh_generation: u64,
+) {
     handle_iroh_client_with_timeouts(
         daemon,
         stream,
         principal,
+        iroh_generation,
         ClientTimeouts {
             handshake: handshake_timeout(),
             write_stall: write_stall_timeout(),
@@ -462,6 +474,7 @@ fn handle_iroh_client_with_timeouts(
     daemon: Arc<Daemon>,
     stream: thurm_iroh::IrohStream,
     principal: thurm_proto::Principal,
+    iroh_generation: u64,
     timeouts: ClientTimeouts,
 ) {
     crate::daemon::interactive_qos();
@@ -496,6 +509,7 @@ fn handle_iroh_client_with_timeouts(
         None,
         None,
         false,
+        iroh_generation,
         handshake_deadline,
         timeouts,
     );
@@ -576,6 +590,7 @@ fn handle_client_with_timeouts_and_trust(
         first_frame,
         share_id,
         tailnet_owner,
+        0,
         handshake_deadline,
         timeouts,
     );
@@ -591,6 +606,7 @@ fn handle_connected_client(
     first_frame: Option<Vec<u8>>,
     expected_share_id: Option<String>,
     tailnet_owner: bool,
+    iroh_generation: u64,
     handshake_deadline: Instant,
     timeouts: ClientTimeouts,
 ) {
@@ -624,6 +640,7 @@ fn handle_connected_client(
         thurm_proto::PrincipalKind::Peer => {}
     }
     *client.peer_pid.lock() = peer_pid;
+    client.iroh_generation.store(iroh_generation, Ordering::Release);
     *client.principal.lock() = Some(principal);
     match &stream {
         DaemonStream::Unix(s) => {

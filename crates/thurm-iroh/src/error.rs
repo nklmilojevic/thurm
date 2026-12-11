@@ -21,6 +21,10 @@ pub enum IrohError {
     Stream(String),
     #[error("iroh operation timed out")]
     Timeout,
+    #[error("iroh operation cancelled")]
+    Cancelled,
+    #[error("iroh peer stream capacity temporarily exhausted")]
+    StreamCapacity,
     #[error("iroh endpoint is closed")]
     Closed,
     #[error("i/o error: {0}")]

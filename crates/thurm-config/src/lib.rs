@@ -39,7 +39,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 pub use agents::{AgentDef, builtin_agents};
 pub use edit::{
     config_read_only, edit_config, replace_file, replace_file_private, value_literal,
-    with_setting, with_theme, write_setting, write_theme,
+    with_setting, with_theme, write_setting, write_settings, write_theme,
 };
 pub use iroh::{
     IROH_MAX_LISTEN_PEERS, IROH_MAX_RELAY_URL_BYTES, IrohListenConfig, IrohListenPeerConfig,
