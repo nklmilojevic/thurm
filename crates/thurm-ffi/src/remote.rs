@@ -128,15 +128,16 @@ struct Manager {
     destinations: HashMap<String, Destination>,
 }
 
-/// Where a `[[remote]]` reaches its daemon: its ssh target, socket, tailnet address, and
-/// WireGuard profile configuration. A host whose destination changes under the same name is another
-/// machine to its forwards.
+/// Where a `[[remote]]` reaches its daemon: its ssh target, socket, tailnet address,
+/// WireGuard profile configuration, and Iroh target. A host whose destination changes under the
+/// same name is another machine to its forwards.
 type Destination = (
     String,
     Option<String>,
     Option<String>,
     Option<String>,
     Option<thurm_config::WireGuardConfig>,
+    Option<thurm_config::IrohRemoteTarget>,
 );
 
 fn destination(r: &thurm_config::RemoteConfig, cfg: &Config) -> Destination {
@@ -148,6 +149,7 @@ fn destination(r: &thurm_config::RemoteConfig, cfg: &Config) -> Destination {
         r.wireguard
             .as_deref()
             .and_then(|name| cfg.wireguard(name).cloned()),
+        r.iroh.clone(),
     )
 }
 
@@ -880,6 +882,15 @@ enum Call {
         #[serde(default)]
         host_keys: Vec<String>,
     },
+    /// Adds a `[[remote]]` reached over Iroh peer-to-peer QUIC (with optional SSH fallback host).
+    AddIroh {
+        name: String,
+        endpoint_id: String,
+        #[serde(default)]
+        relay_url: Option<String>,
+        #[serde(default)]
+        host: Option<String>,
+    },
     /// Whether `name` was just added, so the app opens a first workspace on it; the mark stays
     /// until `take_added`.
     Added {
@@ -1057,6 +1068,38 @@ enum Call {
     AuthorizeDevice {
         name: String,
         key: String,
+    },
+    /// Authorizes an Iroh peer (`device`, `endpoint_id`) on remote `name`'s daemon via
+    /// `Request::IrohAuthorizePeer` over an administrative (local-peer / SSH) route, verifying
+    /// `expected_daemon_endpoint_id` (and any configured `iroh.endpoint_id`) before mutating.
+    AuthorizeIrohPeer {
+        name: String,
+        device: String,
+        endpoint_id: String,
+        #[serde(default)]
+        expected_daemon_endpoint_id: Option<String>,
+    },
+    /// Queries `Request::IrohStatus` (and `Request::DaemonId`) on remote `name`'s daemon over an
+    /// administrative (local-peer / SSH) route without starting a stopped daemon, verifying
+    /// `expected_daemon_id` and/or `expected_daemon_endpoint_id` when provided.
+    RemoteIrohStatus {
+        name: String,
+        #[serde(default)]
+        expected_daemon_id: Option<String>,
+        #[serde(default)]
+        expected_daemon_endpoint_id: Option<String>,
+    },
+    /// Revokes `device` (`Request::RevokePhone`) on remote `name`'s daemon over a verified
+    /// local-peer SSH administrative tunnel (never through an Iroh or Tailnet tunnel).
+    RevokeRemotePhone {
+        name: String,
+        device: String,
+        #[serde(default)]
+        expected_daemon_id: Option<String>,
+        #[serde(default)]
+        expected_daemon_endpoint_id: Option<String>,
+        #[serde(default)]
+        expected_journal_host_key: Option<String>,
     },
     RevokeDevice {
         name: String,
@@ -1446,6 +1489,59 @@ fn call(c: Call) -> Result<Value, String> {
             save_added(&entry)?;
             json!({ "name": name, "mode": "direct" })
         }
+        Call::AddIroh {
+            name,
+            endpoint_id,
+            relay_url,
+            host,
+        } => {
+            thurm_config::validate_remote_name(&name)?;
+            let cfg = Config::load().map_err(|e| e.to_string())?;
+            if cfg.remote(&name).is_some() {
+                return Err(format!("a remote named {name:?} exists already"));
+            }
+            let canonical_id = thurm_config::validate_iroh_endpoint_id(&endpoint_id)?;
+            let canonical_relay = relay_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(thurm_config::validate_iroh_relay_url)
+                .transpose()?;
+            let host_trimmed = host
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            if !host_trimmed.is_empty() {
+                thurm_remote::ssh::validate_target(&host_trimmed)?;
+            }
+            let iroh_target = thurm_config::IrohRemoteTarget {
+                endpoint_id: canonical_id.clone(),
+                relay_url: canonical_relay.clone(),
+            };
+            thurm_config::validate_iroh_remote(&iroh_target)?;
+            let entry = thurm_config::RemoteConfig {
+                name: name.clone(),
+                host: host_trimmed,
+                iroh: Some(iroh_target),
+                ..Default::default()
+            };
+            let candidate = add::Candidate {
+                ssh_target: entry.ssh_target().map(str::to_owned),
+                tailnet: None,
+                iroh_endpoint_id: Some(canonical_id.clone()),
+                daemon_id: None,
+            };
+            add::check_new(&name, &candidate, &cfg.remote).map_err(|e| e.to_string())?;
+            save_added(&entry)?;
+            json!({
+                "name": name,
+                "iroh": {
+                    "endpoint_id": canonical_id,
+                    "relay_url": canonical_relay,
+                }
+            })
+        }
         Call::Added { name } => json!(thurm_config::remote_added(&name)),
         Call::TakeAdded { name } => json!(thurm_config::take_remote_added(&name)),
         Call::Remove { name } => {
@@ -1707,15 +1803,41 @@ fn call(c: Call) -> Result<Value, String> {
                 .iter()
                 .filter(|r| r.enabled && r.mode != thurm_config::RemoteMode::Direct)
                 .map(|r| {
-                    let entry = match thurm_remote::ssh_for(r) {
-                        Ok(ssh) => pairing::host_entry(r, &ssh),
-                        // The phone reaches it over the tailnet, as this Mac does.
+                    let can_manage_iroh = r.ssh_target().is_some();
+                    let mut management_key: Option<String> = None;
+                    let mut entry = match thurm_remote::ssh_for(r) {
+                        Ok(ssh) => {
+                            management_key = match r.wireguard.as_deref() {
+                                Some(wg_name) => cfg
+                                    .wireguard(wg_name)
+                                    .and_then(|wg| {
+                                        thurm_remote::wireguard::resolve_wg_config(wg_name, wg).ok()
+                                    })
+                                    .and_then(|resolved| {
+                                        let pub_b64 = resolved.peer.public_key.to_base64();
+                                        pairing::journal_host_key_for_wireguard(
+                                            &r.name, &ssh, wg_name, &pub_b64,
+                                        )
+                                        .ok()
+                                    }),
+                                None => pairing::journal_host_key(&r.name, &ssh).ok(),
+                            };
+                            pairing::host_entry(r, &ssh)
+                        }
+                        // The phone reaches it over Iroh or the tailnet, as this Mac does.
                         Err(_) if r.ssh_target().is_none() => pairing::HostEntry {
                             name: r.name.clone(),
-                            error: Some(format!(
-                                "{} is reached over the tailnet only: the iPhone connects to it there",
-                                r.name
-                            )),
+                            error: Some(if r.iroh.is_some() {
+                                format!(
+                                    "{} has no SSH management route: add an SSH target in Settings \u{203a} Remotes or run `thurm iroh authorize` on {}",
+                                    r.name, r.name
+                                )
+                            } else {
+                                format!(
+                                    "{} is reached over the tailnet only: the iPhone connects to it there",
+                                    r.name
+                                )
+                            }),
                             ..Default::default()
                         },
                         Err(e) => pairing::HostEntry {
@@ -1724,7 +1846,20 @@ fn call(c: Call) -> Result<Value, String> {
                             ..Default::default()
                         },
                     };
+                    // Return configured Iroh descriptors immediately without blocking PairingHosts
+                    // on serial per-host RPCs; live status is fetched asynchronously per host.
+                    entry.iroh = r.iroh.as_ref().and_then(|cfg_iroh| {
+                        pairing::PairingIroh::new(
+                            &cfg_iroh.endpoint_id,
+                            cfg_iroh.relay_url.as_deref(),
+                        )
+                        .ok()
+                    });
                     let mut val = serde_json::to_value(&entry).map_err(|e| e.to_string())?;
+                    val["can_manage_iroh"] = json!(can_manage_iroh);
+                    if let Some(ref mkey) = management_key {
+                        val["management_key"] = json!(mkey);
+                    }
                     let daemon_id = r.daemon_id.clone().or_else(|| {
                         local_book.as_ref().and_then(|b| {
                             b.records
@@ -1914,6 +2049,207 @@ fn call(c: Call) -> Result<Value, String> {
                 Err(e) => return Err(e.to_string()),
             }
         }
+        Call::AuthorizeIrohPeer {
+            name,
+            device,
+            endpoint_id,
+            expected_daemon_endpoint_id,
+        } => {
+            let trimmed_device = device.trim();
+            pairing::validate_device_name(trimmed_device)?;
+            let canonical_id = thurm_config::validate_iroh_endpoint_id(&endpoint_id)?;
+            let cfg = Config::load().map_err(|e| e.to_string())?;
+            let remote = cfg
+                .remote(&name)
+                .ok_or_else(|| format!("no remote named {name:?}"))?;
+            if remote.mode == thurm_config::RemoteMode::Direct {
+                return Err(format!("{name:?} is a direct host without a thurm daemon"));
+            }
+            let expected_daemon_id = resolve_expected_iroh_endpoint(
+                remote,
+                expected_daemon_endpoint_id.as_deref(),
+            )?;
+            if remote.ssh_target().is_none() {
+                return Err(format!(
+                    "{name:?} has no SSH management route; authorize manually on {name} with \
+                     `thurm iroh authorize --name {trimmed_device} {canonical_id}` or add an \
+                     optional SSH target"
+                ));
+            }
+            // Only use a live supervisor socket if its transport is a local-peer SSH tunnel;
+            // Iroh and Tailnet sockets authenticate as remote principals and cannot run local-only
+            // `IrohAuthorizePeer`.
+            let live_sock = live_local_peer_socket(&name);
+            let status = if let Some(sock) = live_sock {
+                match pairing::authorize_iroh_peer_on_socket(
+                    &sock,
+                    trimmed_device,
+                    &canonical_id,
+                    expected_daemon_id.as_deref(),
+                ) {
+                    Ok(s) => s,
+                    Err(sock_err) if sock_err.contains("daemon identity mismatch") => {
+                        return Err(sock_err);
+                    }
+                    Err(sock_err) => {
+                        let ep = ssh_for(&name)?;
+                        pairing::authorize_iroh_peer_on_remote(
+                            &ep.ssh,
+                            &name,
+                            ep.remote.socket.as_deref(),
+                            trimmed_device,
+                            &canonical_id,
+                            expected_daemon_id.as_deref(),
+                        )
+                        .map_err(|ssh_err| format!("{sock_err}; ssh fallback failed: {ssh_err}"))?
+                    }
+                }
+            } else {
+                let ep = ssh_for(&name)?;
+                pairing::authorize_iroh_peer_on_remote(
+                    &ep.ssh,
+                    &name,
+                    ep.remote.socket.as_deref(),
+                    trimmed_device,
+                    &canonical_id,
+                    expected_daemon_id.as_deref(),
+                )?
+            };
+            json!({
+                "device": trimmed_device,
+                "endpoint_id": canonical_id,
+                "status": status,
+            })
+        }
+        Call::RemoteIrohStatus {
+            name,
+            expected_daemon_id,
+            expected_daemon_endpoint_id,
+        } => {
+            let cfg = Config::load().map_err(|e| e.to_string())?;
+            let remote = cfg
+                .remote(&name)
+                .ok_or_else(|| format!("no remote named {name:?}"))?;
+            if remote.mode == thurm_config::RemoteMode::Direct {
+                return Err(format!("{name:?} is a direct host without a thurm daemon"));
+            }
+            let expected_did =
+                resolve_expected_daemon_id(remote, expected_daemon_id.as_deref())?;
+            let expected_ep = resolve_expected_iroh_endpoint(
+                remote,
+                expected_daemon_endpoint_id.as_deref(),
+            )?;
+            if remote.ssh_target().is_none() {
+                return Err(format!(
+                    "{name:?} has no SSH management route; run `thurm iroh status` on {name} or \
+                     add an optional SSH target"
+                ));
+            }
+            let result = if let Some(sock) = live_local_peer_socket(&name) {
+                match pairing::iroh_status_on_socket(
+                    &sock,
+                    expected_did.as_deref(),
+                    expected_ep.as_deref(),
+                ) {
+                    Ok(s) => s,
+                    Err(sock_err) if sock_err.contains("daemon identity mismatch") => {
+                        return Err(sock_err);
+                    }
+                    Err(_) => {
+                        let ep = ssh_for(&name)?;
+                        pairing::iroh_status_on_remote(
+                            &ep.ssh,
+                            &name,
+                            ep.remote.socket.as_deref(),
+                            expected_did.as_deref(),
+                            expected_ep.as_deref(),
+                        )?
+                    }
+                }
+            } else {
+                let ep = ssh_for(&name)?;
+                pairing::iroh_status_on_remote(
+                    &ep.ssh,
+                    &name,
+                    ep.remote.socket.as_deref(),
+                    expected_did.as_deref(),
+                    expected_ep.as_deref(),
+                )?
+            };
+            let mut out = json!({ "status": result.status });
+            if let Some(did) = result.daemon_id {
+                out["daemon_id"] = json!(did);
+            }
+            out
+        }
+        Call::RevokeRemotePhone {
+            name,
+            device,
+            expected_daemon_id,
+            expected_daemon_endpoint_id,
+            expected_journal_host_key,
+        } => {
+            let trimmed_device = device.trim();
+            pairing::validate_device_name(trimmed_device)?;
+            let provided_did = expected_daemon_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "daemon identity mismatch: expected_daemon_id is required to revoke on \
+                         {name:?}"
+                    )
+                })?;
+            let ep = ssh_for(&name)?;
+            let expected_did = resolve_expected_daemon_id(&ep.remote, Some(provided_did))?
+                .ok_or_else(|| {
+                    format!(
+                        "daemon identity mismatch: expected_daemon_id is required to revoke on \
+                         {name:?}"
+                    )
+                })?;
+            let expected_ep = resolve_expected_iroh_endpoint(
+                &ep.remote,
+                expected_daemon_endpoint_id.as_deref(),
+            )?;
+            let journal_key = match (
+                ep.remote.wireguard.as_deref(),
+                ep.wg_server_public_key.as_deref(),
+            ) {
+                (Some(wg_name), Some(pub_b64)) => pairing::journal_host_key_for_wireguard(
+                    &name,
+                    &ep.unbridged_ssh,
+                    wg_name,
+                    pub_b64,
+                )?,
+                _ => pairing::journal_host_key(&name, &ep.unbridged_ssh)?,
+            };
+            if let Some(expected_key) = expected_journal_host_key
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && expected_key != journal_key
+            {
+                return Err(format!(
+                    "remote {name:?} now points to a different SSH destination than when \
+                     revocation was queued"
+                ));
+            }
+            pairing::revoke_phone_on_remote(
+                &ep.ssh,
+                &name,
+                ep.remote.socket.as_deref(),
+                trimmed_device,
+                Some(&expected_did),
+                expected_ep.as_deref(),
+            )?;
+            json!({
+                "ok": true,
+                "daemon_id": expected_did,
+                "journal_host_key": journal_key,
+            })
+        }
         Call::RevokeDevice { name, device } => {
             let ep = ssh_for(&name)?;
             pairing::revoke(&ep.ssh, &device).map_err(|e| e.to_string())?;
@@ -2009,6 +2345,31 @@ fn remote_setting_literal(key: &str, value: &serde_json::Value) -> Result<String
             }
             Ok(json!(trimmed).to_string())
         }
+        ("iroh", serde_json::Value::String(s)) if s.trim().is_empty() => Ok("\"\"".to_owned()),
+        ("iroh", serde_json::Value::Null) => Ok("\"\"".to_owned()),
+        ("iroh", serde_json::Value::Object(map)) => {
+            let endpoint_id = map
+                .get("endpoint_id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "iroh.endpoint_id must be a string".to_owned())?;
+            let canonical_id = thurm_config::validate_iroh_endpoint_id(endpoint_id)?;
+            let relay_url = match map.get("relay_url") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(s)) if s.trim().is_empty() => None,
+                Some(serde_json::Value::String(s)) => {
+                    Some(thurm_config::validate_iroh_relay_url(s)?)
+                }
+                Some(_) => return Err("iroh.relay_url must be a string".into()),
+            };
+            match relay_url {
+                Some(relay) => Ok(format!(
+                    "{{ endpoint_id = {}, relay_url = {} }}",
+                    json!(canonical_id),
+                    json!(relay),
+                )),
+                None => Ok(format!("{{ endpoint_id = {} }}", json!(canonical_id))),
+            }
+        }
         ("mode", serde_json::Value::String(s)) if matches!(s.as_str(), "thurmd" | "direct") => {
             Ok(value.to_string())
         }
@@ -2063,9 +2424,89 @@ fn remote_setting_literal(key: &str, value: &serde_json::Value) -> Result<String
     }
 }
 
+/// Returns a connected supervisor socket for `name` only when its active transport is a
+/// local-peer SSH tunnel (`ssh` or `wireguard`), never an Iroh or Tailnet socket.
+fn live_local_peer_socket(name: &str) -> Option<PathBuf> {
+    let g = MANAGER.lock();
+    g.as_ref().and_then(|m| {
+        m.supervisors.get(name).and_then(|s| {
+            let st = s.supervisor.status();
+            (st.phase == thurm_remote::tunnel::Phase::Connected
+                && !st.socket.is_empty()
+                && matches!(
+                    st.transport,
+                    thurm_remote::tunnel::Transport::Ssh
+                        | thurm_remote::tunnel::Transport::WireGuard
+                ))
+            .then(|| PathBuf::from(st.socket))
+        })
+    })
+}
+
+/// Resolves the expected daemon ID from the caller argument and/or saved remote config.
+/// Fails closed if both are present and disagree.
+fn resolve_expected_daemon_id(
+    remote: &thurm_config::RemoteConfig,
+    provided: Option<&str>,
+) -> Result<Option<String>, String> {
+    let provided = provided
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let configured = remote
+        .daemon_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    match (provided, configured) {
+        (Some(p), Some(c)) if p != c => Err(format!(
+            "daemon identity mismatch: requested daemon_id {p} differs from configured {c}"
+        )),
+        (Some(p), _) => Ok(Some(p)),
+        (None, Some(c)) => Ok(Some(c)),
+        (None, None) => Ok(None),
+    }
+}
+
+/// Resolves the expected daemon Iroh `endpoint_id` from the caller argument and/or saved remote
+/// config. Fails closed if either is invalid or if both are present and disagree.
+fn resolve_expected_iroh_endpoint(
+    remote: &thurm_config::RemoteConfig,
+    provided: Option<&str>,
+) -> Result<Option<String>, String> {
+    let provided = provided
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(thurm_config::validate_iroh_endpoint_id)
+        .transpose()?;
+    let configured = remote
+        .iroh
+        .as_ref()
+        .map(|i| thurm_config::validate_iroh_endpoint_id(&i.endpoint_id))
+        .transpose()?;
+    match (provided, configured) {
+        (Some(p), Some(c)) if p != c => Err(format!(
+            "daemon identity mismatch: requested Iroh endpoint {p} differs from configured {c}"
+        )),
+        (Some(p), _) => Ok(Some(p)),
+        (None, Some(c)) => Ok(Some(c)),
+        (None, None) => Ok(None),
+    }
+}
+
 /// The destination that setting `key` to `value` gives a `[[remote]]`, to check that no other
-/// saved host has it: an ssh target or a tailnet address.
+/// saved host has it: an ssh target, a tailnet address, or an Iroh endpoint ID.
 fn destination_candidate(key: &str, value: &serde_json::Value) -> Option<add::Candidate> {
+    if key == "iroh" {
+        let map = value.as_object()?;
+        let endpoint_id = map.get("endpoint_id")?.as_str()?;
+        let canonical = thurm_config::validate_iroh_endpoint_id(endpoint_id).ok()?;
+        return Some(add::Candidate {
+            iroh_endpoint_id: Some(canonical),
+            ..Default::default()
+        });
+    }
     let s = value.as_str().map(str::trim).filter(|s| !s.is_empty())?;
     match key {
         "host" => Some(add::Candidate {
@@ -4876,6 +5317,347 @@ host = "me@lab.example"
             Some("wss://studio.tail1234.ts.net/v1/connect")
         );
         assert_eq!(studio.daemon_id.as_deref(), Some("daemon-studio"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iroh_add_set_pairing_hosts_and_admin_authorization_guards() {
+        use std::os::unix::net::UnixListener;
+
+        let _lock = REMOTE_CB_TEST_LOCK.lock();
+        struct EnvGuard {
+            cfg: Option<std::ffi::OsString>,
+            state: Option<std::ffi::OsString>,
+            socket: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.cfg {
+                        Some(v) => std::env::set_var("THURM_CONFIG_DIR", v),
+                        None => std::env::remove_var("THURM_CONFIG_DIR"),
+                    }
+                    match &self.state {
+                        Some(v) => std::env::set_var("THURM_STATE_DIR", v),
+                        None => std::env::remove_var("THURM_STATE_DIR"),
+                    }
+                    match &self.socket {
+                        Some(v) => std::env::set_var("THURM_SOCKET", v),
+                        None => std::env::remove_var("THURM_SOCKET"),
+                    }
+                }
+            }
+        }
+        let _env = EnvGuard {
+            cfg: std::env::var_os("THURM_CONFIG_DIR"),
+            state: std::env::var_os("THURM_STATE_DIR"),
+            socket: std::env::var_os("THURM_SOCKET"),
+        };
+
+        let dir = std::env::temp_dir().join(format!("thurm-iroh-ffi-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg_dir = dir.join("config");
+        let state_dir = dir.join("state");
+        let remotes_dir = state_dir.join("remotes");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&remotes_dir).unwrap();
+        unsafe {
+            std::env::set_var("THURM_CONFIG_DIR", &cfg_dir);
+            std::env::set_var("THURM_STATE_DIR", &state_dir);
+            std::env::set_var("THURM_SOCKET", state_dir.join("nonexistent.sock"));
+        }
+        std::fs::write(cfg_dir.join("config.toml"), "").unwrap();
+
+        let id_a = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+        let id_b = "1b4b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef";
+        let phone_id = "2222222222222222222222222222222222222222222222222222222222222222";
+
+        // 1. Add first Iroh host.
+        call(Call::AddIroh {
+            name: "studio".into(),
+            endpoint_id: id_a.into(),
+            relay_url: Some("https://relay-a.example.com".into()),
+            host: None,
+        })
+        .unwrap();
+        let _ = thurm_config::take_remote_added("studio");
+
+        // 2. Reject adding the same Iroh endpoint under a different name (even with a different relay).
+        let err = call(Call::AddIroh {
+            name: "studio-dup".into(),
+            endpoint_id: id_a.into(),
+            relay_url: Some("https://relay-b.example.com".into()),
+            host: None,
+        })
+        .unwrap_err();
+        assert!(err.contains("studio"), "{err}");
+
+        // 3. Add a second distinct Iroh host (with an SSH target).
+        call(Call::AddIroh {
+            name: "devbox".into(),
+            endpoint_id: id_b.into(),
+            relay_url: None,
+            host: Some("me@devbox.example".into()),
+        })
+        .unwrap();
+        let _ = thurm_config::take_remote_added("devbox");
+
+        // 4. Call::Set rejects pointing devbox at studio's Iroh endpoint.
+        let err = call(Call::Set {
+            name: "devbox".into(),
+            key: "iroh".into(),
+            value: json!({ "endpoint_id": id_a }),
+        })
+        .unwrap_err();
+        assert!(err.contains("studio"), "{err}");
+
+        // 5. Call::Set allows updating relay_url for the SAME host's endpoint_id.
+        call(Call::Set {
+            name: "devbox".into(),
+            key: "iroh".into(),
+            value: json!({
+                "endpoint_id": id_b,
+                "relay_url": "https://relay-devbox.example.com"
+            }),
+        })
+        .unwrap();
+        let cfg = Config::load().unwrap();
+        assert_eq!(
+            cfg.remote("devbox")
+                .unwrap()
+                .iroh
+                .as_ref()
+                .and_then(|i| i.relay_url.as_deref()),
+            Some("https://relay-devbox.example.com")
+        );
+
+        // 6. Call::Set rejects adding Iroh to a tailnet remote and leaves its config intact.
+        let ts_toml = thurm_config::with_remote_added(
+            &std::fs::read_to_string(cfg_dir.join("config.toml")).unwrap(),
+            &thurm_config::RemoteConfig {
+                name: "tsbox".into(),
+                tailnet: Some("tsbox.tail1234.ts.net".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        std::fs::write(cfg_dir.join("config.toml"), &ts_toml).unwrap();
+        let err = call(Call::Set {
+            name: "tsbox".into(),
+            key: "iroh".into(),
+            value: json!({ "endpoint_id": phone_id }),
+        })
+        .unwrap_err();
+        assert!(err.contains("cannot combine tailnet and iroh"), "{err}");
+        let cfg_after = Config::load().unwrap();
+        assert!(cfg_after.remote("tsbox").unwrap().iroh.is_none());
+
+        // 7. PairingHosts does NOT block on a stalled remote socket and reports can_manage_iroh.
+        let stalled_sock = remotes_dir.join("studio.sock");
+        let _stalled_listener = UnixListener::bind(&stalled_sock).unwrap();
+        let started = std::time::Instant::now();
+        let hosts = call(Call::PairingHosts).unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "PairingHosts blocked on stalled socket: {elapsed:?}"
+        );
+        let arr = hosts.as_array().unwrap();
+        let studio_entry = arr.iter().find(|v| v["name"] == "studio").unwrap();
+        assert_eq!(studio_entry["can_manage_iroh"], false);
+        assert_eq!(studio_entry["iroh"]["endpoint_id"], id_a);
+        let devbox_entry = arr.iter().find(|v| v["name"] == "devbox").unwrap();
+        assert_eq!(devbox_entry["can_manage_iroh"], true);
+        assert_eq!(devbox_entry["iroh"]["endpoint_id"], id_b);
+
+        // 8. AuthorizeIrohPeer fails closed with manual instructions on Iroh-only remote without SSH.
+        let err = call(Call::AuthorizeIrohPeer {
+            name: "studio".into(),
+            device: "iPhone".into(),
+            endpoint_id: phone_id.into(),
+            expected_daemon_endpoint_id: Some(id_a.into()),
+        })
+        .unwrap_err();
+        assert!(err.contains("thurm iroh authorize"), "{err}");
+
+        // 9. AuthorizeIrohPeer fails closed when expected_daemon_endpoint_id mismatches configured iroh.
+        let err = call(Call::AuthorizeIrohPeer {
+            name: "devbox".into(),
+            device: "iPhone".into(),
+            endpoint_id: phone_id.into(),
+            expected_daemon_endpoint_id: Some(id_a.into()),
+        })
+        .unwrap_err();
+        assert!(err.contains("mismatch"), "{err}");
+
+        // 10. RemoteIrohStatus fails closed on Iroh-only remote without SSH management route.
+        let err = call(Call::RemoteIrohStatus {
+            name: "studio".into(),
+            expected_daemon_id: None,
+            expected_daemon_endpoint_id: Some(id_a.into()),
+        })
+        .unwrap_err();
+        assert!(err.contains("no SSH management route"), "{err}");
+
+        // 11. RevokeRemotePhone fails closed when expected_daemon_id is missing/blank.
+        let err = call(Call::RevokeRemotePhone {
+            name: "devbox".into(),
+            device: "iPhone".into(),
+            expected_daemon_id: None,
+            expected_daemon_endpoint_id: Some(id_b.into()),
+            expected_journal_host_key: None,
+        })
+        .unwrap_err();
+        assert!(err.contains("expected_daemon_id is required"), "{err}");
+
+        let err = call(Call::RevokeRemotePhone {
+            name: "devbox".into(),
+            device: "iPhone".into(),
+            expected_daemon_id: Some("   ".into()),
+            expected_daemon_endpoint_id: Some(id_b.into()),
+            expected_journal_host_key: None,
+        })
+        .unwrap_err();
+        assert!(err.contains("expected_daemon_id is required"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pairing_hosts_wireguard_management_key_uses_resolved_profile_for_inline_whitespace_and_config_file()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let _lock = REMOTE_CB_TEST_LOCK.lock();
+        struct EnvGuard {
+            cfg: Option<std::ffi::OsString>,
+            state: Option<std::ffi::OsString>,
+            socket: Option<std::ffi::OsString>,
+        }
+        impl Drop for EnvGuard {
+            fn drop(&mut self) {
+                unsafe {
+                    match &self.cfg {
+                        Some(v) => std::env::set_var("THURM_CONFIG_DIR", v),
+                        None => std::env::remove_var("THURM_CONFIG_DIR"),
+                    }
+                    match &self.state {
+                        Some(v) => std::env::set_var("THURM_STATE_DIR", v),
+                        None => std::env::remove_var("THURM_STATE_DIR"),
+                    }
+                    match &self.socket {
+                        Some(v) => std::env::set_var("THURM_SOCKET", v),
+                        None => std::env::remove_var("THURM_SOCKET"),
+                    }
+                }
+            }
+        }
+        let _env = EnvGuard {
+            cfg: std::env::var_os("THURM_CONFIG_DIR"),
+            state: std::env::var_os("THURM_STATE_DIR"),
+            socket: std::env::var_os("THURM_SOCKET"),
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-wg-mkey-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cfg_dir = dir.join("config");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&cfg_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+        unsafe {
+            std::env::set_var("THURM_CONFIG_DIR", &cfg_dir);
+            std::env::set_var("THURM_STATE_DIR", &state_dir);
+            std::env::set_var("THURM_SOCKET", state_dir.join("nonexistent.sock"));
+        }
+
+        let client_sk = thurm_wg::PublicKey::from_bytes([7u8; 32])
+            .unwrap()
+            .to_base64();
+        let server_pk_inline = thurm_wg::SecretKey::from_bytes([9u8; 32])
+            .unwrap()
+            .public_key()
+            .to_base64();
+        let server_pk_file = thurm_wg::SecretKey::from_bytes([11u8; 32])
+            .unwrap()
+            .public_key()
+            .to_base64();
+
+        let wg_conf_path = dir.join("home.conf");
+        std::fs::write(
+            &wg_conf_path,
+            format!(
+                "[Interface]\n\
+                 PrivateKey = {client_sk}\n\
+                 Address = 10.66.66.2/32\n\n\
+                 [Peer]\n\
+                 PublicKey =   {server_pk_file}  \n\
+                 Endpoint = 203.0.113.10:51820\n\
+                 AllowedIPs = 10.66.66.0/24\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&wg_conf_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        let toml = format!(
+            "[wireguard.inline-ws]\n\
+             private_key = \"{client_sk}\"\n\
+             server_public_key = \"  {server_pk_inline}  \"\n\
+             endpoint = \"203.0.113.9:51820\"\n\
+             address = \"10.66.66.2/32\"\n\n\
+             [wireguard.file-backed]\n\
+             config_file = \"{}\"\n\n\
+             [[remote]]\n\
+             name = \"wg-inline\"\n\
+             host = \"me@10.66.66.1\"\n\
+             wireguard = \"inline-ws\"\n\n\
+             [[remote]]\n\
+             name = \"wg-file\"\n\
+             host = \"me@10.66.66.3\"\n\
+             wireguard = \"file-backed\"\n",
+            wg_conf_path.display()
+        );
+        std::fs::write(cfg_dir.join("config.toml"), toml).unwrap();
+
+        let cfg = Config::load().unwrap();
+        let hosts = call(Call::PairingHosts).unwrap();
+        let arr = hosts.as_array().unwrap();
+
+        // 1. Inline profile with surrounding whitespace normalizes to resolved canonical base64.
+        let inline_entry = arr.iter().find(|v| v["name"] == "wg-inline").unwrap();
+        let inline_ssh = thurm_remote::ssh_for(cfg.remote("wg-inline").unwrap()).unwrap();
+        let expected_inline_key = pairing::journal_host_key_for_wireguard(
+            "wg-inline",
+            &inline_ssh,
+            "inline-ws",
+            &server_pk_inline,
+        )
+        .unwrap();
+        assert_eq!(
+            inline_entry["management_key"].as_str(),
+            Some(expected_inline_key.as_str())
+        );
+
+        // 2. config_file-backed profile (no inline server_public_key) resolves PublicKey from file.
+        let file_entry = arr.iter().find(|v| v["name"] == "wg-file").unwrap();
+        let file_ssh = thurm_remote::ssh_for(cfg.remote("wg-file").unwrap()).unwrap();
+        let expected_file_key = pairing::journal_host_key_for_wireguard(
+            "wg-file",
+            &file_ssh,
+            "file-backed",
+            &server_pk_file,
+        )
+        .unwrap();
+        assert_eq!(
+            file_entry["management_key"].as_str(),
+            Some(expected_file_key.as_str())
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

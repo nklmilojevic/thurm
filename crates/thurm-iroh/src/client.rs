@@ -310,11 +310,25 @@ impl IrohClient {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<UnixStream, IrohError> {
-        if self.inner.closed.load(Ordering::Acquire) {
-            return Err(IrohError::Closed);
-        }
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err(IrohError::Cancelled);
+        }
+        self.open_stream_with_cancel(target, timeout, wait_cancel(cancel))
+    }
+
+    /// Like [`Self::open_stream`], aborting promptly with [`IrohError::Cancelled`] if `cancel`
+    /// resolves before the stream is opened.
+    pub fn open_stream_with_cancel<F>(
+        &self,
+        target: &IrohTarget,
+        timeout: Duration,
+        cancel: F,
+    ) -> Result<UnixStream, IrohError>
+    where
+        F: std::future::Future<Output = ()> + Send,
+    {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(IrohError::Closed);
         }
 
         let peer_id = target.endpoint_id();
@@ -329,7 +343,7 @@ impl IrohClient {
                 tokio::select! {
                     biased;
                     _ = shutdown_rx.wait_for(|&closed| closed) => Err(IrohError::Closed),
-                    () = wait_cancel(cancel) => Err(IrohError::Cancelled),
+                    () = cancel => Err(IrohError::Cancelled),
                     dial = async {
                         loop {
                             let mut guard = slot.lock().await;

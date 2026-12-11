@@ -304,6 +304,7 @@ enum SettingGroups {
         "remote": "Remote Hosts",
         "push": "Push Relay",
         "wireguard": "WireGuard",
+        "iroh": "Iroh",
         "colors": "Colors",
         "cursor": "Cursor",
         "ssh_agent": "SSH Agent",
@@ -313,7 +314,7 @@ enum SettingGroups {
     private static let headingOrder = [
         "Theme", "Colors", "Cursor",
         "Permission Policy",
-        "Remote Hosts", "Push Relay", "WireGuard", "SSH Agent", "Tailscale",
+        "Remote Hosts", "Push Relay", "WireGuard", "Iroh", "SSH Agent", "Tailscale",
     ]
 
     static func heading(for item: SettingItem) -> String? {
@@ -919,6 +920,10 @@ struct RemoteHostEntry: Equatable, Hashable, Identifiable, Sendable {
     let icon: String?
     /// Named `[wireguard.<name>]` tunnel profile, when connections route over WireGuard.
     let wireguard: String?
+    /// Iroh peer-to-peer QUIC EndpointId (64-char lowercase hex), when configured on `[[remote]]`.
+    let irohEndpointId: String?
+    /// Optional custom `https://` Iroh relay URL for this `[[remote]]`.
+    let irohRelayUrl: String?
     /// `thurmd` (remote daemon) vs `direct` (pure-Rust SSH/Mosh).
     let mode: RemoteHostMode
     /// Direct transport (`mosh`, `mosh_only`, `ssh`); `nil` defaults to `.mosh` in direct mode.
@@ -937,6 +942,7 @@ struct RemoteHostEntry: Equatable, Hashable, Identifiable, Sendable {
     var id: String { name }
 
     var isDirect: Bool { mode == .direct }
+    var hasIroh: Bool { irohEndpointId != nil }
     var effectiveTransport: DirectHostTransport { transport ?? .mosh }
     var effectiveForwardLinks: Bool { mode == .thurmd && forwardLinks }
     var directBadgeLabel: String { effectiveTransport.badgeLabel }
@@ -952,6 +958,8 @@ struct RemoteHostEntry: Equatable, Hashable, Identifiable, Sendable {
         forwardLinks: Bool = true,
         icon: String? = nil,
         wireguard: String? = nil,
+        irohEndpointId: String? = nil,
+        irohRelayUrl: String? = nil,
         mode: RemoteHostMode = .thurmd,
         transport: DirectHostTransport? = nil,
         user: String? = nil,
@@ -968,6 +976,8 @@ struct RemoteHostEntry: Equatable, Hashable, Identifiable, Sendable {
         self.forwardLinks = forwardLinks
         self.icon = icon
         self.wireguard = wireguard
+        self.irohEndpointId = irohEndpointId
+        self.irohRelayUrl = irohRelayUrl
         self.mode = mode
         self.transport = transport
         self.user = user
@@ -981,6 +991,9 @@ struct RemoteHostEntry: Equatable, Hashable, Identifiable, Sendable {
         guard let name = jsonString(json["name"]) else { return nil }
         let icon = Self.nonEmptyTrimmed(json["icon"])
         let wg = Self.nonEmptyTrimmed(json["wireguard"])
+        let irohDict = json["iroh"] as? [String: Any]
+        let irohId = Self.nonEmptyTrimmed(irohDict?["endpoint_id"])
+        let irohRelay = Self.nonEmptyTrimmed(irohDict?["relay_url"])
         let mode = jsonString(json["mode"]).flatMap(RemoteHostMode.init(rawValue:)) ?? .thurmd
         let transport = jsonString(json["transport"]).flatMap(DirectHostTransport.init(rawValue:))
         let user = Self.nonEmptyTrimmed(json["user"])
@@ -998,6 +1011,8 @@ struct RemoteHostEntry: Equatable, Hashable, Identifiable, Sendable {
             forwardLinks: forwardLinks,
             icon: icon,
             wireguard: wg,
+            irohEndpointId: irohId,
+            irohRelayUrl: irohRelay,
             mode: mode,
             transport: transport,
             user: user,

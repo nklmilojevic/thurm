@@ -117,14 +117,26 @@ enum TransportKind: String, CaseIterable, Sendable {
     case unix
     case ssh
     case tailnet
+    case iroh
     case direct
     case unknown
+
+    init(remoteTransport: String?) {
+        switch remoteTransport {
+        case "tailnet": self = .tailnet
+        case "ssh", "wireguard": self = .ssh
+        case "iroh": self = .iroh
+        case "direct": self = .direct
+        default: self = .unknown
+        }
+    }
 
     var label: String {
         switch self {
         case .unix: return "Unix Socket"
         case .ssh: return "SSH Tunnel"
         case .tailnet: return "Tailscale"
+        case .iroh: return "Iroh"
         case .direct: return "Direct"
         case .unknown: return "Unknown"
         }
@@ -632,13 +644,7 @@ enum DiagnosticsSampler {
             } else {
                 connState = .disconnected
             }
-            let transport: TransportKind
-            switch status?.transport {
-            case "tailnet": transport = .tailnet
-            case "ssh": transport = .ssh
-            case "direct": transport = .direct
-            default: transport = .unknown
-            }
+            let transport = TransportKind(remoteTransport: status?.transport)
             let hello = isConn ? core.helloResponse(for: host) as? [String: Any] : nil
             let payload = (hello?["Hello"] as? [String: Any]) ?? hello
             let caps = (payload?["capabilities"] as? [Any])?.count ?? 0

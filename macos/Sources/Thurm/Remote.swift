@@ -25,7 +25,7 @@ struct RemoteStatus: Sendable {
     var os: String?
     var arch: String?
     var linger: String?
-    /// "ssh", "tailnet", or "wireguard".
+    /// "ssh", "tailnet", "wireguard", "iroh", or "direct".
     var transport: String
     /// For a tailnet host once connected: "node" (Thurm's own Tailscale) or "system".
     var via: String?
@@ -86,6 +86,7 @@ struct RemoteStatus: Sendable {
     var transportLabel: String {
         if transport == "direct" { return "Direct SSH / Mosh" }
         if transport == "wireguard" { return "WireGuard" }
+        if transport == "iroh" { return "Iroh" }
         guard transport == "tailnet" else { return "SSH" }
         switch via {
         case "node": return "Tailscale, through Thurm's own node"
@@ -478,6 +479,7 @@ final class Remotes {
                     .contains(s.phase)
         }
         guard !disconnected.isEmpty else { return }
+        thurm_iroh_network_change()
         for s in disconnected {
             connectRetries.removeValue(forKey: s.name)
             connectFailures.removeValue(forKey: s.name)
@@ -493,6 +495,7 @@ final class Remotes {
             tlog("sleep gap detected (\(reason)): \(gap)")
         }
         clearTransientRetryBackoff()
+        thurm_iroh_network_change()
         thurm_remote_reset(nil)
         Core.shared.wakeDirectHosts()
         probeConnectedRemotes(reason: reason)
@@ -612,13 +615,7 @@ final class Remotes {
         statuses[s.name] = s
         let host = s.name
         Core.shared.setDirectHost(host, isDirect: s.transport == "direct")
-        let transport: TransportKind
-        switch s.transport {
-        case "tailnet": transport = .tailnet
-        case "ssh": transport = .ssh
-        case "direct": transport = .direct
-        default: transport = .unknown
-        }
+        let transport = TransportKind(remoteTransport: s.transport)
         let healthState: ConnectionHealthState = s.phase == "connected"
             ? .connected
             : ((s.phase == "connecting" || s.phase == "reconnecting") ? .reconnecting : .disconnected)
@@ -2814,6 +2811,28 @@ final class RemoteHosts: ObservableObject {
         }
     }
 
+    /// Adds a `[[remote]]` host reached over Iroh peer-to-peer QUIC (with optional SSH fallback).
+    func addIroh(
+        name: String,
+        endpointId: String,
+        relayUrl: String?,
+        host: String?,
+        done: @escaping @MainActor @Sendable (String?) -> Void
+    ) {
+        var call: [String: Any] = [
+            "op": "add_iroh",
+            "name": name,
+            "endpoint_id": endpointId,
+        ]
+        if let relayUrl, !relayUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            call["relay_url"] = relayUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if let host, !host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            call["host"] = host.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        edit(call, done: done)
+    }
+
     func remove(_ host: HostId, done: @escaping @MainActor @Sendable (String?) -> Void) {
         edit(["op": "remove", "name": host]) { error in
             if error == nil {
@@ -2833,7 +2852,7 @@ final class RemoteHosts: ObservableObject {
              done: @escaping @MainActor @Sendable (String?) -> Void = { _ in }) {
         edit(["op": "set", "name": host, "key": key, "value": value]) { error in
             if error == nil {
-                if ["host", "wireguard", "transport", "user", "identity_file", "mosh_server", "mosh_ports", "host_keys"].contains(key) {
+                if ["host", "wireguard", "iroh", "transport", "user", "identity_file", "mosh_server", "mosh_ports", "host_keys"].contains(key) {
                     Remotes.shared.clearRetryState(host)
                 }
                 if key == "host" || key == "wireguard" {

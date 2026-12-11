@@ -42,6 +42,9 @@ pub struct HostEntry {
     /// can't, so its address must be one the phone reaches directly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
+    /// Iroh peer-to-peer QUIC endpoint advertised by this host's daemon when running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh: Option<PairingIroh>,
     /// Why the host can't be in the code (no known host key, `ssh -G` failed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -55,6 +58,57 @@ fn default_ssh_port() -> u16 {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PairingTailnet {
     pub url: String,
+}
+
+/// Iroh peer-to-peer QUIC endpoint descriptor inside [`HostEntry`], [`PairingRemote`], and
+/// [`PairingPayload`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PairingIroh {
+    pub endpoint_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+}
+
+impl PairingIroh {
+    /// Validates and constructs a [`PairingIroh`] descriptor using `thurm-config`'s canonical
+    /// `endpoint_id` and `relay_url` validators.
+    pub fn new(endpoint_id: &str, relay_url: Option<&str>) -> Result<Self, String> {
+        let canonical_id = thurm_config::validate_iroh_endpoint_id(endpoint_id)?;
+        let canonical_relay = relay_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(thurm_config::validate_iroh_relay_url)
+            .transpose()?;
+        Ok(Self {
+            endpoint_id: canonical_id,
+            relay_url: canonical_relay,
+        })
+    }
+
+    /// Validates this descriptor and returns its normalized form.
+    pub fn validate(&self) -> Result<Self, String> {
+        Self::new(&self.endpoint_id, self.relay_url.as_deref())
+    }
+
+    /// Extracts a validated [`PairingIroh`] from a daemon's [`thurm_proto::IrohStatus`] when the
+    /// listener is running and exposes a valid `endpoint_id`.
+    pub fn from_status(status: &thurm_proto::IrohStatus) -> Option<Self> {
+        if !status.running {
+            return None;
+        }
+        let endpoint_id = status.endpoint_id.as_deref()?;
+        let canonical_id = thurm_config::validate_iroh_endpoint_id(endpoint_id).ok()?;
+        let relay_url = status
+            .relay_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|r| thurm_config::validate_iroh_relay_url(r).ok());
+        Some(Self {
+            endpoint_id: canonical_id,
+            relay_url,
+        })
+    }
 }
 
 /// A remote host entry embedded inside [`PairingPayload`].
@@ -76,13 +130,15 @@ pub struct PairingRemote {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tailnet_plain: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh: Option<PairingIroh>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_id: Option<String>,
 }
 
 /// Full QR / `thurm://pair?d=` pairing payload shared between macOS, CLI, and iOS.
 ///
-/// Includes backward-compatible optional `sync_key` (65-byte SEC1 P-256 base64) and `daemon_id`
-/// for signed host-book verification.
+/// Includes backward-compatible optional `iroh` (`endpoint_id`, optional `relay_url`), `sync_key`
+/// (65-byte SEC1 P-256 base64), and `daemon_id` for signed host-book verification.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PairingPayload {
     pub v: u32,
@@ -100,6 +156,8 @@ pub struct PairingPayload {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tailnet_plain: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh: Option<PairingIroh>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
@@ -114,7 +172,22 @@ pub struct PairingPayload {
 impl PairingPayload {
     pub const URL_PREFIX: &'static str = "thurm://pair?d=";
 
+    /// Validates any `iroh` descriptors on the payload and its remotes.
+    pub fn validate_iroh(&self) -> Result<(), String> {
+        if let Some(iroh) = &self.iroh {
+            iroh.validate()?;
+        }
+        for remote in &self.remotes {
+            if let Some(iroh) = &remote.iroh {
+                iroh.validate()
+                    .map_err(|e| format!("remote {:?}: {e}", remote.name))?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn to_link(&self) -> Result<String, String> {
+        self.validate_iroh()?;
         let json = serde_json::to_vec(self).map_err(|e| e.to_string())?;
         Ok(format!(
             "{}{}",
@@ -132,7 +205,10 @@ impl PairingPayload {
             .decode(b64)
             .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(b64))
             .map_err(|e| format!("invalid pairing link base64: {e}"))?;
-        serde_json::from_slice(&json).map_err(|e| format!("invalid pairing payload: {e}"))
+        let payload: Self =
+            serde_json::from_slice(&json).map_err(|e| format!("invalid pairing payload: {e}"))?;
+        payload.validate_iroh()?;
+        Ok(payload)
     }
 }
 
@@ -539,6 +615,25 @@ impl Drop for RemoteDaemonSession {
     }
 }
 
+/// Result of querying a remote daemon's Iroh status over an administrative session, pairing
+/// `IrohStatus` with the daemon's listener-independent stable `DaemonId` from the same session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteIrohStatusResult {
+    pub status: thurm_proto::IrohStatus,
+    pub daemon_id: Option<String>,
+}
+
+/// Whether [`connect_remote_daemon_with_mode`] starts a stopped remote daemon before tunneling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RemoteDaemonStartMode {
+    /// Start `thurmd` via [`crate::start_daemon`] if it is not already running (for explicit
+    /// mutations such as peer authorization and revocation).
+    StartIfStopped,
+    /// Connect only if `thurmd` is already listening on its socket, returning an unavailable
+    /// error without invoking [`crate::start_daemon`] (for passive status discovery).
+    RunningOnly,
+}
+
 impl RemoteDaemonSession {
     /// Wraps a connected daemon client (for tests and callers that opened one themselves).
     pub fn from_client(client: Arc<Client>) -> Self {
@@ -546,6 +641,227 @@ impl RemoteDaemonSession {
             client,
             tunnel: None,
         }
+    }
+
+    /// Queries `Request::DaemonId` on this session, returning the non-empty trimmed daemon ID.
+    pub fn daemon_id(&self) -> Result<String, String> {
+        match self
+            .client
+            .request_timeout(Request::DaemonId, Some(CLEANUP_TIMEOUT))
+        {
+            Ok(Response::Text(id)) => {
+                let trimmed = id.trim();
+                if trimmed.is_empty() {
+                    Err("daemon returned an empty daemon_id".into())
+                } else {
+                    Ok(trimmed.to_owned())
+                }
+            }
+            Ok(other) => Err(format!("unexpected daemon response: {other:?}")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Queries `Request::DaemonId` on this session and verifies it equals `expected_daemon_id`.
+    /// Fails closed if `expected_daemon_id` is blank, the daemon does not report a `daemon_id`,
+    /// or the reported `daemon_id` differs.
+    pub fn verify_daemon_id(&self, expected_daemon_id: &str) -> Result<String, String> {
+        let expected = expected_daemon_id.trim();
+        if expected.is_empty() {
+            return Err("daemon identity mismatch: expected daemon_id is missing".into());
+        }
+        let actual = self.daemon_id().map_err(|e| {
+            format!(
+                "daemon identity mismatch: administrative connection did not report daemon_id ({e})"
+            )
+        })?;
+        if actual != expected {
+            return Err(format!(
+                "daemon identity mismatch: administrative connection reached daemon {actual}, \
+                 expected {expected}"
+            ));
+        }
+        Ok(actual)
+    }
+
+    /// Queries `Request::IrohStatus` on this session, returning the full status or an error.
+    pub fn iroh_status(&self) -> Result<thurm_proto::IrohStatus, String> {
+        match self
+            .client
+            .request_timeout(Request::IrohStatus, Some(CLEANUP_TIMEOUT))
+        {
+            Ok(Response::IrohStatus(status)) => Ok(status),
+            Ok(other) => Err(format!("unexpected daemon response: {other:?}")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Queries `Request::IrohStatus` on this session and verifies that the daemon's reported
+    /// `endpoint_id` matches `expected_endpoint_id`. Fails closed if missing or mismatched.
+    pub fn verify_iroh_endpoint(
+        &self,
+        expected_endpoint_id: &str,
+    ) -> Result<thurm_proto::IrohStatus, String> {
+        let expected = thurm_config::validate_iroh_endpoint_id(expected_endpoint_id)?;
+        let status = self.iroh_status()?;
+        let actual = status
+            .endpoint_id
+            .as_deref()
+            .and_then(|id| thurm_config::validate_iroh_endpoint_id(id).ok());
+        match actual {
+            Some(ref id) if id == &expected => Ok(status),
+            Some(id) => Err(format!(
+                "daemon identity mismatch: administrative connection reached Iroh endpoint {id}, \
+                 expected {expected}"
+            )),
+            None => Err(format!(
+                "daemon identity mismatch: administrative connection did not report an Iroh \
+                 endpoint_id (expected {expected})"
+            )),
+        }
+    }
+
+    /// Queries `Request::DaemonId` and `Request::IrohStatus` on this session, verifying
+    /// `expected_daemon_id` and/or `expected_endpoint_id` when supplied.
+    ///
+    /// When `expected_daemon_id` is supplied and verified on this session, an `IrohStatus` with
+    /// `endpoint_id: None` (listener disabled) is accepted rather than rejected so callers can
+    /// inspect and manage saved peers while the listener is stopped.
+    pub fn iroh_status_checked(
+        &self,
+        expected_daemon_id: Option<&str>,
+        expected_endpoint_id: Option<&str>,
+    ) -> Result<RemoteIrohStatusResult, String> {
+        let expected_ep = expected_endpoint_id
+            .map(thurm_config::validate_iroh_endpoint_id)
+            .transpose()?;
+        let expected_did = expected_daemon_id.map(str::trim).filter(|s| !s.is_empty());
+        let daemon_id = match expected_did {
+            Some(exp_did) => Some(self.verify_daemon_id(exp_did)?),
+            None => self.daemon_id().ok(),
+        };
+        let status = self.iroh_status()?;
+        if let Some(ref exp_ep) = expected_ep {
+            match status.endpoint_id.as_deref() {
+                Some(raw_actual) => match thurm_config::validate_iroh_endpoint_id(raw_actual) {
+                    Ok(ref id) if id == exp_ep => {}
+                    Ok(id) => {
+                        return Err(format!(
+                            "daemon identity mismatch: administrative connection reached Iroh \
+                             endpoint {id}, expected {exp_ep}"
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(format!(
+                            "daemon identity mismatch: administrative connection reported an \
+                             invalid Iroh endpoint_id (expected {exp_ep})"
+                        ));
+                    }
+                },
+                None if expected_did.is_some() => {
+                    // Verified `daemon_id` on this same session proves daemon identity even when
+                    // the remote Iroh listener is disabled.
+                }
+                None => {
+                    return Err(format!(
+                        "daemon identity mismatch: administrative connection did not report an \
+                         Iroh endpoint_id (expected {exp_ep})"
+                    ));
+                }
+            }
+        }
+        Ok(RemoteIrohStatusResult { status, daemon_id })
+    }
+
+    /// Queries `Request::IrohStatus` on this session, tolerating older daemons that do not
+    /// implement it (returning `None`).
+    pub fn query_iroh(&self) -> Option<PairingIroh> {
+        match self
+            .client
+            .request_timeout(Request::IrohStatus, Some(IROH_QUERY_TIMEOUT))
+        {
+            Ok(Response::IrohStatus(status)) => PairingIroh::from_status(&status),
+            _ => None,
+        }
+    }
+
+    /// Authorizes an Iroh peer (`name`, `endpoint_id`) on this session's daemon via
+    /// `Request::IrohAuthorizePeer`, validating inputs before sending. When
+    /// `expected_daemon_endpoint_id` is given, verifies `Request::IrohStatus` on the same session
+    /// matches it before mutating the allowlist.
+    pub fn authorize_iroh_peer(
+        &self,
+        name: &str,
+        endpoint_id: &str,
+        expected_daemon_endpoint_id: Option<&str>,
+    ) -> Result<thurm_proto::IrohStatus, String> {
+        let trimmed_name = name.trim();
+        validate_device_name(trimmed_name)?;
+        let canonical_id = thurm_config::validate_iroh_endpoint_id(endpoint_id)?;
+        if let Some(expected) = expected_daemon_endpoint_id {
+            self.verify_iroh_endpoint(expected)?;
+        }
+        match self.client.request_timeout(
+            Request::IrohAuthorizePeer {
+                name: trimmed_name.to_owned(),
+                endpoint_id: canonical_id,
+            },
+            Some(CLEANUP_TIMEOUT),
+        ) {
+            Ok(Response::IrohStatus(status)) => Ok(status),
+            Ok(other) => Err(format!("unexpected daemon response: {other:?}")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    /// Revokes `device` via `Request::RevokePhone` on this session, failing closed unless
+    /// `expected_daemon_id` is supplied and matches `Request::DaemonId` on this same session.
+    ///
+    /// When `expected_daemon_endpoint_id` is also supplied, checks `Request::IrohStatus` on this
+    /// session: if `IrohStatus.endpoint_id` is `Some(...)`, it must match
+    /// `expected_daemon_endpoint_id`; if `IrohStatus.endpoint_id` is `None` (listener stopped or
+    /// disabled), the already-verified `expected_daemon_id` proves identity and revocation
+    /// proceeds.
+    pub fn revoke_phone_checked(
+        &self,
+        device: &str,
+        expected_daemon_id: Option<&str>,
+        expected_daemon_endpoint_id: Option<&str>,
+    ) -> Result<(), String> {
+        let trimmed_device = device.trim();
+        validate_device_name(trimmed_device)?;
+        let expected_did = expected_daemon_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "daemon identity mismatch: expected daemon_id is required for remote revocation"
+                    .to_owned()
+            })?;
+        let expected_ep = expected_daemon_endpoint_id
+            .map(thurm_config::validate_iroh_endpoint_id)
+            .transpose()?;
+        self.verify_daemon_id(expected_did)?;
+        if let Some(ref exp_ep) = expected_ep {
+            let status = self.iroh_status()?;
+            if let Some(raw_actual) = status.endpoint_id.as_deref() {
+                match thurm_config::validate_iroh_endpoint_id(raw_actual) {
+                    Ok(ref id) if id == exp_ep => {}
+                    Ok(id) => {
+                        return Err(format!(
+                            "daemon identity mismatch: administrative connection reached Iroh \
+                             endpoint {id}, expected {exp_ep}"
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(format!(
+                            "daemon identity mismatch: administrative connection reported an \
+                             invalid Iroh endpoint_id (expected {exp_ep})"
+                        ));
+                    }
+                }
+            }
+        }
+        self.revoke_phone(trimmed_device)
     }
 }
 
@@ -566,30 +882,198 @@ impl PushCleanupClient for RemoteDaemonSession {
 
 /// The most a cleanup step (the tunnel coming up, the daemon's Hello, a request) may take.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded timeout for querying `Request::IrohStatus` during pairing host discovery.
+const IROH_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Opens a daemon client on `socket` with a bounded Hello: a socket that accepts but never
-/// answers must not hang pairing.
-fn cleanup_client(socket: &Path) -> Result<Arc<Client>, String> {
-    let stream = thurm_client::connect_daemon(socket).map_err(|e| e.to_string())?;
-    Client::from_stream_timeout(
+enum TunnelDialAttempt {
+    Connected(Arc<Client>),
+    SocketNotReady(String),
+    HandshakeFailed(String),
+}
+
+/// Opens a daemon client on `socket` with a bounded Hello, distinguishing a local tunnel socket
+/// not yet accepting connections from a connected tunnel whose remote daemon failed Hello.
+fn try_cleanup_client_timeout(socket: &Path, timeout: Duration) -> TunnelDialAttempt {
+    let stream = match thurm_client::connect_daemon(socket) {
+        Ok(s) => s,
+        Err(e) => return TunnelDialAttempt::SocketNotReady(e.to_string()),
+    };
+    match Client::from_stream_timeout(
         stream,
         "thurm-pair-cleanup",
         false,
         &[],
-        Some(CLEANUP_TIMEOUT),
+        Some(timeout),
         |_| {},
         || {},
-    )
-    .map_err(|e| e.to_string())
+    ) {
+        Ok(client) => TunnelDialAttempt::Connected(client),
+        Err(e) => TunnelDialAttempt::HandshakeFailed(e.to_string()),
+    }
 }
 
-/// Connects to the `thurmd` that `ssh` reaches, for push cleanup: through `ssh` itself (never a
-/// tunnel or tailnet route the remote may also have, which can lead to another daemon), starting
-/// the daemon first if it is stopped so its saved registrations are loaded.
+/// Opens a daemon client on `socket` with a bounded Hello: a socket that accepts but never
+/// answers must not hang pairing.
+fn cleanup_client_timeout(socket: &Path, timeout: Duration) -> Result<Arc<Client>, String> {
+    match try_cleanup_client_timeout(socket, timeout) {
+        TunnelDialAttempt::Connected(client) => Ok(client),
+        TunnelDialAttempt::SocketNotReady(e) | TunnelDialAttempt::HandshakeFailed(e) => Err(e),
+    }
+}
+
+fn cleanup_client(socket: &Path) -> Result<Arc<Client>, String> {
+    cleanup_client_timeout(socket, CLEANUP_TIMEOUT)
+}
+
+/// Queries `Request::IrohStatus` on a daemon socket (e.g., an active remote tunnel socket) with a
+/// short timeout, tolerating older daemons that reject unknown requests. Returns `Some` only when
+/// `status.running == true` and `status.endpoint_id` is valid.
+pub fn query_iroh_on_socket(socket: &Path) -> Option<PairingIroh> {
+    let client = cleanup_client_timeout(socket, IROH_QUERY_TIMEOUT).ok()?;
+    let session = RemoteDaemonSession::from_client(client);
+    session.query_iroh()
+}
+
+/// Queries `Request::IrohStatus` and `Request::DaemonId` on a local-peer daemon socket,
+/// optionally verifying `expected_daemon_id` and/or `expected_daemon_endpoint_id`.
+pub fn iroh_status_on_socket(
+    socket: &Path,
+    expected_daemon_id: Option<&str>,
+    expected_daemon_endpoint_id: Option<&str>,
+) -> Result<RemoteIrohStatusResult, String> {
+    let expected_ep = expected_daemon_endpoint_id
+        .map(thurm_config::validate_iroh_endpoint_id)
+        .transpose()?;
+    let client = cleanup_client(socket)?;
+    let session = RemoteDaemonSession::from_client(client);
+    session.iroh_status_checked(expected_daemon_id, expected_ep.as_deref())
+}
+
+/// Opens a short-lived SSH tunnel to an **already-running** remote daemon socket (via
+/// [`connect_remote_daemon_if_running`], never invoking [`crate::start_daemon`]) and queries
+/// `Request::IrohStatus` + `Request::DaemonId`, optionally verifying `expected_daemon_id` and/or
+/// `expected_daemon_endpoint_id`.
+pub fn iroh_status_on_remote(
+    ssh: &Ssh,
+    host_label: &str,
+    configured_socket: Option<&str>,
+    expected_daemon_id: Option<&str>,
+    expected_daemon_endpoint_id: Option<&str>,
+) -> Result<RemoteIrohStatusResult, String> {
+    let expected_ep = expected_daemon_endpoint_id
+        .map(thurm_config::validate_iroh_endpoint_id)
+        .transpose()?;
+    let session = connect_remote_daemon_if_running(ssh, host_label, configured_socket)?;
+    session.iroh_status_checked(expected_daemon_id, expected_ep.as_deref())
+}
+
+/// Validates `name` and `endpoint_id`, connects to `socket`, optionally verifies
+/// `expected_daemon_endpoint_id` via `Request::IrohStatus`, and sends
+/// `Request::IrohAuthorizePeer { name, endpoint_id }`.
+pub fn authorize_iroh_peer_on_socket(
+    socket: &Path,
+    name: &str,
+    endpoint_id: &str,
+    expected_daemon_endpoint_id: Option<&str>,
+) -> Result<thurm_proto::IrohStatus, String> {
+    let trimmed_name = name.trim();
+    validate_device_name(trimmed_name)?;
+    let canonical_id = thurm_config::validate_iroh_endpoint_id(endpoint_id)?;
+    let expected = expected_daemon_endpoint_id
+        .map(thurm_config::validate_iroh_endpoint_id)
+        .transpose()?;
+    let client = cleanup_client(socket)?;
+    let session = RemoteDaemonSession::from_client(client);
+    session.authorize_iroh_peer(trimmed_name, &canonical_id, expected.as_deref())
+}
+
+/// Validates `name` and `endpoint_id`, opens a short-lived SSH tunnel to the remote host's daemon
+/// socket via [`connect_remote_daemon`], verifies `expected_daemon_endpoint_id` via
+/// `Request::IrohStatus` when provided, and sends `Request::IrohAuthorizePeer`.
+pub fn authorize_iroh_peer_on_remote(
+    ssh: &Ssh,
+    host_label: &str,
+    configured_socket: Option<&str>,
+    name: &str,
+    endpoint_id: &str,
+    expected_daemon_endpoint_id: Option<&str>,
+) -> Result<thurm_proto::IrohStatus, String> {
+    let trimmed_name = name.trim();
+    validate_device_name(trimmed_name)?;
+    let canonical_id = thurm_config::validate_iroh_endpoint_id(endpoint_id)?;
+    let expected = expected_daemon_endpoint_id
+        .map(thurm_config::validate_iroh_endpoint_id)
+        .transpose()?;
+    let session = connect_remote_daemon(ssh, host_label, configured_socket)?;
+    session.authorize_iroh_peer(trimmed_name, &canonical_id, expected.as_deref())
+}
+
+/// Opens a short-lived SSH tunnel to the remote host's daemon socket via [`connect_remote_daemon`]
+/// (starting the daemon on demand so saved registrations are loaded), verifies
+/// `expected_daemon_id` via `Request::DaemonId` (and `expected_daemon_endpoint_id` when the
+/// listener reports one), and sends `Request::RevokePhone { name: device }`.
+pub fn revoke_phone_on_remote(
+    ssh: &Ssh,
+    host_label: &str,
+    configured_socket: Option<&str>,
+    device: &str,
+    expected_daemon_id: Option<&str>,
+    expected_daemon_endpoint_id: Option<&str>,
+) -> Result<(), String> {
+    let trimmed_device = device.trim();
+    validate_device_name(trimmed_device)?;
+    let expected_did = expected_daemon_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "daemon identity mismatch: expected daemon_id is required for remote revocation"
+                .to_owned()
+        })?;
+    let expected_ep = expected_daemon_endpoint_id
+        .map(thurm_config::validate_iroh_endpoint_id)
+        .transpose()?;
+    let session = connect_remote_daemon(ssh, host_label, configured_socket)?;
+    session.revoke_phone_checked(trimmed_device, Some(expected_did), expected_ep.as_deref())
+}
+
+/// Connects to the `thurmd` that `ssh` reaches, for push cleanup and explicit mutations: through
+/// `ssh` itself (never a tunnel or tailnet route the remote may also have, which can lead to
+/// another daemon), starting the daemon first if it is stopped so its saved registrations are
+/// loaded.
 pub fn connect_remote_daemon(
     ssh: &Ssh,
     host_label: &str,
     configured_socket: Option<&str>,
+) -> Result<RemoteDaemonSession, String> {
+    connect_remote_daemon_with_mode(
+        ssh,
+        host_label,
+        configured_socket,
+        RemoteDaemonStartMode::StartIfStopped,
+    )
+}
+
+/// Connects to an already-running `thurmd` behind `ssh` without invoking [`crate::start_daemon`],
+/// returning an unavailable error if no daemon is listening on the remote socket.
+pub fn connect_remote_daemon_if_running(
+    ssh: &Ssh,
+    host_label: &str,
+    configured_socket: Option<&str>,
+) -> Result<RemoteDaemonSession, String> {
+    connect_remote_daemon_with_mode(
+        ssh,
+        host_label,
+        configured_socket,
+        RemoteDaemonStartMode::RunningOnly,
+    )
+}
+
+/// Connects to the `thurmd` that `ssh` reaches using the specified [`RemoteDaemonStartMode`].
+pub fn connect_remote_daemon_with_mode(
+    ssh: &Ssh,
+    host_label: &str,
+    configured_socket: Option<&str>,
+    start_mode: RemoteDaemonStartMode,
 ) -> Result<RemoteDaemonSession, String> {
     crate::ssh::prepare_dir().map_err(|e| e.to_string())?;
     let effective = ssh.effective_config().map_err(|e| e.to_string())?;
@@ -606,7 +1090,9 @@ pub fn connect_remote_daemon(
                 .ok_or_else(|| format!("Thurm on {host_label} is too old; upgrade it first"))?
         }
     };
-    crate::start_daemon(ssh, &remote_socket).map_err(|e| e.to_string())?;
+    if start_mode == RemoteDaemonStartMode::StartIfStopped {
+        crate::start_daemon(ssh, &remote_socket).map_err(|e| e.to_string())?;
+    }
 
     static NEXT_TUNNEL: AtomicU64 = AtomicU64::new(1);
     let seq = NEXT_TUNNEL.fetch_add(1, Ordering::Relaxed);
@@ -652,17 +1138,46 @@ pub fn connect_remote_daemon(
     };
 
     let deadline = Instant::now() + CLEANUP_TIMEOUT;
+    let dial_timeout = match start_mode {
+        RemoteDaemonStartMode::StartIfStopped => CLEANUP_TIMEOUT,
+        RemoteDaemonStartMode::RunningOnly => IROH_QUERY_TIMEOUT,
+    };
     let mut last_err = String::from("timed out waiting for the remote daemon tunnel");
+    let mut socket_not_ready_attempts: u32 = 0;
+    let mut handshake_failures: u32 = 0;
     loop {
         if local_sock.exists() {
-            match cleanup_client(&local_sock) {
-                Ok(client) => {
+            match try_cleanup_client_timeout(&local_sock, dial_timeout) {
+                TunnelDialAttempt::Connected(client) => {
                     return Ok(RemoteDaemonSession {
                         client,
                         tunnel: Some((child, local_sock)),
                     });
                 }
-                Err(e) => last_err = e,
+                TunnelDialAttempt::SocketNotReady(e) => {
+                    last_err = e;
+                    if start_mode == RemoteDaemonStartMode::RunningOnly {
+                        socket_not_ready_attempts += 1;
+                        if socket_not_ready_attempts >= 6 {
+                            return Err(give_up(
+                                &mut child,
+                                format!("Thurm daemon on {host_label} is unavailable: {last_err}"),
+                            ));
+                        }
+                    }
+                }
+                TunnelDialAttempt::HandshakeFailed(e) => {
+                    last_err = e;
+                    if start_mode == RemoteDaemonStartMode::RunningOnly {
+                        handshake_failures += 1;
+                        if handshake_failures >= 2 {
+                            return Err(give_up(
+                                &mut child,
+                                format!("Thurm daemon on {host_label} is unavailable: {last_err}"),
+                            ));
+                        }
+                    }
+                }
             }
         }
         if let Ok(Some(status)) = child.try_wait() {
@@ -1885,13 +2400,18 @@ mod tests {
 
     #[test]
     fn pairing_payload_roundtrips_with_and_without_sync_fields() {
-        let legacy_json = r#"{"v":1,"name":"studio","host":"studio.ts.net","user":"me","host_keys":[]}"#;
+        let legacy_json =
+            r#"{"v":1,"name":"studio","host":"studio.ts.net","user":"me","host_keys":[]}"#;
         let legacy: PairingPayload = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(legacy.port, 22);
+        assert_eq!(legacy.iroh, None);
         assert_eq!(legacy.sync_key, None);
         assert_eq!(legacy.daemon_id, None);
         let legacy_link = legacy.to_link().unwrap();
         assert_eq!(PairingPayload::from_link(&legacy_link).unwrap(), legacy);
+
+        let valid_id_a = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+        let valid_id_b = "1b4b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef";
 
         let modern = PairingPayload {
             v: 1,
@@ -1904,6 +2424,7 @@ mod tests {
                 url: "wss://studio.ts.net/v1/connect".into(),
             }),
             tailnet_plain: vec!["ws://100.64.0.1:7297/v1/connect".into()],
+            iroh: Some(PairingIroh::new(valid_id_a, Some("https://relay.example.com")).unwrap()),
             relay: Some("https://relay.example.com".into()),
             code: Some("pair-1".into()),
             remotes: vec![PairingRemote {
@@ -1917,6 +2438,7 @@ mod tests {
                     url: "wss://devbox.ts.net/v1/connect".into(),
                 }),
                 tailnet_plain: vec![],
+                iroh: Some(PairingIroh::new(valid_id_b, None).unwrap()),
                 daemon_id: Some("did-devbox".into()),
             }],
             sync_key: Some("BTestSec1PubKey==".into()),
@@ -1924,5 +2446,800 @@ mod tests {
         };
         let link = modern.to_link().unwrap();
         assert_eq!(PairingPayload::from_link(&link).unwrap(), modern);
+    }
+
+    #[test]
+    fn pairing_iroh_validation_and_host_entry_serialization() {
+        let valid_id = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+
+        // Rejects invalid endpoint_ids and relay URLs.
+        assert!(PairingIroh::new("not-hex", None).is_err());
+        assert!(PairingIroh::new(&valid_id.to_ascii_uppercase(), None).is_err());
+        assert!(PairingIroh::new(&"0".repeat(64), None).is_err());
+        assert!(PairingIroh::new(&format!("{valid_id}\u{202e}"), None).is_err());
+        assert!(PairingIroh::new(valid_id, Some("http://insecure.example.com")).is_err());
+        assert!(PairingIroh::new(valid_id, Some("https://user@relay.example.com")).is_err());
+        assert!(PairingIroh::new(valid_id, Some("https://relay.example.com?q=1")).is_err());
+
+        // Blank relay URL normalizes to None.
+        let normalized = PairingIroh::new(&format!("  {valid_id}  "), Some("   ")).unwrap();
+        assert_eq!(normalized.endpoint_id, valid_id);
+        assert_eq!(normalized.relay_url, None);
+
+        // Rejects malformed iroh payloads in from_link / to_link.
+        let bad_payload = PairingPayload {
+            v: 1,
+            name: "studio".into(),
+            host: String::new(),
+            port: 22,
+            user: "me".into(),
+            host_keys: vec![],
+            tailnet: None,
+            tailnet_plain: vec![],
+            iroh: Some(PairingIroh {
+                endpoint_id: "BAD".into(),
+                relay_url: None,
+            }),
+            relay: None,
+            code: None,
+            remotes: vec![],
+            sync_key: None,
+            daemon_id: None,
+        };
+        assert!(bad_payload.to_link().is_err());
+        let raw_bad = serde_json::to_vec(&bad_payload).unwrap();
+        let bad_link = format!(
+            "{}{}",
+            PairingPayload::URL_PREFIX,
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw_bad)
+        );
+        assert!(PairingPayload::from_link(&bad_link).is_err());
+
+        // PairingIroh::from_status requires running == true and valid endpoint_id.
+        let stopped = thurm_proto::IrohStatus {
+            enabled: true,
+            running: false,
+            endpoint_id: Some(valid_id.into()),
+            ..Default::default()
+        };
+        assert_eq!(PairingIroh::from_status(&stopped), None);
+        let running = thurm_proto::IrohStatus {
+            enabled: true,
+            running: true,
+            endpoint_id: Some(valid_id.into()),
+            relay_url: Some("https://relay.example.com".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            PairingIroh::from_status(&running),
+            Some(PairingIroh {
+                endpoint_id: valid_id.into(),
+                relay_url: Some("https://relay.example.com".into()),
+            })
+        );
+
+        // HostEntry omits `iroh` when None and serializes it when Some.
+        let without = HostEntry {
+            name: "box".into(),
+            ..Default::default()
+        };
+        let without_json = serde_json::to_value(&without).unwrap();
+        assert!(without_json.get("iroh").is_none());
+
+        let with = HostEntry {
+            name: "box".into(),
+            iroh: Some(PairingIroh::new(valid_id, Some("https://relay.example.com")).unwrap()),
+            ..Default::default()
+        };
+        let with_json = serde_json::to_value(&with).unwrap();
+        assert_eq!(with_json["iroh"]["endpoint_id"], valid_id);
+        assert_eq!(with_json["iroh"]["relay_url"], "https://relay.example.com");
+    }
+
+    #[test]
+    fn query_and_authorize_iroh_over_daemon_socket_tolerate_old_daemons() {
+        use std::os::unix::net::UnixListener;
+        use thurm_proto::{Envelope, PROTOCOL_VERSION, ServerMessage, codec};
+
+        let valid_id = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+        let phone_id = "1b4b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef";
+
+        let dir = std::env::temp_dir().join(format!("thurm-pair-iroh-sock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            for round in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut stream) {
+                    let result = match env.request {
+                        Request::Hello { .. } => Ok(Response::Hello {
+                            version: PROTOCOL_VERSION,
+                            daemon_pid: std::process::id(),
+                            restored: false,
+                            build: "test".into(),
+                            capabilities: thurm_proto::CAPABILITIES
+                                .iter()
+                                .map(|s| (*s).to_owned())
+                                .collect(),
+                        }),
+                        Request::IrohStatus if round == 0 => Ok(Response::IrohStatus(
+                            thurm_proto::IrohStatus {
+                                enabled: true,
+                                running: true,
+                                endpoint_id: Some(valid_id.into()),
+                                relay_url: Some("https://relay.example.com".into()),
+                                paired_peers: vec![],
+                                error: None,
+                            },
+                        )),
+                        // Round 1 simulates an older daemon that rejects unknown IrohStatus.
+                        Request::IrohStatus => Err("this daemon does not know the request".into()),
+                        Request::IrohAuthorizePeer { name, endpoint_id } => {
+                            assert_eq!(name, "iPhone-7f3a");
+                            assert_eq!(endpoint_id, phone_id);
+                            Ok(Response::IrohStatus(thurm_proto::IrohStatus {
+                                enabled: true,
+                                running: true,
+                                endpoint_id: Some(valid_id.into()),
+                                relay_url: None,
+                                paired_peers: vec![thurm_proto::IrohPeerInfo {
+                                    name: Some(name),
+                                    endpoint_id,
+                                    source: "paired".into(),
+                                }],
+                                error: None,
+                            }))
+                        }
+                        other => Err(format!("unexpected request: {other:?}")),
+                    };
+                    if codec::write_message(
+                        &mut stream,
+                        &ServerMessage::Response { id: env.id, result },
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Round 0: running daemon returns PairingIroh.
+        assert_eq!(
+            query_iroh_on_socket(&sock),
+            Some(PairingIroh {
+                endpoint_id: valid_id.into(),
+                relay_url: Some("https://relay.example.com".into()),
+            })
+        );
+
+        // Round 1: older daemon error degrades gracefully to None.
+        assert_eq!(query_iroh_on_socket(&sock), None);
+
+        // Invalid inputs fail closed before opening any socket.
+        assert!(authorize_iroh_peer_on_socket(&sock, "bad'name", phone_id, None).is_err());
+        assert!(authorize_iroh_peer_on_socket(&sock, "iPhone-7f3a", "not-hex", None).is_err());
+
+        // Round 2: valid authorize_iroh_peer_on_socket succeeds.
+        let status = authorize_iroh_peer_on_socket(&sock, "iPhone-7f3a", phone_id, None).unwrap();
+        assert_eq!(status.paired_peers.len(), 1);
+        assert_eq!(status.paired_peers[0].endpoint_id, phone_id);
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn verify_iroh_endpoint_fails_closed_before_mutating_wrong_daemon() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use thurm_proto::{Envelope, PROTOCOL_VERSION, ServerMessage, codec};
+
+        let expected_id = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+        let wrong_id = "2222222222222222222222222222222222222222222222222222222222222222";
+        let phone_id = "1b4b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef";
+
+        let dir = std::env::temp_dir().join(format!("thurm-pair-iroh-verify-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let authorize_calls = Arc::new(AtomicUsize::new(0));
+        let revoke_calls = Arc::new(AtomicUsize::new(0));
+        let auth_c = Arc::clone(&authorize_calls);
+        let rev_c = Arc::clone(&revoke_calls);
+
+        let server = std::thread::spawn(move || {
+            for round in 0..6 {
+                let (mut stream, _) = listener.accept().unwrap();
+                while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut stream) {
+                    let result = match env.request {
+                        Request::Hello { .. } => Ok(Response::Hello {
+                            version: PROTOCOL_VERSION,
+                            daemon_pid: std::process::id(),
+                            restored: false,
+                            build: "test".into(),
+                            capabilities: thurm_proto::CAPABILITIES
+                                .iter()
+                                .map(|s| (*s).to_owned())
+                                .collect(),
+                        }),
+                        Request::DaemonId => {
+                            let reported = if round == 5 { "daemon-wrong" } else { "daemon-ok" };
+                            Ok(Response::Text(reported.into()))
+                        }
+                        Request::IrohStatus => {
+                            let reported = match round {
+                                0 | 3 => Some(wrong_id.to_owned()),
+                                1 => None,
+                                _ => Some(expected_id.to_owned()),
+                            };
+                            Ok(Response::IrohStatus(thurm_proto::IrohStatus {
+                                enabled: true,
+                                running: reported.is_some(),
+                                endpoint_id: reported,
+                                relay_url: None,
+                                paired_peers: vec![],
+                                error: None,
+                            }))
+                        }
+                        Request::IrohAuthorizePeer { name, endpoint_id } => {
+                            auth_c.fetch_add(1, Ordering::SeqCst);
+                            Ok(Response::IrohStatus(thurm_proto::IrohStatus {
+                                enabled: true,
+                                running: true,
+                                endpoint_id: Some(expected_id.into()),
+                                relay_url: None,
+                                paired_peers: vec![thurm_proto::IrohPeerInfo {
+                                    name: Some(name),
+                                    endpoint_id,
+                                    source: "paired".into(),
+                                }],
+                                error: None,
+                            }))
+                        }
+                        Request::RevokePhone { .. } => {
+                            rev_c.fetch_add(1, Ordering::SeqCst);
+                            Ok(Response::Ok)
+                        }
+                        other => Err(format!("unexpected request: {other:?}")),
+                    };
+                    if codec::write_message(
+                        &mut stream,
+                        &ServerMessage::Response { id: env.id, result },
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Round 0: mismatched daemon endpoint_id -> fails closed without calling IrohAuthorizePeer.
+        let err = authorize_iroh_peer_on_socket(&sock, "iPhone", phone_id, Some(expected_id))
+            .unwrap_err();
+        assert!(err.contains("mismatch"), "{err}");
+        assert_eq!(authorize_calls.load(Ordering::SeqCst), 0);
+
+        // Round 1: daemon without endpoint_id -> fails closed without calling IrohAuthorizePeer.
+        let err = authorize_iroh_peer_on_socket(&sock, "iPhone", phone_id, Some(expected_id))
+            .unwrap_err();
+        assert!(err.contains("did not report"), "{err}");
+        assert_eq!(authorize_calls.load(Ordering::SeqCst), 0);
+
+        // Round 2: matching daemon endpoint_id -> authorizes cleanly.
+        let status =
+            authorize_iroh_peer_on_socket(&sock, "iPhone", phone_id, Some(expected_id)).unwrap();
+        assert_eq!(authorize_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(status.paired_peers.len(), 1);
+
+        // Round 3: revoke_phone_checked rejects mismatched endpoint_id (and missing daemon_id)
+        // without calling RevokePhone.
+        let client3 = cleanup_client(&sock).unwrap();
+        let session3 = RemoteDaemonSession::from_client(client3);
+        let err = session3
+            .revoke_phone_checked("iPhone", None, Some(expected_id))
+            .unwrap_err();
+        assert!(err.contains("daemon_id is required"), "{err}");
+        let err = session3
+            .revoke_phone_checked("iPhone", Some("daemon-ok"), Some(expected_id))
+            .unwrap_err();
+        assert!(err.contains("mismatch"), "{err}");
+        assert_eq!(revoke_calls.load(Ordering::SeqCst), 0);
+        drop(session3);
+
+        // Round 4: revoke_phone_checked succeeds when both daemon_id and endpoint_id match.
+        let client4 = cleanup_client(&sock).unwrap();
+        let session4 = RemoteDaemonSession::from_client(client4);
+        session4
+            .revoke_phone_checked("iPhone", Some("daemon-ok"), Some(expected_id))
+            .unwrap();
+        assert_eq!(revoke_calls.load(Ordering::SeqCst), 1);
+        drop(session4);
+
+        // Round 5: revoke_phone_checked rejects mismatched daemon_id without calling RevokePhone.
+        let client5 = cleanup_client(&sock).unwrap();
+        let session5 = RemoteDaemonSession::from_client(client5);
+        let err = session5
+            .revoke_phone_checked("iPhone", Some("daemon-ok"), Some(expected_id))
+            .unwrap_err();
+        assert!(err.contains("mismatch"), "{err}");
+        assert_eq!(revoke_calls.load(Ordering::SeqCst), 1);
+        drop(session5);
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Fake SSH harness with a pure-Rust `-N -L local:remote` Unix socket forwarder so tests can
+    /// exercise `iroh_status_on_remote` and `revoke_phone_on_remote` without external binaries.
+    struct FakeSshTunnelHarness {
+        ssh: Ssh,
+        exec_log: PathBuf,
+        stop: Arc<std::sync::atomic::AtomicBool>,
+        forwarder: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl FakeSshTunnelHarness {
+        fn new(dir: &Path) -> Self {
+            use std::os::unix::fs::PermissionsExt;
+            use std::os::unix::net::{UnixListener, UnixStream};
+            use std::sync::atomic::AtomicBool;
+
+            let exec_log = dir.join("exec.log");
+            let tunnel_log = dir.join("tunnels.log");
+            let script = dir.join("fake-ssh");
+            let body = format!(
+                "#!/bin/sh\n\
+                 is_g=0; spec=\"\"\n\
+                 while [ $# -gt 0 ]; do\n\
+                   case \"$1\" in\n\
+                     -G) is_g=1; shift ;;\n\
+                     -L) spec=\"$2\"; shift 2 ;;\n\
+                     *) shift ;;\n\
+                   esac\n\
+                 done\n\
+                 if [ \"$is_g\" = 1 ]; then\n\
+                   printf 'hostname fake.example\\nuser me\\nport 22\\n'\n\
+                   exit 0\n\
+                 fi\n\
+                 if [ -n \"$spec\" ]; then\n\
+                   printf '%s\\n' \"$spec\" >> \"{}\"\n\
+                   sleep 30\n\
+                   exit 0\n\
+                 fi\n\
+                 printf '%s\\n' \"$*\" >> \"{}\"\n\
+                 exit 0\n",
+                tunnel_log.display(),
+                exec_log.display()
+            );
+            std::fs::write(&script, body).unwrap();
+            std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let cfg = dir.join("ssh_config");
+            std::fs::write(&cfg, "").unwrap();
+            let ssh = Ssh {
+                target: "me@fake.example".into(),
+                config: cfg,
+                program: script,
+                extra: vec![],
+                ssh_agent: crate::SshAgentConfig::default(),
+            };
+
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_bg = Arc::clone(&stop);
+            let log_bg = tunnel_log.clone();
+            let forwarder = std::thread::spawn(move || {
+                let mut seen = 0usize;
+                while !stop_bg.load(Ordering::Acquire) {
+                    if let Ok(content) = std::fs::read_to_string(&log_bg) {
+                        let lines: Vec<String> = content
+                            .lines()
+                            .filter(|l| !l.trim().is_empty())
+                            .map(str::to_owned)
+                            .collect();
+                        while seen < lines.len() {
+                            let spec = lines[seen].clone();
+                            seen += 1;
+                            if let Some((local_s, remote_s)) = spec.split_once(':') {
+                                let local_path = PathBuf::from(local_s);
+                                let remote_path = PathBuf::from(remote_s);
+                                let stop_l = Arc::clone(&stop_bg);
+                                std::thread::spawn(move || {
+                                    let _ = std::fs::remove_file(&local_path);
+                                    let Ok(ln) = UnixListener::bind(&local_path) else {
+                                        return;
+                                    };
+                                    let _ = ln.set_nonblocking(true);
+                                    while !stop_l.load(Ordering::Acquire) && local_path.exists() {
+                                        match ln.accept() {
+                                            Ok((client, _)) => {
+                                                let _ = client.set_nonblocking(false);
+                                                let remote_p = remote_path.clone();
+                                                std::thread::spawn(move || {
+                                                    let Ok(server) = UnixStream::connect(&remote_p)
+                                                    else {
+                                                        // Simulate OpenSSH closing the forwarded
+                                                        // channel when nothing listens remotely.
+                                                        drop(client);
+                                                        return;
+                                                    };
+                                                    let (Ok(mut c_r), Ok(mut s_w)) =
+                                                        (client.try_clone(), server.try_clone())
+                                                    else {
+                                                        return;
+                                                    };
+                                                    let mut c_w = client;
+                                                    let mut s_r = server;
+                                                    let t1 = std::thread::spawn(move || {
+                                                        let _ = std::io::copy(&mut c_r, &mut s_w);
+                                                        let _ =
+                                                            s_w.shutdown(std::net::Shutdown::Write);
+                                                    });
+                                                    let _ = std::io::copy(&mut s_r, &mut c_w);
+                                                    let _ = c_w.shutdown(std::net::Shutdown::Write);
+                                                    let _ = t1.join();
+                                                });
+                                            }
+                                            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                                std::thread::sleep(Duration::from_millis(10));
+                                            }
+                                            Err(_) => break,
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            });
+
+            Self {
+                ssh,
+                exec_log,
+                stop,
+                forwarder: Some(forwarder),
+            }
+        }
+
+        fn exec_log_contents(&self) -> String {
+            std::fs::read_to_string(&self.exec_log).unwrap_or_default()
+        }
+    }
+
+    impl Drop for FakeSshTunnelHarness {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Some(handle) = self.forwarder.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    #[test]
+    fn iroh_status_on_remote_returns_unavailable_for_stopped_daemon_without_starting() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-pair-nostart-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let harness = FakeSshTunnelHarness::new(&dir);
+        let stopped_socket = dir.join("stopped-daemon.sock");
+
+        let started = Instant::now();
+        let err = iroh_status_on_remote(
+            &harness.ssh,
+            "devbox",
+            Some(stopped_socket.to_str().unwrap()),
+            None,
+            None,
+        )
+        .unwrap_err();
+        let elapsed = started.elapsed();
+
+        assert!(
+            err.contains("unavailable"),
+            "expected unavailable error for stopped daemon, got: {err}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "no-start status query should fail fast, took {elapsed:?}"
+        );
+        assert!(
+            harness.exec_log_contents().is_empty(),
+            "iroh_status_on_remote must never invoke start_daemon, saw exec log: {:?}",
+            harness.exec_log_contents()
+        );
+
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn queued_revoke_fails_closed_when_only_socket_changes_under_same_ssh_account() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use thurm_proto::{Envelope, PROTOCOL_VERSION, ServerMessage, codec};
+
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-pair-socket-pin-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let harness = FakeSshTunnelHarness::new(&dir);
+
+        let ep_a = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+        let sock_a = dir.join("daemon-a.sock");
+        let sock_b = dir.join("daemon-b.sock");
+        let stop = Arc::new(AtomicBool::new(false));
+        let revokes_b = Arc::new(AtomicUsize::new(0));
+
+        let spawn_daemon = |sock: PathBuf,
+                            did: &'static str,
+                            ep: Option<&'static str>,
+                            revoke_counter: Arc<AtomicUsize>,
+                            stop_flag: Arc<AtomicBool>| {
+            let ln = UnixListener::bind(&sock).unwrap();
+            ln.set_nonblocking(true).unwrap();
+            std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::Acquire) {
+                    match ln.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut stream)
+                            {
+                                let result = match env.request {
+                                    Request::Hello { .. } => Ok(Response::Hello {
+                                        version: PROTOCOL_VERSION,
+                                        daemon_pid: std::process::id(),
+                                        restored: false,
+                                        build: "test".into(),
+                                        capabilities: thurm_proto::CAPABILITIES
+                                            .iter()
+                                            .map(|s| (*s).to_owned())
+                                            .collect(),
+                                    }),
+                                    Request::DaemonId => Ok(Response::Text(did.into())),
+                                    Request::IrohStatus => Ok(Response::IrohStatus(
+                                        thurm_proto::IrohStatus {
+                                            enabled: ep.is_some(),
+                                            running: ep.is_some(),
+                                            endpoint_id: ep.map(str::to_owned),
+                                            relay_url: None,
+                                            paired_peers: vec![],
+                                            error: None,
+                                        },
+                                    )),
+                                    Request::RevokePhone { .. } => {
+                                        revoke_counter.fetch_add(1, Ordering::SeqCst);
+                                        Ok(Response::Ok)
+                                    }
+                                    other => Err(format!("unexpected request: {other:?}")),
+                                };
+                                if codec::write_message(
+                                    &mut stream,
+                                    &ServerMessage::Response { id: env.id, result },
+                                )
+                                .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+
+        let revokes_a = Arc::new(AtomicUsize::new(0));
+        let t_a = spawn_daemon(
+            sock_a.clone(),
+            "daemon-a",
+            Some(ep_a),
+            Arc::clone(&revokes_a),
+            Arc::clone(&stop),
+        );
+        let t_b = spawn_daemon(
+            sock_b.clone(),
+            "daemon-b",
+            None,
+            Arc::clone(&revokes_b),
+            Arc::clone(&stop),
+        );
+
+        // 1. Discover daemon_id on socket A.
+        let discovered = iroh_status_on_remote(
+            &harness.ssh,
+            "box",
+            Some(sock_a.to_str().unwrap()),
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(discovered.daemon_id.as_deref(), Some("daemon-a"));
+
+        // 2. Retrying queued revocation after changing ONLY `socket` to sock_b (same SSH
+        //    destination!) MUST fail closed on daemon_id mismatch and never send RevokePhone.
+        let err = revoke_phone_on_remote(
+            &harness.ssh,
+            "box",
+            Some(sock_b.to_str().unwrap()),
+            "iPhone",
+            discovered.daemon_id.as_deref(),
+            Some(ep_a),
+        )
+        .unwrap_err();
+        assert!(err.contains("mismatch"), "{err}");
+        assert_eq!(revokes_b.load(Ordering::SeqCst), 0);
+
+        stop.store(true, Ordering::Release);
+        t_a.join().unwrap();
+        t_b.join().unwrap();
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revoke_through_ssh_while_iroh_listener_disabled_succeeds_and_removes_peer() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::AtomicBool;
+        use thurm_proto::{Envelope, PROTOCOL_VERSION, ServerMessage, codec};
+
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-pair-disabled-iroh-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let harness = FakeSshTunnelHarness::new(&dir);
+
+        let server_ep = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+        let phone_ep = "1b4b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef";
+        let sock = dir.join("daemon.sock");
+        let stop = Arc::new(AtomicBool::new(false));
+        let listener_enabled = Arc::new(AtomicBool::new(true));
+        let peers = Arc::new(Mutex::new(vec![thurm_proto::IrohPeerInfo {
+            name: Some("iPhone".into()),
+            endpoint_id: phone_ep.into(),
+            source: "paired".into(),
+        }]));
+
+        let ln = UnixListener::bind(&sock).unwrap();
+        ln.set_nonblocking(true).unwrap();
+        let stop_bg = Arc::clone(&stop);
+        let enabled_bg = Arc::clone(&listener_enabled);
+        let peers_bg = Arc::clone(&peers);
+        let daemon = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match ln.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut stream) {
+                            let result = match env.request {
+                                Request::Hello { .. } => Ok(Response::Hello {
+                                    version: PROTOCOL_VERSION,
+                                    daemon_pid: std::process::id(),
+                                    restored: false,
+                                    build: "test".into(),
+                                    capabilities: thurm_proto::CAPABILITIES
+                                        .iter()
+                                        .map(|s| (*s).to_owned())
+                                        .collect(),
+                                }),
+                                Request::DaemonId => Ok(Response::Text("daemon-stable-1".into())),
+                                Request::IrohStatus => {
+                                    let on = enabled_bg.load(Ordering::Acquire);
+                                    Ok(Response::IrohStatus(thurm_proto::IrohStatus {
+                                        enabled: on,
+                                        running: on,
+                                        endpoint_id: on.then(|| server_ep.to_owned()),
+                                        relay_url: None,
+                                        paired_peers: peers_bg.lock().clone(),
+                                        error: None,
+                                    }))
+                                }
+                                Request::RevokePhone { name } => {
+                                    peers_bg
+                                        .lock()
+                                        .retain(|p| p.name.as_deref() != Some(name.as_str()));
+                                    Ok(Response::Ok)
+                                }
+                                other => Err(format!("unexpected request: {other:?}")),
+                            };
+                            if codec::write_message(
+                                &mut stream,
+                                &ServerMessage::Response { id: env.id, result },
+                            )
+                            .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let sock_str = sock.to_str().unwrap();
+
+        // 1. Listener enabled: discover daemon_id and observe saved peer.
+        let before = iroh_status_on_remote(&harness.ssh, "box", Some(sock_str), None, None)
+            .unwrap();
+        assert_eq!(before.daemon_id.as_deref(), Some("daemon-stable-1"));
+        assert_eq!(before.status.endpoint_id.as_deref(), Some(server_ep));
+        assert_eq!(before.status.paired_peers.len(), 1);
+
+        // 2. Disable the remote Iroh listener (`IrohStatus.endpoint_id == None`).
+        listener_enabled.store(false, Ordering::Release);
+
+        // 3. Status query with verified daemon_id still succeeds and surfaces saved peers.
+        let while_off = iroh_status_on_remote(
+            &harness.ssh,
+            "box",
+            Some(sock_str),
+            Some("daemon-stable-1"),
+            Some(server_ep),
+        )
+        .unwrap();
+        assert!(!while_off.status.running);
+        assert_eq!(while_off.status.endpoint_id, None);
+        assert_eq!(while_off.status.paired_peers.len(), 1);
+
+        // 4. Revoke through SSH while Iroh listener is disabled succeeds when daemon_id matches!
+        revoke_phone_on_remote(
+            &harness.ssh,
+            "box",
+            Some(sock_str),
+            "iPhone",
+            Some("daemon-stable-1"),
+            Some(server_ep),
+        )
+        .unwrap();
+
+        // 5. Re-enable the listener and confirm the peer is absent.
+        listener_enabled.store(true, Ordering::Release);
+        let after = iroh_status_on_remote(
+            &harness.ssh,
+            "box",
+            Some(sock_str),
+            Some("daemon-stable-1"),
+            Some(server_ep),
+        )
+        .unwrap();
+        assert!(after.status.running);
+        assert_eq!(after.status.endpoint_id.as_deref(), Some(server_ep));
+        assert!(
+            after.status.paired_peers.is_empty(),
+            "revoked peer must remain absent after re-enabling Iroh listener"
+        );
+
+        stop.store(true, Ordering::Release);
+        daemon.join().unwrap();
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

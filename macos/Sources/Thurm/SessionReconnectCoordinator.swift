@@ -173,7 +173,9 @@ extension SessionManager {
                 self.syncUiWindowState(force: true)
                 self.sendAppearance()
                 Extensions.shared.connected()
-                PhonePairing.flushPendingPushRevokes(for: localHost)
+                PhonePairing.flushPendingPushRevokes(for: localHost, completion: {
+                    IrohService.shared.refreshStatus()
+                })
             }
         )
     }
@@ -283,6 +285,7 @@ extension SessionManager {
             return
         }
         Extensions.shared.disconnected()
+        IrohService.shared.handleLocalDisconnect()
         lastReportedUiWindow = nil
         lastLayoutJSON = nil
         layoutRevision = 0

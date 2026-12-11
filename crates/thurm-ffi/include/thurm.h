@@ -885,10 +885,12 @@ void thurm_remote_reset(const char *name);
  *        daemon over the tailnet, not ssh; "" reaches the target's host by name)
  *   {"op":"add_direct","name":"lab","address":"me@lab:2222","transport":"mosh"}
  *        {"name":"lab","mode":"direct"} (adds a `mode = "direct"` SSH/Mosh host without daemon)
+ *   {"op":"add_iroh","name":"studio","endpoint_id":"<64-hex>","relay_url"?:"https://...","host"?:"me@studio"}
+ *        {"name":"studio","iroh":{"endpoint_id":"...","relay_url":...}}
  *   {"op":"remove","name":"devbox"}                       "Ok" (removes the [[remote]])
  *   {"op":"set","name":"devbox","key":"enabled","value":false}   "Ok" (key: "host", "enabled",
- *        "clipboard_read", "forward_links", "tailnet", "icon", "wireguard", "mode", "transport",
- *        "user", "identity_file", "mosh_server", "mosh_ports", or "host_keys")
+ *        "clipboard_read", "forward_links", "tailnet", "icon", "wireguard", "iroh", "mode",
+ *        "transport", "user", "identity_file", "mosh_server", "mosh_ports", or "host_keys")
  *   {"op":"doctor","name":"devbox","bins":"..."}          {"plan":{...},"checks":[{"id":...,
  *        "title":...,"state":"ok"|"warn"|"fail"|"skip","detail":...,"fix":{"label":...,
  *        "confirm":...|null}|null,"terminal":"<script>"|null}, ...]}
@@ -925,8 +927,8 @@ void thurm_remote_reset(const char *name);
  *        "defer_on_offline":bool}                         CleanupOutcome
  *   {"op":"handoff_bundle_build","input":{...}}           HandoffBundleOutput
  *   {"op":"pairing_hosts"}                                [{"name","host","port","user",
- *        "host_keys":["SHA256:..."],"socket"|null,"proxy"?,"error"?,"daemon_id"?,"sync_key"?}, ...]
- *        (enabled hosts; an entry with "error" can't go in the iOS pairing code)
+ *        "host_keys":["SHA256:..."],"socket"|null,"proxy"?,"iroh"?,"error"?,"daemon_id"?,"sync_key"?}, ...]
+ *        (enabled hosts; an entry with "error" can't go in the iOS pairing code unless tailnet/iroh)
  *   {"op":"discover_tailnet","include_non_thurm"?:bool,"include_offline"?:bool,"include_plain"?:bool,"timeout_ms"?:u32}
  *        [{"name","dns_name","addrs":[...],"online":bool,"status":"ready"|"protocol_mismatch"|"not_thurm"|"offline",
  *          "url":string|null,"via":"node"|"system"|null,"protocol":u32|null,"build":string|null,
@@ -937,6 +939,8 @@ void thurm_remote_reset(const char *name);
  *   {"op":"authorize_device","name":"devbox","key":"ecdsa-sha2-nistp256 ... thurm-ios:iPhone"}
  *        {"device":"iPhone"}, or {"error":...,"not_writable":true,"line":"<to add by hand>",
  *        "nixos":"<snippet>"|null}
+ *   {"op":"authorize_iroh_peer","name":"devbox","device":"iPhone","endpoint_id":"<64-hex>"}
+ *        {"device":"iPhone","endpoint_id":"...","status":<IrohStatus>}
  *   {"op":"revoke_device","name":"devbox","device":"iPhone"}   "Ok"
  *   {"op":"paired_devices","name":"devbox"}                ["iPhone", ...]
  * A handoff: {"id":"devbox/<repo id>/<slug>","host":...,"repo":"<local path>","branch":
@@ -1258,6 +1262,51 @@ char *thurm_wg_inspect_config(const char *config_or_json, char **err);
 
 /* Drop all pooled userspace WireGuard tunnels (for example on backgrounding or profile edit). */
 void thurm_wg_pool_clear(void);
+
+/* ---------------------------------------------------------------------------------------
+ * Iroh peer-to-peer QUIC transport (cross-platform lifecycle + mobile client connect).
+ * ------------------------------------------------------------------------------------- */
+
+/* Generate a fresh 32-byte Ed25519 secret key seed into `out_seed_32`. Returns false if
+ * `out_seed_32` is NULL. */
+bool thurm_iroh_generate_seed(uint8_t *out_seed_32);
+
+/* Initialize (or reuse if already initialized with the same seed) the process-wide Iroh client
+ * endpoint backed by the 32-byte Ed25519 seed `seed_32` (`seed_len` must be 32). On success,
+ * writes the canonical 64-character lowercase hex EndpointId to `*out_endpoint_id` (if non-NULL;
+ * free with `thurm_string_free()`) and returns true. On failure, writes a UTF-8 error message to
+ * `*err` (if non-NULL; free with `thurm_string_free()`) and returns false. */
+bool thurm_iroh_init(const uint8_t *seed_32, size_t seed_len, char **out_endpoint_id, char **err);
+
+/* Connect to a paired daemon over Iroh peer-to-peer QUIC (mobile feature; requires prior
+ * `thurm_iroh_init`). `target_json`:
+ *   {"endpoint_id":"<64-char-hex>","relay_url"?:"https://...","timeout_ms"?:15000}
+ * Honors optional `cancel` (may be NULL). Attaches an `IrohStreamOpener` for port forwarding and
+ * file transfers. Blocks while connecting; call off the main thread. Returns NULL with `*err`
+ * set on failure (free with `thurm_string_free()`). */
+thurm_client *thurm_iroh_connect(const char *target_json, const char *client_name,
+                                 const thurm_cancel_token *cancel, thurm_event_cb on_event,
+                                 thurm_frame_cb on_frame, void *ctx, char **err);
+
+/* Notify active Iroh client endpoints (mobile client and, on desktop, `thurm-remote`'s shared
+ * client) that the host network path changed (wake from sleep or interface switch). */
+void thurm_iroh_network_change(void);
+
+/* Close and evict the seed-initialized FFI client's pooled connection to `endpoint_id`
+ * (64-char lowercase hex). Does not affect the desktop workspace pool. Safe to call with NULL
+ * or an unrecognized id. */
+void thurm_iroh_disconnect_peer(const char *endpoint_id);
+
+/* Detach the seed-initialized FFI client's pooled connection slot for `endpoint_id` without
+ * closing active QUIC streams, so existing streams stay alive while subsequent dials establish
+ * a fresh connection (e.g. with an updated relay hint). Safe to call with NULL or an
+ * unrecognized id. */
+void thurm_iroh_detach_peer(const char *endpoint_id);
+
+/* Return this machine's local Iroh client EndpointId (64-char lowercase hex; free with
+ * `thurm_string_free()`), or NULL with `*err` set on failure. On desktop, reads or creates
+ * `<config_dir>/iroh-client.key` (`0600`). */
+char *thurm_iroh_client_endpoint_id(char **err);
 
 /* Port forwarding for mobile connections. Network and listener lifecycle calls are non-blocking:
  * open/close dispatch on background workers, and status/connection updates are emitted through

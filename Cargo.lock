@@ -4456,12 +4456,14 @@ dependencies = [
  "thurm-client",
  "thurm-config",
  "thurm-direct",
+ "thurm-iroh",
  "thurm-proto",
  "thurm-remote",
  "thurm-ssh",
  "thurm-tailnet-client",
  "thurm-term",
  "thurm-wg",
+ "zeroize",
 ]
 
 [[package]]

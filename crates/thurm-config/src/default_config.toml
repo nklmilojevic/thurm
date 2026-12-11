@@ -446,6 +446,14 @@ control_url = ""
 # same caller checks apply. Empty is off.
 plain_listen = ""
 
+[iroh.listen]
+# Serve the daemon over peer-to-peer Iroh QUIC with automatic NAT traversal and relay fallback.
+enabled = false
+# Publish and resolve peer addresses via public Pkarr/DNS discovery.
+discovery = true
+# Optional custom https:// relay URL (leave unset to use default relays).
+# relay_url = "https://relay.example.com"
+
 [plugins]
 # Run plugins: init.lua beside this file, and those in plugins/ (`thurm plugin list`).
 enabled = true
