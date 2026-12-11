@@ -1201,7 +1201,8 @@ final class PairPhoneTests: XCTestCase {
         ])
         XCTAssertNil(service.status, "reply from older connection epoch must be discarded")
 
-        // 4. revokePeer sends IrohRevokePeer (NOT RevokePhone) and updates status from returned IrohStatus.
+        // 4. revokePeer sends IrohRevokePeer (NOT RevokePhone) and handles IrohRevokeOutcome
+        // (clean revoke, still_statically_allowed warning, and legacy IrohStatus fallback).
         var revokeErr: String? = "sentinel"
         service.revokePeer(name: "iPhone") { err in
             revokeErr = err
@@ -1210,6 +1211,51 @@ final class PairPhoneTests: XCTestCase {
         XCTAssertNotNil(lastReq?["IrohRevokePeer"], "IrohService.revokePeer must send IrohRevokePeer, not RevokePhone")
         XCTAssertNil(lastReq?["RevokePhone"])
         capturedCompletion?([
+            "IrohRevokeOutcome": [
+                "removed_paired": 1,
+                "revoked_endpoint_ids": [validIrohIdB],
+                "still_statically_allowed": [],
+                "status": [
+                    "enabled": true,
+                    "running": true,
+                    "endpoint_id": validIrohIdA,
+                    "paired_peers": [],
+                ],
+            ],
+        ])
+        XCTAssertNil(revokeErr)
+        XCTAssertNil(service.failure)
+        XCTAssertEqual(service.status?.pairedPeers, [])
+
+        var staticWarn: String?
+        service.revokePeer(name: "iPhone") { err in
+            staticWarn = err
+        }
+        capturedCompletion?([
+            "IrohRevokeOutcome": [
+                "removed_paired": 1,
+                "revoked_endpoint_ids": [],
+                "still_statically_allowed": [validIrohIdB],
+                "status": [
+                    "enabled": true,
+                    "running": true,
+                    "endpoint_id": validIrohIdA,
+                    "paired_peers": [
+                        ["name": "iPhone", "endpoint_id": validIrohIdB, "source": "config"],
+                    ],
+                ],
+            ],
+        ])
+        XCTAssertNotNil(staticWarn)
+        XCTAssertTrue(staticWarn?.contains("[[iroh.listen.peers]]") == true)
+        XCTAssertEqual(service.failure, staticWarn)
+        XCTAssertEqual(service.status?.pairedPeers.count, 1)
+
+        var legacyErr: String? = "sentinel"
+        service.revokePeer(name: "iPhone") { err in
+            legacyErr = err
+        }
+        capturedCompletion?([
             "IrohStatus": [
                 "enabled": true,
                 "running": true,
@@ -1217,7 +1263,8 @@ final class PairPhoneTests: XCTestCase {
                 "paired_peers": [],
             ],
         ])
-        XCTAssertNil(revokeErr)
+        XCTAssertNil(legacyErr)
+        XCTAssertNil(service.failure)
         XCTAssertEqual(service.status?.pairedPeers, [])
 
         // 5. Client identity lookup failure clears clientEndpointId and surfaces clientEndpointError.

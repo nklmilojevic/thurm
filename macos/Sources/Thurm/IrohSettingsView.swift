@@ -361,8 +361,23 @@ final class IrohService: ObservableObject {
                 completion(error)
                 return
             }
-            if let v = JSON.variant(resp), v.name == "IrohStatus",
-               let parsed = IrohStatusModel(json: v.payload) {
+            if let v = JSON.variant(resp), v.name == "IrohRevokeOutcome",
+               let payload = v.payload as? [String: Any],
+               let parsed = IrohStatusModel(json: payload["status"]) {
+                self.statusRequestGeneration &+= 1
+                self.unavailable = nil
+                self.status = parsed
+                let stillStatic = (payload["still_statically_allowed"] as? [String]) ?? []
+                if !stillStatic.isEmpty {
+                    let msg = "Removed pairing for \(trimmed), but \(stillStatic.count == 1 ? "its endpoint remains" : "\(stillStatic.count) endpoints remain") allowed in config.toml ([[iroh.listen.peers]])."
+                    self.failure = msg
+                    completion(msg)
+                } else {
+                    self.failure = nil
+                    completion(nil)
+                }
+            } else if let v = JSON.variant(resp), v.name == "IrohStatus",
+                      let parsed = IrohStatusModel(json: v.payload) {
                 self.statusRequestGeneration &+= 1
                 self.unavailable = nil
                 self.failure = nil
