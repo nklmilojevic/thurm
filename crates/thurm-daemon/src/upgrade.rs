@@ -351,6 +351,7 @@ pub fn perform(
     }
     daemon.drain_and_reap_undo_quarantine_for_upgrade();
     let _restore_wg = stop_wireguard_with_abort_guard(daemon);
+    let _restore_iroh = stop_iroh_with_abort_guard(daemon);
     // From here to the exec no process may start: it would inherit the fds made inheritable
     // below, the key's among them.
     let _spawning = pty::SPAWN_LOCK.lock();
@@ -417,6 +418,22 @@ impl Drop for RestoreWireGuardOnAbort<'_> {
 pub(crate) fn stop_wireguard_with_abort_guard(daemon: &Daemon) -> impl Drop + '_ {
     daemon.wireguard.stop();
     RestoreWireGuardOnAbort(daemon)
+}
+
+struct RestoreIrohOnAbort<'a>(&'a Daemon);
+
+impl Drop for RestoreIrohOnAbort<'_> {
+    fn drop(&mut self) {
+        let cfg = self.0.config.read().iroh_listen.clone();
+        if let Err(e) = self.0.iroh.configure(&cfg) {
+            log::warn!("failed to restart iroh listener after upgrade abort: {e}");
+        }
+    }
+}
+
+pub(crate) fn stop_iroh_with_abort_guard(daemon: &Daemon) -> impl Drop + '_ {
+    daemon.iroh.stop();
+    RestoreIrohOnAbort(daemon)
 }
 
 /// `N` random bytes from the system.

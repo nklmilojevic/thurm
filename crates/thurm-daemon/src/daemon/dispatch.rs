@@ -1453,19 +1453,33 @@ impl Daemon {
                     if let Some(s) = c.socket.lock().as_ref() {
                         let _ = s.shutdown(std::net::Shutdown::Both);
                     }
-                    if let Some(s) = c.wg_socket.lock().as_ref() {
-                        let _ = s.shutdown(std::net::Shutdown::Both);
-                    }
+                    c.shutdown_remote();
                 }
                 let gone = self.push.revoke_named(&name)?;
+                let revoked_iroh = self.iroh.revoke_named_ids(&name)?;
+                if !revoked_iroh.is_empty() {
+                    let revoked_nodes: std::collections::HashSet<String> =
+                        revoked_iroh.iter().map(ToString::to_string).collect();
+                    for c in &clients {
+                        let matches_revoked = c.principal.lock().as_ref().is_some_and(|p| {
+                            p.kind == thurm_proto::PrincipalKind::Iroh
+                                && p.node.as_ref().is_some_and(|n| revoked_nodes.contains(n))
+                        });
+                        if matches_revoked {
+                            c.revoked.store(true, Ordering::SeqCst);
+                            c.shutdown_remote();
+                        }
+                    }
+                }
                 let revoked_writers = self.host_book.lock().revoke_writers_named(&name);
                 drop(_admission);
                 if revoked_writers > 0 {
                     self.flush_host_book()?;
                 }
                 log::info!(
-                    "revoked {name}: {} push device(s) forgotten, {} host-book writer(s) revoked",
+                    "revoked {name}: {} push device(s) forgotten, {} iroh peer(s) revoked, {} host-book writer(s) revoked",
                     gone.len(),
+                    revoked_iroh.len(),
                     revoked_writers
                 );
                 Ok(Response::Ok)
@@ -1520,10 +1534,11 @@ impl Daemon {
             Request::TailscaleRename { hostname } => {
                 self.tailnet.rename(hostname).map(Response::TailscaleStatus)
             }
-            Request::IrohStatus => Ok(Response::IrohStatus(thurm_proto::IrohStatus::default())),
-            Request::IrohAuthorizePeer { .. } => {
-                Err("iroh listener is not yet enabled in this daemon build".into())
-            }
+            Request::IrohStatus => Ok(Response::IrohStatus(self.iroh.status())),
+            Request::IrohAuthorizePeer { name, endpoint_id } => self
+                .iroh
+                .authorize_peer(&name, &endpoint_id)
+                .map(Response::IrohStatus),
             Request::Whoami => Ok(Response::Whoami(
                 client.principal.lock().clone().unwrap_or_default(),
             )),

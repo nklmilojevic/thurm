@@ -12,6 +12,7 @@ mod complete;
 mod daemon;
 mod git;
 mod host_book;
+mod iroh;
 mod path_search;
 mod persist;
 mod policy;
@@ -269,6 +270,10 @@ fn main() {
         let wg_cfg = daemon.config.read().wireguard_listen.clone();
         if let Err(e) = daemon.wireguard.configure(&wg_cfg) {
             log::warn!("wireguard listener failed to start: {e}");
+        }
+        let iroh_cfg = daemon.config.read().iroh_listen.clone();
+        if let Err(e) = daemon.iroh.configure(&iroh_cfg) {
+            log::warn!("iroh listener failed to start: {e}");
         }
     }
     daemon.start_plugins();

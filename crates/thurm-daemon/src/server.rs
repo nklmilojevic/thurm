@@ -22,6 +22,7 @@ const FRAME_SCRATCH_LEN: usize = 16 * 1024;
 pub(crate) enum DaemonStream {
     Unix(UnixStream),
     Wg(thurm_wg::WgTcpStream),
+    Iroh(thurm_iroh::IrohStream),
 }
 
 impl From<UnixStream> for DaemonStream {
@@ -36,11 +37,18 @@ impl From<thurm_wg::WgTcpStream> for DaemonStream {
     }
 }
 
+impl From<thurm_iroh::IrohStream> for DaemonStream {
+    fn from(s: thurm_iroh::IrohStream) -> Self {
+        Self::Iroh(s)
+    }
+}
+
 impl DaemonStream {
     pub fn try_clone(&self) -> std::io::Result<Self> {
         match self {
             Self::Unix(s) => s.try_clone().map(Self::Unix),
             Self::Wg(s) => s.try_clone().map(Self::Wg),
+            Self::Iroh(s) => s.try_clone().map(Self::Iroh),
         }
     }
 
@@ -48,6 +56,7 @@ impl DaemonStream {
         match self {
             Self::Unix(s) => s.set_read_timeout(dur),
             Self::Wg(s) => s.set_read_timeout(dur),
+            Self::Iroh(s) => s.set_read_timeout(dur),
         }
     }
 
@@ -55,6 +64,7 @@ impl DaemonStream {
         match self {
             Self::Unix(s) => s.set_write_timeout(dur),
             Self::Wg(s) => s.set_write_timeout(dur),
+            Self::Iroh(s) => s.set_write_timeout(dur),
         }
     }
 
@@ -62,6 +72,7 @@ impl DaemonStream {
         match self {
             Self::Unix(s) => s.shutdown(how),
             Self::Wg(s) => s.shutdown(how),
+            Self::Iroh(s) => s.shutdown(how),
         }
     }
 
@@ -69,7 +80,7 @@ impl DaemonStream {
     pub fn as_unix(&self) -> Option<&UnixStream> {
         match self {
             Self::Unix(s) => Some(s),
-            Self::Wg(_) => None,
+            Self::Wg(_) | Self::Iroh(_) => None,
         }
     }
 }
@@ -79,6 +90,7 @@ impl Read for DaemonStream {
         match self {
             Self::Unix(s) => s.read(buf),
             Self::Wg(s) => s.read(buf),
+            Self::Iroh(s) => s.read(buf),
         }
     }
 }
@@ -88,6 +100,7 @@ impl Write for DaemonStream {
         match self {
             Self::Unix(s) => s.write(buf),
             Self::Wg(s) => s.write(buf),
+            Self::Iroh(s) => s.write(buf),
         }
     }
 
@@ -95,6 +108,7 @@ impl Write for DaemonStream {
         match self {
             Self::Unix(s) => s.flush(),
             Self::Wg(s) => s.flush(),
+            Self::Iroh(s) => s.flush(),
         }
     }
 }
@@ -427,6 +441,66 @@ fn handle_wg_client_with_timeouts(
     );
 }
 
+pub fn handle_iroh_client(
+    daemon: Arc<Daemon>,
+    stream: thurm_iroh::IrohStream,
+    principal: thurm_proto::Principal,
+) {
+    handle_iroh_client_with_timeouts(
+        daemon,
+        stream,
+        principal,
+        ClientTimeouts {
+            handshake: handshake_timeout(),
+            write_stall: write_stall_timeout(),
+            desktop_silence: desktop_silence(),
+        },
+    );
+}
+
+fn handle_iroh_client_with_timeouts(
+    daemon: Arc<Daemon>,
+    stream: thurm_iroh::IrohStream,
+    principal: thurm_proto::Principal,
+    timeouts: ClientTimeouts,
+) {
+    crate::daemon::interactive_qos();
+    if principal.kind != thurm_proto::PrincipalKind::Iroh
+        || principal.node.as_deref().is_none_or(str::is_empty)
+    {
+        log::warn!("rejecting iroh client with invalid principal");
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        return;
+    }
+    if timeouts.handshake.is_zero() {
+        return;
+    }
+    let stream = DaemonStream::Iroh(stream);
+    let reader = std::io::BufReader::new(match stream.try_clone() {
+        Ok(s) => s,
+        Err(e) => {
+            log::warn!("clone iroh stream: {e}");
+            return;
+        }
+    });
+    let handshake_deadline = Instant::now() + timeouts.handshake;
+    let _ = reader.get_ref().set_read_timeout(Some(timeouts.handshake));
+    // Intentionally skips `read_start` / `INGRESS_MAGIC`: an Iroh QUIC peer cannot inject a
+    // spoofed ingress preamble and goes straight into length-prefixed frame decoding.
+    handle_connected_client(
+        daemon,
+        stream,
+        reader,
+        principal,
+        None,
+        None,
+        None,
+        false,
+        handshake_deadline,
+        timeouts,
+    );
+}
+
 fn handle_client_with_timeouts_and_trust(
     daemon: Arc<Daemon>,
     stream: UnixStream,
@@ -556,7 +630,16 @@ fn handle_connected_client(
             *client.socket.lock() = s.try_clone().ok();
         }
         DaemonStream::Wg(s) => {
-            *client.wg_socket.lock() = s.try_clone().ok();
+            *client.remote_stream.lock() = s
+                .try_clone()
+                .ok()
+                .map(crate::daemon::RemoteStreamHandle::WireGuard);
+        }
+        DaemonStream::Iroh(s) => {
+            *client.remote_stream.lock() = s
+                .try_clone()
+                .ok()
+                .map(crate::daemon::RemoteStreamHandle::Iroh);
         }
     }
     let write_stream = match stream.try_clone() {

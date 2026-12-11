@@ -1177,6 +1177,23 @@ impl Drop for ClientReceiver {
     }
 }
 
+/// Handle to an active remote transport stream, stored on [`Client`] so slow-reader eviction,
+/// share revocation, and `RevokePhone` shut down every remote transport through one owner while
+/// keeping [`Client::socket`] strictly for local OS Unix peers.
+pub enum RemoteStreamHandle {
+    WireGuard(thurm_wg::WgTcpStream),
+    Iroh(thurm_iroh::IrohStream),
+}
+
+impl RemoteStreamHandle {
+    pub fn shutdown(&self, how: std::net::Shutdown) -> std::io::Result<()> {
+        match self {
+            Self::WireGuard(s) => s.shutdown(how),
+            Self::Iroh(s) => s.shutdown(how),
+        }
+    }
+}
+
 pub struct Client {
     pub id: u64,
     pub(super) queue: Arc<ClientSendQueue>,
@@ -1193,9 +1210,10 @@ pub struct Client {
     /// that phone hears notices live instead of on its lock screen.
     pub push_device: Mutex<Option<String>>,
     /// The connection, to drop it from outside its reader (a revoked phone).
+    /// Strictly local OS Unix peers; never populated for WireGuard or Iroh streams.
     pub socket: Mutex<Option<std::os::unix::net::UnixStream>>,
-    /// The WireGuard in-tunnel TCP stream, to drop it from outside its reader (slow reader or revoked phone).
-    pub wg_socket: Mutex<Option<thurm_wg::WgTcpStream>>,
+    /// The remote transport stream (WireGuard or Iroh), to drop from outside its reader.
+    pub remote_stream: Mutex<Option<RemoteStreamHandle>>,
     /// The connecting process, for a local peer (see [`Client::is_local_cli`]).
     pub peer_pid: Mutex<Option<u32>>,
     /// Dropped by `RevokePhone`: it may no longer register for push or follow an agent.
@@ -1365,7 +1383,7 @@ impl Client {
             mobile: AtomicBool::new(false),
             push_device: Mutex::new(None),
             socket: Mutex::new(None),
-            wg_socket: Mutex::new(None),
+            remote_stream: Mutex::new(None),
             revoked: AtomicBool::new(false),
             active_size: AtomicBool::new(false),
             pane_pager: AtomicBool::new(false),
@@ -1577,6 +1595,13 @@ impl Client {
         (active, empty)
     }
 
+    /// Shuts down this client's remote transport stream (WireGuard or Iroh), if any.
+    pub fn shutdown_remote(&self) {
+        if let Some(s) = self.remote_stream.lock().as_ref() {
+            let _ = s.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
     fn evict_slow_reader(&self, drained: Vec<QueuedMsg>) {
         drop(drained);
         if !self.evicted.swap(true, Ordering::AcqRel) {
@@ -1594,9 +1619,7 @@ impl Client {
         if let Some(s) = self.socket.lock().as_ref() {
             let _ = s.shutdown(std::net::Shutdown::Both);
         }
-        if let Some(s) = self.wg_socket.lock().as_ref() {
-            let _ = s.shutdown(std::net::Shutdown::Both);
-        }
+        self.shutdown_remote();
     }
 
     fn permits_outbound(&self, msg: &ServerMessage) -> bool {
@@ -4026,10 +4049,12 @@ pub struct Daemon {
     pub tailnet: Arc<crate::tailnet::Tailnet>,
     #[cfg(test)]
     test_ssh_peer_pids: Mutex<HashSet<u32>>,
-    /// Shared count of connected Unix + WireGuard clients against `MAX_ACTIVE_CLIENTS`.
+    /// Shared count of connected Unix, WireGuard, and Iroh clients against `MAX_ACTIVE_CLIENTS`.
     pub active_clients: Arc<AtomicUsize>,
     /// Serving directly over userspace WireGuard (`[wireguard.listen]`).
     pub wireguard: Arc<crate::wireguard::WireGuardServer>,
+    /// Serving peer-to-peer over Iroh QUIC (`[iroh.listen]`).
+    pub iroh: Arc<crate::iroh::IrohServer>,
     /// Panes with a notification nobody has read yet (see `pane_read`).
     pub(super) unread: Mutex<HashSet<PaneId>>,
     pub(super) ai_rx: Receiver<AiJob>,
@@ -4387,6 +4412,14 @@ impl Daemon {
         let wireguard = Arc::new(crate::wireguard::WireGuardServer::new(Arc::clone(
             &active_clients,
         )));
+        #[cfg(not(test))]
+        let iroh_dir = thurm_config::config_dir();
+        #[cfg(test)]
+        let iroh_dir = state_dir.join("iroh");
+        let iroh = Arc::new(crate::iroh::IrohServer::new_in_dir(
+            Arc::clone(&active_clients),
+            iroh_dir,
+        ));
         let policy_audit_max = config.agents.policy.audit_max_entries;
         let ai = ai::Model::new();
         ai.configure(config.ai.clone());
@@ -4454,6 +4487,7 @@ impl Daemon {
             test_ssh_peer_pids: Mutex::new(HashSet::new()),
             active_clients,
             wireguard,
+            iroh,
             unread: Mutex::new(HashSet::new()),
             ai_rx: ai_channel.1,
             store,
@@ -4500,6 +4534,7 @@ impl Daemon {
             presence: Mutex::new(share::PresenceRegistry::default()),
         });
         daemon.wireguard.bind_daemon(&daemon);
+        daemon.iroh.bind_daemon(&daemon);
         daemon.ext_config_applied();
         daemon
     }
@@ -4518,6 +4553,7 @@ impl Daemon {
         self.shutdown.store(true, Ordering::Release);
         self.shutting_down.store(true, Ordering::Release);
         self.wireguard.stop();
+        self.iroh.stop();
         self.drain_undo_quarantine();
         for pane in self.all_panes() {
             let stale = pane.state.lock().take_suspended_file();
@@ -5419,6 +5455,9 @@ impl Daemon {
         self.tailnet.configure(&cfg.tailscale);
         if let Err(e) = self.wireguard.configure(&cfg.wireguard_listen) {
             log::warn!("wireguard listener configuration failed: {e}");
+        }
+        if let Err(e) = self.iroh.configure(&cfg.iroh_listen) {
+            log::warn!("iroh listener configuration failed: {e}");
         }
         let session_titles = cfg.agents.session_titles;
         let audit_max_entries = cfg.agents.policy.audit_max_entries;

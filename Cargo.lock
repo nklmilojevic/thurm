@@ -4416,6 +4416,7 @@ dependencies = [
  "thurm-client",
  "thurm-config",
  "thurm-ffi",
+ "thurm-iroh",
  "thurm-lua",
  "thurm-proto",
  "thurm-remote",
