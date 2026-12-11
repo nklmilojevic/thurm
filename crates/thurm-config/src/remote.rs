@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::edit::{check_edit, config_read_only, edit_config, overlay_holds};
+use crate::iroh::{IrohRemoteTarget, validate_iroh_remote};
 use crate::overlay;
 use crate::paths::config_path;
 
@@ -53,6 +54,9 @@ pub struct RemoteConfig {
     /// installing, the doctor and handoff, when it has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tailnet: Option<String>,
+    /// Reach the daemon peer-to-peer over Iroh QUIC (`mode = "thurmd"` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh: Option<IrohRemoteTarget>,
     /// The daemon's identifier as it was when the host was added, to refuse adding the same
     /// daemon under a second name. Dropped when the host's `host`, `tailnet` or `socket` is
     /// changed ([`with_remote_setting`]).
@@ -102,6 +106,7 @@ impl Default for RemoteConfig {
             enabled: true,
             clipboard_read: ClipboardRead::default(),
             tailnet: None,
+            iroh: None,
             daemon_id: None,
             forward_links: true,
             icon: None,
@@ -287,6 +292,7 @@ impl RemoteConfig {
             enabled: record.enabled,
             clipboard_read: ClipboardRead::Ask,
             tailnet,
+            iroh: None,
             daemon_id: record
                 .daemon_id
                 .as_deref()
@@ -337,11 +343,14 @@ impl RemoteConfig {
                 self.name, wg_name
             ));
         }
+        if let Some(iroh) = &self.iroh {
+            validate_iroh_remote(iroh).map_err(|e| format!("remote {:?}: {e}", self.name))?;
+        }
         match self.mode {
             RemoteMode::Thurmd => {
-                if self.host.trim().is_empty() && self.tailnet.is_none() {
+                if self.host.trim().is_empty() && self.tailnet.is_none() && self.iroh.is_none() {
                     return Err(format!(
-                        "remote {:?} needs a host (its ssh target) or a tailnet address",
+                        "remote {:?} needs a host (its ssh target), a tailnet address, or an iroh target",
                         self.name
                     ));
                 }
@@ -388,6 +397,12 @@ impl RemoteConfig {
                 if self.tailnet.is_some() {
                     return Err(format!(
                         "remote {:?} with mode = \"direct\" cannot set a tailnet daemon URL (put *.ts.net in host instead)",
+                        self.name
+                    ));
+                }
+                if self.iroh.is_some() {
+                    return Err(format!(
+                        "remote {:?} with mode = \"direct\" cannot set an iroh target (iroh requires mode = \"thurmd\")",
                         self.name
                     ));
                 }
@@ -840,6 +855,14 @@ pub fn with_remote_added(text: &str, remote: &RemoteConfig) -> Result<String, St
     if let Some(tailnet) = &remote.tailnet {
         t["tailnet"] = toml_edit::value(tailnet.as_str());
     }
+    if let Some(iroh) = &remote.iroh {
+        let mut inline = toml_edit::InlineTable::new();
+        inline.insert("endpoint_id", iroh.endpoint_id.as_str().into());
+        if let Some(relay_url) = &iroh.relay_url {
+            inline.insert("relay_url", relay_url.as_str().into());
+        }
+        t["iroh"] = toml_edit::Item::Value(toml_edit::Value::InlineTable(inline));
+    }
     if !remote.enabled {
         t["enabled"] = toml_edit::value(false);
     }
@@ -982,8 +1005,10 @@ pub fn with_remote_setting(
         .get(key)
         .and_then(toml_edit::Item::as_str)
         .unwrap_or("");
-    if matches!(key, "host" | "tailnet" | "socket" | "wireguard" | "mode")
-        && old.trim() != value.as_str().unwrap_or("").trim()
+    if matches!(
+        key,
+        "host" | "tailnet" | "iroh" | "socket" | "wireguard" | "mode"
+    ) && old.trim() != value.as_str().unwrap_or("").trim()
     {
         table.remove("daemon_id");
     }

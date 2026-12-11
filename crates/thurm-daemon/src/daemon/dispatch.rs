@@ -138,6 +138,8 @@ impl Daemon {
                 | Request::TailscaleLogin
                 | Request::TailscaleLogout
                 | Request::TailscaleRename { .. }
+                | Request::IrohStatus
+                | Request::IrohAuthorizePeer { .. }
                 | Request::Ui(
                     thurm_proto::UiCommand::BrowserOpen { .. }
                     | thurm_proto::UiCommand::BrowserNavigate { .. }
@@ -721,8 +723,11 @@ impl Daemon {
                         || ssh_peer
                         || self.came_through_tailnet_helper(client)
                         || client.principal.lock().as_ref().is_some_and(|p| {
-                            p.kind == thurm_proto::PrincipalKind::WireGuard
-                                && p.node.as_deref().is_some_and(|k| !k.is_empty())
+                            matches!(
+                                p.kind,
+                                thurm_proto::PrincipalKind::WireGuard
+                                    | thurm_proto::PrincipalKind::Iroh
+                            ) && p.node.as_deref().is_some_and(|k| !k.is_empty())
                         });
                     client.clip_verified.store(verified, Ordering::Relaxed);
                 }
@@ -1506,6 +1511,10 @@ impl Daemon {
             Request::TailscaleLogout => self.tailnet.logout().map(Response::TailscaleStatus),
             Request::TailscaleRename { hostname } => {
                 self.tailnet.rename(hostname).map(Response::TailscaleStatus)
+            }
+            Request::IrohStatus => Ok(Response::IrohStatus(thurm_proto::IrohStatus::default())),
+            Request::IrohAuthorizePeer { .. } => {
+                Err("iroh listener is not yet enabled in this daemon build".into())
             }
             Request::Whoami => Ok(Response::Whoami(
                 client.principal.lock().clone().unwrap_or_default(),

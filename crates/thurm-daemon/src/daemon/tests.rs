@@ -15395,4 +15395,106 @@ mod ai_and_replay_tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn iroh_principal_fail_closed_and_local_only_rpcs() {
+        let dir = std::env::temp_dir().join(format!("thurm-iroh-policy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        let (local, rx_local) = daemon.add_client();
+        *local.principal.lock() = Some(thurm_proto::Principal {
+            kind: thurm_proto::PrincipalKind::Peer,
+            uid: Some(unsafe { libc::getuid() }),
+            display: "me".into(),
+            ..Default::default()
+        });
+        daemon.handle(&local, 1, Request::IrohStatus);
+        assert!(matches!(
+            rx_local.try_recv(),
+            Ok(ServerMessage::Response {
+                id: 1,
+                result: Ok(Response::IrohStatus(s))
+            }) if !s.enabled && !s.running
+        ));
+        daemon.handle(
+            &local,
+            2,
+            Request::IrohAuthorizePeer {
+                name: "iphone".into(),
+                endpoint_id: "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6"
+                    .into(),
+            },
+        );
+        assert!(matches!(
+            rx_local.try_recv(),
+            Ok(ServerMessage::Response {
+                id: 2,
+                result: Err(e)
+            }) if e.contains("not yet enabled")
+        ));
+
+        let (iroh_client, rx_iroh) = daemon.add_client();
+        *iroh_client.principal.lock() = Some(thurm_proto::Principal {
+            kind: thurm_proto::PrincipalKind::Iroh,
+            display: "iphone".into(),
+            node: Some(
+                "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6".into(),
+            ),
+            via: Some("iroh".into()),
+            ..Default::default()
+        });
+        daemon.handle(&iroh_client, 3, Request::IrohStatus);
+        assert!(matches!(
+            rx_iroh.try_recv(),
+            Ok(ServerMessage::Response {
+                id: 3,
+                result: Err(e)
+            }) if e.contains("not allowed")
+        ));
+        daemon.handle(
+            &iroh_client,
+            4,
+            Request::IrohAuthorizePeer {
+                name: "x".into(),
+                endpoint_id: "1111111111111111111111111111111111111111111111111111111111111111"
+                    .into(),
+            },
+        );
+        assert!(matches!(
+            rx_iroh.try_recv(),
+            Ok(ServerMessage::Response {
+                id: 4,
+                result: Err(e)
+            }) if e.contains("not allowed")
+        ));
+        iroh_client.mobile.store(true, Ordering::Relaxed);
+        assert!(iroh_client.is_trusted_mobile_ui_with(false, |_| false));
+        iroh_client.mobile.store(false, Ordering::Relaxed);
+        iroh_client.ui.store(true, Ordering::Relaxed);
+        iroh_client.passive_ui.store(true, Ordering::Relaxed);
+        assert!(iroh_client.is_trusted_remote_desktop_ui_with(false, |_| false));
+
+        // Empty/missing node fails closed for PrincipalKind::Iroh.
+        let (iroh_anon, _rx_anon) = daemon.add_client();
+        *iroh_anon.principal.lock() = Some(thurm_proto::Principal {
+            kind: thurm_proto::PrincipalKind::Iroh,
+            node: Some(String::new()),
+            ..Default::default()
+        });
+        iroh_anon.mobile.store(true, Ordering::Relaxed);
+        assert!(!iroh_anon.is_trusted_mobile_ui_with(true, |_| true));
+        iroh_anon.mobile.store(false, Ordering::Relaxed);
+        iroh_anon.ui.store(true, Ordering::Relaxed);
+        iroh_anon.passive_ui.store(true, Ordering::Relaxed);
+        assert!(!iroh_anon.is_trusted_remote_desktop_ui_with(true, |_| true));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -216,6 +216,14 @@ fn describe_principal(p: &Principal) -> String {
             out.push('\n');
             out
         }
+        PrincipalKind::Iroh => {
+            let mut out = format!("{} over Iroh", p.display);
+            if let Some(node) = &p.node {
+                out.push_str(&format!(" ({node})"));
+            }
+            out.push('\n');
+            out
+        }
     }
 }
 

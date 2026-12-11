@@ -541,6 +541,12 @@ fn handle_connected_client(
             principal.display,
             principal.remote_addr.as_deref().unwrap_or("?")
         ),
+        thurm_proto::PrincipalKind::Iroh => log::info!(
+            "client {} is {} over Iroh ({})",
+            client.id,
+            principal.display,
+            principal.node.as_deref().unwrap_or("?")
+        ),
         thurm_proto::PrincipalKind::Peer => {}
     }
     *client.peer_pid.lock() = peer_pid;

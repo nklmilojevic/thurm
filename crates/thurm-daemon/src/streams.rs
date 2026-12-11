@@ -113,7 +113,7 @@ fn same_principal(a: &Principal, b: &Principal) -> bool {
                                     .is_some_and(|r| l.eq_ignore_ascii_case(r))
                         }))
             }
-            PrincipalKind::WireGuard => {
+            PrincipalKind::WireGuard | PrincipalKind::Iroh => {
                 a.node.as_deref().is_some_and(|k| !k.is_empty()) && a.node == b.node
             }
         }

@@ -39,7 +39,9 @@ pub use share::{
     ShareScope, ShareSessionState, ct_eq_32, validate_control_reason, validate_share_id,
     validate_share_label, validate_share_secret, validate_share_ttl,
 };
-pub use tailnet::{IngressPreamble, Principal, PrincipalKind, TailscaleStatus};
+pub use tailnet::{
+    IngressPreamble, IrohPeerInfo, IrohStatus, Principal, PrincipalKind, TailscaleStatus,
+};
 pub use todo::{
     TODO_MAX_GROUPS, TODO_MAX_ITEMS, TODO_MAX_LISTS, TODO_MAX_NAME_BYTES, TODO_MAX_TEXT_BYTES,
     TODO_MAX_TITLE_BYTES, TodoGroup, TodoItem, TodoList, TodoListKey, TodoOp, TodoStatus,
@@ -1505,6 +1507,15 @@ pub enum Request {
         #[serde(default)]
         row: Option<u16>,
     },
+    /// Status of the daemon's Iroh peer-to-peer QUIC listener. Local-only.
+    /// Answers [`Response::IrohStatus`].
+    IrohStatus,
+    /// Authorize a paired Iroh peer (`name`, `endpoint_id`) on this daemon. Local-only.
+    /// Answers [`Response::IrohStatus`].
+    IrohAuthorizePeer {
+        name: String,
+        endpoint_id: String,
+    },
 }
 
 /// Extended action for [`Request::AnswerPermissionWith`].
@@ -1822,6 +1833,9 @@ pub enum Response {
     /// Current connection's share session state ([`Request::AuthenticateShare`],
     /// [`Request::RequestShareControl`], [`Request::ShareStatus`]).
     ShareSession(ShareSessionState),
+    /// Status of the daemon's Iroh peer-to-peer QUIC listener ([`Request::IrohStatus`],
+    /// [`Request::IrohAuthorizePeer`]).
+    IrohStatus(IrohStatus),
 }
 
 /// Redacted asciicast v2 (`.cast`) session recording returned by [`Request::ExportReplay`]
@@ -5627,5 +5641,53 @@ mod tests {
             let back: Event = postcard::from_bytes(&bytes).unwrap();
             assert_eq!(to_json(&back), to_json(&ev));
         }
+    }
+
+    #[test]
+    fn iroh_rpc_postcard_and_json_roundtrip() {
+        fn to_json(v: &impl Serialize) -> String {
+            serde_json::to_string(v).unwrap()
+        }
+
+        let reqs = [
+            Request::IrohStatus,
+            Request::IrohAuthorizePeer {
+                name: "iphone".into(),
+                endpoint_id: "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6"
+                    .into(),
+            },
+        ];
+        for req in reqs {
+            let env_bytes = postcard::to_allocvec(&Envelope {
+                id: 7,
+                request: req.clone(),
+            })
+            .unwrap();
+            let back: Envelope = postcard::from_bytes(&env_bytes).unwrap();
+            assert_eq!(to_json(&back.request), to_json(&req));
+            let json = serde_json::to_string(&req).unwrap();
+            let parsed: Request = serde_json::from_str(&json).unwrap();
+            assert_eq!(to_json(&parsed), json);
+        }
+
+        let resp = Response::IrohStatus(IrohStatus {
+            enabled: true,
+            running: true,
+            endpoint_id: Some(
+                "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6".into(),
+            ),
+            relay_url: Some("https://relay.example.com".into()),
+            paired_peers: vec![IrohPeerInfo {
+                name: Some("iphone".into()),
+                endpoint_id: "1111111111111111111111111111111111111111111111111111111111111111"
+                    .into(),
+                source: "paired".into(),
+            }],
+            error: None,
+        });
+        let bytes = postcard::to_allocvec(&resp).unwrap();
+        assert_eq!(bytes[0], 54u8);
+        let back: Response = postcard::from_bytes(&bytes).unwrap();
+        assert_eq!(to_json(&back), to_json(&resp));
     }
 }
