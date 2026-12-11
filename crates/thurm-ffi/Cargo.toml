@@ -16,6 +16,7 @@ thurm-config.workspace = true
 thurm-client.workspace = true
 thurm-term.workspace = true
 thurm-remote.workspace = true
+thurm-iroh.workspace = true
 thurm-wg.workspace = true
 thurm-ssh.workspace = true
 thurm-tailnet-client = { workspace = true, optional = true }
@@ -26,6 +27,7 @@ parking_lot = { workspace = true, features = ["arc_lock", "send_guard"] }
 serde_json.workspace = true
 log.workspace = true
 libc.workspace = true
+zeroize = "1.9"
 
 [features]
 default = ["desktop"]

@@ -2,6 +2,7 @@
 
 #![allow(non_camel_case_types, clippy::missing_safety_doc)]
 
+mod iroh;
 #[cfg(feature = "mobile")]
 mod mobile;
 #[cfg(feature = "mobile")]
