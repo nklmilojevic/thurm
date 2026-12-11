@@ -55,6 +55,12 @@ impl IrohStream {
             .is_none_or(|c| c.close_reason().is_some())
     }
 
+    /// Returns the underlying QUIC connection's process-local stable identifier, or `None` if
+    /// the connection has already been dropped.
+    pub fn connection_id(&self) -> Option<usize> {
+        self.conn.upgrade().map(|c| c.stable_id())
+    }
+
     /// Clones the underlying blocking stream handle (for separate reader/writer threads).
     pub fn try_clone(&self) -> io::Result<Self> {
         Ok(Self {

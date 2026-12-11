@@ -10,6 +10,7 @@ use iroh::{Endpoint, EndpointAddr, RelayMode, SecretKey};
 use parking_lot::Mutex;
 use thurm_client::ClientError;
 use thurm_client::stream::StreamOpener;
+use tokio::sync::watch;
 
 use crate::ALPN;
 use crate::bridge::bridge_bidi_stream;
@@ -41,6 +42,8 @@ struct IrohClientInner {
     handle: tokio::runtime::Handle,
     conns: Mutex<HashMap<PeerId, PeerSlot>>,
     closed: std::sync::atomic::AtomicBool,
+    shutdown_tx: Mutex<Option<watch::Sender<bool>>>,
+    shutdown_rx: watch::Receiver<bool>,
     rt: Mutex<Option<tokio::runtime::Runtime>>,
 }
 
@@ -58,21 +61,26 @@ impl IrohClientInner {
         {
             return;
         }
+        // Wake and cancel any in-flight `open_stream` dials immediately so shutdown never blocks
+        // waiting on a slow or hung dial holding a per-peer slot mutex.
+        if let Some(tx) = self.shutdown_tx.lock().take() {
+            let _ = tx.send(true);
+        }
         let slots: Vec<PeerSlot> = {
             let mut map = self.conns.lock();
             map.drain().map(|(_, slot)| slot).collect()
         };
+        for slot in slots {
+            if let Ok(mut guard) = slot.try_lock()
+                && let Some(conn) = guard.take()
+            {
+                conn.close(VarInt::from_u32(crate::CLOSE_SHUTDOWN), b"shutdown");
+            }
+        }
         if let Some(rt) = self.rt.lock().take() {
-            let ep = self.endpoint.clone();
-            rt.block_on(async {
-                for slot in slots {
-                    if let Some(conn) = slot.lock().await.take() {
-                        conn.close(VarInt::from_u32(crate::CLOSE_SHUTDOWN), b"shutdown");
-                    }
-                }
-                let _ = tokio::time::timeout(SHUTDOWN_CLOSE_TIMEOUT, ep.close()).await;
-            });
-            rt.shutdown_timeout(Duration::from_millis(250));
+            // Close the endpoint immediately (aborting any remaining in-flight dials/connections)
+            // and shut down the runtime safely even if dropped inside a Tokio worker.
+            crate::shutdown_runtime_safely(rt, self.endpoint.clone(), SHUTDOWN_CLOSE_TIMEOUT);
         }
     }
 
@@ -170,6 +178,7 @@ impl IrohClient {
 
         let endpoint_id = PeerId::from_inner(endpoint.id());
         let handle = rt.handle().clone();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         Ok(Self {
             inner: Arc::new(IrohClientInner {
@@ -178,6 +187,8 @@ impl IrohClient {
                 handle,
                 conns: Mutex::new(HashMap::new()),
                 closed: std::sync::atomic::AtomicBool::new(false),
+                shutdown_tx: Mutex::new(Some(shutdown_tx)),
+                shutdown_rx,
                 rt: Mutex::new(Some(rt)),
             }),
         })
@@ -211,29 +222,37 @@ impl IrohClient {
         let slot = self.inner.peer_slot(peer_id);
         let endpoint = self.inner.endpoint.clone();
         let rt_handle = self.inner.handle.clone();
+        let mut shutdown_rx = self.inner.shutdown_rx.clone();
 
         self.inner.handle.block_on(async move {
             let res = tokio::time::timeout(timeout, async move {
-                let mut guard = slot.lock().await;
-                if let Some(existing) = guard.as_ref() {
-                    if existing.close_reason().is_none()
-                        && let Ok((send, recv)) = existing.open_bi().await
-                    {
-                        return bridge_bidi_stream(&rt_handle, send, recv).map_err(IrohError::Io);
-                    }
-                    *guard = None;
-                }
+                tokio::select! {
+                    biased;
+                    _ = shutdown_rx.wait_for(|&closed| closed) => Err(IrohError::Closed),
+                    dial = async {
+                        let mut guard = slot.lock().await;
+                        if let Some(existing) = guard.as_ref() {
+                            if existing.close_reason().is_none()
+                                && let Ok((send, recv)) = existing.open_bi().await
+                            {
+                                return bridge_bidi_stream(&rt_handle, send, recv)
+                                    .map_err(IrohError::Io);
+                            }
+                            *guard = None;
+                        }
 
-                let conn = endpoint
-                    .connect(addr, ALPN)
-                    .await
-                    .map_err(|e| IrohError::Connect(e.to_string()))?;
-                let (send, recv) = conn
-                    .open_bi()
-                    .await
-                    .map_err(|e| IrohError::Stream(e.to_string()))?;
-                *guard = Some(conn);
-                bridge_bidi_stream(&rt_handle, send, recv).map_err(IrohError::Io)
+                        let conn = endpoint
+                            .connect(addr, ALPN)
+                            .await
+                            .map_err(|e| IrohError::Connect(e.to_string()))?;
+                        let (send, recv) = conn
+                            .open_bi()
+                            .await
+                            .map_err(|e| IrohError::Stream(e.to_string()))?;
+                        *guard = Some(conn);
+                        bridge_bidi_stream(&rt_handle, send, recv).map_err(IrohError::Io)
+                    } => dial,
+                }
             })
             .await;
 

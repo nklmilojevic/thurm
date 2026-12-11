@@ -1,7 +1,7 @@
 //! Configuration types and pure (`wasm32`-safe) validation for Iroh peer-to-peer QUIC transport.
 
 use std::collections::HashSet;
-use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 use serde::{Deserialize, Serialize};
 
@@ -201,24 +201,56 @@ fn validate_relay_authority(authority: &str) -> Result<(), String> {
         return Err("iroh relay_url must include a non-empty host".to_owned());
     }
     if !authority.starts_with('[') {
-        let trimmed = host.strip_suffix('.').unwrap_or(host);
-        if trimmed.is_empty() || trimmed.len() > 253 {
-            return Err("iroh relay_url has an invalid hostname".to_owned());
-        }
-        for label in trimmed.split('.') {
-            if label.is_empty()
-                || label.len() > 63
-                || label.starts_with('-')
-                || label.ends_with('-')
-                || !label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            {
+        // Canonical dotted-quad IPv4 (`192.0.2.1`) is accepted as-is by `url::Url` / `iroh::RelayUrl`.
+        if host.parse::<Ipv4Addr>().is_err() {
+            let trimmed = host.strip_suffix('.').unwrap_or(host);
+            if trimmed.is_empty() || trimmed.len() > 253 {
                 return Err("iroh relay_url has an invalid hostname".to_owned());
+            }
+            let mut last_label = "";
+            for label in trimmed.split('.') {
+                if label.is_empty()
+                    || label.len() > 63
+                    || label.starts_with('-')
+                    || label.ends_with('-')
+                    || !label
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    return Err("iroh relay_url has an invalid hostname".to_owned());
+                }
+                // Reject raw `xn--` labels because WHATWG URL / IDNA validation rejects malformed
+                // Punycode labels that an ASCII syntax check cannot distinguish without UTS #46 tables.
+                if label.len() >= 4 && label[..4].eq_ignore_ascii_case("xn--") {
+                    return Err("iroh relay_url hostname must not contain punycode xn-- labels".to_owned());
+                }
+                last_label = label;
+            }
+            // WHATWG URL (`url::Url` / `iroh::RelayUrl`) parses any host whose final label is a
+            // decimal/octal/hex number (`ends-in-a-number`) as an IPv4 address and rejects
+            // non-IPv4 forms like `999.999.999.999`, `1.2.3.4.5`, `foo.123`, or `0x10`.
+            if is_whatwg_ipv4_number_label(last_label) {
+                return Err("iroh relay_url has an invalid IPv4 or numeric-TLD host".to_owned());
             }
         }
     }
     Ok(())
+}
+
+fn is_whatwg_ipv4_number_label(label: &str) -> bool {
+    if label.is_empty() {
+        return false;
+    }
+    if label.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some(hex) = label
+        .strip_prefix("0x")
+        .or_else(|| label.strip_prefix("0X"))
+    {
+        return hex.bytes().all(|b| b.is_ascii_hexdigit());
+    }
+    false
 }
 
 /// Validates `[iroh.listen]` purely (without reading files on disk so `wasm32` and config parsing
@@ -320,6 +352,14 @@ mod tests {
             validate_iroh_relay_url("https://[2001:db8::1]:443").unwrap(),
             "https://[2001:db8::1]:443"
         );
+        assert_eq!(
+            validate_iroh_relay_url("https://192.0.2.1:8443").unwrap(),
+            "https://192.0.2.1:8443"
+        );
+        assert_eq!(
+            validate_iroh_relay_url("https://relay.example.com.").unwrap(),
+            "https://relay.example.com."
+        );
 
         for bad in [
             "",
@@ -338,6 +378,15 @@ mod tests {
             "https://-bad.example.com",
             "https://bad..example.com",
             "https://[not-ipv6]",
+            "https://999.999.999.999",
+            "https://1.2.3.4.5",
+            "https://foo.123",
+            "https://0x10",
+            "https://foo.0x1a",
+            "https://0177.0.0.1",
+            "https://127.0.0.1.",
+            "https://xn--",
+            "https://xn--invalid---.example.com",
         ] {
             assert!(
                 validate_iroh_relay_url(bad).is_err(),

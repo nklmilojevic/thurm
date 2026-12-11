@@ -114,8 +114,8 @@ pub struct PeerMeta {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct IrohTarget {
     endpoint_id: PeerId,
-    relay_url: Option<String>,
-    parsed_relay: Option<RelayUrl>,
+    relay_urls: Vec<String>,
+    parsed_relays: Vec<RelayUrl>,
     direct_addrs: Vec<SocketAddr>,
 }
 
@@ -124,33 +124,48 @@ impl IrohTarget {
     /// `thurm_config::validate_iroh_relay_url` (`https://`, no userinfo/query/fragment) and
     /// `iroh::RelayUrl` parsing.
     pub fn new(endpoint_id: PeerId, relay_url: Option<&str>) -> Result<Self, IrohError> {
-        let (canonical_relay, parsed_relay) = match relay_url {
-            Some(raw) => {
-                let normalized = thurm_config::validate_iroh_relay_url(raw)
-                    .map_err(IrohError::InvalidRelayUrl)?;
-                let parsed: RelayUrl = normalized
-                    .parse()
-                    .map_err(|e| IrohError::InvalidRelayUrl(format!("{e}")))?;
-                (Some(normalized), Some(parsed))
-            }
-            None => (None, None),
-        };
+        let mut relay_urls = Vec::new();
+        let mut parsed_relays = Vec::new();
+        if let Some(raw) = relay_url {
+            let normalized = thurm_config::validate_iroh_relay_url(raw)
+                .map_err(IrohError::InvalidRelayUrl)?;
+            let parsed: RelayUrl = normalized
+                .parse()
+                .map_err(|e| IrohError::InvalidRelayUrl(format!("{e}")))?;
+            relay_urls.push(normalized);
+            parsed_relays.push(parsed);
+        }
         Ok(Self {
             endpoint_id,
-            relay_url: canonical_relay,
-            parsed_relay,
+            relay_urls,
+            parsed_relays,
             direct_addrs: Vec::new(),
         })
     }
 
-    /// Constructs an [`IrohTarget`] from a live [`iroh::EndpointAddr`], preserving any direct IP
-    /// addresses and relay URL.
+    /// Constructs an [`IrohTarget`] from a live [`iroh::EndpointAddr`], preserving all direct IP
+    /// addresses and all validated relay URL hints.
     pub fn from_endpoint_addr(addr: &EndpointAddr) -> Result<Self, IrohError> {
         let peer_id = PeerId::from_bytes(addr.id.as_bytes())?;
-        let relay = addr.relay_urls().next().map(ToString::to_string);
-        let mut target = Self::new(peer_id, relay.as_deref())?;
-        target.direct_addrs = addr.ip_addrs().copied().collect();
-        Ok(target)
+        let mut relay_urls = Vec::new();
+        let mut parsed_relays = Vec::new();
+        for relay in addr.relay_urls() {
+            let normalized = thurm_config::validate_iroh_relay_url(relay.as_str())
+                .map_err(IrohError::InvalidRelayUrl)?;
+            let parsed: RelayUrl = normalized
+                .parse()
+                .map_err(|e| IrohError::InvalidRelayUrl(format!("{e}")))?;
+            if !parsed_relays.contains(&parsed) {
+                relay_urls.push(normalized);
+                parsed_relays.push(parsed);
+            }
+        }
+        Ok(Self {
+            endpoint_id: peer_id,
+            relay_urls,
+            parsed_relays,
+            direct_addrs: addr.ip_addrs().copied().collect(),
+        })
     }
 
     /// Attaches direct socket address hints (useful for local/loopback dialing without discovery).
@@ -163,8 +178,14 @@ impl IrohTarget {
         self.endpoint_id
     }
 
+    /// Primary relay URL hint, if any.
     pub fn relay_url(&self) -> Option<&str> {
-        self.relay_url.as_deref()
+        self.relay_urls.first().map(String::as_str)
+    }
+
+    /// All preserved relay URL hints in priority order.
+    pub fn relay_urls(&self) -> &[String] {
+        &self.relay_urls
     }
 
     pub fn direct_addrs(&self) -> &[SocketAddr] {
@@ -174,7 +195,7 @@ impl IrohTarget {
     /// Converts this validated target into an [`iroh::EndpointAddr`] for dialing.
     pub fn to_endpoint_addr(&self) -> EndpointAddr {
         let mut addr = EndpointAddr::new(self.endpoint_id.into_inner());
-        if let Some(relay) = &self.parsed_relay {
+        for relay in &self.parsed_relays {
             addr = addr.with_relay_url(relay.clone());
         }
         for &ip in &self.direct_addrs {
@@ -229,15 +250,19 @@ pub fn parse_secret_key_hex(raw: &str) -> Result<SecretKey, IrohError> {
     Ok(SecretKey::from_bytes(&bytes))
 }
 
-/// Parses a standard-base64 32-byte Ed25519 secret key seed, zeroizing intermediate buffers and
-/// never including key material in error messages.
+/// Parses a standard-base64 32-byte Ed25519 secret key seed, zeroizing intermediate buffers
+/// (even when decoding fails partway through) and never including key material in error messages.
 pub fn parse_secret_key_base64(raw: &str) -> Result<SecretKey, IrohError> {
     let trimmed = raw.trim();
-    let decoded = Zeroizing::new(
-        base64::engine::general_purpose::STANDARD
-            .decode(trimmed)
-            .map_err(|_| IrohError::InvalidSecretKey("invalid base64 secret key".to_owned()))?,
-    );
+    if trimmed.len() > 64 {
+        return Err(IrohError::InvalidSecretKey(
+            "base64 secret key must decode to exactly 32 bytes".to_owned(),
+        ));
+    }
+    let mut decoded = Zeroizing::new(Vec::new());
+    base64::engine::general_purpose::STANDARD
+        .decode_vec(trimmed, &mut decoded)
+        .map_err(|_| IrohError::InvalidSecretKey("invalid base64 secret key".to_owned()))?;
     if decoded.len() != 32 {
         return Err(IrohError::InvalidSecretKey(
             "base64 secret key must decode to exactly 32 bytes".to_owned(),

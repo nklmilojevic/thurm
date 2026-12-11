@@ -103,6 +103,14 @@ impl Daemon {
         })
     }
 
+    fn remote_not_allowed_error(client: &Client) -> String {
+        match client.principal.lock().as_ref().map(|p| p.kind) {
+            Some(thurm_proto::PrincipalKind::WireGuard) => "not allowed over wireguard".into(),
+            Some(thurm_proto::PrincipalKind::Iroh) => "not allowed over iroh".into(),
+            _ => "not allowed over the tailnet".into(),
+        }
+    }
+
     fn require_local_peer(&self, client: &Client, req: &Request) -> Result<(), String> {
         let strictly_verified_local = matches!(
             req,
@@ -122,7 +130,7 @@ impl Daemon {
                 | Request::AnswerShareControl { .. }
         );
         if strictly_verified_local && !client.is_verified_local_peer() {
-            return Err("not allowed over the tailnet".into());
+            return Err(Self::remote_not_allowed_error(client));
         }
         let privileged = matches!(
             req,
@@ -147,7 +155,7 @@ impl Daemon {
                 )
         );
         if privileged && !client.is_local_peer() {
-            return Err("not allowed over the tailnet".into());
+            return Err(Self::remote_not_allowed_error(client));
         }
         Ok(())
     }

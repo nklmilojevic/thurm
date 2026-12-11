@@ -9,20 +9,24 @@ use iroh::endpoint::{
 use parking_lot::RwLock;
 
 use crate::types::{PeerId, PeerMeta};
-use crate::{ALPN, CLOSE_REVOKED, CLOSE_SHUTDOWN, CLOSE_UNAUTHORIZED};
+use crate::{ALPN, CLOSE_REVOKED, CLOSE_SHUTDOWN, CLOSE_TOO_MANY_CONNS, CLOSE_UNAUTHORIZED};
 
 /// Maximum number of active connection handles retained per peer to bound memory.
-const MAX_TRACKED_CONNS_PER_PEER: usize = 64;
+pub(crate) const MAX_TRACKED_CONNS_PER_PEER: usize = 64;
 
 /// Thread-safe allowlist and active-connection tracker for an [`crate::IrohServerHandle`].
 #[derive(Debug)]
 pub(crate) struct PeerGate {
     allowed: RwLock<HashMap<PeerId, PeerMeta>>,
     active: RwLock<HashMap<PeerId, Vec<WeakConnectionHandle>>>,
+    max_tracked_conns_per_peer: usize,
 }
 
 impl PeerGate {
-    pub(crate) fn new(initial_peers: Vec<PeerMeta>) -> Self {
+    pub(crate) fn with_max_tracked_conns(
+        initial_peers: Vec<PeerMeta>,
+        max_tracked_conns_per_peer: usize,
+    ) -> Self {
         let mut allowed = HashMap::with_capacity(initial_peers.len());
         for peer in initial_peers {
             allowed.insert(peer.id, peer);
@@ -30,6 +34,7 @@ impl PeerGate {
         Self {
             allowed: RwLock::new(allowed),
             active: RwLock::new(HashMap::new()),
+            max_tracked_conns_per_peer: max_tracked_conns_per_peer.max(1),
         }
     }
 
@@ -117,15 +122,37 @@ impl PeerGate {
         let _ = close_handles(handles, CLOSE_SHUTDOWN, b"shutdown");
     }
 
-    fn track_connection(&self, id: PeerId, handle: WeakConnectionHandle) {
+    /// Atomically checks allowlist membership and registers `handle` for revocation tracking.
+    ///
+    /// Lock order matches `set_peers` / `revoke_peer` / `revoke_named` (`allowed` before `active`),
+    /// eliminating any race window between allowlist checks and connection registration.
+    ///
+    /// Never evicts a live connection handle from the revocation tracker: if the peer already has
+    /// `max_tracked_conns_per_peer` live connections after pruning dead/closed handles, the new
+    /// connection is rejected.
+    fn authorize_and_track(
+        &self,
+        id: PeerId,
+        handle: WeakConnectionHandle,
+    ) -> AfterHandshakeOutcome {
+        let allowed = self.allowed.read();
+        if !allowed.contains_key(&id) {
+            return AfterHandshakeOutcome::Reject {
+                error_code: VarInt::from_u32(CLOSE_UNAUTHORIZED),
+                reason: b"unauthorized".to_vec(),
+            };
+        }
         let mut active = self.active.write();
         let entry = active.entry(id).or_default();
-        entry.retain(|h| h.upgrade().is_some());
-        if entry.len() >= MAX_TRACKED_CONNS_PER_PEER {
-            let excess = entry.len() + 1 - MAX_TRACKED_CONNS_PER_PEER;
-            entry.drain(0..excess);
+        entry.retain(|h| h.upgrade().is_some_and(|c| c.close_reason().is_none()));
+        if entry.len() >= self.max_tracked_conns_per_peer {
+            return AfterHandshakeOutcome::Reject {
+                error_code: VarInt::from_u32(CLOSE_TOO_MANY_CONNS),
+                reason: b"too many connections".to_vec(),
+            };
         }
         entry.push(handle);
+        AfterHandshakeOutcome::Accept
     }
 }
 
@@ -154,23 +181,6 @@ impl EndpointHooks for GateHook {
             };
         }
         let peer_id = PeerId::from_inner(conn.remote_id());
-        if !self.0.allowed.read().contains_key(&peer_id) {
-            return AfterHandshakeOutcome::Reject {
-                error_code: VarInt::from_u32(CLOSE_UNAUTHORIZED),
-                reason: b"unauthorized".to_vec(),
-            };
-        }
-
-        // Track before re-checking the allowlist so a concurrent revocation cannot miss this
-        // connection in the window between the check and registration.
-        self.0.track_connection(peer_id, conn.weak_handle());
-        if !self.0.allowed.read().contains_key(&peer_id) {
-            return AfterHandshakeOutcome::Reject {
-                error_code: VarInt::from_u32(CLOSE_REVOKED),
-                reason: b"revoked".to_vec(),
-            };
-        }
-
-        AfterHandshakeOutcome::Accept
+        self.0.authorize_and_track(peer_id, conn.weak_handle())
     }
 }

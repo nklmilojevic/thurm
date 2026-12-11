@@ -15456,7 +15456,7 @@ mod ai_and_replay_tests {
             Ok(ServerMessage::Response {
                 id: 3,
                 result: Err(e)
-            }) if e.contains("not allowed")
+            }) if e == "not allowed over iroh"
         ));
         daemon.handle(
             &iroh_client,
@@ -15472,7 +15472,7 @@ mod ai_and_replay_tests {
             Ok(ServerMessage::Response {
                 id: 4,
                 result: Err(e)
-            }) if e.contains("not allowed")
+            }) if e == "not allowed over iroh"
         ));
         iroh_client.mobile.store(true, Ordering::Relaxed);
         assert!(iroh_client.is_trusted_mobile_ui_with(false, |_| false));
@@ -15481,19 +15481,21 @@ mod ai_and_replay_tests {
         iroh_client.passive_ui.store(true, Ordering::Relaxed);
         assert!(iroh_client.is_trusted_remote_desktop_ui_with(false, |_| false));
 
-        // Empty/missing node fails closed for PrincipalKind::Iroh.
-        let (iroh_anon, _rx_anon) = daemon.add_client();
-        *iroh_anon.principal.lock() = Some(thurm_proto::Principal {
-            kind: thurm_proto::PrincipalKind::Iroh,
-            node: Some(String::new()),
-            ..Default::default()
-        });
-        iroh_anon.mobile.store(true, Ordering::Relaxed);
-        assert!(!iroh_anon.is_trusted_mobile_ui_with(true, |_| true));
-        iroh_anon.mobile.store(false, Ordering::Relaxed);
-        iroh_anon.ui.store(true, Ordering::Relaxed);
-        iroh_anon.passive_ui.store(true, Ordering::Relaxed);
-        assert!(!iroh_anon.is_trusted_remote_desktop_ui_with(true, |_| true));
+        // Empty or missing (`None`) node fails closed for PrincipalKind::Iroh.
+        for bad_node in [Some(String::new()), None] {
+            let (iroh_anon, _rx_anon) = daemon.add_client();
+            *iroh_anon.principal.lock() = Some(thurm_proto::Principal {
+                kind: thurm_proto::PrincipalKind::Iroh,
+                node: bad_node,
+                ..Default::default()
+            });
+            iroh_anon.mobile.store(true, Ordering::Relaxed);
+            assert!(!iroh_anon.is_trusted_mobile_ui_with(true, |_| true));
+            iroh_anon.mobile.store(false, Ordering::Relaxed);
+            iroh_anon.ui.store(true, Ordering::Relaxed);
+            iroh_anon.passive_ui.store(true, Ordering::Relaxed);
+            assert!(!iroh_anon.is_trusted_remote_desktop_ui_with(true, |_| true));
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

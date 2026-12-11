@@ -1,17 +1,48 @@
+use std::collections::HashSet;
 use std::io::{ErrorKind, Read, Write};
-use std::net::Shutdown;
+use std::net::{Shutdown, UdpSocket};
+use std::os::unix::net::UnixStream;
 use std::str::FromStr;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
+use crossbeam_channel::{RecvTimeoutError, TryRecvError};
 use thurm_client::stream::StreamOpener;
 use thurm_iroh::{
-    IrohClient, IrohClientConfig, IrohServerConfig, IrohServerHandle, IrohTarget, PeerId, PeerMeta,
-    PeerSource, encode_secret_key_hex, generate_secret_key, parse_secret_key_base64,
-    parse_secret_key_hex, secret_key_from_bytes,
+    EndpointAddr, IrohClient, IrohClientConfig, IrohError, IrohServerConfig, IrohServerHandle,
+    IrohTarget, PeerId, PeerMeta, PeerSource, encode_secret_key_hex, generate_secret_key,
+    parse_secret_key_base64, parse_secret_key_hex, secret_key_from_bytes,
 };
+
+fn assert_rejected_dial(res: Result<UnixStream, IrohError>) {
+    match res {
+        Err(err) => assert!(
+            !matches!(err, IrohError::Timeout),
+            "expected explicit rejection error, not timeout: {err:?}"
+        ),
+        Ok(mut s) => {
+            // If `open_bi` raced ahead of the server's `CONNECTION_CLOSE` frame, probing must
+            // observe immediate closure/reset — NEVER a read timeout (which would mean the
+            // connection silently remained open).
+            s.set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("set_read_timeout on probe stream");
+            let _ = s.write_all(b"probe");
+            let mut buf = [0u8; 16];
+            let read_res = s.read(&mut buf);
+            assert!(
+                matches!(read_res, Ok(0))
+                    || matches!(
+                        read_res,
+                        Err(ref e)
+                            if !matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+                    ),
+                "rejected stream must close without timing out or yielding data: {read_res:?}"
+            );
+        }
+    }
+}
 
 fn loopback_server(peers: Vec<PeerMeta>) -> (IrohServerHandle, thurm_iroh::IrohAcceptStream) {
     let cfg = IrohServerConfig {
@@ -97,10 +128,12 @@ fn concurrent_multiplexed_streams_via_stream_opener() {
     const STREAM_COUNT: usize = 6;
     let srv_thread = thread::spawn(move || {
         let mut workers = Vec::new();
+        let mut conn_ids = HashSet::new();
         for _ in 0..STREAM_COUNT {
             let mut s = accept
                 .accept_timeout(Duration::from_secs(5))
                 .expect("accept multiplexed stream");
+            conn_ids.insert(s.connection_id().expect("live connection id"));
             workers.push(thread::spawn(move || {
                 let mut msg = [0u8; 16];
                 s.read_exact(&mut msg).expect("srv read");
@@ -110,6 +143,11 @@ fn concurrent_multiplexed_streams_via_stream_opener() {
         for w in workers {
             w.join().expect("srv worker");
         }
+        assert_eq!(
+            conn_ids.len(),
+            1,
+            "all concurrent streams to the same peer must multiplex onto one QUIC connection: {conn_ids:?}"
+        );
     });
 
     let mut cli_threads = Vec::new();
@@ -144,19 +182,7 @@ fn unauthorized_peer_is_rejected_before_accept() {
     let target = loopback_target(&server);
 
     // EndpointHooks::after_handshake rejects the rogue peer before accept() ever yields it.
-    let res = rogue.open_stream(&target, Duration::from_secs(3));
-    if let Ok(mut s) = res {
-        // Even if open_bi raced ahead of the close frame, writing/reading must fail with EOF/error
-        // and the server accept queue must remain empty.
-        let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
-        let _ = s.write_all(b"probe");
-        let mut buf = [0u8; 16];
-        let read_res = s.read(&mut buf);
-        assert!(
-            matches!(read_res, Ok(0) | Err(_)),
-            "rogue stream must not receive application data: {read_res:?}"
-        );
-    }
+    assert_rejected_dial(rogue.open_stream(&target, Duration::from_secs(3)));
 
     assert!(
         accept.accept_timeout(Duration::from_millis(250)).is_err(),
@@ -203,7 +229,10 @@ fn revoke_peer_and_revoke_named_drop_active_streams_and_block_reconnect() {
     srv_a.read_exact(&mut init_a).expect("read init A");
     assert_eq!(&init_a, b"hi-a");
 
-    // Block reader thread on srv_a, then revoke peer A.
+    // Block reader thread on srv_a with a bounded read timeout, then revoke peer A.
+    srv_a
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set_read_timeout A");
     let reader_a = thread::spawn(move || {
         let mut buf = [0u8; 32];
         let start = Instant::now();
@@ -222,9 +251,11 @@ fn revoke_peer_and_revoke_named_drop_active_streams_and_block_reconnect() {
     );
     assert!(conn_closed);
 
-    // Reconnect attempt from revoked peer A must fail and never appear on accept.
-    client_a.disconnect_peer(&id_a);
-    let _ = client_a.open_stream(&target, Duration::from_secs(2));
+    // Reconnect attempt from revoked peer A after clearing its pooled connection must fail
+    // explicitly and never appear on accept.
+    client_a.disconnect_peer(&server.endpoint_id());
+    thread::sleep(Duration::from_millis(50));
+    assert_rejected_dial(client_a.open_stream(&target, Duration::from_secs(3)));
     assert!(
         accept.accept_timeout(Duration::from_millis(250)).is_err(),
         "revoked peer A must not be accepted again"
@@ -242,6 +273,9 @@ fn revoke_peer_and_revoke_named_drop_active_streams_and_block_reconnect() {
     srv_b.read_exact(&mut init_b).expect("read init B");
     assert_eq!(&init_b, b"hi-b");
 
+    srv_b
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set_read_timeout B");
     let reader_b = thread::spawn(move || {
         let mut buf = [0u8; 32];
         let n = srv_b.read(&mut buf).expect("blocked read B EOF");
@@ -337,36 +371,47 @@ fn server_shutdown_and_client_disconnect_peer() {
     a1.read_exact(&mut b1).unwrap();
     assert_eq!(&b1, b"1");
 
-    // disconnect_peer clears the pooled connection; next open_stream reconnects cleanly.
+    // disconnect_peer closes the original pooled connection; next open_stream reconnects cleanly.
+    a1.set_read_timeout(Some(Duration::from_secs(3)))
+        .expect("set_read_timeout a1");
+    let orig_conn_id = a1.connection_id().expect("a1 conn id");
     client.disconnect_peer(&server.endpoint_id());
-    thread::sleep(Duration::from_millis(50));
+
+    let mut eof_buf = [0u8; 8];
+    assert_eq!(
+        a1.read(&mut eof_buf).expect("a1 wakes with EOF on disconnect_peer"),
+        0
+    );
+    assert!(
+        a1.is_connection_closed(),
+        "disconnect_peer must close the original QUIC connection"
+    );
 
     let mut s2 = client
         .open_stream(&target, Duration::from_secs(5))
         .expect("open 2 after disconnect_peer");
     s2.write_all(b"2").unwrap();
     let mut a2 = accept.accept_timeout(Duration::from_secs(5)).unwrap();
+    assert_ne!(
+        a2.connection_id(),
+        Some(orig_conn_id),
+        "reconnected stream should run on a new QUIC connection"
+    );
     let mut b2 = [0u8; 1];
     a2.read_exact(&mut b2).unwrap();
     assert_eq!(&b2, b"2");
 
-    // Server shutdown terminates accept() cleanly and is idempotent.
+    // Server shutdown terminates accept() cleanly with None and is idempotent.
     server.shutdown();
     server.shutdown();
-    assert!(accept.accept_timeout(Duration::from_secs(2)).is_none_or_err());
+    assert_eq!(
+        accept.accept_timeout(Duration::from_secs(2)).unwrap_err(),
+        RecvTimeoutError::Disconnected
+    );
+    assert!(accept.accept().is_none());
 
     client.shutdown();
     client.shutdown();
-}
-
-trait AcceptOutcomeExt {
-    fn is_none_or_err(&self) -> bool;
-}
-
-impl AcceptOutcomeExt for Result<thurm_iroh::IrohStream, crossbeam_channel::RecvTimeoutError> {
-    fn is_none_or_err(&self) -> bool {
-        self.is_err()
-    }
 }
 
 #[test]
@@ -443,6 +488,8 @@ fn allow_peer_and_set_peers_update_live_connections() {
     assert_eq!(srv.peer_name(), Some("tablet"));
 
     // Replacing allowlist without client_id immediately closes active stream.
+    srv.set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set_read_timeout srv");
     let reader = thread::spawn(move || {
         let mut out = [0u8; 16];
         srv.read(&mut out).expect("EOF on set_peers removal")
@@ -453,4 +500,174 @@ fn allow_peer_and_set_peers_update_live_connections() {
 
     client.shutdown();
     server.shutdown();
+}
+
+#[test]
+fn queued_stream_is_discarded_when_peer_is_revoked_before_accept() {
+    let client_key = generate_secret_key();
+    let client_id = PeerId::from_inner(client_key.public());
+    let (server, accept) = loopback_server(vec![PeerMeta {
+        id: client_id,
+        name: Some("queued-peer".into()),
+        source: PeerSource::Paired,
+    }]);
+    let client = loopback_client(client_key);
+    let target = loopback_target(&server);
+
+    // Open a stream and write bytes so the server accepts the QUIC stream into the accept channel,
+    // without consuming it from `IrohAcceptStream` yet.
+    let mut cli = client
+        .open_stream(&target, Duration::from_secs(5))
+        .expect("open queued stream");
+    cli.write_all(b"queued").expect("write queued");
+    thread::sleep(Duration::from_millis(100));
+
+    // Revoke the peer BEFORE the daemon calls accept().
+    let closed = server.revoke_peer(&client_id);
+    assert!(closed >= 1);
+
+    // Both try_accept() and accept_timeout() must discard the revoked queued stream.
+    assert!(matches!(accept.try_accept(), Err(TryRecvError::Empty)));
+    assert_eq!(
+        accept.accept_timeout(Duration::from_millis(200)).unwrap_err(),
+        RecvTimeoutError::Timeout
+    );
+
+    client.shutdown();
+    server.shutdown();
+}
+
+#[test]
+fn drop_client_and_server_inside_tokio_runtime_does_not_panic() {
+    // Multi-threaded Tokio runtime: dropping on both block_on and a spawned worker task must not panic.
+    let (server_mt, _accept_mt) = loopback_server(vec![]);
+    let client_mt = loopback_client(generate_secret_key());
+    let mt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    mt.block_on(async move {
+        tokio::spawn(async move {
+            drop(client_mt);
+            drop(server_mt);
+        })
+        .await
+        .expect("drop on multi-thread worker must not panic");
+    });
+
+    // Current-thread Tokio runtime: dropping directly inside block_on must not panic.
+    let (server_ct, _accept_ct) = loopback_server(vec![]);
+    let client_ct = loopback_client(generate_secret_key());
+    let ct = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    ct.block_on(async move {
+        drop(client_ct);
+        drop(server_ct);
+    });
+}
+
+#[test]
+fn client_shutdown_does_not_wait_for_inflight_dial() {
+    let client = loopback_client(generate_secret_key());
+    // Reserve an unused loopback UDP port (nothing listens on it after drop).
+    let dead_addr = {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sock.local_addr().unwrap()
+    };
+    let unreachable_peer = PeerId::from_inner(generate_secret_key().public());
+    let unreachable_target = IrohTarget::new(unreachable_peer, None)
+        .unwrap()
+        .with_direct_addrs([dead_addr]);
+
+    let cli_clone = client.clone();
+    let dial_thread = thread::spawn(move || {
+        let start = Instant::now();
+        let res = cli_clone.open_stream(&unreachable_target, Duration::from_secs(30));
+        (res, start.elapsed())
+    });
+
+    // Let the dial enter `slot.lock().await` and start `endpoint.connect(...)`.
+    thread::sleep(Duration::from_millis(100));
+
+    let shutdown_start = Instant::now();
+    client.shutdown();
+    let shutdown_elapsed = shutdown_start.elapsed();
+    assert!(
+        shutdown_elapsed < Duration::from_secs(3),
+        "client.shutdown() stalled on an in-flight dial: {shutdown_elapsed:?}"
+    );
+
+    let (dial_res, dial_elapsed) = dial_thread.join().expect("dial thread");
+    assert!(
+        matches!(dial_res, Err(IrohError::Closed | IrohError::Connect(_))),
+        "expected cancelled/closed dial error, got {dial_res:?}"
+    );
+    assert!(
+        dial_elapsed < Duration::from_secs(3),
+        "in-flight dial was not cancelled promptly on shutdown: {dial_elapsed:?}"
+    );
+}
+
+#[test]
+fn from_endpoint_addr_preserves_multiple_relay_hints_and_matches_iroh_relay_parser() {
+    let sk = generate_secret_key();
+    let id = PeerId::from_inner(sk.public());
+    let r1: iroh::RelayUrl = "https://relay1.example.com/".parse().unwrap();
+    let r2: iroh::RelayUrl = "https://relay2.example.com:8443/prefix/".parse().unwrap();
+    let addr = EndpointAddr::new(sk.public())
+        .with_relay_url(r1.clone())
+        .with_relay_url(r2.clone());
+
+    let target = IrohTarget::from_endpoint_addr(&addr).expect("preserve all relay hints");
+    assert_eq!(target.endpoint_id(), id);
+    assert_eq!(target.relay_urls().len(), 2);
+    assert!(target.relay_urls().contains(&r1.to_string()));
+    assert!(target.relay_urls().contains(&r2.to_string()));
+    assert_eq!(target.relay_url(), target.relay_urls().first().map(String::as_str));
+
+    let roundtripped = target.to_endpoint_addr();
+    let rt_relays: HashSet<iroh::RelayUrl> = roundtripped.relay_urls().cloned().collect();
+    assert_eq!(rt_relays.len(), 2);
+    assert!(rt_relays.contains(&r1));
+    assert!(rt_relays.contains(&r2));
+
+    // Config-time validator and dial-time `iroh::RelayUrl::from_str` agree on valid and invalid hosts.
+    for valid in [
+        "https://relay.example.com",
+        "https://relay.example.com.",
+        "https://relay.example.com:8443/prefix",
+        "https://192.0.2.1:8443",
+        "https://[2001:db8::1]:443",
+    ] {
+        let normalized = thurm_config::validate_iroh_relay_url(valid)
+            .unwrap_or_else(|e| panic!("expected config valid for {valid}: {e}"));
+        assert!(
+            normalized.parse::<iroh::RelayUrl>().is_ok(),
+            "iroh::RelayUrl rejected config-valid URL {normalized:?}"
+        );
+        assert!(IrohTarget::new(id, Some(valid)).is_ok());
+    }
+
+    for invalid in [
+        "https://999.999.999.999",
+        "https://1.2.3.4.5",
+        "https://foo.123",
+        "https://0x10",
+        "https://0177.0.0.1",
+        "https://127.0.0.1.",
+        "https://xn--",
+        "https://xn--invalid---.example.com",
+    ] {
+        assert!(
+            thurm_config::validate_iroh_relay_url(invalid).is_err(),
+            "expected config validator to reject {invalid:?}"
+        );
+        assert!(
+            IrohTarget::new(id, Some(invalid)).is_err(),
+            "expected IrohTarget::new to reject {invalid:?}"
+        );
+    }
 }

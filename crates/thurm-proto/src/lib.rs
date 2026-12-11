@@ -5649,20 +5649,35 @@ mod tests {
             serde_json::to_string(v).unwrap()
         }
 
+        // Pin Postcard variant tags (LEB128 varint for enum indices 134 and 135) for wire stability.
         let reqs = [
-            Request::IrohStatus,
-            Request::IrohAuthorizePeer {
-                name: "iphone".into(),
-                endpoint_id: "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6"
-                    .into(),
-            },
+            (134u32, Request::IrohStatus),
+            (
+                135u32,
+                Request::IrohAuthorizePeer {
+                    name: "iphone".into(),
+                    endpoint_id:
+                        "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6".into(),
+                },
+            ),
         ];
-        for req in reqs {
+        for (expected_tag, req) in reqs {
+            let expected_tag_bytes = postcard::to_allocvec(&expected_tag).unwrap();
+            let req_bytes = postcard::to_allocvec(&req).unwrap();
+            assert_eq!(
+                &req_bytes[..expected_tag_bytes.len()],
+                expected_tag_bytes.as_slice(),
+                "Request Postcard tag changed for index {expected_tag}"
+            );
             let env_bytes = postcard::to_allocvec(&Envelope {
                 id: 7,
                 request: req.clone(),
             })
             .unwrap();
+            assert_eq!(
+                &env_bytes[1..1 + expected_tag_bytes.len()],
+                expected_tag_bytes.as_slice()
+            );
             let back: Envelope = postcard::from_bytes(&env_bytes).unwrap();
             assert_eq!(to_json(&back.request), to_json(&req));
             let json = serde_json::to_string(&req).unwrap();

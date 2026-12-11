@@ -1,18 +1,18 @@
 //! Iroh QUIC server listener, bounded accept channel, and live peer revocation handle.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
-use iroh::endpoint::presets;
+use iroh::endpoint::{VarInt, presets};
 use iroh::{Endpoint, EndpointAddr, RelayMode, RelayUrl, SecretKey};
 use parking_lot::Mutex;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::ALPN;
 use crate::bridge::bridge_bidi_stream;
 use crate::error::IrohError;
-use crate::gate::{GateHook, PeerGate};
+use crate::gate::{GateHook, MAX_TRACKED_CONNS_PER_PEER, PeerGate};
 use crate::stream::IrohStream;
 use crate::types::{PeerId, PeerMeta};
 
@@ -55,24 +55,50 @@ impl IrohServerConfig {
 /// Blocking stream of accepted [`IrohStream`]s produced by an [`IrohServerHandle`].
 #[derive(Debug)]
 pub struct IrohAcceptStream {
-    rx: Receiver<IrohStream>,
+    rx: Receiver<(IrohStream, OwnedSemaphorePermit)>,
+    gate: Arc<PeerGate>,
 }
 
 impl IrohAcceptStream {
+    fn is_stream_authorized(&self, stream: &IrohStream) -> bool {
+        !stream.is_connection_closed() && self.gate.lookup(&stream.peer_id()).is_some()
+    }
+
     /// Blocks until the next authorized peer stream is accepted, or returns `None` once the
-    /// server shuts down.
+    /// server shuts down. Any queued streams whose connection was closed or revoked while waiting
+    /// in the backlog are discarded.
     pub fn accept(&self) -> Option<IrohStream> {
-        self.rx.recv().ok()
+        loop {
+            let (stream, _permit) = self.rx.recv().ok()?;
+            if self.is_stream_authorized(&stream) {
+                return Some(stream);
+            }
+        }
     }
 
-    /// Blocks up to `timeout` waiting for the next authorized peer stream.
+    /// Blocks up to `timeout` waiting for the next authorized peer stream, discarding any queued
+    /// streams whose connection was closed or revoked while waiting in the backlog.
     pub fn accept_timeout(&self, timeout: Duration) -> Result<IrohStream, RecvTimeoutError> {
-        self.rx.recv_timeout(timeout)
+        let Some(deadline) = Instant::now().checked_add(timeout) else {
+            return self.accept().ok_or(RecvTimeoutError::Disconnected);
+        };
+        loop {
+            let (stream, _permit) = self.rx.recv_deadline(deadline)?;
+            if self.is_stream_authorized(&stream) {
+                return Ok(stream);
+            }
+        }
     }
 
-    /// Non-blocking check for an already-accepted peer stream.
+    /// Non-blocking check for an already-accepted peer stream, discarding any queued streams
+    /// whose connection was closed or revoked while waiting in the backlog.
     pub fn try_accept(&self) -> Result<IrohStream, TryRecvError> {
-        self.rx.try_recv()
+        loop {
+            let (stream, _permit) = self.rx.try_recv()?;
+            if self.is_stream_authorized(&stream) {
+                return Ok(stream);
+            }
+        }
     }
 }
 
@@ -106,6 +132,14 @@ impl std::fmt::Debug for IrohServerHandle {
 impl IrohServerHandle {
     /// Starts the Iroh listener on a dedicated 2-thread Tokio runtime (`"thurm-iroh-srv"`).
     pub fn start(cfg: IrohServerConfig) -> Result<(Self, IrohAcceptStream), IrohError> {
+        Self::start_with_limits(cfg, MAX_TRACKED_CONNS_PER_PEER, MAX_ACCEPT_BACKLOG)
+    }
+
+    pub(crate) fn start_with_limits(
+        cfg: IrohServerConfig,
+        max_tracked_conns_per_peer: usize,
+        max_accept_backlog: usize,
+    ) -> Result<(Self, IrohAcceptStream), IrohError> {
         let parsed_relay = parse_optional_relay(cfg.relay_url.as_deref())?;
         let rt = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
@@ -114,7 +148,10 @@ impl IrohServerHandle {
             .build()
             .map_err(|e| IrohError::Runtime(e.to_string()))?;
 
-        let gate = Arc::new(PeerGate::new(cfg.initial_peers));
+        let gate = Arc::new(PeerGate::with_max_tracked_conns(
+            cfg.initial_peers,
+            max_tracked_conns_per_peer,
+        ));
         let hook = GateHook(Arc::clone(&gate));
 
         let endpoint = rt.block_on(async {
@@ -147,7 +184,9 @@ impl IrohServerHandle {
         })?;
 
         let endpoint_id = PeerId::from_inner(endpoint.id());
-        let (tx, rx) = crossbeam_channel::bounded(MAX_ACCEPT_BACKLOG);
+        let backlog_cap = max_accept_backlog.max(1);
+        let backlog = Arc::new(Semaphore::new(backlog_cap));
+        let (tx, rx) = crossbeam_channel::bounded(backlog_cap);
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let handle = rt.handle().clone();
@@ -155,6 +194,7 @@ impl IrohServerHandle {
             endpoint.clone(),
             Arc::clone(&gate),
             tx,
+            backlog,
             shutdown_rx,
             handle.clone(),
         ));
@@ -163,13 +203,13 @@ impl IrohServerHandle {
             Self {
                 endpoint,
                 endpoint_id,
-                gate,
+                gate: Arc::clone(&gate),
                 handle,
                 shutdown_tx: Mutex::new(Some(shutdown_tx)),
                 accept_task: Mutex::new(Some(accept_task)),
                 rt: Mutex::new(Some(rt)),
             },
-            IrohAcceptStream { rx },
+            IrohAcceptStream { rx, gate },
         ))
     }
 
@@ -219,7 +259,8 @@ impl IrohServerHandle {
     }
 
     /// Cleanly stops the accept loop, closes all active connections and the QUIC endpoint, and
-    /// shuts down the dedicated Tokio runtime. Idempotent.
+    /// shuts down the dedicated Tokio runtime. Idempotent and safe to call or drop from inside a
+    /// Tokio runtime.
     pub fn shutdown(&self) {
         if let Some(tx) = self.shutdown_tx.lock().take() {
             let _ = tx.send(true);
@@ -229,11 +270,7 @@ impl IrohServerHandle {
         }
         self.gate.close_all();
         if let Some(rt) = self.rt.lock().take() {
-            let ep = self.endpoint.clone();
-            rt.block_on(async {
-                let _ = tokio::time::timeout(SHUTDOWN_CLOSE_TIMEOUT, ep.close()).await;
-            });
-            rt.shutdown_timeout(Duration::from_millis(250));
+            crate::shutdown_runtime_safely(rt, self.endpoint.clone(), SHUTDOWN_CLOSE_TIMEOUT);
         }
     }
 }
@@ -261,7 +298,8 @@ pub(crate) fn parse_optional_relay(raw: Option<&str>) -> Result<Option<RelayUrl>
 async fn run_accept_loop(
     endpoint: Endpoint,
     gate: Arc<PeerGate>,
-    tx: Sender<IrohStream>,
+    tx: Sender<(IrohStream, OwnedSemaphorePermit)>,
+    backlog: Arc<Semaphore>,
     mut shutdown_rx: watch::Receiver<bool>,
     rt: tokio::runtime::Handle,
 ) {
@@ -284,11 +322,12 @@ async fn run_accept_loop(
 
         let gate = Arc::clone(&gate);
         let tx = tx.clone();
+        let backlog = Arc::clone(&backlog);
         let conn_shutdown = shutdown_rx.clone();
         let rt_clone = rt.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            handle_incoming_connection(incoming, gate, tx, conn_shutdown, rt_clone).await;
+            handle_incoming_connection(incoming, gate, tx, backlog, conn_shutdown, rt_clone).await;
         });
     }
 }
@@ -296,7 +335,8 @@ async fn run_accept_loop(
 async fn handle_incoming_connection(
     incoming: iroh::endpoint::Incoming,
     gate: Arc<PeerGate>,
-    tx: Sender<IrohStream>,
+    tx: Sender<(IrohStream, OwnedSemaphorePermit)>,
+    backlog: Arc<Semaphore>,
     mut shutdown_rx: watch::Receiver<bool>,
     rt: tokio::runtime::Handle,
 ) {
@@ -314,12 +354,12 @@ async fn handle_incoming_connection(
 
     let peer_id = PeerId::from_inner(conn.remote_id());
     if gate.lookup(&peer_id).is_none() {
-        conn.close(iroh::endpoint::VarInt::from_u32(crate::CLOSE_REVOKED), b"revoked");
+        conn.close(VarInt::from_u32(crate::CLOSE_REVOKED), b"revoked");
         return;
     }
 
     loop {
-        let (send, recv) = tokio::select! {
+        let (mut send, mut recv) = tokio::select! {
             biased;
             _ = shutdown_rx.changed() => break,
             bi = conn.accept_bi() => match bi {
@@ -329,8 +369,16 @@ async fn handle_incoming_connection(
         };
 
         let Some(meta) = gate.lookup(&peer_id) else {
-            conn.close(iroh::endpoint::VarInt::from_u32(crate::CLOSE_REVOKED), b"revoked");
+            conn.close(VarInt::from_u32(crate::CLOSE_REVOKED), b"revoked");
             break;
+        };
+
+        // Reserve accept backlog capacity BEFORE allocating a socketpair or spawning bridge tasks.
+        let Ok(backlog_permit) = Arc::clone(&backlog).try_acquire_owned() else {
+            log::warn!("thurm-iroh: accept backlog full; resetting stream for {peer_id}");
+            let _ = send.reset(VarInt::from_u32(crate::CLOSE_BACKLOG_FULL));
+            let _ = recv.stop(VarInt::from_u32(crate::CLOSE_BACKLOG_FULL));
+            continue;
         };
 
         let sync_end = match bridge_bidi_stream(&rt, send, recv) {
@@ -342,8 +390,183 @@ async fn handle_incoming_connection(
         };
 
         let stream = IrohStream::new(sync_end, peer_id, meta.name, conn.weak_handle());
-        if let Err(err) = tx.try_send(stream) {
-            log::warn!("thurm-iroh: accept backlog full or closed ({err}); dropping stream");
+        if let Err(err) = tx.try_send((stream, backlog_permit)) {
+            log::warn!("thurm-iroh: accept channel closed ({err}); dropping stream");
+            break;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{ErrorKind, Read, Write};
+    use std::thread;
+
+    use super::*;
+    use crate::{IrohClient, IrohClientConfig, IrohTarget, PeerSource, generate_secret_key};
+
+    fn test_client(secret_key: SecretKey) -> IrohClient {
+        IrohClient::start_with_config(IrohClientConfig {
+            secret_key,
+            relay_url: None,
+            discovery: false,
+            disable_relay: true,
+        })
+        .expect("start test client")
+    }
+
+    #[test]
+    fn peer_gate_cap_rejects_excess_connections_without_evicting_live_handles() {
+        let key = generate_secret_key();
+        let peer_id = PeerId::from_inner(key.public());
+        let (server, accept) = IrohServerHandle::start_with_limits(
+            IrohServerConfig {
+                secret_key: generate_secret_key(),
+                relay_url: None,
+                discovery: false,
+                disable_relay: true,
+                initial_peers: vec![PeerMeta {
+                    id: peer_id,
+                    name: Some("multi-conn-peer".into()),
+                    source: PeerSource::Paired,
+                }],
+            },
+            2,
+            16,
+        )
+        .expect("start capped server");
+        let target = IrohTarget::from_endpoint_addr(&server.addr()).unwrap();
+
+        // Two distinct clients sharing the same peer identity fill the 2-connection cap.
+        let c1 = test_client(key.clone());
+        let c2 = test_client(key.clone());
+        let c3 = test_client(key);
+
+        let mut cs1 = c1.open_stream(&target, Duration::from_secs(5)).unwrap();
+        cs1.write_all(b"1").unwrap();
+        let mut s1 = accept.accept_timeout(Duration::from_secs(5)).unwrap();
+        let mut b = [0u8; 1];
+        s1.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"1");
+
+        let mut cs2 = c2.open_stream(&target, Duration::from_secs(5)).unwrap();
+        cs2.write_all(b"2").unwrap();
+        let mut s2 = accept.accept_timeout(Duration::from_secs(5)).unwrap();
+        s2.read_exact(&mut b).unwrap();
+        assert_eq!(&b, b"2");
+
+        // 3rd simultaneous connection for the same peer MUST be rejected instead of evicting s1.
+        match c3.open_stream(&target, Duration::from_secs(3)) {
+            Err(err) => assert!(
+                !matches!(err, IrohError::Timeout),
+                "excess connection should fail with rejection, not timeout: {err:?}"
+            ),
+            Ok(mut cs3) => {
+                cs3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                let _ = cs3.write_all(b"3");
+                let mut probe = [0u8; 4];
+                let r = cs3.read(&mut probe);
+                assert!(
+                    matches!(r, Ok(0))
+                        || matches!(
+                            r,
+                            Err(ref e)
+                                if !matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+                        ),
+                    "3rd connection must be rejected, got {r:?}"
+                );
+            }
+        }
+        assert!(
+            accept.accept_timeout(Duration::from_millis(200)).is_err(),
+            "3rd connection must never be accepted"
+        );
+
+        // Revoking the peer MUST close BOTH original live connections (neither was evicted!).
+        s1.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s2.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let closed = server.revoke_peer(&peer_id);
+        assert_eq!(closed, 2, "all 2 live connections must remain tracked and be closed");
+
+        let mut eof = [0u8; 4];
+        assert_eq!(s1.read(&mut eof).unwrap(), 0);
+        assert_eq!(s2.read(&mut eof).unwrap(), 0);
+        assert!(s1.is_connection_closed());
+        assert!(s2.is_connection_closed());
+
+        c1.shutdown();
+        c2.shutdown();
+        c3.shutdown();
+        server.shutdown();
+    }
+
+    #[test]
+    fn accept_backlog_reserves_capacity_before_bridging_and_resets_overflow() {
+        let key = generate_secret_key();
+        let peer_id = PeerId::from_inner(key.public());
+        let (server, accept) = IrohServerHandle::start_with_limits(
+            IrohServerConfig {
+                secret_key: generate_secret_key(),
+                relay_url: None,
+                discovery: false,
+                disable_relay: true,
+                initial_peers: vec![PeerMeta {
+                    id: peer_id,
+                    name: Some("burst".into()),
+                    source: PeerSource::Config,
+                }],
+            },
+            8,
+            2,
+        )
+        .expect("start backlog-capped server");
+        let target = IrohTarget::from_endpoint_addr(&server.addr()).unwrap();
+        let client = test_client(key);
+
+        // Fill the 2-slot accept backlog without consuming from `accept`.
+        let mut s1 = client.open_stream(&target, Duration::from_secs(5)).unwrap();
+        s1.write_all(b"a").unwrap();
+        let mut s2 = client.open_stream(&target, Duration::from_secs(5)).unwrap();
+        s2.write_all(b"b").unwrap();
+        thread::sleep(Duration::from_millis(100));
+
+        // 3rd stream overflows the backlog and must be reset immediately rather than stalling.
+        let mut s3 = client.open_stream(&target, Duration::from_secs(5)).unwrap();
+        s3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let _ = s3.write_all(b"c");
+        let mut buf = [0u8; 4];
+        let overflow_read = s3.read(&mut buf);
+        assert!(
+            matches!(overflow_read, Ok(0))
+                || matches!(
+                    overflow_read,
+                    Err(ref e)
+                        if !matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock)
+                ),
+            "overflow stream must be reset/closed, got {overflow_read:?}"
+        );
+
+        // Drain the 2 queued streams; their backlog permits are released.
+        let mut a1 = accept.accept_timeout(Duration::from_secs(5)).unwrap();
+        let mut a2 = accept.accept_timeout(Duration::from_secs(5)).unwrap();
+        let mut got = [0u8; 1];
+        let mut seen = Vec::new();
+        a1.read_exact(&mut got).unwrap();
+        seen.push(got[0]);
+        a2.read_exact(&mut got).unwrap();
+        seen.push(got[0]);
+        seen.sort();
+        assert_eq!(seen, vec![b'a', b'b']);
+        assert!(matches!(accept.try_accept(), Err(TryRecvError::Empty)));
+
+        // After draining, a new stream succeeds again.
+        let mut s4 = client.open_stream(&target, Duration::from_secs(5)).unwrap();
+        s4.write_all(b"d").unwrap();
+        let mut a4 = accept.accept_timeout(Duration::from_secs(5)).unwrap();
+        a4.read_exact(&mut got).unwrap();
+        assert_eq!(&got, b"d");
+
+        client.shutdown();
+        server.shutdown();
     }
 }
