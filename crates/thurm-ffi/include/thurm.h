@@ -885,10 +885,12 @@ void thurm_remote_reset(const char *name);
  *        daemon over the tailnet, not ssh; "" reaches the target's host by name)
  *   {"op":"add_direct","name":"lab","address":"me@lab:2222","transport":"mosh"}
  *        {"name":"lab","mode":"direct"} (adds a `mode = "direct"` SSH/Mosh host without daemon)
+ *   {"op":"add_iroh","name":"studio","endpoint_id":"<64-hex>","relay_url"?:"https://...","host"?:"me@studio"}
+ *        {"name":"studio","iroh":{"endpoint_id":"...","relay_url":...}}
  *   {"op":"remove","name":"devbox"}                       "Ok" (removes the [[remote]])
  *   {"op":"set","name":"devbox","key":"enabled","value":false}   "Ok" (key: "host", "enabled",
- *        "clipboard_read", "forward_links", "tailnet", "icon", "wireguard", "mode", "transport",
- *        "user", "identity_file", "mosh_server", "mosh_ports", or "host_keys")
+ *        "clipboard_read", "forward_links", "tailnet", "icon", "wireguard", "iroh", "mode",
+ *        "transport", "user", "identity_file", "mosh_server", "mosh_ports", or "host_keys")
  *   {"op":"doctor","name":"devbox","bins":"..."}          {"plan":{...},"checks":[{"id":...,
  *        "title":...,"state":"ok"|"warn"|"fail"|"skip","detail":...,"fix":{"label":...,
  *        "confirm":...|null}|null,"terminal":"<script>"|null}, ...]}
@@ -925,8 +927,8 @@ void thurm_remote_reset(const char *name);
  *        "defer_on_offline":bool}                         CleanupOutcome
  *   {"op":"handoff_bundle_build","input":{...}}           HandoffBundleOutput
  *   {"op":"pairing_hosts"}                                [{"name","host","port","user",
- *        "host_keys":["SHA256:..."],"socket"|null,"proxy"?,"error"?,"daemon_id"?,"sync_key"?}, ...]
- *        (enabled hosts; an entry with "error" can't go in the iOS pairing code)
+ *        "host_keys":["SHA256:..."],"socket"|null,"proxy"?,"iroh"?,"error"?,"daemon_id"?,"sync_key"?}, ...]
+ *        (enabled hosts; an entry with "error" can't go in the iOS pairing code unless tailnet/iroh)
  *   {"op":"discover_tailnet","include_non_thurm"?:bool,"include_offline"?:bool,"include_plain"?:bool,"timeout_ms"?:u32}
  *        [{"name","dns_name","addrs":[...],"online":bool,"status":"ready"|"protocol_mismatch"|"not_thurm"|"offline",
  *          "url":string|null,"via":"node"|"system"|null,"protocol":u32|null,"build":string|null,
@@ -937,6 +939,8 @@ void thurm_remote_reset(const char *name);
  *   {"op":"authorize_device","name":"devbox","key":"ecdsa-sha2-nistp256 ... thurm-ios:iPhone"}
  *        {"device":"iPhone"}, or {"error":...,"not_writable":true,"line":"<to add by hand>",
  *        "nixos":"<snippet>"|null}
+ *   {"op":"authorize_iroh_peer","name":"devbox","device":"iPhone","endpoint_id":"<64-hex>"}
+ *        {"device":"iPhone","endpoint_id":"...","status":<IrohStatus>}
  *   {"op":"revoke_device","name":"devbox","device":"iPhone"}   "Ok"
  *   {"op":"paired_devices","name":"devbox"}                ["iPhone", ...]
  * A handoff: {"id":"devbox/<repo id>/<slug>","host":...,"repo":"<local path>","branch":

@@ -1017,7 +1017,14 @@ pub fn with_remote_setting(
     }
     if matches!(
         key,
-        "icon" | "wireguard" | "transport" | "user" | "identity_file" | "mosh_server" | "mosh_ports"
+        "icon"
+            | "wireguard"
+            | "iroh"
+            | "transport"
+            | "user"
+            | "identity_file"
+            | "mosh_server"
+            | "mosh_ports"
     ) && value.as_str().is_some_and(|s| s.trim().is_empty())
     {
         table.remove(key);

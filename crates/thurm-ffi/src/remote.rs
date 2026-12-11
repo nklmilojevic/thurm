@@ -128,15 +128,16 @@ struct Manager {
     destinations: HashMap<String, Destination>,
 }
 
-/// Where a `[[remote]]` reaches its daemon: its ssh target, socket, tailnet address, and
-/// WireGuard profile configuration. A host whose destination changes under the same name is another
-/// machine to its forwards.
+/// Where a `[[remote]]` reaches its daemon: its ssh target, socket, tailnet address,
+/// WireGuard profile configuration, and Iroh target. A host whose destination changes under the
+/// same name is another machine to its forwards.
 type Destination = (
     String,
     Option<String>,
     Option<String>,
     Option<String>,
     Option<thurm_config::WireGuardConfig>,
+    Option<thurm_config::IrohRemoteTarget>,
 );
 
 fn destination(r: &thurm_config::RemoteConfig, cfg: &Config) -> Destination {
@@ -148,6 +149,7 @@ fn destination(r: &thurm_config::RemoteConfig, cfg: &Config) -> Destination {
         r.wireguard
             .as_deref()
             .and_then(|name| cfg.wireguard(name).cloned()),
+        r.iroh.clone(),
     )
 }
 
@@ -880,6 +882,15 @@ enum Call {
         #[serde(default)]
         host_keys: Vec<String>,
     },
+    /// Adds a `[[remote]]` reached over Iroh peer-to-peer QUIC (with optional SSH fallback host).
+    AddIroh {
+        name: String,
+        endpoint_id: String,
+        #[serde(default)]
+        relay_url: Option<String>,
+        #[serde(default)]
+        host: Option<String>,
+    },
     /// Whether `name` was just added, so the app opens a first workspace on it; the mark stays
     /// until `take_added`.
     Added {
@@ -1057,6 +1068,13 @@ enum Call {
     AuthorizeDevice {
         name: String,
         key: String,
+    },
+    /// Authorizes an Iroh peer (`device`, `endpoint_id`) on remote `name`'s daemon via
+    /// `Request::IrohAuthorizePeer`.
+    AuthorizeIrohPeer {
+        name: String,
+        device: String,
+        endpoint_id: String,
     },
     RevokeDevice {
         name: String,
@@ -1446,6 +1464,52 @@ fn call(c: Call) -> Result<Value, String> {
             save_added(&entry)?;
             json!({ "name": name, "mode": "direct" })
         }
+        Call::AddIroh {
+            name,
+            endpoint_id,
+            relay_url,
+            host,
+        } => {
+            thurm_config::validate_remote_name(&name)?;
+            let cfg = Config::load().map_err(|e| e.to_string())?;
+            if cfg.remote(&name).is_some() {
+                return Err(format!("a remote named {name:?} exists already"));
+            }
+            let canonical_id = thurm_config::validate_iroh_endpoint_id(&endpoint_id)?;
+            let canonical_relay = relay_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(thurm_config::validate_iroh_relay_url)
+                .transpose()?;
+            let host_trimmed = host
+                .as_deref()
+                .map(str::trim)
+                .unwrap_or_default()
+                .to_owned();
+            if !host_trimmed.is_empty() {
+                thurm_remote::ssh::validate_target(&host_trimmed)?;
+            }
+            let iroh_target = thurm_config::IrohRemoteTarget {
+                endpoint_id: canonical_id.clone(),
+                relay_url: canonical_relay.clone(),
+            };
+            thurm_config::validate_iroh_remote(&iroh_target)?;
+            let entry = thurm_config::RemoteConfig {
+                name: name.clone(),
+                host: host_trimmed,
+                iroh: Some(iroh_target),
+                ..Default::default()
+            };
+            save_added(&entry)?;
+            json!({
+                "name": name,
+                "iroh": {
+                    "endpoint_id": canonical_id,
+                    "relay_url": canonical_relay,
+                }
+            })
+        }
         Call::Added { name } => json!(thurm_config::remote_added(&name)),
         Call::TakeAdded { name } => json!(thurm_config::take_remote_added(&name)),
         Call::Remove { name } => {
@@ -1702,20 +1766,43 @@ fn call(c: Call) -> Result<Value, String> {
             thurm_remote::ssh::prepare_dir().map_err(|e| e.to_string())?;
             let cfg = Config::load().map_err(|e| e.to_string())?;
             let local_book = try_local_host_book();
+            let active_sockets: HashMap<String, PathBuf> = {
+                let g = MANAGER.lock();
+                g.as_ref()
+                    .map(|m| {
+                        m.supervisors
+                            .iter()
+                            .filter_map(|(name, s)| {
+                                let st = s.supervisor.status();
+                                (st.phase == thurm_remote::tunnel::Phase::Connected
+                                    && !st.socket.is_empty())
+                                    .then(|| (name.clone(), PathBuf::from(st.socket)))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
             let entries: Vec<Value> = cfg
                 .remote
                 .iter()
                 .filter(|r| r.enabled && r.mode != thurm_config::RemoteMode::Direct)
                 .map(|r| {
-                    let entry = match thurm_remote::ssh_for(r) {
+                    let mut entry = match thurm_remote::ssh_for(r) {
                         Ok(ssh) => pairing::host_entry(r, &ssh),
-                        // The phone reaches it over the tailnet, as this Mac does.
+                        // The phone reaches it over Iroh or the tailnet, as this Mac does.
                         Err(_) if r.ssh_target().is_none() => pairing::HostEntry {
                             name: r.name.clone(),
-                            error: Some(format!(
-                                "{} is reached over the tailnet only: the iPhone connects to it there",
-                                r.name
-                            )),
+                            error: Some(if r.iroh.is_some() {
+                                format!(
+                                    "{} is reached over Iroh only: the iPhone connects to it there",
+                                    r.name
+                                )
+                            } else {
+                                format!(
+                                    "{} is reached over the tailnet only: the iPhone connects to it there",
+                                    r.name
+                                )
+                            }),
                             ..Default::default()
                         },
                         Err(e) => pairing::HostEntry {
@@ -1724,6 +1811,22 @@ fn call(c: Call) -> Result<Value, String> {
                             ..Default::default()
                         },
                     };
+                    let sock = active_sockets.get(&r.name).cloned().or_else(|| {
+                        let candidate = thurm_config::remote_dir().join(format!("{}.sock", r.name));
+                        candidate.exists().then_some(candidate)
+                    });
+                    entry.iroh = sock
+                        .as_deref()
+                        .and_then(pairing::query_iroh_on_socket)
+                        .or_else(|| {
+                            r.iroh.as_ref().and_then(|cfg_iroh| {
+                                pairing::PairingIroh::new(
+                                    &cfg_iroh.endpoint_id,
+                                    cfg_iroh.relay_url.as_deref(),
+                                )
+                                .ok()
+                            })
+                        });
                     let mut val = serde_json::to_value(&entry).map_err(|e| e.to_string())?;
                     let daemon_id = r.daemon_id.clone().or_else(|| {
                         local_book.as_ref().and_then(|b| {
@@ -1914,6 +2017,56 @@ fn call(c: Call) -> Result<Value, String> {
                 Err(e) => return Err(e.to_string()),
             }
         }
+        Call::AuthorizeIrohPeer {
+            name,
+            device,
+            endpoint_id,
+        } => {
+            let trimmed_device = device.trim();
+            pairing::validate_device_name(trimmed_device)?;
+            let canonical_id = thurm_config::validate_iroh_endpoint_id(&endpoint_id)?;
+            let live_sock: Option<PathBuf> = {
+                let g = MANAGER.lock();
+                g.as_ref().and_then(|m| {
+                    m.supervisors.get(&name).and_then(|s| {
+                        let st = s.supervisor.status();
+                        (st.phase == thurm_remote::tunnel::Phase::Connected
+                            && !st.socket.is_empty())
+                            .then(|| PathBuf::from(st.socket))
+                    })
+                })
+            };
+            let status = if let Some(sock) = live_sock {
+                match pairing::authorize_iroh_peer_on_socket(&sock, trimmed_device, &canonical_id) {
+                    Ok(s) => s,
+                    Err(sock_err) => match ssh_for(&name) {
+                        Ok(ep) => pairing::authorize_iroh_peer_on_remote(
+                            &ep.ssh,
+                            &name,
+                            ep.remote.socket.as_deref(),
+                            trimmed_device,
+                            &canonical_id,
+                        )
+                        .map_err(|ssh_err| format!("{sock_err}; ssh fallback failed: {ssh_err}"))?,
+                        Err(_) => return Err(sock_err),
+                    },
+                }
+            } else {
+                let ep = ssh_for(&name)?;
+                pairing::authorize_iroh_peer_on_remote(
+                    &ep.ssh,
+                    &name,
+                    ep.remote.socket.as_deref(),
+                    trimmed_device,
+                    &canonical_id,
+                )?
+            };
+            json!({
+                "device": trimmed_device,
+                "endpoint_id": canonical_id,
+                "status": status,
+            })
+        }
         Call::RevokeDevice { name, device } => {
             let ep = ssh_for(&name)?;
             pairing::revoke(&ep.ssh, &device).map_err(|e| e.to_string())?;
@@ -2008,6 +2161,31 @@ fn remote_setting_literal(key: &str, value: &serde_json::Value) -> Result<String
                 thurm_config::validate_wireguard_name(trimmed)?;
             }
             Ok(json!(trimmed).to_string())
+        }
+        ("iroh", serde_json::Value::String(s)) if s.trim().is_empty() => Ok("\"\"".to_owned()),
+        ("iroh", serde_json::Value::Null) => Ok("\"\"".to_owned()),
+        ("iroh", serde_json::Value::Object(map)) => {
+            let endpoint_id = map
+                .get("endpoint_id")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "iroh.endpoint_id must be a string".to_owned())?;
+            let canonical_id = thurm_config::validate_iroh_endpoint_id(endpoint_id)?;
+            let relay_url = match map.get("relay_url") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(serde_json::Value::String(s)) if s.trim().is_empty() => None,
+                Some(serde_json::Value::String(s)) => {
+                    Some(thurm_config::validate_iroh_relay_url(s)?)
+                }
+                Some(_) => return Err("iroh.relay_url must be a string".into()),
+            };
+            match relay_url {
+                Some(relay) => Ok(format!(
+                    "{{ endpoint_id = {}, relay_url = {} }}",
+                    json!(canonical_id),
+                    json!(relay),
+                )),
+                None => Ok(format!("{{ endpoint_id = {} }}", json!(canonical_id))),
+            }
         }
         ("mode", serde_json::Value::String(s)) if matches!(s.as_str(), "thurmd" | "direct") => {
             Ok(value.to_string())

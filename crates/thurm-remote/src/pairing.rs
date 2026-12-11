@@ -42,6 +42,9 @@ pub struct HostEntry {
     /// can't, so its address must be one the phone reaches directly.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<String>,
+    /// Iroh peer-to-peer QUIC endpoint advertised by this host's daemon when running.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh: Option<PairingIroh>,
     /// Why the host can't be in the code (no known host key, `ssh -G` failed).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
@@ -55,6 +58,57 @@ fn default_ssh_port() -> u16 {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PairingTailnet {
     pub url: String,
+}
+
+/// Iroh peer-to-peer QUIC endpoint descriptor inside [`HostEntry`], [`PairingRemote`], and
+/// [`PairingPayload`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct PairingIroh {
+    pub endpoint_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+}
+
+impl PairingIroh {
+    /// Validates and constructs a [`PairingIroh`] descriptor using `thurm-config`'s canonical
+    /// `endpoint_id` and `relay_url` validators.
+    pub fn new(endpoint_id: &str, relay_url: Option<&str>) -> Result<Self, String> {
+        let canonical_id = thurm_config::validate_iroh_endpoint_id(endpoint_id)?;
+        let canonical_relay = relay_url
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(thurm_config::validate_iroh_relay_url)
+            .transpose()?;
+        Ok(Self {
+            endpoint_id: canonical_id,
+            relay_url: canonical_relay,
+        })
+    }
+
+    /// Validates this descriptor and returns its normalized form.
+    pub fn validate(&self) -> Result<Self, String> {
+        Self::new(&self.endpoint_id, self.relay_url.as_deref())
+    }
+
+    /// Extracts a validated [`PairingIroh`] from a daemon's [`thurm_proto::IrohStatus`] when the
+    /// listener is running and exposes a valid `endpoint_id`.
+    pub fn from_status(status: &thurm_proto::IrohStatus) -> Option<Self> {
+        if !status.running {
+            return None;
+        }
+        let endpoint_id = status.endpoint_id.as_deref()?;
+        let canonical_id = thurm_config::validate_iroh_endpoint_id(endpoint_id).ok()?;
+        let relay_url = status
+            .relay_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .and_then(|r| thurm_config::validate_iroh_relay_url(r).ok());
+        Some(Self {
+            endpoint_id: canonical_id,
+            relay_url,
+        })
+    }
 }
 
 /// A remote host entry embedded inside [`PairingPayload`].
@@ -76,13 +130,15 @@ pub struct PairingRemote {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tailnet_plain: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh: Option<PairingIroh>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub daemon_id: Option<String>,
 }
 
 /// Full QR / `thurm://pair?d=` pairing payload shared between macOS, CLI, and iOS.
 ///
-/// Includes backward-compatible optional `sync_key` (65-byte SEC1 P-256 base64) and `daemon_id`
-/// for signed host-book verification.
+/// Includes backward-compatible optional `iroh` (`endpoint_id`, optional `relay_url`), `sync_key`
+/// (65-byte SEC1 P-256 base64), and `daemon_id` for signed host-book verification.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PairingPayload {
     pub v: u32,
@@ -100,6 +156,8 @@ pub struct PairingPayload {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tailnet_plain: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub iroh: Option<PairingIroh>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relay: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code: Option<String>,
@@ -114,7 +172,22 @@ pub struct PairingPayload {
 impl PairingPayload {
     pub const URL_PREFIX: &'static str = "thurm://pair?d=";
 
+    /// Validates any `iroh` descriptors on the payload and its remotes.
+    pub fn validate_iroh(&self) -> Result<(), String> {
+        if let Some(iroh) = &self.iroh {
+            iroh.validate()?;
+        }
+        for remote in &self.remotes {
+            if let Some(iroh) = &remote.iroh {
+                iroh.validate()
+                    .map_err(|e| format!("remote {:?}: {e}", remote.name))?;
+            }
+        }
+        Ok(())
+    }
+
     pub fn to_link(&self) -> Result<String, String> {
+        self.validate_iroh()?;
         let json = serde_json::to_vec(self).map_err(|e| e.to_string())?;
         Ok(format!(
             "{}{}",
@@ -132,7 +205,10 @@ impl PairingPayload {
             .decode(b64)
             .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(b64))
             .map_err(|e| format!("invalid pairing link base64: {e}"))?;
-        serde_json::from_slice(&json).map_err(|e| format!("invalid pairing payload: {e}"))
+        let payload: Self =
+            serde_json::from_slice(&json).map_err(|e| format!("invalid pairing payload: {e}"))?;
+        payload.validate_iroh()?;
+        Ok(payload)
     }
 }
 
@@ -547,6 +623,41 @@ impl RemoteDaemonSession {
             tunnel: None,
         }
     }
+
+    /// Queries `Request::IrohStatus` on this session, tolerating older daemons that do not
+    /// implement it (returning `None`).
+    pub fn query_iroh(&self) -> Option<PairingIroh> {
+        match self
+            .client
+            .request_timeout(Request::IrohStatus, Some(IROH_QUERY_TIMEOUT))
+        {
+            Ok(Response::IrohStatus(status)) => PairingIroh::from_status(&status),
+            _ => None,
+        }
+    }
+
+    /// Authorizes an Iroh peer (`name`, `endpoint_id`) on this session's daemon via
+    /// `Request::IrohAuthorizePeer`, validating inputs before sending.
+    pub fn authorize_iroh_peer(
+        &self,
+        name: &str,
+        endpoint_id: &str,
+    ) -> Result<thurm_proto::IrohStatus, String> {
+        let trimmed_name = name.trim();
+        validate_device_name(trimmed_name)?;
+        let canonical_id = thurm_config::validate_iroh_endpoint_id(endpoint_id)?;
+        match self.client.request_timeout(
+            Request::IrohAuthorizePeer {
+                name: trimmed_name.to_owned(),
+                endpoint_id: canonical_id,
+            },
+            Some(CLEANUP_TIMEOUT),
+        ) {
+            Ok(Response::IrohStatus(status)) => Ok(status),
+            Ok(other) => Err(format!("unexpected daemon response: {other:?}")),
+            Err(e) => Err(e.to_string()),
+        }
+    }
 }
 
 impl PushCleanupClient for RemoteDaemonSession {
@@ -566,21 +677,67 @@ impl PushCleanupClient for RemoteDaemonSession {
 
 /// The most a cleanup step (the tunnel coming up, the daemon's Hello, a request) may take.
 const CLEANUP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded timeout for querying `Request::IrohStatus` during pairing host discovery.
+const IROH_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Opens a daemon client on `socket` with a bounded Hello: a socket that accepts but never
 /// answers must not hang pairing.
-fn cleanup_client(socket: &Path) -> Result<Arc<Client>, String> {
+fn cleanup_client_timeout(socket: &Path, timeout: Duration) -> Result<Arc<Client>, String> {
     let stream = thurm_client::connect_daemon(socket).map_err(|e| e.to_string())?;
     Client::from_stream_timeout(
         stream,
         "thurm-pair-cleanup",
         false,
         &[],
-        Some(CLEANUP_TIMEOUT),
+        Some(timeout),
         |_| {},
         || {},
     )
     .map_err(|e| e.to_string())
+}
+
+fn cleanup_client(socket: &Path) -> Result<Arc<Client>, String> {
+    cleanup_client_timeout(socket, CLEANUP_TIMEOUT)
+}
+
+/// Queries `Request::IrohStatus` on a daemon socket (e.g., an active remote tunnel socket) with a
+/// short timeout, tolerating older daemons that reject unknown requests. Returns `Some` only when
+/// `status.running == true` and `status.endpoint_id` is valid.
+pub fn query_iroh_on_socket(socket: &Path) -> Option<PairingIroh> {
+    let client = cleanup_client_timeout(socket, IROH_QUERY_TIMEOUT).ok()?;
+    let session = RemoteDaemonSession::from_client(client);
+    session.query_iroh()
+}
+
+/// Validates `name` and `endpoint_id`, connects to `socket`, and sends
+/// `Request::IrohAuthorizePeer { name, endpoint_id }`.
+pub fn authorize_iroh_peer_on_socket(
+    socket: &Path,
+    name: &str,
+    endpoint_id: &str,
+) -> Result<thurm_proto::IrohStatus, String> {
+    let trimmed_name = name.trim();
+    validate_device_name(trimmed_name)?;
+    let canonical_id = thurm_config::validate_iroh_endpoint_id(endpoint_id)?;
+    let client = cleanup_client(socket)?;
+    let session = RemoteDaemonSession::from_client(client);
+    session.authorize_iroh_peer(trimmed_name, &canonical_id)
+}
+
+/// Validates `name` and `endpoint_id`, opens a short-lived SSH tunnel to the remote host's daemon
+/// socket via [`connect_remote_daemon`], and sends `Request::IrohAuthorizePeer`.
+pub fn authorize_iroh_peer_on_remote(
+    ssh: &Ssh,
+    host_label: &str,
+    configured_socket: Option<&str>,
+    name: &str,
+    endpoint_id: &str,
+) -> Result<thurm_proto::IrohStatus, String> {
+    let trimmed_name = name.trim();
+    validate_device_name(trimmed_name)?;
+    let canonical_id = thurm_config::validate_iroh_endpoint_id(endpoint_id)?;
+    let session = connect_remote_daemon(ssh, host_label, configured_socket)?;
+    session.authorize_iroh_peer(trimmed_name, &canonical_id)
 }
 
 /// Connects to the `thurmd` that `ssh` reaches, for push cleanup: through `ssh` itself (never a
@@ -1885,13 +2042,18 @@ mod tests {
 
     #[test]
     fn pairing_payload_roundtrips_with_and_without_sync_fields() {
-        let legacy_json = r#"{"v":1,"name":"studio","host":"studio.ts.net","user":"me","host_keys":[]}"#;
+        let legacy_json =
+            r#"{"v":1,"name":"studio","host":"studio.ts.net","user":"me","host_keys":[]}"#;
         let legacy: PairingPayload = serde_json::from_str(legacy_json).unwrap();
         assert_eq!(legacy.port, 22);
+        assert_eq!(legacy.iroh, None);
         assert_eq!(legacy.sync_key, None);
         assert_eq!(legacy.daemon_id, None);
         let legacy_link = legacy.to_link().unwrap();
         assert_eq!(PairingPayload::from_link(&legacy_link).unwrap(), legacy);
+
+        let valid_id_a = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+        let valid_id_b = "1b4b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef";
 
         let modern = PairingPayload {
             v: 1,
@@ -1904,6 +2066,7 @@ mod tests {
                 url: "wss://studio.ts.net/v1/connect".into(),
             }),
             tailnet_plain: vec!["ws://100.64.0.1:7297/v1/connect".into()],
+            iroh: Some(PairingIroh::new(valid_id_a, Some("https://relay.example.com")).unwrap()),
             relay: Some("https://relay.example.com".into()),
             code: Some("pair-1".into()),
             remotes: vec![PairingRemote {
@@ -1917,6 +2080,7 @@ mod tests {
                     url: "wss://devbox.ts.net/v1/connect".into(),
                 }),
                 tailnet_plain: vec![],
+                iroh: Some(PairingIroh::new(valid_id_b, None).unwrap()),
                 daemon_id: Some("did-devbox".into()),
             }],
             sync_key: Some("BTestSec1PubKey==".into()),
@@ -1924,5 +2088,189 @@ mod tests {
         };
         let link = modern.to_link().unwrap();
         assert_eq!(PairingPayload::from_link(&link).unwrap(), modern);
+    }
+
+    #[test]
+    fn pairing_iroh_validation_and_host_entry_serialization() {
+        let valid_id = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+
+        // Rejects invalid endpoint_ids and relay URLs.
+        assert!(PairingIroh::new("not-hex", None).is_err());
+        assert!(PairingIroh::new(&valid_id.to_ascii_uppercase(), None).is_err());
+        assert!(PairingIroh::new(&"0".repeat(64), None).is_err());
+        assert!(PairingIroh::new(&format!("{valid_id}\u{202e}"), None).is_err());
+        assert!(PairingIroh::new(valid_id, Some("http://insecure.example.com")).is_err());
+        assert!(PairingIroh::new(valid_id, Some("https://user@relay.example.com")).is_err());
+        assert!(PairingIroh::new(valid_id, Some("https://relay.example.com?q=1")).is_err());
+
+        // Blank relay URL normalizes to None.
+        let normalized = PairingIroh::new(&format!("  {valid_id}  "), Some("   ")).unwrap();
+        assert_eq!(normalized.endpoint_id, valid_id);
+        assert_eq!(normalized.relay_url, None);
+
+        // Rejects malformed iroh payloads in from_link / to_link.
+        let bad_payload = PairingPayload {
+            v: 1,
+            name: "studio".into(),
+            host: String::new(),
+            port: 22,
+            user: "me".into(),
+            host_keys: vec![],
+            tailnet: None,
+            tailnet_plain: vec![],
+            iroh: Some(PairingIroh {
+                endpoint_id: "BAD".into(),
+                relay_url: None,
+            }),
+            relay: None,
+            code: None,
+            remotes: vec![],
+            sync_key: None,
+            daemon_id: None,
+        };
+        assert!(bad_payload.to_link().is_err());
+        let raw_bad = serde_json::to_vec(&bad_payload).unwrap();
+        let bad_link = format!(
+            "{}{}",
+            PairingPayload::URL_PREFIX,
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw_bad)
+        );
+        assert!(PairingPayload::from_link(&bad_link).is_err());
+
+        // PairingIroh::from_status requires running == true and valid endpoint_id.
+        let stopped = thurm_proto::IrohStatus {
+            enabled: true,
+            running: false,
+            endpoint_id: Some(valid_id.into()),
+            ..Default::default()
+        };
+        assert_eq!(PairingIroh::from_status(&stopped), None);
+        let running = thurm_proto::IrohStatus {
+            enabled: true,
+            running: true,
+            endpoint_id: Some(valid_id.into()),
+            relay_url: Some("https://relay.example.com".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            PairingIroh::from_status(&running),
+            Some(PairingIroh {
+                endpoint_id: valid_id.into(),
+                relay_url: Some("https://relay.example.com".into()),
+            })
+        );
+
+        // HostEntry omits `iroh` when None and serializes it when Some.
+        let without = HostEntry {
+            name: "box".into(),
+            ..Default::default()
+        };
+        let without_json = serde_json::to_value(&without).unwrap();
+        assert!(without_json.get("iroh").is_none());
+
+        let with = HostEntry {
+            name: "box".into(),
+            iroh: Some(PairingIroh::new(valid_id, Some("https://relay.example.com")).unwrap()),
+            ..Default::default()
+        };
+        let with_json = serde_json::to_value(&with).unwrap();
+        assert_eq!(with_json["iroh"]["endpoint_id"], valid_id);
+        assert_eq!(with_json["iroh"]["relay_url"], "https://relay.example.com");
+    }
+
+    #[test]
+    fn query_and_authorize_iroh_over_daemon_socket_tolerate_old_daemons() {
+        use std::os::unix::net::UnixListener;
+        use thurm_proto::{Envelope, PROTOCOL_VERSION, ServerMessage, codec};
+
+        let valid_id = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+        let phone_id = "1b4b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef";
+
+        let dir = std::env::temp_dir().join(format!("thurm-pair-iroh-sock-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("daemon.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let server = std::thread::spawn(move || {
+            for round in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut stream) {
+                    let result = match env.request {
+                        Request::Hello { .. } => Ok(Response::Hello {
+                            version: PROTOCOL_VERSION,
+                            daemon_pid: std::process::id(),
+                            restored: false,
+                            build: "test".into(),
+                            capabilities: thurm_proto::CAPABILITIES
+                                .iter()
+                                .map(|s| (*s).to_owned())
+                                .collect(),
+                        }),
+                        Request::IrohStatus if round == 0 => Ok(Response::IrohStatus(
+                            thurm_proto::IrohStatus {
+                                enabled: true,
+                                running: true,
+                                endpoint_id: Some(valid_id.into()),
+                                relay_url: Some("https://relay.example.com".into()),
+                                paired_peers: vec![],
+                                error: None,
+                            },
+                        )),
+                        // Round 1 simulates an older daemon that rejects unknown IrohStatus.
+                        Request::IrohStatus => Err("this daemon does not know the request".into()),
+                        Request::IrohAuthorizePeer { name, endpoint_id } => {
+                            assert_eq!(name, "iPhone-7f3a");
+                            assert_eq!(endpoint_id, phone_id);
+                            Ok(Response::IrohStatus(thurm_proto::IrohStatus {
+                                enabled: true,
+                                running: true,
+                                endpoint_id: Some(valid_id.into()),
+                                relay_url: None,
+                                paired_peers: vec![thurm_proto::IrohPeerInfo {
+                                    name: Some(name),
+                                    endpoint_id,
+                                    source: "paired".into(),
+                                }],
+                                error: None,
+                            }))
+                        }
+                        other => Err(format!("unexpected request: {other:?}")),
+                    };
+                    if codec::write_message(
+                        &mut stream,
+                        &ServerMessage::Response { id: env.id, result },
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+            }
+        });
+
+        // Round 0: running daemon returns PairingIroh.
+        assert_eq!(
+            query_iroh_on_socket(&sock),
+            Some(PairingIroh {
+                endpoint_id: valid_id.into(),
+                relay_url: Some("https://relay.example.com".into()),
+            })
+        );
+
+        // Round 1: older daemon error degrades gracefully to None.
+        assert_eq!(query_iroh_on_socket(&sock), None);
+
+        // Invalid inputs fail closed before opening any socket.
+        assert!(authorize_iroh_peer_on_socket(&sock, "bad'name", phone_id).is_err());
+        assert!(authorize_iroh_peer_on_socket(&sock, "iPhone-7f3a", "not-hex").is_err());
+
+        // Round 2: valid authorize_iroh_peer_on_socket succeeds.
+        let status = authorize_iroh_peer_on_socket(&sock, "iPhone-7f3a", phone_id).unwrap();
+        assert_eq!(status.paired_peers.len(), 1);
+        assert_eq!(status.paired_peers[0].endpoint_id, phone_id);
+
+        server.join().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
