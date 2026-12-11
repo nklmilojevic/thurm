@@ -89,7 +89,7 @@ jobs:
       - name: Install mosh
         run: brew install mosh
       # --locked: a dependency change must come with its Cargo.lock.
-      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-nextest
       # nextest runs each test in its own process, caps the daemon end-to-end tests and retries a
@@ -196,7 +196,7 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           key: x86_64-unknown-linux-musl
-      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-nextest
       # The daemon and terminal suites, and the remote ones (loopback ssh, handoffs). Here sshd
@@ -288,7 +288,7 @@ jobs:
         with:
           go-version-file: tailnet/go.mod
           cache-dependency-path: tailnet/go.sum
-      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-nextest
       - name: wasm core
@@ -439,7 +439,7 @@ jobs:
         with:
           toolchain: 1.100.1
       # A release binary, checked by the action, rather than compiling cargo-audit every run.
-      - uses: taiki-e/install-action@b4a0145386adfac90a0e85917a881f5755a52721 # v2.90.15
+      - uses: taiki-e/install-action@6b1983e84476c97f6b18dcdbcd440e2c7b9cb579 # v2.91.0
         with:
           tool: cargo-audit
       - name: Dependency advisories
