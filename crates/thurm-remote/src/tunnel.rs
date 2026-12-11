@@ -962,13 +962,25 @@ fn hello_stream_cancellable(
 
 const MAX_HELLO_SKIP_FRAMES: usize = 64;
 
-struct DeadlineStream<'a> {
+pub(crate) struct DeadlineStream<'a> {
     stream: &'a mut UnixStream,
     deadline: Instant,
     cancel: Option<&'a AtomicBool>,
 }
 
-impl DeadlineStream<'_> {
+impl<'a> DeadlineStream<'a> {
+    pub(crate) fn new(
+        stream: &'a mut UnixStream,
+        deadline: Instant,
+        cancel: Option<&'a AtomicBool>,
+    ) -> Self {
+        Self {
+            stream,
+            deadline,
+            cancel,
+        }
+    }
+
     fn remaining(&self) -> std::io::Result<Duration> {
         if self.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err(std::io::Error::new(
@@ -1177,7 +1189,7 @@ pub enum PingError {
     Protocol(u32),
 }
 
-fn mismatched_protocol(error: &str) -> Option<u32> {
+pub(crate) fn mismatched_protocol(error: &str) -> Option<u32> {
     let rest = error.split("protocol mismatch: daemon ").nth(1)?;
     rest.split(|c: char| !c.is_ascii_digit())
         .next()?
@@ -2657,28 +2669,52 @@ impl Inner {
         let guard = self.begin_connect();
         let dest = self.destination();
         *self.connecting.lock() = Some(dest.clone());
+        let remote_name = self.remote.lock().name.clone();
         if dest.tailnet.is_some() && dest.wireguard_name.is_some() {
             return Err(Failure::Attention(format!(
                 "remote {:?} cannot combine tailnet and wireguard transports",
-                self.remote.lock().name
+                remote_name
+            )));
+        }
+        if dest.tailnet.is_some() && dest.iroh.is_some() {
+            return Err(Failure::Attention(format!(
+                "remote {:?} cannot combine tailnet and iroh transports",
+                remote_name
+            )));
+        }
+        if dest.iroh.is_some() && dest.wireguard_name.is_some() {
+            return Err(Failure::Attention(format!(
+                "remote {:?} cannot combine iroh and wireguard transports",
+                remote_name
+            )));
+        }
+        if self.remote.lock().mode == thurm_config::RemoteMode::Direct && dest.iroh.is_some() {
+            return Err(Failure::Attention(format!(
+                "remote {:?} cannot combine mode = \"direct\" with iroh transport",
+                remote_name
             )));
         }
         if let Some(t) = &dest.tailnet {
             self.connect_tailnet(t).map(Link::Tailnet)
         } else if let Some(iroh) = &dest.iroh {
-            self.connect_iroh(iroh).map(Link::Iroh)
+            self.connect_iroh(iroh, &guard.cancel).map(Link::Iroh)
         } else {
             self.connect_ssh(&dest, &guard.cancel, attempt)
                 .map(Link::Ssh)
         }
     }
 
-    /// Opens one stream over Iroh QUIC to verify the daemon there, then starts an
-    /// [`crate::iroh::IrohRelay`] on the local socket.
+    /// Probes the daemon over a dedicated Iroh QUIC stream (`Hello` + `DaemonId` + `Ping`),
+    /// closes the probe stream, and starts an [`crate::iroh::IrohRelay`] on the local socket so
+    /// each accepted local client gets a fresh QUIC stream.
     fn connect_iroh(
         &self,
         iroh: &thurm_config::IrohRemoteTarget,
+        cancel: &AtomicBool,
     ) -> Result<crate::iroh::IrohRelay, Failure> {
+        if self.stopped() || cancel.load(Ordering::Acquire) {
+            return Err(Failure::Cancelled);
+        }
         let name = self.remote.lock().name.clone();
         let (client, target) = match &self.iroh_override {
             Some((client, target)) => (client.clone(), target.clone()),
@@ -2692,28 +2728,27 @@ impl Inner {
         };
         self.prepare_remote_dir()
             .map_err(|e| Failure::Attention(e.to_string()))?;
-        let stream = client
-            .open_stream(&target, crate::iroh::CONNECT_TIMEOUT)
-            .map_err(|e| {
-                client.disconnect_peer(&target.endpoint_id());
-                Failure::Transient(format!(
-                    "connecting to {name} over Iroh failed: {e}"
-                ))
-            })?;
-        let pinged = hello_stream_reusable(stream, Duration::from_secs(10), true);
-        let (preopened, version, build, capabilities, daemon_id) = match pinged {
-            Ok((stream, h)) => (stream, h.version, h.build, h.capabilities, h.daemon_id),
-            Err(PingError::Protocol(v)) => (None, v, String::new(), Vec::new(), None),
-            Err(PingError::Unreachable(e)) => {
+        let checked = match crate::iroh::probe_target_cancellable(
+            &client,
+            &target,
+            crate::iroh::CONNECT_TIMEOUT,
+            Some(cancel),
+        ) {
+            Ok(c) => c,
+            Err(crate::iroh::ProbeError::Cancelled) => return Err(Failure::Cancelled),
+            Err(crate::iroh::ProbeError::Failed(e)) => {
                 client.disconnect_peer(&target.endpoint_id());
                 return Err(Failure::Transient(format!(
-                    "the daemon on {name} does not answer over Iroh: {e}"
+                    "connecting to {name} over Iroh failed: {e}"
                 )));
             }
         };
-        if !crate::iroh::protocol_compatible(version, &capabilities, &build) {
+        if self.stopped() || cancel.load(Ordering::Acquire) {
+            return Err(Failure::Cancelled);
+        }
+        if checked.protocol != PROTOCOL_VERSION || checked.build.is_empty() {
             return Err(Failure::Upgrade(
-                crate::iroh::incompatible_protocol_message(&name, version),
+                crate::iroh::incompatible_protocol_message(&name, checked.protocol),
             ));
         }
         let local = self.local_socket();
@@ -2725,21 +2760,20 @@ impl Inner {
             std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o600))
                 .map_err(|e| Failure::Attention(format!("{}: {e}", local.display())))?;
         }
-        let relay =
-            crate::iroh::IrohRelay::start_with_preopened(listener, client, target, &name, preopened)
-                .map_err(|e| Failure::Attention(format!("starting the iroh relay: {e}")))?;
-        let upgrade_available = !crate::install::same_build(thurm_proto::BUILD, &build);
+        let relay = crate::iroh::IrohRelay::start(listener, client, target, &name)
+            .map_err(|e| Failure::Attention(format!("starting the iroh relay: {e}")))?;
+        let upgrade_available = !crate::install::same_build(thurm_proto::BUILD, &checked.build);
         self.set(|s| {
             s.tunnel_pid = None;
             s.phase = Phase::Connected;
             s.settings = self.connected_settings();
             s.message = None;
             s.retry_at = None;
-            s.remote_build = Some(build);
-            s.remote_protocol = Some(version);
+            s.remote_build = Some(checked.build);
+            s.remote_protocol = Some(checked.protocol);
             s.upgrade_available = upgrade_available;
             s.via = None;
-            s.daemon_id = daemon_id;
+            s.daemon_id = checked.daemon_id;
         });
         Ok(relay)
     }
@@ -3562,7 +3596,6 @@ impl Inner {
     /// Watches a connected Iroh relay until a wake/probe or a failed dial finds the peer gone,
     /// or the supervisor stops.
     fn hold_iroh_relay(&self, relay: crate::iroh::IrohRelay) -> HoldOutcome {
-        let local = self.local_socket();
         loop {
             let restart = self
                 .wait(Some(Duration::from_millis(500)))
@@ -3593,17 +3626,27 @@ impl Inner {
                 crate::iroh::notify_iroh_network_change();
                 relay.notify_network_change();
             }
-            // A probe must test a fresh QUIC stream rather than an unused preopened one.
-            relay.clear_preopened();
-            match ping(&local, PROBE_TIMEOUT) {
-                Ok((_, build)) => self.note_build(build),
-                Err(PingError::Protocol(_)) => {
+            // Probe directly via IrohClient so health checks never consume a local relay
+            // concurrency slot (`MAX_RELAY_CONNS`).
+            match relay.probe(PROBE_TIMEOUT) {
+                Ok(checked)
+                    if checked.protocol == PROTOCOL_VERSION && !checked.build.is_empty() =>
+                {
+                    self.note_build(checked.build);
+                }
+                Ok(_) => {
                     return HoldOutcome::Ended {
                         reason: "the daemon there now speaks another protocol".into(),
                         probe_failed: restart,
                     };
                 }
-                Err(e) => {
+                Err(crate::iroh::ProbeError::Cancelled) => {
+                    return HoldOutcome::Ended {
+                        reason: "stopped".into(),
+                        probe_failed: false,
+                    };
+                }
+                Err(crate::iroh::ProbeError::Failed(e)) => {
                     relay.disconnect_peer();
                     let latest = relay.take_failure().or(failed);
                     let reason = match latest {
@@ -3611,7 +3654,7 @@ impl Inner {
                             format!("iroh connection failed: {m}")
                         }
                         Some(crate::iroh::IrohRelayFailure::Local(m)) => m,
-                        None => format!("the connection stopped answering ({e:?})"),
+                        None => format!("the connection stopped answering ({e})"),
                     };
                     return HoldOutcome::Ended {
                         reason,

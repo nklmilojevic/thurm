@@ -5453,11 +5453,13 @@ impl Daemon {
         self.push.set_enabled(!cfg.push.relay.is_empty());
         self.push.set_configured_relay(&cfg.push.relay);
         self.tailnet.configure(&cfg.tailscale);
-        if let Err(e) = self.wireguard.configure(&cfg.wireguard_listen) {
-            log::warn!("wireguard listener configuration failed: {e}");
-        }
-        if let Err(e) = self.iroh.configure(&cfg.iroh_listen) {
-            log::warn!("iroh listener configuration failed: {e}");
+        if !self.handing_over.load(Ordering::SeqCst) {
+            if let Err(e) = self.wireguard.configure(&cfg.wireguard_listen) {
+                log::warn!("wireguard listener configuration failed: {e}");
+            }
+            if let Err(e) = self.iroh.configure(&cfg.iroh_listen) {
+                log::warn!("iroh listener configuration failed: {e}");
+            }
         }
         let session_titles = cfg.agents.session_titles;
         let audit_max_entries = cfg.agents.policy.audit_max_entries;

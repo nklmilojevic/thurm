@@ -466,7 +466,7 @@ fn handle_iroh_client_with_timeouts(
 ) {
     crate::daemon::interactive_qos();
     if principal.kind != thurm_proto::PrincipalKind::Iroh
-        || principal.node.as_deref().is_none_or(str::is_empty)
+        || !principal.node.as_deref().is_some_and(|n| !n.is_empty())
     {
         log::warn!("rejecting iroh client with invalid principal");
         let _ = stream.shutdown(std::net::Shutdown::Both);

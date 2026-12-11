@@ -15477,6 +15477,18 @@ mod ai_and_replay_tests {
                     result: Err(e)
                 }) if e.contains("not allowed")
             ));
+            daemon.handle(
+                &remote_cli,
+                5,
+                Request::IrohRevokePeer { name: "x".into() },
+            );
+            assert!(matches!(
+                rx_remote.try_recv(),
+                Ok(ServerMessage::Response {
+                    id: 5,
+                    result: Err(e)
+                }) if e.contains("not allowed")
+            ));
         }
 
         let (iroh_client, rx_iroh) = daemon.add_client();
@@ -15603,8 +15615,19 @@ mod ai_and_replay_tests {
         };
         let _ = thurm_proto::tailnet::write_ingress(&mut cli_stream, &spoof);
         let mut buf = [0u8; 32];
-        let n = cli_stream.read(&mut buf).unwrap_or(0);
-        assert_eq!(n, 0, "handle_iroh_client must drop INGRESS_MAGIC connection");
+        match cli_stream.read(&mut buf) {
+            Ok(0) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::ConnectionReset
+                        | std::io::ErrorKind::BrokenPipe
+                        | std::io::ErrorKind::UnexpectedEof
+                ) => {}
+            other => panic!(
+                "handle_iroh_client must close INGRESS_MAGIC connection (not timeout): {other:?}"
+            ),
+        }
 
         srv_thread.join().unwrap();
         assert!(daemon.clients.lock().is_empty());
@@ -15616,7 +15639,7 @@ mod ai_and_replay_tests {
 
     #[test]
     fn iroh_handle_iroh_client_fails_closed_on_empty_node_and_wrong_kind() {
-        use std::io::{Read as _, Write as _};
+        use std::io::Read as _;
 
         let dir = test_dir("iroh-empty-node");
         let daemon = Daemon::new(
@@ -15674,15 +15697,39 @@ mod ai_and_replay_tests {
             cli_stream
                 .set_read_timeout(Some(Duration::from_secs(3)))
                 .unwrap();
-            // Trigger QUIC STREAM frame so server accept_bi yields the stream.
-            cli_stream.write_all(&[0, 0, 0, 0]).unwrap();
+            // Send a valid Hello frame (not garbage bytes) so the test proves the invalid
+            // principal guard rejects the connection rather than frame decoding.
+            thurm_proto::codec::write_message(
+                &mut cli_stream,
+                &thurm_proto::Envelope {
+                    id: 1,
+                    request: Request::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        client: "invalid-principal-test".into(),
+                        ui: false,
+                        capabilities: Vec::new(),
+                    },
+                },
+            )
+            .unwrap();
             let srv_stream = accept
                 .accept_timeout(Duration::from_secs(5))
                 .expect("accept stream");
             crate::server::handle_iroh_client(d_handle, srv_stream, bad_principal);
             let mut buf = [0u8; 16];
-            let n = cli_stream.read(&mut buf).unwrap_or(0);
-            assert_eq!(n, 0, "handle_iroh_client must reject invalid principal");
+            match cli_stream.read(&mut buf) {
+                Ok(0) => {}
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::BrokenPipe
+                            | std::io::ErrorKind::UnexpectedEof
+                    ) => {}
+                other => panic!(
+                    "handle_iroh_client must reject invalid principal with EOF/close (not timeout): {other:?}"
+                ),
+            }
             assert!(daemon.clients.lock().is_empty());
         }
 

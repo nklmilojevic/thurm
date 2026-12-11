@@ -983,6 +983,7 @@ impl Daemon {
             | Request::TailscaleRename { .. }
             | Request::IrohStatus
             | Request::IrohAuthorizePeer { .. }
+            | Request::IrohRevokePeer { .. }
             | Request::TailnetDiscover(_)
             | Request::HostBookGet
             | Request::HostBookSyncPush(_)

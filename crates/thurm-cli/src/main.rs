@@ -1313,18 +1313,9 @@ fn run(cli: Cli) -> R {
                     .into(),
             );
         }
-        if matches!(
-            cli.cmd,
-            Cmd::Iroh {
-                action: iroh::IrohCmd::Id { client: true }
-                    | iroh::IrohCmd::Enable { .. }
-                    | iroh::IrohCmd::Disable
-            }
-        ) {
+        if matches!(cli.cmd, Cmd::Iroh { .. }) {
             return Err(
-                "iroh enable, disable, and id --client operate on this machine's local config; \
-                        drop --remote"
-                    .into(),
+                "iroh commands manage this machine's local daemon and config; drop --remote".into(),
             );
         }
     }
@@ -4065,9 +4056,26 @@ mod tests {
                 action: iroh::IrohCmd::Enable {
                     relay: Some(ref r),
                     no_discovery: true,
+                    discovery: false,
                 }
             } if r == "https://relay.example.com"
         ));
+
+        let enable_disc = Cli::try_parse_from(["thurm", "iroh", "enable", "--discovery"]).unwrap();
+        assert!(matches!(
+            enable_disc.cmd,
+            Cmd::Iroh {
+                action: iroh::IrohCmd::Enable {
+                    relay: None,
+                    no_discovery: false,
+                    discovery: true,
+                }
+            }
+        ));
+        assert!(
+            Cli::try_parse_from(["thurm", "iroh", "enable", "--no-discovery", "--discovery"])
+                .is_err()
+        );
 
         let disable = Cli::try_parse_from(["thurm", "iroh", "disable"]).unwrap();
         assert!(matches!(

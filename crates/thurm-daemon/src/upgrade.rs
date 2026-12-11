@@ -425,14 +425,14 @@ struct RestoreIrohOnAbort<'a>(&'a Daemon);
 impl Drop for RestoreIrohOnAbort<'_> {
     fn drop(&mut self) {
         let cfg = self.0.config.read().iroh_listen.clone();
-        if let Err(e) = self.0.iroh.configure(&cfg) {
+        if let Err(e) = self.0.iroh.resume_after_upgrade_abort(&cfg) {
             log::warn!("failed to restart iroh listener after upgrade abort: {e}");
         }
     }
 }
 
 pub(crate) fn stop_iroh_with_abort_guard(daemon: &Daemon) -> impl Drop + '_ {
-    daemon.iroh.stop();
+    daemon.iroh.suspend_for_upgrade();
     RestoreIrohOnAbort(daemon)
 }
 

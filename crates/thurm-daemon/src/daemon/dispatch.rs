@@ -148,6 +148,7 @@ impl Daemon {
                 | Request::TailscaleRename { .. }
                 | Request::IrohStatus
                 | Request::IrohAuthorizePeer { .. }
+                | Request::IrohRevokePeer { .. }
                 | Request::Ui(
                     thurm_proto::UiCommand::BrowserOpen { .. }
                     | thurm_proto::UiCommand::BrowserNavigate { .. }
@@ -1455,33 +1456,52 @@ impl Daemon {
                     }
                     c.shutdown_remote();
                 }
-                let gone = self.push.revoke_named(&name)?;
-                let revoked_iroh = self.iroh.revoke_named_ids(&name)?;
-                if !revoked_iroh.is_empty() {
-                    let revoked_nodes: std::collections::HashSet<String> =
-                        revoked_iroh.iter().map(ToString::to_string).collect();
-                    for c in &clients {
-                        let matches_revoked = c.principal.lock().as_ref().is_some_and(|p| {
-                            p.kind == thurm_proto::PrincipalKind::Iroh
-                                && p.node.as_ref().is_some_and(|n| revoked_nodes.contains(n))
-                        });
-                        if matches_revoked {
-                            c.revoked.store(true, Ordering::SeqCst);
-                            c.shutdown_remote();
-                        }
+                let mut errors: Vec<String> = Vec::new();
+                let push_count = match self.push.revoke_named(&name) {
+                    Ok(gone) => gone.len(),
+                    Err(e) => {
+                        errors.push(format!("push revocation failed: {e}"));
+                        0
                     }
-                }
+                };
+                let iroh_count = match self.iroh.revoke_named_ids(&name) {
+                    Ok(revoked_iroh) => {
+                        if !revoked_iroh.is_empty() {
+                            let revoked_nodes: std::collections::HashSet<String> =
+                                revoked_iroh.iter().map(ToString::to_string).collect();
+                            for c in &clients {
+                                let matches_revoked = c.principal.lock().as_ref().is_some_and(|p| {
+                                    p.kind == thurm_proto::PrincipalKind::Iroh
+                                        && p.node
+                                            .as_ref()
+                                            .is_some_and(|n| revoked_nodes.contains(n))
+                                });
+                                if matches_revoked {
+                                    c.revoked.store(true, Ordering::SeqCst);
+                                    c.shutdown_remote();
+                                }
+                            }
+                        }
+                        revoked_iroh.len()
+                    }
+                    Err(e) => {
+                        errors.push(format!("iroh revocation failed: {e}"));
+                        0
+                    }
+                };
                 let revoked_writers = self.host_book.lock().revoke_writers_named(&name);
                 drop(_admission);
-                if revoked_writers > 0 {
-                    self.flush_host_book()?;
+                if revoked_writers > 0
+                    && let Err(e) = self.flush_host_book()
+                {
+                    errors.push(format!("host-book revocation flush failed: {e}"));
                 }
                 log::info!(
-                    "revoked {name}: {} push device(s) forgotten, {} iroh peer(s) revoked, {} host-book writer(s) revoked",
-                    gone.len(),
-                    revoked_iroh.len(),
-                    revoked_writers
+                    "revoked {name}: {push_count} push device(s) forgotten, {iroh_count} iroh peer(s) revoked, {revoked_writers} host-book writer(s) revoked"
                 );
+                if !errors.is_empty() {
+                    return Err(errors.join("; "));
+                }
                 Ok(Response::Ok)
             }
             Request::FollowAgent {
@@ -1539,6 +1559,32 @@ impl Daemon {
                 .iroh
                 .authorize_peer(&name, &endpoint_id)
                 .map(Response::IrohStatus),
+            Request::IrohRevokePeer { name } => {
+                let trimmed = name.trim();
+                if trimmed.is_empty() {
+                    return Err("peer name cannot be empty".into());
+                }
+                let res = self.iroh.revoke_peer_named(trimmed)?;
+                if res.removed_paired_count == 0 {
+                    return Err(format!("no paired iroh peer named {trimmed:?}"));
+                }
+                if !res.disconnected_ids.is_empty() {
+                    let revoked_nodes: std::collections::HashSet<String> =
+                        res.disconnected_ids.iter().map(ToString::to_string).collect();
+                    let clients: Vec<_> = self.clients.lock().values().cloned().collect();
+                    for c in &clients {
+                        let matches_revoked = c.principal.lock().as_ref().is_some_and(|p| {
+                            p.kind == thurm_proto::PrincipalKind::Iroh
+                                && p.node.as_ref().is_some_and(|n| revoked_nodes.contains(n))
+                        });
+                        if matches_revoked {
+                            c.revoked.store(true, Ordering::SeqCst);
+                            c.shutdown_remote();
+                        }
+                    }
+                }
+                Ok(Response::IrohStatus(res.status))
+            }
             Request::Whoami => Ok(Response::Whoami(
                 client.principal.lock().clone().unwrap_or_default(),
             )),

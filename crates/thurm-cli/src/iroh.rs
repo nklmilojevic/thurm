@@ -27,8 +27,11 @@ pub enum IrohCmd {
         #[arg(long, value_name = "URL")]
         relay: Option<String>,
         /// Disable public Pkarr/DNS endpoint discovery.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "discovery")]
         no_discovery: bool,
+        /// Enable public Pkarr/DNS endpoint discovery.
+        #[arg(long, conflicts_with = "no_discovery")]
+        discovery: bool,
     },
     /// Disable `[iroh.listen]` in `config.toml` and reload the daemon.
     Disable,
@@ -63,50 +66,27 @@ pub fn run_local(action: IrohCmd, json: bool) -> R {
         IrohCmd::Enable {
             relay,
             no_discovery,
+            discovery,
         } => {
             let relay_clean = relay
                 .as_deref()
                 .map(thurm_config::validate_iroh_relay_url)
                 .transpose()?;
-            let discovery = !no_discovery;
-            thurm_config::edit_config(|text| {
-                with_iroh_listen_enabled(text, relay_clean.as_deref(), discovery)
-            })?;
-            let status = reload_and_fetch_status();
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "enabled": true,
-                        "reloaded": status.is_some(),
-                        "status": status,
-                    }))?
-                );
-            } else if let Some(s) = status {
-                print!("{}", describe_status(&s));
+            let discovery_override = if no_discovery {
+                Some(false)
+            } else if discovery {
+                Some(true)
             } else {
-                println!("Enabled [iroh.listen] in config.toml (start thurmd to listen).");
-            }
-            Ok(ExitCode::SUCCESS)
+                None
+            };
+            persist_iroh_listen_enabled(relay_clean.as_deref(), discovery_override)?;
+            let status = reload_and_fetch_status()?;
+            finish_enable_disable(true, status, json)
         }
         IrohCmd::Disable => {
-            thurm_config::edit_config(with_iroh_listen_disabled)?;
-            let status = reload_and_fetch_status();
-            if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&serde_json::json!({
-                        "enabled": false,
-                        "reloaded": status.is_some(),
-                        "status": status,
-                    }))?
-                );
-            } else if let Some(s) = status {
-                print!("{}", describe_status(&s));
-            } else {
-                println!("Disabled [iroh.listen] in config.toml.");
-            }
-            Ok(ExitCode::SUCCESS)
+            persist_iroh_listen_disabled()?;
+            let status = reload_and_fetch_status()?;
+            finish_enable_disable(false, status, json)
         }
         _ => unreachable!("run_local handles only local iroh subcommands"),
     }
@@ -174,8 +154,10 @@ pub fn run_connected(c: &Client, action: IrohCmd, json: bool) -> R {
         }
         IrohCmd::Revoke { name } => {
             let name = validate_revoke_name(&name)?;
-            let Response::Ok =
-                c.request_timeout(Request::RevokePhone { name: name.clone() }, Some(TIMEOUT))?
+            let Response::IrohStatus(status) = c.request_timeout(
+                Request::IrohRevokePeer { name: name.clone() },
+                Some(TIMEOUT),
+            )?
             else {
                 return Err("unexpected response".into());
             };
@@ -184,10 +166,12 @@ pub fn run_connected(c: &Client, action: IrohCmd, json: bool) -> R {
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({
                         "revoked": name,
+                        "status": status,
                     }))?
                 );
             } else {
                 println!("Revoked peer {name}.");
+                print!("{}", describe_status(&status));
             }
             Ok(ExitCode::SUCCESS)
         }
@@ -212,29 +196,105 @@ fn validate_revoke_name(name: &str) -> Result<String, String> {
     Ok(trimmed.to_owned())
 }
 
-fn reload_and_fetch_status() -> Option<IrohStatus> {
-    let c = Client::connect(
+fn persist_iroh_listen_enabled(
+    relay_url: Option<&str>,
+    discovery: Option<bool>,
+) -> Result<(), String> {
+    if let Some(url) = relay_url {
+        thurm_config::validate_iroh_relay_url(url)?;
+    }
+    thurm_config::write_setting("iroh.listen.enabled", "true")?;
+    if let Some(d) = discovery {
+        thurm_config::write_setting("iroh.listen.discovery", if d { "true" } else { "false" })?;
+    }
+    if let Some(url) = relay_url {
+        let lit = toml_edit::Value::from(url).to_string();
+        thurm_config::write_setting("iroh.listen.relay_url", &lit)?;
+    }
+    Ok(())
+}
+
+fn persist_iroh_listen_disabled() -> Result<(), String> {
+    thurm_config::write_setting("iroh.listen.enabled", "false")
+}
+
+fn finish_enable_disable(enabled: bool, status: Option<IrohStatus>, json: bool) -> R {
+    let check_err = status
+        .as_ref()
+        .and_then(|s| check_post_reload_status(enabled, s).err());
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "enabled": enabled,
+                "reloaded": status.is_some(),
+                "status": status,
+            }))?
+        );
+    } else if let Some(s) = &status {
+        print!("{}", describe_status(s));
+    } else if enabled {
+        println!("Enabled [iroh.listen] in config (start thurmd to listen).");
+    } else {
+        println!("Disabled [iroh.listen] in config.");
+    }
+    if let Some(err) = check_err {
+        return Err(err.into());
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn check_post_reload_status(enabled: bool, status: &IrohStatus) -> Result<(), String> {
+    if enabled {
+        if let Some(err) = &status.error {
+            return Err(format!("saved config, but iroh listener failed: {err}"));
+        }
+        if !status.running {
+            return Err(
+                "saved config, but iroh listener is not running after daemon reload".into(),
+            );
+        }
+    } else if status.running || status.enabled {
+        return Err(
+            "saved config, but iroh listener is still enabled after daemon reload".into(),
+        );
+    }
+    Ok(())
+}
+
+fn reload_and_fetch_status() -> Result<Option<IrohStatus>, String> {
+    let c = match Client::connect(
         ConnectOptions {
             client_name: "thurm-cli",
             ..Default::default()
         },
         |_| {},
         || {},
-    )
-    .ok()?;
-    let _ = c.request_timeout(Request::ReloadConfig, Some(TIMEOUT));
-    match c.request_timeout(Request::IrohStatus, Some(TIMEOUT)) {
-        Ok(Response::IrohStatus(status)) => Some(status),
-        _ => None,
+    ) {
+        Ok(c) => c,
+        Err(_) => return Ok(None),
+    };
+    c.request_timeout(Request::ReloadConfig, Some(TIMEOUT))
+        .map_err(|e| format!("saved config, but daemon reload failed: {e}"))?;
+    match c
+        .request_timeout(Request::IrohStatus, Some(TIMEOUT))
+        .map_err(|e| format!("saved config, but failed to query iroh status: {e}"))?
+    {
+        Response::IrohStatus(status) => Ok(Some(status)),
+        other => Err(format!(
+            "saved config, but daemon returned unexpected status reply: {other:?}"
+        )),
     }
 }
 
-/// Updates `text` (TOML config) to enable `[iroh.listen]`, setting `discovery` and optionally
-/// `relay_url`, while preserving existing comments and `[iroh.listen.peers]`.
+/// Updates `text` (TOML config) to enable `[iroh.listen]`, optionally overriding `discovery` and
+/// `relay_url`, while preserving existing comments, `discovery` (when `None`), and
+/// `[[iroh.listen.peers]]`.
+#[cfg(test)]
 pub(crate) fn with_iroh_listen_enabled(
     text: &str,
     relay_url: Option<&str>,
-    discovery: bool,
+    discovery: Option<bool>,
 ) -> Result<String, String> {
     if let Some(url) = relay_url {
         thurm_config::validate_iroh_relay_url(url)?;
@@ -244,7 +304,9 @@ pub(crate) fn with_iroh_listen_enabled(
         .map_err(|e: toml_edit::TomlError| format!("invalid config.toml: {e}"))?;
     let listen = ensure_iroh_listen_table(&mut doc)?;
     listen["enabled"] = toml_edit::value(true);
-    listen["discovery"] = toml_edit::value(discovery);
+    if let Some(d) = discovery {
+        listen["discovery"] = toml_edit::value(d);
+    }
     if let Some(url) = relay_url {
         listen["relay_url"] = toml_edit::value(url);
     }
@@ -254,6 +316,7 @@ pub(crate) fn with_iroh_listen_enabled(
 }
 
 /// Updates `text` (TOML config) to disable `[iroh.listen]` (`enabled = false`).
+#[cfg(test)]
 pub(crate) fn with_iroh_listen_disabled(text: &str) -> Result<String, String> {
     let mut doc: toml_edit::DocumentMut = text
         .parse()
@@ -265,6 +328,7 @@ pub(crate) fn with_iroh_listen_disabled(text: &str) -> Result<String, String> {
     Ok(out)
 }
 
+#[cfg(test)]
 fn ensure_iroh_listen_table(
     doc: &mut toml_edit::DocumentMut,
 ) -> Result<&mut toml_edit::Table, String> {
@@ -333,7 +397,7 @@ enabled = false
 name = "laptop"
 endpoint_id = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6"
 "#;
-        let enabled = with_iroh_listen_enabled(base, Some("https://relay.example.com"), false)
+        let enabled = with_iroh_listen_enabled(base, Some("https://relay.example.com"), Some(false))
             .expect("enable with relay and no_discovery");
         assert!(enabled.contains("# User comment"));
         let cfg = thurm_config::Config::parse(&enabled).expect("valid config");
@@ -349,18 +413,116 @@ endpoint_id = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6"
         let disabled = with_iroh_listen_disabled(&enabled).expect("disable");
         let cfg2 = thurm_config::Config::parse(&disabled).expect("valid config");
         assert!(!cfg2.iroh_listen.enabled);
+        assert!(!cfg2.iroh_listen.discovery);
         assert_eq!(cfg2.iroh_listen.peers.len(), 1);
+
+        // Re-enabling without specifying discovery preserves `discovery = false`!
+        let reenabled = with_iroh_listen_enabled(&disabled, None, None).expect("re-enable");
+        let cfg3 = thurm_config::Config::parse(&reenabled).expect("valid config");
+        assert!(cfg3.iroh_listen.enabled);
+        assert!(
+            !cfg3.iroh_listen.discovery,
+            "re-enabling without --discovery must preserve discovery = false"
+        );
     }
 
     #[test]
     fn toml_enable_creates_section_on_empty_config_and_rejects_bad_relay() {
-        let out = with_iroh_listen_enabled("", None, true).expect("enable on empty");
+        let out = with_iroh_listen_enabled("", None, None).expect("enable on empty");
         let cfg = thurm_config::Config::parse(&out).expect("valid config");
         assert!(cfg.iroh_listen.enabled);
         assert!(cfg.iroh_listen.discovery);
         assert!(cfg.iroh_listen.relay_url.is_none());
 
-        assert!(with_iroh_listen_enabled("", Some("http://insecure.example.com"), true).is_err());
+        assert!(with_iroh_listen_enabled("", Some("http://insecure.example.com"), None).is_err());
+    }
+
+    #[test]
+    fn persist_enable_preserves_discovery_and_disable_overrides_settings_overlay() {
+        crate::wireguard::test_support::with_temp_config_dir("iroh-overlay", |dir| {
+            // Base config disables discovery and listener; settings.toml overlay enables listener.
+            std::fs::write(
+                dir.join("config.toml"),
+                "[iroh.listen]\nenabled = false\ndiscovery = false\n",
+            )
+            .unwrap();
+            std::fs::write(dir.join("settings.toml"), "[iroh.listen]\nenabled = true\n").unwrap();
+
+            assert!(thurm_config::Config::load().unwrap().iroh_listen.enabled);
+            assert!(!thurm_config::Config::load().unwrap().iroh_listen.discovery);
+
+            // `disable` must disable the effective setting (including settings.toml overlay).
+            persist_iroh_listen_disabled().expect("disable effective listener");
+            let after_disable = thurm_config::Config::load().unwrap();
+            assert!(
+                !after_disable.iroh_listen.enabled,
+                "disable must turn off effective listener even when settings.toml enabled it"
+            );
+
+            // `enable` without discovery flag must preserve `discovery = false`.
+            persist_iroh_listen_enabled(None, None).expect("re-enable preserving discovery");
+            let after_enable = thurm_config::Config::load().unwrap();
+            assert!(after_enable.iroh_listen.enabled);
+            assert!(
+                !after_enable.iroh_listen.discovery,
+                "re-enable must preserve discovery = false"
+            );
+
+            // Explicit `--discovery` turns it back on.
+            persist_iroh_listen_enabled(None, Some(true)).expect("re-enable with discovery");
+            assert!(thurm_config::Config::load().unwrap().iroh_listen.discovery);
+        });
+    }
+
+    #[test]
+    fn post_reload_status_check_reports_listener_failures() {
+        let err = check_post_reload_status(
+            true,
+            &IrohStatus {
+                enabled: true,
+                running: false,
+                error: Some("bad secret_key_file".into()),
+                ..Default::default()
+            },
+        )
+        .expect_err("enable with error must fail");
+        assert!(err.contains("bad secret_key_file"), "{err}");
+
+        assert!(
+            check_post_reload_status(
+                true,
+                &IrohStatus {
+                    enabled: true,
+                    running: false,
+                    error: None,
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            check_post_reload_status(
+                true,
+                &IrohStatus {
+                    enabled: true,
+                    running: true,
+                    error: None,
+                    ..Default::default()
+                },
+            )
+            .is_ok()
+        );
+        assert!(
+            check_post_reload_status(
+                false,
+                &IrohStatus {
+                    enabled: true,
+                    running: true,
+                    ..Default::default()
+                },
+            )
+            .is_err()
+        );
     }
 
     #[test]

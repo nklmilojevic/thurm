@@ -1516,6 +1516,9 @@ pub enum Request {
         name: String,
         endpoint_id: String,
     },
+    /// Revoke paired Iroh peer(s) matching `name` on this daemon. Local-only.
+    /// Answers [`Response::IrohStatus`].
+    IrohRevokePeer { name: String },
 }
 
 /// Extended action for [`Request::AnswerPermissionWith`].
@@ -5649,7 +5652,7 @@ mod tests {
             serde_json::to_string(v).unwrap()
         }
 
-        // Pin Postcard variant tags (LEB128 varint for enum indices 134 and 135) for wire stability.
+        // Pin Postcard variant tags (LEB128 varint for enum indices 134, 135, 136) for wire stability.
         let reqs = [
             (134u32, Request::IrohStatus),
             (
@@ -5658,6 +5661,12 @@ mod tests {
                     name: "iphone".into(),
                     endpoint_id:
                         "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6".into(),
+                },
+            ),
+            (
+                136u32,
+                Request::IrohRevokePeer {
+                    name: "iphone".into(),
                 },
             ),
         ];

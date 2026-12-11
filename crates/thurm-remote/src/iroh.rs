@@ -84,7 +84,7 @@ pub fn load_or_create_client_key() -> Result<SecretKey, String> {
 }
 
 /// Loads or creates `<dir>/iroh-client.key` with `0o600` permissions, `O_NOFOLLOW`, owner check,
-/// `Zeroizing` buffers, and `fsync`.
+/// directory permission check, atomic `linkat` publication, `Zeroizing` buffers, and `fsync`.
 pub fn load_or_create_client_key_in_dir(dir: &Path) -> Result<SecretKey, String> {
     let key_path = dir.join(CLIENT_KEY_FILE);
     ensure_dir(dir).map_err(|e| format!("prepare {}: {e}", dir.display()))?;
@@ -113,17 +113,81 @@ pub fn load_or_create_client_key_in_dir(dir: &Path) -> Result<SecretKey, String>
     payload.push_str(&hex);
     payload.push('\n');
 
-    let wfd = unsafe {
-        libc::openat(
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let (wfd, c_tmp) = {
+        let mut created = None;
+        for _ in 0..64 {
+            let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = format!(".{CLIENT_KEY_FILE}.tmp.{}-{seq}", std::process::id());
+            let c_tmp = CString::new(tmp_name.as_bytes()).expect("valid tmp filename");
+            let fd = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if fd >= 0 {
+                created = Some((unsafe { OwnedFd::from_raw_fd(fd) }, c_tmp));
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                continue;
+            }
+            return Err(format!(
+                "create temp iroh client key in {}: {err}",
+                dir.display()
+            ));
+        }
+        created.ok_or_else(|| format!("exhausted temp filenames in {}", dir.display()))?
+    };
+
+    let mut file = File::from(wfd);
+    let write_res = (|| -> io::Result<()> {
+        if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        file.write_all(payload.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        unsafe {
+            libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+        }
+        return Err(format!(
+            "write iroh client key {}: {e}",
+            key_path.display()
+        ));
+    }
+
+    let linked = unsafe {
+        libc::linkat(
+            dir_fd.as_raw_fd(),
+            c_tmp.as_ptr(),
             dir_fd.as_raw_fd(),
             c_key.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
+            0,
         )
     };
-    if wfd < 0 {
-        let create_err = io::Error::last_os_error();
-        if create_err.kind() == io::ErrorKind::AlreadyExists {
+    let link_err = if linked != 0 {
+        Some(io::Error::last_os_error())
+    } else {
+        None
+    };
+    unsafe {
+        libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+    }
+
+    if let Some(err) = link_err {
+        if err.kind() == io::ErrorKind::AlreadyExists {
             let rfd = unsafe {
                 libc::openat(
                     dir_fd.as_raw_fd(),
@@ -142,30 +206,18 @@ pub fn load_or_create_client_key_in_dir(dir: &Path) -> Result<SecretKey, String>
             return read_secret_key_from_file(file, &key_path);
         }
         return Err(format!(
-            "create iroh client key {}: {create_err}",
+            "publish iroh client key {}: {err}",
             key_path.display()
         ));
     }
 
-    let mut file = unsafe { File::from_raw_fd(wfd) };
-    let write_res = (|| -> io::Result<()> {
-        if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        file.write_all(payload.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        unsafe {
-            libc::unlinkat(dir_fd.as_raw_fd(), c_key.as_ptr(), 0);
-        }
+    if unsafe { libc::fsync(dir_fd.as_raw_fd()) } != 0 {
         return Err(format!(
-            "write iroh client key {}: {e}",
-            key_path.display()
+            "sync directory {}: {}",
+            dir.display(),
+            io::Error::last_os_error()
         ));
     }
-    let _ = unsafe { libc::fsync(dir_fd.as_raw_fd()) };
     Ok(generated)
 }
 
@@ -284,7 +336,24 @@ fn open_dir_nofollow(dir: &Path) -> io::Result<OwnedFd> {
             format!("{} is not owned by current user", dir.display()),
         ));
     }
+    if (st.st_mode & 0o022) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} permissions {:04o} are too open (must not be writable by group/other)",
+                dir.display(),
+                st.st_mode & 0o7777
+            ),
+        ));
+    }
     Ok(owned)
+}
+
+/// Failure from [`probe_target_cancellable`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ProbeError {
+    Cancelled,
+    Failed(String),
 }
 
 /// A remote daemon verified over Iroh via [`probe_target`] (`Hello` + `Ping`).
@@ -299,6 +368,289 @@ pub struct Checked {
     pub daemon_id: Option<String>,
 }
 
+fn open_stream_cancellable(
+    client: &IrohClient,
+    target: &IrohTarget,
+    deadline: Instant,
+    cancel: Option<&AtomicBool>,
+) -> Result<UnixStream, ProbeError> {
+    let check_rem = || -> Result<Duration, ProbeError> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(ProbeError::Cancelled);
+        }
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|d| !d.is_zero())
+            .ok_or_else(|| ProbeError::Failed("iroh probe timed out".to_owned()))
+    };
+
+    let rem = check_rem()?;
+    if cancel.is_none() {
+        return client
+            .open_stream(target, rem)
+            .map_err(|e| ProbeError::Failed(format!("dial iroh peer {}: {e}", target.endpoint_id())));
+    }
+
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let dial_client = client.clone();
+    let dial_target = target.clone();
+    std::thread::Builder::new()
+        .name("thurm-iroh-dial".into())
+        .spawn(move || {
+            let res = dial_client.open_stream(&dial_target, rem);
+            let _ = tx.send(res);
+        })
+        .map_err(|e| ProbeError::Failed(format!("spawn iroh dial thread: {e}")))?;
+
+    loop {
+        let slice = check_rem()?.min(Duration::from_millis(50));
+        match rx.recv_timeout(slice) {
+            Ok(Ok(stream)) => {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err(ProbeError::Cancelled);
+                }
+                return Ok(stream);
+            }
+            Ok(Err(e)) => {
+                client.disconnect_peer(&target.endpoint_id());
+                return Err(ProbeError::Failed(format!(
+                    "dial iroh peer {}: {e}",
+                    target.endpoint_id()
+                )));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    client.disconnect_peer(&target.endpoint_id());
+                    return Err(ProbeError::Cancelled);
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                client.disconnect_peer(&target.endpoint_id());
+                return Err(ProbeError::Failed("iroh dial worker terminated".into()));
+            }
+        }
+    }
+}
+
+/// Probes an Iroh peer daemon by opening a fresh bidirectional QUIC stream and exchanging
+/// `Request::Hello`, optional `Request::DaemonId`, and mandatory `Request::Ping` (`Response::Ok`),
+/// enforcing the original `timeout` deadline across the entire exchange and honoring `cancel`.
+///
+/// The probe stream is always dropped on return and never reused for local client sessions.
+pub(crate) fn probe_target_cancellable(
+    client: &IrohClient,
+    target: &IrohTarget,
+    timeout: Duration,
+    cancel: Option<&AtomicBool>,
+) -> Result<Checked, ProbeError> {
+    let deadline = Instant::now()
+        .checked_add(timeout)
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
+
+    let mut stream = open_stream_cancellable(client, target, deadline, cancel)?;
+    let mut io = crate::tunnel::DeadlineStream::new(&mut stream, deadline, cancel);
+
+    let classify_io = |e: io::Error, what: &str| -> ProbeError {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return ProbeError::Cancelled;
+        }
+        client.disconnect_peer(&target.endpoint_id());
+        ProbeError::Failed(format!("{what}: {e}"))
+    };
+
+    // 1. Hello handshake.
+    codec::write_message(
+        &mut io,
+        &Envelope {
+            id: 1,
+            request: Request::Hello {
+                client: "thurm-remote-ping".into(),
+                version: PROTOCOL_VERSION,
+                ui: false,
+                capabilities: Vec::new(),
+            },
+        },
+    )
+    .map_err(|e| classify_io(e, "write Hello to iroh peer"))?;
+
+    let mut skipped = 0usize;
+    let (version, build, capabilities) = loop {
+        match codec::read_message::<_, ServerMessage>(&mut io) {
+            Ok(Some(ServerMessage::Response { id: 1, result })) => match result {
+                Ok(Response::Hello {
+                    version,
+                    build,
+                    capabilities,
+                    ..
+                }) if thurm_proto::hello_compatible(version, &capabilities) => {
+                    break (version, build, capabilities);
+                }
+                Ok(Response::Hello { version, .. }) => {
+                    return Ok(Checked {
+                        endpoint_id: target.endpoint_id().to_string(),
+                        relay_url: target.relay_url().map(str::to_owned),
+                        protocol: version,
+                        build: String::new(),
+                        daemon_id: None,
+                    });
+                }
+                Ok(other) => {
+                    client.disconnect_peer(&target.endpoint_id());
+                    return Err(ProbeError::Failed(format!(
+                        "iroh peer {} answered Hello with unexpected {other:?}",
+                        target.endpoint_id()
+                    )));
+                }
+                Err(e) => match crate::tunnel::mismatched_protocol(&e) {
+                    Some(v) => {
+                        return Ok(Checked {
+                            endpoint_id: target.endpoint_id().to_string(),
+                            relay_url: target.relay_url().map(str::to_owned),
+                            protocol: v,
+                            build: String::new(),
+                            daemon_id: None,
+                        });
+                    }
+                    None => {
+                        client.disconnect_peer(&target.endpoint_id());
+                        return Err(ProbeError::Failed(format!(
+                            "iroh peer {} rejected Hello: {e}",
+                            target.endpoint_id()
+                        )));
+                    }
+                },
+            },
+            Ok(Some(_)) => {
+                skipped += 1;
+                if skipped >= 64 {
+                    client.disconnect_peer(&target.endpoint_id());
+                    return Err(ProbeError::Failed(
+                        "iroh peer sent too many frames before Hello reply".into(),
+                    ));
+                }
+            }
+            Ok(None) => {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err(ProbeError::Cancelled);
+                }
+                client.disconnect_peer(&target.endpoint_id());
+                return Err(ProbeError::Failed(format!(
+                    "iroh peer {} closed connection during Hello",
+                    target.endpoint_id()
+                )));
+            }
+            Err(e) => return Err(classify_io(e, "read Hello reply from iroh peer")),
+        }
+    };
+
+    // 2. Optional DaemonId exchange when advertised.
+    let mut daemon_id = None;
+    if capabilities.iter().any(|c| c == thurm_proto::CAP_DAEMON_ID) {
+        codec::write_message(
+            &mut io,
+            &Envelope {
+                id: 2,
+                request: Request::DaemonId,
+            },
+        )
+        .map_err(|e| classify_io(e, "write DaemonId to iroh peer"))?;
+        let mut did_skipped = 0usize;
+        loop {
+            match codec::read_message::<_, ServerMessage>(&mut io) {
+                Ok(Some(ServerMessage::Response { id: 2, result })) => {
+                    if let Ok(Response::Text(id)) = result
+                        && !id.is_empty()
+                    {
+                        daemon_id = Some(id);
+                    }
+                    break;
+                }
+                Ok(Some(_)) => {
+                    did_skipped += 1;
+                    if did_skipped >= 32 {
+                        client.disconnect_peer(&target.endpoint_id());
+                        return Err(ProbeError::Failed(
+                            "iroh peer sent too many frames before DaemonId reply".into(),
+                        ));
+                    }
+                }
+                Ok(None) => {
+                    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                        return Err(ProbeError::Cancelled);
+                    }
+                    client.disconnect_peer(&target.endpoint_id());
+                    return Err(ProbeError::Failed(
+                        "iroh peer closed connection during DaemonId".into(),
+                    ));
+                }
+                Err(e) => return Err(classify_io(e, "read DaemonId reply from iroh peer")),
+            }
+        }
+    }
+
+    // 3. Mandatory Ping check requiring Response::Ok within the same original deadline.
+    codec::write_message(
+        &mut io,
+        &Envelope {
+            id: 3,
+            request: Request::Ping,
+        },
+    )
+    .map_err(|e| classify_io(e, "write Ping to iroh peer"))?;
+    let mut ping_skipped = 0usize;
+    loop {
+        match codec::read_message::<_, ServerMessage>(&mut io) {
+            Ok(Some(ServerMessage::Response {
+                id: 3,
+                result: Ok(Response::Ok),
+            })) => break,
+            Ok(Some(ServerMessage::Response {
+                id: 3,
+                result: Ok(other),
+            })) => {
+                client.disconnect_peer(&target.endpoint_id());
+                return Err(ProbeError::Failed(format!(
+                    "iroh peer answered Ping with unexpected {other:?}"
+                )));
+            }
+            Ok(Some(ServerMessage::Response {
+                id: 3,
+                result: Err(e),
+            })) => {
+                client.disconnect_peer(&target.endpoint_id());
+                return Err(ProbeError::Failed(format!("iroh peer rejected Ping: {e}")));
+            }
+            Ok(Some(_)) => {
+                ping_skipped += 1;
+                if ping_skipped >= 32 {
+                    client.disconnect_peer(&target.endpoint_id());
+                    return Err(ProbeError::Failed(
+                        "iroh peer sent too many frames before Ping reply".into(),
+                    ));
+                }
+            }
+            Ok(None) => {
+                if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                    return Err(ProbeError::Cancelled);
+                }
+                client.disconnect_peer(&target.endpoint_id());
+                return Err(ProbeError::Failed(
+                    "iroh peer closed connection during Ping".into(),
+                ));
+            }
+            Err(e) => return Err(classify_io(e, "read Ping reply from iroh peer")),
+        }
+    }
+
+    Ok(Checked {
+        endpoint_id: target.endpoint_id().to_string(),
+        relay_url: target.relay_url().map(str::to_owned),
+        protocol: version,
+        build,
+        daemon_id,
+    })
+}
+
 /// Probes an Iroh peer daemon by opening a bidirectional QUIC stream and exchanging
 /// `Request::Hello` followed by `Request::Ping`.
 pub fn probe_target(
@@ -306,80 +658,9 @@ pub fn probe_target(
     target: &IrohTarget,
     timeout: Duration,
 ) -> Result<Checked, String> {
-    let deadline = Instant::now()
-        .checked_add(timeout)
-        .unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
-    let remaining = || {
-        deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-            .ok_or_else(|| "iroh probe timed out".to_owned())
-    };
-
-    let stream = client
-        .open_stream(target, remaining()?)
-        .map_err(|e| format!("dial iroh peer {}: {e}", target.endpoint_id()))?;
-    let (reusable, hello) = match crate::tunnel::hello_stream_reusable(stream, remaining()?, true) {
-        Ok(res) => res,
-        Err(crate::tunnel::PingError::Protocol(v)) => {
-            return Ok(Checked {
-                endpoint_id: target.endpoint_id().to_string(),
-                relay_url: target.relay_url().map(str::to_owned),
-                protocol: v,
-                build: String::new(),
-                daemon_id: None,
-            });
-        }
-        Err(crate::tunnel::PingError::Unreachable(detail)) => {
-            client.disconnect_peer(&target.endpoint_id());
-            return Err(format!(
-                "iroh peer {} did not answer Hello: {detail}",
-                target.endpoint_id()
-            ));
-        }
-    };
-
-    if let Some(mut s) = reusable {
-        let rem = remaining()?;
-        let _ = s.set_read_timeout(Some(rem));
-        let _ = s.set_write_timeout(Some(rem));
-        codec::write_message(
-            &mut s,
-            &Envelope {
-                id: 3,
-                request: Request::Ping,
-            },
-        )
-        .map_err(|e| format!("write Ping to iroh peer: {e}"))?;
-        let mut skipped = 0usize;
-        loop {
-            match codec::read_message::<_, ServerMessage>(&mut s) {
-                Ok(Some(ServerMessage::Response {
-                    id: 3,
-                    result: Ok(Response::Ok),
-                })) => break,
-                Ok(Some(ServerMessage::Response {
-                    id: 3,
-                    result: Err(e),
-                })) => return Err(format!("iroh peer rejected Ping: {e}")),
-                Ok(Some(_)) => {
-                    skipped += 1;
-                    if skipped >= 32 {
-                        return Err("iroh peer sent too many frames before Ping reply".into());
-                    }
-                }
-                Ok(None) => return Err("iroh peer closed connection during Ping".into()),
-                Err(e) => return Err(format!("read Ping reply from iroh peer: {e}")),
-            }
-        }
-    }
-
-    Ok(Checked {
-        endpoint_id: target.endpoint_id().to_string(),
-        relay_url: target.relay_url().map(str::to_owned),
-        protocol: hello.version,
-        build: hello.build,
-        daemon_id: hello.daemon_id,
+    probe_target_cancellable(client, target, timeout, None).map_err(|e| match e {
+        ProbeError::Cancelled => "iroh probe cancelled".to_owned(),
+        ProbeError::Failed(m) => m,
     })
 }
 
@@ -428,7 +709,6 @@ struct IrohRelayShared {
     conns: Mutex<HashMap<u64, UnixStream>>,
     active_conns: Arc<AtomicUsize>,
     wake_w: UnixStream,
-    preopened: Mutex<Option<UnixStream>>,
 }
 
 /// Local Unix socket relay that multiplexes each accepted client connection onto a fresh
@@ -449,18 +729,6 @@ impl IrohRelay {
         target: IrohTarget,
         name: &str,
     ) -> io::Result<Self> {
-        Self::start_with_preopened(listener, client, target, name, None)
-    }
-
-    /// Starts relaying connections accepted on `listener`, optionally handing `preopened` to the
-    /// first incoming local connection.
-    pub fn start_with_preopened(
-        listener: UnixListener,
-        client: IrohClient,
-        target: IrohTarget,
-        name: &str,
-        preopened: Option<UnixStream>,
-    ) -> io::Result<Self> {
         listener.set_nonblocking(true)?;
         let (wake_r, wake_w) = thurm_config::unix_socket_pair()?;
         wake_r.set_nonblocking(true)?;
@@ -472,7 +740,6 @@ impl IrohRelay {
             conns: Mutex::new(HashMap::new()),
             active_conns: Arc::new(AtomicUsize::new(0)),
             wake_w,
-            preopened: Mutex::new(preopened),
         });
         let ours = Arc::clone(&shared);
         let thread = std::thread::Builder::new()
@@ -551,8 +818,10 @@ impl IrohRelay {
         self.shared.failure.lock().take()
     }
 
-    pub fn clear_preopened(&self) {
-        drop(self.shared.preopened.lock().take());
+    /// Probes the remote Iroh daemon directly via [`IrohClient`], without consuming a local
+    /// relay connection slot.
+    pub(crate) fn probe(&self, timeout: Duration) -> Result<Checked, ProbeError> {
+        probe_target_cancellable(&self.shared.client, &self.shared.target, timeout, Some(&self.shared.stop))
     }
 
     pub fn notify_network_change(&self) {
@@ -572,7 +841,6 @@ impl IrohRelay {
         for (_, conn) in self.shared.conns.lock().drain() {
             let _ = conn.shutdown(std::net::Shutdown::Both);
         }
-        drop(self.shared.preopened.lock().take());
     }
 }
 
@@ -586,25 +854,12 @@ impl Drop for IrohRelay {
         for (_, conn) in self.shared.conns.lock().drain() {
             let _ = conn.shutdown(std::net::Shutdown::Both);
         }
-        drop(self.shared.preopened.lock().take());
     }
 }
 
 fn relay_one(conn: UnixStream, shared: &IrohRelayShared) {
     if conn.set_nonblocking(false).is_err() || shared.stop.load(Ordering::Acquire) {
         return;
-    }
-    if let Some(pre_stream) = shared.preopened.lock().take() {
-        if crate::tunnel::preopened_healthy(&pre_stream)
-            && pre_stream.set_nonblocking(false).is_ok()
-        {
-            if shared.stop.load(Ordering::Acquire) {
-                return;
-            }
-            crate::tunnel::splice(conn, pre_stream);
-            return;
-        }
-        drop(pre_stream);
     }
     let upstream = match shared.client.open_stream(&shared.target, CONNECT_TIMEOUT) {
         Ok(s) => s,
@@ -617,11 +872,6 @@ fn relay_one(conn: UnixStream, shared: &IrohRelayShared) {
         return;
     }
     crate::tunnel::splice(conn, upstream);
-}
-
-/// Validates that a peer daemon's `Hello` answer matches our protocol version.
-pub(crate) fn protocol_compatible(version: u32, capabilities: &[String], build: &str) -> bool {
-    thurm_proto::hello_compatible(version, capabilities) && !build.is_empty()
 }
 
 pub(crate) fn incompatible_protocol_message(name: &str, version: u32) -> String {
@@ -646,21 +896,38 @@ mod tests {
                 .as_nanos()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
         dir
     }
 
     #[test]
-    fn client_key_auto_creates_0600_and_rejects_open_permissions() {
+    fn client_key_auto_creates_0600_atomically_and_rejects_open_permissions() {
         let dir = temp_dir("client-key");
         let sk1 = load_or_create_client_key_in_dir(&dir).expect("create client key");
         let key_path = dir.join(CLIENT_KEY_FILE);
         assert_eq!(std::fs::metadata(&key_path).unwrap().mode() & 0o777, 0o600);
 
+        // No leftover temp files in directory.
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec![CLIENT_KEY_FILE.to_owned()]);
+
         let sk2 = load_or_create_client_key_in_dir(&dir).expect("reload client key");
         assert_eq!(sk1.public(), sk2.public());
 
-        // 0o644 must fail closed.
+        // Group/other writable directory (0o775) must fail closed.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let err = load_or_create_client_key_in_dir(&dir).expect_err("0o775 dir must fail");
+        assert!(err.contains("too open") || err.contains("writable"), "{err}");
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // 0o644 key file must fail closed.
         std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644)).unwrap();
         let err = load_or_create_client_key_in_dir(&dir).expect_err("0o644 must fail");
         assert!(err.contains("0644") || err.contains("too open"), "{err}");
@@ -674,6 +941,26 @@ mod tests {
         std::os::unix::fs::symlink(&real, &key_path).unwrap();
         assert!(load_or_create_client_key_in_dir(&dir).is_err());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn client_key_concurrent_first_create_converges_on_single_valid_key() {
+        let dir = temp_dir("client-key-race");
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let d = dir.clone();
+            handles.push(std::thread::spawn(move || {
+                load_or_create_client_key_in_dir(&d).expect("concurrent key load/create")
+            }));
+        }
+        let keys: Vec<_> = handles
+            .into_iter()
+            .map(|h| h.join().unwrap().public())
+            .collect();
+        for pk in &keys[1..] {
+            assert_eq!(*pk, keys[0], "all racers must converge on one key");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

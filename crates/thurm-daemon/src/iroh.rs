@@ -63,6 +63,22 @@ struct IrohState {
     paired_loaded: bool,
     last_error: Option<String>,
     disable_relay: bool,
+    suspended_for_upgrade: bool,
+}
+
+/// Result of revoking paired Iroh peers by name.
+pub struct IrohRevokeResult {
+    pub status: IrohStatus,
+    /// Number of paired entries removed from `iroh-peers.json`.
+    pub removed_paired_count: usize,
+    /// Revoked `PeerId`s that are no longer allowed by static `[iroh.listen.peers]` either
+    /// (and therefore must have active daemon sessions disconnected).
+    pub disconnected_ids: Vec<PeerId>,
+}
+
+enum DisconnectPolicy {
+    AllIroh,
+    NotIn(HashSet<String>),
 }
 
 /// Manages the lifecycle of `[iroh.listen]` and daemon-owned paired peers inside `thurmd`.
@@ -118,18 +134,73 @@ impl IrohServer {
     /// listener is already running, updates the live [`PeerGate`] allowlist in place without
     /// restarting the QUIC endpoint.
     pub fn configure(&self, cfg: &IrohListenConfig) -> Result<(), String> {
-        let mut state = self.lifecycle.lock();
-        let disable_relay = state.disable_relay;
-        self.configure_locked(&mut state, cfg, disable_relay)
+        let (res, disconnect) = {
+            let mut state = self.lifecycle.lock();
+            let disable_relay = state.disable_relay;
+            self.configure_locked(&mut state, cfg, disable_relay)
+        };
+        self.apply_disconnect_policy(disconnect);
+        res
     }
 
     /// Test-only helper that configures the listener with `disable_relay = true` so integration
     /// tests run deterministically offline over loopback without touching external relays.
     #[cfg(test)]
     pub fn configure_offline(&self, cfg: &IrohListenConfig) -> Result<(), String> {
-        let mut state = self.lifecycle.lock();
-        state.disable_relay = true;
-        self.configure_locked(&mut state, cfg, true)
+        let (res, disconnect) = {
+            let mut state = self.lifecycle.lock();
+            state.disable_relay = true;
+            self.configure_locked(&mut state, cfg, true)
+        };
+        self.apply_disconnect_policy(disconnect);
+        res
+    }
+
+    /// Stops the Iroh listener and prevents concurrent reloads from restarting it across an
+    /// in-place upgrade handoff until [`Self::resume_after_upgrade_abort`] is called.
+    pub fn suspend_for_upgrade(&self) {
+        {
+            let mut state = self.lifecycle.lock();
+            state.suspended_for_upgrade = true;
+            stop_active(&mut state.active);
+        }
+        self.apply_disconnect_policy(DisconnectPolicy::AllIroh);
+    }
+
+    /// Clears the upgrade-suspension flag after an aborted upgrade and re-applies `cfg`.
+    pub fn resume_after_upgrade_abort(&self, cfg: &IrohListenConfig) -> Result<(), String> {
+        let (res, disconnect) = {
+            let mut state = self.lifecycle.lock();
+            state.suspended_for_upgrade = false;
+            let disable_relay = state.disable_relay;
+            self.configure_locked(&mut state, cfg, disable_relay)
+        };
+        self.apply_disconnect_policy(disconnect);
+        res
+    }
+
+    fn apply_disconnect_policy(&self, policy: DisconnectPolicy) {
+        let Some(daemon) = self.daemon.get().and_then(Weak::upgrade) else {
+            return;
+        };
+        let clients: Vec<_> = daemon.clients.lock().values().cloned().collect();
+        for c in clients {
+            let should_drop = c.principal.lock().as_ref().is_some_and(|p| {
+                if p.kind != PrincipalKind::Iroh {
+                    return false;
+                }
+                match &policy {
+                    DisconnectPolicy::AllIroh => true,
+                    DisconnectPolicy::NotIn(allowed) => {
+                        !p.node.as_deref().is_some_and(|n| allowed.contains(n))
+                    }
+                }
+            });
+            if should_drop {
+                c.revoked.store(true, Ordering::SeqCst);
+                c.shutdown_remote();
+            }
+        }
     }
 
     fn configure_locked(
@@ -137,23 +208,30 @@ impl IrohServer {
         state: &mut IrohState,
         cfg: &IrohListenConfig,
         disable_relay: bool,
-    ) -> Result<(), String> {
+    ) -> (Result<(), String>, DisconnectPolicy) {
         state.enabled = cfg.enabled;
+        if state.suspended_for_upgrade {
+            stop_active(&mut state.active);
+            return (Ok(()), DisconnectPolicy::AllIroh);
+        }
         if !cfg.enabled {
             stop_active(&mut state.active);
             state.config_peers.clear();
             state.last_error = None;
-            return Ok(());
+            return (Ok(()), DisconnectPolicy::AllIroh);
         }
 
-        let res = self.try_configure_enabled(state, cfg, disable_relay);
-        if let Err(ref e) = res {
-            stop_active(&mut state.active);
-            state.last_error = Some(e.clone());
-        } else {
-            state.last_error = None;
+        match self.try_configure_enabled(state, cfg, disable_relay) {
+            Ok(disconnect) => {
+                state.last_error = None;
+                (Ok(()), disconnect)
+            }
+            Err(e) => {
+                stop_active(&mut state.active);
+                state.last_error = Some(e.clone());
+                (Err(e), DisconnectPolicy::AllIroh)
+            }
         }
-        res
     }
 
     fn try_configure_enabled(
@@ -161,7 +239,7 @@ impl IrohServer {
         state: &mut IrohState,
         cfg: &IrohListenConfig,
         disable_relay: bool,
-    ) -> Result<(), String> {
+    ) -> Result<DisconnectPolicy, String> {
         thurm_config::validate_iroh_listen(cfg)?;
 
         let secret_key = match cfg.secret_key_file.as_deref() {
@@ -193,7 +271,9 @@ impl IrohServer {
 
         let paired_peers = read_paired_peers(&self.data_dir)?;
         let merged = merge_peers(&config_peers, &paired_peers);
-        let fingerprint = fingerprint_endpoint(&secret_key, relay_url.as_deref(), cfg.discovery, disable_relay);
+        let allowed_nodes: HashSet<String> = merged.iter().map(|p| p.id.to_string()).collect();
+        let fingerprint =
+            fingerprint_endpoint(&secret_key, relay_url.as_deref(), cfg.discovery, disable_relay);
 
         if let Some(active) = state.active.as_ref()
             && active.fingerprint == fingerprint
@@ -202,7 +282,7 @@ impl IrohServer {
             state.config_peers = config_peers;
             state.paired_peers = paired_peers;
             state.paired_loaded = true;
-            return Ok(());
+            return Ok(DisconnectPolicy::NotIn(allowed_nodes));
         }
 
         stop_active(&mut state.active);
@@ -252,19 +332,29 @@ impl IrohServer {
             stop,
             accept_thread: Some(accept_thread),
         });
-        Ok(())
+        Ok(DisconnectPolicy::AllIroh)
     }
 
     /// Returns a snapshot of the Iroh listener status and allowlisted peers.
     pub fn status(&self) -> IrohStatus {
         let mut state = self.lifecycle.lock();
+        let mut paired_read_err = None;
         if !state.paired_loaded {
-            if let Ok(paired) = read_paired_peers(&self.data_dir) {
-                state.paired_peers = paired;
+            match read_paired_peers(&self.data_dir) {
+                Ok(paired) => {
+                    state.paired_peers = paired;
+                    state.paired_loaded = true;
+                }
+                Err(e) => {
+                    paired_read_err = Some(e);
+                }
             }
-            state.paired_loaded = true;
         }
-        status_from_state(&state)
+        let mut status = status_from_state(&state);
+        if status.error.is_none() && paired_read_err.is_some() {
+            status.error = paired_read_err;
+        }
+        status
     }
 
     /// Authorizes a paired peer (`name`, `endpoint_id`), persisting atomically to
@@ -286,32 +376,57 @@ impl IrohServer {
         Ok(status_from_state(&state))
     }
 
-    /// Revokes every paired peer matching `name` from `<data_dir>/iroh-peers.json`, updates the
-    /// live `PeerGate`, and immediately closes active QUIC connections for those peers.
-    #[allow(dead_code)]
-    pub fn revoke_named(&self, name: &str) -> Result<usize, String> {
-        self.revoke_named_ids(name).map(|ids| ids.len())
-    }
-
-    /// Same as [`Self::revoke_named`], returning the revoked [`PeerId`]s so callers can also
-    /// mark and shut down any matching daemon client handles.
-    pub fn revoke_named_ids(&self, name: &str) -> Result<Vec<PeerId>, String> {
+    /// Revokes every paired peer matching `name` from `<data_dir>/iroh-peers.json`, recomputes
+    /// the merged allowlist (keeping statically configured `[iroh.listen.peers]` live), and
+    /// immediately closes active QUIC connections for endpoints no longer allowlisted.
+    pub fn revoke_peer_named(&self, name: &str) -> Result<IrohRevokeResult, String> {
         let target = normalize_device_name(name.trim());
-        if target.is_empty() {
-            return Ok(Vec::new());
-        }
         let mut state = self.lifecycle.lock();
-        let (paired_peers, removed_ids) = remove_paired_peers_named(&self.data_dir, &target)?;
+        if target.is_empty() {
+            return Ok(IrohRevokeResult {
+                status: status_from_state(&state),
+                removed_paired_count: 0,
+                disconnected_ids: Vec::new(),
+            });
+        }
+        let (paired_peers, removed_ids, removed_paired_count) =
+            remove_paired_peers_named(&self.data_dir, &target)?;
         state.paired_peers = paired_peers;
         state.paired_loaded = true;
+
+        let merged = merge_peers(&state.config_peers, &state.paired_peers);
+        let still_allowed: HashSet<PeerId> = merged.iter().map(|p| p.id).collect();
+        let disconnected_ids: Vec<PeerId> = removed_ids
+            .into_iter()
+            .filter(|id| !still_allowed.contains(id))
+            .collect();
+
         if let Some(active) = state.active.as_ref() {
-            let merged = merge_peers(&state.config_peers, &state.paired_peers);
             active.handle.set_peers(merged);
-            for id in &removed_ids {
+            for id in &disconnected_ids {
                 let _ = active.handle.revoke_peer(id);
             }
         }
-        Ok(removed_ids)
+        Ok(IrohRevokeResult {
+            status: status_from_state(&state),
+            removed_paired_count,
+            disconnected_ids,
+        })
+    }
+
+    /// Revokes every paired peer matching `name`, returning the number of removed paired entries.
+    #[allow(dead_code)]
+    pub fn revoke_named(&self, name: &str) -> Result<usize, String> {
+        self.revoke_peer_named(name)
+            .map(|res| res.removed_paired_count)
+    }
+
+    /// Same as [`Self::revoke_peer_named`], returning the [`PeerId`]s that were actually removed
+    /// from the merged allowlist (excluding statically allowed endpoints) so callers can shut
+    /// down matching daemon client handles.
+    pub fn revoke_named_ids(&self, name: &str) -> Result<Vec<PeerId>, String> {
+        self.revoke_peer_named(name)
+            .map(|res| res.disconnected_ids)
     }
 
     /// Stops the active Iroh listener, if any, and waits for its accept thread to exit.
@@ -571,24 +686,86 @@ fn load_or_create_default_key(data_dir: &Path) -> Result<SecretKey, String> {
         return Err(format!("open iroh secret key {}: {err}", key_path.display()));
     }
 
-    // Auto-generate default secret key exclusively with 0o600 + O_NOFOLLOW + fsync.
+    // Auto-generate default secret key in a 0o600 temp file, fsync it, and publish atomically
+    // via linkat without overwriting any key created concurrently.
     let generated = thurm_iroh::generate_secret_key();
     let hex = thurm_iroh::encode_secret_key_hex(&generated);
     let mut payload = Zeroizing::new(String::with_capacity(hex.len() + 1));
     payload.push_str(&hex);
     payload.push('\n');
 
-    let wfd = unsafe {
-        libc::openat(
+    static KEY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let (tmp_fd, c_tmp) = {
+        let mut created = None;
+        for _ in 0..64 {
+            let seq = KEY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = format!(".{DEFAULT_KEY_FILE}.tmp.{}-{seq}", std::process::id());
+            let c_tmp = CString::new(tmp_name.as_bytes()).expect("valid tmp filename");
+            let fd = unsafe {
+                libc::openat(
+                    dir_fd.as_raw_fd(),
+                    c_tmp.as_ptr(),
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
+                    0o600 as libc::c_uint,
+                )
+            };
+            if fd >= 0 {
+                created = Some((unsafe { OwnedFd::from_raw_fd(fd) }, c_tmp));
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                continue;
+            }
+            return Err(format!(
+                "create temp iroh secret key in {}: {err}",
+                data_dir.display()
+            ));
+        }
+        created.ok_or_else(|| format!("exhausted temp filenames in {}", data_dir.display()))?
+    };
+
+    let mut file = File::from(tmp_fd);
+    let write_res = (|| -> io::Result<()> {
+        if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        file.write_all(payload.as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    drop(file);
+    if let Err(e) = write_res {
+        unsafe {
+            libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+        }
+        return Err(format!("write iroh secret key {}: {e}", key_path.display()));
+    }
+
+    let linked = unsafe {
+        libc::linkat(
+            dir_fd.as_raw_fd(),
+            c_tmp.as_ptr(),
             dir_fd.as_raw_fd(),
             c_key.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
-            0o600 as libc::c_uint,
+            0,
         )
     };
-    if wfd < 0 {
-        let create_err = io::Error::last_os_error();
-        if create_err.kind() == io::ErrorKind::AlreadyExists {
+    let link_err = if linked != 0 {
+        Some(io::Error::last_os_error())
+    } else {
+        None
+    };
+    unsafe {
+        libc::unlinkat(dir_fd.as_raw_fd(), c_tmp.as_ptr(), 0);
+    }
+
+    if let Some(err) = link_err {
+        if err.kind() == io::ErrorKind::AlreadyExists {
             let rfd = unsafe {
                 libc::openat(
                     dir_fd.as_raw_fd(),
@@ -607,27 +784,18 @@ fn load_or_create_default_key(data_dir: &Path) -> Result<SecretKey, String> {
             return read_secret_key_from_file(file, &key_path);
         }
         return Err(format!(
-            "create iroh secret key {}: {create_err}",
+            "publish iroh secret key {}: {err}",
             key_path.display()
         ));
     }
 
-    let mut file = unsafe { File::from_raw_fd(wfd) };
-    let write_res = (|| -> io::Result<()> {
-        if unsafe { libc::fchmod(file.as_raw_fd(), 0o600) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        file.write_all(payload.as_bytes())?;
-        file.sync_all()?;
-        Ok(())
-    })();
-    if let Err(e) = write_res {
-        unsafe {
-            libc::unlinkat(dir_fd.as_raw_fd(), c_key.as_ptr(), 0);
-        }
-        return Err(format!("write iroh secret key {}: {e}", key_path.display()));
+    if unsafe { libc::fsync(dir_fd.as_raw_fd()) } != 0 {
+        return Err(format!(
+            "sync directory {}: {}",
+            data_dir.display(),
+            io::Error::last_os_error()
+        ));
     }
-    let _ = unsafe { libc::fsync(dir_fd.as_raw_fd()) };
     Ok(generated)
 }
 
@@ -685,6 +853,16 @@ fn open_dir_nofollow(dir: &Path) -> io::Result<OwnedFd> {
             format!("{} is not owned by current user", dir.display()),
         ));
     }
+    if (st.st_mode & 0o022) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} permissions {:04o} are too open (must not be writable by group/other)",
+                dir.display(),
+                st.st_mode & 0o7777
+            ),
+        ));
+    }
     Ok(owned)
 }
 
@@ -694,7 +872,7 @@ fn lock_peers_dir(dir_fd: &OwnedFd) -> io::Result<OwnedFd> {
         libc::openat(
             dir_fd.as_raw_fd(),
             c_lock.as_ptr(),
-            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDWR | libc::O_CREAT | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
             0o600 as libc::c_uint,
         )
     };
@@ -710,6 +888,21 @@ fn lock_peers_dir(dir_fd: &OwnedFd) -> io::Result<OwnedFd> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "iroh peers lock file is not a regular file",
+        ));
+    }
+    if st.st_uid != unsafe { libc::geteuid() } {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "iroh peers lock file is not owned by current user",
+        ));
+    }
+    if (st.st_mode & 0o077) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "iroh peers lock file permissions {:04o} are too open",
+                st.st_mode & 0o7777
+            ),
         ));
     }
     loop {
@@ -731,7 +924,7 @@ fn read_stored_peers_locked(dir_fd: &OwnedFd) -> Result<Vec<StoredPeer>, String>
         libc::openat(
             dir_fd.as_raw_fd(),
             c_name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     };
     if fd < 0 {
@@ -751,6 +944,12 @@ fn read_stored_peers_locked(dir_fd: &OwnedFd) -> Result<Vec<StoredPeer>, String>
     }
     if st.st_uid != unsafe { libc::geteuid() } {
         return Err(format!("{PEERS_FILE} is not owned by current user"));
+    }
+    if (st.st_mode & 0o077) != 0 {
+        return Err(format!(
+            "{PEERS_FILE} permissions {:04o} are too open (must not allow group/other access)",
+            st.st_mode & 0o7777
+        ));
     }
     let mut buf = Vec::new();
     file.take(MAX_PEERS_FILE_BYTES as u64 + 1)
@@ -788,6 +987,11 @@ fn write_stored_peers_locked(dir_fd: &OwnedFd, entries: &[StoredPeer]) -> Result
         if (dst_st.st_mode & libc::S_IFMT) != libc::S_IFREG {
             return Err(format!(
                 "refusing to replace symlinked or non-regular {PEERS_FILE}"
+            ));
+        }
+        if dst_st.st_uid != unsafe { libc::geteuid() } {
+            return Err(format!(
+                "refusing to replace {PEERS_FILE} owned by another user"
             ));
         }
     } else {
@@ -849,7 +1053,9 @@ fn write_stored_peers_locked(dir_fd: &OwnedFd, entries: &[StoredPeer]) -> Result
         {
             return Err(io::Error::last_os_error());
         }
-        let _ = unsafe { libc::fsync(dir_fd.as_raw_fd()) };
+        if unsafe { libc::fsync(dir_fd.as_raw_fd()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
         Ok(())
     })();
     if let Err(e) = res {
@@ -884,7 +1090,37 @@ fn read_paired_peers(data_dir: &Path) -> Result<Vec<PeerMeta>, String> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(format!("open {}: {e}", data_dir.display())),
     };
-    let _lock = lock_peers_dir(&dir_fd).map_err(|e| format!("lock {PEERS_FILE}: {e}"))?;
+    // Do not require a writable directory (for creating `.iroh-peers.lock`) just to read
+    // when `iroh-peers.json` does not exist yet.
+    let c_peers = CString::new(PEERS_FILE).expect("static peers filename");
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            c_peers.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok(Vec::new());
+        }
+        return Err(format!("stat {PEERS_FILE}: {err}"));
+    }
+    let _lock = match lock_peers_dir(&dir_fd) {
+        Ok(lock) => Some(lock),
+        Err(e)
+            if e.kind() == io::ErrorKind::PermissionDenied
+                || e.raw_os_error() == Some(libc::EROFS) =>
+        {
+            // Read-only config directory: atomic rename guarantees readers observe complete
+            // versions of `iroh-peers.json` even without creating a lock file.
+            None
+        }
+        Err(e) => return Err(format!("lock {PEERS_FILE}: {e}")),
+    };
     let stored = read_stored_peers_locked(&dir_fd)?;
     stored_to_peer_metas(&stored)
 }
@@ -915,19 +1151,38 @@ fn upsert_paired_peer(
             endpoint_id: canonical_endpoint_id.to_owned(),
         });
     }
+    // Validate the full resulting registry before writing it back to disk.
+    let metas = stored_to_peer_metas(&entries)?;
     write_stored_peers_locked(&dir_fd, &entries)?;
-    stored_to_peer_metas(&entries)
+    Ok(metas)
 }
 
 fn remove_paired_peers_named(
     data_dir: &Path,
     normalized_name: &str,
-) -> Result<(Vec<PeerMeta>, Vec<PeerId>), String> {
+) -> Result<(Vec<PeerMeta>, Vec<PeerId>, usize), String> {
     let dir_fd = match open_dir_nofollow(data_dir) {
         Ok(fd) => fd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new())),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), Vec::new(), 0)),
         Err(e) => return Err(format!("open {}: {e}", data_dir.display())),
     };
+    let c_peers = CString::new(PEERS_FILE).expect("static peers filename");
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::fstatat(
+            dir_fd.as_raw_fd(),
+            c_peers.as_ptr(),
+            &mut st,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    } != 0
+    {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::NotFound {
+            return Ok((Vec::new(), Vec::new(), 0));
+        }
+        return Err(format!("stat {PEERS_FILE}: {err}"));
+    }
     let _lock = lock_peers_dir(&dir_fd).map_err(|e| format!("lock {PEERS_FILE}: {e}"))?;
     let mut entries = read_stored_peers_locked(&dir_fd)?;
     let mut removed_ids = Vec::new();
@@ -942,11 +1197,13 @@ fn remove_paired_peers_named(
             true
         }
     });
-    if entries.len() != before {
+    let removed_count = before.saturating_sub(entries.len());
+    // Validate remaining entries before rewriting the registry.
+    let metas = stored_to_peer_metas(&entries)?;
+    if removed_count > 0 {
         write_stored_peers_locked(&dir_fd, &entries)?;
     }
-    let metas = stored_to_peer_metas(&entries)?;
-    Ok((metas, removed_ids))
+    Ok((metas, removed_ids, removed_count))
 }
 
 #[cfg(test)]
@@ -967,7 +1224,11 @@ mod tests {
                 .as_nanos()
         ));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .unwrap();
         dir
     }
 
@@ -1313,6 +1574,15 @@ mod tests {
                 !daemon.iroh.is_running(),
                 "iroh listener must be stopped before exec"
             );
+            // Concurrent config reloads while the upgrade guard is held must keep Iroh stopped.
+            daemon
+                .iroh
+                .configure_offline(&config.iroh_listen)
+                .expect("configure while suspended succeeds as no-op");
+            assert!(
+                !daemon.iroh.is_running(),
+                "concurrent configure must not restart iroh during upgrade handoff"
+            );
         }
         assert!(
             daemon.iroh.is_running(),
@@ -1321,6 +1591,355 @@ mod tests {
 
         daemon.notify_shutdown();
         assert!(!daemon.iroh.is_running());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_reload_removing_peer_closes_active_daemon_stream() {
+        let dir = temp_dir("reload-close");
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let peer_sk = thurm_iroh::generate_secret_key();
+        let peer_id = peer_sk.public().to_string();
+        let cfg_with_peer = IrohListenConfig {
+            enabled: true,
+            secret_key_file: None,
+            relay_url: None,
+            discovery: false,
+            peers: vec![IrohListenPeerConfig {
+                name: Some("laptop".into()),
+                endpoint_id: peer_id.clone(),
+            }],
+        };
+        daemon
+            .iroh
+            .configure_offline(&cfg_with_peer)
+            .expect("start iroh");
+        let addr = daemon.iroh.local_addr().expect("local addr");
+        let target = IrohTarget::from_endpoint_addr(&addr).expect("target");
+        let client = offline_client(peer_sk);
+
+        let mut stream = client
+            .open_stream(&target, Duration::from_secs(5))
+            .expect("connect allowed peer");
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        codec::write_message(
+            &mut stream,
+            &Envelope {
+                id: 1,
+                request: Request::Hello {
+                    version: thurm_proto::PROTOCOL_VERSION,
+                    client: "laptop".into(),
+                    ui: false,
+                    capabilities: Vec::new(),
+                },
+            },
+        )
+        .unwrap();
+        let hello: ServerMessage = codec::read_message(&mut stream).unwrap().unwrap();
+        assert!(matches!(
+            hello,
+            ServerMessage::Response {
+                id: 1,
+                result: Ok(Response::Hello { .. })
+            }
+        ));
+
+        // Reload config removing the peer in-place (same endpoint fingerprint).
+        let cfg_without_peer = IrohListenConfig {
+            peers: Vec::new(),
+            ..cfg_with_peer
+        };
+        daemon
+            .iroh
+            .configure_offline(&cfg_without_peer)
+            .expect("reload without peer");
+
+        // Active stream must see EOF/close promptly (not read timeout).
+        let mut buf = [0u8; 16];
+        match stream.read(&mut buf) {
+            Ok(0) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::ConnectionReset
+                        | io::ErrorKind::BrokenPipe
+                        | io::ErrorKind::UnexpectedEof
+                ) => {}
+            other => panic!("config reload removing peer must close stream, got {other:?}"),
+        }
+
+        client.shutdown();
+        daemon.notify_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn iroh_revoke_peer_keeps_statically_allowed_endpoint_live_and_preserves_other_sessions() {
+        let dir = temp_dir("revoke-static-live");
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let peer_sk = thurm_iroh::generate_secret_key();
+        let peer_id = peer_sk.public().to_string();
+        let cfg = IrohListenConfig {
+            enabled: true,
+            secret_key_file: None,
+            relay_url: None,
+            discovery: false,
+            peers: vec![IrohListenPeerConfig {
+                name: Some("static-laptop".into()),
+                endpoint_id: peer_id.clone(),
+            }],
+        };
+        daemon.iroh.configure_offline(&cfg).expect("start iroh");
+        let addr = daemon.iroh.local_addr().expect("local addr");
+        let target = IrohTarget::from_endpoint_addr(&addr).expect("target");
+        let client = offline_client(peer_sk);
+
+        let (local, rx_local) = daemon.add_client();
+        *local.principal.lock() = Some(Principal {
+            kind: PrincipalKind::Peer,
+            uid: Some(unsafe { libc::getuid() }),
+            display: "local".into(),
+            ..Default::default()
+        });
+
+        // Unrelated mobile SSH/Tailscale session that must NOT be dropped by IrohRevokePeer.
+        let (other_mobile, _rx_other) = daemon.add_client();
+        other_mobile.mobile.store(true, Ordering::Relaxed);
+        *other_mobile.principal.lock() = Some(Principal {
+            kind: PrincipalKind::Tailscale,
+            display: "other-phone".into(),
+            ..Default::default()
+        });
+
+        // Pair the same endpoint_id under paired name "dual-peer" as well.
+        daemon.handle(
+            &local,
+            1,
+            Request::IrohAuthorizePeer {
+                name: "dual-peer".into(),
+                endpoint_id: peer_id.clone(),
+            },
+        );
+        assert!(matches!(
+            rx_local.recv_timeout(Duration::from_secs(2)),
+            Ok(ServerMessage::Response {
+                id: 1,
+                result: Ok(Response::IrohStatus(_))
+            })
+        ));
+
+        // Connect with the dual-allowed peer.
+        let mut stream = client
+            .open_stream(&target, Duration::from_secs(5))
+            .expect("connect dual-allowed peer");
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        codec::write_message(
+            &mut stream,
+            &Envelope {
+                id: 10,
+                request: Request::Hello {
+                    version: thurm_proto::PROTOCOL_VERSION,
+                    client: "dual".into(),
+                    ui: false,
+                    capabilities: Vec::new(),
+                },
+            },
+        )
+        .unwrap();
+        let _: ServerMessage = codec::read_message(&mut stream).unwrap().unwrap();
+
+        // Revoking a non-existent paired name must return an error.
+        daemon.handle(
+            &local,
+            2,
+            Request::IrohRevokePeer {
+                name: "does-not-exist".into(),
+            },
+        );
+        assert!(matches!(
+            rx_local.recv_timeout(Duration::from_secs(2)),
+            Ok(ServerMessage::Response {
+                id: 2,
+                result: Err(e)
+            }) if e.contains("no paired iroh peer")
+        ));
+
+        // Revoking the paired entry removes it from iroh-peers.json, leaves the unrelated mobile
+        // session untouched, AND keeps the statically allowed endpoint's live connection working!
+        daemon.handle(
+            &local,
+            3,
+            Request::IrohRevokePeer {
+                name: "dual-peer".into(),
+            },
+        );
+        assert!(matches!(
+            rx_local.recv_timeout(Duration::from_secs(2)),
+            Ok(ServerMessage::Response {
+                id: 3,
+                result: Ok(Response::IrohStatus(s))
+            }) if s.paired_peers.len() == 1 && s.paired_peers[0].source == "config"
+        ));
+        assert!(
+            !other_mobile.revoked.load(Ordering::SeqCst),
+            "IrohRevokePeer must not revoke unrelated mobile sessions"
+        );
+
+        // Existing stream MUST still answer Ping because the endpoint is statically allowed.
+        codec::write_message(
+            &mut stream,
+            &Envelope {
+                id: 11,
+                request: Request::Ping,
+            },
+        )
+        .unwrap();
+        let pong: ServerMessage = codec::read_message(&mut stream).unwrap().unwrap();
+        assert!(
+            matches!(
+                pong,
+                ServerMessage::Response {
+                    id: 11,
+                    result: Ok(Response::Ok)
+                }
+            ),
+            "statically allowed endpoint must stay live after unpairing: {pong:?}"
+        );
+
+        client.shutdown();
+        daemon.notify_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_rejects_writable_dir_and_open_peers_file_and_supports_readonly_dir() {
+        let dir = temp_dir("storage-perms");
+        let srv = IrohServer::new_in_dir(Arc::new(AtomicUsize::new(0)), dir.clone());
+        let peer_sk = thurm_iroh::generate_secret_key();
+        let peer_id = peer_sk.public().to_string();
+
+        // 1. Writable by group/other dir (0o775) fails closed.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o775)).unwrap();
+        let err = srv
+            .authorize_peer("phone", &peer_id)
+            .expect_err("0o775 data dir must be rejected");
+        assert!(err.contains("too open") || err.contains("writable"), "{err}");
+
+        // Restore 0o700 and authorize cleanly.
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        srv.authorize_peer("phone", &peer_id)
+            .expect("authorize in 0o700 dir");
+
+        // 2. Group/other-accessible iroh-peers.json (0o644) fails closed AND surfaces in status().error.
+        let peers_path = dir.join(PEERS_FILE);
+        std::fs::set_permissions(&peers_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let srv2 = IrohServer::new_in_dir(Arc::new(AtomicUsize::new(0)), dir.clone());
+        let st = srv2.status();
+        assert!(
+            st.error
+                .as_deref()
+                .is_some_and(|e| e.contains("0644") || e.contains("too open")),
+            "status() must surface pairing registry read error: {st:?}"
+        );
+
+        // 3. Read-only directory (0o500) with no iroh-peers.json still reads cleanly for static config.
+        let ro_dir = temp_dir("ro-static");
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+        let peers = read_paired_peers(&ro_dir).expect("read-only dir with no peers file succeeds");
+        assert!(peers.is_empty());
+        std::fs::set_permissions(&ro_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&ro_dir);
+    }
+
+    #[test]
+    fn revoke_phone_does_not_skip_iroh_when_push_storage_fails() {
+        let dir = temp_dir("revoke-independent");
+        let state_dir = dir.join("state");
+        let mut cfg = Config::default();
+        cfg.push.relay = "http://127.0.0.1:9999".into();
+        let daemon = Daemon::new(
+            cfg,
+            dir.join("d.sock"),
+            state_dir.clone(),
+            Arc::new(AtomicBool::new(false)),
+        );
+        daemon.push.set_enabled(true);
+        daemon.push.set_configured_relay("http://127.0.0.1:9999");
+        let peer_sk = thurm_iroh::generate_secret_key();
+        let peer_id = peer_sk.public().to_string();
+        daemon
+            .iroh
+            .authorize_peer("phone", &peer_id)
+            .expect("authorize iroh peer");
+
+        // Register a push device, then replace push-devices.json parent/path with a directory so
+        // push.revoke_named fails when saving, and verify RevokePhone STILL revokes the Iroh peer!
+        let (local, rx_local) = daemon.add_client();
+        *local.principal.lock() = Some(Principal {
+            kind: PrincipalKind::Peer,
+            uid: Some(unsafe { libc::getuid() }),
+            display: "local".into(),
+            ..Default::default()
+        });
+        daemon
+            .push
+            .register_with_policy(
+                crate::push::Device {
+                    device: "dev-1".into(),
+                    relay: "http://127.0.0.1:9999".into(),
+                    secret: "00".repeat(32),
+                    host: "h".into(),
+                    name: "phone".into(),
+                    rules: thurm_proto::PushRules::default(),
+                    push_start_gen: 0,
+                },
+                true,
+            )
+            .expect("register push device");
+        // Make push-devices.json unwritable by replacing it with a directory so save_json fails.
+        let push_file = state_dir.join("push-devices.json");
+        let _ = std::fs::remove_file(&push_file);
+        std::fs::create_dir_all(&push_file).unwrap();
+
+        daemon.handle(
+            &local,
+            9,
+            Request::RevokePhone {
+                name: "phone".into(),
+            },
+        );
+        let reply = rx_local.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(
+            matches!(
+                reply,
+                ServerMessage::Response {
+                    id: 9,
+                    result: Err(ref e)
+                } if e.contains("push revocation failed")
+            ),
+            "expected push failure to be surfaced: {reply:?}"
+        );
+        // Even though push storage failed, the Iroh peer MUST have been revoked!
+        assert!(
+            daemon.iroh.status().paired_peers.is_empty(),
+            "iroh peer must still be revoked when push storage fails"
+        );
+
+        daemon.notify_shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
