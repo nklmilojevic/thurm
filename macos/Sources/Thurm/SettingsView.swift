@@ -666,6 +666,20 @@ private struct DetailPane: View {
                     WireGuardSettingsView(item: wireguardItem, store: store)
                         .id(wireguardItem.key)
                 }
+            } else if items.contains(where: { $0.key.hasPrefix("iroh.") }) {
+                VStack(alignment: .leading, spacing: 6) {
+                    if formGroup.title != nil || !store.query.isEmpty {
+                        SearchableSectionHeader(
+                            title: formGroup.title ?? "Iroh",
+                            group: formGroup.group,
+                            store: store
+                        )
+                        .padding(.leading, 4)
+                    }
+                    SettingsCard {
+                        IrohSettingsRows(items: items, store: store)
+                    }
+                }
             } else if items.contains(where: { $0.key.hasPrefix("agents.policy.") }) {
                 PolicySettingsSection(items: items, store: store)
             } else {

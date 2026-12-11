@@ -904,4 +904,182 @@ final class PairPhoneTests: XCTestCase {
             XCTAssertEqual((err as? POSIXError)?.code, .EINVAL)
         }
     }
+
+    // MARK: - Iroh Pairing & Settings Tests
+
+    private let validIrohIdA = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6"
+    private let validIrohIdB = "1b4b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef"
+
+    func testValidIrohEndpointIdEnforcesStrictUnicodeScalars() {
+        XCTAssertEqual(PhonePairing.validIrohEndpointId(validIrohIdA), validIrohIdA)
+        XCTAssertEqual(PhonePairing.validIrohEndpointId("  \(validIrohIdA)  "), validIrohIdA)
+
+        // Reject uppercase, wrong lengths, non-hex, all-zeros.
+        XCTAssertNil(PhonePairing.validIrohEndpointId(validIrohIdA.uppercased()))
+        XCTAssertNil(PhonePairing.validIrohEndpointId(String(validIrohIdA.dropLast())))
+        XCTAssertNil(PhonePairing.validIrohEndpointId(validIrohIdA + "0"))
+        XCTAssertNil(PhonePairing.validIrohEndpointId(String(repeating: "g", count: 64)))
+        XCTAssertNil(PhonePairing.validIrohEndpointId(String(repeating: "0", count: 64)))
+        XCTAssertNil(PhonePairing.validIrohEndpointId(""))
+
+        // Reject control, format/bidi, and line-separator scalars.
+        XCTAssertNil(PhonePairing.validIrohEndpointId(validIrohIdA + "\0"))
+        XCTAssertNil(PhonePairing.validIrohEndpointId(validIrohIdA + "\n"))
+        XCTAssertNil(PhonePairing.validIrohEndpointId(validIrohIdA + "\t"))
+        XCTAssertNil(PhonePairing.validIrohEndpointId(validIrohIdA + "\u{202E}"))
+        XCTAssertNil(PhonePairing.validIrohEndpointId(validIrohIdA + "\u{0600}"))
+        XCTAssertNil(PhonePairing.validIrohEndpointId(validIrohIdA + "\u{200B}"))
+        XCTAssertNil(PhonePairing.validIrohEndpointId(validIrohIdA + "\u{2028}"))
+        XCTAssertNil(PhonePairing.validIrohEndpointId("\u{FEFF}" + validIrohIdA))
+    }
+
+    func testParseDeviceRegistrationHandlesSshOnlyIrohOnlyCombinedAndRejectsAbuse() throws {
+        // 1. SSH-only registration.
+        let sshOnly = try XCTUnwrap(PhonePairing.parseDeviceRegistration(deviceKey))
+        XCTAssertNotNil(sshOnly.sshKey)
+        XCTAssertNil(sshOnly.irohEndpointId)
+        XCTAssertEqual(sshOnly.device, "iPhone")
+        XCTAssertNotNil(sshOnly.sec1Base64)
+
+        // 2. Iroh-only registration.
+        let irohLine = "thurm-iroh:\(validIrohIdA) iPhone"
+        let irohOnly = try XCTUnwrap(PhonePairing.parseDeviceRegistration(irohLine))
+        XCTAssertNil(irohOnly.sshKey)
+        XCTAssertEqual(irohOnly.irohEndpointId, validIrohIdA)
+        XCTAssertEqual(irohOnly.device, "iPhone")
+        XCTAssertNil(irohOnly.sec1Base64)
+
+        // 3. Combined SSH + Iroh (LF and CRLF, both line orders).
+        let combined1 = try XCTUnwrap(PhonePairing.parseDeviceRegistration("\(deviceKey)\n\(irohLine)\n"))
+        XCTAssertEqual(combined1.sshKey, sshOnly.sshKey)
+        XCTAssertEqual(combined1.irohEndpointId, validIrohIdA)
+        XCTAssertEqual(combined1.device, "iPhone")
+        XCTAssertEqual(combined1.sec1Base64, sshOnly.sec1Base64)
+
+        let combined2 = try XCTUnwrap(PhonePairing.parseDeviceRegistration("\(irohLine)\r\n\(deviceKey)\r\n"))
+        XCTAssertEqual(combined2.sshKey, sshOnly.sshKey)
+        XCTAssertEqual(combined2.irohEndpointId, validIrohIdA)
+        XCTAssertEqual(combined2.device, "iPhone")
+
+        // 4. Reject mismatched device names.
+        let mismatched = "\(deviceKey)\nthurm-iroh:\(validIrohIdA) iPad"
+        XCTAssertNil(PhonePairing.parseDeviceRegistration(mismatched))
+
+        // 5. Reject multi-line injection, extra lines, duplicate lines, empty middle line.
+        XCTAssertNil(PhonePairing.parseDeviceRegistration("\(deviceKey)\n\(irohLine)\nssh-ed25519 AAAA evil"))
+        XCTAssertNil(PhonePairing.parseDeviceRegistration("\(deviceKey)\n\(deviceKey)"))
+        XCTAssertNil(PhonePairing.parseDeviceRegistration("\(irohLine)\n\(irohLine)"))
+        XCTAssertNil(PhonePairing.parseDeviceRegistration("\(deviceKey)\n\n\(irohLine)"))
+
+        // 6. Reject malformed Iroh ID or control/bidi/format scalars.
+        XCTAssertNil(PhonePairing.parseDeviceRegistration("thurm-iroh:\(validIrohIdA.uppercased()) iPhone"))
+        XCTAssertNil(PhonePairing.parseDeviceRegistration("thurm-iroh:\(validIrohIdA) iPhone\u{202E}"))
+        XCTAssertNil(PhonePairing.parseDeviceRegistration("thurm-iroh:\(validIrohIdA) i\tPhone"))
+        XCTAssertNil(PhonePairing.parseDeviceRegistration("\(deviceKey)\u{2028}\(irohLine)"))
+    }
+
+    func testIrohRouteAndRemoteHostPayloadForIrohOnlyHosts() throws {
+        // Running IrohStatus with valid EndpointId and custom relay.
+        let runningResp: [String: Any] = [
+            "IrohStatus": [
+                "enabled": true,
+                "running": true,
+                "endpoint_id": validIrohIdA,
+                "relay_url": "https://relay.example.com",
+                "paired_peers": [
+                    ["name": "iPhone", "endpoint_id": validIrohIdB, "source": "paired"],
+                ],
+            ],
+        ]
+        let route = try XCTUnwrap(PhonePairing.irohRoute(statusResponse: runningResp))
+        XCTAssertEqual(route.endpointId, validIrohIdA)
+        XCTAssertEqual(route.relayUrl, "https://relay.example.com")
+
+        // Stopped listener or older daemon error returns nil.
+        let stoppedResp: [String: Any] = [
+            "IrohStatus": [
+                "enabled": true,
+                "running": false,
+                "endpoint_id": validIrohIdA,
+            ],
+        ]
+        XCTAssertNil(PhonePairing.irohRoute(statusResponse: stoppedResp))
+        XCTAssertNil(PhonePairing.irohRoute(statusResponse: ["error": "does not know the request"]))
+
+        // RemoteHost decoded from `pairing_hosts` JSON with Iroh only (no SSH host keys).
+        let json: [String: Any] = [
+            "name": "studio",
+            "host": "",
+            "port": 22,
+            "user": "",
+            "host_keys": [String](),
+            "error": "studio is reached over Iroh only: the iPhone connects to it there",
+            "iroh": [
+                "endpoint_id": validIrohIdA,
+                "relay_url": "https://relay.example.com",
+            ],
+        ]
+        let host = try XCTUnwrap(PhonePairing.RemoteHost(json: json))
+        XCTAssertFalse(host.hasSSH)
+        XCTAssertTrue(host.hasIroh)
+        XCTAssertTrue(host.usable)
+        XCTAssertTrue(host.included)
+        XCTAssertTrue(host.inCode)
+        XCTAssertEqual(PhonePairing.keyHosts([host]), [])
+        XCTAssertEqual(PhonePairing.irohHosts([host]), [host])
+
+        let payload = host.payload
+        let irohObj = try XCTUnwrap(payload["iroh"] as? [String: Any])
+        XCTAssertEqual(irohObj["endpoint_id"] as? String, validIrohIdA)
+        XCTAssertEqual(irohObj["relay_url"] as? String, "https://relay.example.com")
+        XCTAssertEqual(payload["host_keys"] as? [String], [])
+
+        // Mac-level canPair & payload work for Iroh-only Mac without SSH or Tailscale.
+        XCTAssertTrue(PhonePairing.canPair(host: "", port: 22, hostKeys: [], tailnet: nil, plain: [], irohEndpointId: validIrohIdA))
+        let link = PhonePairing.payload(
+            name: "Mac",
+            host: "",
+            port: 22,
+            user: "me",
+            hostKeys: [],
+            relay: nil,
+            code: nil,
+            remotes: [host],
+            irohEndpointId: validIrohIdB,
+            irohRelayUrl: "https://relay2.example.com"
+        )
+        var b64 = String(link.dropFirst("thurm://pair?d=".count))
+            .replacingOccurrences(of: "-", with: "+").replacingOccurrences(of: "_", with: "/")
+        b64 += String(repeating: "=", count: (4 - b64.count % 4) % 4)
+        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(Data(base64Encoded: b64))) as? [String: Any])
+        let topIroh = try XCTUnwrap(decoded["iroh"] as? [String: Any])
+        XCTAssertEqual(topIroh["endpoint_id"] as? String, validIrohIdB)
+        XCTAssertEqual(topIroh["relay_url"] as? String, "https://relay2.example.com")
+
+        // RemoteHostEntry decodes Iroh target and RemoteStatus maps "iroh" transport label.
+        let entry = try XCTUnwrap(RemoteHostEntry(json: [
+            "name": "studio",
+            "host": "",
+            "enabled": true,
+            "iroh": ["endpoint_id": validIrohIdA, "relay_url": "https://relay.example.com"],
+        ]))
+        XCTAssertTrue(entry.hasIroh)
+        XCTAssertEqual(entry.irohEndpointId, validIrohIdA)
+        XCTAssertEqual(entry.irohRelayUrl, "https://relay.example.com")
+        XCTAssertEqual(RemoteStatus(name: "studio", host: "", phase: "connected", transport: "iroh").transportLabel, "Iroh")
+
+        // visibleLocalIrohOnlyPeers hides phones already covered by SSH or sync-only writers.
+        let peers = [
+            IrohPeerEntry(name: "iPhone", endpointId: validIrohIdA, source: "paired"),
+            IrohPeerEntry(name: "iPad", endpointId: validIrohIdB, source: "paired"),
+            IrohPeerEntry(name: "desktop", endpointId: validIrohIdB, source: "config"),
+        ]
+        let visible = PhonePairing.visibleLocalIrohOnlyPeers(
+            loadingLocalData: false,
+            devices: [PhonePairing.Device(name: "iPhone", line: "line")],
+            trustedSyncWriters: [],
+            irohPeers: peers
+        )
+        XCTAssertEqual(visible.map(\.name), ["iPad"])
+    }
 }

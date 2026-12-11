@@ -91,6 +91,7 @@ extension SessionManager {
         PendingPermissionStore.shared.syncFromPanes(Array(panes.values), hostFilter: localHost)
         prewarmHiddenWorkspaces()
         TailscaleService.shared.refresh()
+        IrohService.shared.refresh()
         TodoStore.shared.syncAll(host: localHost)
         Task { @MainActor [weak self] in
             _ = try? await TasksStore.shared.listTasks()

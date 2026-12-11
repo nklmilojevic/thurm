@@ -362,6 +362,7 @@ extension SessionManager {
         for c in live { c.updateTitle() }
         currentController?.content.focusedView?.showToast("Reconnected")
         TailscaleService.shared.refresh()
+        IrohService.shared.refresh()
         if let current = fetchLayoutVersioned() {
             layoutRevision = current.rev
         }

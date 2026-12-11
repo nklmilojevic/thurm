@@ -9,6 +9,8 @@ import SwiftUI
 enum PhonePairing {
     /// Comment marking a device key in authorized_keys.
     static let commentPrefix = "thurm-ios:"
+    /// Prefix marking an Iroh device registration line (`thurm-iroh:<64-hex> <device>`).
+    static let irohRegistrationPrefix = "thurm-iroh:"
     /// A device may run remote commands (probe, start the daemon) and reach the daemon socket:
     /// no terminal, agent or X11 forwarding.
     static let keyOptions = "restrict,port-forwarding"
@@ -49,6 +51,10 @@ enum PhonePairing {
         var tailnet: String?
         /// Its plain tailnet endpoints (`ws://…/v1/connect`), for a tailnet without HTTPS.
         var plain: [String] = []
+        /// Its daemon's Iroh peer-to-peer QUIC EndpointId (64-char lowercase hex).
+        var irohEndpointId: String? = nil
+        /// Optional custom `https://` Iroh relay URL advertised by this host.
+        var irohRelayUrl: String? = nil
         /// Daemon identity (`daemon_id`) from `pairing_hosts` when known.
         var daemonId: String? = nil
         /// Host-book P-256 signing public key (`sync_key`) from `pairing_hosts` when known.
@@ -59,6 +65,7 @@ enum PhonePairing {
 
         init(name: String, address: String, port: Int = 22, user: String, hostKeys: [String],
              socket: String? = nil, proxy: String? = nil, error: String? = nil, tailnet: String? = nil,
+             irohEndpointId: String? = nil, irohRelayUrl: String? = nil,
              daemonId: String? = nil, syncKey: String? = nil) {
             self.name = name
             self.address = address
@@ -69,17 +76,22 @@ enum PhonePairing {
             self.proxy = proxy
             self.error = error
             self.tailnet = tailnet
+            let validIroh = irohEndpointId.flatMap(PhonePairing.validIrohEndpointId)
+            self.irohEndpointId = validIroh
+            self.irohRelayUrl = validIroh != nil ? irohRelayUrl.flatMap(PhonePairing.validIrohRelayURL) : nil
             self.daemonId = daemonId
             self.syncKey = syncKey
-            included = (error == nil && !hostKeys.isEmpty) || !(tailnet ?? "").isEmpty
+            included = (error == nil && !hostKeys.isEmpty) || !(tailnet ?? "").isEmpty || validIroh != nil
         }
 
         /// The phone can trust it over ssh: the Mac knows its host keys.
         var hasSSH: Bool { error == nil && !hostKeys.isEmpty }
 
-        /// Over ssh or Tailscale, which needs no host keys (as `PairingPayload` checks in the
-        /// iOS app).
-        var usable: Bool { hasSSH || !(tailnet ?? "").isEmpty || !plain.isEmpty }
+        /// The phone can reach it over Iroh peer-to-peer QUIC.
+        var hasIroh: Bool { irohEndpointId.flatMap(PhonePairing.validIrohEndpointId) != nil }
+
+        /// Over ssh, Tailscale, or Iroh (which needs no SSH host keys).
+        var usable: Bool { hasSSH || !(tailnet ?? "").isEmpty || !plain.isEmpty || hasIroh }
 
         /// Its daemon's Tailscale addresses arrived: a host the phone could not trust over ssh
         /// becomes one it can reach, so it goes in the code.
@@ -90,33 +102,54 @@ enum PhonePairing {
             if !was && usable { included = true }
         }
 
+        /// Its daemon's Iroh endpoint arrived: a host without SSH becomes pairable over Iroh.
+        mutating func setIroh(endpointId: String?, relayUrl: String? = nil) {
+            let was = usable
+            let validId = endpointId.flatMap(PhonePairing.validIrohEndpointId)
+            irohEndpointId = validId
+            irohRelayUrl = validId != nil ? relayUrl.flatMap(PhonePairing.validIrohRelayURL) : nil
+            if !was && usable { included = true }
+        }
+
         init?(json: Any?) {
             guard let d = json as? [String: Any], let name = jsonString(d["name"]) else { return nil }
             let daemonId = jsonString(d["daemon_id"]).flatMap { $0.isEmpty ? nil : $0 }
             let syncKey = jsonString(d["sync_key"]).flatMap { $0.isEmpty ? nil : $0 }
+            let irohDict = d["iroh"] as? [String: Any]
+            let irohId = jsonString(irohDict?["endpoint_id"]).flatMap(PhonePairing.validIrohEndpointId)
+            let irohRelay = jsonString(irohDict?["relay_url"]).flatMap(PhonePairing.validIrohRelayURL)
             self.init(name: name, address: jsonString(d["host"]) ?? "", port: jsonInt(d["port"]) ?? 22,
                       user: jsonString(d["user"]) ?? "", hostKeys: d["host_keys"] as? [String] ?? [],
                       socket: jsonString(d["socket"]), proxy: jsonString(d["proxy"]),
-                      error: jsonString(d["error"]), daemonId: daemonId, syncKey: syncKey)
+                      error: jsonString(d["error"]),
+                      irohEndpointId: irohId, irohRelayUrl: irohRelay,
+                      daemonId: daemonId, syncKey: syncKey)
         }
 
         /// The phone can use ssh to it: host keys, and an address to connect to.
         var phoneSSH: Bool { hasSSH && !address.trimmingCharacters(in: .whitespaces).isEmpty }
 
-        /// Checked, and something the phone can connect to and trust: over Tailscale, the ssh
-        /// address may be empty.
+        /// Checked, and something the phone can connect to and trust: over Tailscale or Iroh, the
+        /// ssh address may be empty.
         var inCode: Bool {
-            included && (phoneSSH || !(tailnet ?? "").isEmpty || !plain.isEmpty)
+            included && (phoneSSH || !(tailnet ?? "").isEmpty || !plain.isEmpty || hasIroh)
         }
 
-        /// Its entry in the code (`PairedHost` in the iOS app). An app that knows `tailnet`
-        /// connects there first, and over ssh when it has host keys.
+        /// Its entry in the code (`PairedHost` in the iOS app). An app that knows `tailnet` or
+        /// `iroh` connects there first, and over ssh when it has host keys.
         var payload: [String: Any] {
             var d: [String: Any] = ["name": name, "host": address.trimmingCharacters(in: .whitespaces),
                                     "port": port, "user": user, "host_keys": phoneSSH ? hostKeys : []]
             if let socket { d["socket"] = socket }
             if let tailnet, !tailnet.isEmpty { d["tailnet"] = ["url": tailnet] }
             if !plain.isEmpty { d["tailnet_plain"] = plain }
+            if let irohId = irohEndpointId.flatMap(PhonePairing.validIrohEndpointId) {
+                var irohObj: [String: Any] = ["endpoint_id": irohId]
+                if let relay = irohRelayUrl.flatMap(PhonePairing.validIrohRelayURL) {
+                    irohObj["relay_url"] = relay
+                }
+                d["iroh"] = irohObj
+            }
             if let daemonId, !daemonId.isEmpty { d["daemon_id"] = daemonId }
             return d
         }
@@ -128,9 +161,14 @@ enum PhonePairing {
     }
 
     /// The ones Add Device Key authorizes the phone on: in the code, with ssh for the phone to use.
-    /// A host left out of the code, or reached only over Tailscale, never gets its key.
+    /// A host left out of the code, or reached only over Tailscale/Iroh, never gets an SSH key.
     static func keyHosts(_ remotes: [RemoteHost]) -> [RemoteHost] {
         inCode(remotes).filter(\.phoneSSH)
+    }
+
+    /// The remote hosts in the code that advertise an Iroh endpoint and need `IrohAuthorizePeer`.
+    static func irohHosts(_ remotes: [RemoteHost]) -> [RemoteHost] {
+        inCode(remotes).filter(\.hasIroh)
     }
 
     /// The Tailscale addresses in a daemon's answer to `TailscaleStatus`: nil for an error (a
@@ -141,6 +179,86 @@ enum PhonePairing {
               let status = TailscaleStatus(json: v.payload)
         else { return nil }
         return (status.pairingURL, status.pairingPlain)
+    }
+
+    /// The Iroh endpoint in a daemon's answer to `IrohStatus`: nil for an error (an older daemon
+    /// without Iroh), stopped listener, or invalid EndpointId; otherwise `(endpointId, relayUrl)`.
+    static func irohRoute(statusResponse resp: Any?) -> (endpointId: String, relayUrl: String?)? {
+        guard let v = JSON.variant(resp), v.name == "IrohStatus",
+              let status = IrohStatusModel(json: v.payload)
+        else { return nil }
+        return status.pairingRoute
+    }
+
+    /// Strict `unicodeScalars` validation for control, format (bidi/zero-width), and Unicode
+    /// line/paragraph separator scalars. Never iterates `Character` grapheme clusters.
+    private static func isUnsafeControlOrFormatScalar(_ s: Unicode.Scalar) -> Bool {
+        if CharacterSet.controlCharacters.contains(s) {
+            return true
+        }
+        switch s.properties.generalCategory {
+        case .control, .format, .lineSeparator, .paragraphSeparator:
+            return true
+        default:
+            break
+        }
+        switch s.value {
+        case 0x0600...0x0605, 0x061C, 0x200B...0x200F, 0x2028...0x202E, 0x2060...0x206F, 0xFEFF:
+            return true
+        default:
+            return false
+        }
+    }
+
+    /// Validates an Iroh EndpointId strictly on `unicodeScalars`: 64 lowercase ASCII hex chars,
+    /// not all zeros, and zero control/format/line-separator scalars.
+    static func validIrohEndpointId(_ raw: String) -> String? {
+        guard !raw.unicodeScalars.contains(where: isUnsafeControlOrFormatScalar) else {
+            return nil
+        }
+        let scalars = Array(raw.unicodeScalars)
+        var start = 0
+        var end = scalars.count
+        while start < end && scalars[start] == " " { start += 1 }
+        while end > start && scalars[end - 1] == " " { end -= 1 }
+        let slice = scalars[start..<end]
+        guard slice.count == 64 else { return nil }
+        var allZero = true
+        for s in slice {
+            let v = s.value
+            let isLowerHex = (0x30...0x39).contains(v) || (0x61...0x66).contains(v)
+            guard isLowerHex else { return nil }
+            if v != 0x30 { allZero = false }
+        }
+        guard !allZero else { return nil }
+        return String(String.UnicodeScalarView(slice))
+    }
+
+    /// Validates an optional custom `https://` Iroh relay URL strictly on `unicodeScalars`.
+    /// Rejects whitespace, control/format/line-separator scalars, backslashes, userinfo, query,
+    /// fragment, and non-`https://` schemes.
+    static func validIrohRelayURL(_ raw: String) -> String? {
+        guard !raw.unicodeScalars.contains(where: isUnsafeControlOrFormatScalar) else {
+            return nil
+        }
+        let trimmed = raw.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+        guard !trimmed.isEmpty, trimmed.utf8.count <= 512 else { return nil }
+        for s in trimmed.unicodeScalars {
+            if CharacterSet.whitespacesAndNewlines.contains(s)
+                || s == "\\" || s == "?" || s == "#" || s == "@" {
+                return nil
+            }
+        }
+        let schemeScalars = trimmed.unicodeScalars.prefix(8)
+        guard schemeScalars.count == 8,
+              String(String.UnicodeScalarView(schemeScalars)).lowercased() == "https://",
+              let url = URL(string: trimmed),
+              url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil,
+              url.query == nil, url.fragment == nil,
+              let host = url.host, !host.isEmpty
+        else { return nil }
+        return trimmed
     }
 
     /// The plain endpoints the phone can use: `ws://` addresses, each once, IPv4 literals first,
@@ -160,24 +278,25 @@ enum PhonePairing {
     }
 
     /// Whether there is a code to show: the phone needs this Mac's ssh address (with a valid port)
-    /// and host keys, or its Tailscale address, which needs neither (as `PairingPayload` checks in
+    /// and host keys, its Tailscale address, or its Iroh EndpointId (as `PairingPayload` checks in
     /// the iOS app).
     static func canPair(host: String, port: Int = 22, hostKeys: [String], tailnet: String?,
-                        plain: [String] = []) -> Bool {
+                        plain: [String] = [], irohEndpointId: String? = nil) -> Bool {
         let sshReady = !host.trimmingCharacters(in: .whitespaces).isEmpty
             && (1...65535).contains(port)
             && !hostKeys.isEmpty
-        return sshReady || !(tailnet ?? "").isEmpty || !plain.isEmpty
+        let irohReady = irohEndpointId.flatMap(validIrohEndpointId) != nil
+        return sshReady || !(tailnet ?? "").isEmpty || !plain.isEmpty || irohReady
     }
 
     /// What the QR code carries (see `PairingPayload` in the iOS app). Remote hosts not checked
     /// (or not usable) are left out. `tailnet` is this Mac's daemon over Tailscale
-    /// (`wss://…/v1/connect`), and `plain` its plain endpoints (`ws://`, for a tailnet without
-    /// HTTPS): an app that knows them connects there first, and over ssh when it can't; older
-    /// apps read only the ssh fields.
+    /// (`wss://…/v1/connect`), `plain` its plain endpoints (`ws://`), and `irohEndpointId` its
+    /// Iroh peer-to-peer QUIC EndpointId: older apps ignore unknown fields.
     static func payload(name: String, host: String, port: Int, user: String, hostKeys: [String],
                         relay: String?, code: String?, remotes: [RemoteHost] = [], tailnet: String? = nil,
-                        plain: [String] = [], syncKey: String? = nil, daemonID: String? = nil) -> String {
+                        plain: [String] = [], irohEndpointId: String? = nil, irohRelayUrl: String? = nil,
+                        syncKey: String? = nil, daemonID: String? = nil) -> String {
         let trimmedHost = host.trimmingCharacters(in: .whitespaces)
         let validPort = (1...65535).contains(port)
         let validSSH = !trimmedHost.isEmpty && validPort
@@ -186,6 +305,13 @@ enum PhonePairing {
                                 "host_keys": validSSH ? hostKeys : []]
         if let tailnet, !tailnet.isEmpty { d["tailnet"] = ["url": tailnet] }
         if !plain.isEmpty { d["tailnet_plain"] = plain }
+        if let validIroh = irohEndpointId.flatMap(validIrohEndpointId) {
+            var irohObj: [String: Any] = ["endpoint_id": validIroh]
+            if let validRelay = irohRelayUrl.flatMap(validIrohRelayURL) {
+                irohObj["relay_url"] = validRelay
+            }
+            d["iroh"] = irohObj
+        }
         if let relay, !relay.isEmpty { d["relay"] = relay }
         if let code, !code.isEmpty { d["code"] = code }
         if let syncKey = syncKey?.trimmingCharacters(in: .whitespacesAndNewlines), !syncKey.isEmpty {
@@ -204,15 +330,13 @@ enum PhonePairing {
     }
 
     /// Valid device name characters matching `thurm-remote`'s `validate_device_name`:
-    /// 1–128 ASCII letters, digits, `.`, `_`, or `-`.
-    /// One word of 1–128 bytes, without control characters, quotes, backslashes, `$` or
-    /// backticks, as the remote side (`thurm_remote::pairing::validate_device_name`) has it. Today's app names itself in
-    /// `[A-Za-z0-9._-]`; older builds used the phone's name with spaces as dashes, and still pair.
+    /// one word of 1–128 bytes, without whitespace, control/format/line-separator scalars, quotes,
+    /// backslashes, `$` or backticks.
     static func isValidDeviceName(_ device: String) -> Bool {
         guard !device.isEmpty, device.utf8.count <= 128 else { return false }
         return device.unicodeScalars.allSatisfy { s in
             !CharacterSet.whitespacesAndNewlines.contains(s)
-                && !CharacterSet.controlCharacters.contains(s)
+                && !isUnsafeControlOrFormatScalar(s)
                 && !"'\"\\$`".unicodeScalars.contains(s)
         }
     }
@@ -227,7 +351,7 @@ enum PhonePairing {
     /// normalized 65-byte uncompressed SEC1 P-256 public key (`sec1Base64`) for host-book sync.
     static func parseDeviceKey(_ text: String) -> (key: String, device: String, sec1Base64: String)? {
         let line = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !line.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+        guard !line.unicodeScalars.contains(where: isUnsafeControlOrFormatScalar) else {
             return nil
         }
         let parts = line.split(separator: " ")
@@ -239,6 +363,110 @@ enum PhonePairing {
         let device = String(parts[2].dropFirst(commentPrefix.count))
         guard isValidDeviceName(device) else { return nil }
         return ("\(parts[0]) \(parts[1])", device, point.base64EncodedString())
+    }
+
+    /// Parses a single `thurm-iroh:<64-hex> <device>` line strictly on `unicodeScalars`.
+    private static func parseIrohRegistrationLine(_ line: String) -> (endpointId: String, device: String)? {
+        guard !line.unicodeScalars.contains(where: isUnsafeControlOrFormatScalar) else {
+            return nil
+        }
+        let trimmed = line.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+        let parts = trimmed.unicodeScalars.split(separator: " ", omittingEmptySubsequences: false)
+            .map { String(String.UnicodeScalarView($0)) }
+        let prefixScalars = irohRegistrationPrefix.unicodeScalars
+        guard parts.count == 2,
+              parts[0].unicodeScalars.starts(with: prefixScalars)
+        else { return nil }
+        let rawId = String(String.UnicodeScalarView(parts[0].unicodeScalars.dropFirst(prefixScalars.count)))
+        let device = parts[1]
+        guard let endpointId = validIrohEndpointId(rawId),
+              isValidDeviceName(device)
+        else { return nil }
+        return (endpointId, device)
+    }
+
+    /// Parses a device registration pasted from the iOS app:
+    /// - Single-line SSH key: `ecdsa-sha2-nistp256 AAAA... thurm-ios:<device>`
+    /// - Single-line Iroh registration: `thurm-iroh:<64-hex> <device>`
+    /// - Two-line combined registration containing both lines with matching `<device>` names.
+    /// Rejects mismatched device names, control/format/line-separator scalars, extra lines,
+    /// duplicate lines, or malformed keys.
+    static func parseDeviceRegistration(
+        _ text: String
+    ) -> (sshKey: String?, irohEndpointId: String?, device: String, sec1Base64: String?)? {
+        for s in text.unicodeScalars {
+            if s.value == 0x0A || s.value == 0x0D { continue }
+            if isUnsafeControlOrFormatScalar(s) { return nil }
+        }
+        var rawLines: [String] = []
+        var current = String.UnicodeScalarView()
+        for s in text.unicodeScalars {
+            if s.value == 0x0A {
+                rawLines.append(String(current))
+                current = String.UnicodeScalarView()
+            } else {
+                current.append(s)
+            }
+        }
+        rawLines.append(String(current))
+
+        var cleaned: [String] = []
+        for raw in rawLines {
+            var scalars = Array(raw.unicodeScalars)
+            if scalars.last?.value == 0x0D {
+                scalars.removeLast()
+            }
+            if scalars.contains(where: { $0.value == 0x0D }) {
+                return nil
+            }
+            cleaned.append(String(String.UnicodeScalarView(scalars)))
+        }
+        while let first = cleaned.first, first.unicodeScalars.allSatisfy({ $0 == " " }) {
+            cleaned.removeFirst()
+        }
+        while let last = cleaned.last, last.unicodeScalars.allSatisfy({ $0 == " " }) {
+            cleaned.removeLast()
+        }
+        guard (1...2).contains(cleaned.count) else { return nil }
+        for line in cleaned {
+            if line.unicodeScalars.allSatisfy({ $0 == " " }) { return nil }
+        }
+
+        var sshKey: String?
+        var sshDevice: String?
+        var sec1Base64: String?
+        var irohEndpointId: String?
+        var irohDevice: String?
+
+        for line in cleaned {
+            let trimmed = line.trimmingCharacters(in: CharacterSet(charactersIn: " "))
+            if trimmed.unicodeScalars.starts(with: irohRegistrationPrefix.unicodeScalars) {
+                guard irohEndpointId == nil, let parsed = parseIrohRegistrationLine(trimmed) else {
+                    return nil
+                }
+                irohEndpointId = parsed.endpointId
+                irohDevice = parsed.device
+            } else {
+                guard sshKey == nil, let parsed = parseDeviceKey(trimmed) else {
+                    return nil
+                }
+                sshKey = parsed.key
+                sshDevice = parsed.device
+                sec1Base64 = parsed.sec1Base64
+            }
+        }
+
+        if let sd = sshDevice, let id = irohDevice {
+            guard sd == id else { return nil }
+            return (sshKey, irohEndpointId, sd, sec1Base64)
+        }
+        if let sd = sshDevice {
+            return (sshKey, nil, sd, sec1Base64)
+        }
+        if let id = irohDevice {
+            return (nil, irohEndpointId, id, nil)
+        }
+        return nil
     }
 
     /// Validates and normalizes a 65-byte uncompressed SEC1 P-256 public key (`0x04 || X || Y`) in standard base64.
@@ -1197,13 +1425,15 @@ enum PhonePairing {
         port: Int,
         hostKeys: [String],
         tailnet: String?,
-        plain: [String]
+        plain: [String],
+        irohEndpointId: String? = nil
     ) -> Bool {
         guard !loadingLocalData else { return false }
         if loadingHost && host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return false
         }
-        return canPair(host: host, port: port, hostKeys: hostKeys, tailnet: tailnet, plain: plain)
+        return canPair(host: host, port: port, hostKeys: hostKeys, tailnet: tailnet, plain: plain,
+                       irohEndpointId: irohEndpointId)
     }
 
     /// Classifies local SSH devices and sync-only writers only after local device discovery finishes,
@@ -1217,6 +1447,51 @@ enum PhonePairing {
         let sshNames = Set(devices.map(\.name))
         let syncOnly = trustedSyncWriters.filter { !sshNames.contains($0.name) }
         return (devices, syncOnly)
+    }
+
+    /// Local Iroh-paired phones that are not already represented by an SSH key or sync-only entry.
+    static func visibleLocalIrohOnlyPeers(
+        loadingLocalData: Bool,
+        devices: [Device],
+        trustedSyncWriters: [TrustedSyncWriter],
+        irohPeers: [IrohPeerEntry]
+    ) -> [IrohPeerEntry] {
+        guard !loadingLocalData else { return [] }
+        let covered = Set(devices.map(\.name)).union(trustedSyncWriters.map(\.name))
+        return irohPeers.filter { peer in
+            peer.isPaired && peer.name.map { !covered.contains($0) } == true
+        }
+    }
+
+    /// Records `name` in `pendingStore` before sending `RevokePhone` to `host` for an Iroh-only
+    /// paired phone (which has no SSH key in `authorized_keys`).
+    @MainActor
+    static func revokeIrohOnlyWithPushCleanup(
+        name: String,
+        on host: HostId = localHost,
+        pendingStore: PendingPushRevokesStore = .shared,
+        revokePhone: @escaping (_ host: HostId, _ name: String, _ done: @escaping @MainActor @Sendable (CleanupResult) -> Void) -> Void = { host, name, done in
+            requestRevokePhone(name, on: host, timeout: 15) { result in
+                MainActor.assumeIsolated { done(result) }
+            }
+        },
+        completion: @escaping @MainActor @Sendable (RevokeResult) -> Void
+    ) {
+        do {
+            try pendingStore.insert(name, host: host)
+        } catch {
+            completion(.failed("Could not revoke \(name): could not record cleanup at \(pendingStore.path) (\(error.localizedDescription))."))
+            return
+        }
+        revokePhone(host, name) { result in
+            switch result {
+            case .success:
+                pendingStore.remove(name, host: host)
+                completion(.revoked)
+            case .failure(let why):
+                completion(.revokedKeyPushPending("Could not revoke \(name) now; queued cleanup to retry when connected (\(why))."))
+            }
+        }
     }
 }
 
@@ -1358,6 +1633,8 @@ struct PairPhoneSheet: View {
     @State private var loadingHosts = true
     /// Devices with a key on each remote host.
     @State private var remoteDevices: [String: [String]] = [:]
+    /// Devices paired over Iroh on each connected remote host.
+    @State private var remoteIrohDevices: [String: [String]] = [:]
     /// What adding the device key did on each remote host.
     @State private var keyResults: [String: KeyResult] = [:]
     /// Local daemon's host-book P-256 signing public key (`sync_key`) & `daemon_id` (`book_id`).
@@ -1373,6 +1650,7 @@ struct PairPhoneSheet: View {
     private let user = NSUserName()
     private let push = SessionManager.shared.config.push
     @ObservedObject private var tailscale = TailscaleService.shared
+    @ObservedObject private var iroh = IrohService.shared
 
     private enum KeyResult: Equatable, Sendable {
         case adding
@@ -1385,14 +1663,18 @@ struct PairPhoneSheet: View {
     private struct RemoteDevice: Hashable, Sendable {
         var host: String
         var name: String
+        var irohOnly: Bool = false
     }
 
     private var link: String {
-        PhonePairing.payload(name: localDisplayName ?? host, host: host, port: port,
-                             user: user, hostKeys: hostKeys, relay: push.relay, code: push.code,
-                             remotes: remoteHosts, tailnet: tailscale.status?.pairingURL,
-                             plain: tailscale.status?.pairingPlain ?? [],
-                             syncKey: localSyncKey, daemonID: localDaemonID)
+        let irohRoute = iroh.status?.pairingRoute
+        return PhonePairing.payload(name: localDisplayName ?? host, host: host, port: port,
+                                    user: user, hostKeys: hostKeys, relay: push.relay, code: push.code,
+                                    remotes: remoteHosts, tailnet: tailscale.status?.pairingURL,
+                                    plain: tailscale.status?.pairingPlain ?? [],
+                                    irohEndpointId: irohRoute?.endpointId,
+                                    irohRelayUrl: irohRoute?.relayUrl,
+                                    syncKey: localSyncKey, daemonID: localDaemonID)
     }
 
     private var qrPayloadKey: PairPhoneQRKey? {
@@ -1412,15 +1694,24 @@ struct PairPhoneSheet: View {
             port: port,
             hostKeys: hostKeys,
             tailnet: tailscale.status?.pairingURL,
-            plain: tailscale.status?.pairingPlain ?? []
+            plain: tailscale.status?.pairingPlain ?? [],
+            irohEndpointId: iroh.status?.pairingRoute?.endpointId
         )
     }
 
-    /// Whether the pairing code includes at least one SSH target (this Mac or a checked remote),
-    /// so Step 2 (pasting the phone's device key) is required rather than optional.
+    /// Whether the pairing code includes at least one SSH or Iroh target (this Mac or a checked
+    /// remote) that requires Step 2 (pasting the phone's device registration).
     private var needsSSHKey: Bool {
         let localSSH = !host.trimmingCharacters(in: .whitespaces).isEmpty && validPort && !hostKeys.isEmpty
         return localSSH || !PhonePairing.keyHosts(remoteHosts).isEmpty
+    }
+
+    private var needsIrohRegistration: Bool {
+        iroh.status?.pairingRoute != nil || !PhonePairing.irohHosts(remoteHosts).isEmpty
+    }
+
+    private var needsDeviceRegistration: Bool {
+        needsSSHKey || needsIrohRegistration
     }
 
     var body: some View {
@@ -1435,15 +1726,19 @@ struct PairPhoneSheet: View {
                 Label("The app connects over the tailnet (\(URL(string: plain)?.host ?? plain)), with ssh as the fallback.",
                       systemImage: "network")
                     .foregroundStyle(.secondary)
+            } else if let irohRoute = iroh.status?.pairingRoute {
+                Label("The app connects over Iroh peer-to-peer QUIC (\(IrohPeerEntry.abbreviatedEndpointId(irohRoute.endpointId))).",
+                      systemImage: "network")
+                    .foregroundStyle(.secondary)
             }
             if !validPort {
                 Label("SSH port must be between 1 and 65535.", systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange)
             }
             if remoteLogin == false && validPort {
-                Label(tailscale.status?.hasTailnetRoute != true
+                Label(tailscale.status?.hasTailnetRoute != true && iroh.status?.pairingRoute == nil
                       ? "Remote Login is off. Turn it on in System Settings › General › Sharing so the app can connect."
-                      : "Remote Login is off: the app has no fallback when Tailscale is off on the phone.",
+                      : "Remote Login is off: the app has no SSH fallback when Tailscale or Iroh is unavailable.",
                       systemImage: "exclamationmark.triangle")
                     .foregroundStyle(.orange)
             }
@@ -1453,8 +1748,7 @@ struct PairPhoneSheet: View {
                     Text("Finding this Mac's address…").font(.caption).foregroundStyle(.secondary)
                 }
             } else if !canPair {
-                Label("Pairing over Tailscale needs HTTPS or a plain endpoint: set tailscale.host_listen, or "
-                      + "tailscale.plain_listen for a tailnet without HTTPS, in the config.", systemImage: "info.circle")
+                Label("Enable Remote Login, Tailscale, or Iroh in Settings › Remotes to pair this Mac.", systemImage: "info.circle")
                     .foregroundStyle(.secondary)
             }
             if cliReady == false {
@@ -1468,12 +1762,12 @@ struct PairPhoneSheet: View {
                 }
             }
             if !loadingLocalData && hostKeys.isEmpty {
-                if tailscale.status?.hasTailnetRoute != true {
+                if tailscale.status?.hasTailnetRoute != true && iroh.status?.pairingRoute == nil {
                     Label("This Mac's ssh host keys could not be read (/etc/ssh).", systemImage: "xmark.octagon")
                         .foregroundStyle(.red)
                 } else {
-                    Label("This Mac's ssh host keys could not be read (/etc/ssh): the app connects only over "
-                          + "Tailscale, with no ssh fallback.", systemImage: "exclamationmark.triangle")
+                    Label("This Mac's ssh host keys could not be read (/etc/ssh): the app connects without an ssh fallback.",
+                          systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
                 }
             }
@@ -1529,8 +1823,10 @@ struct PairPhoneSheet: View {
                 Toggle("Trust paired device for Host-Book Sync", isOn: $trustForHostBookSync)
                     .toggleStyle(.checkbox)
             }
-            if needsSSHKey {
-                Text("2. Paste the device key the app shows (Universal Clipboard or AirDrop).")
+            if needsDeviceRegistration {
+                Text(needsIrohRegistration
+                     ? "2. Paste the device key or Iroh registration the app shows (Universal Clipboard or AirDrop)."
+                     : "2. Paste the device key the app shows (Universal Clipboard or AirDrop).")
                 deviceKeyInputRow
             } else {
                 if trustForHostBookSync && Core.shared.hasCapability(localHost, "host-book-sync") {
@@ -1609,8 +1905,10 @@ struct PairPhoneSheet: View {
             loadRemoteHosts()
             loadLocalSyncIdentity()
             tailscale.refresh()
+            iroh.refresh()
             PhonePairing.flushPendingPushRevokes(for: localHost, completion: {
                 loadTrustedSyncWriters()
+                iroh.refresh()
             })
             for remoteHost in Core.shared.connectedRemotes {
                 PhonePairing.flushPendingPushRevokes(for: remoteHost)
@@ -1619,8 +1917,10 @@ struct PairPhoneSheet: View {
         .onReceive(NotificationCenter.default.publisher(for: Core.localDaemonConnectionDidChangeNotification)) { _ in
             guard runAppearanceTasks else { return }
             loadLocalSyncIdentity()
+            iroh.refresh()
             PhonePairing.flushPendingPushRevokes(for: localHost, completion: {
                 loadTrustedSyncWriters()
+                iroh.refresh()
             })
         }
         .onDisappear {
@@ -1644,10 +1944,11 @@ struct PairPhoneSheet: View {
 
     private var deviceKeyInputRow: some View {
         HStack {
-            TextField("ecdsa-sha2-nistp256 AAAA… thurm-ios:iPhone", text: $deviceKey)
+            TextField("ecdsa-sha2-nistp256 AAAA… thurm-ios:iPhone (or thurm-iroh:<id> iPhone)", text: $deviceKey, axis: .vertical)
+                .lineLimit(1...2)
                 .font(.system(.caption, design: .monospaced))
             Button("Add Device Key") { addKey() }
-                .disabled(addingLocalKey || PhonePairing.validDeviceKey(deviceKey) == nil)
+                .disabled(addingLocalKey || PhonePairing.parseDeviceRegistration(deviceKey) == nil)
         }
     }
 
@@ -1695,10 +1996,19 @@ struct PairPhoneSheet: View {
 
     private func state(of h: PhonePairing.RemoteHost) -> String {
         if h.tailnet != nil {
+            if h.hasIroh {
+                return h.phoneSSH ? "Over Tailscale, Iroh, or ssh" : "Over Tailscale or Iroh"
+            }
             return h.phoneSSH ? "Over Tailscale, ssh as the fallback" : "Over Tailscale"
         }
         if !h.plain.isEmpty {
+            if h.hasIroh {
+                return h.phoneSSH ? "Over tailnet, Iroh, or ssh" : "Over tailnet or Iroh"
+            }
             return h.phoneSSH ? "Over tailnet, ssh as the fallback" : "Over tailnet"
+        }
+        if h.hasIroh {
+            return h.phoneSSH ? "Over Iroh, ssh as the fallback" : "Over Iroh"
         }
         if let error = h.error {
             return error.hasPrefix("no known host key") ? "Connect to it from this Mac once" : error
@@ -1727,6 +2037,7 @@ struct PairPhoneSheet: View {
                     for h in list where h.error == nil { loadDevices(on: h.name) }
                     for h in list where Remotes.shared.statuses[h.name]?.phase == "connected" {
                         loadTailnet(on: h.name)
+                        loadIroh(on: h.name)
                     }
                 }
             }
@@ -1740,6 +2051,22 @@ struct PairPhoneSheet: View {
                   let i = remoteHosts.firstIndex(where: { $0.name == name })
             else { return }
             remoteHosts[i].setTailnet(routes.url, plain: routes.plain)
+        }
+    }
+
+    /// Asks the host's daemon, through the Mac's tunnel to it, whether it serves over Iroh and
+    /// which phones are currently paired over Iroh.
+    private func loadIroh(on name: String) {
+        Core.shared.requestAsync(object: "IrohStatus", host: name, timeout: 10) { resp in
+            if let route = PhonePairing.irohRoute(statusResponse: resp),
+               let i = remoteHosts.firstIndex(where: { $0.name == name }) {
+                remoteHosts[i].setIroh(endpointId: route.endpointId, relayUrl: route.relayUrl)
+            }
+            if let v = JSON.variant(resp), v.name == "IrohStatus",
+               let status = IrohStatusModel(json: v.payload) {
+                let paired = status.pairedPeers.compactMap { $0.isPaired ? $0.name : nil }
+                remoteIrohDevices[name] = paired
+            }
         }
     }
 
@@ -1784,15 +2111,27 @@ struct PairPhoneSheet: View {
     }
 
     @ViewBuilder private var pairedDevices: some View {
-        let onRemotes = remoteHosts.flatMap { h in
-            (remoteDevices[h.name] ?? []).map { RemoteDevice(host: h.name, name: $0) }
+        let onRemotes = remoteHosts.flatMap { h -> [RemoteDevice] in
+            let sshNames = remoteDevices[h.name] ?? []
+            let sshSet = Set(sshNames)
+            let sshEntries = sshNames.map { RemoteDevice(host: h.name, name: $0, irohOnly: false) }
+            let irohOnlyEntries = (remoteIrohDevices[h.name] ?? [])
+                .filter { !sshSet.contains($0) }
+                .map { RemoteDevice(host: h.name, name: $0, irohOnly: true) }
+            return sshEntries + irohOnlyEntries
         }
         let local = PhonePairing.visibleLocalPairedDevices(
             loadingLocalData: loadingLocalData,
             devices: devices,
             trustedSyncWriters: trustedSyncWriters
         )
-        if !local.sshDevices.isEmpty || !onRemotes.isEmpty || !local.syncOnlyWriters.isEmpty {
+        let localIrohOnly = PhonePairing.visibleLocalIrohOnlyPeers(
+            loadingLocalData: loadingLocalData,
+            devices: devices,
+            trustedSyncWriters: trustedSyncWriters,
+            irohPeers: iroh.status?.pairedPeers ?? []
+        )
+        if !local.sshDevices.isEmpty || !onRemotes.isEmpty || !local.syncOnlyWriters.isEmpty || !localIrohOnly.isEmpty {
             Text("Paired devices").font(.headline)
             ForEach(local.sshDevices) { d in
                 deviceRow(d.name, on: "this Mac") { revoke(d) }
@@ -1800,8 +2139,13 @@ struct PairPhoneSheet: View {
             ForEach(local.syncOnlyWriters) { w in
                 deviceRow(w.name, on: "this Mac (sync)") { revokeSyncWriter(w) }
             }
+            ForEach(localIrohOnly) { peer in
+                if let peerName = peer.name {
+                    deviceRow(peerName, on: "this Mac (Iroh)") { revokeLocalIrohOnly(peerName) }
+                }
+            }
             ForEach(onRemotes, id: \.self) { d in
-                deviceRow(d.name, on: d.host) { revoke(d) }
+                deviceRow(d.name, on: d.irohOnly ? "\(d.host) (Iroh)" : d.host) { revoke(d) }
             }
         }
     }
@@ -1887,13 +2231,46 @@ struct PairPhoneSheet: View {
         }
     }
 
+    private func revokeLocalIrohOnly(_ name: String) {
+        PhonePairing.revokeIrohOnlyWithPushCleanup(name: name, on: localHost) { result in
+            switch result {
+            case .revoked:
+                iroh.refresh()
+                loadTrustedSyncWriters()
+                message = "Revoked \(name)."
+            case .revokedKeyPushPending(let msg), .failed(let msg):
+                message = msg
+            }
+        }
+    }
+
     private func addKey() {
-        guard !addingLocalKey, let parsed = PhonePairing.parseDeviceKey(deviceKey) else { return }
-        let key = parsed.key
+        guard !addingLocalKey, let parsed = PhonePairing.parseDeviceRegistration(deviceKey) else { return }
         let device = parsed.device
-        let sec1Base64 = parsed.sec1Base64
+        let irohEndpointId = parsed.irohEndpointId
+        let irohRemotesToAuthorize = PhonePairing.irohHosts(remoteHosts)
+
+        guard let key = parsed.sshKey, let sec1Base64 = parsed.sec1Base64 else {
+            // Iroh-only device registration: authorize on local daemon and included Iroh remotes.
+            guard let endpointId = irohEndpointId else { return }
+            addingLocalKey = true
+            iroh.authorizePeer(name: device, endpointId: endpointId) { err in
+                addingLocalKey = false
+                if let err {
+                    message = "Could not authorize \(device) for Iroh on this Mac: \(err)"
+                } else {
+                    deviceKey = ""
+                    message = "Authorized \(device) over Iroh on this Mac. The app can connect now."
+                    for h in irohRemotesToAuthorize {
+                        authorizeIrohPeer(device: device, endpointId: endpointId, on: h.name)
+                    }
+                }
+            }
+            return
+        }
+
         let shouldTrustSync = trustForHostBookSync && Core.shared.hasCapability(localHost, "host-book-sync")
-        let line = deviceKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let sshLine = "\(key) \(PhonePairing.commentPrefix)\(device)"
         let remotesToAuthorize = PhonePairing.keyHosts(remoteHosts)
         addingLocalKey = true
         PhonePairing.addWithPushCleanup(
@@ -1935,8 +2312,18 @@ struct PairPhoneSheet: View {
                             }
                         }
                     }
+                    if let endpointId = irohEndpointId {
+                        iroh.authorizePeer(name: device, endpointId: endpointId) { err in
+                            if let err {
+                                message = "Added \(device)'s SSH key on this Mac, but could not authorize Iroh: \(err)"
+                            }
+                        }
+                        for h in irohRemotesToAuthorize {
+                            authorizeIrohPeer(device: device, endpointId: endpointId, on: h.name)
+                        }
+                    }
                     for h in remotesToAuthorize {
-                        authorize(line, on: h.name)
+                        authorize(sshLine, on: h.name)
                     }
                 case .failed(let why):
                     // A failed local pairing or incomplete push cleanup must not leave the key
@@ -1945,6 +2332,30 @@ struct PairPhoneSheet: View {
                 }
             }
         )
+    }
+
+    private func authorizeIrohPeer(device: String, endpointId: String, on name: String) {
+        keyResults[name] = .adding
+        let requestJSON = JSON.encode([
+            "op": "authorize_iroh_peer",
+            "name": name,
+            "device": device,
+            "endpoint_id": endpointId,
+        ])
+        DispatchQueue.global(qos: .userInitiated).async {
+            let responseJSON = Core.shared.remoteCallRaw(requestJSON)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    let r = responseJSON.flatMap(JSON.decode) as? [String: Any]
+                    if let r, r["error"] == nil {
+                        keyResults[name] = .added
+                        loadIroh(on: name)
+                    } else {
+                        keyResults[name] = .failed(jsonString(r?["error"]) ?? "could not authorize Iroh peer")
+                    }
+                }
+            }
+        }
     }
 
     private func authorize(_ line: String, on name: String) {
@@ -1993,6 +2404,7 @@ struct PairPhoneSheet: View {
                 switch result {
                 case .revoked:
                     loadTrustedSyncWriters()
+                    iroh.refresh()
                     message = "Revoked \(device.name)."
                 case .revokedKeyPushPending(let msg), .failed(let msg):
                     message = msg
@@ -2001,9 +2413,22 @@ struct PairPhoneSheet: View {
         )
     }
 
-    /// The same on a remote host, through ssh, then its daemon.
+    /// The same on a remote host, through ssh, then its daemon (or directly via `RevokePhone`
+    /// for Iroh-only paired phones).
     private func revoke(_ device: RemoteDevice) {
         message = "Revoking \(device.name) on \(device.host)…"
+        if device.irohOnly {
+            PhonePairing.revokeIrohOnlyWithPushCleanup(name: device.name, on: device.host) { result in
+                switch result {
+                case .revoked:
+                    message = "Revoked \(device.name) on \(device.host)."
+                case .revokedKeyPushPending(let msg), .failed(let msg):
+                    message = msg
+                }
+                loadIroh(on: device.host)
+            }
+            return
+        }
         PhonePairing.revokeRemoteWithPushCleanup(
             host: device.host,
             device: device.name,
@@ -2036,6 +2461,7 @@ struct PairPhoneSheet: View {
                     message = msg
                 }
                 loadDevices(on: device.host)
+                loadIroh(on: device.host)
             }
         )
     }
