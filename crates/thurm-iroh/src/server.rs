@@ -10,7 +10,7 @@ use parking_lot::Mutex;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 use crate::ALPN;
-use crate::bridge::bridge_bidi_stream;
+use crate::bridge::bridge_bidi_stream_cancellable;
 use crate::error::IrohError;
 use crate::gate::{GateHook, MAX_TRACKED_CONNS_PER_PEER, PeerGate};
 use crate::stream::IrohStream;
@@ -381,8 +381,8 @@ async fn handle_incoming_connection(
             continue;
         };
 
-        let sync_end = match bridge_bidi_stream(&rt, send, recv) {
-            Ok(s) => s,
+        let (sync_end, cancel) = match bridge_bidi_stream_cancellable(&rt, send, recv) {
+            Ok(pair) => pair,
             Err(err) => {
                 log::warn!("thurm-iroh: failed to bridge stream for {peer_id}: {err}");
                 continue;
@@ -391,7 +391,8 @@ async fn handle_incoming_connection(
 
         let stream = IrohStream::new(sync_end, peer_id, meta.name, conn.weak_handle());
         if let Err(err) = tx.try_send((stream, backlog_permit)) {
-            log::warn!("thurm-iroh: accept channel closed ({err}); dropping stream");
+            cancel.cancel();
+            log::warn!("thurm-iroh: accept channel closed ({err}); cancelled bridge");
             break;
         }
     }

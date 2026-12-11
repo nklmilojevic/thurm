@@ -65,23 +65,26 @@ unsafe extern "C" {
     fn res_9_ndestroy(statp: *mut Res9State);
 }
 
-struct ResStateGuard(Res9State);
+struct ResStateGuard(Box<Res9State>);
 
 impl Drop for ResStateGuard {
     fn drop(&mut self) {
-        // SAFETY: `self.0` was successfully initialized by `res_9_ninit`.
-        unsafe { res_9_ndestroy(&mut self.0) };
+        // SAFETY: `self.0` was successfully initialized in place by `res_9_ninit`.
+        unsafe { res_9_ndestroy(&mut *self.0) };
     }
 }
 
 /// Reads the live system DNS nameservers, search domains, and hosts file via `libresolv`.
 pub(super) fn read_system_dns() -> Result<Config, std::io::Error> {
+    // Allocate on the heap before calling `res_9_ninit` because `libresolv` stores self-referential
+    // pointers from `dnsrch[]` into `defdname[]`; moving `Box<Res9State>` preserves the pointee
+    // address.
     // SAFETY: `Res9State` is a `#[repr(C)]` struct of integers, pointers, `sockaddr_in`, and
     // arrays thereof, for which all-zeroes is a valid initial representation.
-    let mut state: Res9State = unsafe { std::mem::zeroed() };
-    // SAFETY: `state` is zero-initialized, 8-byte aligned, and large enough for
+    let mut state: Box<Res9State> = Box::new(unsafe { std::mem::zeroed() });
+    // SAFETY: `state` is heap-pinned, zero-initialized, 8-byte aligned, and large enough for
     // `struct __res_9_state`.
-    let rc = unsafe { res_9_ninit(&mut state) };
+    let rc = unsafe { res_9_ninit(&mut *state) };
     if rc != 0 {
         return Err(std::io::Error::other(format!(
             "res_9_ninit failed with status {rc}"
@@ -93,7 +96,7 @@ pub(super) fn read_system_dns() -> Result<Config, std::io::Error> {
     // SAFETY: `guard.0` is initialized and `servers` has capacity `MAX_SERVERS`.
     let n = unsafe {
         res_9_getservers(
-            &mut guard.0,
+            &mut *guard.0,
             servers.as_mut_ptr(),
             MAX_SERVERS as libc::c_int,
         )

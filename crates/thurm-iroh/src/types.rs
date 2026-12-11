@@ -144,27 +144,47 @@ impl IrohTarget {
     }
 
     /// Constructs an [`IrohTarget`] from a live [`iroh::EndpointAddr`], preserving all direct IP
-    /// addresses and all validated relay URL hints.
+    /// addresses and all validated relay URL hints. If an additional relay hint fails validation,
+    /// it is ignored as long as at least one direct address or valid relay hint remains.
     pub fn from_endpoint_addr(addr: &EndpointAddr) -> Result<Self, IrohError> {
         let peer_id = PeerId::from_bytes(addr.id.as_bytes())?;
+        let direct_addrs: Vec<SocketAddr> = addr.ip_addrs().copied().collect();
         let mut relay_urls = Vec::new();
         let mut parsed_relays = Vec::new();
+        let mut first_invalid: Option<IrohError> = None;
         for relay in addr.relay_urls() {
-            let normalized = thurm_config::validate_iroh_relay_url(relay.as_str())
-                .map_err(IrohError::InvalidRelayUrl)?;
-            let parsed: RelayUrl = normalized
-                .parse()
-                .map_err(|e| IrohError::InvalidRelayUrl(format!("{e}")))?;
-            if !parsed_relays.contains(&parsed) {
-                relay_urls.push(normalized);
-                parsed_relays.push(parsed);
+            match thurm_config::validate_iroh_relay_url(relay.as_str())
+                .map_err(IrohError::InvalidRelayUrl)
+                .and_then(|normalized| {
+                    let parsed: RelayUrl = normalized
+                        .parse()
+                        .map_err(|e| IrohError::InvalidRelayUrl(format!("{e}")))?;
+                    Ok((normalized, parsed))
+                }) {
+                Ok((normalized, parsed)) => {
+                    if !parsed_relays.contains(&parsed) {
+                        relay_urls.push(normalized);
+                        parsed_relays.push(parsed);
+                    }
+                }
+                Err(err) => {
+                    if first_invalid.is_none() {
+                        first_invalid = Some(err);
+                    }
+                }
             }
+        }
+        if relay_urls.is_empty()
+            && direct_addrs.is_empty()
+            && let Some(err) = first_invalid
+        {
+            return Err(err);
         }
         Ok(Self {
             endpoint_id: peer_id,
             relay_urls,
             parsed_relays,
-            direct_addrs: addr.ip_addrs().copied().collect(),
+            direct_addrs,
         })
     }
 
