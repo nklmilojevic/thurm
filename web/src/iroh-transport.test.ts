@@ -8,6 +8,7 @@ import {
   type IrohWebClientHandle,
   classifyIrohCloseKind,
   createIrohConnDeps,
+  defaultAcquireIdentityLock,
   defaultBrowserLabel,
   formatAuthorizeCommand,
   formatIrohLiveAnnouncement,
@@ -725,4 +726,122 @@ test("closing a replacement socket while waiting on same-page teardown cancels w
 
   expect(dialCount).toBe(1);
   expect(lockHeld).toBe(false);
+});
+
+test("defaultAcquireIdentityLock waits for navigator.locks.request settlement before same-page retry", async () => {
+  // Model W3C Web Locks (Chromium/Firefox): resolving the lock callback's returned promise
+  // queues lock release asynchronously, and the lock is only free once `locks.request()` settles.
+  const nav = globalThis as { navigator?: { locks?: unknown } };
+  const originalNavigator = nav.navigator;
+  let lockHeld = false;
+  let releaseFinalizer: (() => void) | null = null;
+  let requestCount = 0;
+
+  const mockLocks = {
+    request(_name: string, _opts: { ifAvailable?: boolean }, cb: (lock: object | null) => Promise<void> | void) {
+      requestCount++;
+      if (lockHeld) {
+        cb(null);
+        return Promise.resolve();
+      }
+      lockHeld = true;
+      const callbackDone = Promise.resolve(cb({ name: _name }));
+      return callbackDone.then(
+        () =>
+          new Promise<void>((finishBrowserRelease) => {
+            releaseFinalizer = () => {
+              lockHeld = false;
+              finishBrowserRelease();
+            };
+          }),
+      );
+    },
+  };
+
+  Object.defineProperty(globalThis, "navigator", {
+    configurable: true,
+    value: { locks: mockLocks },
+  });
+
+  try {
+    const samePageTeardowns = new Map<string, Promise<void>>();
+    let dialCount = 0;
+    let tabConflicts = 0;
+
+    const makeRuntime = async (): Promise<IrohRuntime> => ({
+      derive_endpoint_id: () => BROWSER_ID,
+      IrohWebClient: {
+        connect: async () => {
+          dialCount++;
+          return {
+            local_endpoint_id: () => BROWSER_ID,
+            send: () => {},
+            close: () => {},
+            shutdown: async () => {},
+            free: () => {},
+          };
+        },
+      },
+    });
+
+    const sock1 = new IrohTransportSocket({
+      target: { endpointId: VALID_ID, relayUrl: null },
+      seed: new Uint8Array(32).fill(11),
+      samePageTeardowns,
+      acquireIdentityLock: defaultAcquireIdentityLock,
+      onTabConflict: () => {
+        tabConflicts++;
+      },
+      loadRuntime: makeRuntime,
+    });
+    await flushMicrotasks(10);
+    expect(dialCount).toBe(1);
+    expect(requestCount).toBe(1);
+
+    // Close sock1 and immediately create sock2 (Retry). sock1's shutdown() resolves, and the
+    // callback's releaseLock() is invoked, but the browser LockManager has NOT finished releasing
+    // the lock yet (`releaseFinalizer` is still pending).
+    sock1.close(1000, "retry");
+    const sock2 = new IrohTransportSocket({
+      target: { endpointId: VALID_ID, relayUrl: null },
+      seed: new Uint8Array(32).fill(11),
+      samePageTeardowns,
+      acquireIdentityLock: defaultAcquireIdentityLock,
+      onTabConflict: () => {
+        tabConflicts++;
+      },
+      loadRuntime: makeRuntime,
+    });
+    await flushMicrotasks(10);
+
+    // sock2 MUST still be waiting for the browser's `locks.request()` settlement: no second
+    // `locks.request()` call and no bogus 4409 tab conflict!
+    expect(tabConflicts).toBe(0);
+    expect(requestCount).toBe(1);
+    expect(dialCount).toBe(1);
+    expect(releaseFinalizer).not.toBeNull();
+
+    // Now the browser LockManager completes releasing sock1's lock.
+    const finishFirst = releaseFinalizer as (() => void) | null;
+    releaseFinalizer = null;
+    finishFirst?.();
+    await flushMicrotasks(12);
+
+    expect(tabConflicts).toBe(0);
+    expect(requestCount).toBe(2);
+    expect(dialCount).toBe(2);
+
+    // Clean up sock2.
+    sock2.close(1000, "done");
+    await flushMicrotasks(10);
+    const finishSecond = releaseFinalizer as (() => void) | null;
+    finishSecond?.();
+    await flushMicrotasks(10);
+    expect(lockHeld).toBe(false);
+  } finally {
+    Object.defineProperty(globalThis, "navigator", {
+      configurable: true,
+      value: originalNavigator,
+    });
+  }
 });

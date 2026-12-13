@@ -62,9 +62,11 @@ export type IrohBannerState =
 
 /**
  * Acquires an exclusive browser-wide lock for `lockName` without waiting. Returns a release
- * callback if acquired, or `null` if another tab already holds the identity.
+ * callback (optionally returning a Promise that settles once the browser's LockManager finishes
+ * releasing the lock) if acquired, or `null` if another tab already holds the identity.
  */
-export type IdentityLockAcquirer = (lockName: string) => Promise<(() => void) | null>;
+export type IdentityLockRelease = () => void | Promise<void>;
+export type IdentityLockAcquirer = (lockName: string) => Promise<IdentityLockRelease | null>;
 
 export const defaultAcquireIdentityLock: IdentityLockAcquirer = (lockName) => {
   const locks = (globalThis as { navigator?: { locks?: LockManager } }).navigator?.locks;
@@ -72,21 +74,42 @@ export const defaultAcquireIdentityLock: IdentityLockAcquirer = (lockName) => {
     // Environment without Web Locks API (e.g. non-secure context or older browser): proceed.
     return Promise.resolve(() => {});
   }
-  return new Promise<(() => void) | null>((resolve) => {
-    void locks
+  return new Promise<IdentityLockRelease | null>((resolve) => {
+    let settled = false;
+    let requestDone!: Promise<void>;
+    requestDone = locks
       .request(lockName, { ifAvailable: true }, (lock) => {
         if (!lock) {
-          resolve(null);
+          if (!settled) {
+            settled = true;
+            resolve(null);
+          }
           return;
         }
         return new Promise<void>((releaseLock) => {
-          resolve(releaseLock);
+          if (!settled) {
+            settled = true;
+            resolve(() => {
+              releaseLock();
+              // In W3C Web Locks (Chromium/Firefox), resolving the callback's promise only queues
+              // release asynchronously; the lock is guaranteed free once `locks.request()` settles.
+              return requestDone;
+            });
+          } else {
+            releaseLock();
+          }
         });
       })
-      .catch(() => {
-        // If Web Locks throws (e.g. opaque origin), allow connection rather than crashing.
-        resolve(() => {});
-      });
+      .then(
+        () => {},
+        () => {
+          // If Web Locks throws (e.g. opaque origin), allow connection rather than crashing.
+          if (!settled) {
+            settled = true;
+            resolve(() => {});
+          }
+        },
+      );
   });
 };
 
@@ -499,7 +522,7 @@ export class IrohTransportSocket implements TransportSocket {
 
   private client: IrohWebClientHandle | null = null;
   private lockKey: string | null = null;
-  private releaseLock: (() => void) | null = null;
+  private releaseLock: IdentityLockRelease | null = null;
   private teardownPromise: Promise<void> | null = null;
   private resolveTeardown: (() => void) | null = null;
   private acquireInFlight = false;
@@ -532,10 +555,21 @@ export class IrohTransportSocket implements TransportSocket {
     this.samePageTeardowns.set(key, promise);
   }
 
-  private releaseLockAndCompleteTeardown(release: (() => void) | null): void {
+  private releaseLockAndCompleteTeardown(release: IdentityLockRelease | null): void {
+    let released: void | Promise<void>;
     try {
-      release?.();
-    } finally {
+      released = release?.();
+    } catch {
+      this.resolveTeardown?.();
+      return;
+    }
+    if (released && typeof (released as PromiseLike<void>).then === "function") {
+      void Promise.resolve(released)
+        .catch(() => {})
+        .finally(() => {
+          this.resolveTeardown?.();
+        });
+    } else {
       this.resolveTeardown?.();
     }
   }
@@ -565,7 +599,7 @@ export class IrohTransportSocket implements TransportSocket {
       const acquireLock = this.opts.acquireIdentityLock ?? defaultAcquireIdentityLock;
       this.lockKey = lockKey;
       this.acquireInFlight = true;
-      let release: (() => void) | null;
+      let release: IdentityLockRelease | null;
       try {
         release = await acquireLock(lockKey);
       } finally {
@@ -654,7 +688,7 @@ export class IrohTransportSocket implements TransportSocket {
 
   private teardownHandleAndReleaseLock(
     handle: IrohWebClientHandle | null,
-    release: (() => void) | null,
+    release: IdentityLockRelease | null,
   ): void {
     if (!handle) {
       this.releaseLockAndCompleteTeardown(release);
@@ -693,10 +727,13 @@ export class IrohTransportSocket implements TransportSocket {
       this.teardownHandleAndReleaseLock(handle, release);
     } else if (this.connectInFlight || this.acquireInFlight) {
       this.registerTeardownBarrier();
-    } else {
+    } else if (this.releaseLock) {
+      this.registerTeardownBarrier();
       const r = this.releaseLock;
       this.releaseLock = null;
       this.releaseLockAndCompleteTeardown(r);
+    } else {
+      this.resolveTeardown?.();
     }
     // Deliver `onclose` asynchronously (matching native WebSocket) so synchronous callers like
     // `Conn.pump()` and `Conn.request()` finish before `Conn.onclose` frees the WASM session.
