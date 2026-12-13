@@ -29,10 +29,15 @@ use crate::pty;
 /// Bumped when [`Handoff`] changes incompatibly. A new daemon reads every version up to its own.
 /// 2: the file is sealed. An image that reads only 1 (a downgrade) is not exec'd: it would need
 /// the scrollback in a plain file. Plain files from older images are still read.
-pub const HANDOFF_VERSION: u32 = 2;
+/// 3: carries optional isolated Iroh helper sockets (`Handoff::iroh`). Targets reporting version 2
+/// still receive sealed pane + Tailscale handoffs without inheriting Iroh helper descriptors.
+pub const HANDOFF_VERSION: u32 = 3;
 
 /// The first version that is sealed, the oldest a target must read.
 const SEALED_VERSION: u32 = 2;
+
+/// The first version whose target knows how to adopt (and close) inherited Iroh helper FDs.
+const IROH_HANDOFF_VERSION: u32 = 3;
 
 /// What a sealed hand-off file starts with, followed by the nonce and the ciphertext.
 const SEALED_MAGIC: &[u8] = b"THURMSEAL1";
@@ -63,6 +68,9 @@ pub struct Handoff {
     /// The Tailscale helper's pid and control socket, which stay open across the exec.
     #[serde(default)]
     pub tailnet: Option<(i32, RawFd)>,
+    /// The isolated Iroh helper's pid and inherited control/stream sockets across the exec.
+    #[serde(default)]
+    pub iroh: Option<crate::iroh_helper::IrohHandoff>,
     /// Panes whose program was still waiting to resume: not handed over (see
     /// `Daemon::handoff`), only noted as skipped in the pane.
     #[serde(default)]
@@ -172,7 +180,7 @@ pub fn print_check() {
 /// Strips a Linux procfs `" (deleted)"` suffix when the executable on disk has been
 /// replaced while running, verifying that a regular file now exists at the replacement path.
 #[cfg(any(target_os = "linux", test))]
-fn resolve_deleted_exe(path: PathBuf) -> Result<PathBuf, String> {
+pub(crate) fn resolve_deleted_exe(path: PathBuf) -> Result<PathBuf, String> {
     use std::os::unix::ffi::OsStrExt;
     let bytes = path.as_os_str().as_bytes();
     let Some(stripped) = bytes.strip_suffix(b" (deleted)") else {
@@ -324,7 +332,14 @@ pub fn perform(
     // From here nothing pending resumes in this image (the next one doesn't take it over).
     daemon.set_handing_over(true);
     daemon.wake_all_suspended_panes();
-    let mut handoff = daemon.handoff(listener_fd, log_to_file);
+    // Pin owned CLOEXEC duplicates of the isolated Iroh helper sockets (and pause parent stream
+    // reception so queued SCM_RIGHTS handoffs stay intact) BEFORE building the handoff snapshot.
+    // Only carry Iroh helper sockets to targets advertising version >= IROH_HANDOFF_VERSION.
+    let carry_iroh_helper = version >= IROH_HANDOFF_VERSION;
+    let owned_iroh_handoff = daemon.iroh.begin_upgrade_handoff(carry_iroh_helper);
+    let _restore_iroh = RestoreIrohOnAbort(daemon);
+    let iroh_wire = owned_iroh_handoff.as_ref().map(|h| h.wire());
+    let mut handoff = daemon.handoff(listener_fd, log_to_file, iroh_wire);
     handoff.version = version;
     handoff.lock_fd = lock_fd;
     let path = handoff_path(state_dir);
@@ -345,7 +360,10 @@ pub fn perform(
     }
     daemon.drain_and_reap_undo_quarantine_for_upgrade();
     let _restore_wg = stop_wireguard_with_abort_guard(daemon);
-    let _restore_iroh = stop_iroh_with_abort_guard(daemon);
+    // In in-process mode (tests), stop the local Iroh listener only after sealing succeeds.
+    if !daemon.iroh.is_isolated() {
+        daemon.iroh.suspend_for_upgrade();
+    }
     // From here to the exec no process may start: it would inherit the fds made inheritable
     // below, the key's among them.
     let _spawning = pty::SPAWN_LOCK.lock();
@@ -363,6 +381,12 @@ pub fn perform(
     let fds: Vec<RawFd> = std::iter::once(listener_fd)
         .chain(lock_fd)
         .chain(handoff.tailnet.map(|(_, fd)| fd))
+        .chain(
+            handoff
+                .iroh
+                .into_iter()
+                .flat_map(|ih| [ih.ctl_fd, ih.stream_fd]),
+        )
         .chain(handoff.panes.iter().map(|p| p.fd))
         .chain(std::iter::once(key_fd))
         .collect();
@@ -394,6 +418,7 @@ pub fn perform(
     let err = exec(&exe, &args);
     log::warn!("upgrade failed: exec {}: {err}", exe.display());
     restore_cloexec(&fds);
+    drop(owned_iroh_handoff);
     close_key();
     let _ = std::fs::remove_file(&path);
 }
@@ -403,8 +428,8 @@ struct ResumeOnAbort<'a>(&'a Daemon);
 impl Drop for ResumeOnAbort<'_> {
     fn drop(&mut self) {
         self.0.set_handing_over(false);
-        self.0.reapply_deferred_listener_configs();
         self.0.resume_readers();
+        self.0.reapply_deferred_listener_configs();
     }
 }
 
@@ -433,6 +458,7 @@ impl Drop for RestoreIrohOnAbort<'_> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn stop_iroh_with_abort_guard(daemon: &Daemon) -> impl Drop + '_ {
     daemon.iroh.suspend_for_upgrade();
     RestoreIrohOnAbort(daemon)
@@ -626,6 +652,7 @@ mod tests {
             restored: false,
             panes: Vec::new(),
             tailnet: None,
+            iroh: None,
             resumes_skipped: Vec::new(),
         }
     }
@@ -749,6 +776,59 @@ mod tests {
         let deleted_dir = PathBuf::from(std::ffi::OsStr::from_bytes(&deleted_dir_bytes));
         assert!(resolve_deleted_exe(deleted_dir).is_err());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn abort_guard_resumes_readers_before_waiting_on_listener_config_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-upgrade-abort-order-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let daemon = Daemon::new(
+            thurm_config::Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        assert!(daemon.quiesce_readers(
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_secs(1),
+        ));
+        assert!(daemon.readers_paused());
+
+        // Hold `listener_config_lock` as if `start_iroh_from_startup` is mid-RPC.
+        let lock_guard = daemon.lock_listener_config_for_test();
+
+        let d_bg = std::sync::Arc::clone(&daemon);
+        let (dropped_tx, dropped_rx) = crossbeam_channel::bounded(1);
+        let abort_thread = std::thread::spawn(move || {
+            let guard = begin_handoff_abort_guard(&d_bg);
+            drop(guard);
+            let _ = dropped_tx.send(());
+        });
+
+        // Readers MUST be resumed promptly while `listener_config_lock` is STILL held!
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while daemon.readers_paused() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "ResumeOnAbort must resume PTY readers before waiting on listener_config_lock"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Release the lock so `reapply_deferred_listener_configs()` finishes cleanly.
+        drop(lock_guard);
+        dropped_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("abort guard drop should finish after listener_config_lock releases");
+        abort_thread.join().unwrap();
+
+        daemon.notify_shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

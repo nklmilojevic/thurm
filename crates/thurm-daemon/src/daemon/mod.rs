@@ -4436,12 +4436,41 @@ impl Daemon {
             &active_clients,
         )));
         #[cfg(not(test))]
-        let iroh_dir = thurm_config::config_dir();
+        let iroh = {
+            let iroh_dir = thurm_config::config_dir();
+            let exe = {
+                #[cfg(target_os = "linux")]
+                {
+                    std::env::current_exe()
+                        .map_err(|e| e.to_string())
+                        .and_then(crate::upgrade::resolve_deleted_exe)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    std::env::current_exe().map_err(|e| e.to_string())
+                }
+            };
+            match exe {
+                Ok(exe) => Arc::new(crate::iroh::IrohServer::new_isolated(
+                    Arc::clone(&active_clients),
+                    iroh_dir,
+                    exe,
+                )),
+                Err(e) => {
+                    let msg = format!("locating thurmd for isolated iroh helper failed: {e}");
+                    log::warn!("{msg}; leaving Iroh listener disabled instead of running in-process");
+                    Arc::new(crate::iroh::IrohServer::new_isolated_unavailable(
+                        Arc::clone(&active_clients),
+                        iroh_dir,
+                        msg,
+                    ))
+                }
+            }
+        };
         #[cfg(test)]
-        let iroh_dir = state_dir.join("iroh");
         let iroh = Arc::new(crate::iroh::IrohServer::new_in_dir(
             Arc::clone(&active_clients),
-            iroh_dir,
+            state_dir.join("iroh"),
         ));
         let policy_audit_max = config.agents.policy.audit_max_entries;
         let ai = ai::Model::new();
@@ -5471,6 +5500,41 @@ impl Daemon {
         if let Err(e) = self.iroh.resume_after_upgrade_abort(&cfg) {
             log::warn!("failed to restart iroh listener after upgrade abort: {e}");
         }
+    }
+
+    /// Adopts an optional upgraded Iroh helper and applies the **current** `[iroh.listen]`
+    /// configuration under `listener_config_lock`, matching [`Self::apply_config`] so an early
+    /// `ReloadConfig` completed before startup finishes can never be overwritten by a stale
+    /// startup snapshot.
+    pub fn start_iroh_from_startup(&self, handoff: Option<crate::iroh_helper::IrohHandoff>) {
+        let _guard = self.listener_config_lock.lock();
+        if let Some(ih) = handoff {
+            self.iroh.adopt(ih);
+        }
+        let should_configure = if self.handing_over.load(Ordering::SeqCst) {
+            self.listener_reload_deferred.store(true, Ordering::SeqCst);
+            !self.handing_over.load(Ordering::SeqCst)
+                && self.listener_reload_deferred.swap(false, Ordering::SeqCst)
+        } else {
+            true
+        };
+        if !should_configure {
+            return;
+        }
+        let iroh_cfg = self.config.read().iroh_listen.clone();
+        if let Err(e) = self.iroh.configure(&iroh_cfg) {
+            log::warn!("iroh listener failed to start: {e}");
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn readers_paused(&self) -> bool {
+        self.readers.paused.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_listener_config_for_test(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.listener_config_lock.lock()
     }
 
     pub fn apply_config(&self, cfg: Config) {

@@ -31,6 +31,10 @@ use thurm_proto::{IrohPeerInfo, IrohStatus, Principal, PrincipalKind};
 use zeroize::Zeroizing;
 
 use crate::daemon::Daemon;
+use crate::iroh_helper::{
+    HelperConfigureError, HelperPeer, HelperSupervisor, HelperWant, IrohHandoff, OwnedIrohHandoff,
+    encode_secret_key_hex,
+};
 use crate::server::{ClientSlot, MAX_ACTIVE_CLIENTS};
 
 const MAX_KEY_FILE_BYTES: usize = 4096;
@@ -58,6 +62,9 @@ struct ActiveIroh {
 struct IrohState {
     enabled: bool,
     active: Option<ActiveIroh>,
+    helper_fingerprint: Option<[u8; 32]>,
+    helper_configured_relay_url: Option<String>,
+    min_accepted_generation: u64,
     config_peers: Vec<PeerMeta>,
     paired_peers: Vec<PeerMeta>,
     paired_loaded: bool,
@@ -89,30 +96,131 @@ enum DisconnectPolicy {
 }
 
 /// Manages the lifecycle of `[iroh.listen]` and daemon-owned paired peers inside `thurmd`.
+///
+/// In production (`new_isolated`), runs the QUIC/TLS/Tokio endpoint inside an isolated child
+/// process (`thurmd --iroh-helper`) communicating over private inherited sockets with `SCM_RIGHTS`
+/// stream handoff. Unit tests can use [`Self::new_in_dir`] for deterministic in-process execution.
 pub struct IrohServer {
-    daemon: OnceLock<Weak<Daemon>>,
+    daemon: Arc<OnceLock<Weak<Daemon>>>,
     active_clients: Arc<AtomicUsize>,
     data_dir: PathBuf,
     next_generation: AtomicU64,
-    lifecycle: Mutex<IrohState>,
+    lifecycle: Arc<Mutex<IrohState>>,
+    helper_ops: Mutex<()>,
+    helper: Option<Arc<HelperSupervisor>>,
+    /// Set in production when locating the `thurmd` helper executable fails; ensures we fail
+    /// closed instead of silently starting an in-process QUIC listener in the PTY-owning daemon.
+    helper_unavailable_error: Option<String>,
 }
 
 impl IrohServer {
-    /// Creates an [`IrohServer`] storing its default key and paired-peer registry under
+    /// Creates an in-process [`IrohServer`] storing its default key and paired-peer registry under
     /// [`thurm_config::config_dir`] (`~/.config/thurm`).
     #[allow(dead_code)]
     pub fn new(active_clients: Arc<AtomicUsize>) -> Self {
         Self::new_in_dir(active_clients, thurm_config::config_dir())
     }
 
-    /// Creates an [`IrohServer`] rooted at `data_dir` (for isolated tests or custom config dirs).
+    /// Creates an in-process [`IrohServer`] rooted at `data_dir` (for isolated tests or custom
+    /// config dirs).
     pub fn new_in_dir(active_clients: Arc<AtomicUsize>, data_dir: PathBuf) -> Self {
         Self {
-            daemon: OnceLock::new(),
+            daemon: Arc::new(OnceLock::new()),
             active_clients,
             data_dir,
             next_generation: AtomicU64::new(1),
-            lifecycle: Mutex::new(IrohState::default()),
+            lifecycle: Arc::new(Mutex::new(IrohState::default())),
+            helper_ops: Mutex::new(()),
+            helper: None,
+            helper_unavailable_error: None,
+        }
+    }
+
+    /// Creates an isolated [`IrohServer`] in a fail-closed state when the helper binary could not
+    /// be resolved, reporting `lookup_error` via [`Self::configure`] and [`Self::status`] without
+    /// binding an in-process QUIC listener.
+    #[allow(dead_code)]
+    pub fn new_isolated_unavailable(
+        active_clients: Arc<AtomicUsize>,
+        data_dir: PathBuf,
+        lookup_error: String,
+    ) -> Self {
+        Self {
+            daemon: Arc::new(OnceLock::new()),
+            active_clients,
+            data_dir,
+            next_generation: AtomicU64::new(1),
+            lifecycle: Arc::new(Mutex::new(IrohState::default())),
+            helper_ops: Mutex::new(()),
+            helper: None,
+            helper_unavailable_error: Some(lookup_error),
+        }
+    }
+
+    /// Creates an [`IrohServer`] backed by an isolated `thurmd --iroh-helper` child process.
+    #[allow(dead_code)]
+    pub fn new_isolated(
+        active_clients: Arc<AtomicUsize>,
+        data_dir: PathBuf,
+        helper_exe: PathBuf,
+    ) -> Self {
+        Self::new_isolated_with_backoff(
+            active_clients,
+            data_dir,
+            helper_exe,
+            Duration::from_secs(1),
+        )
+    }
+
+    /// Creates an isolated [`IrohServer`] with a custom initial crash-restart backoff (used by
+    /// integration tests to verify fast auto-recovery after `SIGKILL`).
+    #[allow(dead_code)]
+    pub fn new_isolated_with_backoff(
+        active_clients: Arc<AtomicUsize>,
+        data_dir: PathBuf,
+        helper_exe: PathBuf,
+        initial_backoff: Duration,
+    ) -> Self {
+        let daemon_slot = Arc::new(OnceLock::<Weak<Daemon>>::new());
+        let lifecycle = Arc::new(Mutex::new(IrohState::default()));
+        let cb_daemon = Arc::clone(&daemon_slot);
+        let cb_clients = Arc::clone(&active_clients);
+        let cb_lifecycle = Arc::clone(&lifecycle);
+        let supervisor = HelperSupervisor::with_backoff(
+            helper_exe,
+            initial_backoff,
+            move |stream, generation| {
+                let allowed = {
+                    let state = cb_lifecycle.lock();
+                    state.enabled
+                        && !state.suspended_for_upgrade
+                        && generation >= state.min_accepted_generation
+                        && is_peer_allowed(&state, &stream.peer_id())
+                };
+                if !allowed {
+                    log::warn!(
+                        "rejecting stale or unauthorized iroh helper stream from {}",
+                        stream.peer_id()
+                    );
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    return;
+                }
+                let Some(weak) = cb_daemon.get() else {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                    return;
+                };
+                let _ = dispatch_accepted_stream(weak, &cb_clients, stream, generation);
+            },
+        );
+        Self {
+            daemon: daemon_slot,
+            active_clients,
+            data_dir,
+            next_generation: AtomicU64::new(1),
+            lifecycle,
+            helper_ops: Mutex::new(()),
+            helper: Some(supervisor),
+            helper_unavailable_error: None,
         }
     }
 
@@ -120,13 +228,68 @@ impl IrohServer {
         let _ = self.daemon.set(Arc::downgrade(daemon));
     }
 
+    #[allow(dead_code)]
+    pub fn is_isolated(&self) -> bool {
+        self.helper.is_some() || self.helper_unavailable_error.is_some()
+    }
+
+    /// Pauses stream reception & crash restarts, quiesces any already-committed stream dispatch,
+    /// and returns owned `FD_CLOEXEC` duplicates of the helper sockets for an in-place `SIGUSR2`
+    /// upgrade (when `carry_helper` is `true` and an isolated helper is running).
+    pub fn begin_upgrade_handoff(&self, carry_helper: bool) -> Option<OwnedIrohHandoff> {
+        if let Some(sup) = self.helper.as_ref() {
+            // Pause and quiesce committed stream dispatches BEFORE setting
+            // `suspended_for_upgrade` (and without holding `self.lifecycle` during the wait) so
+            // any already-dequeued stream finishes dispatching cleanly and any later stream stays
+            // queued in the kernel socket buffer for the adopted image.
+            let handoff = if carry_helper {
+                sup.prepare_upgrade_handoff()
+            } else {
+                sup.pause_stream_rx_for_upgrade();
+                None
+            };
+            self.lifecycle.lock().suspended_for_upgrade = true;
+            return handoff;
+        }
+        None
+    }
+
+    /// Adopts an isolated helper process handed over across a `SIGUSR2` in-place upgrade.
+    pub fn adopt(&self, handoff: IrohHandoff) {
+        if let Some(sup) = self.helper.as_ref() {
+            sup.adopt(handoff);
+        } else {
+            crate::iroh_helper::close_handoff_fds(handoff);
+        }
+    }
+
     #[cfg(test)]
     pub fn is_running(&self) -> bool {
+        if let Some(sup) = self.helper.as_ref() {
+            return sup.is_running();
+        }
         self.lifecycle.lock().active.is_some()
     }
 
     #[cfg(test)]
     pub fn local_addr(&self) -> Option<thurm_iroh::EndpointAddr> {
+        if let Some(sup) = self.helper.as_ref() {
+            let st = sup.status();
+            let ep_id = st.endpoint_id.as_deref()?;
+            let peer_id = PeerId::from_str(ep_id).ok()?;
+            let mut addrs: Vec<thurm_iroh::TransportAddr> = st
+                .local_addrs
+                .iter()
+                .filter_map(|s| s.parse::<std::net::SocketAddr>().ok())
+                .map(thurm_iroh::TransportAddr::Ip)
+                .collect();
+            if let Some(ref relay) = st.relay_url
+                && let Ok(url) = relay.parse()
+            {
+                addrs.push(thurm_iroh::TransportAddr::Relay(url));
+            }
+            return Some(thurm_iroh::EndpointAddr::from_parts(peer_id.into(), addrs));
+        }
         self.lifecycle
             .lock()
             .active
@@ -143,9 +306,25 @@ impl IrohServer {
     /// listener is already running, updates the live [`PeerGate`] allowlist in place without
     /// restarting the QUIC endpoint.
     pub fn configure(&self, cfg: &IrohListenConfig) -> Result<(), String> {
+        let disable_relay = self.lifecycle.lock().disable_relay;
+        if let Some(err) = self.helper_unavailable_error.as_ref() {
+            let mut state = self.lifecycle.lock();
+            state.enabled = cfg.enabled;
+            state.config_peers = parse_config_peers_best_effort(&cfg.peers);
+            if cfg.enabled {
+                state.last_error = Some(err.clone());
+                return Err(err.clone());
+            }
+            state.last_error = None;
+            return Ok(());
+        }
+        if let Some(sup) = self.helper.as_ref() {
+            let (res, disconnect) = self.configure_isolated(sup, cfg, disable_relay);
+            self.apply_disconnect_policy(disconnect);
+            return res;
+        }
         let (res, disconnect) = {
             let mut state = self.lifecycle.lock();
-            let disable_relay = state.disable_relay;
             self.configure_locked(&mut state, cfg, disable_relay)
         };
         self.apply_disconnect_policy(disconnect);
@@ -156,18 +335,46 @@ impl IrohServer {
     /// tests run deterministically offline over loopback without touching external relays.
     #[cfg(test)]
     pub fn configure_offline(&self, cfg: &IrohListenConfig) -> Result<(), String> {
+        self.lifecycle.lock().disable_relay = true;
+        if let Some(err) = self.helper_unavailable_error.as_ref() {
+            let mut state = self.lifecycle.lock();
+            state.enabled = cfg.enabled;
+            state.config_peers = parse_config_peers_best_effort(&cfg.peers);
+            if cfg.enabled {
+                state.last_error = Some(err.clone());
+                return Err(err.clone());
+            }
+            state.last_error = None;
+            return Ok(());
+        }
+        if let Some(sup) = self.helper.as_ref() {
+            let (res, disconnect) = self.configure_isolated(sup, cfg, true);
+            self.apply_disconnect_policy(disconnect);
+            return res;
+        }
         let (res, disconnect) = {
             let mut state = self.lifecycle.lock();
-            state.disable_relay = true;
             self.configure_locked(&mut state, cfg, true)
         };
         self.apply_disconnect_policy(disconnect);
         res
     }
 
-    /// Stops the Iroh listener and prevents concurrent reloads from restarting it across an
-    /// in-place upgrade handoff until [`Self::resume_after_upgrade_abort`] is called.
+    /// Prepares the Iroh listener for an in-place upgrade handoff.
+    ///
+    /// In isolated helper mode, keeps the helper process alive (paused via
+    /// [`Self::begin_upgrade_handoff`]). In in-process mode, stops the local listener and
+    /// disconnects active Iroh clients.
     pub fn suspend_for_upgrade(&self) {
+        if let Some(sup) = self.helper.as_ref() {
+            sup.pause_stream_rx_for_upgrade();
+            self.lifecycle.lock().suspended_for_upgrade = true;
+            return;
+        }
+        if self.helper_unavailable_error.is_some() {
+            self.lifecycle.lock().suspended_for_upgrade = true;
+            return;
+        }
         {
             let mut state = self.lifecycle.lock();
             state.suspended_for_upgrade = true;
@@ -178,14 +385,213 @@ impl IrohServer {
 
     /// Clears the upgrade-suspension flag after an aborted upgrade and re-applies `cfg`.
     pub fn resume_after_upgrade_abort(&self, cfg: &IrohListenConfig) -> Result<(), String> {
-        let (res, disconnect) = {
+        let disable_relay = {
             let mut state = self.lifecycle.lock();
             state.suspended_for_upgrade = false;
-            let disable_relay = state.disable_relay;
+            state.disable_relay
+        };
+        if self.helper_unavailable_error.is_some() {
+            return self.configure(cfg);
+        }
+        if let Some(sup) = self.helper.as_ref() {
+            sup.resume_after_upgrade_abort();
+            let (res, disconnect) = self.configure_isolated(sup, cfg, disable_relay);
+            self.apply_disconnect_policy(disconnect);
+            return res;
+        }
+        let (res, disconnect) = {
+            let mut state = self.lifecycle.lock();
             self.configure_locked(&mut state, cfg, disable_relay)
         };
         self.apply_disconnect_policy(disconnect);
         res
+    }
+
+    fn configure_isolated(
+        &self,
+        sup: &Arc<HelperSupervisor>,
+        cfg: &IrohListenConfig,
+        disable_relay: bool,
+    ) -> (Result<(), String>, DisconnectPolicy) {
+        let _ops = self.helper_ops.lock();
+        {
+            let mut state = self.lifecycle.lock();
+            state.enabled = cfg.enabled;
+            if state.suspended_for_upgrade {
+                return (Ok(()), DisconnectPolicy::NotIn(HashSet::new()));
+            }
+            if !cfg.enabled {
+                state.helper_fingerprint = None;
+                state.helper_configured_relay_url = None;
+                state.config_peers = parse_config_peers_best_effort(&cfg.peers);
+                state.last_error = None;
+            }
+        }
+        if !cfg.enabled {
+            sup.stop();
+            return (Ok(()), DisconnectPolicy::AllIroh);
+        }
+
+        let prepared = match self.prepare_enabled_inputs(cfg, disable_relay) {
+            Ok(p) => p,
+            Err(e) => {
+                sup.stop();
+                let mut state = self.lifecycle.lock();
+                state.helper_fingerprint = None;
+                state.helper_configured_relay_url = None;
+                state.config_peers = parse_config_peers_best_effort(&cfg.peers);
+                state.last_error = Some(e.clone());
+                return (Err(e), DisconnectPolicy::AllIroh);
+            }
+        };
+
+        let helper_peers: Vec<HelperPeer> =
+            prepared.merged.iter().map(HelperPeer::from_meta).collect();
+        let same_running = {
+            let state = self.lifecycle.lock();
+            state.helper_fingerprint == Some(prepared.fingerprint) && sup.is_running()
+        };
+        if same_running {
+            match sup.set_peers(helper_peers.clone()) {
+                Ok(()) => {
+                    let mut state = self.lifecycle.lock();
+                    state.config_peers = prepared.config_peers;
+                    state.paired_peers = prepared.paired_peers;
+                    state.paired_loaded = true;
+                    state.last_error = None;
+                    return (Ok(()), DisconnectPolicy::NotIn(prepared.allowed_nodes));
+                }
+                Err(e) => {
+                    log::warn!("iroh helper set_peers failed, reconfiguring helper: {e}");
+                }
+            }
+        }
+
+        let generation = self.next_generation.fetch_add(1, Ordering::AcqRel);
+        let want = HelperWant {
+            secret_key_hex: encode_secret_key_hex(&prepared.secret_key),
+            relay_url: prepared.relay_url.clone(),
+            discovery: cfg.discovery,
+            disable_relay,
+            peers: helper_peers,
+            generation,
+        };
+        // Publish allowlist & generation before helper starts accepting so immediate dials pass.
+        {
+            let mut state = self.lifecycle.lock();
+            state.config_peers = prepared.config_peers;
+            state.paired_peers = prepared.paired_peers;
+            state.paired_loaded = true;
+            state.min_accepted_generation = generation;
+            state.helper_configured_relay_url = prepared.relay_url;
+        }
+        match sup.configure(want) {
+            Ok(outcome) => {
+                log::info!(
+                    "iroh helper active (endpoint_id={}, reused={})",
+                    outcome.status.endpoint_id.as_deref().unwrap_or("unknown"),
+                    outcome.in_place_reused
+                );
+                {
+                    let mut state = self.lifecycle.lock();
+                    if outcome.in_place_reused
+                        && let Some(prev_gen) = outcome.previous_generation
+                    {
+                        // Admit streams that were queued during an in-place SIGUSR2 handoff on the
+                        // reused endpoint; parent allowlist is already installed above.
+                        state.min_accepted_generation = prev_gen.min(generation);
+                    }
+                    state.helper_fingerprint = Some(prepared.fingerprint);
+                    state.last_error = None;
+                }
+                sup.resume_stream_rx();
+                let disconnect = if outcome.in_place_reused {
+                    DisconnectPolicy::NotIn(prepared.allowed_nodes)
+                } else {
+                    DisconnectPolicy::RetiredIroh {
+                        before_gen: generation,
+                    }
+                };
+                (Ok(()), disconnect)
+            }
+            Err(HelperConfigureError::ConfigRejected(e)) => {
+                sup.stop();
+                let mut state = self.lifecycle.lock();
+                state.helper_fingerprint = None;
+                state.last_error = Some(e.clone());
+                (Err(e), DisconnectPolicy::AllIroh)
+            }
+            Err(HelperConfigureError::TransportOrExit(e)) => {
+                // Keep crash recovery armed (scheduled inside `HelperSupervisor::configure`)
+                // instead of calling `sup.stop()`, which would clear `want`.
+                // Transient transport/spawn errors are recorded in `HelperSupervisor`'s status so
+                // `status().error` clears automatically once supervised recovery succeeds.
+                let mut state = self.lifecycle.lock();
+                state.helper_fingerprint = None;
+                state.last_error = None;
+                (
+                    Err(e),
+                    DisconnectPolicy::RetiredIroh {
+                        before_gen: generation,
+                    },
+                )
+            }
+        }
+    }
+
+    fn prepare_enabled_inputs(
+        &self,
+        cfg: &IrohListenConfig,
+        disable_relay: bool,
+    ) -> Result<PreparedEnabledInputs, String> {
+        thurm_config::validate_iroh_listen(cfg)?;
+
+        let secret_key = match cfg.secret_key_file.as_deref() {
+            Some(path) => read_secret_key_path(path)?,
+            None => load_or_create_default_key(&self.data_dir)?,
+        };
+
+        let relay_url = match cfg.relay_url.as_deref() {
+            Some(raw) => Some(thurm_config::validate_iroh_relay_url(raw)?),
+            None => None,
+        };
+
+        let mut config_peers = Vec::with_capacity(cfg.peers.len());
+        for (idx, peer) in cfg.peers.iter().enumerate() {
+            let id = PeerId::from_str(peer.endpoint_id.trim())
+                .map_err(|e| format!("iroh.listen.peers[{idx}].endpoint_id: {e}"))?;
+            let name = peer
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+            config_peers.push(PeerMeta {
+                id,
+                name,
+                source: PeerSource::Config,
+            });
+        }
+
+        let paired_peers = read_paired_peers(&self.data_dir)?;
+        let merged = merge_peers(&config_peers, &paired_peers);
+        let allowed_nodes: HashSet<String> = merged.iter().map(|p| p.id.to_string()).collect();
+        let fingerprint = fingerprint_endpoint(
+            &secret_key,
+            relay_url.as_deref(),
+            cfg.discovery,
+            disable_relay,
+        );
+
+        Ok(PreparedEnabledInputs {
+            secret_key,
+            relay_url,
+            config_peers,
+            paired_peers,
+            merged,
+            allowed_nodes,
+            fingerprint,
+        })
     }
 
     fn apply_disconnect_policy(&self, policy: DisconnectPolicy) {
@@ -256,40 +662,15 @@ impl IrohServer {
         cfg: &IrohListenConfig,
         disable_relay: bool,
     ) -> Result<DisconnectPolicy, String> {
-        thurm_config::validate_iroh_listen(cfg)?;
-
-        let secret_key = match cfg.secret_key_file.as_deref() {
-            Some(path) => read_secret_key_path(path)?,
-            None => load_or_create_default_key(&self.data_dir)?,
-        };
-
-        let relay_url = match cfg.relay_url.as_deref() {
-            Some(raw) => Some(thurm_config::validate_iroh_relay_url(raw)?),
-            None => None,
-        };
-
-        let mut config_peers = Vec::with_capacity(cfg.peers.len());
-        for (idx, peer) in cfg.peers.iter().enumerate() {
-            let id = PeerId::from_str(peer.endpoint_id.trim())
-                .map_err(|e| format!("iroh.listen.peers[{idx}].endpoint_id: {e}"))?;
-            let name = peer
-                .name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned);
-            config_peers.push(PeerMeta {
-                id,
-                name,
-                source: PeerSource::Config,
-            });
-        }
-
-        let paired_peers = read_paired_peers(&self.data_dir)?;
-        let merged = merge_peers(&config_peers, &paired_peers);
-        let allowed_nodes: HashSet<String> = merged.iter().map(|p| p.id.to_string()).collect();
-        let fingerprint =
-            fingerprint_endpoint(&secret_key, relay_url.as_deref(), cfg.discovery, disable_relay);
+        let PreparedEnabledInputs {
+            secret_key,
+            relay_url,
+            config_peers,
+            paired_peers,
+            merged,
+            allowed_nodes,
+            fingerprint,
+        } = self.prepare_enabled_inputs(cfg, disable_relay)?;
 
         if let Some(active) = state.active.as_ref()
             && active.fingerprint == fingerprint
@@ -328,7 +709,13 @@ impl IrohServer {
         let accept_thread = match std::thread::Builder::new()
             .name("iroh-accept".into())
             .spawn(move || {
-                accept_loop(daemon, active_clients, accept_stream, thread_stop, generation);
+                accept_loop(
+                    daemon,
+                    active_clients,
+                    accept_stream,
+                    thread_stop,
+                    generation,
+                );
             }) {
             Ok(t) => t,
             Err(e) => {
@@ -338,7 +725,10 @@ impl IrohServer {
             }
         };
 
-        log::info!("iroh listener active (endpoint_id={})", handle.endpoint_id());
+        log::info!(
+            "iroh listener active (endpoint_id={})",
+            handle.endpoint_id()
+        );
         state.config_peers = config_peers;
         state.paired_peers = paired_peers;
         state.paired_loaded = true;
@@ -354,8 +744,24 @@ impl IrohServer {
         })
     }
 
-    /// Returns a snapshot of the Iroh listener status and allowlisted peers.
+    /// Returns a live snapshot of the Iroh listener status and allowlisted peers.
+    ///
+    /// In isolated helper mode, queries the running helper with a bounded timeout so home relay
+    /// updates after `Configure` are reported accurately.
     pub fn status(&self) -> IrohStatus {
+        let helper_status = self.helper.as_ref().map(|h| h.refresh_status());
+        self.status_with_helper_snapshot(helper_status.as_ref())
+    }
+
+    fn status_cached(&self) -> IrohStatus {
+        let helper_status = self.helper.as_ref().map(|h| h.status());
+        self.status_with_helper_snapshot(helper_status.as_ref())
+    }
+
+    fn status_with_helper_snapshot(
+        &self,
+        helper_status: Option<&crate::iroh_helper::HelperStatus>,
+    ) -> IrohStatus {
         let mut state = self.lifecycle.lock();
         let mut paired_read_err = None;
         if !state.paired_loaded {
@@ -369,7 +775,7 @@ impl IrohServer {
                 }
             }
         }
-        let mut status = status_from_state(&state);
+        let mut status = status_from_state(&state, helper_status);
         if status.error.is_none() && paired_read_err.is_some() {
             status.error = paired_read_err;
         }
@@ -384,19 +790,43 @@ impl IrohServer {
         let peer_id = PeerId::from_str(endpoint_id.trim()).map_err(|e| e.to_string())?;
         let canonical_id = peer_id.to_string();
 
-        let mut state = self.lifecycle.lock();
-        let (paired_peers, durability_error) =
-            upsert_paired_peer(&self.data_dir, trimmed_name, &canonical_id)?;
-        state.paired_peers = paired_peers;
-        state.paired_loaded = true;
-        if let Some(active) = state.active.as_ref() {
+        let _ops = self.helper_ops.lock();
+        let (merged, durability_error, helper_peers) = {
+            let mut state = self.lifecycle.lock();
+            let (paired_peers, durability_error) =
+                upsert_paired_peer(&self.data_dir, trimmed_name, &canonical_id)?;
+            state.paired_peers = paired_peers;
+            state.paired_loaded = true;
             let merged = merge_peers(&state.config_peers, &state.paired_peers);
-            active.handle.set_peers(merged);
+            let helper_peers = if self.helper.is_some() {
+                Some(merged.iter().map(HelperPeer::from_meta).collect::<Vec<_>>())
+            } else {
+                if let Some(active) = state.active.as_ref() {
+                    active.handle.set_peers(merged.clone());
+                }
+                None
+            };
+            (merged, durability_error, helper_peers)
+        };
+        let _ = merged;
+        let mut helper_apply_err = None;
+        if let (Some(sup), Some(peers)) = (self.helper.as_ref(), helper_peers)
+            && let Err(e) = sup.set_peers(peers)
+        {
+            log::warn!("iroh helper set_peers during authorize_peer: {e}");
+            if sup.has_want() {
+                helper_apply_err = Some(format!(
+                    "saved peer to iroh-peers.json, but live iroh helper update was not confirmed (recovery scheduled): {e}"
+                ));
+            }
         }
         if let Some(err) = durability_error {
             return Err(err);
         }
-        Ok(status_from_state(&state))
+        if let Some(err) = helper_apply_err {
+            return Err(err);
+        }
+        Ok(self.status_cached())
     }
 
     /// Revokes every paired peer matching `name` from `<data_dir>/iroh-peers.json`, recomputes
@@ -404,48 +834,81 @@ impl IrohServer {
     /// immediately closes active QUIC connections for endpoints no longer allowlisted.
     pub fn revoke_peer_named(&self, name: &str) -> Result<IrohRevokeResult, String> {
         let target = normalize_device_name(name.trim());
-        let mut state = self.lifecycle.lock();
+        let _ops = self.helper_ops.lock();
         if target.is_empty() {
             return Ok(IrohRevokeResult {
-                status: status_from_state(&state),
+                status: self.status_cached(),
                 removed_paired_count: 0,
                 disconnected_ids: Vec::new(),
                 still_statically_allowed: Vec::new(),
                 durability_error: None,
             });
         }
-        let removed = remove_paired_peers_named(&self.data_dir, &target)?;
-        state.paired_peers = removed.paired_peers;
-        state.paired_loaded = true;
-
-        let merged = merge_peers(&state.config_peers, &state.paired_peers);
-        let still_allowed: HashSet<PeerId> = merged.iter().map(|p| p.id).collect();
-        let mut seen_removed = HashSet::new();
-        let mut disconnected_ids = Vec::new();
-        let mut still_statically_allowed = Vec::new();
-        for id in removed.removed_ids {
-            if !seen_removed.insert(id) {
-                continue;
-            }
-            if still_allowed.contains(&id) {
-                still_statically_allowed.push(id);
-            } else {
-                disconnected_ids.push(id);
-            }
-        }
-
-        if let Some(active) = state.active.as_ref() {
-            active.handle.set_peers(merged);
-            for id in &disconnected_ids {
-                let _ = active.handle.revoke_peer(id);
-            }
-        }
-        Ok(IrohRevokeResult {
-            status: status_from_state(&state),
-            removed_paired_count: removed.removed_count,
+        let (
+            removed_paired_count,
             disconnected_ids,
             still_statically_allowed,
-            durability_error: removed.durability_error,
+            durability_error,
+            helper_peers,
+        ) = {
+            let mut state = self.lifecycle.lock();
+            let removed = remove_paired_peers_named(&self.data_dir, &target)?;
+            state.paired_peers = removed.paired_peers;
+            state.paired_loaded = true;
+
+            let merged = merge_peers(&state.config_peers, &state.paired_peers);
+            let still_allowed: HashSet<PeerId> = merged.iter().map(|p| p.id).collect();
+            let mut seen_removed = HashSet::new();
+            let mut disconnected_ids = Vec::new();
+            let mut still_statically_allowed = Vec::new();
+            for id in removed.removed_ids {
+                if !seen_removed.insert(id) {
+                    continue;
+                }
+                if still_allowed.contains(&id) {
+                    still_statically_allowed.push(id);
+                } else {
+                    disconnected_ids.push(id);
+                }
+            }
+
+            let helper_peers = if self.helper.is_some() {
+                Some(merged.iter().map(HelperPeer::from_meta).collect::<Vec<_>>())
+            } else {
+                if let Some(active) = state.active.as_ref() {
+                    active.handle.set_peers(merged);
+                    for id in &disconnected_ids {
+                        let _ = active.handle.revoke_peer(id);
+                    }
+                }
+                None
+            };
+            (
+                removed.removed_count,
+                disconnected_ids,
+                still_statically_allowed,
+                removed.durability_error,
+                helper_peers,
+            )
+        };
+
+        // `PeerGate::set_peers` already closes active QUIC connections for every removed peer, so
+        // a single `SetPeers` RPC suffices without O(N) per-peer round trips. If the helper is
+        // unresponsive, `set_peers` retires it and arms recovery while we still return
+        // `disconnected_ids` so daemon dispatch disconnects matching client handles immediately.
+        if let (Some(sup), Some(peers)) = (self.helper.as_ref(), helper_peers)
+            && let Err(e) = sup.set_peers(peers)
+        {
+            log::warn!(
+                "iroh helper set_peers during revoke_peer_named (helper retired for recovery): {e}"
+            );
+        }
+        Ok(IrohRevokeResult {
+            status: self.status_cached(),
+            removed_paired_count,
+            disconnected_ids,
+            still_statically_allowed,
+            durability_error,
         })
     }
 
@@ -471,11 +934,35 @@ impl IrohServer {
         Ok(res.disconnected_ids)
     }
 
-    /// Stops the active Iroh listener, if any, and waits for its accept thread to exit.
+    /// Stops the active Iroh listener (or isolated helper), if any, and waits for it to exit.
     pub fn stop(&self) {
+        if let Some(sup) = self.helper.as_ref() {
+            let _ops = self.helper_ops.lock();
+            {
+                let mut state = self.lifecycle.lock();
+                state.helper_fingerprint = None;
+            }
+            sup.stop();
+            return;
+        }
         let mut state = self.lifecycle.lock();
         stop_active(&mut state.active);
     }
+}
+
+struct PreparedEnabledInputs {
+    secret_key: SecretKey,
+    relay_url: Option<String>,
+    config_peers: Vec<PeerMeta>,
+    paired_peers: Vec<PeerMeta>,
+    merged: Vec<PeerMeta>,
+    allowed_nodes: HashSet<String>,
+    fingerprint: [u8; 32],
+}
+
+fn is_peer_allowed(state: &IrohState, peer_id: &PeerId) -> bool {
+    state.config_peers.iter().any(|p| p.id == *peer_id)
+        || state.paired_peers.iter().any(|p| p.id == *peer_id)
 }
 
 impl Drop for IrohServer {
@@ -488,7 +975,10 @@ fn normalize_device_name(name: &str) -> String {
     name.replace(' ', "-")
 }
 
-fn status_from_state(state: &IrohState) -> IrohStatus {
+fn status_from_state(
+    state: &IrohState,
+    helper_status: Option<&crate::iroh_helper::HelperStatus>,
+) -> IrohStatus {
     let merged = merge_peers(&state.config_peers, &state.paired_peers);
     let paired_peers = merged
         .into_iter()
@@ -498,16 +988,28 @@ fn status_from_state(state: &IrohState) -> IrohStatus {
             source: p.source.as_str().to_owned(),
         })
         .collect();
-    let (running, endpoint_id, relay_url) = match state.active.as_ref() {
-        Some(active) => (
-            true,
-            Some(active.handle.endpoint_id().to_string()),
-            active
-                .handle
-                .relay_url()
-                .or_else(|| active.configured_relay_url.clone()),
-        ),
-        None => (false, None, None),
+    let (running, endpoint_id, relay_url, error) = if let Some(hs) = helper_status {
+        (
+            hs.running,
+            hs.endpoint_id.clone(),
+            hs.relay_url
+                .clone()
+                .or_else(|| state.helper_configured_relay_url.clone()),
+            state.last_error.clone().or_else(|| hs.error.clone()),
+        )
+    } else {
+        match state.active.as_ref() {
+            Some(active) => (
+                true,
+                Some(active.handle.endpoint_id().to_string()),
+                active
+                    .handle
+                    .relay_url()
+                    .or_else(|| active.configured_relay_url.clone()),
+                state.last_error.clone(),
+            ),
+            None => (false, None, None, state.last_error.clone()),
+        }
     };
     IrohStatus {
         enabled: state.enabled,
@@ -515,7 +1017,7 @@ fn status_from_state(state: &IrohState) -> IrohStatus {
         endpoint_id,
         relay_url,
         paired_peers,
-        error: state.last_error.clone(),
+        error,
     }
 }
 
@@ -569,6 +1071,62 @@ fn stop_active(active: &mut Option<ActiveIroh>) {
     }
 }
 
+fn dispatch_accepted_stream(
+    daemon: &Weak<Daemon>,
+    active_clients: &Arc<AtomicUsize>,
+    stream: thurm_iroh::IrohStream,
+    generation: u64,
+) -> bool {
+    let Some(daemon) = daemon.upgrade() else {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        return false;
+    };
+    if daemon.shutdown.load(Ordering::Relaxed) {
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        return false;
+    }
+    let peer_id_str = stream.peer_id().to_string();
+    if peer_id_str.is_empty() {
+        log::warn!("rejecting iroh connection with empty peer id");
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        return true;
+    }
+    let Some(slot) = ClientSlot::try_acquire(active_clients, MAX_ACTIVE_CLIENTS) else {
+        log::warn!("refusing iroh connection: active client limit ({MAX_ACTIVE_CLIENTS}) reached");
+        let _ = stream.shutdown(std::net::Shutdown::Both);
+        return true;
+    };
+    let display = stream
+        .peer_name()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| peer_id_str.clone());
+    let principal = Principal {
+        kind: PrincipalKind::Iroh,
+        display,
+        uid: None,
+        user_id: None,
+        login_name: None,
+        node: Some(peer_id_str),
+        tags: Vec::new(),
+        remote_addr: None,
+        via: Some("iroh".into()),
+    };
+    if let Err(e) = std::thread::Builder::new()
+        .name("iroh-client".into())
+        .spawn(move || {
+            let _slot = slot;
+            crate::server::handle_iroh_client_with_generation(
+                daemon, stream, principal, generation,
+            );
+        })
+    {
+        log::warn!("failed to spawn iroh-client thread: {e}");
+    }
+    true
+}
+
 fn accept_loop(
     daemon: Weak<Daemon>,
     active_clients: Arc<AtomicUsize>,
@@ -579,58 +1137,8 @@ fn accept_loop(
     while !stop.load(Ordering::Acquire) {
         match accept_stream.accept_timeout(ACCEPT_POLL_INTERVAL) {
             Ok(stream) => {
-                let Some(daemon) = daemon.upgrade() else {
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
+                if !dispatch_accepted_stream(&daemon, &active_clients, stream, generation) {
                     break;
-                };
-                if daemon.shutdown.load(Ordering::Relaxed) {
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
-                    break;
-                }
-                let peer_id_str = stream.peer_id().to_string();
-                if peer_id_str.is_empty() {
-                    log::warn!("rejecting iroh connection with empty peer id");
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
-                    continue;
-                }
-                let Some(slot) = ClientSlot::try_acquire(&active_clients, MAX_ACTIVE_CLIENTS)
-                else {
-                    log::warn!(
-                        "refusing iroh connection: active client limit ({MAX_ACTIVE_CLIENTS}) reached"
-                    );
-                    let _ = stream.shutdown(std::net::Shutdown::Both);
-                    continue;
-                };
-                let display = stream
-                    .peer_name()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| peer_id_str.clone());
-                let principal = Principal {
-                    kind: PrincipalKind::Iroh,
-                    display,
-                    uid: None,
-                    user_id: None,
-                    login_name: None,
-                    node: Some(peer_id_str),
-                    tags: Vec::new(),
-                    remote_addr: None,
-                    via: Some("iroh".into()),
-                };
-                if let Err(e) = std::thread::Builder::new()
-                    .name("iroh-client".into())
-                    .spawn(move || {
-                        let _slot = slot;
-                        crate::server::handle_iroh_client_with_generation(
-                            daemon,
-                            stream,
-                            principal,
-                            generation,
-                        );
-                    })
-                {
-                    log::warn!("failed to spawn iroh-client thread: {e}");
                 }
             }
             Err(RecvTimeoutError::Timeout) => continue,
@@ -671,7 +1179,12 @@ fn read_secret_key_path(path: &str) -> Result<SecretKey, String> {
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(&expanded)
-        .map_err(|e| format!("open iroh.listen.secret_key_file {}: {e}", expanded.display()))?;
+        .map_err(|e| {
+            format!(
+                "open iroh.listen.secret_key_file {}: {e}",
+                expanded.display()
+            )
+        })?;
     read_secret_key_from_file(file, &expanded)
 }
 
@@ -719,13 +1232,18 @@ fn read_secret_key_from_file(file: File, display_path: &Path) -> Result<SecretKe
         ));
     }
     let bytes = std::mem::take(&mut *raw);
-    let text = Zeroizing::new(
-        String::from_utf8(bytes)
-            .map_err(|e| format!("invalid UTF-8 in iroh secret key {}: {e}", display_path.display()))?,
-    );
+    let text = Zeroizing::new(String::from_utf8(bytes).map_err(|e| {
+        format!(
+            "invalid UTF-8 in iroh secret key {}: {e}",
+            display_path.display()
+        )
+    })?);
     let trimmed = text.trim();
     if trimmed.is_empty() {
-        return Err(format!("iroh secret key {} is empty", display_path.display()));
+        return Err(format!(
+            "iroh secret key {} is empty",
+            display_path.display()
+        ));
     }
     thurm_iroh::parse_secret_key_hex(trimmed)
         .or_else(|_| thurm_iroh::parse_secret_key_base64(trimmed))
@@ -735,8 +1253,8 @@ fn read_secret_key_from_file(file: File, display_path: &Path) -> Result<SecretKe
 fn load_or_create_default_key(data_dir: &Path) -> Result<SecretKey, String> {
     let key_path = data_dir.join(DEFAULT_KEY_FILE);
     ensure_data_dir(data_dir).map_err(|e| format!("prepare {}: {e}", data_dir.display()))?;
-    let dir_fd = open_dir_nofollow(data_dir)
-        .map_err(|e| format!("open {}: {e}", data_dir.display()))?;
+    let dir_fd =
+        open_dir_nofollow(data_dir).map_err(|e| format!("open {}: {e}", data_dir.display()))?;
 
     let c_key = CString::new(DEFAULT_KEY_FILE).expect("static key filename");
     let fd = unsafe {
@@ -752,7 +1270,10 @@ fn load_or_create_default_key(data_dir: &Path) -> Result<SecretKey, String> {
     }
     let err = io::Error::last_os_error();
     if err.kind() != io::ErrorKind::NotFound {
-        return Err(format!("open iroh secret key {}: {err}", key_path.display()));
+        return Err(format!(
+            "open iroh secret key {}: {err}",
+            key_path.display()
+        ));
     }
 
     // Auto-generate default secret key in a 0o600 temp file, fsync it, and publish atomically
@@ -870,7 +1391,9 @@ static FAIL_NEXT_DIR_FSYNC: AtomicBool = AtomicBool::new(false);
 fn fsync_dir_fd(dir_fd: &OwnedFd) -> io::Result<()> {
     #[cfg(test)]
     if FAIL_NEXT_DIR_FSYNC.swap(false, Ordering::SeqCst) {
-        return Err(io::Error::other("injected post-rename directory fsync failure"));
+        return Err(io::Error::other(
+            "injected post-rename directory fsync failure",
+        ));
     }
     loop {
         if unsafe { libc::fsync(dir_fd.as_raw_fd()) } == 0 {
@@ -1063,10 +1586,7 @@ enum PersistError {
     PostPublishSync(String),
 }
 
-fn write_stored_peers_locked(
-    dir_fd: &OwnedFd,
-    entries: &[StoredPeer],
-) -> Result<(), PersistError> {
+fn write_stored_peers_locked(dir_fd: &OwnedFd, entries: &[StoredPeer]) -> Result<(), PersistError> {
     let data = serde_json::to_vec_pretty(entries)
         .map_err(|e| PersistError::BeforePublish(format!("encode {PEERS_FILE}: {e}")))?;
     let c_dst = CString::new(PEERS_FILE).expect("static peers filename");
@@ -1237,8 +1757,8 @@ fn upsert_paired_peer(
     canonical_endpoint_id: &str,
 ) -> Result<(Vec<PeerMeta>, Option<String>), String> {
     ensure_data_dir(data_dir).map_err(|e| format!("prepare {}: {e}", data_dir.display()))?;
-    let dir_fd = open_dir_nofollow(data_dir)
-        .map_err(|e| format!("open {}: {e}", data_dir.display()))?;
+    let dir_fd =
+        open_dir_nofollow(data_dir).map_err(|e| format!("open {}: {e}", data_dir.display()))?;
     let _lock = lock_peers_dir(&dir_fd).map_err(|e| format!("lock {PEERS_FILE}: {e}"))?;
     let mut entries = read_stored_peers_locked(&dir_fd)?;
     if let Some(existing) = entries
@@ -1765,8 +2285,12 @@ mod tests {
         let mut stream = client
             .open_stream(&target, Duration::from_secs(5))
             .expect("connect allowed peer");
-        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         codec::write_message(
             &mut stream,
             &Envelope {
@@ -1882,8 +2406,12 @@ mod tests {
         let mut stream = client
             .open_stream(&target, Duration::from_secs(5))
             .expect("connect dual-allowed peer");
-        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         codec::write_message(
             &mut stream,
             &Envelope {
@@ -1978,7 +2506,10 @@ mod tests {
         let err = srv
             .authorize_peer("phone", &peer_id)
             .expect_err("0o775 data dir must be rejected");
-        assert!(err.contains("too open") || err.contains("writable"), "{err}");
+        assert!(
+            err.contains("too open") || err.contains("writable"),
+            "{err}"
+        );
 
         // Restore 0o700 and authorize cleanly.
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -2217,8 +2748,12 @@ mod tests {
         let mut stream = client
             .open_stream(&target, Duration::from_secs(5))
             .expect("connect authorized peer");
-        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         codec::write_message(
             &mut stream,
             &Envelope {
@@ -2376,8 +2911,12 @@ mod tests {
         let mut stream = client
             .open_stream(&target, Duration::from_secs(5))
             .expect("static peer should still connect after re-enabling listener");
-        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        stream.set_write_timeout(Some(Duration::from_secs(3))).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(Duration::from_secs(3)))
+            .unwrap();
         codec::write_message(
             &mut stream,
             &Envelope {
@@ -2467,6 +3006,303 @@ mod tests {
             );
         }
 
+        daemon.notify_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn isolated_unavailable_fails_closed_without_binding_in_process() {
+        let dir = temp_dir("isolated-unavailable");
+        let srv = IrohServer::new_isolated_unavailable(
+            Arc::new(AtomicUsize::new(0)),
+            dir.clone(),
+            "helper binary missing".into(),
+        );
+        assert!(srv.is_isolated());
+
+        let enabled = IrohListenConfig {
+            enabled: true,
+            discovery: false,
+            ..Default::default()
+        };
+        let err = srv.configure(&enabled).unwrap_err();
+        assert!(err.contains("helper binary missing"), "{err}");
+        assert!(!srv.is_running());
+        let st = srv.status();
+        assert!(st.enabled);
+        assert!(!st.running);
+        assert!(st.error.as_deref().unwrap_or("").contains("helper binary missing"));
+
+        let disabled = IrohListenConfig::default();
+        srv.configure(&disabled).expect("disable clears error");
+        let st2 = srv.status();
+        assert!(!st2.enabled);
+        assert!(!st2.running);
+        assert!(st2.error.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn isolated_status_refreshes_live_relay_and_authorize_surfaces_set_peers_failure() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = temp_dir("isolated-live-status");
+        let stub_exe = dir.join("relay-changing-helper.sh");
+        let ep_id = PeerId::from(thurm_iroh::generate_secret_key().public()).to_string();
+        // Configure returns no relay yet; subsequent Status returns a home relay URL;
+        // SetPeers returns ok=false to verify authorize_peer surfaces live apply failure.
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line <&3; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"cmd":"configure"'*)
+      printf '{{"id":%s,"ok":true,"running":true,"endpoint_id":"{ep}","relay_url":null}}\n' "$id" >&3
+      ;;
+    *'"cmd":"status"'*)
+      printf '{{"id":%s,"ok":true,"running":true,"endpoint_id":"{ep}","relay_url":"https://relay-live.example.com"}}\n' "$id" >&3
+      ;;
+    *'"cmd":"set_peers"'*)
+      printf '{{"id":%s,"ok":false,"running":true,"endpoint_id":"{ep}","error":"simulated peer update failure"}}\n' "$id" >&3
+      ;;
+    *)
+      printf '{{"id":%s,"ok":true,"running":true,"endpoint_id":"{ep}"}}\n' "$id" >&3
+      ;;
+  esac
+done
+"#,
+            ep = ep_id
+        );
+        std::fs::write(&stub_exe, script).unwrap();
+        std::fs::set_permissions(&stub_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let srv = IrohServer::new_isolated_with_backoff(
+            Arc::new(AtomicUsize::new(0)),
+            dir.clone(),
+            stub_exe,
+            Duration::from_secs(60),
+        );
+        let peer_id = PeerId::from(thurm_iroh::generate_secret_key().public()).to_string();
+
+        // While disabled, authorize_peer succeeds cleanly.
+        srv.authorize_peer("offline-phone", &peer_id)
+            .expect("pairing while disabled must succeed");
+
+        let cfg = IrohListenConfig {
+            enabled: true,
+            discovery: false,
+            ..Default::default()
+        };
+        srv.configure_offline(&cfg).expect("configure stub helper");
+
+        // status() must issue a live Status RPC and see the newly connected relay URL.
+        let st = srv.status();
+        assert!(st.running);
+        assert_eq!(
+            st.relay_url.as_deref(),
+            Some("https://relay-live.example.com"),
+            "status() must report live helper relay_url: {st:?}"
+        );
+
+        // When SetPeers fails on a live helper, authorize_peer must return an error rather than
+        // claiming live pairing succeeded.
+        let peer2 = PeerId::from(thurm_iroh::generate_secret_key().public()).to_string();
+        let err = srv
+            .authorize_peer("live-phone", &peer2)
+            .expect_err("failed live SetPeers must return error");
+        assert!(err.contains("iroh-peers.json"), "{err}");
+
+        srv.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn isolated_adopt_preserves_queued_stream_until_configure_completes() {
+        use std::os::fd::AsRawFd as _;
+        use std::os::unix::net::{UnixDatagram, UnixStream};
+
+        let dir = temp_dir("isolated-adopt-queued");
+        let stub_exe = dir.join("adopt-helper.sh");
+        let peer_sk = thurm_iroh::generate_secret_key();
+        let peer_id = PeerId::from(peer_sk.public());
+        let ep_id = PeerId::from(thurm_iroh::generate_secret_key().public()).to_string();
+
+        // Simulate an already-running helper that answers Status and Configure (in_place_reused).
+        let (ctl_parent, ctl_child) = UnixStream::pair().unwrap();
+        let (stream_parent, stream_child) = UnixDatagram::pair().unwrap();
+        let ep_bg = ep_id.clone();
+        let child_thread = std::thread::spawn(move || {
+            use std::io::{BufRead as _, BufReader};
+            let mut writer = ctl_child.try_clone().unwrap();
+            let mut reader = BufReader::new(ctl_child);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 {
+                let v: serde_json::Value = serde_json::from_str(&line).unwrap();
+                let id = v["id"].as_u64().unwrap();
+                let cmd = v["cmd"].as_str().unwrap();
+                let reply = if cmd == "configure" {
+                    serde_json::json!({
+                        "id": id,
+                        "ok": true,
+                        "running": true,
+                        "in_place_reused": true,
+                        "previous_generation": 1,
+                        "endpoint_id": ep_bg,
+                    })
+                } else {
+                    serde_json::json!({
+                        "id": id,
+                        "ok": true,
+                        "running": true,
+                        "endpoint_id": ep_bg,
+                    })
+                };
+                let mut out = serde_json::to_string(&reply).unwrap();
+                out.push('\n');
+                let _ = writer.write_all(out.as_bytes());
+                let _ = writer.flush();
+                line.clear();
+            }
+        });
+
+        let (delivered_tx, delivered_rx) = crossbeam_channel::bounded(2);
+        let sup = HelperSupervisor::with_backoff(
+            stub_exe,
+            Duration::from_secs(60),
+            move |stream, gen_id| {
+                let _ = delivered_tx.send((stream.peer_id(), gen_id));
+            },
+        );
+        // Queue a stream handoff BEFORE adopt() — simulating a peer connecting during SIGUSR2!
+        let (_a, b) = UnixStream::pair().unwrap();
+        let b_fd: OwnedFd = b.into();
+        let notice = serde_json::json!({
+            "peer_id": peer_id.to_string(),
+            "peer_name": "during-upgrade",
+            "generation": 1
+        })
+        .to_string();
+        crate::iroh_helper::send_stream_fd(&stream_child, notice.as_bytes(), b_fd.as_raw_fd())
+            .unwrap();
+        drop(b_fd);
+
+        let ctl_owned: OwnedFd = ctl_parent.into();
+        let stream_owned: OwnedFd = stream_parent.into();
+        let handoff = IrohHandoff {
+            pid: std::process::id() as i32,
+            ctl_fd: std::os::fd::IntoRawFd::into_raw_fd(ctl_owned),
+            stream_fd: std::os::fd::IntoRawFd::into_raw_fd(stream_owned),
+        };
+        sup.adopt(handoff);
+
+        // Must NOT drain/deliver the queued stream before policy is installed!
+        assert!(
+            delivered_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "adopted helper must keep stream receiver paused until configure completes"
+        );
+
+        // Once parent installs allowlist and unpauses, the queued stream is delivered intact!
+        sup.resume_stream_rx();
+        let (got_peer, got_gen) = delivered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("queued stream must be delivered once resumed");
+        assert_eq!(got_peer, peer_id);
+        assert_eq!(got_gen, 1);
+
+        drop(stream_child);
+        sup.stop();
+        let _ = child_thread.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn initial_spawn_failure_arms_recovery_and_clears_status_error_on_retry() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = temp_dir("spawn-fail-recovery");
+        let stub_exe = dir.join("appearing-helper.sh");
+        let ep_id = PeerId::from(thurm_iroh::generate_secret_key().public()).to_string();
+
+        // Start with a non-existent helper executable so `ensure_spawned` fails transiently.
+        let server = IrohServer::new_isolated_with_backoff(
+            Arc::new(AtomicUsize::new(0)),
+            dir.clone(),
+            stub_exe.clone(),
+            Duration::from_millis(40),
+        );
+        let cfg = IrohListenConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let err = server
+            .configure_offline(&cfg)
+            .expect_err("initial configure should fail while helper exe is absent");
+        assert!(!err.is_empty());
+        assert!(
+            server.status().error.is_some(),
+            "status should surface initial spawn error before recovery"
+        );
+
+        // Now materialize the helper executable WITHOUT calling `configure` again.
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line <&3; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  printf '{{"id":%s,"ok":true,"running":true,"endpoint_id":"{ep}","relay_url":"https://relay.example.com"}}\n' "$id" >&3
+done
+"#,
+            ep = ep_id
+        );
+        std::fs::write(&stub_exe, script).unwrap();
+        std::fs::set_permissions(&stub_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = server.status();
+            if st.running && st.error.is_none() {
+                assert_eq!(st.endpoint_id.as_deref(), Some(ep_id.as_str()));
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "supervised recovery must recover from spawn failure and clear status.error: {st:?}"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delayed_startup_does_not_overwrite_completed_disabling_reload() {
+        let dir = temp_dir("delayed-startup-reload");
+        let mut initial_cfg = Config::default();
+        initial_cfg.iroh_listen.enabled = true;
+        initial_cfg.iroh_listen.discovery = false;
+        let daemon = Daemon::new(
+            initial_cfg,
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // Simulate a local ReloadConfig disabling `[iroh.listen]` completing BEFORE the async
+        // `iroh-startup` worker runs `start_iroh_from_startup`.
+        let mut disabled_cfg = Config::default();
+        disabled_cfg.iroh_listen.enabled = false;
+        daemon.apply_config(disabled_cfg);
+
+        // Now the delayed startup worker runs; it must read the current config under
+        // `listener_config_lock` and keep the listener disabled.
+        daemon.start_iroh_from_startup(None);
+
+        let st = daemon.iroh.status();
+        assert!(
+            !st.enabled && !st.running,
+            "delayed startup must not re-enable Iroh after a completed disabling reload: {st:?}"
+        );
         daemon.notify_shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }

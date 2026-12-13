@@ -13,6 +13,7 @@ mod daemon;
 mod git;
 mod host_book;
 mod iroh;
+mod iroh_helper;
 mod path_search;
 mod persist;
 mod policy;
@@ -85,6 +86,27 @@ fn parse_args() -> Args {
             }
             "--adopt" => args.adopt = it.next().map(PathBuf::from),
             "--handoff-key-fd" => args.handoff_key_fd = it.next().and_then(|n| n.parse().ok()),
+            "--iroh-helper" => {
+                let mut ctl_fd: Option<RawFd> = None;
+                let mut stream_fd: Option<RawFd> = None;
+                while let Some(flag) = it.next() {
+                    match flag.as_str() {
+                        "--ctl-fd" => ctl_fd = it.next().and_then(|n| n.parse().ok()),
+                        "--stream-fd" => stream_fd = it.next().and_then(|n| n.parse().ok()),
+                        other => {
+                            eprintln!("thurmd --iroh-helper: unknown argument {other:?}");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                match (ctl_fd, stream_fd) {
+                    (Some(c), Some(s)) => iroh_helper::run_helper(c, s),
+                    _ => {
+                        eprintln!("thurmd --iroh-helper requires --ctl-fd <fd> --stream-fd <fd>");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--handoff-check" => {
                 upgrade::print_check();
                 std::process::exit(0);
@@ -166,9 +188,28 @@ fn main() {
     let lock_fd: Option<std::os::fd::RawFd>;
     let (listener, handoff, log_to_file, socket_id) = match handoff {
         // Replacing ourselves: already daemonized, and the socket never stopped listening.
-        Some(Ok(h)) => {
+        Some(Ok(mut h)) => {
             let listener = unsafe { UnixListener::from_raw_fd(h.listener_fd) };
             let _ = pty::set_cloexec(listener.as_raw_fd(), true);
+            // Restore FD_CLOEXEC on inherited Iroh helper sockets immediately, before any child
+            // process (Tailscale, panes, plugins) can be spawned. Discard a broken Iroh handoff
+            // cleanly without abandoning valid PTY adoption.
+            if let Some(ih) = h.iroh {
+                let valid_nums = ih.pid > 0
+                    && ih.ctl_fd >= 3
+                    && ih.stream_fd >= 3
+                    && ih.ctl_fd != ih.stream_fd;
+                if !valid_nums
+                    || pty::set_cloexec(ih.ctl_fd, true).is_err()
+                    || pty::set_cloexec(ih.stream_fd, true).is_err()
+                {
+                    eprintln!(
+                        "thurmd: discarding invalid inherited iroh helper handoff ({ih:?})"
+                    );
+                    iroh_helper::close_handoff_fds(ih);
+                    h.iroh = None;
+                }
+            }
             let socket_id = socket_identity(&socket);
             let log_to_file = h.log_to_file;
             if log_to_file && rotate_log_if_oversized(&log_path) {
@@ -258,27 +299,44 @@ fn main() {
     }
     let daemon = daemon::Daemon::new(config, socket.clone(), state_dir.clone(), term.clone());
     let mut tailnet = None;
+    let mut iroh_handoff = None;
     if let Some(h) = handoff {
         tailnet = h.tailnet;
+        iroh_handoff = h.iroh;
         daemon.adopt(h);
     } else if !args.no_restore {
         daemon.restore_session();
     }
     daemon.prune_orphan_pane_todos();
+    // Raise the soft FD limit BEFORE launching helpers so child processes (Tailscale, Iroh)
+    // inherit the raised limit.
+    transfer::raise_fd_limit();
     daemon.start_tailnet(tailnet);
     {
         let wg_cfg = daemon.config.read().wireguard_listen.clone();
         if let Err(e) = daemon.wireguard.configure(&wg_cfg) {
             log::warn!("wireguard listener failed to start: {e}");
         }
-        let iroh_cfg = daemon.config.read().iroh_listen.clone();
-        if let Err(e) = daemon.iroh.configure(&iroh_cfg) {
-            log::warn!("iroh listener failed to start: {e}");
+    }
+    // Run Iroh adoption + initial configure in one ordered background worker serialized under
+    // `listener_config_lock`, so an unresponsive inherited helper never delays opening the local
+    // socket and a completed `ReloadConfig` can never be overwritten by a stale startup snapshot.
+    {
+        let d = daemon.clone();
+        if let Err(e) = std::thread::Builder::new()
+            .name("iroh-startup".into())
+            .spawn(move || {
+                d.start_iroh_from_startup(iroh_handoff);
+            })
+        {
+            log::warn!("failed to spawn iroh-startup thread: {e}");
+            if let Some(ih) = iroh_handoff {
+                iroh_helper::close_handoff_fds(ih);
+            }
         }
     }
     daemon.start_plugins();
     daemon.schedule_host_book_sync();
-    transfer::raise_fd_limit();
     transfer::start_pruning(&daemon);
 
     {

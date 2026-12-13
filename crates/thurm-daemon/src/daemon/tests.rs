@@ -1662,7 +1662,7 @@ fn pending_resumes_stay_here_and_are_not_handed_over() {
     assert!(daemon.resumes_pending());
 
     daemon.set_handing_over(true);
-    let h = daemon.handoff(-1, false);
+    let h = daemon.handoff(-1, false, None);
     let mut skipped = h.resumes_skipped.clone();
     skipped.sort_unstable();
     assert_eq!(skipped, vec![waiting, ticketed]);
@@ -7000,7 +7000,7 @@ fn handoff_and_restore_advance_layout_revision_past_stale_cas() {
 
     // Handoff into d2: adopted layout revision must advance strictly past rev 1 so a stale
     // client holding rev 1 from before the upgrade cannot overwrite via CAS.
-    let handoff = d1.handoff(0, false);
+    let handoff = d1.handoff(0, false, None);
     assert_eq!(handoff.layout_rev, 1);
 
     let d2 = Daemon::new(
