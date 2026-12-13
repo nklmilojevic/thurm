@@ -38,8 +38,8 @@ let
   parseBind =
     addr:
     let
-      v6 = builtins.match "^\\[([^]]+)\\]:([0-9]+)$" addr;
-      v4 = builtins.match "^([^:]+):([0-9]+)$" addr;
+      v6 = builtins.match "\\[([0-9A-Za-z:.%_-]+)]:([0-9]+)" addr;
+      v4 = builtins.match "([^:]+):([0-9]+)" addr;
     in
     if v6 != null then
       {
@@ -54,9 +54,96 @@ let
     else
       null;
 
+  # Normalize an IPv6 address (with optional `%zone` and optional embedded dotted-IPv4 tail) to
+  # 8 integer hextets, or `null` if not a valid IPv6 literal.
+  parseIpv6Hextets =
+    raw:
+    let
+      noZone = builtins.head (lib.splitString "%" (lib.toLower raw));
+      # Split on "::" at most once.
+      halves = lib.splitString "::" noZone;
+      parsePart =
+        part:
+        if part == "" then
+          [ ]
+        else
+          let
+            tokens = lib.splitString ":" part;
+            lastTok = lib.last tokens;
+            hasV4 = lib.hasInfix "." lastTok;
+            initToks = if hasV4 then lib.init tokens else tokens;
+            v4Match =
+              if hasV4 then
+                builtins.match "^([0-9]+)\\.([0-9]+)\\.([0-9]+)\\.([0-9]+)$" lastTok
+              else
+                null;
+            v4Octets = if v4Match != null then map lib.toInt v4Match else null;
+            v4Valid =
+              v4Octets != null && builtins.all (o: o >= 0 && o <= 255) v4Octets;
+            v4Hextets =
+              if v4Valid then
+                [
+                  ((builtins.elemAt v4Octets 0) * 256 + (builtins.elemAt v4Octets 1))
+                  ((builtins.elemAt v4Octets 2) * 256 + (builtins.elemAt v4Octets 3))
+                ]
+              else
+                null;
+            hexGroups = map (
+              g:
+              if builtins.match "^[0-9a-f]{1,4}$" g != null then
+                lib.fromHexString g
+              else
+                null
+            ) initToks;
+          in
+          if builtins.any (x: x == null) hexGroups || (hasV4 && v4Hextets == null) then
+            null
+          else
+            hexGroups ++ (if hasV4 then v4Hextets else [ ]);
+    in
+    if builtins.length halves == 1 then
+      let
+        gs = parsePart (builtins.elemAt halves 0);
+      in
+      if gs != null && builtins.length gs == 8 then gs else null
+    else if builtins.length halves == 2 then
+      let
+        left = parsePart (builtins.elemAt halves 0);
+        right = parsePart (builtins.elemAt halves 1);
+      in
+      if left != null && right != null && (builtins.length left + builtins.length right) <= 7 then
+        left ++ (lib.genList (_: 0) (8 - builtins.length left - builtins.length right)) ++ right
+      else
+        null
+    else
+      null;
+
+  isIpv6Loopback =
+    host:
+    let
+      gs = parseIpv6Hextets host;
+    in
+    if gs == null then
+      false
+    else
+      # ::1 in any spelling (`0:0:0:0:0:0:0:1`, `0000::0001`, `::1%lo`, etc.)
+      gs == [ 0 0 0 0 0 0 0 1 ]
+      # IPv4-mapped loopback (`::ffff:127.0.0.0/104`, dotted or hex form)
+      || (
+        lib.take 6 gs == [ 0 0 0 0 0 65535 ]
+        && (builtins.elemAt gs 6) >= 32512
+        && (builtins.elemAt gs 6) <= 32767
+      );
+
   isLoopbackHost =
     host:
-    host == "::1" || host == "localhost" || lib.hasPrefix "127." host;
+    let
+      lower = lib.toLower host;
+    in
+    lower == "localhost"
+    || lib.hasSuffix ".localhost" lower
+    || lib.hasPrefix "127." lower
+    || isIpv6Loopback lower;
 
   effectiveBehindProxy = rawSettings.behind_tls_proxy or false;
   effectiveTlsMode = if effectiveBehindProxy then "none" else (rawSettings.tls_mode or "acme");
@@ -104,7 +191,16 @@ let
     effectiveHttpsBind
     effectiveQuicBind
   ];
-  needsBindCap = builtins.any (b: b.port >= 1 && b.port < 1024) activeBinds;
+  rawUnprivPortStart =
+    config.boot.kernel.sysctl."net.ipv4.ip_unprivileged_port_start" or null;
+  unprivilegedPortStart =
+    if rawUnprivPortStart == null then
+      1024
+    else if builtins.isInt rawUnprivPortStart then
+      rawUnprivPortStart
+    else
+      lib.toInt (toString rawUnprivPortStart);
+  needsBindCap = builtins.any (b: b.port >= 1 && b.port < unprivilegedPortStart) activeBinds;
 
   firewallTcpPorts = lib.unique (
     lib.filter (p: p > 0) (

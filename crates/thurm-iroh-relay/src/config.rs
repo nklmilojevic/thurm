@@ -224,6 +224,9 @@ impl RunningRelay {
             return Ok(());
         };
         let res = server.join().await;
+        // Consume the server handle immediately so a subsequent `shutdown()` cannot poll the
+        // completed supervisor task a second time and panic.
+        self.server.take();
         if let Some(handle) = self.reconciler.take() {
             handle.abort();
         }

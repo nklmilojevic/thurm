@@ -117,7 +117,7 @@ thurm iroh relay-check https://relay.example.com
 ```
 
 - Behind a TLS reverse proxy (Caddy/Nginx), `relay-check` verifies `GET /generate_204` (`204 No Content` with matching `X-Iroh-Response` challenge echo).
-- Against `thurm-iroh-relay`'s built-in HTTPS listener (ACME / manual / reloading TLS), `/generate_204` is served on the separate plain-HTTP captive-portal listener, so `relay-check` falls back to `GET /ping` over HTTPS (`200 OK`) and reports `via /ping`. You can also check the plain-HTTP captive-portal listener directly on the relay host with `thurm iroh relay-check --allow-insecure-http http://127.0.0.1:80`.
+- Against `thurm-iroh-relay`'s built-in HTTPS listener (ACME / manual / reloading TLS), `/generate_204` is served on the separate plain-HTTP captive-portal listener, so `relay-check` falls back to probing a `GET /relay` WebSocket upgrade over HTTPS (`101 Switching Protocols` with a negotiated `iroh-relay-v*` subprotocol). You can also check the plain-HTTP captive-portal listener directly on the relay host with `thurm iroh relay-check --allow-insecure-http http://127.0.0.1:80`.
 
 For local `--dev` testing on loopback HTTP:
 

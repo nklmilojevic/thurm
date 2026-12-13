@@ -19,10 +19,11 @@ use zeroize::Zeroizing;
 const MAX_ALLOWLIST_FILE_BYTES: u64 = 1024 * 1024;
 /// Minimum interval between reload reads when checking `allow_peers_file`.
 pub const RELOAD_INTERVAL: Duration = Duration::from_secs(2);
+/// Default maximum age of a published allowlist file snapshot before file-only peers fail closed.
+const DEFAULT_MAX_SNAPSHOT_AGE: Duration = Duration::from_secs(10);
 
 struct AccessState {
-    allow_peers_file: Option<PathBuf>,
-    last_checked: Instant,
+    last_loaded: Instant,
     /// `None` means the most recent load failed (fail closed).
     file_peers: Option<HashSet<EndpointId>>,
     /// Currently admitted connections tracked for active revocation when `allow_peers_file`
@@ -33,11 +34,18 @@ struct AccessState {
 /// Fail-closed [`AccessControl`] enforcing:
 /// 1. Optional peer-ID allowlist (union of static `allow_peers` and live-reloaded
 ///    `allow_peers_file`; fails closed if `allow_peers_file` becomes unreadable, symlinked,
-///    oversized, or contains invalid entries, and disconnects active file-only peers on removal).
+///    oversized, stale, or contains invalid entries, and disconnects active file-only peers on
+///    removal).
 /// 2. Optional constant-time bearer token read from an environment variable (never argv).
+///
+/// File I/O never runs inside `on_connect` or while holding `state`: a blocking reload worker
+/// reads and parses `allow_peers_file` outside the lock, publishes the snapshot in a short
+/// critical section, and disconnects only the specific `ConnectionId`s covered by that decision.
 pub struct ThurmAccessControl {
     static_peers: HashSet<EndpointId>,
     restrict_peers: bool,
+    allow_peers_file: Option<PathBuf>,
+    max_snapshot_age: Duration,
     state: Mutex<AccessState>,
     access_token: Option<Zeroizing<String>>,
 }
@@ -48,7 +56,7 @@ impl std::fmt::Debug for ThurmAccessControl {
         f.debug_struct("ThurmAccessControl")
             .field("restrict_peers", &self.restrict_peers)
             .field("static_peers_count", &self.static_peers.len())
-            .field("has_allow_peers_file", &state.allow_peers_file.is_some())
+            .field("has_allow_peers_file", &self.allow_peers_file.is_some())
             .field("connected_endpoints", &state.connected.len())
             .field("has_access_token", &self.access_token.is_some())
             .finish()
@@ -65,6 +73,22 @@ impl ThurmAccessControl {
         allow_peers_file: Option<PathBuf>,
         access_token: Option<Zeroizing<String>>,
         allow_all_unauthenticated: bool,
+    ) -> Result<Arc<Self>, String> {
+        Self::with_max_snapshot_age(
+            static_peers,
+            allow_peers_file,
+            access_token,
+            allow_all_unauthenticated,
+            DEFAULT_MAX_SNAPSHOT_AGE,
+        )
+    }
+
+    pub fn with_max_snapshot_age(
+        static_peers: HashSet<EndpointId>,
+        allow_peers_file: Option<PathBuf>,
+        access_token: Option<Zeroizing<String>>,
+        allow_all_unauthenticated: bool,
+        max_snapshot_age: Duration,
     ) -> Result<Arc<Self>, String> {
         if let Some(ref tok) = access_token
             && tok.is_empty()
@@ -89,9 +113,10 @@ impl ThurmAccessControl {
         Ok(Arc::new(Self {
             static_peers,
             restrict_peers,
+            allow_peers_file,
+            max_snapshot_age,
             state: Mutex::new(AccessState {
-                allow_peers_file,
-                last_checked: Instant::now(),
+                last_loaded: Instant::now(),
                 file_peers,
                 connected: HashMap::new(),
             }),
@@ -100,20 +125,23 @@ impl ThurmAccessControl {
     }
 
     pub fn has_allow_peers_file(&self) -> bool {
-        self.state.lock().allow_peers_file.is_some()
+        self.allow_peers_file.is_some()
     }
 
-    fn reload_file_locked(&self, state: &mut AccessState, force: bool) {
-        let Some(ref path) = state.allow_peers_file else {
+    /// Reads and parses `allow_peers_file` completely outside `self.state`, then publishes the
+    /// resulting snapshot in a short critical section. Safe to call from `spawn_blocking`.
+    pub fn reload_allowlist_blocking(&self) {
+        let Some(ref path) = self.allow_peers_file else {
             return;
         };
-        if !force && state.last_checked.elapsed() < RELOAD_INTERVAL {
-            return;
-        }
-        state.last_checked = Instant::now();
-        // Always open and read (with O_NOFOLLOW | O_NONBLOCK and size cap) rather than trusting a
-        // stat-only cache, so permission-only revocations (e.g. chmod 0000) fail closed promptly.
-        match read_allowlist_file(path) {
+        // Always open and read (with O_NOFOLLOW | O_NONBLOCK and size cap) outside the lock so
+        // stalled filesystems never block Tokio workers or static-peer handshakes, and
+        // permission-only revocations (e.g. chmod 0000) fail closed promptly.
+        let loaded = read_allowlist_file(path);
+        let now = Instant::now();
+        let mut state = self.state.lock();
+        state.last_loaded = now;
+        match loaded {
             Ok(peers) => {
                 if state.file_peers.as_ref() != Some(&peers) {
                     log::info!(
@@ -141,6 +169,9 @@ impl ThurmAccessControl {
         if self.static_peers.contains(endpoint_id) {
             return true;
         }
+        if self.allow_peers_file.is_some() && state.last_loaded.elapsed() > self.max_snapshot_age {
+            return false;
+        }
         state
             .file_peers
             .as_ref()
@@ -157,12 +188,13 @@ impl ThurmAccessControl {
         constant_time_eq(expected.as_bytes(), provided.as_bytes())
     }
 
-    /// Forces a reload of `allow_peers_file` (when configured) and disconnects every currently
-    /// connected peer that is no longer authorized under `static_peers ∪ file_peers`.
+    /// Reloads `allow_peers_file` outside the access-state lock and disconnects only the specific
+    /// `ConnectionId`s that were present under the revocation decision (so a peer restored and
+    /// re-admitted after this snapshot is never disconnected by a stale pass).
     pub fn reconcile_connected(&self, clients: &Clients) -> usize {
+        self.reload_allowlist_blocking();
         let to_disconnect: Vec<(EndpointId, Vec<ConnectionId>)> = {
-            let mut state = self.state.lock();
-            self.reload_file_locked(&mut state, true);
+            let state = self.state.lock();
             let mut revoked = Vec::new();
             for (&ep, conns) in &state.connected {
                 if !self.is_peer_allowed_locked(&state, &ep) {
@@ -171,28 +203,38 @@ impl ThurmAccessControl {
             }
             revoked
         };
-        let mut disconnected = 0usize;
+        let mut disconnected_endpoints = 0usize;
         for (ep, conns) in to_disconnect {
-            if clients.disconnect(ep, None) {
+            let mut matched = 0usize;
+            for conn_id in conns {
+                if clients.disconnect(ep, Some(conn_id)) {
+                    matched += 1;
+                }
+            }
+            if matched > 0 {
                 log::info!(
-                    "disconnected revoked relay endpoint {ep} ({} tracked connection(s))",
-                    conns.len()
+                    "disconnected revoked relay endpoint {ep} ({matched} connection(s))"
                 );
-                disconnected += 1;
+                disconnected_endpoints += 1;
             }
         }
-        disconnected
+        disconnected_endpoints
     }
 
-    /// Evaluates access synchronously for testing and reuse.
+    /// Evaluates access against the published snapshot (reloading first if `allow_peers_file` is
+    /// configured and at least `RELOAD_INTERVAL` has elapsed) for synchronous unit testing.
     pub fn evaluate(&self, endpoint_id: &EndpointId, token: Option<&str>) -> Access {
         if !self.is_token_valid(token) {
             return Access::Deny {
                 reason: Some("unauthorized".into()),
             };
         }
-        let mut state = self.state.lock();
-        self.reload_file_locked(&mut state, false);
+        if self.allow_peers_file.is_some()
+            && self.state.lock().last_loaded.elapsed() >= RELOAD_INTERVAL
+        {
+            self.reload_allowlist_blocking();
+        }
+        let state = self.state.lock();
         if !self.is_peer_allowed_locked(&state, endpoint_id) {
             return Access::Deny {
                 reason: Some("endpoint not allowlisted".into()),
@@ -214,7 +256,6 @@ impl AccessControl for ThurmAccessControl {
             }
         } else {
             let mut state = self.state.lock();
-            self.reload_file_locked(&mut state, false);
             if self.is_peer_allowed_locked(&state, &endpoint_id) {
                 state
                     .connected
@@ -410,7 +451,7 @@ mod tests {
         if unsafe { libc::geteuid() } != 0 {
             use std::os::unix::fs::PermissionsExt as _;
             std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o000)).unwrap();
-            ac.state.lock().last_checked =
+            ac.state.lock().last_loaded =
                 Instant::now() - RELOAD_INTERVAL - Duration::from_secs(1);
             assert!(
                 matches!(ac.evaluate(&p1, None), Access::Deny { .. }),
@@ -421,14 +462,36 @@ mod tests {
 
         // Corrupt the file and expire debounce: must fail closed!
         std::fs::write(&file_path, "not-a-valid-endpoint-id\n").unwrap();
-        ac.state.lock().last_checked = Instant::now() - RELOAD_INTERVAL - Duration::from_secs(1);
+        ac.state.lock().last_loaded = Instant::now() - RELOAD_INTERVAL - Duration::from_secs(1);
         assert!(matches!(ac.evaluate(&p1, None), Access::Deny { .. }));
 
         // Repair with p2 only: p1 revoked, p2 admitted.
         std::fs::write(&file_path, format!("{p2}\n")).unwrap();
-        ac.state.lock().last_checked = Instant::now() - RELOAD_INTERVAL - Duration::from_secs(1);
+        ac.state.lock().last_loaded = Instant::now() - RELOAD_INTERVAL - Duration::from_secs(1);
         assert!(matches!(ac.evaluate(&p1, None), Access::Deny { .. }));
         assert_eq!(ac.evaluate(&p2, None), Access::Allow);
+
+        // Stale snapshot fails closed for file-only peers without blocking on file I/O while
+        // static peers remain admitted.
+        let mut static_set = HashSet::new();
+        static_set.insert(p1);
+        let stale_ac = ThurmAccessControl::with_max_snapshot_age(
+            static_set,
+            Some(file_path.clone()),
+            None,
+            false,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        {
+            let mut st = stale_ac.state.lock();
+            st.last_loaded = Instant::now() - Duration::from_secs(10);
+            assert!(stale_ac.is_peer_allowed_locked(&st, &p1));
+            assert!(
+                !stale_ac.is_peer_allowed_locked(&st, &p2),
+                "file-only peer must fail closed when snapshot is stale"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

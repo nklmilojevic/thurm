@@ -277,8 +277,9 @@ async fn built_in_tls_listener_serves_https_ping_and_http_generate_204() {
     let https_base = format!("https://localhost:{}", https_addr.port());
     let cert_der = CertificateDer::from_pem_file(&cert_path).unwrap();
 
-    // Verify built-in HTTPS listener returns 404 for /generate_204 and 200 for /ping.
-    let (gen204_status, ping_status) = tokio::task::spawn_blocking(move || {
+    // Verify built-in HTTPS listener returns 404 for /generate_204, 200 for /ping, and 101 with
+    // a negotiated `iroh-relay-v*` WebSocket subprotocol on /relay.
+    let (gen204_status, ping_status, ws_status, ws_proto) = tokio::task::spawn_blocking(move || {
         let ureq_cert = ureq::tls::Certificate::from_der(cert_der.as_ref()).to_owned();
         let agent = ureq::Agent::config_builder()
             .proxy(None)
@@ -306,13 +307,37 @@ async fn built_in_tls_listener_serves_https_ping_and_http_generate_204() {
             .get(&format!("{https_base}/ping"))
             .call()
             .expect("GET /ping over HTTPS");
-        (r204.status().as_u16(), rping.status().as_u16())
+        let rws = agent
+            .get(&format!("{https_base}/relay"))
+            .header("Connection", "Upgrade")
+            .header("Upgrade", "websocket")
+            .header("Sec-WebSocket-Version", "13")
+            .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+            .header("Sec-WebSocket-Protocol", "iroh-relay-v3, iroh-relay-v2, iroh-relay-v1")
+            .call()
+            .expect("GET /relay WebSocket upgrade over HTTPS");
+        let proto = rws
+            .headers()
+            .get("sec-websocket-protocol")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        (
+            r204.status().as_u16(),
+            rping.status().as_u16(),
+            rws.status().as_u16(),
+            proto,
+        )
     })
     .await
     .unwrap();
 
     assert_eq!(gen204_status, 404);
     assert_eq!(ping_status, 200);
+    assert_eq!(ws_status, 101);
+    assert!(
+        matches!(ws_proto.as_deref(), Some("iroh-relay-v3" | "iroh-relay-v2" | "iroh-relay-v1")),
+        "expected negotiated iroh-relay-v* subprotocol, got {ws_proto:?}"
+    );
 
     relay.shutdown().await.expect("shutdown TLS relay");
     let _ = std::fs::remove_dir_all(&dir);
