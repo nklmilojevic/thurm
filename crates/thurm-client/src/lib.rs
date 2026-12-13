@@ -1319,16 +1319,18 @@ impl Client {
                     // A message of a newer daemon this client can't decode is skipped (the frames
                     // after it are intact); a response still ends its request, with an error.
                     let Ok(msg) = codec::decode_message(&frame) else {
-                        if let Some(id) = codec::response_id(&frame)
-                            && let Some(reply) = pending.lock().remove(&id)
-                        {
-                            reply.deliver(id, Err(UNREADABLE_ANSWER.into()));
+                        if let Some(id) = codec::response_id(&frame) {
+                            let reply = pending.lock().remove(&id);
+                            if let Some(reply) = reply {
+                                reply.deliver(id, Err(UNREADABLE_ANSWER.into()));
+                            }
                         }
                         continue;
                     };
                     match msg {
                         ServerMessage::Response { id, result } => {
-                            if let Some(reply) = pending.lock().remove(&id) {
+                            let reply = pending.lock().remove(&id);
+                            if let Some(reply) = reply {
                                 reply.deliver(id, result);
                             }
                         }
@@ -5572,6 +5574,101 @@ mod tests {
             })
             .unwrap();
         assert!(matches!(resp, Response::PaneCreated { pane: 77 }));
+        drop(client);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn send_with_reply_callback_does_not_hold_pending_lock_on_response_or_unreadable_frame() {
+        use std::io::Write;
+
+        let (client_stream, mut peer) = UnixStream::pair().unwrap();
+        let server = std::thread::spawn(move || {
+            let hello: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: hello.id,
+                    result: Ok(Response::Hello {
+                        version: PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .unwrap();
+
+            // 1. Normal Response whose callback re-enters `send_with_reply` (acquiring `pending`).
+            let req1: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: req1.id,
+                    result: Ok(Response::Ok),
+                },
+            )
+            .unwrap();
+
+            // 2. Follow-up request sent from inside req1's callback; reply with an unreadable
+            //    Response frame (valid envelope id, unknown variant) whose callback ALSO re-enters
+            //    `send_with_reply`.
+            let req2: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            let mut raw = codec::encode(&ServerMessage::Response {
+                id: req2.id,
+                result: Ok(Response::Ok),
+            })
+            .unwrap();
+            *raw.last_mut().unwrap() = 0xff;
+            assert!(codec::decode_message(&raw[4..]).is_err());
+            assert_eq!(codec::response_id(&raw[4..]), Some(req2.id));
+            peer.write_all(&raw).unwrap();
+            peer.flush().unwrap();
+
+            // 3. Final follow-up request sent from inside the unreadable-frame callback.
+            let req3: Envelope = codec::read_message(&mut peer).unwrap().unwrap();
+            codec::write_message(
+                &mut peer,
+                &ServerMessage::Response {
+                    id: req3.id,
+                    result: Ok(Response::Ok),
+                },
+            )
+            .unwrap();
+        });
+
+        let client = Client::from_stream(client_stream, "test", false, &[], |_| {}, || {}).unwrap();
+        let (done_tx, done_rx) = crossbeam_channel::bounded(1);
+
+        let c1 = client.clone();
+        client
+            .send_with_reply(Request::Ping, move |res1| {
+                assert!(matches!(res1, Ok(Response::Ok)), "{res1:?}");
+                let c2 = c1.clone();
+                c1.send_with_reply(Request::Ping, move |res2| {
+                    assert!(
+                        matches!(res2, Err(ref msg) if msg == UNREADABLE_ANSWER),
+                        "{res2:?}"
+                    );
+                    let done_tx_inner = done_tx.clone();
+                    c2.send_with_reply(Request::Ping, move |res3| {
+                        let _ = done_tx_inner.send(res3);
+                    })
+                    .unwrap();
+                })
+                .unwrap();
+            })
+            .unwrap();
+
+        let final_res = done_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("callbacks must not deadlock on pending.lock()");
+        assert!(matches!(final_res, Ok(Response::Ok)), "{final_res:?}");
+
         drop(client);
         server.join().unwrap();
     }
