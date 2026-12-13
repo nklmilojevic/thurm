@@ -3996,7 +3996,7 @@ final class TerminalRenderer: MacOSMainActor {
                             let underBlockCursor = blockCursor
                                 && r == cursorRow
                                 && (entry.col == cursorCol || (cursorWide && entry.col == cursorCol + 1))
-                            let ulRGB = underBlockCursor ? cursorTextRGB : info.foreground
+                            let ulRGB = underBlockCursor ? cursorTextRGB : foregroundColor(localCells[entry.col], info)
                             row.decorations.append(QuadInstance(
                                 rect: SIMD4<Float>(padX + Float(entry.col) * fcw, ulY, fcw, ulThickness),
                                 color: rgba(ulRGB, 0.42),

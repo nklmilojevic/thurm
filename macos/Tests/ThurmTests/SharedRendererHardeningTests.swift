@@ -1591,17 +1591,18 @@ final class SharedRendererHardeningTests: XCTestCase {
         info.cursor_shape = CursorShapeCode.block
         info.cursor_color = 0x00D040
         info.cursor_text_color = 0x101010
-        info.selection_bg = 0x2040D0
-        info.selection_fg = 0xFFE020
+        // Set selection_bg == foreground (as in gruvbox-dark) so a foreground-colored underline would vanish.
+        info.selection_bg = 0xEBDBB2
+        info.selection_fg = 0x202020
         info.modes = TermMode.showCursor
-        info.foreground = 0xFFFFFF
+        info.foreground = 0xEBDBB2
         info.background = 0x101010
         info.dirty_rows = UInt64.max
 
         var cells = (0..<cols).map { _ -> thurm_cell in
             var c = thurm_cell()
             c.ch = 0x20
-            c.fg = 0xFFFFFF
+            c.fg = 0xEBDBB2
             c.bg = 0x101010
             c.ul = kNoColor
             c.flags = CellFlag.defaultBackground
@@ -1632,12 +1633,22 @@ final class SharedRendererHardeningTests: XCTestCase {
         let selCell = cellPixels(pixels, texWidth: texW, col: 3, row: 0, cw: cw, ch: ch)
 
         XCTAssertTrue(
-            selCell.contains { $0.b > 170 && $0.r < 80 },
+            selCell.contains { $0.r > 210 && $0.g > 195 && $0.b > 155 },
             "selection background highlight must remain rendered when localEcho overwrites the only selected cell"
         )
         XCTAssertTrue(
-            selCell.contains { $0.r > 180 && $0.g > 150 && $0.b < 100 },
+            selCell.contains { $0.r < 70 && $0.g < 70 && $0.b < 70 },
             "predicted glyph over a selected cell must use selection_fg"
+        )
+        let ulThickness = max(1, shaper.lineThickness)
+        let ulY = min(shaper.baseline + shaper.underlineOffset, ch - ulThickness)
+        let ulPixels = cellPixels(
+            pixels, texWidth: texW, col: 3, row: 0, cw: cw, ch: ch, yRange: ulY..<(ulY + ulThickness)
+        )
+        // Blending dark selection_fg (0x20) at alpha 0.42 over 0xEBDBB2 visibly darkens the underline band (~150).
+        XCTAssertTrue(
+            ulPixels.allSatisfy { $0.r < 195 && $0.g < 185 && $0.b < 155 },
+            "prediction underline on a selected cell with selection_bg == foreground must use selection_fg so it stays visible"
         )
     }
 
