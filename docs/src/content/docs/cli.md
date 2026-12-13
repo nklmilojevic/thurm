@@ -107,11 +107,12 @@ Use `thurm COMMAND --help` for the full argument list.
 | `layout [export\|apply]` | Print layout JSON, export a tab template, or apply a template; see [Layouts and events](/workflows/) |
 | `daemon ACTION` | Control the daemon; see [Sessions](/sessions/) |
 | `socket-path` | Print the daemon socket path |
+| `iroh status\|id\|enable\|disable\|authorize\|revoke\|relay-check` | Manage the daemon's peer-to-peer Iroh QUIC listener and peers (`id --client`, `enable [--relay URL] [--discovery\|--no-discovery]`, `authorize NAME ENDPOINT_ID`, `revoke NAME`, `relay-check [URL] [--allow-insecure-http]`; `URL` can be omitted only when `iroh.listen.relay_url` is set); see [Iroh](/remote/#iroh) and [Self-Hosted Iroh Relay](/iroh-relay/) |
 | `tailscale status\|on\|off\|login\|logout\|rename` | Serve the daemon over Tailscale; see [Serve over Tailscale](/remote/#serve-over-tailscale) |
 | `tailscale peers\|nc HOST PORT` | List tailnet devices, or connect to one through Thurm's own device for use as an ssh `ProxyCommand`; see [Reach a host over Tailscale](/remote/#reach-a-host-over-tailscale) |
 | `pair [--name NAME] [--link]` | Show a QR code and link that pair the phone with this host directly over Tailscale, or over the plain addresses of a tailnet without HTTPS (see [Headscale](/remote/#headscale)); see [Serve over Tailscale](/remote/#serve-over-tailscale) |
 | `whoami` | Show who the daemon sees on this connection |
-| `remote add\|list\|remove\|edit\|status\|install` | Manage remote hosts (`--mode thurmd\|direct`, direct SSH/Mosh flags, `--wireguard`, `--icon`, `--probe` on `status`); see [Remote workspaces](/remote/) |
+| `remote add\|list\|remove\|edit\|status\|install` | Manage remote hosts (`--mode thurmd\|direct`, `--iroh ENDPOINT_ID [--iroh-relay URL]`, direct SSH/Mosh flags, `--wireguard`, `--icon`, `--probe` on `status`); see [Remote workspaces](/remote/) |
 | `remote discover` | Discover tailnet peers and probe their Thurm daemons; `--all`, `--include-plain`, `--timeout-ms MS`, `--add [HOST]`, `--yes\|--no` |
 | `remote doctor [NAME]` | Check what a host needs and offer fixes; `--fix`, `--yes` |
 | `remote ports NAME` | List the ports that programs in the host's panes listen on |

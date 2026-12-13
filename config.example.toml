@@ -499,9 +499,26 @@ web_iroh_connect_origins = []
 # preshared_key_file = "~/.config/thurm/wg-phone.psk"   # optional
 # allowed_ips = ["10.77.0.2/32"]
 
+# Peer-to-peer Iroh QUIC listener (`[iroh.listen]`): accept mutually authenticated Ed25519
+# peers with automatic NAT traversal and relay fallback.
+[iroh.listen]
+enabled = false
+# Publish and resolve peer addresses via public Pkarr/DNS discovery.
+discovery = true
+# Existing 0600 Ed25519 key file owned by the daemon user (optional; when unset,
+# the daemon creates ~/.config/thurm/iroh.key on first listener startup).
+# secret_key_file = "~/.config/thurm/iroh.key"
+# Optional custom https:// relay URL (omit to use default n0 relays).
+# relay_url = "https://relay.example.com"
+# Static allowlisted peers (paired phones and CLI-authorized peers live in iroh-peers.json).
+# [[iroh.listen.peers]]
+# name = "laptop"
+# endpoint_id = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+
 # Remote workspaces: thurmd on another machine, reached with the system ssh, over Tailscale
-# when `tailnet` is set (ssh still installs, checks and hands off), or directly over pure-Rust
-# SSH/Mosh when `mode = "direct"`. `thurm remote add devbox devbox` checks and writes an entry.
+# when `tailnet` is set, peer-to-peer over Iroh when `iroh` is set (ssh still installs, checks
+# and hands off), or directly over pure-Rust SSH/Mosh when `mode = "direct"`.
+# `thurm remote add devbox devbox` checks and writes an entry.
 # [[remote]]
 # name = "devbox"
 # host = "devbox"          # an ssh Host alias, user@host, or ssh://user@host:port
@@ -512,6 +529,7 @@ web_iroh_connect_origins = []
 # forward_links = true     # thurmd only: cmd-click on a localhost link forwards that port here
 # icon = "mac-studio"      # sidebar icon: mac-studio, mac-mini, macbook, imac, mac-pro, pc, server, cloud, cpu, drive, terminal, or an SF Symbol
 # tailnet = "wss://devbox.YOUR-TAILNET.ts.net/v1/connect"   # over Tailscale instead of ssh
+# iroh = { endpoint_id = "HOST_ENDPOINT_ID", relay_url = "https://relay.example.com" }   # thurmd only; omit relay_url for default relays; do not combine with tailnet or wireguard
 # wireguard = "home"       # optional [wireguard.<name>] tunnel profile
 # transport = "mosh"       # direct only: "mosh" (SSH fallback), "mosh_only", or "ssh"
 # user = "deploy"          # direct only: optional SSH username override

@@ -3,7 +3,7 @@ title: Self-Hosted Iroh Relay
 description: Run a private thurm-iroh-relay server with peer-ID allowlisting, TLS/ACME, NixOS, or Docker.
 ---
 
-By default, `[iroh.listen]` uses the public n0 relay fleet for NAT holepunching and fallback transport (all terminal traffic remains end-to-end encrypted with QUIC TLS 1.3 and mutually authenticated by Ed25519 `EndpointId`).
+By default, `[iroh.listen]` uses the public n0 relay fleet for NAT holepunching and fallback transport (all terminal traffic remains end-to-end encrypted with QUIC TLS 1.3 and mutually authenticated by Ed25519 `EndpointId`). For daemon, desktop, iOS, and browser setup, see [Iroh](/remote/#iroh) and [Connect over Iroh](/remote/#connect-over-iroh).
 
 If you want to route daemon relay traffic through your own infrastructure, you can self-host `thurm-iroh-relay` on any VPS with a public IP.
 

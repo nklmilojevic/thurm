@@ -75,7 +75,8 @@ turn notifications off.
 
 ## Pair the iPhone
 
-You can pair the phone in two ways, and it can use either or both.
+You can pair the phone over Tailscale, SSH, or Iroh, and it can use any
+combination of them.
 
 **Over Tailscale, from the host.** When the host is on your tailnet and serves
 over Tailscale (see [Remote](/remote/#serve-over-tailscale)), run:
@@ -95,6 +96,15 @@ key the phone shows to the host's `authorized_keys`. A key added this way carrie
 the `restrict` option, which blocks terminals. The phone can reach the host but
 cannot open a shell there. For a host the phone should open
 shells on, add the key yourself without `restrict`, or use the Tailscale route.
+
+**Over Iroh, through a Mac.** Enable the [Iroh listener](#iroh-listener) on the
+Linux host and connect your Mac to it before opening
+**Thurm › Remotes… › Pair iPhone…**. The Mac includes the host's Iroh
+`EndpointId` (and custom relay URL, if set) in the pairing code and authorizes
+the phone on remotes that have an SSH management target. For an Iroh-only remote
+without an SSH management target, run the `thurm iroh authorize` command shown
+by the pairing dialog on the Linux host. See
+[Authorize and revoke clients](/remote/#authorize-and-revoke-clients).
 
 ## WireGuard listener
 
@@ -120,6 +130,24 @@ The in-tunnel TCP listener admits only peers listed in
 `[[wireguard.listen.peers]]`, up to 64, whose Noise peer identity it has verified.
 It listens on `port`. Client profiles on macOS or iOS connect to it with
 [`[wireguard.<name>]`](/remote/#wireguard).
+
+## Iroh listener
+
+`thurmd` can accept peer-to-peer Iroh QUIC connections without Tailscale, port
+forwarding, or a public IP address. Enable it on the server, print the server's
+`EndpointId`, and authorize each desktop or mobile client:
+
+```sh
+thurm iroh enable
+thurm iroh id
+thurm iroh authorize laptop CLIENT_ENDPOINT_ID
+```
+
+The listener runs in an isolated helper process (`thurmd --iroh-helper`) and
+admits only authorized Ed25519 peers. To use a private relay instead of n0's
+public relay fleet, pass `--relay https://relay.example.com --no-discovery` to
+`thurm iroh enable` and see [Self-Hosted Iroh Relay](/iroh-relay/). For desktop,
+iOS, and browser `#iroh=` setup, see [Iroh](/remote/#iroh).
 
 ## Web Cockpit and share links
 
