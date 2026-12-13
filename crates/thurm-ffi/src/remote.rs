@@ -1089,6 +1089,13 @@ enum Call {
         #[serde(default)]
         expected_daemon_endpoint_id: Option<String>,
     },
+    /// Queries ONLY `Request::DaemonId` (and resolves the remote Unix socket) on remote `name`'s
+    /// already-running daemon over SSH without invoking `IrohStatus` or `start_daemon`, so older
+    /// daemons that support `DaemonId` + `RevokePhone` but not `IrohStatus` can supply a verified
+    /// revocation identity.
+    RemoteDaemonIdentity {
+        name: String,
+    },
     /// Revokes `device` (`Request::RevokePhone`) on remote `name`'s daemon over a verified
     /// local-peer SSH administrative tunnel (never through an Iroh or Tailnet tunnel).
     RevokeRemotePhone {
@@ -1100,6 +1107,8 @@ enum Call {
         expected_daemon_endpoint_id: Option<String>,
         #[serde(default)]
         expected_journal_host_key: Option<String>,
+        #[serde(default)]
+        expected_remote_socket: Option<String>,
     },
     RevokeDevice {
         name: String,
@@ -2180,7 +2189,41 @@ fn call(c: Call) -> Result<Value, String> {
             if let Some(did) = result.daemon_id {
                 out["daemon_id"] = json!(did);
             }
+            let resolved_socket = result.remote_socket.or_else(|| {
+                remote
+                    .socket
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+            if let Some(sock) = resolved_socket {
+                out["remote_socket"] = json!(sock);
+            }
             out
+        }
+        Call::RemoteDaemonIdentity { name } => {
+            let cfg = Config::load().map_err(|e| e.to_string())?;
+            let remote = cfg
+                .remote
+                .iter()
+                .find(|r| r.name == name)
+                .ok_or_else(|| format!("no remote named {name:?}"))?;
+            if remote.ssh_target().is_none() {
+                return Err(format!(
+                    "{name:?} has no SSH management route; add an optional SSH target"
+                ));
+            }
+            let ep = ssh_for(&name)?;
+            let id_res = pairing::daemon_identity_on_remote(
+                &ep.ssh,
+                &name,
+                ep.remote.socket.as_deref(),
+            )?;
+            json!({
+                "daemon_id": id_res.daemon_id,
+                "remote_socket": id_res.remote_socket,
+            })
         }
         Call::RevokeRemotePhone {
             name,
@@ -2188,6 +2231,7 @@ fn call(c: Call) -> Result<Value, String> {
             expected_daemon_id,
             expected_daemon_endpoint_id,
             expected_journal_host_key,
+            expected_remote_socket,
         } => {
             let trimmed_device = device.trim();
             pairing::validate_device_name(trimmed_device)?;
@@ -2198,6 +2242,16 @@ fn call(c: Call) -> Result<Value, String> {
                 .ok_or_else(|| {
                     format!(
                         "daemon identity mismatch: expected_daemon_id is required to revoke on \
+                         {name:?}"
+                    )
+                })?;
+            let expected_sock = expected_remote_socket
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    format!(
+                        "remote socket mismatch: expected_remote_socket is required to revoke on \
                          {name:?}"
                     )
                 })?;
@@ -2243,11 +2297,13 @@ fn call(c: Call) -> Result<Value, String> {
                 trimmed_device,
                 Some(&expected_did),
                 expected_ep.as_deref(),
+                Some(expected_sock),
             )?;
             json!({
                 "ok": true,
                 "daemon_id": expected_did,
                 "journal_host_key": journal_key,
+                "remote_socket": expected_sock,
             })
         }
         Call::RevokeDevice { name, device } => {
@@ -5500,13 +5556,15 @@ host = "me@lab.example"
         .unwrap_err();
         assert!(err.contains("no SSH management route"), "{err}");
 
-        // 11. RevokeRemotePhone fails closed when expected_daemon_id is missing/blank.
+        // 11. RevokeRemotePhone fails closed when expected_daemon_id or expected_remote_socket is
+        //     missing/blank.
         let err = call(Call::RevokeRemotePhone {
             name: "devbox".into(),
             device: "iPhone".into(),
             expected_daemon_id: None,
             expected_daemon_endpoint_id: Some(id_b.into()),
             expected_journal_host_key: None,
+            expected_remote_socket: Some("/run/user/1000/thurm.sock".into()),
         })
         .unwrap_err();
         assert!(err.contains("expected_daemon_id is required"), "{err}");
@@ -5517,9 +5575,39 @@ host = "me@lab.example"
             expected_daemon_id: Some("   ".into()),
             expected_daemon_endpoint_id: Some(id_b.into()),
             expected_journal_host_key: None,
+            expected_remote_socket: Some("/run/user/1000/thurm.sock".into()),
         })
         .unwrap_err();
         assert!(err.contains("expected_daemon_id is required"), "{err}");
+
+        let err = call(Call::RevokeRemotePhone {
+            name: "devbox".into(),
+            device: "iPhone".into(),
+            expected_daemon_id: Some("daemon-1".into()),
+            expected_daemon_endpoint_id: Some(id_b.into()),
+            expected_journal_host_key: None,
+            expected_remote_socket: None,
+        })
+        .unwrap_err();
+        assert!(err.contains("expected_remote_socket is required"), "{err}");
+
+        let err = call(Call::RevokeRemotePhone {
+            name: "devbox".into(),
+            device: "iPhone".into(),
+            expected_daemon_id: Some("daemon-1".into()),
+            expected_daemon_endpoint_id: Some(id_b.into()),
+            expected_journal_host_key: None,
+            expected_remote_socket: Some("   ".into()),
+        })
+        .unwrap_err();
+        assert!(err.contains("expected_remote_socket is required"), "{err}");
+
+        // 12. RemoteDaemonIdentity fails closed on Iroh-only remote without SSH management route.
+        let err = call(Call::RemoteDaemonIdentity {
+            name: "studio".into(),
+        })
+        .unwrap_err();
+        assert!(err.contains("no SSH management route"), "{err}");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

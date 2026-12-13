@@ -602,6 +602,7 @@ pub trait PushCleanupClient {
 pub struct RemoteDaemonSession {
     client: Arc<Client>,
     tunnel: Option<(Child, PathBuf)>,
+    remote_socket: Option<String>,
 }
 
 impl Drop for RemoteDaemonSession {
@@ -616,11 +617,22 @@ impl Drop for RemoteDaemonSession {
 }
 
 /// Result of querying a remote daemon's Iroh status over an administrative session, pairing
-/// `IrohStatus` with the daemon's listener-independent stable `DaemonId` from the same session.
+/// `IrohStatus` with the daemon's listener-independent stable `DaemonId` and resolved remote Unix
+/// socket from the same session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteIrohStatusResult {
     pub status: thurm_proto::IrohStatus,
     pub daemon_id: Option<String>,
+    pub remote_socket: Option<String>,
+}
+
+/// Result of querying a remote daemon's stable `DaemonId` over an administrative SSH session
+/// without calling `IrohStatus` (so older daemons that support `DaemonId` + `RevokePhone` but not
+/// `IrohStatus` can still supply a verified revocation pin).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteDaemonIdentityResult {
+    pub daemon_id: String,
+    pub remote_socket: String,
 }
 
 /// Whether [`connect_remote_daemon_with_mode`] starts a stopped remote daemon before tunneling.
@@ -640,7 +652,14 @@ impl RemoteDaemonSession {
         Self {
             client,
             tunnel: None,
+            remote_socket: None,
         }
+    }
+
+    /// Returns the resolved remote Unix socket path that this session's SSH tunnel connected to,
+    /// if the session was opened via [`connect_remote_daemon_with_mode`].
+    pub fn remote_socket(&self) -> Option<&str> {
+        self.remote_socket.as_deref()
     }
 
     /// Queries `Request::DaemonId` on this session, returning the non-empty trimmed daemon ID.
@@ -770,7 +789,11 @@ impl RemoteDaemonSession {
                 }
             }
         }
-        Ok(RemoteIrohStatusResult { status, daemon_id })
+        Ok(RemoteIrohStatusResult {
+            status,
+            daemon_id,
+            remote_socket: self.remote_socket.clone(),
+        })
     }
 
     /// Queries `Request::IrohStatus` on this session, tolerating older daemons that do not
@@ -1008,10 +1031,62 @@ pub fn authorize_iroh_peer_on_remote(
     session.authorize_iroh_peer(trimmed_name, &canonical_id, expected.as_deref())
 }
 
+/// Opens a short-lived SSH tunnel to an **already-running** remote daemon socket (via
+/// [`connect_remote_daemon_if_running`], never invoking [`crate::start_daemon`]) and queries
+/// ONLY `Request::DaemonId` (never `Request::IrohStatus`), returning the stable daemon identity
+/// and resolved remote Unix socket path.
+pub fn daemon_identity_on_remote(
+    ssh: &Ssh,
+    host_label: &str,
+    configured_socket: Option<&str>,
+) -> Result<RemoteDaemonIdentityResult, String> {
+    let session = connect_remote_daemon_if_running(ssh, host_label, configured_socket)?;
+    let daemon_id = session.daemon_id()?;
+    let remote_socket = session
+        .remote_socket()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| format!("could not determine remote daemon socket on {host_label}"))?;
+    Ok(RemoteDaemonIdentityResult {
+        daemon_id,
+        remote_socket,
+    })
+}
+
+/// Resolves the remote daemon Unix socket path from `configured_socket` or `thurm remote-info`
+/// over `ssh`.
+pub fn resolve_remote_socket(
+    ssh: &Ssh,
+    host_label: &str,
+    configured_socket: Option<&str>,
+) -> Result<String, String> {
+    match configured_socket {
+        Some(s) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Err(format!("configured remote socket for {host_label} is empty"))
+            } else {
+                Ok(trimmed.to_owned())
+            }
+        }
+        None => {
+            let host = crate::probe(ssh).map_err(|e| e.to_string())?;
+            if host.thurm.is_none() {
+                return Err(format!("Thurm is not installed on {host_label}"));
+            }
+            host.info
+                .map(|i| i.socket)
+                .ok_or_else(|| format!("Thurm on {host_label} is too old; upgrade it first"))
+        }
+    }
+}
+
 /// Opens a short-lived SSH tunnel to the remote host's daemon socket via [`connect_remote_daemon`]
 /// (starting the daemon on demand so saved registrations are loaded), verifies
-/// `expected_daemon_id` via `Request::DaemonId` (and `expected_daemon_endpoint_id` when the
-/// listener reports one), and sends `Request::RevokePhone { name: device }`.
+/// `expected_remote_socket` BEFORE starting or dialing the daemon, verifies `expected_daemon_id`
+/// via `Request::DaemonId` (and `expected_daemon_endpoint_id` when the listener reports one), and
+/// sends `Request::RevokePhone { name: device }`.
 pub fn revoke_phone_on_remote(
     ssh: &Ssh,
     host_label: &str,
@@ -1019,6 +1094,7 @@ pub fn revoke_phone_on_remote(
     device: &str,
     expected_daemon_id: Option<&str>,
     expected_daemon_endpoint_id: Option<&str>,
+    expected_remote_socket: Option<&str>,
 ) -> Result<(), String> {
     let trimmed_device = device.trim();
     validate_device_name(trimmed_device)?;
@@ -1029,10 +1105,29 @@ pub fn revoke_phone_on_remote(
             "daemon identity mismatch: expected daemon_id is required for remote revocation"
                 .to_owned()
         })?;
+    let expected_sock = expected_remote_socket
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            "remote socket mismatch: expected_remote_socket is required for remote revocation"
+                .to_owned()
+        })?;
     let expected_ep = expected_daemon_endpoint_id
         .map(thurm_config::validate_iroh_endpoint_id)
         .transpose()?;
-    let session = connect_remote_daemon(ssh, host_label, configured_socket)?;
+    let actual_sock = resolve_remote_socket(ssh, host_label, configured_socket)?;
+    if actual_sock != expected_sock {
+        return Err(format!(
+            "remote socket mismatch: {host_label} now points to socket {actual_sock:?}, \
+             expected {expected_sock:?}"
+        ));
+    }
+    let session = connect_remote_daemon_with_resolved_socket(
+        ssh,
+        host_label,
+        actual_sock,
+        RemoteDaemonStartMode::StartIfStopped,
+    )?;
     session.revoke_phone_checked(trimmed_device, Some(expected_did), expected_ep.as_deref())
 }
 
@@ -1075,21 +1170,19 @@ pub fn connect_remote_daemon_with_mode(
     configured_socket: Option<&str>,
     start_mode: RemoteDaemonStartMode,
 ) -> Result<RemoteDaemonSession, String> {
+    let remote_socket = resolve_remote_socket(ssh, host_label, configured_socket)?;
+    connect_remote_daemon_with_resolved_socket(ssh, host_label, remote_socket, start_mode)
+}
+
+fn connect_remote_daemon_with_resolved_socket(
+    ssh: &Ssh,
+    host_label: &str,
+    remote_socket: String,
+    start_mode: RemoteDaemonStartMode,
+) -> Result<RemoteDaemonSession, String> {
     crate::ssh::prepare_dir().map_err(|e| e.to_string())?;
     let effective = ssh.effective_config().map_err(|e| e.to_string())?;
     crate::ssh::check_forwards(&effective)?;
-    let remote_socket = match configured_socket {
-        Some(s) => s.to_owned(),
-        None => {
-            let host = crate::probe(ssh).map_err(|e| e.to_string())?;
-            if host.thurm.is_none() {
-                return Err(format!("Thurm is not installed on {host_label}"));
-            }
-            host.info
-                .map(|i| i.socket)
-                .ok_or_else(|| format!("Thurm on {host_label} is too old; upgrade it first"))?
-        }
-    };
     if start_mode == RemoteDaemonStartMode::StartIfStopped {
         crate::start_daemon(ssh, &remote_socket).map_err(|e| e.to_string())?;
     }
@@ -1152,6 +1245,7 @@ pub fn connect_remote_daemon_with_mode(
                     return Ok(RemoteDaemonSession {
                         client,
                         tunnel: Some((child, local_sock)),
+                        remote_socket: Some(remote_socket),
                     });
                 }
                 TunnelDialAttempt::SocketNotReady(e) => {
@@ -3049,22 +3143,25 @@ mod tests {
         };
 
         let revokes_a = Arc::new(AtomicUsize::new(0));
+        // Both daemons intentionally share the same DaemonId (e.g., shared THURM_STATE_DIR with
+        // distinct THURM_CONFIG_DIR) and sock_b has Iroh disabled, proving the verified remote
+        // socket pin catches socket repointing even when DaemonId matches.
         let t_a = spawn_daemon(
             sock_a.clone(),
-            "daemon-a",
+            "daemon-shared-state",
             Some(ep_a),
             Arc::clone(&revokes_a),
             Arc::clone(&stop),
         );
         let t_b = spawn_daemon(
             sock_b.clone(),
-            "daemon-b",
+            "daemon-shared-state",
             None,
             Arc::clone(&revokes_b),
             Arc::clone(&stop),
         );
 
-        // 1. Discover daemon_id on socket A.
+        // 1. Discover daemon_id + resolved remote_socket on socket A.
         let discovered = iroh_status_on_remote(
             &harness.ssh,
             "box",
@@ -3073,10 +3170,15 @@ mod tests {
             None,
         )
         .unwrap();
-        assert_eq!(discovered.daemon_id.as_deref(), Some("daemon-a"));
+        assert_eq!(discovered.daemon_id.as_deref(), Some("daemon-shared-state"));
+        assert_eq!(
+            discovered.remote_socket.as_deref(),
+            Some(sock_a.to_str().unwrap())
+        );
 
         // 2. Retrying queued revocation after changing ONLY `socket` to sock_b (same SSH
-        //    destination!) MUST fail closed on daemon_id mismatch and never send RevokePhone.
+        //    destination AND same DaemonId!) MUST fail closed on remote socket mismatch before
+        //    calling start_daemon or sending RevokePhone.
         let err = revoke_phone_on_remote(
             &harness.ssh,
             "box",
@@ -3084,10 +3186,30 @@ mod tests {
             "iPhone",
             discovered.daemon_id.as_deref(),
             Some(ep_a),
+            discovered.remote_socket.as_deref(),
         )
         .unwrap_err();
-        assert!(err.contains("mismatch"), "{err}");
+        assert!(err.contains("remote socket mismatch"), "{err}");
         assert_eq!(revokes_b.load(Ordering::SeqCst), 0);
+        assert!(
+            harness.exec_log_contents().is_empty(),
+            "mismatched socket must fail before start_daemon: {:?}",
+            harness.exec_log_contents()
+        );
+
+        // 3. Missing expected_remote_socket also fails closed.
+        let missing_err = revoke_phone_on_remote(
+            &harness.ssh,
+            "box",
+            Some(sock_a.to_str().unwrap()),
+            "iPhone",
+            discovered.daemon_id.as_deref(),
+            Some(ep_a),
+            None,
+        )
+        .unwrap_err();
+        assert!(missing_err.contains("expected_remote_socket"), "{missing_err}");
+        assert_eq!(revokes_a.load(Ordering::SeqCst), 0);
 
         stop.store(true, Ordering::Release);
         t_a.join().unwrap();
@@ -3209,7 +3331,9 @@ mod tests {
         assert_eq!(while_off.status.endpoint_id, None);
         assert_eq!(while_off.status.paired_peers.len(), 1);
 
-        // 4. Revoke through SSH while Iroh listener is disabled succeeds when daemon_id matches!
+        // 4. Revoke through SSH while Iroh listener is disabled succeeds when daemon_id and
+        //    remote_socket both match!
+        assert_eq!(before.remote_socket.as_deref(), Some(sock_str));
         revoke_phone_on_remote(
             &harness.ssh,
             "box",
@@ -3217,6 +3341,7 @@ mod tests {
             "iPhone",
             Some("daemon-stable-1"),
             Some(server_ep),
+            before.remote_socket.as_deref(),
         )
         .unwrap();
 
@@ -3236,6 +3361,99 @@ mod tests {
             after.status.paired_peers.is_empty(),
             "revoked peer must remain absent after re-enabling Iroh listener"
         );
+
+        stop.store(true, Ordering::Release);
+        daemon.join().unwrap();
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn daemon_identity_on_remote_succeeds_when_daemon_rejects_iroh_status() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use thurm_proto::{Envelope, PROTOCOL_VERSION, ServerMessage, codec};
+
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-pair-old-daemon-id-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let harness = FakeSshTunnelHarness::new(&dir);
+        let sock = dir.join("old-daemon.sock");
+        let stop = Arc::new(AtomicBool::new(false));
+        let revokes = Arc::new(AtomicUsize::new(0));
+
+        let ln = UnixListener::bind(&sock).unwrap();
+        ln.set_nonblocking(true).unwrap();
+        let stop_bg = Arc::clone(&stop);
+        let revokes_bg = Arc::clone(&revokes);
+        let daemon = std::thread::spawn(move || {
+            while !stop_bg.load(Ordering::Acquire) {
+                match ln.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut stream) {
+                            let result = match env.request {
+                                Request::Hello { .. } => Ok(Response::Hello {
+                                    version: PROTOCOL_VERSION,
+                                    daemon_pid: std::process::id(),
+                                    restored: false,
+                                    build: "0.39.0".into(),
+                                    capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()],
+                                }),
+                                Request::DaemonId => Ok(Response::Text("old-tailnet-daemon".into())),
+                                Request::IrohStatus => {
+                                    Err("daemon does not know the request".into())
+                                }
+                                Request::RevokePhone { .. } => {
+                                    revokes_bg.fetch_add(1, Ordering::SeqCst);
+                                    Ok(Response::Ok)
+                                }
+                                other => Err(format!("unexpected request: {other:?}")),
+                            };
+                            if codec::write_message(
+                                &mut stream,
+                                &ServerMessage::Response { id: env.id, result },
+                            )
+                            .is_err()
+                            {
+                                break;
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let sock_str = sock.to_str().unwrap();
+        // IrohStatus fails on this older daemon, but daemon_identity_on_remote succeeds without
+        // invoking start_daemon and provides both daemon_id and remote_socket for RevokePhone.
+        assert!(iroh_status_on_remote(&harness.ssh, "old", Some(sock_str), None, None).is_err());
+        let id_res = daemon_identity_on_remote(&harness.ssh, "old", Some(sock_str)).unwrap();
+        assert_eq!(id_res.daemon_id, "old-tailnet-daemon");
+        assert_eq!(id_res.remote_socket, sock_str);
+        assert!(harness.exec_log_contents().is_empty());
+
+        revoke_phone_on_remote(
+            &harness.ssh,
+            "old",
+            Some(sock_str),
+            "iPhone",
+            Some(&id_res.daemon_id),
+            None,
+            Some(&id_res.remote_socket),
+        )
+        .unwrap();
+        assert_eq!(revokes.load(Ordering::SeqCst), 1);
 
         stop.store(true, Ordering::Release);
         daemon.join().unwrap();

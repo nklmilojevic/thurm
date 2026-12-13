@@ -1055,11 +1055,15 @@ final class PairPhoneTests: XCTestCase {
         XCTAssertTrue(unmanageable.hasIroh)
         XCTAssertFalse(unmanageable.canManageIroh)
         XCTAssertFalse(unmanageable.canPairIroh)
-        XCTAssertFalse(unmanageable.usable)
-        XCTAssertFalse(unmanageable.included)
-        XCTAssertFalse(unmanageable.inCode)
+        // Manually authorized Iroh-only hosts CAN enter the QR pairing code, while staying out of
+        // automatic SSH-based irohHosts(...) and surfacing in manualIrohHosts(...).
+        XCTAssertTrue(unmanageable.usable)
+        XCTAssertTrue(unmanageable.included)
+        XCTAssertTrue(unmanageable.inCode)
         XCTAssertEqual(PhonePairing.irohHosts([unmanageable]), [])
-        XCTAssertNil(unmanageable.payload["iroh"])
+        XCTAssertEqual(PhonePairing.manualIrohHosts([unmanageable]), [unmanageable])
+        let manualIrohPayload = try XCTUnwrap(unmanageable.payload["iroh"] as? [String: Any])
+        XCTAssertEqual(manualIrohPayload["endpoint_id"] as? String, validIrohIdA)
 
         // 2. Manageable Iroh remote (SSH target configured for admin, even without phone SSH keys).
         let manageableJson: [String: Any] = [
@@ -1116,7 +1120,7 @@ final class PairPhoneTests: XCTestCase {
         XCTAssertEqual(topIroh["endpoint_id"] as? String, validIrohIdB)
         XCTAssertEqual(topIroh["relay_url"] as? String, "https://relay2.example.com")
         let decodedRemotes = try XCTUnwrap(decoded["remotes"] as? [[String: Any]])
-        XCTAssertEqual(decodedRemotes.map { $0["name"] as? String }, ["studio"])
+        XCTAssertEqual(decodedRemotes.map { $0["name"] as? String }, ["studio", "studio-iroh-only"])
 
         // RemoteHostEntry decodes Iroh target, RemoteStatus & TransportKind map "iroh".
         let entry = try XCTUnwrap(RemoteHostEntry(json: [
@@ -1516,7 +1520,8 @@ final class PairPhoneTests: XCTestCase {
             viaManagementRoute: true,
             expectedDaemonId: "daemon-studio-1",
             expectedDaemonEndpointId: validIrohIdA,
-            expectedJournalHostKey: "remote:studio\0me@studio:22\0"
+            expectedJournalHostKey: "remote:studio\0me@studio:22\0",
+            expectedRemoteSocket: "/run/user/1000/thurm.sock"
         )
         try store.insert(target)
         XCTAssertEqual(store.managementTarget(for: "iPhone", host: "studio"), target)
@@ -1559,7 +1564,8 @@ final class PairPhoneTests: XCTestCase {
             viaManagementRoute: true,
             expectedDaemonId: nil,
             expectedDaemonEndpointId: validIrohIdA,
-            expectedJournalHostKey: "remote:studio\0me@studio:22\0"
+            expectedJournalHostKey: "remote:studio\0me@studio:22\0",
+            expectedRemoteSocket: "/run/user/1000/thurm.sock"
         )
         PhonePairing.requestRevokeRemotePhoneViaManagement(
             target: missingTarget,
@@ -1576,8 +1582,33 @@ final class PairPhoneTests: XCTestCase {
             XCTFail("expected failure for missing expectedDaemonId, got \(String(describing: missingResult))")
         }
 
-        // 2. Present expectedDaemonId is sent over FFI alongside management pins (and succeeds
-        // even when expectedDaemonEndpointId is nil or listener is disabled).
+        // 1b. Missing expectedRemoteSocket also fails closed without invoking remoteCallRaw.
+        var missingSockResult: PhonePairing.CleanupResult?
+        let missingSockTarget = PhonePairing.PendingPushRevokesStore.PendingRevokeTarget(
+            host: "studio",
+            device: "iPhone",
+            viaManagementRoute: true,
+            expectedDaemonId: "daemon-studio-42",
+            expectedDaemonEndpointId: validIrohIdA,
+            expectedJournalHostKey: "remote:studio\0me@studio:22\0",
+            expectedRemoteSocket: nil
+        )
+        PhonePairing.requestRevokeRemotePhoneViaManagement(
+            target: missingSockTarget,
+            remoteCallRaw: { _ in
+                rawCalls += 1
+                return #"{"ok":true}"#
+            },
+            done: { missingSockResult = $0 }
+        )
+        XCTAssertEqual(rawCalls, 0, "must fail closed before calling remoteCallRaw when expectedRemoteSocket is missing")
+        if case .failure(let msg) = missingSockResult {
+            XCTAssertTrue(msg.contains("expected_remote_socket"), msg)
+        } else {
+            XCTFail("expected failure for missing expectedRemoteSocket, got \(String(describing: missingSockResult))")
+        }
+
+        // 2. Present expectedDaemonId + expectedRemoteSocket are sent over FFI alongside management pins.
         let exp = expectation(description: "management revoke rpc")
         var capturedReqJSON: String?
         var okResult: PhonePairing.CleanupResult?
@@ -1587,13 +1618,14 @@ final class PairPhoneTests: XCTestCase {
             viaManagementRoute: true,
             expectedDaemonId: "daemon-studio-42",
             expectedDaemonEndpointId: validIrohIdA,
-            expectedJournalHostKey: "remote:studio\0me@studio:22\0"
+            expectedJournalHostKey: "remote:studio\0me@studio:22\0",
+            expectedRemoteSocket: "/run/user/1000/thurm.sock"
         )
         PhonePairing.requestRevokeRemotePhoneViaManagement(
             target: validTarget,
             remoteCallRaw: { req in
                 capturedReqJSON = req
-                return #"{"ok":true,"daemon_id":"daemon-studio-42"}"#
+                return #"{"ok":true,"daemon_id":"daemon-studio-42","remote_socket":"/run/user/1000/thurm.sock"}"#
             },
             done: { res in
                 okResult = res
@@ -1609,6 +1641,7 @@ final class PairPhoneTests: XCTestCase {
         XCTAssertEqual(decoded?["expected_daemon_id"] as? String, "daemon-studio-42")
         XCTAssertEqual(decoded?["expected_daemon_endpoint_id"] as? String, validIrohIdA)
         XCTAssertEqual(decoded?["expected_journal_host_key"] as? String, "remote:studio\0me@studio:22\0")
+        XCTAssertEqual(decoded?["expected_remote_socket"] as? String, "/run/user/1000/thurm.sock")
     }
 
     func testIrohPeerDisplayGroupsUseByteExactKeysAndDaemonSpaceNormalization() {
@@ -1807,7 +1840,8 @@ final class PairPhoneTests: XCTestCase {
             viaManagementRoute: true,
             expectedDaemonId: "daemon-A",
             expectedDaemonEndpointId: validIrohIdA,
-            expectedJournalHostKey: "remote:studio\0me@host-a:22\0"
+            expectedJournalHostKey: "remote:studio\0me@host-a:22\0",
+            expectedRemoteSocket: "/run/user/1000/thurm-a.sock"
         )
         let targetB = PhonePairing.PendingPushRevokesStore.PendingRevokeTarget(
             host: "studio",
@@ -1815,7 +1849,8 @@ final class PairPhoneTests: XCTestCase {
             viaManagementRoute: true,
             expectedDaemonId: "daemon-B",
             expectedDaemonEndpointId: validIrohIdB,
-            expectedJournalHostKey: "remote:studio\0me@host-b:22\0"
+            expectedJournalHostKey: "remote:studio\0me@host-b:22\0",
+            expectedRemoteSocket: "/run/user/1000/thurm-b.sock"
         )
 
         // 1. Queue revoke for destination A (fails offline, stays persisted).
@@ -1966,5 +2001,148 @@ final class PairPhoneTests: XCTestCase {
         XCTAssertEqual(busyHistory, [true, false])
         XCTAssertTrue(message?.contains("Added iPhone on this Mac") == true, String(describing: message))
         XCTAssertEqual(PhonePairing.devices(in: authKeys).map(\.name), ["iPhone"])
+    }
+
+    @MainActor
+    func testDirectRevokeFailureDoesNotLeaveFlushableDirectEntryWhenPinnedTargetExists() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = PhonePairing.PendingPushRevokesStore(file: dir.appendingPathComponent("pending.json"))
+        let pinned = PhonePairing.PendingPushRevokesStore.PendingRevokeTarget(
+            host: "studio",
+            device: "iPhone",
+            viaManagementRoute: true,
+            expectedDaemonId: "daemon-old",
+            expectedDaemonEndpointId: validIrohIdA,
+            expectedJournalHostKey: "remote:studio\0me@old:22\0",
+            expectedRemoteSocket: "/run/user/1000/old.sock"
+        )
+        try store.insert(pinned)
+        XCTAssertTrue(try store.contains("iPhone", host: "studio"))
+        XCTAssertFalse(try store.containsDirect("iPhone", host: "studio"))
+
+        // Alias "studio" is now SSH-connected to a new daemon; direct revoke fails to remove key.
+        var revokeRes: PhonePairing.RevokeResult?
+        PhonePairing.revokeRemoteWithPushCleanup(
+            host: "studio",
+            device: "iPhone",
+            managementTarget: nil,
+            pendingStore: store,
+            revokeRemoteKey: { _, _, done in
+                done(.failure(NSError(domain: "Test", code: 1, userInfo: [NSLocalizedDescriptionKey: "ssh denied"])))
+            },
+            revokePhone: { _, _, _ in
+                XCTFail("revokePhone must not be called when revokeRemoteKey fails")
+            },
+            completion: { revokeRes = $0 }
+        )
+        if case .failed = revokeRes {} else {
+            XCTFail("expected .failed, got \(String(describing: revokeRes))")
+        }
+
+        // The old pinned target stays intact AND NO direct entry was left behind!
+        XCTAssertEqual(store.managementTargets(for: "studio"), [pinned])
+        XCTAssertEqual(store.directPending(for: "studio"), [])
+
+        // Flushing when connected must NOT invoke direct revokePhone for the new daemon.
+        var directCalls = 0
+        var managementCalls = 0
+        PhonePairing.flushPendingPushRevokes(
+            for: "studio",
+            pendingStore: store,
+            isConnected: { _ in true },
+            revokePhone: { _, _, done in
+                directCalls += 1
+                done(.success)
+            },
+            revokeViaManagement: { _, done in
+                managementCalls += 1
+                done(.failure("still pointed elsewhere"))
+            },
+            completion: {}
+        )
+        XCTAssertEqual(directCalls, 0, "failed direct key removal must never create a flushable direct entry")
+        XCTAssertEqual(managementCalls, 1)
+        XCTAssertEqual(store.managementTargets(for: "studio"), [pinned])
+    }
+
+    @MainActor
+    func testManualIrohOnlyRemoteEntersPairingCodeAndShowsManualAuthorizeCommand() {
+        let manualRemote = PhonePairing.RemoteHost(
+            name: "studio-manual",
+            address: "",
+            port: 22,
+            user: "",
+            hostKeys: [],
+            error: "studio-manual has no SSH management route",
+            irohEndpointId: validIrohIdA,
+            irohRelayUrl: "https://relay.example.com",
+            canManageIroh: false
+        )
+        XCTAssertTrue(manualRemote.usable)
+        XCTAssertTrue(manualRemote.inCode)
+        XCTAssertEqual(PhonePairing.irohHosts([manualRemote]), [])
+        XCTAssertEqual(PhonePairing.manualIrohHosts([manualRemote]), [manualRemote])
+
+        var remoteResults: [String: PhonePairing.RemoteAuthResult] = [:]
+        var autoIrohCalls = 0
+        PhonePairing.submitDeviceRegistration(
+            text: "thurm-iroh:\(validIrohIdB) iPhone",
+            localHasSSH: false,
+            localHasTailnet: false,
+            localHasIroh: true,
+            remotes: [manualRemote],
+            shouldTrustSync: false,
+            addLocalSSH: { _, _, _ in XCTFail("no local SSH") },
+            trustLocalSync: { _, _, _ in XCTFail("no sync") },
+            authorizeLocalIroh: { _, _, done in done(nil) },
+            authorizeRemoteSSH: { _, _, _ in XCTFail("no remote SSH") },
+            authorizeRemoteIroh: { _, _, _, done in
+                autoIrohCalls += 1
+                done("should not run")
+            },
+            onMessage: { _ in },
+            onClearInput: {},
+            onRemoteResult: { name, update in
+                var current = remoteResults[name] ?? PhonePairing.RemoteAuthResult()
+                update(&current)
+                remoteResults[name] = current
+            },
+            onBusyChanged: { _ in }
+        )
+        XCTAssertEqual(autoIrohCalls, 0)
+        if case .manual(_, let cmd) = remoteResults["studio-manual"]?.iroh {
+            XCTAssertEqual(cmd, "thurm iroh authorize iPhone \(validIrohIdB)")
+        } else {
+            XCTFail("expected .manual Iroh instructions, got \(String(describing: remoteResults["studio-manual"]?.iroh))")
+        }
+    }
+
+    @MainActor
+    func testRequestRemoteDaemonIdentityFetchesDaemonIdAndSocketForOlderTailnetDaemon() {
+        let exp = expectation(description: "remote daemon identity rpc")
+        var capturedReqJSON: String?
+        var capturedResult: PhonePairing.RemoteDaemonIdentityOutcome?
+        PhonePairing.requestRemoteDaemonIdentity(
+            host: "old-tailnet",
+            remoteCallRaw: { req in
+                capturedReqJSON = req
+                return #"{"daemon_id":"old-daemon-1","remote_socket":"/run/user/1000/thurm.sock"}"#
+            },
+            done: { res in
+                capturedResult = res
+                exp.fulfill()
+            }
+        )
+        wait(for: [exp], timeout: 2)
+        let decoded = capturedReqJSON.flatMap(JSON.decode) as? [String: Any]
+        XCTAssertEqual(decoded?["op"] as? String, "remote_daemon_identity")
+        XCTAssertEqual(decoded?["name"] as? String, "old-tailnet")
+        XCTAssertEqual(
+            capturedResult,
+            .verified(daemonId: "old-daemon-1", remoteSocket: "/run/user/1000/thurm.sock")
+        )
     }
 }

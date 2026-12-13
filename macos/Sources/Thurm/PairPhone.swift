@@ -61,8 +61,12 @@ enum PhonePairing {
         /// Canonical SSH destination identity (`journal_host_key`) used to pin queued remote
         /// revocations so retries never fire against a repointed alias.
         var managementKey: String? = nil
-        /// Daemon identity (`daemon_id`) from `pairing_hosts` when known.
+        /// Daemon identity (`daemon_id`) from `pairing_hosts` or administrative SSH query when known.
         var daemonId: String? = nil
+        /// Verified remote Unix socket path captured from administrative SSH status/identity lookup.
+        /// Never inferred blindly from current config so queued revocation retries fail closed when
+        /// the remote's `socket` changes.
+        var verifiedRemoteSocket: String? = nil
         /// Host-book P-256 signing public key (`sync_key`) from `pairing_hosts` when known.
         var syncKey: String? = nil
         /// Checked in the sheet.
@@ -73,7 +77,8 @@ enum PhonePairing {
              socket: String? = nil, proxy: String? = nil, error: String? = nil, tailnet: String? = nil,
              irohEndpointId: String? = nil, irohRelayUrl: String? = nil,
              canManageIroh: Bool? = nil, managementKey: String? = nil,
-             daemonId: String? = nil, syncKey: String? = nil) {
+             daemonId: String? = nil, verifiedRemoteSocket: String? = nil,
+             syncKey: String? = nil) {
             self.name = name
             self.address = address
             self.port = port
@@ -91,8 +96,9 @@ enum PhonePairing {
             self.canManageIroh = manageable
             self.managementKey = managementKey
             self.daemonId = daemonId
+            self.verifiedRemoteSocket = verifiedRemoteSocket
             self.syncKey = syncKey
-            included = sshKnown || !(tailnet ?? "").isEmpty || (validIroh != nil && manageable)
+            included = sshKnown || !(tailnet ?? "").isEmpty || validIroh != nil
         }
 
         /// The phone can trust it over ssh: the Mac knows its host keys.
@@ -105,8 +111,8 @@ enum PhonePairing {
         /// that remote daemon through an administrative SSH route.
         var canPairIroh: Bool { hasIroh && canManageIroh }
 
-        /// Over ssh, Tailscale, or manageable Iroh.
-        var usable: Bool { hasSSH || !(tailnet ?? "").isEmpty || !plain.isEmpty || canPairIroh }
+        /// Over ssh, Tailscale, or Iroh (including manually authorized Iroh-only hosts).
+        var usable: Bool { hasSSH || !(tailnet ?? "").isEmpty || !plain.isEmpty || hasIroh }
 
         /// Its daemon's Tailscale addresses arrived: a host the phone could not trust over ssh
         /// becomes one it can reach, so it goes in the code.
@@ -148,10 +154,10 @@ enum PhonePairing {
         /// The phone can use ssh to it: host keys, and an address to connect to.
         var phoneSSH: Bool { hasSSH && !address.trimmingCharacters(in: .whitespaces).isEmpty }
 
-        /// Checked, and something the phone can connect to and trust: over Tailscale or manageable
-        /// Iroh, the ssh address may be empty.
+        /// Checked, and something the phone can connect to and trust: over Tailscale or Iroh, the
+        /// ssh address may be empty.
         var inCode: Bool {
-            included && (phoneSSH || !(tailnet ?? "").isEmpty || !plain.isEmpty || canPairIroh)
+            included && (phoneSSH || !(tailnet ?? "").isEmpty || !plain.isEmpty || hasIroh)
         }
 
         /// Its entry in the code (`PairedHost` in the iOS app). An app that knows `tailnet` or
@@ -162,7 +168,7 @@ enum PhonePairing {
             if let socket { d["socket"] = socket }
             if let tailnet, !tailnet.isEmpty { d["tailnet"] = ["url": tailnet] }
             if !plain.isEmpty { d["tailnet_plain"] = plain }
-            if canPairIroh, let irohId = irohEndpointId.flatMap(PhonePairing.validIrohEndpointId) {
+            if hasIroh, let irohId = irohEndpointId.flatMap(PhonePairing.validIrohEndpointId) {
                 var irohObj: [String: Any] = ["endpoint_id": irohId]
                 if let relay = irohRelayUrl.flatMap(PhonePairing.validIrohRelayURL) {
                     irohObj["relay_url"] = relay
@@ -185,10 +191,16 @@ enum PhonePairing {
         inCode(remotes).filter(\.phoneSSH)
     }
 
-    /// The remote hosts in the code that advertise a manageable Iroh endpoint and need
-    /// `IrohAuthorizePeer`.
+    /// The remote hosts in the code that advertise a manageable Iroh endpoint and need automatic
+    /// `IrohAuthorizePeer` over an SSH administrative route.
     static func irohHosts(_ remotes: [RemoteHost]) -> [RemoteHost] {
         inCode(remotes).filter(\.canPairIroh)
+    }
+
+    /// The remote hosts in the code that advertise an Iroh endpoint without an SSH management
+    /// route and therefore require running `thurm iroh authorize` directly on that host.
+    static func manualIrohHosts(_ remotes: [RemoteHost]) -> [RemoteHost] {
+        inCode(remotes).filter { $0.hasIroh && !$0.canManageIroh }
     }
 
     /// The Tailscale addresses in a daemon's answer to `TailscaleStatus`: nil for an error (a
@@ -718,13 +730,14 @@ enum PhonePairing {
         /// retries go through the verified SSH administrative tunnel (never an Iroh/Tailnet tunnel)
         /// and fail closed if the remote alias or configured socket is later pointed at a different
         /// daemon.
-        struct PendingRevokeTarget: Codable, Equatable, Hashable, Sendable {
+        struct PendingRevokeTarget: Codable, Equatable, Hashable, Comparable, Sendable {
             var host: HostId
             var device: String
             var viaManagementRoute: Bool
             var expectedDaemonId: String?
             var expectedDaemonEndpointId: String?
             var expectedJournalHostKey: String?
+            var expectedRemoteSocket: String?
 
             init(
                 host: HostId,
@@ -732,7 +745,8 @@ enum PhonePairing {
                 viaManagementRoute: Bool,
                 expectedDaemonId: String? = nil,
                 expectedDaemonEndpointId: String? = nil,
-                expectedJournalHostKey: String? = nil
+                expectedJournalHostKey: String? = nil,
+                expectedRemoteSocket: String? = nil
             ) {
                 self.host = host
                 self.device = device
@@ -740,17 +754,16 @@ enum PhonePairing {
                 self.expectedDaemonId = expectedDaemonId
                 self.expectedDaemonEndpointId = expectedDaemonEndpointId
                 self.expectedJournalHostKey = expectedJournalHostKey
+                self.expectedRemoteSocket = expectedRemoteSocket
             }
 
-            fileprivate var sortKey: (String, String, String, String, String, Int) {
-                (
-                    host,
-                    device,
-                    expectedDaemonId ?? "",
-                    expectedDaemonEndpointId ?? "",
-                    expectedJournalHostKey ?? "",
-                    viaManagementRoute ? 1 : 0
-                )
+            static func < (lhs: PendingRevokeTarget, rhs: PendingRevokeTarget) -> Bool {
+                let leftHead = (lhs.host, lhs.device, lhs.expectedDaemonId ?? "", lhs.expectedDaemonEndpointId ?? "")
+                let rightHead = (rhs.host, rhs.device, rhs.expectedDaemonId ?? "", rhs.expectedDaemonEndpointId ?? "")
+                if leftHead != rightHead { return leftHead < rightHead }
+                let leftTail = (lhs.expectedJournalHostKey ?? "", lhs.expectedRemoteSocket ?? "", lhs.viaManagementRoute ? 1 : 0)
+                let rightTail = (rhs.expectedJournalHostKey ?? "", rhs.expectedRemoteSocket ?? "", rhs.viaManagementRoute ? 1 : 0)
+                return leftTail < rightTail
             }
         }
 
@@ -802,7 +815,7 @@ enum PhonePairing {
                             }
                         }
                     }
-                    self.managementTargets = migrated.sorted { $0.sortKey < $1.sortKey }
+                    self.managementTargets = migrated.sorted()
                     self.byHost = mapped
                 }
             }
@@ -813,7 +826,7 @@ enum PhonePairing {
                 let encodedHosts = byHost.filter { !$0.value.isEmpty }.mapValues { $0.sorted() }
                 try c.encode(encodedHosts, forKey: .byHost)
                 if !managementTargets.isEmpty {
-                    let sortedTargets = managementTargets.sorted { $0.sortKey < $1.sortKey }
+                    let sortedTargets = managementTargets.sorted()
                     try c.encode(sortedTargets, forKey: .managementTargets)
                 }
             }
@@ -868,6 +881,12 @@ enum PhonePairing {
             updateCachedCount(state)
         }
 
+        func containsDirect(_ device: String, host: HostId = localHost) throws -> Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return try loadState().byHost[host]?.contains(device) == true
+        }
+
         func contains(_ device: String, host: HostId = localHost) throws -> Bool {
             lock.lock()
             defer { lock.unlock() }
@@ -914,7 +933,7 @@ enum PhonePairing {
             guard let state = try? loadState() else { return [] }
             return state.managementTargets
                 .filter { $0.host == host }
-                .sorted { $0.sortKey < $1.sortKey }
+                .sorted()
         }
 
         func managementTarget(for device: String, host: HostId) -> PendingRevokeTarget? {
@@ -1227,7 +1246,7 @@ enum PhonePairing {
                 wasPending = try pendingStore.contains(managementTarget)
                 try pendingStore.insert(managementTarget)
             } else {
-                wasPending = try pendingStore.contains(device, host: host)
+                wasPending = try pendingStore.containsDirect(device, host: host)
                 try pendingStore.insert(device, host: host)
             }
         } catch {
@@ -1265,7 +1284,7 @@ enum PhonePairing {
 
     /// Sends `RevokePhone` to a remote daemon over its verified local-peer SSH management tunnel
     /// (`op: "revoke_remote_phone"`), never over an Iroh or Tailnet tunnel. Fails closed if
-    /// `expectedDaemonId` is missing or empty.
+    /// `expectedDaemonId` or `expectedRemoteSocket` is missing or empty.
     @MainActor
     static func requestRevokeRemotePhoneViaManagement(
         target: PendingPushRevokesStore.PendingRevokeTarget,
@@ -1279,11 +1298,19 @@ enum PhonePairing {
             done(.failure("daemon identity mismatch: expected_daemon_id is required to revoke on \(target.host)"))
             return
         }
+        guard let expectedRemoteSocket = target.expectedRemoteSocket?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+              !expectedRemoteSocket.isEmpty
+        else {
+            done(.failure("remote socket mismatch: expected_remote_socket is required to revoke on \(target.host)"))
+            return
+        }
         var req: [String: Any] = [
             "op": "revoke_remote_phone",
             "name": target.host,
             "device": target.device,
             "expected_daemon_id": expectedDaemonId,
+            "expected_remote_socket": expectedRemoteSocket,
         ]
         if let expectedId = target.expectedDaemonEndpointId, !expectedId.isEmpty {
             req["expected_daemon_endpoint_id"] = expectedId
@@ -1303,6 +1330,45 @@ enum PhonePairing {
                         let why = jsonString(r?["error"]) ?? "could not revoke on \(target.host)"
                         done(.failure(why))
                     }
+                }
+            }
+        }
+    }
+
+    /// Result of `op: "remote_daemon_identity"` over an administrative SSH tunnel.
+    enum RemoteDaemonIdentityOutcome: Equatable, Sendable {
+        case verified(daemonId: String, remoteSocket: String)
+        case failed(String)
+    }
+
+    /// Queries ONLY `Request::DaemonId` + resolved remote Unix socket over the SSH management
+    /// route (`op: "remote_daemon_identity"`), without calling `IrohStatus` or starting a stopped
+    /// daemon, so older Tailnet daemons without `IrohStatus` can supply a verified revocation pin.
+    @MainActor
+    static func requestRemoteDaemonIdentity(
+        host: HostId,
+        remoteCallRaw: @escaping @Sendable (String) -> String? = { Core.shared.remoteCallRaw($0) },
+        done: @escaping @MainActor @Sendable (RemoteDaemonIdentityOutcome) -> Void
+    ) {
+        let requestJSON = JSON.encode(["op": "remote_daemon_identity", "name": host])
+        DispatchQueue.global(qos: .userInitiated).async {
+            let responseJSON = remoteCallRaw(requestJSON)
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    let r = responseJSON.flatMap(JSON.decode) as? [String: Any]
+                    if let err = jsonString(r?["error"]) {
+                        done(.failed(err))
+                        return
+                    }
+                    guard let did = jsonString(r?["daemon_id"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !did.isEmpty,
+                          let sock = jsonString(r?["remote_socket"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !sock.isEmpty
+                    else {
+                        done(.failed("could not verify daemon identity on \(host)"))
+                        return
+                    }
+                    done(.verified(daemonId: did, remoteSocket: sock))
                 }
             }
         }
@@ -2059,19 +2125,22 @@ enum PhonePairing {
         let sshLine = sshKey.map { "\($0) \(commentPrefix)\(device)" }
         let sshRemotes = sshLine != nil ? keyHosts(remotes) : []
         let irohRemotes = irohEndpointId != nil ? irohHosts(remotes) : []
+        let manualIrohRemotes = irohEndpointId != nil ? manualIrohHosts(remotes) : []
 
         let dispatchRemotes: @MainActor () -> Void = {
             var orderedRemotes: [RemoteHost] = []
             var seenNames = Set<String>()
-            for h in sshRemotes + irohRemotes where seenNames.insert(h.name).inserted {
+            for h in sshRemotes + irohRemotes + manualIrohRemotes where seenNames.insert(h.name).inserted {
                 orderedRemotes.append(h)
             }
             let sshNames = Set(sshRemotes.map(\.name))
             let irohNames = Set(irohRemotes.map(\.name))
+            let manualIrohNames = Set(manualIrohRemotes.map(\.name))
 
             for h in orderedRemotes {
                 let runSSH = sshNames.contains(h.name) && sshLine != nil
                 let runIroh = irohNames.contains(h.name) && irohEndpointId != nil
+                let showManualIroh = manualIrohNames.contains(h.name) && irohEndpointId != nil
                 if runSSH && runIroh, let line = sshLine, let endpointId = irohEndpointId {
                     // Sequence per host: wait for SSH key edit & confirmed RevokePhone cleanup
                     // before authorizing Iroh so RevokePhone cannot wipe the new Iroh entry.
@@ -2145,6 +2214,15 @@ enum PhonePairing {
                         onRemoteResult(h.name) { res in
                             res.iroh = err.map { .failed($0) } ?? .added
                         }
+                    }
+                } else if showManualIroh, let endpointId = irohEndpointId {
+                    let cmd = "thurm iroh authorize \(device) \(endpointId)"
+                    onRemoteResult(h.name) { res in
+                        res.ssh = nil
+                        res.iroh = .manual(
+                            "\(h.name) has no SSH management route; run on \(h.name):",
+                            text: cmd
+                        )
                     }
                 }
             }
@@ -2797,11 +2875,17 @@ struct PairPhoneSheet: View {
             if h.canPairIroh {
                 return h.phoneSSH ? "Over Tailscale, Iroh, or ssh" : "Over Tailscale or Iroh"
             }
+            if h.hasIroh {
+                return h.phoneSSH ? "Over Tailscale, Iroh (manual auth), or ssh" : "Over Tailscale or Iroh (manual auth)"
+            }
             return h.phoneSSH ? "Over Tailscale, ssh as the fallback" : "Over Tailscale"
         }
         if !h.plain.isEmpty {
             if h.canPairIroh {
                 return h.phoneSSH ? "Over tailnet, Iroh, or ssh" : "Over tailnet or Iroh"
+            }
+            if h.hasIroh {
+                return h.phoneSSH ? "Over tailnet, Iroh (manual auth), or ssh" : "Over tailnet or Iroh (manual auth)"
             }
             return h.phoneSSH ? "Over tailnet, ssh as the fallback" : "Over tailnet"
         }
@@ -2809,7 +2893,7 @@ struct PairPhoneSheet: View {
             return h.phoneSSH ? "Over Iroh, ssh as the fallback" : "Over Iroh"
         }
         if h.hasIroh && !h.canManageIroh {
-            return "Add an SSH target in Settings › Remotes, or run `thurm iroh authorize` on \(h.name)"
+            return "Over Iroh (authorize on \(h.name) with `thurm iroh authorize`)"
         }
         if let error = h.error {
             return error.hasPrefix("no known host key") ? "Connect to it from this Mac once" : error
@@ -2920,15 +3004,24 @@ struct PairPhoneSheet: View {
                 MainActor.assumeIsolated {
                     let r = responseJSON.flatMap(JSON.decode) as? [String: Any]
                     if let err = jsonString(r?["error"]) {
-                        if !err.contains("does not know the request") {
+                        if err.contains("does not know the request") {
+                            // Older daemon without IrohStatus: still fetch stable DaemonId +
+                            // verified remote socket so phone revocation over SSH works.
+                            loadRemoteDaemonIdentity(on: host)
+                        } else {
                             remoteIrohUnavailable[name] = "Could not load Iroh peers on \(name): \(err)"
                         }
                         return
                     }
-                    if let did = jsonString(r?["daemon_id"])?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       !did.isEmpty,
-                       let i = remoteHosts.firstIndex(where: { $0.name == name }) {
-                        remoteHosts[i].daemonId = did
+                    if let i = remoteHosts.firstIndex(where: { $0.name == name }) {
+                        if let did = jsonString(r?["daemon_id"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !did.isEmpty {
+                            remoteHosts[i].daemonId = did
+                        }
+                        if let sock = jsonString(r?["remote_socket"])?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !sock.isEmpty {
+                            remoteHosts[i].verifiedRemoteSocket = sock
+                        }
                     }
                     guard let statusPayload = r?["status"],
                           let status = IrohStatusModel(json: statusPayload)
@@ -2946,6 +3039,31 @@ struct PairPhoneSheet: View {
                     let paired = status.pairedPeers.compactMap { $0.isPaired ? $0.name : nil }
                     remoteIrohDevices[name] = paired
                 }
+            }
+        }
+    }
+
+    /// Queries ONLY `DaemonId` + resolved remote Unix socket over the SSH management route,
+    /// supporting older Tailnet daemons that do not implement `IrohStatus`.
+    private func loadRemoteDaemonIdentity(
+        on host: PhonePairing.RemoteHost,
+        completion: (@MainActor @Sendable (Bool) -> Void)? = nil
+    ) {
+        let name = host.name
+        guard host.canManageIroh else {
+            completion?(false)
+            return
+        }
+        PhonePairing.requestRemoteDaemonIdentity(host: name) { result in
+            switch result {
+            case .verified(let daemonId, let remoteSocket):
+                if let i = remoteHosts.firstIndex(where: { $0.name == name }) {
+                    remoteHosts[i].daemonId = daemonId
+                    remoteHosts[i].verifiedRemoteSocket = remoteSocket
+                }
+                completion?(true)
+            case .failed:
+                completion?(false)
             }
         }
     }
@@ -3343,12 +3461,15 @@ struct PairPhoneSheet: View {
 
         if device.irohOnly {
             guard let remoteHost, remoteHost.canManageIroh else {
-                message = "Cannot revoke \(device.name) on \(device.host) without an SSH management route; run `thurm iroh revoke --name \(device.name)` on \(device.host)."
+                message = "Cannot revoke \(device.name) on \(device.host) without an SSH management route; run `thurm iroh revoke \(device.name)` on \(device.host)."
                 return
             }
             guard let expectedDaemonId = remoteHost.daemonId?
                 .trimmingCharacters(in: .whitespacesAndNewlines),
-                  !expectedDaemonId.isEmpty
+                  !expectedDaemonId.isEmpty,
+                  let expectedRemoteSocket = remoteHost.verifiedRemoteSocket?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                  !expectedRemoteSocket.isEmpty
             else {
                 message = "Cannot revoke \(device.name) on \(device.host): remote daemon identity has not been verified yet."
                 loadIroh(on: remoteHost)
@@ -3360,7 +3481,8 @@ struct PairPhoneSheet: View {
                 viaManagementRoute: true,
                 expectedDaemonId: expectedDaemonId,
                 expectedDaemonEndpointId: remoteHost.irohEndpointId,
-                expectedJournalHostKey: remoteHost.managementKey
+                expectedJournalHostKey: remoteHost.managementKey,
+                expectedRemoteSocket: expectedRemoteSocket
             )
             PhonePairing.revokeIrohOnlyWithPushCleanup(
                 name: device.name,
@@ -3384,9 +3506,18 @@ struct PairPhoneSheet: View {
 
         if needsManagementRoute, let remoteHost, remoteHost.canManageIroh {
             let trimmedDid = remoteHost.daemonId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if trimmedDid.isEmpty {
-                message = "Cannot revoke \(device.name) on \(device.host): remote daemon identity has not been verified yet."
-                loadIroh(on: remoteHost)
+            let trimmedSock = remoteHost.verifiedRemoteSocket?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if trimmedDid.isEmpty || trimmedSock.isEmpty {
+                message = "Verifying \(device.host) daemon identity…"
+                // Use identity-only SSH query so older Tailnet daemons without IrohStatus still
+                // supply a verified DaemonId + remote socket for phone revocation.
+                loadRemoteDaemonIdentity(on: remoteHost) { ok in
+                    if ok {
+                        message = "Verified \(device.host) daemon identity; click Revoke again to finish removing \(device.name)."
+                    } else {
+                        message = "Cannot revoke \(device.name) on \(device.host): could not verify remote daemon identity over SSH."
+                    }
+                }
                 return
             }
         }
@@ -3399,7 +3530,8 @@ struct PairPhoneSheet: View {
                 viaManagementRoute: true,
                 expectedDaemonId: remoteHost?.daemonId?.trimmingCharacters(in: .whitespacesAndNewlines),
                 expectedDaemonEndpointId: remoteHost?.irohEndpointId,
-                expectedJournalHostKey: remoteHost?.managementKey
+                expectedJournalHostKey: remoteHost?.managementKey,
+                expectedRemoteSocket: remoteHost?.verifiedRemoteSocket?.trimmingCharacters(in: .whitespacesAndNewlines)
             )
             : nil
 
