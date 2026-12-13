@@ -1,14 +1,18 @@
 use std::collections::HashSet;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use iroh_base::{EndpointId, RelayUrl, SecretKey};
 use iroh_dns::dns::DnsResolver;
-use iroh_relay::client::ClientBuilder;
+use iroh_relay::client::{ClientBuilder, ConnectError};
+use iroh_relay::protos::handshake;
 use iroh_relay::protos::relay::{ClientToRelayMsg, Datagrams, RelayToClientMsg};
 use iroh_relay::tls::{CaTlsConfig, default_provider};
 use n0_future::{SinkExt as _, StreamExt as _};
-use thurm_iroh_relay::{ResolvedConfig, TlsMode, spawn_server};
+use rustls::pki_types::CertificateDer;
+use rustls::pki_types::pem::PemObject as _;
+use thurm_iroh_relay::{ResolvedConfig, TlsMode, spawn_server, spawn_server_with_reconcile_interval};
 
 #[tokio::test]
 async fn self_hosted_relay_probe_allowlist_and_packet_forwarding() {
@@ -47,11 +51,12 @@ async fn self_hosted_relay_probe_allowlist_and_packet_forwarding() {
     let relay_url_str = format!("http://{http_addr}");
     let relay_url: RelayUrl = relay_url_str.parse().unwrap();
 
-    // 1. Verify /generate_204 echoes X-Iroh-Challenge in X-Iroh-Response.
+    // 1. Verify /generate_204 echoes X-Iroh-Challenge in X-Iroh-Response (bypass env proxies).
     let probe_url = format!("{relay_url_str}/generate_204");
     let challenge = "thurm_probe_1234";
     let (status, response_hdr) = tokio::task::spawn_blocking(move || {
         let agent = ureq::Agent::config_builder()
+            .proxy(None)
             .max_redirects(0)
             .timeout_global(Some(Duration::from_secs(5)))
             .build()
@@ -120,17 +125,195 @@ async fn self_hosted_relay_probe_allowlist_and_packet_forwarding() {
     assert_eq!(received.0, peer_a);
     assert_eq!(received.1.contents.as_ref(), b"hello-private-relay");
 
-    // 3. An unallowlisted peer must be denied by ThurmAccessControl during relay handshake.
+    // 3. An unallowlisted peer must be explicitly denied by ThurmAccessControl.
     let denied_res = ClientBuilder::new(relay_url, denied_sk, dns)
         .tls_client_config(tls_client)
         .connect()
         .await;
     assert!(
-        denied_res.is_err(),
-        "unallowlisted peer must be rejected by self-hosted relay"
+        matches!(
+            denied_res,
+            Err(ConnectError::Handshake {
+                source: handshake::Error::ServerDeniedAuth { ref reason, .. },
+                ..
+            }) if reason == "endpoint not allowlisted"
+        ),
+        "expected ServerDeniedAuth('endpoint not allowlisted'), got {denied_res:?}"
     );
 
     client_a.close().await.ok();
     client_b.close().await.ok();
     relay.shutdown().await.expect("shutdown relay");
+}
+
+#[tokio::test]
+async fn allowlist_file_revocation_disconnects_active_peer_without_new_handshake() {
+    let dir = std::env::temp_dir().join(format!(
+        "thurm-relay-live-revoke-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let static_sk = SecretKey::from_bytes(&[0x41; 32]);
+    let file_only_sk = SecretKey::from_bytes(&[0x42; 32]);
+    let static_ep = static_sk.public();
+    let file_only_ep = file_only_sk.public();
+
+    let peers_path = dir.join("peers.txt");
+    let peers_tmp = dir.join("peers.tmp");
+    std::fs::write(&peers_path, format!("{file_only_ep}\n")).unwrap();
+
+    let cfg = ResolvedConfig {
+        dev: true,
+        behind_tls_proxy: false,
+        http_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        https_bind: None,
+        quic_bind: None,
+        quic_addr_discovery: false,
+        tls_mode: TlsMode::None,
+        cert: None,
+        key: None,
+        hostnames: Vec::new(),
+        acme_contact: None,
+        acme_cache_dir: None,
+        acme_staging: false,
+        allow_peers: HashSet::from([static_ep]),
+        allow_peers_file: Some(peers_path.clone()),
+        access_token_env: None,
+        allow_all: false,
+        client_rx_bytes_per_sec: None,
+        client_rx_burst_bytes: None,
+        relay_urls: Vec::new(),
+    };
+
+    let relay = spawn_server_with_reconcile_interval(&cfg, Duration::from_millis(100))
+        .await
+        .expect("spawn relay");
+    let relay_url: RelayUrl = format!("http://{}", relay.http_addr().unwrap())
+        .parse()
+        .unwrap();
+    let dns = DnsResolver::new();
+    let tls_client = CaTlsConfig::default()
+        .client_config(default_provider())
+        .unwrap();
+
+    let mut static_client = ClientBuilder::new(relay_url.clone(), static_sk, dns.clone())
+        .tls_client_config(tls_client.clone())
+        .connect()
+        .await
+        .expect("static peer connects");
+    let mut file_client = ClientBuilder::new(relay_url, file_only_sk, dns)
+        .tls_client_config(tls_client)
+        .connect()
+        .await
+        .expect("file-only peer connects");
+
+    // Atomically replace allow_peers_file removing file_only_ep (no new handshake issued!).
+    std::fs::write(&peers_tmp, "# empty\n").unwrap();
+    std::fs::rename(&peers_tmp, &peers_path).unwrap();
+
+    // Background reconciler must actively close file_client's live relay connection.
+    let closed = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match file_client.next().await {
+                None | Some(Err(_)) => return true,
+                Some(Ok(_)) => continue,
+            }
+        }
+    })
+    .await
+    .expect("file-only peer was not disconnected after allow_peers_file revocation");
+    assert!(closed);
+
+    // Static peer remains connected and unaffected.
+    static_client
+        .send(ClientToRelayMsg::Ping([1u8; 8]))
+        .await
+        .expect("static peer must remain connected");
+
+    static_client.close().await.ok();
+    relay.shutdown().await.expect("shutdown relay");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn built_in_tls_listener_serves_https_ping_and_http_generate_204() {
+    let dir = std::env::temp_dir().join(format!("thurm-relay-tls-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
+    let cert_path = dir.join("cert.pem");
+    let key_path = dir.join("key.pem");
+    std::fs::write(&cert_path, certified.cert.pem()).unwrap();
+    std::fs::write(&key_path, certified.signing_key.serialize_pem()).unwrap();
+
+    let cfg = ResolvedConfig {
+        dev: false,
+        behind_tls_proxy: false,
+        http_bind: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+        https_bind: Some(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)),
+        quic_bind: None,
+        quic_addr_discovery: false,
+        tls_mode: TlsMode::Manual,
+        cert: Some(cert_path.clone()),
+        key: Some(key_path),
+        hostnames: vec!["localhost".to_owned()],
+        acme_contact: None,
+        acme_cache_dir: None,
+        acme_staging: false,
+        allow_peers: HashSet::new(),
+        allow_peers_file: None,
+        access_token_env: None,
+        allow_all: true,
+        client_rx_bytes_per_sec: None,
+        client_rx_burst_bytes: None,
+        relay_urls: Vec::new(),
+    };
+
+    let relay = spawn_server(&cfg).await.expect("spawn TLS relay");
+    let https_addr = relay.https_addr().expect("https_addr");
+    let https_base = format!("https://localhost:{}", https_addr.port());
+    let cert_der = CertificateDer::from_pem_file(&cert_path).unwrap();
+
+    // Verify built-in HTTPS listener returns 404 for /generate_204 and 200 for /ping.
+    let (gen204_status, ping_status) = tokio::task::spawn_blocking(move || {
+        let ureq_cert = ureq::tls::Certificate::from_der(cert_der.as_ref()).to_owned();
+        let agent = ureq::Agent::config_builder()
+            .proxy(None)
+            .max_redirects(0)
+            .http_status_as_error(false)
+            .timeout_global(Some(Duration::from_secs(5)))
+            .tls_config(
+                ureq::tls::TlsConfig::builder()
+                    .provider(ureq::tls::TlsProvider::Rustls)
+                    .unversioned_rustls_crypto_provider(Arc::new(
+                        rustls::crypto::aws_lc_rs::default_provider(),
+                    ))
+                    .root_certs(ureq::tls::RootCerts::new_with_certs(&[ureq_cert]))
+                    .build(),
+            )
+            .build()
+            .new_agent();
+
+        let r204 = agent
+            .get(&format!("{https_base}/generate_204"))
+            .header("X-Iroh-Challenge", "tls_probe")
+            .call()
+            .expect("GET /generate_204 over HTTPS");
+        let rping = agent
+            .get(&format!("{https_base}/ping"))
+            .call()
+            .expect("GET /ping over HTTPS");
+        (r204.status().as_u16(), rping.status().as_u16())
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(gen204_status, 404);
+    assert_eq!(ping_status, 200);
+
+    relay.shutdown().await.expect("shutdown TLS relay");
+    let _ = std::fs::remove_dir_all(&dir);
 }

@@ -46,7 +46,8 @@ pub enum IrohCmd {
     },
     /// Revoke a paired peer by name (disconnects active sessions and removes its pairing).
     Revoke { name: String },
-    /// Probe an Iroh relay server's `/generate_204` endpoint and verify its challenge response.
+    /// Probe an Iroh relay server (checks `/generate_204` with `X-Iroh-Challenge`, falling back to
+    /// `/ping` on built-in HTTPS listeners where `/generate_204` is served on the HTTP listener).
     RelayCheck {
         /// Relay URL to probe (defaults to `iroh.listen.relay_url` in `config.toml`).
         #[arg(value_name = "URL")]
@@ -451,6 +452,7 @@ pub(crate) fn describe_status(s: &IrohStatus) -> String {
 struct RelayCheckReport {
     relay_url: String,
     probe_url: String,
+    probe_mode: &'static str,
     status: u16,
     challenge_verified: bool,
     latency_ms: u64,
@@ -474,9 +476,30 @@ fn validate_relay_check_url(raw: &str, allow_insecure_http: bool) -> Result<Stri
     thurm_config::validate_iroh_relay_url(trimmed)
 }
 
+fn is_loopback_relay_url(normalized_url: &str) -> bool {
+    let Ok(uri) = normalized_url.parse::<ureq::http::Uri>() else {
+        return false;
+    };
+    let Some(host) = uri.host() else {
+        return false;
+    };
+    let host = host.trim_matches(['[', ']']);
+    if host.eq_ignore_ascii_case("localhost") || host.to_ascii_lowercase().ends_with(".localhost") {
+        return true;
+    }
+    match host.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => v4.is_loopback(),
+        Ok(std::net::IpAddr::V6(v6)) => {
+            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
+
 fn probe_relay(relay_url: &str, allow_insecure_http: bool) -> Result<RelayCheckReport, String> {
     let normalized = validate_relay_check_url(relay_url, allow_insecure_http)?;
-    let probe_url = format!("{}/generate_204", normalized.trim_end_matches('/'));
+    let base = normalized.trim_end_matches('/');
+    let probe_url = format!("{base}/generate_204");
     let challenge = format!(
         "thurm_{}_{}",
         std::process::id(),
@@ -487,7 +510,7 @@ fn probe_relay(relay_url: &str, allow_insecure_http: bool) -> Result<RelayCheckR
     );
     let expected_response = format!("response {challenge}");
 
-    let agent: ureq::Agent = ureq::Agent::config_builder()
+    let mut cfg_builder = ureq::Agent::config_builder()
         .timeout_global(Some(RELAY_PROBE_TIMEOUT))
         .max_redirects(0)
         .http_status_as_error(false)
@@ -498,9 +521,11 @@ fn probe_relay(relay_url: &str, allow_insecure_http: bool) -> Result<RelayCheckR
                     rustls::crypto::aws_lc_rs::default_provider(),
                 ))
                 .build(),
-        )
-        .build()
-        .into();
+        );
+    if is_loopback_relay_url(&normalized) {
+        cfg_builder = cfg_builder.proxy(None);
+    }
+    let agent: ureq::Agent = cfg_builder.build().into();
 
     let started = Instant::now();
     let resp = agent
@@ -522,31 +547,64 @@ fn probe_relay(relay_url: &str, allow_insecure_http: bool) -> Result<RelayCheckR
             "relay probe {probe_url} returned redirect HTTP {status} (redirects are not followed)"
         ));
     }
-    if status != 204 {
-        return Err(format!(
-            "relay probe {probe_url} returned HTTP {status} (expected 204 No Content)"
-        ));
+    if status == 204 {
+        if !challenge_verified {
+            return Err(format!(
+                "relay probe {probe_url} returned 204 but did not echo {IROH_RESPONSE_HEADER} challenge (target may not be an Iroh relay)"
+            ));
+        }
+        return Ok(RelayCheckReport {
+            relay_url: normalized,
+            probe_url,
+            probe_mode: "challenge",
+            status,
+            challenge_verified: true,
+            latency_ms,
+        });
     }
-    if !challenge_verified {
+
+    // In `iroh-relay` 1.7, a relay running built-in TLS serves `/generate_204` on its plain HTTP
+    // captive-portal listener and serves `/ping` (200 OK) on its HTTPS listener. Fall back to
+    // `/ping` when `/generate_204` returns 404 on an HTTPS URL and clearly distinguish the mode.
+    if status == 404 && normalized.starts_with("https://") {
+        let ping_url = format!("{base}/ping");
+        let ping_started = Instant::now();
+        let ping_resp = agent
+            .get(&ping_url)
+            .call()
+            .map_err(|e| format!("probe {ping_url} failed: {e}"))?;
+        let ping_latency_ms = ping_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+        let ping_status = ping_resp.status().as_u16();
+        if (300..400).contains(&ping_status) {
+            return Err(format!(
+                "relay probe {ping_url} returned redirect HTTP {ping_status} (redirects are not followed)"
+            ));
+        }
+        if ping_status == 200 {
+            return Ok(RelayCheckReport {
+                relay_url: normalized,
+                probe_url: ping_url,
+                probe_mode: "ping",
+                status: ping_status,
+                challenge_verified: false,
+                latency_ms: ping_latency_ms,
+            });
+        }
         return Err(format!(
-            "relay probe {probe_url} returned 204 but did not echo {IROH_RESPONSE_HEADER} challenge (target may not be an Iroh relay)"
+            "relay probe {probe_url} returned HTTP 404 and fallback {ping_url} returned HTTP {ping_status} (expected 200 OK)"
         ));
     }
 
-    Ok(RelayCheckReport {
-        relay_url: normalized,
-        probe_url,
-        status,
-        challenge_verified,
-        latency_ms,
-    })
+    Err(format!(
+        "relay probe {probe_url} returned HTTP {status} (expected 204 No Content)"
+    ))
 }
 
 fn run_relay_check(url: Option<&str>, allow_insecure_http: bool, json: bool) -> R {
     let target = match url {
         Some(u) => u.to_owned(),
         None => {
-            let cfg = thurm_config::Config::load().unwrap_or_default();
+            let cfg = thurm_config::Config::load()?;
             cfg.iroh_listen.relay_url.ok_or(
                 "no relay URL provided and iroh.listen.relay_url is not set in config.toml \
                  (pass a URL, e.g. `thurm iroh relay-check https://relay.example.com`)",
@@ -561,14 +619,20 @@ fn run_relay_check(url: Option<&str>, allow_insecure_http: bool, json: bool) -> 
                 "ok": true,
                 "relay_url": report.relay_url,
                 "probe_url": report.probe_url,
+                "probe_mode": report.probe_mode,
                 "status": report.status,
                 "challenge_verified": report.challenge_verified,
                 "latency_ms": report.latency_ms,
             }))?
         );
+    } else if report.challenge_verified {
+        println!(
+            "OK  {}  (HTTP {} via /generate_204, challenge verified, {} ms)",
+            report.relay_url, report.status, report.latency_ms
+        );
     } else {
         println!(
-            "OK  {}  (HTTP {}, challenge verified, {} ms)",
+            "OK  {}  (HTTP {} via /ping, built-in HTTPS listener, {} ms)",
             report.relay_url, report.status, report.latency_ms
         );
     }

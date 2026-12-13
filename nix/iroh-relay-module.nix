@@ -33,7 +33,90 @@ let
     // cfg.extraSettings
   );
   configFile = format.generate "thurm-iroh-relay.toml" rawSettings;
-  needsBindCap = cfg.tlsMode != "none" || cfg.behindTlsProxy == false;
+
+  # Parse `<ipv4>:<port>` or `[<ipv6>]:<port>` into `{ host, port }`.
+  parseBind =
+    addr:
+    let
+      v6 = builtins.match "^\\[([^]]+)\\]:([0-9]+)$" addr;
+      v4 = builtins.match "^([^:]+):([0-9]+)$" addr;
+    in
+    if v6 != null then
+      {
+        host = builtins.elemAt v6 0;
+        port = lib.toInt (builtins.elemAt v6 1);
+      }
+    else if v4 != null then
+      {
+        host = builtins.elemAt v4 0;
+        port = lib.toInt (builtins.elemAt v4 1);
+      }
+    else
+      null;
+
+  isLoopbackHost =
+    host:
+    host == "::1" || host == "localhost" || lib.hasPrefix "127." host;
+
+  effectiveBehindProxy = rawSettings.behind_tls_proxy or false;
+  effectiveTlsMode = if effectiveBehindProxy then "none" else (rawSettings.tls_mode or "acme");
+  effectiveQuicEnabled = rawSettings.quic_addr_discovery or false;
+
+  effectiveHttpBind =
+    if rawSettings ? http_bind then
+      parseBind rawSettings.http_bind
+    else
+      {
+        host = if effectiveBehindProxy then "127.0.0.1" else "0.0.0.0";
+        port = if effectiveBehindProxy then 3340 else 80;
+      };
+
+  effectiveHttpsBind =
+    if effectiveTlsMode == "none" then
+      null
+    else if rawSettings ? https_bind then
+      parseBind rawSettings.https_bind
+    else
+      {
+        host = if effectiveHttpBind != null then effectiveHttpBind.host else "0.0.0.0";
+        port = 443;
+      };
+
+  effectiveQuicBind =
+    if !effectiveQuicEnabled || effectiveTlsMode == "none" then
+      null
+    else if rawSettings ? quic_bind then
+      parseBind rawSettings.quic_bind
+    else
+      {
+        host =
+          if effectiveHttpsBind != null then
+            effectiveHttpsBind.host
+          else if effectiveHttpBind != null then
+            effectiveHttpBind.host
+          else
+            "0.0.0.0";
+        port = 7842;
+      };
+
+  activeBinds = lib.filter (b: b != null) [
+    effectiveHttpBind
+    effectiveHttpsBind
+    effectiveQuicBind
+  ];
+  needsBindCap = builtins.any (b: b.port >= 1 && b.port < 1024) activeBinds;
+
+  firewallTcpPorts = lib.unique (
+    lib.filter (p: p > 0) (
+      (lib.optional (effectiveHttpBind != null && !isLoopbackHost effectiveHttpBind.host) effectiveHttpBind.port)
+      ++ (lib.optional (effectiveHttpsBind != null && !isLoopbackHost effectiveHttpsBind.host) effectiveHttpsBind.port)
+    )
+  );
+  firewallUdpPorts = lib.unique (
+    lib.filter (p: p > 0) (
+      lib.optional (effectiveQuicBind != null && !isLoopbackHost effectiveQuicBind.host) effectiveQuicBind.port
+    )
+  );
 in
 {
   options.services.thurm-iroh-relay = {
@@ -130,13 +213,14 @@ in
     allowPeersFile = lib.mkOption {
       type = lib.types.nullOr lib.types.str;
       default = null;
-      description = "Path to a live-reloaded file containing allowed 64-hex EndpointIds (one per line).";
+      description = "Path to a live-reloaded regular file (not a symlink) containing allowed 64-hex EndpointIds (one per line). Must be readable by the service's DynamicUser.";
     };
 
     accessTokenEnvironmentFile = lib.mkOption {
-      type = lib.types.nullOr lib.types.path;
+      type = lib.types.nullOr lib.types.externalPath;
       default = null;
-      description = "EnvironmentFile defining THURM_IROH_RELAY_TOKEN for bearer-token access control (mode 0600, root-owned).";
+      example = "/run/secrets/thurm-iroh-relay.env";
+      description = "Quoted absolute runtime path (never a Nix path literal or store path) to a root-owned mode 0600 EnvironmentFile defining THURM_IROH_RELAY_TOKEN. Note: stock Thurm hosts and clients use peer-ID allowlisting and do not send relay bearer tokens.";
     };
 
     allowAll = lib.mkOption {
@@ -146,15 +230,15 @@ in
     };
 
     clientRxBytesPerSec = lib.mkOption {
-      type = lib.types.nullOr lib.types.ints.positive;
+      type = lib.types.nullOr (lib.types.ints.between 10 4294967295);
       default = null;
-      description = "Optional per-client incoming byte rate limit.";
+      description = "Optional per-client incoming byte rate limit (10..=4294967295 bytes/sec).";
     };
 
     clientRxBurstBytes = lib.mkOption {
-      type = lib.types.nullOr lib.types.ints.positive;
+      type = lib.types.nullOr (lib.types.ints.between 1 4294967295);
       default = null;
-      description = "Optional per-client burst size in bytes (requires clientRxBytesPerSec).";
+      description = "Optional per-client burst size in bytes (1..=4294967295; requires clientRxBytesPerSec).";
     };
 
     relayUrls = lib.mkOption {
@@ -166,7 +250,7 @@ in
     openFirewall = lib.mkOption {
       type = lib.types.bool;
       default = false;
-      description = "Open firewall ports for HTTP (80), HTTPS (443), and QUIC (7842 when enabled).";
+      description = "Open firewall ports for the configured non-loopback HTTP, HTTPS, and QUIC (when enabled) listener ports.";
     };
 
     extraSettings = lib.mkOption {
@@ -178,11 +262,8 @@ in
 
   config = lib.mkIf cfg.enable {
     networking.firewall = lib.mkIf cfg.openFirewall {
-      allowedTCPPorts = lib.optionals (!cfg.behindTlsProxy) [
-        80
-        443
-      ];
-      allowedUDPPorts = lib.optionals cfg.quicAddrDiscovery [ 7842 ];
+      allowedTCPPorts = firewallTcpPorts;
+      allowedUDPPorts = firewallUdpPorts;
     };
 
     systemd.services.thurm-iroh-relay = {

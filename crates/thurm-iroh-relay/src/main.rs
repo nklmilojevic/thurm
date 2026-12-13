@@ -1,7 +1,12 @@
 use std::process::ExitCode;
 
 use clap::Parser as _;
-use thurm_iroh_relay::{Cli, ResolvedConfig, spawn_server};
+use thurm_iroh_relay::{Cli, ResolvedConfig, RunningRelay, spawn_server};
+
+enum ExitReason {
+    Signal,
+    SupervisorExited(Result<(), String>),
+}
 
 #[tokio::main]
 async fn main() -> ExitCode {
@@ -16,7 +21,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let mut server = match spawn_server(&cfg).await {
+    let mut relay = match spawn_server(&cfg).await {
         Ok(s) => s,
         Err(e) => {
             eprintln!("thurm-iroh-relay: failed to start: {e}");
@@ -26,21 +31,32 @@ async fn main() -> ExitCode {
 
     log::info!(
         "thurm-iroh-relay listening (http={:?}, https={:?}, quic={:?})",
-        server.http_addr(),
-        server.https_addr(),
-        server.quic_addr()
+        relay.http_addr(),
+        relay.https_addr(),
+        relay.quic_addr()
     );
 
-    wait_for_shutdown_or_exit(&mut server).await;
-
-    log::info!("thurm-iroh-relay shutting down");
-    if let Err(e) = server.shutdown().await {
-        log::warn!("thurm-iroh-relay shutdown error: {e}");
+    match wait_for_shutdown_or_exit(&mut relay).await {
+        ExitReason::Signal => {
+            log::info!("thurm-iroh-relay shutting down");
+            if let Err(e) = relay.shutdown().await {
+                log::error!("thurm-iroh-relay shutdown error: {e}");
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        ExitReason::SupervisorExited(Ok(())) => {
+            log::error!("thurm-iroh-relay supervisor exited unexpectedly without a signal");
+            ExitCode::FAILURE
+        }
+        ExitReason::SupervisorExited(Err(e)) => {
+            log::error!("thurm-iroh-relay supervisor exited with error: {e}");
+            ExitCode::FAILURE
+        }
     }
-    ExitCode::SUCCESS
 }
 
-async fn wait_for_shutdown_or_exit(server: &mut iroh_relay::server::Server) {
+async fn wait_for_shutdown_or_exit(relay: &mut RunningRelay) -> ExitReason {
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -55,25 +71,17 @@ async fn wait_for_shutdown_or_exit(server: &mut iroh_relay::server::Server) {
         };
         tokio::select! {
             biased;
-            _ = tokio::signal::ctrl_c() => {}
-            _ = term_fut => {}
-            res = server.join() => {
-                if let Err(e) = res {
-                    log::error!("thurm-iroh-relay supervisor exited with error: {e}");
-                }
-            }
+            _ = tokio::signal::ctrl_c() => ExitReason::Signal,
+            _ = term_fut => ExitReason::Signal,
+            res = relay.join() => ExitReason::SupervisorExited(res),
         }
     }
     #[cfg(not(unix))]
     {
         tokio::select! {
             biased;
-            _ = tokio::signal::ctrl_c() => {}
-            res = server.join() => {
-                if let Err(e) = res {
-                    log::error!("thurm-iroh-relay supervisor exited with error: {e}");
-                }
-            }
+            _ = tokio::signal::ctrl_c() => ExitReason::Signal,
+            res = relay.join() => ExitReason::SupervisorExited(res),
         }
     }
 }

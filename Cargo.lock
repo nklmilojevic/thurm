@@ -4643,6 +4643,7 @@ dependencies = [
  "log",
  "n0-future",
  "parking_lot 0.13.0",
+ "rcgen",
  "rustls",
  "rustls-pki-types",
  "serde",

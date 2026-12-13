@@ -1,14 +1,15 @@
 //! Fail-closed peer-ID allowlist and optional shared-token access control for `thurm-iroh-relay`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, Instant};
 
 use iroh_base::EndpointId;
+use iroh_relay::server::clients::Clients;
 use iroh_relay::server::{Access, AccessControl, ClientRequest, ConnectionId};
 use parking_lot::Mutex;
 use subtle::ConstantTimeEq as _;
@@ -16,43 +17,39 @@ use zeroize::Zeroizing;
 
 /// Upper bound on an allowlist file so a misconfigured path cannot OOM the relay.
 const MAX_ALLOWLIST_FILE_BYTES: u64 = 1024 * 1024;
-/// Minimum interval between stat checks when live-reloading `allow_peers_file`.
-const RELOAD_STAT_INTERVAL: Duration = Duration::from_secs(2);
+/// Minimum interval between reload reads when checking `allow_peers_file`.
+pub const RELOAD_INTERVAL: Duration = Duration::from_secs(2);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FileStamp {
-    modified: Option<SystemTime>,
-    len: u64,
-    #[cfg(unix)]
-    ino: u64,
-}
-
-struct FileWatchState {
-    path: PathBuf,
+struct AccessState {
+    allow_peers_file: Option<PathBuf>,
     last_checked: Instant,
-    last_stamp: Option<FileStamp>,
     /// `None` means the most recent load failed (fail closed).
-    peers: Option<HashSet<EndpointId>>,
+    file_peers: Option<HashSet<EndpointId>>,
+    /// Currently admitted connections tracked for active revocation when `allow_peers_file`
+    /// changes or becomes unreadable.
+    connected: HashMap<EndpointId, HashSet<ConnectionId>>,
 }
 
 /// Fail-closed [`AccessControl`] enforcing:
 /// 1. Optional peer-ID allowlist (union of static `allow_peers` and live-reloaded
 ///    `allow_peers_file`; fails closed if `allow_peers_file` becomes unreadable, symlinked,
-///    oversized, or contains invalid entries).
+///    oversized, or contains invalid entries, and disconnects active file-only peers on removal).
 /// 2. Optional constant-time bearer token read from an environment variable (never argv).
 pub struct ThurmAccessControl {
     static_peers: HashSet<EndpointId>,
     restrict_peers: bool,
-    file_watch: Option<Mutex<FileWatchState>>,
+    state: Mutex<AccessState>,
     access_token: Option<Zeroizing<String>>,
 }
 
 impl std::fmt::Debug for ThurmAccessControl {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let state = self.state.lock();
         f.debug_struct("ThurmAccessControl")
             .field("restrict_peers", &self.restrict_peers)
             .field("static_peers_count", &self.static_peers.len())
-            .field("has_allow_peers_file", &self.file_watch.is_some())
+            .field("has_allow_peers_file", &state.allow_peers_file.is_some())
+            .field("connected_endpoints", &state.connected.len())
             .field("has_access_token", &self.access_token.is_some())
             .finish()
     }
@@ -62,7 +59,7 @@ impl ThurmAccessControl {
     /// Builds a fail-closed access controller.
     ///
     /// When `allow_peers_file` is provided, it is read and validated immediately so startup fails
-    /// fast on a bad path or syntax error.
+    /// fast on a bad path, FIFO, symlink, permission error, or syntax error.
     pub fn new(
         static_peers: HashSet<EndpointId>,
         allow_peers_file: Option<PathBuf>,
@@ -84,76 +81,68 @@ impl ThurmAccessControl {
             );
         }
 
-        let file_watch = match allow_peers_file {
-            Some(path) => {
-                let (stamp, peers) = read_allowlist_file(&path)?;
-                Some(Mutex::new(FileWatchState {
-                    path,
-                    last_checked: Instant::now(),
-                    last_stamp: Some(stamp),
-                    peers: Some(peers),
-                }))
-            }
+        let file_peers = match allow_peers_file.as_deref() {
+            Some(path) => Some(read_allowlist_file(path)?),
             None => None,
         };
 
         Ok(Arc::new(Self {
             static_peers,
             restrict_peers,
-            file_watch,
+            state: Mutex::new(AccessState {
+                allow_peers_file,
+                last_checked: Instant::now(),
+                file_peers,
+                connected: HashMap::new(),
+            }),
             access_token,
         }))
     }
 
-    fn is_peer_allowed(&self, endpoint_id: &EndpointId) -> bool {
+    pub fn has_allow_peers_file(&self) -> bool {
+        self.state.lock().allow_peers_file.is_some()
+    }
+
+    fn reload_file_locked(&self, state: &mut AccessState, force: bool) {
+        let Some(ref path) = state.allow_peers_file else {
+            return;
+        };
+        if !force && state.last_checked.elapsed() < RELOAD_INTERVAL {
+            return;
+        }
+        state.last_checked = Instant::now();
+        // Always open and read (with O_NOFOLLOW | O_NONBLOCK and size cap) rather than trusting a
+        // stat-only cache, so permission-only revocations (e.g. chmod 0000) fail closed promptly.
+        match read_allowlist_file(path) {
+            Ok(peers) => {
+                if state.file_peers.as_ref() != Some(&peers) {
+                    log::info!(
+                        "reloaded {} allowlisted peer(s) from {}",
+                        peers.len(),
+                        path.display()
+                    );
+                }
+                state.file_peers = Some(peers);
+            }
+            Err(e) => {
+                log::error!(
+                    "failed to reload allow_peers_file {} (failing closed): {e}",
+                    path.display()
+                );
+                state.file_peers = None;
+            }
+        }
+    }
+
+    fn is_peer_allowed_locked(&self, state: &AccessState, endpoint_id: &EndpointId) -> bool {
         if !self.restrict_peers {
             return true;
         }
         if self.static_peers.contains(endpoint_id) {
             return true;
         }
-        let Some(ref watch) = self.file_watch else {
-            return false;
-        };
-        let mut state = watch.lock();
-        if state.last_checked.elapsed() >= RELOAD_STAT_INTERVAL {
-            state.last_checked = Instant::now();
-            match stat_no_follow(&state.path) {
-                Ok(stamp) => {
-                    if state.last_stamp.as_ref() != Some(&stamp) {
-                        match read_allowlist_file(&state.path) {
-                            Ok((fresh_stamp, peers)) => {
-                                log::info!(
-                                    "reloaded {} allowlisted peer(s) from {}",
-                                    peers.len(),
-                                    state.path.display()
-                                );
-                                state.last_stamp = Some(fresh_stamp);
-                                state.peers = Some(peers);
-                            }
-                            Err(e) => {
-                                log::error!(
-                                    "failed to reload allow_peers_file {} (failing closed): {e}",
-                                    state.path.display()
-                                );
-                                state.last_stamp = None;
-                                state.peers = None;
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    log::error!(
-                        "failed to stat allow_peers_file {} (failing closed): {e}",
-                        state.path.display()
-                    );
-                    state.last_stamp = None;
-                    state.peers = None;
-                }
-            }
-        }
         state
-            .peers
+            .file_peers
             .as_ref()
             .is_some_and(|set| set.contains(endpoint_id))
     }
@@ -168,6 +157,33 @@ impl ThurmAccessControl {
         constant_time_eq(expected.as_bytes(), provided.as_bytes())
     }
 
+    /// Forces a reload of `allow_peers_file` (when configured) and disconnects every currently
+    /// connected peer that is no longer authorized under `static_peers ∪ file_peers`.
+    pub fn reconcile_connected(&self, clients: &Clients) -> usize {
+        let to_disconnect: Vec<(EndpointId, Vec<ConnectionId>)> = {
+            let mut state = self.state.lock();
+            self.reload_file_locked(&mut state, true);
+            let mut revoked = Vec::new();
+            for (&ep, conns) in &state.connected {
+                if !self.is_peer_allowed_locked(&state, &ep) {
+                    revoked.push((ep, conns.iter().copied().collect()));
+                }
+            }
+            revoked
+        };
+        let mut disconnected = 0usize;
+        for (ep, conns) in to_disconnect {
+            if clients.disconnect(ep, None) {
+                log::info!(
+                    "disconnected revoked relay endpoint {ep} ({} tracked connection(s))",
+                    conns.len()
+                );
+                disconnected += 1;
+            }
+        }
+        disconnected
+    }
+
     /// Evaluates access synchronously for testing and reuse.
     pub fn evaluate(&self, endpoint_id: &EndpointId, token: Option<&str>) -> Access {
         if !self.is_token_valid(token) {
@@ -175,7 +191,9 @@ impl ThurmAccessControl {
                 reason: Some("unauthorized".into()),
             };
         }
-        if !self.is_peer_allowed(endpoint_id) {
+        let mut state = self.state.lock();
+        self.reload_file_locked(&mut state, false);
+        if !self.is_peer_allowed_locked(&state, endpoint_id) {
             return Access::Deny {
                 reason: Some("endpoint not allowlisted".into()),
             };
@@ -187,8 +205,30 @@ impl ThurmAccessControl {
 impl AccessControl for ThurmAccessControl {
     async fn on_connect(&self, request: &ClientRequest) -> Access {
         let endpoint_id = request.endpoint_id();
+        let connection_id = request.connection_id();
         let token = request.auth_token();
-        let decision = self.evaluate(&endpoint_id, token.as_deref());
+
+        let decision = if !self.is_token_valid(token.as_deref()) {
+            Access::Deny {
+                reason: Some("unauthorized".into()),
+            }
+        } else {
+            let mut state = self.state.lock();
+            self.reload_file_locked(&mut state, false);
+            if self.is_peer_allowed_locked(&state, &endpoint_id) {
+                state
+                    .connected
+                    .entry(endpoint_id)
+                    .or_default()
+                    .insert(connection_id);
+                Access::Allow
+            } else {
+                Access::Deny {
+                    reason: Some("endpoint not allowlisted".into()),
+                }
+            }
+        };
+
         match &decision {
             Access::Allow => {
                 log::debug!("admitted relay connection for {endpoint_id}");
@@ -203,7 +243,14 @@ impl AccessControl for ThurmAccessControl {
         decision
     }
 
-    fn on_disconnect(&self, endpoint_id: EndpointId, _connection_id: ConnectionId) {
+    fn on_disconnect(&self, endpoint_id: EndpointId, connection_id: ConnectionId) {
+        let mut state = self.state.lock();
+        if let Some(conns) = state.connected.get_mut(&endpoint_id) {
+            conns.remove(&connection_id);
+            if conns.is_empty() {
+                state.connected.remove(&endpoint_id);
+            }
+        }
         log::debug!("relay connection closed for {endpoint_id}");
     }
 }
@@ -215,41 +262,14 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     bool::from(a.ct_eq(b))
 }
 
-fn stat_no_follow(path: &Path) -> Result<FileStamp, String> {
-    let meta = std::fs::symlink_metadata(path)
-        .map_err(|e| format!("stat {}: {e}", path.display()))?;
-    if meta.file_type().is_symlink() {
-        return Err(format!("{} must not be a symlink", path.display()));
-    }
-    if !meta.file_type().is_file() {
-        return Err(format!("{} must be a regular file", path.display()));
-    }
-    if meta.len() > MAX_ALLOWLIST_FILE_BYTES {
-        return Err(format!(
-            "{} exceeds maximum size of {MAX_ALLOWLIST_FILE_BYTES} bytes",
-            path.display()
-        ));
-    }
-    #[cfg(unix)]
-    let ino = {
-        use std::os::unix::fs::MetadataExt as _;
-        meta.ino()
-    };
-    Ok(FileStamp {
-        modified: meta.modified().ok(),
-        len: meta.len(),
-        #[cfg(unix)]
-        ino,
-    })
-}
-
 fn open_regular_nofollow(path: &Path) -> Result<File, String> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        // O_NONBLOCK prevents hanging if an operator accidentally points allow_peers_file at a FIFO.
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts
         .open(path)
@@ -269,23 +289,8 @@ fn open_regular_nofollow(path: &Path) -> Result<File, String> {
     Ok(file)
 }
 
-fn read_allowlist_file(path: &Path) -> Result<(FileStamp, HashSet<EndpointId>), String> {
+fn read_allowlist_file(path: &Path) -> Result<HashSet<EndpointId>, String> {
     let mut file = open_regular_nofollow(path)?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("fstat {}: {e}", path.display()))?;
-    #[cfg(unix)]
-    let ino = {
-        use std::os::unix::fs::MetadataExt as _;
-        meta.ino()
-    };
-    let stamp = FileStamp {
-        modified: meta.modified().ok(),
-        len: meta.len(),
-        #[cfg(unix)]
-        ino,
-    };
-
     let mut raw = String::new();
     let n = file
         .by_ref()
@@ -298,8 +303,7 @@ fn read_allowlist_file(path: &Path) -> Result<(FileStamp, HashSet<EndpointId>), 
             path.display()
         ));
     }
-    let peers = parse_allowlist_text(&raw, path)?;
-    Ok((stamp, peers))
+    parse_allowlist_text(&raw, path)
 }
 
 pub(crate) fn parse_allowlist_text(text: &str, path: &Path) -> Result<HashSet<EndpointId>, String> {
@@ -366,7 +370,7 @@ mod tests {
     }
 
     #[test]
-    fn allowlist_file_rejects_symlinks_and_fails_closed_on_corruption() {
+    fn allowlist_file_rejects_symlinks_fifos_and_fails_closed_on_unreadable_or_corrupt() {
         let dir = std::env::temp_dir().join(format!("thurm-relay-acl-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -382,9 +386,17 @@ mod tests {
 
         #[cfg(unix)]
         {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt as _;
             let link_path = dir.join("peers-link.txt");
             std::os::unix::fs::symlink(&file_path, &link_path).unwrap();
             assert!(ThurmAccessControl::new(HashSet::new(), Some(link_path), None, false).is_err());
+
+            // FIFO must be rejected immediately without hanging for a writer.
+            let fifo_path = dir.join("peers.fifo");
+            let c_fifo = CString::new(fifo_path.as_os_str().as_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) }, 0);
+            assert!(ThurmAccessControl::new(HashSet::new(), Some(fifo_path), None, false).is_err());
         }
 
         let ac = ThurmAccessControl::new(HashSet::new(), Some(file_path.clone()), None, false)
@@ -392,16 +404,29 @@ mod tests {
         assert_eq!(ac.evaluate(&p1, None), Access::Allow);
         assert!(matches!(ac.evaluate(&p2, None), Access::Deny { .. }));
 
-        // Corrupt the file and expire stat debounce: must fail closed!
+        // Permission-only revocation (leaves mtime, size, and inode unchanged) must fail closed
+        // when running as a non-root user.
+        #[cfg(unix)]
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o000)).unwrap();
+            ac.state.lock().last_checked =
+                Instant::now() - RELOAD_INTERVAL - Duration::from_secs(1);
+            assert!(
+                matches!(ac.evaluate(&p1, None), Access::Deny { .. }),
+                "unreadable file after chmod 0000 must fail closed"
+            );
+            std::fs::set_permissions(&file_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+
+        // Corrupt the file and expire debounce: must fail closed!
         std::fs::write(&file_path, "not-a-valid-endpoint-id\n").unwrap();
-        ac.file_watch.as_ref().unwrap().lock().last_checked =
-            Instant::now() - RELOAD_STAT_INTERVAL - Duration::from_secs(1);
+        ac.state.lock().last_checked = Instant::now() - RELOAD_INTERVAL - Duration::from_secs(1);
         assert!(matches!(ac.evaluate(&p1, None), Access::Deny { .. }));
 
         // Repair with p2 only: p1 revoked, p2 admitted.
         std::fs::write(&file_path, format!("{p2}\n")).unwrap();
-        ac.file_watch.as_ref().unwrap().lock().last_checked =
-            Instant::now() - RELOAD_STAT_INTERVAL - Duration::from_secs(1);
+        ac.state.lock().last_checked = Instant::now() - RELOAD_INTERVAL - Duration::from_secs(1);
         assert!(matches!(ac.evaluate(&p1, None), Access::Deny { .. }));
         assert_eq!(ac.evaluate(&p2, None), Access::Allow);
 

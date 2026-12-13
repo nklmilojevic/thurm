@@ -100,8 +100,7 @@
               "-w"
             ];
           };
-          common = {
-            pname = "thurm";
+          workspaceCommon = {
             inherit version;
             src = lib.fileset.toSource {
               root = ./.;
@@ -119,31 +118,44 @@
               ];
             };
             strictDeps = true;
-            cargoExtraArgs = "--locked -p thurm-cli -p thurm-daemon -p thurm-nvim";
-            # ghostty-vt-rs-sys is a dependency: its build script links the prebuilt archive.
-            env.GHOSTTY_VT_RS_SYS_PREBUILT_DIR = "${ghosttyVt}";
             # The suites need PTYs and sshd; CI runs them.
             doCheck = false;
+          };
+          # patches/n0-dns-resolver is a path-patched dependency (`[patch.crates-io]`): crane's
+          # dummy source would stub its `src/lib.rs`, breaking `iroh-dns` during `buildDepsOnly`.
+          restorePatchesDummyScript = ''
+            rm -rf $out/patches
+            cp -r ${./patches} $out/patches
+            chmod -R u+w $out/patches
+          '';
+          common = workspaceCommon // {
+            pname = "thurm";
+            cargoExtraArgs = "--locked -p thurm-cli -p thurm-daemon -p thurm-nvim";
+            # ghostty-vt-rs-sys is a dependency of thurm: its build script links the prebuilt archive.
+            env.GHOSTTY_VT_RS_SYS_PREBUILT_DIR = "${ghosttyVt}";
           };
           # Only Cargo.toml, Cargo.lock, and ./patches reach it (crane replaces workspace sources with
           # stubs), so it stays cached until a dependency or path-patched crate changes.
           cargoArtifacts = craneLib.buildDepsOnly (
             common
             // {
-              # patches/n0-dns-resolver is a path-patched dependency (`[patch.crates-io]`): crane's
-              # dummy source would stub its `src/lib.rs`, breaking `iroh-dns` during `buildDepsOnly`.
-              extraDummyScript = ''
-                rm -rf $out/patches
-                cp -r ${./patches} $out/patches
-                chmod -R u+w $out/patches
-              '';
+              extraDummyScript = restorePatchesDummyScript;
+            }
+          );
+          relayCommon = workspaceCommon // {
+            pname = "thurm-iroh-relay";
+            cargoExtraArgs = "--locked -p thurm-iroh-relay";
+          };
+          relayCargoArtifacts = craneLib.buildDepsOnly (
+            relayCommon
+            // {
+              extraDummyScript = restorePatchesDummyScript;
             }
           );
           thurmIrohRelay = craneLib.buildPackage (
-            common
+            relayCommon
             // {
-              pname = "thurm-iroh-relay";
-              cargoExtraArgs = "--locked -p thurm-iroh-relay";
+              cargoArtifacts = relayCargoArtifacts;
               meta = {
                 description = "Self-hosted Iroh relay server for Thurm with peer-ID allowlisting and TLS/ACME";
                 homepage = "https://github.com/nklmilojevic/thurm";

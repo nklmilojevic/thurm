@@ -5,6 +5,8 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::str::FromStr as _;
+use std::sync::Arc;
+use std::time::Duration;
 
 use clap::{Parser, ValueEnum};
 use iroh_base::{EndpointId, RelayUrl};
@@ -18,10 +20,13 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::access::ThurmAccessControl;
+use crate::access::{RELOAD_INTERVAL, ThurmAccessControl};
 
 /// Default localhost dev bind port.
 pub const DEV_HTTP_PORT: u16 = 3340;
+/// Minimum per-client RX rate supported by `iroh-relay` (its token bucket refills every 100 ms, so
+/// rates below 10 bytes/sec yield 0 bytes per refill and fail every client handshake).
+pub const MIN_CLIENT_RX_BYTES_PER_SEC: u32 = 10;
 
 #[derive(Parser, Debug, Clone)]
 #[command(
@@ -34,8 +39,9 @@ pub struct Cli {
     #[arg(short, long, value_name = "PATH")]
     pub config: Option<PathBuf>,
 
-    /// Development mode: plain HTTP on 127.0.0.1:3340 without TLS (implies --allow-all unless
-    /// an allowlist or access token is configured).
+    /// Development mode: plain HTTP on loopback (default 127.0.0.1:3340) without TLS. Implies
+    /// --allow-all on loopback only; refuses non-loopback binds unless explicitly authenticated
+    /// or opted in with --allow-all.
     #[arg(long)]
     pub dev: bool,
 
@@ -95,7 +101,9 @@ pub struct Cli {
     #[arg(long, value_name = "PATH")]
     pub allow_peers_file: Option<PathBuf>,
 
-    /// Name of an environment variable containing a shared bearer access token (never pass secrets in argv).
+    /// Name of an environment variable containing a shared bearer access token (never pass secrets
+    /// in argv). Note: stock Thurm hosts/clients use peer-ID allowlisting and do not send relay
+    /// bearer tokens; enable this only when every client connecting to this relay sends the token.
     #[arg(long, value_name = "ENV_VAR")]
     pub access_token_env: Option<String>,
 
@@ -103,7 +111,7 @@ pub struct Cli {
     #[arg(long)]
     pub allow_all: bool,
 
-    /// Per-client incoming rate limit in bytes/sec.
+    /// Per-client incoming rate limit in bytes/sec (minimum 10).
     #[arg(long, value_name = "BYTES_PER_SEC")]
     pub client_rx_bytes_per_sec: Option<u32>,
 
@@ -182,6 +190,73 @@ pub struct ResolvedConfig {
     pub relay_urls: Vec<RelayUrl>,
 }
 
+/// A running self-hosted relay together with its live allowlist reconciler task.
+pub struct RunningRelay {
+    server: Option<relay::Server>,
+    access: Arc<ThurmAccessControl>,
+    reconciler: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl RunningRelay {
+    pub fn http_addr(&self) -> Option<SocketAddr> {
+        self.server.as_ref().and_then(relay::Server::http_addr)
+    }
+
+    pub fn https_addr(&self) -> Option<SocketAddr> {
+        self.server.as_ref().and_then(relay::Server::https_addr)
+    }
+
+    pub fn quic_addr(&self) -> Option<SocketAddr> {
+        self.server.as_ref().and_then(relay::Server::quic_addr)
+    }
+
+    /// Forces an immediate allowlist reload and active-client revocation pass.
+    pub fn reconcile_now(&self) -> usize {
+        match self.server.as_ref().and_then(relay::Server::relay_service) {
+            Some(svc) => self.access.reconcile_connected(svc.clients()),
+            None => 0,
+        }
+    }
+
+    /// Awaits the underlying relay supervisor until it exits on its own.
+    pub async fn join(&mut self) -> Result<(), String> {
+        let Some(server) = self.server.as_mut() else {
+            return Ok(());
+        };
+        let res = server.join().await;
+        if let Some(handle) = self.reconciler.take() {
+            handle.abort();
+        }
+        match res {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(format!("relay supervisor failed: {e}")),
+            Err(e) => Err(format!("relay supervisor task panicked or cancelled: {e}")),
+        }
+    }
+
+    /// Gracefully shuts down the relay server and stops the allowlist reconciler.
+    pub async fn shutdown(mut self) -> Result<(), String> {
+        if let Some(handle) = self.reconciler.take() {
+            handle.abort();
+        }
+        match self.server.take() {
+            Some(server) => server
+                .shutdown()
+                .await
+                .map_err(|e| format!("relay shutdown failed: {e}")),
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for RunningRelay {
+    fn drop(&mut self) {
+        if let Some(handle) = self.reconciler.take() {
+            handle.abort();
+        }
+    }
+}
+
 impl FileConfig {
     pub fn load(path: &Path) -> Result<Self, String> {
         let raw = std::fs::read_to_string(path)
@@ -254,6 +329,20 @@ impl ResolvedConfig {
             allow_peers.insert(id);
         }
 
+        let allow_peers_file = cli.allow_peers_file.clone().or(file.allow_peers_file);
+        let access_token_env = cli.access_token_env.clone().or(file.access_token_env);
+        let explicit_allow_all = cli.allow_all || file.allow_all;
+
+        // Keep `--dev` safe by refusing to bind a non-loopback address unless the operator
+        // explicitly configured `--behind-tls-proxy` or explicitly provided auth / `--allow-all`.
+        if dev && !http_bind.ip().is_loopback() && !behind_tls_proxy {
+            return Err(format!(
+                "--dev is restricted to loopback addresses (got {http_bind}); use --behind-tls-proxy \
+                 or configure TLS for non-loopback listeners"
+            ));
+        }
+        let allow_all = explicit_allow_all || (dev && http_bind.ip().is_loopback());
+
         let raw_urls = if !cli.relay_urls.is_empty() {
             &cli.relay_urls
         } else {
@@ -280,6 +369,13 @@ impl ResolvedConfig {
                 "client_rx_burst_bytes requires client_rx_bytes_per_sec to be set".into(),
             );
         }
+        if let Some(bps) = client_rx_bytes_per_sec
+            && bps < MIN_CLIENT_RX_BYTES_PER_SEC
+        {
+            return Err(format!(
+                "client_rx_bytes_per_sec must be at least {MIN_CLIENT_RX_BYTES_PER_SEC}"
+            ));
+        }
 
         Ok(Self {
             dev,
@@ -296,16 +392,18 @@ impl ResolvedConfig {
             acme_cache_dir: cli.acme_cache_dir.clone().or(file.acme_cache_dir),
             acme_staging: cli.acme_staging || file.acme_staging,
             allow_peers,
-            allow_peers_file: cli.allow_peers_file.clone().or(file.allow_peers_file),
-            access_token_env: cli.access_token_env.clone().or(file.access_token_env),
-            allow_all: cli.allow_all || file.allow_all || dev,
+            allow_peers_file,
+            access_token_env,
+            allow_all,
             client_rx_bytes_per_sec,
             client_rx_burst_bytes,
             relay_urls,
         })
     }
 
-    pub async fn build_server_config(&self) -> Result<ServerConfig, String> {
+    pub async fn build_server_config(
+        &self,
+    ) -> Result<(ServerConfig, Arc<ThurmAccessControl>), String> {
         let access_token = match self.access_token_env.as_deref() {
             Some(env_name) => {
                 let val = std::env::var(env_name).map_err(|_| {
@@ -347,7 +445,12 @@ impl ResolvedConfig {
         let mut limits = Limits::default();
         if let Some(bps) = self.client_rx_bytes_per_sec {
             let bps = NonZeroU32::new(bps)
-                .ok_or_else(|| "client_rx_bytes_per_sec must be > 0".to_owned())?;
+                .filter(|bps| bps.get() >= MIN_CLIENT_RX_BYTES_PER_SEC)
+                .ok_or_else(|| {
+                    format!(
+                        "client_rx_bytes_per_sec must be at least {MIN_CLIENT_RX_BYTES_PER_SEC}"
+                    )
+                })?;
             let mut rl = ClientRateLimit::new(bps);
             if let Some(burst) = self.client_rx_burst_bytes {
                 rl.max_burst_bytes = Some(
@@ -361,7 +464,7 @@ impl ResolvedConfig {
         let mut relay_cfg = RelayConfig::new(self.http_bind);
         relay_cfg.tls = tls;
         relay_cfg.limits = limits;
-        relay_cfg.access = access;
+        relay_cfg.access = Arc::clone(&access) as Arc<dyn relay::DynAccessControl>;
         if !self.relay_urls.is_empty() {
             let urls = RelayUrls::new(self.relay_urls.clone())
                 .map_err(|e| format!("invalid relay_urls: {e}"))?;
@@ -373,7 +476,7 @@ impl ResolvedConfig {
         if let Some(quic_bind) = self.quic_bind {
             server_cfg.quic = Some(QuicConfig::new(quic_bind));
         }
-        Ok(server_cfg)
+        Ok((server_cfg, access))
     }
 }
 
@@ -460,12 +563,50 @@ async fn build_cert_config(cfg: &ResolvedConfig) -> Result<CertConfig, String> {
     }
 }
 
-/// Spawns the configured relay server.
-pub async fn spawn_server(cfg: &ResolvedConfig) -> Result<relay::Server, String> {
-    let server_cfg = cfg.build_server_config().await?;
-    relay::Server::spawn(server_cfg)
+/// Spawns the configured relay server along with a background allowlist reconciler that reloads
+/// `allow_peers_file` independently of new handshakes and disconnects revoked file-only peers.
+pub async fn spawn_server(cfg: &ResolvedConfig) -> Result<RunningRelay, String> {
+    spawn_server_with_reconcile_interval(cfg, RELOAD_INTERVAL).await
+}
+
+/// Same as [`spawn_server`] with a custom periodic allowlist reconciliation interval.
+pub async fn spawn_server_with_reconcile_interval(
+    cfg: &ResolvedConfig,
+    reconcile_interval: Duration,
+) -> Result<RunningRelay, String> {
+    let (server_cfg, access) = cfg.build_server_config().await?;
+    let server = relay::Server::spawn(server_cfg)
         .await
-        .map_err(|e| format!("spawn iroh relay server: {e}"))
+        .map_err(|e| format!("spawn iroh relay server: {e}"))?;
+
+    let reconciler = if access.has_allow_peers_file() {
+        server.relay_service().cloned().map(|svc| {
+            let ac = Arc::clone(&access);
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(reconcile_interval);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                // First tick fires immediately; skip since startup just loaded the file.
+                tick.tick().await;
+                loop {
+                    tick.tick().await;
+                    let ac_bg = Arc::clone(&ac);
+                    let svc_bg = svc.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        ac_bg.reconcile_connected(svc_bg.clients());
+                    })
+                    .await;
+                }
+            })
+        })
+    } else {
+        None
+    };
+
+    Ok(RunningRelay {
+        server: Some(server),
+        access,
+        reconciler,
+    })
 }
 
 #[cfg(test)]
@@ -486,6 +627,33 @@ mod tests {
     }
 
     #[test]
+    fn dev_mode_rejects_public_bind_from_toml_or_argv() {
+        let cli = Cli::try_parse_from(["thurm-iroh-relay", "--dev"]).unwrap();
+        let file = FileConfig {
+            http_bind: Some("0.0.0.0:3340".parse().unwrap()),
+            ..Default::default()
+        };
+        let err = ResolvedConfig::merge(&cli, file).unwrap_err();
+        assert!(err.contains("loopback"), "{err}");
+
+        let cli_argv =
+            Cli::try_parse_from(["thurm-iroh-relay", "--dev", "--http-bind", "0.0.0.0:3340"])
+                .unwrap();
+        assert!(ResolvedConfig::from_cli(&cli_argv).is_err());
+
+        // Explicit --behind-tls-proxy on wildcard container bind stays allowed.
+        let cli_proxy = Cli::try_parse_from([
+            "thurm-iroh-relay",
+            "--behind-tls-proxy",
+            "--http-bind",
+            "0.0.0.0:3340",
+            "--allow-all",
+        ])
+        .unwrap();
+        assert!(ResolvedConfig::from_cli(&cli_proxy).is_ok());
+    }
+
+    #[test]
     fn behind_tls_proxy_rejects_quic_addr_discovery() {
         let cli = Cli::try_parse_from([
             "thurm-iroh-relay",
@@ -499,7 +667,7 @@ mod tests {
     }
 
     #[test]
-    fn burst_without_rate_is_rejected() {
+    fn burst_without_rate_and_rates_below_10_are_rejected() {
         let cli = Cli::try_parse_from([
             "thurm-iroh-relay",
             "--dev",
@@ -509,5 +677,29 @@ mod tests {
         .unwrap();
         let err = ResolvedConfig::from_cli(&cli).unwrap_err();
         assert!(err.contains("client_rx_bytes_per_sec"), "{err}");
+
+        let cli_9 = Cli::try_parse_from([
+            "thurm-iroh-relay",
+            "--dev",
+            "--client-rx-bytes-per-sec",
+            "9",
+        ])
+        .unwrap();
+        let err_9 = ResolvedConfig::from_cli(&cli_9).unwrap_err();
+        assert!(err_9.contains("at least 10"), "{err_9}");
+
+        let cli_10 = Cli::try_parse_from([
+            "thurm-iroh-relay",
+            "--dev",
+            "--client-rx-bytes-per-sec",
+            "10",
+        ])
+        .unwrap();
+        assert_eq!(
+            ResolvedConfig::from_cli(&cli_10)
+                .unwrap()
+                .client_rx_bytes_per_sec,
+            Some(10)
+        );
     }
 }
