@@ -502,6 +502,35 @@ fn is_loopback_relay_url(normalized_url: &str) -> bool {
     }
 }
 
+/// Resolves the single effective proxy shared by both `/generate_204` and the HTTPS `/relay`
+/// WebSocket fallback.
+///
+/// Loopback relays and `NO_PROXY` hosts bypass proxies. Because `thurm-cli` builds `ureq` without
+/// the `socks-proxy` feature, SOCKS environment proxies fall back to direct routing with a single
+/// warning so both probes take the exact same route.
+fn resolve_effective_proxy(
+    normalized: &str,
+    env_proxy: Option<ureq::Proxy>,
+) -> Option<ureq::Proxy> {
+    if is_loopback_relay_url(normalized) {
+        return None;
+    }
+    let uri = normalized.parse::<ureq::http::Uri>().ok();
+    let p = env_proxy?;
+    if uri.as_ref().is_some_and(|u| p.is_no_proxy(u)) {
+        return None;
+    }
+    match p.protocol() {
+        ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https => Some(p),
+        other => {
+            eprintln!(
+                "warning: ignoring unsupported {other:?} environment proxy for relay-check; connecting directly"
+            );
+            None
+        }
+    }
+}
+
 fn probe_relay(relay_url: &str, allow_insecure_http: bool) -> Result<RelayCheckReport, String> {
     let normalized = validate_relay_check_url(relay_url, allow_insecure_http)?;
     let base = normalized.trim_end_matches('/');
@@ -516,18 +545,9 @@ fn probe_relay(relay_url: &str, allow_insecure_http: bool) -> Result<RelayCheckR
     );
     let expected_response = format!("response {challenge}");
 
-    let uri_opt = normalized.parse::<ureq::http::Uri>().ok();
-    let effective_proxy = if is_loopback_relay_url(&normalized) {
-        None
-    } else {
-        ureq::Proxy::try_from_env().filter(|p| {
-            uri_opt
-                .as_ref()
-                .is_none_or(|u| !p.is_no_proxy(u))
-        })
-    };
+    let effective_proxy = resolve_effective_proxy(&normalized, ureq::Proxy::try_from_env());
 
-    let mut cfg_builder = ureq::Agent::config_builder()
+    let cfg_builder = ureq::Agent::config_builder()
         .timeout_global(Some(RELAY_PROBE_TIMEOUT))
         .max_redirects(0)
         .http_status_as_error(false)
@@ -540,9 +560,6 @@ fn probe_relay(relay_url: &str, allow_insecure_http: bool) -> Result<RelayCheckR
                 ))
                 .build(),
         );
-    if effective_proxy.is_none() {
-        cfg_builder = cfg_builder.proxy(None);
-    }
     let agent: ureq::Agent = cfg_builder.build().into();
 
     let started = Instant::now();
@@ -611,17 +628,54 @@ struct DeadlineTcpStream {
     deadline: Instant,
 }
 
+fn resolve_addrs_with_deadline(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    label: &str,
+) -> Result<Vec<std::net::SocketAddr>, String> {
+    use std::net::{IpAddr, SocketAddr, ToSocketAddrs as _};
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err(format!("probe {label} timed out"));
+    }
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let host_owned = host.to_owned();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("iroh-relay-dns".into())
+        .spawn(move || {
+            let res = (host_owned.as_str(), port)
+                .to_socket_addrs()
+                .map(|it| it.collect::<Vec<_>>());
+            let _ = tx.send(res);
+        })
+        .map_err(|e| format!("spawn DNS resolver for {host}:{port}: {e}"))?;
+
+    let addrs = match rx.recv_timeout(remaining) {
+        Ok(Ok(addrs)) => addrs,
+        Ok(Err(e)) => return Err(format!("resolve {host}:{port}: {e}")),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            return Err(format!("resolve {host}:{port} timed out"));
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            return Err(format!("resolve {host}:{port}: resolver thread aborted"));
+        }
+    };
+    if addrs.is_empty() {
+        return Err(format!("resolve {host}:{port}: no addresses"));
+    }
+    Ok(addrs)
+}
+
 impl DeadlineTcpStream {
     fn connect_host(host: &str, port: u16, deadline: Instant, label: &str) -> Result<Self, String> {
-        use std::net::{TcpStream, ToSocketAddrs as _};
+        use std::net::TcpStream;
 
-        let addrs: Vec<_> = (host, port)
-            .to_socket_addrs()
-            .map_err(|e| format!("resolve {host}:{port}: {e}"))?
-            .collect();
-        if addrs.is_empty() {
-            return Err(format!("resolve {host}:{port}: no addresses"));
-        }
+        let addrs = resolve_addrs_with_deadline(host, port, deadline, label)?;
         let mut last_err = None;
         for addr in addrs {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -1633,5 +1687,27 @@ endpoint_id = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6"
         assert_eq!(report.status, 101);
         assert_eq!(report.probe_mode, "websocket");
         proxy_thread.join().unwrap();
+
+        // 4. Shared proxy resolution treats SOCKS proxies as direct (matching ureq) while keeping
+        // HTTP/HTTPS proxies for non-loopback targets and bypassing proxies for loopback targets.
+        let socks = ureq::Proxy::new("socks5://127.0.0.1:1080").unwrap();
+        assert!(
+            resolve_effective_proxy("https://relay.example.com", Some(socks)).is_none(),
+            "unsupported SOCKS proxy must resolve to direct for both probes"
+        );
+        let http_proxy = ureq::Proxy::new("http://127.0.0.1:8080").unwrap();
+        assert!(
+            resolve_effective_proxy("https://relay.example.com", Some(http_proxy.clone())).is_some()
+        );
+        assert!(
+            resolve_effective_proxy("https://127.0.0.1:8443", Some(http_proxy)).is_none(),
+            "loopback relays must bypass environment proxies"
+        );
+
+        // 5. DNS lookup honors an already-expired overall deadline.
+        let expired = Instant::now() - Duration::from_secs(1);
+        let dns_err = resolve_addrs_with_deadline("relay.example.com", 443, expired, "https://r")
+            .unwrap_err();
+        assert!(dns_err.contains("timed out"), "{dns_err}");
     }
 }
