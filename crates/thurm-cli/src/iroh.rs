@@ -516,10 +516,22 @@ fn probe_relay(relay_url: &str, allow_insecure_http: bool) -> Result<RelayCheckR
     );
     let expected_response = format!("response {challenge}");
 
+    let uri_opt = normalized.parse::<ureq::http::Uri>().ok();
+    let effective_proxy = if is_loopback_relay_url(&normalized) {
+        None
+    } else {
+        ureq::Proxy::try_from_env().filter(|p| {
+            uri_opt
+                .as_ref()
+                .is_none_or(|u| !p.is_no_proxy(u))
+        })
+    };
+
     let mut cfg_builder = ureq::Agent::config_builder()
         .timeout_global(Some(RELAY_PROBE_TIMEOUT))
         .max_redirects(0)
         .http_status_as_error(false)
+        .proxy(effective_proxy.clone())
         .tls_config(
             ureq::tls::TlsConfig::builder()
                 .provider(ureq::tls::TlsProvider::Rustls)
@@ -528,7 +540,7 @@ fn probe_relay(relay_url: &str, allow_insecure_http: bool) -> Result<RelayCheckR
                 ))
                 .build(),
         );
-    if is_loopback_relay_url(&normalized) {
+    if effective_proxy.is_none() {
         cfg_builder = cfg_builder.proxy(None);
     }
     let agent: ureq::Agent = cfg_builder.build().into();
@@ -576,7 +588,12 @@ fn probe_relay(relay_url: &str, allow_insecure_http: bool) -> Result<RelayCheckR
     // subprotocol, AND verify the initial 17-byte `FrameType::ServerChallenge` handshake frame.
     if status == 404 && normalized.starts_with("https://") {
         let base_owned = base.to_owned();
-        return probe_https_relay_websocket(&base_owned, &probe_url, normalized);
+        return probe_https_relay_websocket(
+            &base_owned,
+            &probe_url,
+            normalized,
+            effective_proxy.as_ref(),
+        );
     }
 
     Err(format!(
@@ -584,13 +601,135 @@ fn probe_relay(relay_url: &str, allow_insecure_http: bool) -> Result<RelayCheckR
     ))
 }
 
+const MAX_UPGRADE_HEADER_BYTES: usize = 16 * 1024;
+
+/// Wrapper around `TcpStream` that tightens `SO_RCVTIMEO`/`SO_SNDTIMEO` before every I/O call so
+/// the entire multi-step fallback (connect + proxy tunnel + TLS + HTTP upgrade + challenge read)
+/// strictly obeys one overall wall-clock deadline.
+struct DeadlineTcpStream {
+    inner: std::net::TcpStream,
+    deadline: Instant,
+}
+
+impl DeadlineTcpStream {
+    fn connect_host(host: &str, port: u16, deadline: Instant, label: &str) -> Result<Self, String> {
+        use std::net::{TcpStream, ToSocketAddrs as _};
+
+        let addrs: Vec<_> = (host, port)
+            .to_socket_addrs()
+            .map_err(|e| format!("resolve {host}:{port}: {e}"))?
+            .collect();
+        if addrs.is_empty() {
+            return Err(format!("resolve {host}:{port}: no addresses"));
+        }
+        let mut last_err = None;
+        for addr in addrs {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(format!("probe {label} timed out"));
+            }
+            match TcpStream::connect_timeout(&addr, remaining) {
+                Ok(inner) => return Ok(Self { inner, deadline }),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(format!(
+            "connect {label}: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "timed out".into())
+        ))
+    }
+
+    fn apply_remaining_timeout(&self) -> std::io::Result<()> {
+        let remaining = self.deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "relay probe deadline exceeded",
+            ));
+        }
+        self.inner.set_read_timeout(Some(remaining))?;
+        self.inner.set_write_timeout(Some(remaining))?;
+        Ok(())
+    }
+}
+
+impl std::io::Read for DeadlineTcpStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.apply_remaining_timeout()?;
+        self.inner.read(buf)
+    }
+}
+
+impl std::io::Write for DeadlineTcpStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.apply_remaining_timeout()?;
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.apply_remaining_timeout()?;
+        self.inner.flush()
+    }
+}
+
+trait ReadWrite: std::io::Read + std::io::Write {}
+impl<T: std::io::Read + std::io::Write> ReadWrite for T {}
+
+fn build_probe_tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    Ok(Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS protocol versions: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    ))
+}
+
+fn establish_http_connect_tunnel<S: std::io::Read + std::io::Write>(
+    mut stream: S,
+    target_authority: &str,
+    proxy_auth: Option<(&str, &str)>,
+    ws_url: &str,
+) -> Result<(S, Vec<u8>), String> {
+    use base64::Engine as _;
+
+    let mut req = format!(
+        "CONNECT {target_authority} HTTP/1.1\r\nHost: {target_authority}\r\n"
+    );
+    if let Some((user, pass)) = proxy_auth {
+        let creds = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pass}"));
+        req.push_str(&format!("Proxy-Authorization: Basic {creds}\r\n"));
+    }
+    req.push_str("\r\n");
+
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("proxy CONNECT for {ws_url} write failed: {e}"))?;
+
+    let (header_bytes, leftover) =
+        read_http_headers_bounded(&mut stream, MAX_UPGRADE_HEADER_BYTES, ws_url)?;
+    let status = parse_http_status_code(&header_bytes, ws_url)?;
+    if status != 200 {
+        return Err(format!(
+            "proxy CONNECT for {ws_url} failed with HTTP {status}"
+        ));
+    }
+    Ok((stream, leftover))
+}
+
 fn probe_https_relay_websocket(
     base: &str,
     generate_204_url: &str,
     normalized: String,
+    proxy: Option<&ureq::Proxy>,
 ) -> Result<RelayCheckReport, String> {
-    use std::net::{TcpStream, ToSocketAddrs as _};
-
     let uri: ureq::http::Uri = base
         .parse()
         .map_err(|e| format!("invalid relay URI {base}: {e}"))?;
@@ -607,62 +746,75 @@ fn probe_https_relay_websocket(
     } else {
         format!("{host_raw}:{port}")
     };
+    let target_authority = format!("{host_raw}:{port}");
 
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let tls_cfg = Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::aws_lc_rs::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("TLS protocol versions: {e}"))?
-        .with_root_certificates(roots)
-        .with_no_client_auth(),
-    );
+    let tls_cfg = build_probe_tls_config()?;
     let server_name = rustls::pki_types::ServerName::try_from(host_unbracketed.to_owned())
         .map_err(|e| format!("invalid TLS server name {host_unbracketed}: {e}"))?;
 
     let started = Instant::now();
-    let addrs: Vec<_> = (host_unbracketed, port)
-        .to_socket_addrs()
-        .map_err(|e| format!("resolve {host_unbracketed}:{port}: {e}"))?
-        .collect();
-    if addrs.is_empty() {
-        return Err(format!("resolve {host_unbracketed}:{port}: no addresses"));
-    }
-    let mut last_err = None;
-    let mut tcp = None;
-    for addr in addrs {
-        let remaining = RELAY_PROBE_TIMEOUT.saturating_sub(started.elapsed());
-        if remaining.is_zero() {
-            break;
-        }
-        match TcpStream::connect_timeout(&addr, remaining) {
-            Ok(s) => {
-                tcp = Some(s);
-                break;
+    let deadline = started + RELAY_PROBE_TIMEOUT;
+
+    let transport: Box<dyn ReadWrite> = if let Some(p) = proxy {
+        match p.protocol() {
+            ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https => {
+                let proxy_host = p.host().trim_matches(['[', ']']);
+                let proxy_port = p.port();
+                let proxy_tcp =
+                    DeadlineTcpStream::connect_host(proxy_host, proxy_port, deadline, &ws_url)?;
+                let proxy_auth = match (p.username(), p.password()) {
+                    (Some(u), Some(pw)) => Some((u, pw)),
+                    (Some(u), None) => Some((u, "")),
+                    _ => None,
+                };
+                if p.protocol() == ureq::ProxyProtocol::Https {
+                    let proxy_sni =
+                        rustls::pki_types::ServerName::try_from(proxy_host.to_owned())
+                            .map_err(|e| format!("invalid proxy TLS server name: {e}"))?;
+                    let proxy_tls_conn = rustls::ClientConnection::new(Arc::clone(&tls_cfg), proxy_sni)
+                        .map_err(|e| format!("proxy TLS init for {ws_url}: {e}"))?;
+                    let proxy_tls = rustls::StreamOwned::new(proxy_tls_conn, proxy_tcp);
+                    let (tunneled, leftover) = establish_http_connect_tunnel(
+                        proxy_tls,
+                        &target_authority,
+                        proxy_auth,
+                        &ws_url,
+                    )?;
+                    Box::new(PrefixedStream {
+                        prefix: std::io::Cursor::new(leftover),
+                        inner: tunneled,
+                    })
+                } else {
+                    let (tunneled, leftover) = establish_http_connect_tunnel(
+                        proxy_tcp,
+                        &target_authority,
+                        proxy_auth,
+                        &ws_url,
+                    )?;
+                    Box::new(PrefixedStream {
+                        prefix: std::io::Cursor::new(leftover),
+                        inner: tunneled,
+                    })
+                }
             }
-            Err(e) => last_err = Some(e),
+            other => {
+                return Err(format!(
+                    "probe {ws_url} cannot tunnel WebSocket fallback through unsupported proxy protocol {other:?}"
+                ));
+            }
         }
-    }
-    let tcp = tcp.ok_or_else(|| {
-        format!(
-            "connect {ws_url}: {}",
-            last_err
-                .map(|e| e.to_string())
-                .unwrap_or_else(|| "timed out".into())
-        )
-    })?;
-    let remaining = RELAY_PROBE_TIMEOUT.saturating_sub(started.elapsed());
-    if remaining.is_zero() {
-        return Err(format!("probe {ws_url} timed out"));
-    }
-    let _ = tcp.set_read_timeout(Some(remaining));
-    let _ = tcp.set_write_timeout(Some(remaining));
+    } else {
+        Box::new(DeadlineTcpStream::connect_host(
+            host_unbracketed,
+            port,
+            deadline,
+            &ws_url,
+        )?)
+    };
 
     let tls_conn = rustls::ClientConnection::new(tls_cfg, server_name)
         .map_err(|e| format!("TLS client init for {ws_url}: {e}"))?;
-    let tls_stream = rustls::StreamOwned::new(tls_conn, tcp);
+    let tls_stream = rustls::StreamOwned::new(tls_conn, transport);
     probe_relay_websocket_over_stream(
         tls_stream,
         &host_header,
@@ -671,9 +823,94 @@ fn probe_https_relay_websocket(
         generate_204_url,
         normalized,
         started,
+        deadline,
     )
 }
 
+struct PrefixedStream<S> {
+    prefix: std::io::Cursor<Vec<u8>>,
+    inner: S,
+}
+
+impl<S: std::io::Read> std::io::Read for PrefixedStream<S> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.prefix.read(buf)?;
+        if n > 0 {
+            return Ok(n);
+        }
+        self.inner.read(buf)
+    }
+}
+
+impl<S: std::io::Write> std::io::Write for PrefixedStream<S> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Reads HTTP response headers up to `max_bytes` strictly BEFORE allocating unbounded memory,
+/// returning `(header_bytes, leftover_body_bytes)`.
+fn read_http_headers_bounded<R: std::io::Read>(
+    reader: &mut R,
+    max_bytes: usize,
+    ws_url: &str,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let mut buf = Vec::with_capacity(1024);
+    let mut chunk = [0u8; 1024];
+    loop {
+        if let Some(pos) = find_header_end(&buf) {
+            let leftover = buf.split_off(pos);
+            return Ok((buf, leftover));
+        }
+        if buf.len() >= max_bytes {
+            return Err(format!(
+                "probe {ws_url} response headers exceeded {max_bytes} bytes"
+            ));
+        }
+        let max_read = (max_bytes - buf.len()).min(chunk.len());
+        let n = reader
+            .read(&mut chunk[..max_read])
+            .map_err(|e| format!("probe {ws_url} header read failed: {e}"))?;
+        if n == 0 {
+            return Err(format!("probe {ws_url} closed before end of headers"));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn find_header_end(buf: &[u8]) -> Option<usize> {
+    if let Some(idx) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some(idx + 4);
+    }
+    if let Some(idx) = buf.windows(2).position(|w| w == b"\n\n") {
+        return Some(idx + 2);
+    }
+    None
+}
+
+fn parse_http_status_code(header_bytes: &[u8], ws_url: &str) -> Result<u16, String> {
+    let first_line_end = header_bytes
+        .iter()
+        .position(|&b| b == b'\n')
+        .unwrap_or(header_bytes.len());
+    let first_line = std::str::from_utf8(&header_bytes[..first_line_end])
+        .map_err(|_| format!("probe {ws_url} returned non-UTF-8 HTTP status line"))?;
+    let mut parts = first_line.split_whitespace();
+    let version = parts.next().unwrap_or("");
+    let code_str = parts.next().unwrap_or("");
+    if !version.starts_with("HTTP/") {
+        return Err(format!("probe {ws_url} returned malformed HTTP status line"));
+    }
+    code_str
+        .parse::<u16>()
+        .map_err(|_| format!("probe {ws_url} returned malformed HTTP status code"))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn probe_relay_websocket_over_stream<S: std::io::Read + std::io::Write>(
     mut stream: S,
     host_header: &str,
@@ -682,9 +919,13 @@ fn probe_relay_websocket_over_stream<S: std::io::Read + std::io::Write>(
     generate_204_url: &str,
     normalized: String,
     started: Instant,
+    deadline: Instant,
 ) -> Result<RelayCheckReport, String> {
-    use std::io::{BufRead as _, BufReader};
+    use std::io::Read as _;
 
+    if Instant::now() >= deadline {
+        return Err(format!("probe {ws_url} timed out"));
+    }
     let req = format!(
         "GET {path_prefix}/relay HTTP/1.1\r\n\
          Host: {host_header}\r\n\
@@ -699,19 +940,9 @@ fn probe_relay_websocket_over_stream<S: std::io::Read + std::io::Write>(
         .and_then(|_| stream.flush())
         .map_err(|e| format!("probe {ws_url} write failed: {e}"))?;
 
-    let mut reader = BufReader::new(stream);
-    let mut status_line = String::new();
-    let n = reader
-        .read_line(&mut status_line)
-        .map_err(|e| format!("probe {ws_url} status read failed: {e}"))?;
-    if n == 0 {
-        return Err(format!("probe {ws_url} closed before HTTP status"));
-    }
-    let ws_status: u16 = status_line
-        .split_whitespace()
-        .nth(1)
-        .and_then(|s| s.parse().ok())
-        .ok_or_else(|| format!("probe {ws_url} invalid HTTP status line: {}", status_line.trim()))?;
+    let (header_bytes, leftover) =
+        read_http_headers_bounded(&mut stream, MAX_UPGRADE_HEADER_BYTES, ws_url)?;
+    let ws_status = parse_http_status_code(&header_bytes, ws_url)?;
     if (300..400).contains(&ws_status) {
         return Err(format!(
             "relay probe {ws_url} returned redirect HTTP {ws_status} (redirects are not followed)"
@@ -721,21 +952,9 @@ fn probe_relay_websocket_over_stream<S: std::io::Read + std::io::Write>(
     let mut upgrade_ok = false;
     let mut accept_ok = false;
     let mut negotiated_proto: Option<String> = None;
-    let mut header_bytes = 0usize;
-    let mut line = String::new();
-    loop {
-        line.clear();
-        let read = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("probe {ws_url} header read failed: {e}"))?;
-        if read == 0 {
-            return Err(format!("probe {ws_url} closed before end of headers"));
-        }
-        header_bytes += read;
-        if header_bytes > 16 * 1024 {
-            return Err(format!("probe {ws_url} response headers exceeded 16 KiB"));
-        }
-        if line == "\r\n" || line == "\n" {
+    let header_text = String::from_utf8_lossy(&header_bytes);
+    for line in header_text.lines().skip(1) {
+        if line.is_empty() {
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
@@ -762,7 +981,11 @@ fn probe_relay_websocket_over_stream<S: std::io::Read + std::io::Write>(
         ));
     }
 
-    read_iroh_server_challenge_frame(&mut reader).map_err(|e| {
+    if Instant::now() >= deadline {
+        return Err(format!("probe {ws_url} timed out"));
+    }
+    let mut framed = std::io::Cursor::new(leftover).chain(stream);
+    read_iroh_server_challenge_frame(&mut framed).map_err(|e| {
         format!(
             "relay probe {ws_url} upgraded to WebSocket (protocol={negotiated_proto:?}) but \
              did not send a valid Iroh ServerChallenge handshake frame: {e}"
@@ -1289,15 +1512,19 @@ endpoint_id = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6"
         let host = addr.to_string();
         let probe_once = || {
             let tcp = std::net::TcpStream::connect(addr).unwrap();
-            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            let now = Instant::now();
             probe_relay_websocket_over_stream(
-                tcp,
+                DeadlineTcpStream {
+                    inner: tcp,
+                    deadline: now + Duration::from_secs(5),
+                },
                 &host,
                 "",
                 &ws_url,
                 &gen204,
                 base.clone(),
-                Instant::now(),
+                now,
+                now + Duration::from_secs(5),
             )
         };
 
@@ -1317,5 +1544,94 @@ endpoint_id = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6"
         assert!(!ok.challenge_verified);
 
         server.join().unwrap();
+    }
+
+    #[test]
+    fn relay_websocket_probe_bounds_headers_sanitizes_status_and_supports_connect_proxy() {
+        use std::io::{BufRead as _, BufReader, Cursor, Write as _};
+        use std::net::TcpListener;
+
+        // 1. Oversized status line without CRLF is rejected strictly at MAX_UPGRADE_HEADER_BYTES.
+        let huge = vec![b'A'; MAX_UPGRADE_HEADER_BYTES + 1024];
+        let mut cursor = Cursor::new(huge);
+        let err = read_http_headers_bounded(&mut cursor, MAX_UPGRADE_HEADER_BYTES, "https://r")
+            .unwrap_err();
+        assert!(err.contains("exceeded"), "{err}");
+
+        // 2. Malformed status line containing ANSI escape sequences never leaks into error output.
+        let malicious = b"\x1b[31mFAKE_TERMINAL_INJECTION\r\n\r\n";
+        let err = parse_http_status_code(malicious, "https://r").unwrap_err();
+        assert!(!err.contains('\x1b') && !err.contains("FAKE_TERMINAL"), "{err}");
+
+        // 3. HTTP CONNECT proxy tunnel routes /relay upgrade + ServerChallenge cleanly.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let proxy_thread = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut connect_line = String::new();
+            reader.read_line(&mut connect_line).unwrap();
+            assert_eq!(connect_line.trim(), "CONNECT relay.example.com:443 HTTP/1.1");
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap() > 0 {
+                if line == "\r\n" || line == "\n" {
+                    break;
+                }
+                line.clear();
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                .unwrap();
+            // After tunnel established, serve the WebSocket 101 + ServerChallenge frame.
+            let mut ws_req = String::new();
+            reader.read_line(&mut ws_req).unwrap();
+            assert!(ws_req.starts_with("GET /relay "), "{ws_req}");
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" || line == "\n" {
+                    break;
+                }
+            }
+            let resp = format!(
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: upgrade\r\nSec-WebSocket-Accept: {WS_PROBE_EXPECTED_ACCEPT}\r\nSec-WebSocket-Protocol: iroh-relay-v3\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+            let mut frame = [0u8; 19];
+            frame[0] = 0x82;
+            frame[1] = 0x11;
+            frame[2] = 0x00;
+            frame[3..19].copy_from_slice(&[0x99; 16]);
+            stream.write_all(&frame).unwrap();
+        });
+
+        let now = Instant::now();
+        let deadline = now + Duration::from_secs(5);
+        let proxy_tcp =
+            DeadlineTcpStream::connect_host("127.0.0.1", addr.port(), deadline, "https://relay.example.com/relay")
+                .unwrap();
+        let (tunneled, leftover) = establish_http_connect_tunnel(
+            proxy_tcp,
+            "relay.example.com:443",
+            None,
+            "https://relay.example.com/relay",
+        )
+        .unwrap();
+        let report = probe_relay_websocket_over_stream(
+            PrefixedStream {
+                prefix: Cursor::new(leftover),
+                inner: tunneled,
+            },
+            "relay.example.com",
+            "",
+            "https://relay.example.com/relay",
+            "https://relay.example.com/generate_204",
+            "https://relay.example.com".into(),
+            now,
+            deadline,
+        )
+        .expect("proxied /relay upgrade + ServerChallenge must succeed");
+        assert_eq!(report.status, 101);
+        assert_eq!(report.probe_mode, "websocket");
+        proxy_thread.join().unwrap();
     }
 }
