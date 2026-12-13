@@ -1106,4 +1106,323 @@ final class SharedRendererHardeningTests: XCTestCase {
             GlyphCache.strokeWidthPixels(for: font24, thicken: 0.5)
         )
     }
+
+    // MARK: - 6. Predictive local echo overlay
+
+    private func readTexturePixels(_ texture: MTLTexture) -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: texture.width * texture.height * 4)
+        texture.getBytes(
+            &bytes,
+            bytesPerRow: texture.width * 4,
+            from: MTLRegionMake2D(0, 0, texture.width, texture.height),
+            mipmapLevel: 0
+        )
+        return bytes
+    }
+
+    private func applyEchoTestFrame(
+        to renderer: TerminalRenderer,
+        lines: [String],
+        cols: Int,
+        cursorRow: Int = 0,
+        cursorCol: Int = 0,
+        modes: UInt32 = TermMode.showCursor,
+        displayOffset: UInt32 = 0,
+        fg: UInt32 = 0xFFFFFF,
+        bg: UInt32 = 0x101010,
+        cursorColor: UInt32 = 0x00D040
+    ) {
+        var info = thurm_grid_info()
+        info.cols = UInt16(cols)
+        info.rows = UInt16(lines.count)
+        info.cursor_row = UInt16(cursorRow)
+        info.cursor_col = UInt16(cursorCol)
+        info.cursor_shape = CursorShapeCode.block
+        info.cursor_color = cursorColor
+        info.cursor_text_color = bg
+        info.modes = modes
+        info.display_offset = displayOffset
+        info.foreground = fg
+        info.background = bg
+        info.dirty_rows = UInt64.max
+
+        let cells: [thurm_cell] = lines.flatMap { line in
+            let scalars = Array(line.unicodeScalars.prefix(cols))
+            return (0..<cols).map { c in
+                var cell = thurm_cell()
+                cell.ch = c < scalars.count ? scalars[c].value : 0x20
+                cell.fg = fg
+                cell.bg = bg
+                cell.ul = kNoColor
+                cell.flags = CellFlag.defaultBackground
+                return cell
+            }
+        }
+        renderer.snapshot.applyTestFrame(info: info, cells: cells)
+    }
+
+    private func cellPixels(
+        _ pixels: [UInt8],
+        texWidth: Int,
+        col: Int,
+        row: Int,
+        cw: Int,
+        ch: Int,
+        yRange: Range<Int>? = nil
+    ) -> [(b: UInt8, g: UInt8, r: UInt8, a: UInt8)] {
+        let ys = yRange ?? (0..<ch)
+        var out: [(UInt8, UInt8, UInt8, UInt8)] = []
+        out.reserveCapacity(cw * ys.count)
+        let x0 = col * cw
+        let y0 = row * ch
+        for dy in ys {
+            let py = y0 + dy
+            for dx in 0..<cw {
+                let idx = (py * texWidth + (x0 + dx)) * 4
+                out.append((pixels[idx], pixels[idx + 1], pixels[idx + 2], pixels[idx + 3]))
+            }
+        }
+        return out
+    }
+
+    func testLocalEchoRendersGlyphUnderlineAndShiftsBlockCursor() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let renderer = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+        let cols = 8
+        let cw = shaper.cellWidth
+        let ch = shaper.cellHeight
+        let texW = cols * cw
+        let texH = ch
+
+        applyEchoTestFrame(to: renderer, lines: [">       "], cols: cols, cursorRow: 0, cursorCol: 2)
+
+        let layer = HardeningMetalLayer()
+        layer.device = ctx.device
+        layer.textureWidth = texW
+        layer.textureHeight = texH
+
+        var params = makeParams(shaper: shaper, viewportWidth: texW, viewportHeight: texH)
+        params.cursorOn = true
+        params.focused = true
+
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        ctx.waitForGPU()
+        let basePixels = readTexturePixels(try XCTUnwrap(layer.lastDrawable?.texture))
+
+        // Baseline: col 2 has the green block cursor fill; col 3 is pure dark background.
+        let baseCol2 = cellPixels(basePixels, texWidth: texW, col: 2, row: 0, cw: cw, ch: ch)
+        XCTAssertTrue(baseCol2.contains { $0.g > 180 && $0.r < 40 }, "baseline cursor should fill col 2")
+        let baseCol3 = cellPixels(basePixels, texWidth: texW, col: 3, row: 0, cw: cw, ch: ch)
+        XCTAssertTrue(baseCol3.allSatisfy { $0.r == 0x10 && $0.g == 0x10 && $0.b == 0x10 },
+                      "baseline col 3 should be untouched background")
+
+        // Apply predicted 'M' with underline at col 2 and shift cursor to col 3.
+        params.localEcho = LocalEchoOverlay(
+            row: 0,
+            cells: [LocalEchoCell(col: 2, scalar: UInt32(UnicodeScalar("M").value), underlined: true)],
+            cursorCol: 3
+        )
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        ctx.waitForGPU()
+        let echoPixels = readTexturePixels(try XCTUnwrap(layer.lastDrawable?.texture))
+
+        let echoCol2Glyph = cellPixels(
+            echoPixels, texWidth: texW, col: 2, row: 0, cw: cw, ch: ch, yRange: 0..<shaper.baseline
+        )
+        XCTAssertTrue(
+            echoCol2Glyph.contains { $0.r > 120 && $0.g > 120 && $0.b > 120 },
+            "predicted 'M' should render bright foreground glyph pixels at col 2"
+        )
+        let echoCol2Full = cellPixels(echoPixels, texWidth: texW, col: 2, row: 0, cw: cw, ch: ch)
+        XCTAssertFalse(
+            echoCol2Full.contains { $0.g > 180 && $0.r < 40 },
+            "old cursor col 2 must no longer have block cursor fill"
+        )
+
+        let ulThickness = max(1, shaper.lineThickness)
+        let ulY = min(shaper.baseline + shaper.underlineOffset, ch - ulThickness)
+        let echoCol2Underline = cellPixels(
+            echoPixels, texWidth: texW, col: 2, row: 0, cw: cw, ch: ch, yRange: ulY..<(ulY + ulThickness)
+        )
+        XCTAssertTrue(
+            echoCol2Underline.allSatisfy { $0.r > 60 && $0.r < 180 && $0.g > 60 && $0.g < 180 && $0.b > 60 && $0.b < 180 },
+            "underlined predicted cell should render a subtle semi-transparent underline below baseline"
+        )
+
+        let echoCol3 = cellPixels(echoPixels, texWidth: texW, col: 3, row: 0, cw: cw, ch: ch)
+        XCTAssertTrue(
+            echoCol3.contains { $0.g > 180 && $0.r < 40 },
+            "block cursor should shift to speculative cursorCol 3"
+        )
+        XCTAssertEqual(renderer.snapshot.cell(col: 2, row: 0)?.ch, 0x20,
+                       "localEcho must not mutate committed snapshot cells")
+    }
+
+    func testLocalEchoSpeculativeEraseClearsVisibleGlyphPixels() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let renderer = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+        let cols = 8
+        let cw = shaper.cellWidth
+        let ch = shaper.cellHeight
+        let texW = cols * cw
+        let texH = ch
+
+        applyEchoTestFrame(to: renderer, lines: ["> ABC   "], cols: cols, cursorRow: 0, cursorCol: 5)
+
+        let layer = HardeningMetalLayer()
+        layer.device = ctx.device
+        layer.textureWidth = texW
+        layer.textureHeight = texH
+
+        var params = makeParams(shaper: shaper, viewportWidth: texW, viewportHeight: texH)
+        params.cursorOn = true
+        params.focused = true
+
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        ctx.waitForGPU()
+        let basePixels = readTexturePixels(try XCTUnwrap(layer.lastDrawable?.texture))
+        let baseCol3 = cellPixels(basePixels, texWidth: texW, col: 3, row: 0, cw: cw, ch: ch)
+        XCTAssertTrue(baseCol3.contains { $0.r > 120 && $0.g > 120 && $0.b > 120 },
+                      "baseline col 3 ('B') should have visible glyph pixels")
+
+        // Speculative erase (scalar: 0) at col 3 should blank the cell without drawing an underline.
+        params.localEcho = LocalEchoOverlay(
+            row: 0,
+            cells: [LocalEchoCell(col: 3, scalar: 0, underlined: true)],
+            cursorCol: 5
+        )
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        ctx.waitForGPU()
+        let erasedPixels = readTexturePixels(try XCTUnwrap(layer.lastDrawable?.texture))
+
+        let erasedCol3 = cellPixels(erasedPixels, texWidth: texW, col: 3, row: 0, cw: cw, ch: ch)
+        XCTAssertTrue(
+            erasedCol3.allSatisfy { $0.r == 0x10 && $0.g == 0x10 && $0.b == 0x10 },
+            "speculative erase (scalar: 0) must clear all visible glyph and underline pixels at col 3"
+        )
+        let intactCol4 = cellPixels(erasedPixels, texWidth: texW, col: 4, row: 0, cw: cw, ch: ch)
+        XCTAssertTrue(intactCol4.contains { $0.r > 120 && $0.g > 120 && $0.b > 120 },
+                      "neighboring col 4 ('C') must remain intact")
+    }
+
+    func testClearingLocalEchoInvalidatesCacheAndRestoresOriginalPixels() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let renderer = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+        let cols = 8
+        let cw = shaper.cellWidth
+        let ch = shaper.cellHeight
+        let texW = cols * cw
+        let texH = ch
+
+        applyEchoTestFrame(to: renderer, lines: ["> hi    "], cols: cols, cursorRow: 0, cursorCol: 4)
+
+        let layer = HardeningMetalLayer()
+        layer.device = ctx.device
+        layer.textureWidth = texW
+        layer.textureHeight = texH
+
+        var params = makeParams(shaper: shaper, viewportWidth: texW, viewportHeight: texH)
+        params.cursorOn = true
+        params.focused = true
+
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        ctx.waitForGPU()
+        let baselinePixels = readTexturePixels(try XCTUnwrap(layer.lastDrawable?.texture))
+
+        params.localEcho = LocalEchoOverlay(
+            row: 0,
+            cells: [
+                LocalEchoCell(col: 4, scalar: UInt32(UnicodeScalar("X").value), underlined: true),
+                LocalEchoCell(col: 5, scalar: UInt32(UnicodeScalar("Y").value), underlined: true),
+            ],
+            cursorCol: 6
+        )
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        ctx.waitForGPU()
+        XCTAssertEqual(renderer.lastRebuiltRowCount, 1)
+        let echoPixels = readTexturePixels(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertNotEqual(echoPixels, baselinePixels)
+
+        // Identical overlay on the next frame reuses the cached row without rebuilding.
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        XCTAssertEqual(renderer.lastRebuiltRowCount, 0)
+
+        // Clearing localEcho back to nil invalidates the cached row and restores original pixels cleanly.
+        params.localEcho = nil
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        ctx.waitForGPU()
+        XCTAssertEqual(renderer.lastRebuiltRowCount, 1)
+        let restoredPixels = readTexturePixels(try XCTUnwrap(layer.lastDrawable?.texture))
+        XCTAssertEqual(restoredPixels, baselinePixels,
+                       "clearing localEcho must restore exact baseline pixels with no leftover text or underline")
+    }
+
+    func testLocalEchoIgnoredInAltScreenScrollbackAndSmoothScroll() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let renderer = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+        let cols = 8
+        let cw = shaper.cellWidth
+        let ch = shaper.cellHeight
+        let texW = cols * cw
+        let texH = ch
+
+        let layer = HardeningMetalLayer()
+        layer.device = ctx.device
+        layer.textureWidth = texW
+        layer.textureHeight = texH
+
+        let overlay = LocalEchoOverlay(
+            row: 0,
+            cells: [LocalEchoCell(col: 2, scalar: UInt32(UnicodeScalar("Z").value), underlined: true)],
+            cursorCol: 3
+        )
+
+        func renderPair(modes: UInt32, displayOffset: UInt32, scrollY: Float) throws -> (base: [UInt8], withEcho: [UInt8]) {
+            applyEchoTestFrame(
+                to: renderer,
+                lines: [">       "],
+                cols: cols,
+                cursorRow: 0,
+                cursorCol: 2,
+                modes: modes,
+                displayOffset: displayOffset
+            )
+            var params = makeParams(shaper: shaper, viewportWidth: texW, viewportHeight: texH, scrollY: scrollY)
+            params.cursorOn = true
+            params.focused = true
+
+            XCTAssertTrue(renderer.draw(layer: layer, params: params))
+            ctx.waitForGPU()
+            let base = readTexturePixels(try XCTUnwrap(layer.lastDrawable?.texture))
+
+            params.localEcho = overlay
+            XCTAssertTrue(renderer.draw(layer: layer, params: params))
+            ctx.waitForGPU()
+            let withEcho = readTexturePixels(try XCTUnwrap(layer.lastDrawable?.texture))
+            return (base, withEcho)
+        }
+
+        // Control: primary screen at displayOffset == 0 and scrollY == 0 applies localEcho.
+        let active = try renderPair(modes: TermMode.showCursor, displayOffset: 0, scrollY: 0)
+        XCTAssertNotEqual(active.withEcho, active.base)
+
+        // Alt-screen ignores localEcho.
+        let alt = try renderPair(modes: TermMode.showCursor | TermMode.altScreen, displayOffset: 0, scrollY: 0)
+        XCTAssertEqual(alt.withEcho, alt.base, "localEcho must be ignored when TermMode.altScreen is set")
+
+        // Scrolled-back history (display_offset > 0) ignores localEcho.
+        let scrollback = try renderPair(modes: TermMode.showCursor, displayOffset: 3, scrollY: 0)
+        XCTAssertEqual(scrollback.withEcho, scrollback.base, "localEcho must be ignored when display_offset > 0")
+
+        // Non-zero smooth scroll (both integer and fractional scrollY) ignores localEcho.
+        let intScroll = try renderPair(modes: TermMode.showCursor, displayOffset: 0, scrollY: 4)
+        XCTAssertEqual(intScroll.withEcho, intScroll.base, "localEcho must be ignored when integer scrollY != 0")
+
+        let fracScroll = try renderPair(modes: TermMode.showCursor, displayOffset: 0, scrollY: 3.5)
+        XCTAssertEqual(fracScroll.withEcho, fracScroll.base, "localEcho must be ignored when fractional scrollY != 0")
+    }
 }
