@@ -266,9 +266,13 @@ impl Ssh {
     }
 
     /// Temporary administrative SSH tunnel command for short-lived pairing/status/revocation
-    /// sessions. Uses `StreamLocalBindUnlink=no` so an inherited Unix-socket `LocalForward` from
-    /// the host's SSH config never unlinks a live workspace tunnel's listener (the caller removes
-    /// its own fresh temporary local socket path before invoking SSH).
+    /// sessions. Places `StreamLocalBindUnlink=no` and `ExitOnForwardFailure=no` BEFORE `-F` and
+    /// `self.extra` so OpenSSH's first-match-wins precedence ensures:
+    /// - an inherited Unix-socket `LocalForward` from the host's SSH config never unlinks a live
+    ///   workspace tunnel's listener (the caller removes its own fresh temporary local socket path
+    ///   before invoking SSH), and
+    /// - an occupied inherited `LocalForward` never aborts the admin tunnel when `Host` config or
+    ///   extra options set `ExitOnForwardFailure yes`.
     pub fn try_admin_tunnel_command(&self, local: &Path, remote: &str) -> Result<Command, String> {
         self.try_tunnel_command_inner(local, remote, None, false)
     }
@@ -281,26 +285,30 @@ impl Ssh {
         stream_local_bind_unlink: bool,
     ) -> Result<Command, String> {
         let mut cmd = Command::new(&self.program);
+        if !stream_local_bind_unlink {
+            cmd.args([
+                "-o",
+                "StreamLocalBindUnlink=no",
+                "-o",
+                "ExitOnForwardFailure=no",
+            ]);
+        }
         cmd.args(self.try_base_args_with_connect_timeout(connect_timeout_secs.unwrap_or(15))?)
-            .args([
-                "-N",
-                "-T",
-                "-o",
-                if stream_local_bind_unlink {
-                    "StreamLocalBindUnlink=yes"
-                } else {
-                    "StreamLocalBindUnlink=no"
-                },
-                "-o",
-                "StreamLocalBindMask=0177",
-                // Behind the extra options (`THURM_SSH_OPTIONS`), which ssh reads first: a
-                // `Compression=yes` there wins.
-                "-o",
-                "Compression=no",
-                "-L",
-            ])
-            .arg(format!("{}:{remote}", local.display()))
-            .arg(&self.target);
+            .args(["-N", "-T"]);
+        if stream_local_bind_unlink {
+            cmd.args(["-o", "StreamLocalBindUnlink=yes"]);
+        }
+        cmd.args([
+            "-o",
+            "StreamLocalBindMask=0177",
+            // Behind the extra options (`THURM_SSH_OPTIONS`), which ssh reads first: a
+            // `Compression=yes` there wins.
+            "-o",
+            "Compression=no",
+            "-L",
+        ])
+        .arg(format!("{}:{remote}", local.display()))
+        .arg(&self.target);
         Ok(cmd)
     }
 
@@ -1014,7 +1022,24 @@ mod tests {
 
     #[test]
     fn admin_tunnel_disables_stream_local_bind_unlink_while_workspace_tunnel_keeps_it() {
-        let ssh = Ssh::new("me@box").unwrap();
+        let dir = std::env::temp_dir().join(format!("tp-adm-ssh-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = dir.join("ssh_config");
+        std::fs::write(
+            &cfg,
+            "Host box\n  HostName 127.0.0.1\n  User me\n  StreamLocalBindUnlink yes\n  ExitOnForwardFailure yes\n  LocalForward /tmp/live-workspace-fwd.sock /tmp/remote-fwd.sock\n",
+        )
+        .unwrap();
+
+        let mut ssh = Ssh::new("box").unwrap();
+        ssh.config = cfg;
+        ssh.extra = vec![
+            "-o".into(),
+            "StreamLocalBindUnlink=yes".into(),
+            "-o".into(),
+            "ExitOnForwardFailure=yes".into(),
+        ];
         let local = Path::new("/tmp/admin-probe.sock");
         let remote = "/run/user/1000/thurm.sock";
 
@@ -1023,15 +1048,54 @@ mod tests {
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
+        let unlink_no_idx = admin_args
+            .iter()
+            .position(|a| a == "StreamLocalBindUnlink=no")
+            .expect("admin tunnel must set StreamLocalBindUnlink=no");
+        let exit_no_idx = admin_args
+            .iter()
+            .position(|a| a == "ExitOnForwardFailure=no")
+            .expect("admin tunnel must set ExitOnForwardFailure=no");
+        let extra_unlink_yes_idx = admin_args
+            .iter()
+            .position(|a| a == "StreamLocalBindUnlink=yes")
+            .expect("extra options remain present after early overrides");
+        let extra_exit_yes_idx = admin_args
+            .iter()
+            .position(|a| a == "ExitOnForwardFailure=yes")
+            .expect("extra options remain present after early overrides");
         assert!(
-            admin_args.iter().any(|a| a == "StreamLocalBindUnlink=no"),
-            "temporary admin tunnel must set StreamLocalBindUnlink=no: {admin_args:?}"
+            unlink_no_idx < extra_unlink_yes_idx,
+            "StreamLocalBindUnlink=no must precede extra options: {admin_args:?}"
         );
         assert!(
-            !admin_args.iter().any(|a| a == "StreamLocalBindUnlink=yes"),
-            "temporary admin tunnel must not enable StreamLocalBindUnlink=yes: {admin_args:?}"
+            exit_no_idx < extra_exit_yes_idx,
+            "ExitOnForwardFailure=no must precede extra options: {admin_args:?}"
         );
 
+        // Verify OpenSSH's own option parser resolves both to `no` despite config + extra options.
+        if Command::new("ssh").arg("-V").output().is_ok() {
+            let mut g_args = admin_args.clone();
+            g_args.insert(0, "-G".into());
+            let out = Command::new("ssh").args(&g_args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "ssh -G failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                stdout.lines().any(|l| l == "streamlocalbindunlink no"),
+                "expected streamlocalbindunlink no in ssh -G output:\n{stdout}"
+            );
+            assert!(
+                stdout.lines().any(|l| l == "exitonforwardfailure no"),
+                "expected exitonforwardfailure no in ssh -G output:\n{stdout}"
+            );
+        }
+
+        // Workspace tunnel keeps its existing behavior (`StreamLocalBindUnlink=yes` and no forced
+        // `ExitOnForwardFailure=no`).
         let workspace_cmd = ssh.try_tunnel_command(local, remote).unwrap();
         let workspace_args: Vec<String> = workspace_cmd
             .get_args()
@@ -1043,5 +1107,13 @@ mod tests {
                 .any(|a| a == "StreamLocalBindUnlink=yes"),
             "workspace tunnel must keep StreamLocalBindUnlink=yes: {workspace_args:?}"
         );
+        assert!(
+            !workspace_args
+                .iter()
+                .any(|a| a == "ExitOnForwardFailure=no"),
+            "workspace tunnel must not force ExitOnForwardFailure=no: {workspace_args:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
