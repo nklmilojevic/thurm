@@ -6,23 +6,36 @@ import {
   IrohTransportSocket,
   type IrohRuntime,
   type IrohWebClientHandle,
-  classifyIrohCloseReason,
+  classifyIrohCloseKind,
   createIrohConnDeps,
+  defaultBrowserLabel,
   formatAuthorizeCommand,
+  formatIrohLiveAnnouncement,
+  irohBootstrapChanged,
   loadOrCreateBrowserSeed,
   parseIrohHash,
   validateIrohRelayUrl,
 } from "./iroh-transport";
 
 const VALID_ID = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
+const OTHER_ID = "be58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b7";
 const BROWSER_ID = "1111111111111111111111111111111111111111111111111111111111111111";
+const BROWSER_ID_2 = "2222222222222222222222222222222222222222222222222222222222222222";
 
-test("parseIrohHash returns none when #iroh is absent", () => {
+async function flushMicrotasks(n = 6) {
+  for (let i = 0; i < n; i++) {
+    await Promise.resolve();
+  }
+}
+
+test("parseIrohHash returns none when #iroh is absent, even with malformed relay fragment", () => {
   expect(parseIrohHash("")).toEqual({ kind: "none" });
   expect(parseIrohHash("#pane=3")).toEqual({ kind: "none" });
+  expect(parseIrohHash("#relay=%E0%A4%A")).toEqual({ kind: "none" });
+  expect(parseIrohHash("#relay=http://insecure.example")).toEqual({ kind: "none" });
 });
 
-test("parseIrohHash validates endpoint ID and optional HTTPS relay URL", () => {
+test("parseIrohHash validates endpoint ID, rejects all-zero ID, and enforces HTTPS relay parity", () => {
   expect(parseIrohHash(`#iroh=${VALID_ID}`)).toEqual({
     kind: "valid",
     target: { endpointId: VALID_ID, relayUrl: null },
@@ -35,6 +48,7 @@ test("parseIrohHash validates endpoint ID and optional HTTPS relay URL", () => {
   });
 
   expect(parseIrohHash("#iroh=not-hex").kind).toBe("invalid");
+  expect(parseIrohHash(`#iroh=${"0".repeat(64)}`).kind).toBe("invalid");
   expect(parseIrohHash(`#iroh=${VALID_ID.toUpperCase()}`).kind).toBe("invalid");
   expect(parseIrohHash(`#iroh=${VALID_ID}&relay=${encodeURIComponent("http://relay.example.com")}`).kind).toBe(
     "invalid",
@@ -45,18 +59,41 @@ test("parseIrohHash validates endpoint ID and optional HTTPS relay URL", () => {
   expect(
     parseIrohHash(`#iroh=${VALID_ID}&relay=${encodeURIComponent("https://relay.example.com?token=1")}`).kind,
   ).toBe("invalid");
+  // Bare trailing ? or # must also be rejected to match Rust's validate_iroh_relay_url.
+  expect(parseIrohHash(`#iroh=${VALID_ID}&relay=${encodeURIComponent("https://relay.example.com?")}`).kind).toBe(
+    "invalid",
+  );
+  expect(parseIrohHash(`#iroh=${VALID_ID}&relay=${encodeURIComponent("https://relay.example.com#")}`).kind).toBe(
+    "invalid",
+  );
   expect(parseIrohHash(`#iroh=%E0%A4%A`).kind).toBe("invalid");
 });
 
-test("validateIrohRelayUrl rejects control chars, non-https, userinfo, query, and fragment", () => {
+test("validateIrohRelayUrl rejects control chars, non-https, userinfo, query, fragment, and bare ?/#", () => {
   expect(validateIrohRelayUrl("https://relay.example.com").ok).toBe(true);
   expect(validateIrohRelayUrl("http://relay.example.com").ok).toBe(false);
   expect(validateIrohRelayUrl("javascript:alert(1)").ok).toBe(false);
   expect(validateIrohRelayUrl("https://relay.example.com#frag").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://relay.example.com?").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://relay.example.com#").ok).toBe(false);
   expect(validateIrohRelayUrl("https://relay.example.com/path\n").ok).toBe(false);
 });
 
-test("loadOrCreateBrowserSeed persists valid 32-byte seed and regenerates corrupt/zero seeds", () => {
+test("irohBootstrapChanged detects mode and target transitions while ignoring unrelated hashes", () => {
+  const none = parseIrohHash("");
+  const unrelated = parseIrohHash("#pane=2");
+  const t1 = parseIrohHash(`#iroh=${VALID_ID}`);
+  const t2 = parseIrohHash(`#iroh=${OTHER_ID}`);
+  const t1Relay = parseIrohHash(`#iroh=${VALID_ID}&relay=${encodeURIComponent("https://relay.example.com")}`);
+
+  expect(irohBootstrapChanged(none, unrelated)).toBe(false);
+  expect(irohBootstrapChanged(none, t1)).toBe(true);
+  expect(irohBootstrapChanged(t1, t1)).toBe(false);
+  expect(irohBootstrapChanged(t1, t2)).toBe(true);
+  expect(irohBootstrapChanged(t1, t1Relay)).toBe(true);
+});
+
+test("loadOrCreateBrowserSeed persists valid 32-byte seed, regenerates corrupt/zero, and handles throwing localStorage getter", () => {
   const store = new Map<string, string>();
   const storage = {
     getItem: (k: string) => store.get(k) ?? null,
@@ -91,29 +128,88 @@ test("loadOrCreateBrowserSeed persists valid 32-byte seed and regenerates corrup
     return buf;
   });
   expect(seed3[0]).toBe(0x55);
+
+  // Explicit null skips storage cleanly.
+  const seedNull = loadOrCreateBrowserSeed(null, (buf) => {
+    buf.fill(0x77);
+    return buf;
+  });
+  expect(seedNull[0]).toBe(0x77);
+
+  // Throwing globalThis.localStorage getter falls back to in-memory seed instead of throwing.
+  const origDesc = Object.getOwnPropertyDescriptor(globalThis, "localStorage");
+  Object.defineProperty(globalThis, "localStorage", {
+    configurable: true,
+    get() {
+      throw new DOMException("Storage disabled", "SecurityError");
+    },
+  });
+  try {
+    const seedFallback = loadOrCreateBrowserSeed(undefined, (buf) => {
+      buf.fill(0x99);
+      return buf;
+    });
+    expect(seedFallback[0]).toBe(0x99);
+  } finally {
+    if (origDesc) {
+      Object.defineProperty(globalThis, "localStorage", origDesc);
+    } else {
+      delete (globalThis as { localStorage?: unknown }).localStorage;
+    }
+  }
 });
 
-test("formatAuthorizeCommand uses -- and POSIX single-quoting", () => {
-  expect(formatAuthorizeCommand(BROWSER_ID)).toBe(`thurm iroh authorize -- 'browser' ${BROWSER_ID}`);
+test("formatAuthorizeCommand derives distinct per-browser labels and POSIX single-quotes", () => {
+  expect(defaultBrowserLabel(BROWSER_ID)).not.toBe(defaultBrowserLabel(BROWSER_ID_2));
+  expect(formatAuthorizeCommand(BROWSER_ID)).toBe(`thurm iroh authorize -- 'browser-11111111' ${BROWSER_ID}`);
+  expect(formatAuthorizeCommand(BROWSER_ID_2)).toBe(`thurm iroh authorize -- 'browser-22222222' ${BROWSER_ID_2}`);
   expect(formatAuthorizeCommand(BROWSER_ID, "o'reilly $(rm -rf /)")).toBe(
     `thurm iroh authorize -- 'o'\\''reilly $(rm -rf /)' ${BROWSER_ID}`,
   );
 });
 
-test("classifyIrohCloseReason maps unauthorized and revoked to 4403", () => {
-  expect(classifyIrohCloseReason("unauthorized")).toEqual({ code: 4403, authRequired: true });
-  expect(classifyIrohCloseReason("revoked")).toEqual({ code: 4403, authRequired: true });
-  expect(classifyIrohCloseReason("network timeout")).toEqual({ code: 1006, authRequired: false });
+test("classifyIrohCloseKind uses structured close kinds, never arbitrary error substrings", () => {
+  expect(classifyIrohCloseKind("unauthorized")).toEqual({ code: 4403, authRequired: true, tabConflict: false });
+  expect(classifyIrohCloseKind("revoked")).toEqual({ code: 4403, authRequired: true, tabConflict: false });
+  expect(classifyIrohCloseKind("tab_conflict")).toEqual({ code: 4409, authRequired: false, tabConflict: true });
+  expect(classifyIrohCloseKind("closed")).toEqual({ code: 1006, authRequired: false, tabConflict: false });
+  // Arbitrary string containing "unauthorized" or "revoked" is NOT treated as an auth denial.
+  expect(classifyIrohCloseKind("TLS certificate revoked by CA")).toEqual({
+    code: 1006,
+    authRequired: false,
+    tabConflict: false,
+  });
 });
 
-test("IrohTransportSocket bridges frames, copies slice cleanly, and stops reconnect on 4403", async () => {
+test("formatIrohLiveAnnouncement provides accessible status messages for auth, conflict, and error", () => {
+  expect(formatIrohLiveAnnouncement({ kind: "hidden" })).toBe("");
+  expect(
+    formatIrohLiveAnnouncement({
+      kind: "auth-required",
+      targetEndpointId: VALID_ID,
+      localEndpointId: BROWSER_ID,
+      detail: "unauthorized",
+    }),
+  ).toContain("authorization required");
+  expect(
+    formatIrohLiveAnnouncement({
+      kind: "tab-conflict",
+      targetEndpointId: VALID_ID,
+      localEndpointId: BROWSER_ID,
+      detail: "Another tab holds this identity.",
+    }),
+  ).toContain("Another tab");
+});
+
+test("IrohTransportSocket bridges frames, copies slice cleanly, and stops reconnect on structured revoked close", async () => {
   const callbacks: {
     onMsg: ((bytes: Uint8Array) => void) | null;
-    onClose: ((reason: string) => void) | null;
+    onClose: ((kind: string, detail: string) => void) | null;
   } = { onMsg: null, onClose: null };
   const sent: Uint8Array[] = [];
   let closedCount = 0;
   let freedCount = 0;
+  let lockReleased = false;
 
   const fakeHandle: IrohWebClientHandle = {
     local_endpoint_id: () => BROWSER_ID,
@@ -166,6 +262,9 @@ test("IrohTransportSocket bridges frames, copies slice cleanly, and stops reconn
       target: { endpointId: VALID_ID, relayUrl: null },
       seed: new Uint8Array(32).fill(7),
       loadRuntime: async () => fakeRuntime,
+      acquireIdentityLock: async () => () => {
+        lockReleased = true;
+      },
       onLocalEndpointId: (id) => {
         observed.localId = id;
       },
@@ -182,14 +281,13 @@ test("IrohTransportSocket bridges frames, copies slice cleanly, and stops reconn
     deps,
   );
   conn.connect();
-  await Promise.resolve();
-  await Promise.resolve();
-  await Promise.resolve();
+  await flushMicrotasks();
 
   expect(observed.localId).toBe(BROWSER_ID);
   expect(conn.open).toBe(true);
   expect(sent.length).toBe(1);
   expect(Array.from(sent[0])).toEqual([9, 8, 7]);
+  expect(lockReleased).toBe(false);
 
   // Simulate a Uint8Array view into a larger WASM memory buffer (non-zero byteOffset).
   const backing = new Uint8Array([0, 0, 1, 2, 3, 4, 0, 0]);
@@ -197,13 +295,130 @@ test("IrohTransportSocket bridges frames, copies slice cleanly, and stops reconn
   expect(received.length).toBe(1);
   expect(Array.from(received[0])).toEqual([1, 2, 3, 4]);
 
-  // Peer revocation closes with 4403 and halts Conn's auto-reconnect loop.
-  callbacks.onClose?.("revoked");
+  // Peer revocation closes with structured ("revoked", ...) -> 4403 and halts Conn's auto-reconnect.
+  callbacks.onClose?.("revoked", "revoked");
+  await flushMicrotasks();
   expect(observed.authReason).toBe("revoked");
   expect(conn.isStopped()).toBe(true);
   expect(states.at(-1)).toBe("closed");
   expect(closedCount).toBe(1);
   expect(freedCount).toBe(1);
+  expect(lockReleased).toBe(true);
+});
+
+test("IrohTransportSocket enforces exclusive browser tab ownership and stops reconnect with 4409", async () => {
+  let connectCalled = false;
+  const conflict: { msg: string | null } = { msg: null };
+
+  const fakeRuntime: IrohRuntime = {
+    derive_endpoint_id: () => BROWSER_ID,
+    IrohWebClient: {
+      connect: async () => {
+        connectCalled = true;
+        throw new Error("should not connect when another tab holds the identity lock");
+      },
+    },
+  };
+
+  const deps = createIrohConnDeps(
+    {
+      url: () => "ws://unused",
+      socket: () => {
+        throw new Error("unused");
+      },
+      client: () =>
+        ({
+          free() {},
+          take_events: () => "[]",
+          take_outgoing: () => new Uint8Array(),
+          next_deadline_ms: () => 15_000,
+        }) as unknown as Client,
+      now: () => 0,
+    },
+    {
+      target: { endpointId: VALID_ID, relayUrl: null },
+      seed: new Uint8Array(32).fill(7),
+      loadRuntime: async () => fakeRuntime,
+      // Simulate another tab already owning the Web Lock.
+      acquireIdentityLock: async () => null,
+      onTabConflict: (msg) => {
+        conflict.msg = msg;
+      },
+    },
+  );
+
+  const conn = new Conn(() => {}, () => {}, deps);
+  conn.connect();
+  await flushMicrotasks();
+
+  expect(connectCalled).toBe(false);
+  expect(conflict.msg).not.toBeNull();
+  expect(conn.isStopped()).toBe(true);
+});
+
+test("IrohTransportSocket defers onclose via microtask when send throws during Conn.request", async () => {
+  let clientFreed = false;
+  let accessedAfterFree = false;
+  let sendCount = 0;
+
+  const fakeHandle: IrohWebClientHandle = {
+    local_endpoint_id: () => BROWSER_ID,
+    send: () => {
+      sendCount++;
+      if (sendCount === 2) {
+        throw new Error("iroh send queue full");
+      }
+    },
+    close: () => {},
+    free: () => {},
+  };
+
+  const fakeClient = () =>
+    ({
+      free() {
+        clientFreed = true;
+      },
+      request: () => 42,
+      take_events: () => "[]",
+      take_outgoing: () => new Uint8Array([1, 2, 3]),
+      next_deadline_ms: () => {
+        if (clientFreed) accessedAfterFree = true;
+        return 15_000;
+      },
+    }) as unknown as Client;
+
+  const deps = createIrohConnDeps(
+    {
+      url: () => "ws://unused",
+      socket: () => {
+        throw new Error("unused");
+      },
+      client: fakeClient,
+      now: () => 0,
+    },
+    {
+      target: { endpointId: VALID_ID, relayUrl: null },
+      seed: new Uint8Array(32).fill(7),
+      loadRuntime: async () => ({
+        derive_endpoint_id: () => BROWSER_ID,
+        IrohWebClient: {
+          connect: async () => fakeHandle,
+        },
+      }),
+      acquireIdentityLock: async () => () => {},
+    },
+  );
+
+  const conn = new Conn(() => {}, () => {}, deps);
+  conn.connect();
+  await flushMicrotasks();
+  expect(conn.open).toBe(true);
+
+  // Trigger a Conn.request whose synchronous send throws inside Conn.pump().
+  const reqPromise = conn.request({ Ping: null });
+  await expect(reqPromise).rejects.toThrow("disconnected");
+  expect(accessedAfterFree).toBe(false);
+  expect(clientFreed).toBe(true);
 });
 
 test("IrohTransportSocket closes handle immediately if closed before connect resolves", async () => {
@@ -215,6 +430,7 @@ test("IrohTransportSocket closes handle immediately if closed before connect res
   const sock = new IrohTransportSocket({
     target: { endpointId: VALID_ID, relayUrl: null },
     seed: new Uint8Array(32).fill(3),
+    acquireIdentityLock: async () => () => {},
     loadRuntime: async () => ({
       derive_endpoint_id: () => BROWSER_ID,
       IrohWebClient: {
@@ -228,7 +444,7 @@ test("IrohTransportSocket closes handle immediately if closed before connect res
   sock.onopen = () => {
     opened = true;
   };
-  await Promise.resolve();
+  await flushMicrotasks();
   sock.close(1000, "cancelled");
   deferred.resolve?.({
     local_endpoint_id: () => BROWSER_ID,
@@ -240,8 +456,7 @@ test("IrohTransportSocket closes handle immediately if closed before connect res
       freed = true;
     },
   });
-  await Promise.resolve();
-  await Promise.resolve();
+  await flushMicrotasks();
 
   expect(opened).toBe(false);
   expect(closed).toBe(true);

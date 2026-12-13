@@ -2,9 +2,13 @@
 # Builds the browser client (specs/web.md) into tailnet/internal/web/dist, which thurm-tailnet
 # embeds: the wasm session (thurm-web, size-optimized), the lazy-loaded Iroh browser transport
 # (thurm-web-iroh, fetched only on #iroh= URLs), their JS bindings, and the page.
-# Needs wasm-bindgen-cli (the version thurm-web pins), wasm-opt (binaryen) and bun:
-# the dev shell has them. THURM_WEB_BUDGET_KIB fails the build above that many KiB (brotli) for
-# the core bundle.
+#
+# Requirements:
+# - wasm-bindgen-cli (pinned to match thurm-web), wasm-opt (binaryen), and bun (in devShell)
+# - A clang capable of `--target=wasm32-unknown-unknown` (for `ring` inside thurm-web-iroh;
+#   auto-detects /usr/bin/clang on macOS or `clang` on Linux, override via CC_wasm32_unknown_unknown)
+# - Set THURM_WEB_SKIP_IROH=1 to build only the core WebSocket bundle without the lazy Iroh chunk
+# - Set THURM_WEB_BUDGET_KIB to fail the build above that many KiB (brotli) for the core bundle.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 

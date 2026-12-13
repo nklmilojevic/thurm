@@ -49,9 +49,9 @@ mod wasm {
 
     use futures_channel::mpsc;
     use futures_util::StreamExt as _;
-    use iroh::endpoint::{ConnectionError, VarInt, presets};
+    use iroh::endpoint::{ConnectError, ConnectingError, ConnectionError, VarInt, WriteError, presets};
     use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr};
-    use js_sys::{Function, Uint8Array};
+    use js_sys::{Function, Object, Reflect, Uint8Array};
     use wasm_bindgen::prelude::*;
     use wasm_bindgen_futures::spawn_local;
     use zeroize::Zeroizing;
@@ -68,25 +68,57 @@ mod wasm {
     /// Maximum single read chunk pulled from the QUIC receive stream.
     const READ_CHUNK_BYTES: usize = 64 * 1024;
 
-    fn classify_connection_error(err: &ConnectionError) -> String {
+    fn classify_connection_error(err: &ConnectionError) -> (&'static str, String) {
         if let ConnectionError::ApplicationClosed(close) = err {
             if close.error_code == VarInt::from_u32(CLOSE_UNAUTHORIZED) {
-                return "unauthorized".to_owned();
+                return ("unauthorized", "unauthorized".to_owned());
             }
             if close.error_code == VarInt::from_u32(CLOSE_REVOKED) {
-                return "revoked".to_owned();
+                return ("revoked", "revoked".to_owned());
             }
             if close.error_code == VarInt::from_u32(CLOSE_TOO_MANY_CONNS) {
-                return "too many connections".to_owned();
+                return ("too_many_connections", "too many connections".to_owned());
             }
         }
-        format!("{err}")
+        ("closed", format!("{err}"))
+    }
+
+    fn classify_connect_error(err: &ConnectError) -> (&'static str, String) {
+        match err {
+            ConnectError::Connection { source, .. } => classify_connection_error(source),
+            ConnectError::Connecting {
+                source: ConnectingError::ConnectionError { source, .. },
+                ..
+            } => classify_connection_error(source),
+            other => ("closed", format!("iroh connect failed: {other}")),
+        }
+    }
+
+    fn classify_write_error(err: &WriteError, close_reason: Option<ConnectionError>) -> (&'static str, String) {
+        if let WriteError::ConnectionLost(conn_err) = err {
+            return classify_connection_error(conn_err);
+        }
+        if let Some(reason) = close_reason {
+            return classify_connection_error(&reason);
+        }
+        ("closed", format!("iroh write failed: {err}"))
+    }
+
+    fn typed_js_error(kind: &str, message: &str) -> JsValue {
+        let obj = Object::new();
+        let _ = Reflect::set(&obj, &JsValue::from_str("kind"), &JsValue::from_str(kind));
+        let _ = Reflect::set(
+            &obj,
+            &JsValue::from_str("message"),
+            &JsValue::from_str(message),
+        );
+        obj.into()
     }
 
     /// Derives the canonical 64-character lowercase hex `EndpointId` for a 32-byte Ed25519 seed.
     #[wasm_bindgen]
     pub fn derive_endpoint_id(seed: &[u8]) -> Result<String, JsValue> {
-        let arr = Zeroizing::new(validate_seed(seed).map_err(|e| JsValue::from_str(&e))?);
+        let arr = Zeroizing::new(validate_seed(seed).map_err(|e| typed_js_error("invalid", &e))?);
         let sk = SecretKey::from_bytes(&arr);
         Ok(sk.public().to_string())
     }
@@ -111,7 +143,8 @@ mod wasm {
         /// bidirectional stream carrying `thurm-proto` length-prefixed frames.
         ///
         /// - `on_message(Uint8Array)` is called with each chunk read from the remote daemon.
-        /// - `on_close(string)` is called once when the stream closes or encounters an error.
+        /// - `on_close(kind: string, detail: string)` is called once with a structured close kind
+        ///   (`"unauthorized" | "revoked" | "too_many_connections" | "closed"`).
         #[wasm_bindgen]
         pub async fn connect(
             seed: Vec<u8>,
@@ -122,18 +155,18 @@ mod wasm {
         ) -> Result<IrohWebClient, JsValue> {
             let seed = Zeroizing::new(seed);
             let seed_arr = Zeroizing::new(
-                validate_seed(&seed).map_err(|e| JsValue::from_str(&e))?,
+                validate_seed(&seed).map_err(|e| typed_js_error("invalid", &e))?,
             );
             drop(seed);
             let target = validate_target(&remote_endpoint_id, relay_url.as_deref())
-                .map_err(|e| JsValue::from_str(&e))?;
+                .map_err(|e| typed_js_error("invalid", &e))?;
 
             let remote_id = EndpointId::from_str(&target.endpoint_id)
-                .map_err(|e| JsValue::from_str(&format!("invalid remote endpoint_id: {e}")))?;
+                .map_err(|e| typed_js_error("invalid", &format!("invalid remote endpoint_id: {e}")))?;
             let parsed_relay = match target.relay_url.as_deref() {
                 Some(raw) => Some(
                     RelayUrl::from_str(raw)
-                        .map_err(|e| JsValue::from_str(&format!("invalid relay_url: {e}")))?,
+                        .map_err(|e| typed_js_error("invalid", &format!("invalid relay_url: {e}")))?,
                 ),
                 None => None,
             };
@@ -148,7 +181,7 @@ mod wasm {
             let endpoint = builder
                 .bind()
                 .await
-                .map_err(|e| JsValue::from_str(&format!("bind browser iroh endpoint: {e}")))?;
+                .map_err(|e| typed_js_error("closed", &format!("bind browser iroh endpoint: {e}")))?;
 
             let addr = match parsed_relay {
                 Some(relay) => EndpointAddr::from_parts(remote_id, [TransportAddr::Relay(relay)]),
@@ -158,21 +191,18 @@ mod wasm {
             let conn = match endpoint.connect(addr, ALPN).await {
                 Ok(c) => c,
                 Err(e) => {
+                    let (kind, msg) = classify_connect_error(&e);
                     endpoint.close().await;
-                    let msg = format!("{e}");
-                    if msg.contains("unauthorized") {
-                        return Err(JsValue::from_str("unauthorized"));
-                    }
-                    return Err(JsValue::from_str(&format!("iroh connect failed: {msg}")));
+                    return Err(typed_js_error(kind, &msg));
                 }
             };
 
             let (mut send_stream, mut recv_stream) = match conn.open_bi().await {
                 Ok(streams) => streams,
                 Err(e) => {
-                    let msg = classify_connection_error(&e);
+                    let (kind, msg) = classify_connection_error(&e);
                     endpoint.close().await;
-                    return Err(JsValue::from_str(&msg));
+                    return Err(typed_js_error(kind, &msg));
                 }
             };
 
@@ -186,7 +216,7 @@ mod wasm {
 
             let notify_close = {
                 let state = Rc::clone(&state);
-                move |reason: String| {
+                move |kind: &str, reason: String| {
                     let (ep, cb) = {
                         let mut s = state.borrow_mut();
                         s.closed = true;
@@ -199,17 +229,24 @@ mod wasm {
                         });
                     }
                     if let Some(cb) = cb {
-                        let _ = cb.call1(&JsValue::NULL, &JsValue::from_str(&reason));
+                        let _ = cb.call2(
+                            &JsValue::NULL,
+                            &JsValue::from_str(kind),
+                            &JsValue::from_str(&reason),
+                        );
                     }
                 }
             };
 
-            // Outgoing writer pump.
+            // Outgoing writer pump: inspects `WriteError::ConnectionLost` and `conn.close_reason()`
+            // so daemon revocation (`0x410`) is never masked as a generic `"connection lost"`.
+            let conn_writer = conn.clone();
             let notify_write_close = notify_close.clone();
             spawn_local(async move {
                 while let Some(chunk) = rx.next().await {
                     if let Err(e) = send_stream.write_all(&chunk).await {
-                        notify_write_close(format!("iroh write failed: {e}"));
+                        let (kind, msg) = classify_write_error(&e, conn_writer.close_reason());
+                        notify_write_close(kind, msg);
                         return;
                     }
                 }
@@ -226,24 +263,24 @@ mod wasm {
                         Ok(Some(n)) => {
                             let view = Uint8Array::from(&buf[..n]);
                             if on_message.call1(&JsValue::NULL, &view.into()).is_err() {
-                                notify_read_close("js on_message callback threw".to_owned());
+                                notify_read_close("closed", "js on_message callback threw".to_owned());
                                 return;
                             }
                         }
                         Ok(None) => {
-                            let reason = conn
+                            let (kind, reason) = conn
                                 .close_reason()
                                 .map(|r| classify_connection_error(&r))
-                                .unwrap_or_else(|| "iroh stream closed".to_owned());
-                            notify_read_close(reason);
+                                .unwrap_or(("closed", "iroh stream closed".to_owned()));
+                            notify_read_close(kind, reason);
                             return;
                         }
                         Err(e) => {
-                            let reason = conn
+                            let (kind, reason) = conn
                                 .close_reason()
                                 .map(|r| classify_connection_error(&r))
-                                .unwrap_or_else(|| format!("iroh read error: {e}"));
-                            notify_read_close(reason);
+                                .unwrap_or(("closed", format!("iroh read error: {e}")));
+                            notify_read_close(kind, reason);
                             return;
                         }
                     }

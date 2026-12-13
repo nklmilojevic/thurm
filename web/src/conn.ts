@@ -116,7 +116,13 @@ export class Conn {
       this.client = null;
       for (const done of this.pending.values()) done(undefined, "disconnected");
       this.pending.clear();
-      if (ev.reason === "share revoked" || ev.reason === "access changed" || ev.code === 1008 || ev.code === 4403) {
+      if (
+        ev.reason === "share revoked" ||
+        ev.reason === "access changed" ||
+        ev.code === 1008 ||
+        ev.code === 4403 ||
+        ev.code === 4409
+      ) {
         this.stopReconnect();
       }
       this.onState("closed", ev.reason || (ev.code === 1006 ? "the connection was refused or lost" : ""));

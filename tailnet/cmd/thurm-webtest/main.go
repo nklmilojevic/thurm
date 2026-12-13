@@ -48,11 +48,16 @@ func main() {
 	guest := flag.Bool("guest", false, "identify callers on the primary listener as a non-owner guest")
 	socket := flag.String("socket", "", "the thurmd socket to proxy to")
 	dist := flag.String("dist", "", "serve the web client from this directory, not the embedded bundle")
+	irohOriginsFlag := flag.String("iroh-connect-origins", "", "comma-separated explicit Iroh relay/discovery origins for CSP connect-src")
 	flag.Parse()
 	log.SetFlags(0)
 	log.SetPrefix("thurm-webtest: ")
 	if *socket == "" || *dist == "" {
-		log.Fatal("usage: thurm-webtest --socket PATH --dist DIR [--listen ADDR] [--guest] [--guest-listen ADDR]")
+		log.Fatal("usage: thurm-webtest --socket PATH --dist DIR [--listen ADDR] [--guest] [--guest-listen ADDR] [--iroh-connect-origins ORIGINS]")
+	}
+	var irohOrigins []string
+	if strings.TrimSpace(*irohOriginsFlag) != "" {
+		irohOrigins = strings.Split(*irohOriginsFlag, ",")
 	}
 
 	ln, err := net.Listen("tcp", *listen)
@@ -66,7 +71,7 @@ func main() {
 	if *guest {
 		primaryCaller = guestCaller()
 	}
-	gw := newGateway(*socket, origin, distFS, primaryCaller)
+	gw := newGateway(*socket, origin, distFS, primaryCaller, irohOrigins)
 	gws := []*gateway.Gateway{gw}
 
 	var guestLn net.Listener
@@ -78,7 +83,7 @@ func main() {
 			log.Fatal(err)
 		}
 		guestOrigin = "http://" + guestLn.Addr().String()
-		guestGW = newGateway(*socket, guestOrigin, distFS, guestCaller())
+		guestGW = newGateway(*socket, guestOrigin, distFS, guestCaller(), irohOrigins)
 		gws = append(gws, guestGW)
 	}
 
@@ -110,7 +115,7 @@ func guestCaller() admit.Caller {
 	return admit.Caller{UserID: guestID, LoginName: "guest@example", Node: "webtest-guest"}
 }
 
-func newGateway(socket, origin string, distFS fs.FS, caller admit.Caller) *gateway.Gateway {
+func newGateway(socket, origin string, distFS fs.FS, caller admit.Caller, irohOrigins []string) *gateway.Gateway {
 	gw := &gateway.Gateway{
 		Via: "webtest",
 		Identify: func(*http.Request) (admit.Caller, error) {
@@ -125,7 +130,9 @@ func newGateway(socket, origin string, distFS fs.FS, caller admit.Caller) *gatew
 		},
 		Logf: log.Printf,
 	}
-	gw.SetBrowser(origin, web.Handler(distFS, origin))
+	gw.SetBrowser(origin, web.HandlerWithOptions(distFS, origin, web.Options{
+		IrohConnectOrigins: irohOrigins,
+	}))
 	return gw
 }
 

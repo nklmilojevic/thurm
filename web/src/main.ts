@@ -50,6 +50,7 @@ import {
   type IrohHashParseResult,
   createIrohConnDeps,
   createModuleIrohLoader,
+  irohBootstrapChanged,
   loadOrCreateBrowserSeed,
   parseIrohHash,
   renderIrohBanner,
@@ -3994,18 +3995,26 @@ let shareTerminalError = false;
 let irohBootstrap: IrohHashParseResult = { kind: "none" };
 let irohLocalEndpointId: string | null = null;
 let irohAuthRequired = false;
+let irohTabConflict = false;
 
 function syncIrohBanner(state: IrohBannerState) {
   const el = document.getElementById("iroh-banner");
+  const liveRegionEl = document.getElementById("iroh-live-status");
   renderIrohBanner(el, state, {
+    liveRegionEl,
     onCopyCommand: (cmd) => {
-      void navigator.clipboard?.writeText(cmd).then(
+      if (!navigator.clipboard?.writeText) {
+        banner("Select and copy the authorize command from the banner.");
+        return;
+      }
+      void navigator.clipboard.writeText(cmd).then(
         () => banner("Copied authorize command."),
         () => banner("Select and copy the authorize command from the banner."),
       );
     },
     onRetry: () => {
       irohAuthRequired = false;
+      irohTabConflict = false;
       if (irohBootstrap.kind === "valid") {
         syncIrohBanner({
           kind: "connecting",
@@ -4066,8 +4075,19 @@ async function main() {
             },
             onAuthRequired: (reason) => {
               irohAuthRequired = true;
+              irohTabConflict = false;
               syncIrohBanner({
                 kind: "auth-required",
+                targetEndpointId: target.endpointId,
+                localEndpointId: irohLocalEndpointId,
+                detail: reason,
+              });
+            },
+            onTabConflict: (reason) => {
+              irohTabConflict = true;
+              irohAuthRequired = false;
+              syncIrohBanner({
+                kind: "tab-conflict",
                 targetEndpointId: target.endpointId,
                 localEndpointId: irohLocalEndpointId,
                 detail: reason,
@@ -4084,6 +4104,7 @@ async function main() {
     if (state === "connected") {
       sessions++;
       irohAuthRequired = false;
+      irohTabConflict = false;
       if (irohBootstrap.kind === "valid") {
         syncIrohBanner({ kind: "hidden" });
       }
@@ -4101,7 +4122,7 @@ async function main() {
     if (state === "closed") {
       if (irohBootstrap.kind === "valid") {
         syncIrohBanner({
-          kind: irohAuthRequired ? "auth-required" : "error",
+          kind: irohTabConflict ? "tab-conflict" : irohAuthRequired ? "auth-required" : "error",
           targetEndpointId: irohBootstrap.target.endpointId,
           localEndpointId: irohLocalEndpointId,
           detail: detail || "Iroh connection closed.",
@@ -4402,7 +4423,16 @@ async function main() {
         shareTerminalError,
       })
     ) {
-      if (irohBootstrap.kind === "invalid") {
+      if (!shareBootstrap.isShare) {
+    addEventListener("hashchange", () => {
+      const next = parseIrohHash(location.hash);
+      if (irohBootstrapChanged(irohBootstrap, next)) {
+        conn.disconnect();
+        location.reload();
+      }
+    });
+  }
+  if (irohBootstrap.kind === "invalid") {
     shareTerminalError = true;
     const s = $("status");
     s.textContent = "invalid iroh link";
@@ -4422,6 +4452,15 @@ async function main() {
     if (target?.closest("#find-bar, .chat-pane, .pane-chat-pill, .split-divider")) return;
     input.focus();
   });
+  if (!shareBootstrap.isShare) {
+    addEventListener("hashchange", () => {
+      const next = parseIrohHash(location.hash);
+      if (irohBootstrapChanged(irohBootstrap, next)) {
+        conn.disconnect();
+        location.reload();
+      }
+    });
+  }
   if (irohBootstrap.kind === "invalid") {
     shareTerminalError = true;
     const s = $("status");
