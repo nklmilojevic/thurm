@@ -28,6 +28,8 @@ toml_edit.workspace = true
 dirs.workspace = true
 base64.workspace = true
 qrcode.workspace = true
+rustls.workspace = true
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 
 [dev-dependencies]
 parking_lot.workspace = true

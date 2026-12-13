@@ -1,7 +1,8 @@
 //! `thurm iroh`: manage the daemon's peer-to-peer Iroh QUIC listener and paired peers.
 
 use std::process::ExitCode;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use clap::Subcommand;
 use thurm_client::{Client, ConnectOptions};
@@ -10,6 +11,9 @@ use thurm_proto::{IrohRevokeOutcome, IrohStatus, Request, Response};
 type R = Result<ExitCode, Box<dyn std::error::Error>>;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
+const RELAY_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const IROH_CHALLENGE_HEADER: &str = "X-Iroh-Challenge";
+const IROH_RESPONSE_HEADER: &str = "X-Iroh-Response";
 
 #[derive(Subcommand)]
 pub enum IrohCmd {
@@ -42,10 +46,19 @@ pub enum IrohCmd {
     },
     /// Revoke a paired peer by name (disconnects active sessions and removes its pairing).
     Revoke { name: String },
+    /// Probe an Iroh relay server's `/generate_204` endpoint and verify its challenge response.
+    RelayCheck {
+        /// Relay URL to probe (defaults to `iroh.listen.relay_url` in `config.toml`).
+        #[arg(value_name = "URL")]
+        url: Option<String>,
+        /// Allow probing an `http://` URL (for local `thurm-iroh-relay --dev` testing only).
+        #[arg(long)]
+        allow_insecure_http: bool,
+    },
 }
 
 /// Handles `thurm iroh` subcommands that operate on local files/config (`id --client`, `enable`,
-/// `disable`) without requiring an active daemon connection.
+/// `disable`, `relay-check`) without requiring an active daemon connection.
 pub fn run_local(action: IrohCmd, json: bool) -> R {
     match action {
         IrohCmd::Id { client: true } => {
@@ -88,6 +101,10 @@ pub fn run_local(action: IrohCmd, json: bool) -> R {
             let status = reload_and_fetch_status()?;
             finish_enable_disable(false, status, json)
         }
+        IrohCmd::RelayCheck {
+            url,
+            allow_insecure_http,
+        } => run_relay_check(url.as_deref(), allow_insecure_http, json),
         _ => unreachable!("run_local handles only local iroh subcommands"),
     }
 }
@@ -171,7 +188,10 @@ pub fn run_connected(c: &Client, action: IrohCmd, json: bool) -> R {
             }
             Ok(ExitCode::SUCCESS)
         }
-        IrohCmd::Id { client: true } | IrohCmd::Enable { .. } | IrohCmd::Disable => {
+        IrohCmd::Id { client: true }
+        | IrohCmd::Enable { .. }
+        | IrohCmd::Disable
+        | IrohCmd::RelayCheck { .. } => {
             unreachable!("local iroh subcommands handled in run_local")
         }
     }
@@ -425,6 +445,134 @@ pub(crate) fn describe_status(s: &IrohStatus) -> String {
         }
     }
     out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RelayCheckReport {
+    relay_url: String,
+    probe_url: String,
+    status: u16,
+    challenge_verified: bool,
+    latency_ms: u64,
+}
+
+fn validate_relay_check_url(raw: &str, allow_insecure_http: bool) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("relay URL cannot be empty".into());
+    }
+    if allow_insecure_http && let Some(rest) = trimmed.strip_prefix("http://") {
+        let https_equiv = format!("https://{rest}");
+        let normalized_https = thurm_config::validate_iroh_relay_url(&https_equiv)?;
+        return Ok(format!(
+            "http://{}",
+            normalized_https
+                .strip_prefix("https://")
+                .unwrap_or(rest)
+        ));
+    }
+    thurm_config::validate_iroh_relay_url(trimmed)
+}
+
+fn probe_relay(relay_url: &str, allow_insecure_http: bool) -> Result<RelayCheckReport, String> {
+    let normalized = validate_relay_check_url(relay_url, allow_insecure_http)?;
+    let probe_url = format!("{}/generate_204", normalized.trim_end_matches('/'));
+    let challenge = format!(
+        "thurm_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    );
+    let expected_response = format!("response {challenge}");
+
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(RELAY_PROBE_TIMEOUT))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .tls_config(
+            ureq::tls::TlsConfig::builder()
+                .provider(ureq::tls::TlsProvider::Rustls)
+                .unversioned_rustls_crypto_provider(Arc::new(
+                    rustls::crypto::aws_lc_rs::default_provider(),
+                ))
+                .build(),
+        )
+        .build()
+        .into();
+
+    let started = Instant::now();
+    let resp = agent
+        .get(&probe_url)
+        .header(IROH_CHALLENGE_HEADER, &challenge)
+        .call()
+        .map_err(|e| format!("probe {probe_url} failed: {e}"))?;
+    let latency_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    let status = resp.status().as_u16();
+    let got_response = resp
+        .headers()
+        .get(IROH_RESPONSE_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim);
+    let challenge_verified = got_response == Some(expected_response.as_str());
+
+    if (300..400).contains(&status) {
+        return Err(format!(
+            "relay probe {probe_url} returned redirect HTTP {status} (redirects are not followed)"
+        ));
+    }
+    if status != 204 {
+        return Err(format!(
+            "relay probe {probe_url} returned HTTP {status} (expected 204 No Content)"
+        ));
+    }
+    if !challenge_verified {
+        return Err(format!(
+            "relay probe {probe_url} returned 204 but did not echo {IROH_RESPONSE_HEADER} challenge (target may not be an Iroh relay)"
+        ));
+    }
+
+    Ok(RelayCheckReport {
+        relay_url: normalized,
+        probe_url,
+        status,
+        challenge_verified,
+        latency_ms,
+    })
+}
+
+fn run_relay_check(url: Option<&str>, allow_insecure_http: bool, json: bool) -> R {
+    let target = match url {
+        Some(u) => u.to_owned(),
+        None => {
+            let cfg = thurm_config::Config::load().unwrap_or_default();
+            cfg.iroh_listen.relay_url.ok_or(
+                "no relay URL provided and iroh.listen.relay_url is not set in config.toml \
+                 (pass a URL, e.g. `thurm iroh relay-check https://relay.example.com`)",
+            )?
+        }
+    };
+    let report = probe_relay(&target, allow_insecure_http)?;
+    if json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&serde_json::json!({
+                "ok": true,
+                "relay_url": report.relay_url,
+                "probe_url": report.probe_url,
+                "status": report.status,
+                "challenge_verified": report.challenge_verified,
+                "latency_ms": report.latency_ms,
+            }))?
+        );
+    } else {
+        println!(
+            "OK  {}  (HTTP {}, challenge verified, {} ms)",
+            report.relay_url, report.status, report.latency_ms
+        );
+    }
+    Ok(ExitCode::SUCCESS)
 }
 
 #[cfg(test)]
@@ -711,5 +859,73 @@ endpoint_id = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6"
         assert_eq!(ok_json["revoked"], true);
         assert_eq!(ok_json["revoked_endpoint_ids"], serde_json::json!([ep]));
         assert_eq!(ok_json["still_statically_allowed"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn relay_check_validates_urls_and_probes_challenge_response() {
+        use std::io::{BufRead as _, BufReader, Write as _};
+        use std::net::TcpListener;
+
+        // Plain HTTP rejected unless --allow-insecure-http is passed; query/userinfo always rejected.
+        assert!(validate_relay_check_url("http://127.0.0.1:3340", false).is_err());
+        assert_eq!(
+            validate_relay_check_url("http://127.0.0.1:3340/", true).unwrap(),
+            "http://127.0.0.1:3340/"
+        );
+        assert!(validate_relay_check_url("http://user:pass@127.0.0.1:3340", true).is_err());
+        assert!(validate_relay_check_url("https://relay.example.com?x=1", false).is_err());
+
+        // Real loopback mock HTTP relay: (1) valid 204 + challenge echo, (2) 302 redirect, (3) 204 without echo.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            for mode in 0..3 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let mut challenge = None;
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 {
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case(IROH_CHALLENGE_HEADER)
+                    {
+                        challenge = Some(v.trim().to_owned());
+                    }
+                    line.clear();
+                }
+                match mode {
+                    0 => {
+                        let ch = challenge.expect("client must send X-Iroh-Challenge");
+                        let resp = format!(
+                            "HTTP/1.1 204 No Content\r\n{IROH_RESPONSE_HEADER}: response {ch}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        stream.write_all(resp.as_bytes()).unwrap();
+                    }
+                    1 => {
+                        let resp = "HTTP/1.1 302 Found\r\nLocation: https://other.example.com/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        stream.write_all(resp.as_bytes()).unwrap();
+                    }
+                    _ => {
+                        let resp = "HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                        stream.write_all(resp.as_bytes()).unwrap();
+                    }
+                }
+            }
+        });
+
+        let url = format!("http://{addr}");
+        let ok = probe_relay(&url, true).expect("valid 204 with challenge echo should succeed");
+        assert_eq!(ok.status, 204);
+        assert!(ok.challenge_verified);
+
+        let redir = probe_relay(&url, true).unwrap_err();
+        assert!(redir.contains("redirect"), "{redir}");
+
+        let bad_echo = probe_relay(&url, true).unwrap_err();
+        assert!(bad_echo.contains(IROH_RESPONSE_HEADER), "{bad_echo}");
+
+        server.join().unwrap();
     }
 }

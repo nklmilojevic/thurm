@@ -1332,7 +1332,8 @@ fn run(cli: Cli) -> R {
             action:
                 action @ (iroh::IrohCmd::Id { client: true }
                 | iroh::IrohCmd::Enable { .. }
-                | iroh::IrohCmd::Disable),
+                | iroh::IrohCmd::Disable
+                | iroh::IrohCmd::RelayCheck { .. }),
         } => iroh::run_local(action, json),
         Cmd::Attach { pane } => attach::run(pane, remote.as_deref(), json),
         Cmd::Clip { action } => clip::run(action, remote.is_some()),
@@ -4103,6 +4104,25 @@ mod tests {
             Cmd::Iroh {
                 action: iroh::IrohCmd::Revoke { ref name }
             } if name == "iphone"
+        ));
+
+        let relay_check = Cli::try_parse_from([
+            "thurm",
+            "iroh",
+            "relay-check",
+            "https://relay.example.com",
+            "--json",
+        ])
+        .unwrap();
+        assert!(relay_check.json);
+        assert!(matches!(
+            relay_check.cmd,
+            Cmd::Iroh {
+                action: iroh::IrohCmd::RelayCheck {
+                    url: Some(ref u),
+                    allow_insecure_http: false,
+                }
+            } if u == "https://relay.example.com"
         ));
 
         let add_iroh_only = Cli::try_parse_from([

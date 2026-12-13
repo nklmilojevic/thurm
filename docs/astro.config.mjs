@@ -65,7 +65,7 @@ export default defineConfig({
         },
         {
           label: 'Guides',
-          items: ['cli', 'agents', 'agent-prompts', 'agent-integration', 'sessions', 'remote', 'linux-server', 'attach', 'neovim', 'workflows', 'plugins'],
+          items: ['cli', 'agents', 'agent-prompts', 'agent-integration', 'sessions', 'remote', 'iroh-relay', 'linux-server', 'attach', 'neovim', 'workflows', 'plugins'],
         },
         {
           label: 'Help',
