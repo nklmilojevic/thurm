@@ -262,13 +262,35 @@ impl Ssh {
         remote: &str,
         connect_timeout_secs: Option<u64>,
     ) -> Result<Command, String> {
+        self.try_tunnel_command_inner(local, remote, connect_timeout_secs, true)
+    }
+
+    /// Temporary administrative SSH tunnel command for short-lived pairing/status/revocation
+    /// sessions. Uses `StreamLocalBindUnlink=no` so an inherited Unix-socket `LocalForward` from
+    /// the host's SSH config never unlinks a live workspace tunnel's listener (the caller removes
+    /// its own fresh temporary local socket path before invoking SSH).
+    pub fn try_admin_tunnel_command(&self, local: &Path, remote: &str) -> Result<Command, String> {
+        self.try_tunnel_command_inner(local, remote, None, false)
+    }
+
+    fn try_tunnel_command_inner(
+        &self,
+        local: &Path,
+        remote: &str,
+        connect_timeout_secs: Option<u64>,
+        stream_local_bind_unlink: bool,
+    ) -> Result<Command, String> {
         let mut cmd = Command::new(&self.program);
         cmd.args(self.try_base_args_with_connect_timeout(connect_timeout_secs.unwrap_or(15))?)
             .args([
                 "-N",
                 "-T",
                 "-o",
-                "StreamLocalBindUnlink=yes",
+                if stream_local_bind_unlink {
+                    "StreamLocalBindUnlink=yes"
+                } else {
+                    "StreamLocalBindUnlink=no"
+                },
                 "-o",
                 "StreamLocalBindMask=0177",
                 // Behind the extra options (`THURM_SSH_OPTIONS`), which ssh reads first: a
@@ -988,5 +1010,38 @@ mod tests {
             classify("ssh: Could not resolve hostname devbox: nodename nor servname provided, or not known"),
             SshError::Transient(_)
         ));
+    }
+
+    #[test]
+    fn admin_tunnel_disables_stream_local_bind_unlink_while_workspace_tunnel_keeps_it() {
+        let ssh = Ssh::new("me@box").unwrap();
+        let local = Path::new("/tmp/admin-probe.sock");
+        let remote = "/run/user/1000/thurm.sock";
+
+        let admin_cmd = ssh.try_admin_tunnel_command(local, remote).unwrap();
+        let admin_args: Vec<String> = admin_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            admin_args.iter().any(|a| a == "StreamLocalBindUnlink=no"),
+            "temporary admin tunnel must set StreamLocalBindUnlink=no: {admin_args:?}"
+        );
+        assert!(
+            !admin_args.iter().any(|a| a == "StreamLocalBindUnlink=yes"),
+            "temporary admin tunnel must not enable StreamLocalBindUnlink=yes: {admin_args:?}"
+        );
+
+        let workspace_cmd = ssh.try_tunnel_command(local, remote).unwrap();
+        let workspace_args: Vec<String> = workspace_cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            workspace_args
+                .iter()
+                .any(|a| a == "StreamLocalBindUnlink=yes"),
+            "workspace tunnel must keep StreamLocalBindUnlink=yes: {workspace_args:?}"
+        );
     }
 }

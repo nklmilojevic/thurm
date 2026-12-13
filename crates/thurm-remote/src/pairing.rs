@@ -1189,7 +1189,7 @@ fn connect_remote_daemon_with_resolved_socket(
     let local_sock =
         thurm_config::remote_dir().join(format!("pair-cleanup-{}-{seq}.sock", std::process::id()));
     let _ = std::fs::remove_file(&local_sock);
-    let mut cmd = ssh.try_tunnel_command(&local_sock, &remote_socket)?;
+    let mut cmd = ssh.try_admin_tunnel_command(&local_sock, &remote_socket)?;
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
