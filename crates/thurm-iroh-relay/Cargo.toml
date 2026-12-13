@@ -1,0 +1,33 @@
+[package]
+name = "thurm-iroh-relay"
+description = "Self-hosted Iroh relay server for Thurm with peer-ID allowlisting and TLS/ACME support"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "thurm-iroh-relay"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+iroh-base = { version = "1.7.0", default-features = false, features = ["key", "relay"] }
+iroh-relay = { version = "1.7.0", default-features = false, features = ["server"] }
+libc.workspace = true
+log.workspace = true
+env_logger.workspace = true
+parking_lot.workspace = true
+rustls.workspace = true
+rustls-pki-types = "1.12"
+serde.workspace = true
+subtle = "2.6"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+toml.workspace = true
+zeroize = "1"
+
+[dev-dependencies]
+iroh-dns = "1.7.0"
+n0-future = "0.3"
+rcgen = "0.14"
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }

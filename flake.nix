@@ -100,8 +100,7 @@
               "-w"
             ];
           };
-          common = {
-            pname = "thurm";
+          workspaceCommon = {
             inherit version;
             src = lib.fileset.toSource {
               root = ./.;
@@ -119,57 +118,87 @@
               ];
             };
             strictDeps = true;
-            cargoExtraArgs = "--locked -p thurm-cli -p thurm-daemon -p thurm-nvim";
-            # ghostty-vt-rs-sys is a dependency: its build script links the prebuilt archive.
-            env.GHOSTTY_VT_RS_SYS_PREBUILT_DIR = "${ghosttyVt}";
             # The suites need PTYs and sshd; CI runs them.
             doCheck = false;
+          };
+          # patches/n0-dns-resolver is a path-patched dependency (`[patch.crates-io]`): crane's
+          # dummy source would stub its `src/lib.rs`, breaking `iroh-dns` during `buildDepsOnly`.
+          restorePatchesDummyScript = ''
+            rm -rf $out/patches
+            cp -r ${./patches} $out/patches
+            chmod -R u+w $out/patches
+          '';
+          common = workspaceCommon // {
+            pname = "thurm";
+            cargoExtraArgs = "--locked -p thurm-cli -p thurm-daemon -p thurm-nvim";
+            # ghostty-vt-rs-sys is a dependency of thurm: its build script links the prebuilt archive.
+            env.GHOSTTY_VT_RS_SYS_PREBUILT_DIR = "${ghosttyVt}";
           };
           # Only Cargo.toml, Cargo.lock, and ./patches reach it (crane replaces workspace sources with
           # stubs), so it stays cached until a dependency or path-patched crate changes.
           cargoArtifacts = craneLib.buildDepsOnly (
             common
             // {
-              # patches/n0-dns-resolver is a path-patched dependency (`[patch.crates-io]`): crane's
-              # dummy source would stub its `src/lib.rs`, breaking `iroh-dns` during `buildDepsOnly`.
-              extraDummyScript = ''
-                rm -rf $out/patches
-                cp -r ${./patches} $out/patches
-                chmod -R u+w $out/patches
-              '';
+              extraDummyScript = restorePatchesDummyScript;
+            }
+          );
+          relayCommon = workspaceCommon // {
+            pname = "thurm-iroh-relay";
+            cargoExtraArgs = "--locked -p thurm-iroh-relay";
+          };
+          relayCargoArtifacts = craneLib.buildDepsOnly (
+            relayCommon
+            // {
+              extraDummyScript = restorePatchesDummyScript;
+            }
+          );
+          thurmIrohRelay = craneLib.buildPackage (
+            relayCommon
+            // {
+              cargoArtifacts = relayCargoArtifacts;
+              meta = {
+                description = "Self-hosted Iroh relay server for Thurm with peer-ID allowlisting and TLS/ACME";
+                homepage = "https://github.com/nklmilojevic/thurm";
+                license = lib.licenses.asl20;
+                mainProgram = "thurm-iroh-relay";
+                platforms = packageSystems;
+              };
             }
           );
         in
-        craneLib.buildPackage (
-          common
-          // {
-            inherit cargoArtifacts;
-            env = common.env // {
-              # `<version>+nix.<commit>`: the app treats it as its own build of that commit. Here
-              # and not in the dependencies, which would otherwise change with every commit.
-              THURM_BUILD = "${version}+nix.${self.shortRev or "dirty"}";
-            };
-            # thurmd looks for the helper beside its own executable.
-            nativeBuildInputs = [ pkgs.installShellFiles ];
-            postInstall = ''
-              install -Dm755 ${tailnet}/bin/thurm-tailnet $out/bin/thurm-tailnet
-            ''
-            + lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
-              installShellCompletion --cmd thurm \
-                --bash <($out/bin/thurm completion bash) \
-                --fish <($out/bin/thurm completion fish) \
-                --zsh <($out/bin/thurm completion zsh)
-            '';
-            passthru = { inherit tailnet ghosttyVt cargoArtifacts; };
-            meta = {
-              description = "Thurm's CLI, session daemon (remote workspaces) and Tailscale helper";
-              homepage = "https://github.com/nklmilojevic/thurm";
-              license = lib.licenses.asl20;
-              mainProgram = "thurm";
-              platforms = packageSystems;
-            };
-          }
-        );
+        {
+          thurm = craneLib.buildPackage (
+            common
+            // {
+              inherit cargoArtifacts;
+              env = common.env // {
+                # `<version>+nix.<commit>`: the app treats it as its own build of that commit. Here
+                # and not in the dependencies, which would otherwise change with every commit.
+                THURM_BUILD = "${version}+nix.${self.shortRev or "dirty"}";
+              };
+              # thurmd looks for the helper beside its own executable.
+              nativeBuildInputs = [ pkgs.installShellFiles ];
+              postInstall = ''
+                install -Dm755 ${tailnet}/bin/thurm-tailnet $out/bin/thurm-tailnet
+              ''
+              + lib.optionalString (pkgs.stdenv.buildPlatform.canExecute pkgs.stdenv.hostPlatform) ''
+                installShellCompletion --cmd thurm \
+                  --bash <($out/bin/thurm completion bash) \
+                  --fish <($out/bin/thurm completion fish) \
+                  --zsh <($out/bin/thurm completion zsh)
+              '';
+              passthru = { inherit tailnet ghosttyVt cargoArtifacts; };
+              meta = {
+                description = "Thurm's CLI, session daemon (remote workspaces) and Tailscale helper";
+                homepage = "https://github.com/nklmilojevic/thurm";
+                license = lib.licenses.asl20;
+                mainProgram = "thurm";
+                platforms = packageSystems;
+              };
+            }
+          );
+          inherit thurmIrohRelay;
+        };
       rustToolchain = pkgs.rust-bin.stable.${rustVersion}.default.override {
         extensions = [
           "rust-src"
@@ -185,10 +214,22 @@
       };
     in
     {
-      packages = forPackageSystems (pkgs: rec {
-        thurm = thurmFor pkgs;
-        default = thurm;
-      });
+      packages = forPackageSystems (
+        pkgs:
+        let
+          built = thurmFor pkgs;
+        in
+        rec {
+          thurm = built.thurm;
+          thurm-iroh-relay = built.thurmIrohRelay;
+          default = thurm;
+        }
+      );
+
+      nixosModules = rec {
+        iroh-relay = import ./nix/iroh-relay-module.nix self;
+        default = iroh-relay;
+      };
 
       # programs.thurm: config.toml, themes, and (off macOS, where the app ships it) the CLI.
       homeManagerModules = rec {
