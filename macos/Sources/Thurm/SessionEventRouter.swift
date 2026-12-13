@@ -137,7 +137,10 @@ extension SessionManager {
             if let dict { Extensions.shared.handle(dict, host: host) }
         case "ConfigReloaded":
             // A remote daemon's config is its own business.
-            if host == localHost { reloadConfig(notifyDaemon: false) }
+            if host == localHost {
+                reloadConfig(notifyDaemon: false)
+                IrohService.shared.refreshStatus()
+            }
         case "TodoChanged":
             TodoStore.shared.applyEvent(payload, host: host)
         case "AgentStream", "AgentStreamV2":

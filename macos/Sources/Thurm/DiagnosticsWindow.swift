@@ -212,12 +212,7 @@ final class DiagnosticsWindowController: NSObject, NSWindowDelegate {
             let epoch = Core.shared.connectionEpoch(for: host)
             let start = CACurrentMediaTime()
             let transport: TransportKind? = Remotes.shared.statuses[host].map {
-                switch $0.transport {
-                case "tailnet": return .tailnet
-                case "ssh": return .ssh
-                case "direct": return .direct
-                default: return .unknown
-                }
+                TransportKind(remoteTransport: $0.transport)
             }
             Core.shared.requestAsync(object: "Ping", host: host, timeout: 2) { [weak self] resp in
                 guard let self else { return }

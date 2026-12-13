@@ -29,7 +29,6 @@ pub struct IrohListenConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secret_key_file: Option<String>,
     /// Optional custom `https://` relay URL; when unset, uses n0 default relays.
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub relay_url: Option<String>,
     /// Enable public Pkarr/DNS endpoint discovery (defaults to `true`).
     pub discovery: bool,

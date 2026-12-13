@@ -124,13 +124,38 @@ pub struct IrohClientConfig {
     pub disable_relay: bool,
 }
 
+/// Route-aware connection pool key so an old [`IrohStreamOpener`] carrying a previous relay hint
+/// cannot repopulate the pool slot used by a refreshed route to the same peer.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct PoolKey {
+    peer_id: PeerId,
+    relay_urls: Vec<String>,
+    direct_addrs: Vec<std::net::SocketAddr>,
+}
+
+impl PoolKey {
+    fn from_target(target: &IrohTarget) -> Self {
+        let mut relay_urls = target.relay_urls().to_vec();
+        relay_urls.sort();
+        relay_urls.dedup();
+        let mut direct_addrs = target.direct_addrs().to_vec();
+        direct_addrs.sort();
+        direct_addrs.dedup();
+        Self {
+            peer_id: target.endpoint_id(),
+            relay_urls,
+            direct_addrs,
+        }
+    }
+}
+
 type PeerSlot = Arc<tokio::sync::Mutex<Option<Connection>>>;
 
 struct IrohClientInner {
     endpoint: Endpoint,
     endpoint_id: PeerId,
     handle: tokio::runtime::Handle,
-    conns: Mutex<HashMap<PeerId, PeerSlot>>,
+    conns: Mutex<HashMap<PoolKey, PeerSlot>>,
     closed: std::sync::atomic::AtomicBool,
     shutdown_tx: Mutex<Option<watch::Sender<bool>>>,
     shutdown_rx: watch::Receiver<bool>,
@@ -174,9 +199,9 @@ impl IrohClientInner {
         }
     }
 
-    fn peer_slot(&self, peer_id: PeerId) -> PeerSlot {
+    fn peer_slot(&self, key: PoolKey) -> PeerSlot {
         let mut map = self.conns.lock();
-        if let Some(slot) = map.get(&peer_id) {
+        if let Some(slot) = map.get(&key) {
             return Arc::clone(slot);
         }
         if map.len() >= MAX_POOLED_PEERS {
@@ -188,13 +213,13 @@ impl IrohClientInner {
                     .unwrap_or(true)
             });
             if map.len() >= MAX_POOLED_PEERS
-                && let Some(&evict_id) = map.keys().next()
+                && let Some(evict_key) = map.keys().next().cloned()
             {
-                map.remove(&evict_id);
+                map.remove(&evict_key);
             }
         }
         let slot = Arc::new(tokio::sync::Mutex::new(None));
-        map.insert(peer_id, Arc::clone(&slot));
+        map.insert(key, Arc::clone(&slot));
         slot
     }
 }
@@ -310,16 +335,30 @@ impl IrohClient {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<UnixStream, IrohError> {
-        if self.inner.closed.load(Ordering::Acquire) {
-            return Err(IrohError::Closed);
-        }
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
             return Err(IrohError::Cancelled);
         }
+        self.open_stream_with_cancel(target, timeout, wait_cancel(cancel))
+    }
 
-        let peer_id = target.endpoint_id();
+    /// Like [`Self::open_stream`], aborting promptly with [`IrohError::Cancelled`] if `cancel`
+    /// resolves before the stream is opened.
+    pub fn open_stream_with_cancel<F>(
+        &self,
+        target: &IrohTarget,
+        timeout: Duration,
+        cancel: F,
+    ) -> Result<UnixStream, IrohError>
+    where
+        F: std::future::Future<Output = ()> + Send,
+    {
+        if self.inner.closed.load(Ordering::Acquire) {
+            return Err(IrohError::Closed);
+        }
+
+        let key = PoolKey::from_target(target);
         let addr = target.to_endpoint_addr();
-        let slot = self.inner.peer_slot(peer_id);
+        let slot = self.inner.peer_slot(key);
         let endpoint = self.inner.endpoint.clone();
         let rt_handle = self.inner.handle.clone();
         let mut shutdown_rx = self.inner.shutdown_rx.clone();
@@ -329,7 +368,7 @@ impl IrohClient {
                 tokio::select! {
                     biased;
                     _ = shutdown_rx.wait_for(|&closed| closed) => Err(IrohError::Closed),
-                    () = wait_cancel(cancel) => Err(IrohError::Cancelled),
+                    () = cancel => Err(IrohError::Cancelled),
                     dial = async {
                         loop {
                             let mut guard = slot.lock().await;
@@ -410,9 +449,9 @@ impl IrohClient {
         let deadline = Instant::now()
             .checked_add(timeout)
             .unwrap_or_else(|| Instant::now() + Duration::from_secs(60));
-        let peer_id = target.endpoint_id();
+        let key = PoolKey::from_target(target);
         let addr = target.to_endpoint_addr();
-        let slot = self.inner.peer_slot(peer_id);
+        let slot = self.inner.peer_slot(key);
         let endpoint = self.inner.endpoint.clone();
         let rt_handle = self.inner.handle.clone();
         let mut shutdown_rx = self.inner.shutdown_rx.clone();
@@ -540,28 +579,38 @@ impl IrohClient {
         });
     }
 
-    /// Removes and closes any pooled connection to `id`.
+    /// Removes and closes all pooled connections to `id` across every route key.
     pub fn disconnect_peer(&self, id: &PeerId) {
-        let slot = self.inner.conns.lock().remove(id);
-        if let Some(slot) = slot
+        let slots: Vec<PeerSlot> = {
+            let mut map = self.inner.conns.lock();
+            let keys: Vec<PoolKey> = map
+                .keys()
+                .filter(|k| &k.peer_id == id)
+                .cloned()
+                .collect();
+            keys.into_iter().filter_map(|k| map.remove(&k)).collect()
+        };
+        if !slots.is_empty()
             && !self
                 .inner
                 .closed
                 .load(std::sync::atomic::Ordering::Acquire)
         {
             self.inner.handle.spawn(async move {
-                if let Some(conn) = slot.lock().await.take() {
-                    conn.close(VarInt::from_u32(crate::CLOSE_SHUTDOWN), b"disconnect");
+                for slot in slots {
+                    if let Some(conn) = slot.lock().await.take() {
+                        conn.close(VarInt::from_u32(crate::CLOSE_SHUTDOWN), b"disconnect");
+                    }
                 }
             });
         }
     }
 
-    /// Detaches any pooled connection slot for `id` from the pool without closing active QUIC
+    /// Detaches all pooled connection slots for `id` from the pool without closing active QUIC
     /// streams, so existing streams stay alive while the next dial connects fresh (for example,
     /// after editing a host's relay hint while another alias shares the same endpoint).
     pub fn detach_peer(&self, id: &PeerId) {
-        let _ = self.inner.conns.lock().remove(id);
+        self.inner.conns.lock().retain(|k, _| &k.peer_id != id);
     }
 
     /// Explicitly shuts down the endpoint and dedicated Tokio runtime. Idempotent.

@@ -485,9 +485,25 @@ private struct HostRow: View {
                                     Capsule(style: .continuous)
                                         .fill(theme.infoSoft)
                                 )
+                        } else if host.hasIroh {
+                            Text("Iroh")
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(theme.accentOnSoft)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(
+                                    Capsule(style: .continuous)
+                                        .fill(theme.accentSoft)
+                                )
                         }
                     }
-                    let subtitle = host.target.isEmpty ? (host.tailnet ?? "") : host.target
+                    let subtitle: String = {
+                        if !host.target.isEmpty { return host.target }
+                        if let irohId = host.irohEndpointId {
+                            return IrohPeerEntry.abbreviatedEndpointId(irohId)
+                        }
+                        return host.tailnet ?? ""
+                    }()
                     if !subtitle.isEmpty {
                         Text(subtitle)
                             .font(.system(size: 11.5))
@@ -564,6 +580,8 @@ private struct HostDetails: View {
     @Environment(\.settingsTheme) private var theme
     @State private var target = ""
     @State private var tailnet = ""
+    @State private var irohEndpointId = ""
+    @State private var irohRelayUrl = ""
     @State private var directUser = ""
     @State private var identityFile = ""
     @State private var moshServer = ""
@@ -576,6 +594,8 @@ private struct HostDetails: View {
     @State private var reverifyProbe: DirectHostProbeInfo?
     @FocusState private var targetFocused: Bool
     @FocusState private var tailnetFocused: Bool
+    @FocusState private var irohEndpointFocused: Bool
+    @FocusState private var irohRelayFocused: Bool
     @FocusState private var userFocused: Bool
     @FocusState private var identityFocused: Bool
     @FocusState private var moshServerFocused: Bool
@@ -659,7 +679,7 @@ private struct HostDetails: View {
                                     detailInput(
                                         label: "SSH target",
                                         text: $target,
-                                        prompt: host.tailnet == nil ? "me@devbox" : "None (to install and check)",
+                                        prompt: (host.tailnet == nil && !host.hasIroh) ? "me@devbox" : "None (to install and check)",
                                         focused: $targetFocused,
                                         onCommit: saveTarget
                                     )
@@ -768,6 +788,32 @@ private struct HostDetails: View {
                                     ThemedHairline()
                                     detailRow("Over") {
                                         Text(status?.transportLabel ?? "Tailscale")
+                                            .foregroundStyle(theme.secondaryText)
+                                    }
+                                } else if host.hasIroh {
+                                    ThemedHairline()
+                                    detailRow("Iroh EndpointId") {
+                                        detailInput(
+                                            label: "Iroh EndpointId",
+                                            text: $irohEndpointId,
+                                            prompt: "64-character hex EndpointId",
+                                            focused: $irohEndpointFocused,
+                                            onCommit: saveIroh
+                                        )
+                                    }
+                                    ThemedHairline()
+                                    detailRow("Iroh relay URL") {
+                                        detailInput(
+                                            label: "Iroh relay URL",
+                                            text: $irohRelayUrl,
+                                            prompt: "https://relay.example.com (optional)",
+                                            focused: $irohRelayFocused,
+                                            onCommit: saveIroh
+                                        )
+                                    }
+                                    ThemedHairline()
+                                    detailRow("Over") {
+                                        Text(status?.transportLabel ?? "Iroh")
                                             .foregroundStyle(theme.secondaryText)
                                     }
                                 } else {
@@ -1122,6 +1168,8 @@ private struct HostDetails: View {
     private func syncFields() {
         target = host?.target ?? ""
         tailnet = host?.tailnet ?? ""
+        irohEndpointId = host?.irohEndpointId ?? ""
+        irohRelayUrl = host?.irohRelayUrl ?? ""
         directUser = host?.user ?? ""
         identityFile = host?.identityFile ?? ""
         moshServer = host?.moshServer ?? ""
@@ -1282,16 +1330,49 @@ private struct HostDetails: View {
         remotes.set(name, key, value) { failure = $0 }
     }
 
-    /// Empty only for a host reached over Tailscale: it has no ssh target then.
+    /// Empty only for a host reached over Tailscale or Iroh: it has no ssh target then.
     private func saveTarget() {
         let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let host, trimmed != host.target else { return }
-        guard !trimmed.isEmpty || host.tailnet != nil else {
+        guard !trimmed.isEmpty || host.tailnet != nil || host.hasIroh else {
             NSSound.beep()
             target = host.target
             return
         }
         save("host", trimmed)
+    }
+
+    private func saveIroh() {
+        guard let host else { return }
+        let trimmedId = irohEndpointId.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedRelay = irohRelayUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmedId != (host.irohEndpointId ?? "") || trimmedRelay != (host.irohRelayUrl ?? "") else {
+            return
+        }
+        if trimmedId.isEmpty {
+            if host.target.isEmpty && host.tailnet == nil {
+                failure = "Cannot clear Iroh EndpointId while SSH target is empty."
+                irohEndpointId = host.irohEndpointId ?? ""
+                return
+            }
+            save("iroh", "")
+            return
+        }
+        guard let validId = PhonePairing.validIrohEndpointId(trimmedId) else {
+            failure = "Iroh EndpointId must be a 64-character lowercase hex Ed25519 key."
+            irohEndpointId = host.irohEndpointId ?? ""
+            return
+        }
+        var payload: [String: Any] = ["endpoint_id": validId]
+        if !trimmedRelay.isEmpty {
+            guard let validRelay = PhonePairing.validIrohRelayURL(trimmedRelay) else {
+                failure = "Iroh relay URL must be a valid https:// URL without userinfo, query, or fragment."
+                irohRelayUrl = host.irohRelayUrl ?? ""
+                return
+            }
+            payload["relay_url"] = validRelay
+        }
+        save("iroh", payload)
     }
 
     /// A tailnet host's address, changed (a new name, or where it serves). Removing it is
@@ -1499,6 +1580,8 @@ private struct AddHostSheet: View {
     @State private var mode: RemoteHostMode = .thurmd
     @State private var name = ""
     @State private var address = ""
+    @State private var irohEndpointId = ""
+    @State private var irohRelayUrl = ""
     @State private var selectedWireGuard = ""
     @State private var directTransport: DirectHostTransport = .mosh
     @State private var directUser = ""
@@ -1512,6 +1595,23 @@ private struct AddHostSheet: View {
     @State private var includeNonThurmPeers = false
 
     private var trimmedAddress: String { address.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmedIrohEndpointId: String { irohEndpointId.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var trimmedIrohRelayUrl: String { irohRelayUrl.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var isIrohMode: Bool { mode == .thurmd && !trimmedIrohEndpointId.isEmpty }
+    private var irohValidationError: String? {
+        guard mode == .thurmd else { return nil }
+        if !trimmedIrohRelayUrl.isEmpty && trimmedIrohEndpointId.isEmpty {
+            return "Enter an Iroh EndpointId to use a custom relay URL."
+        }
+        guard !trimmedIrohEndpointId.isEmpty else { return nil }
+        if PhonePairing.validIrohEndpointId(trimmedIrohEndpointId) == nil {
+            return "Iroh EndpointId must be a 64-character lowercase hex Ed25519 key."
+        }
+        if !trimmedIrohRelayUrl.isEmpty && PhonePairing.validIrohRelayURL(trimmedIrohRelayUrl) == nil {
+            return "Iroh relay URL must be a valid https:// URL without userinfo, query, or fragment."
+        }
+        return nil
+    }
     private var existingRemoteNames: Set<String> {
         Set(RemoteHostEntry.entries(store.setting("remote")?.value).map(\.name))
     }
@@ -1524,7 +1624,7 @@ private struct AddHostSheet: View {
         store.doc?.wireguardProfiles ?? []
     }
     private var showWireGuardPicker: Bool {
-        !wireguardProfiles.isEmpty && (mode == .direct || !WireGuardProfileRules.isTailnetAddress(trimmedAddress))
+        !wireguardProfiles.isEmpty && !isIrohMode && (mode == .direct || !WireGuardProfileRules.isTailnetAddress(trimmedAddress))
     }
     private var directValidationError: String? {
         guard mode == .direct else { return nil }
@@ -1572,7 +1672,7 @@ private struct AddHostSheet: View {
                         ThemedInputField(
                             placeholder: mode == .direct
                                 ? "me@server.example.com:2222 or SSH alias"
-                                : "me@devbox, or bastion.tail1234.ts.net",
+                                : (isIrohMode ? "Optional SSH target (for install/checks/admin)" : "me@devbox, or bastion.tail1234.ts.net"),
                             text: $address
                         )
                     }
@@ -1584,6 +1684,28 @@ private struct AddHostSheet: View {
                                 : HostNameSuggestion.from(trimmedAddress),
                             text: $name
                         )
+                    }
+                    if mode == .thurmd {
+                        ThemedHairline()
+                        formRow("Iroh ID") {
+                            ThemedInputField(
+                                placeholder: "Optional 64-char hex EndpointId (P2P QUIC)",
+                                text: $irohEndpointId
+                            )
+                        }
+                        if !trimmedIrohEndpointId.isEmpty || !trimmedIrohRelayUrl.isEmpty {
+                            ThemedHairline()
+                            formRow("Iroh Relay") {
+                                ThemedInputField(
+                                    placeholder: "https://relay.example.com (optional)",
+                                    text: $irohRelayUrl
+                                )
+                            }
+                            Text("Enter the destination daemon's EndpointId above. Before connecting, copy this Mac's Desktop Client EndpointId in Settings › Remotes › Iroh and authorize it on the destination daemon (`thurm iroh authorize`). An optional SSH address is used only for install, checks, and pairing administration — Thurm does not automatically fall back to SSH when Iroh fails.")
+                                .font(.caption)
+                                .foregroundStyle(theme.secondaryText)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
                     }
                     if mode == .direct {
                         ThemedHairline()
@@ -1645,9 +1767,9 @@ private struct AddHostSheet: View {
                 }
             }
             .disabled(connecting)
-            if let directValidationError {
+            if let validationError = directValidationError ?? irohValidationError {
                 Label {
-                    Text(directValidationError)
+                    Text(validationError)
                         .foregroundStyle(theme.primaryText)
                         .fixedSize(horizontal: false, vertical: true)
                 } icon: {
@@ -1715,7 +1837,7 @@ private struct AddHostSheet: View {
                 Button("Add", action: add)
                     .buttonStyle(ThemedActionButtonStyle(variant: .prominent))
                     .keyboardShortcut(.defaultAction)
-                    .disabled(connecting || effectiveName.isEmpty || trimmedAddress.isEmpty || directValidationError != nil)
+                    .disabled(connecting || effectiveName.isEmpty || (trimmedAddress.isEmpty && !isIrohMode) || directValidationError != nil || irohValidationError != nil)
             }
         }
         .padding(20)
@@ -1928,6 +2050,36 @@ private struct AddHostSheet: View {
             return
         }
         let name = effectiveName
+        if isIrohMode {
+            if let err = irohValidationError {
+                failure = err
+                return
+            }
+            guard let validId = PhonePairing.validIrohEndpointId(trimmedIrohEndpointId) else {
+                failure = "Iroh EndpointId must be a 64-character lowercase hex Ed25519 key."
+                return
+            }
+            let relay: String? = trimmedIrohRelayUrl.isEmpty
+                ? nil
+                : PhonePairing.validIrohRelayURL(trimmedIrohRelayUrl)
+            connecting = true
+            failure = nil
+            failureDetail = nil
+            remotes.addIroh(
+                name: name,
+                endpointId: validId,
+                relayUrl: relay,
+                host: trimmedAddress.isEmpty ? nil : trimmedAddress
+            ) { error in
+                connecting = false
+                if let error {
+                    failure = error
+                } else {
+                    remotes.showDetails(name)
+                }
+            }
+            return
+        }
         let wg: String? = (showWireGuardPicker && !selectedWireGuard.isEmpty) ? selectedWireGuard : nil
         connecting = true
         failure = nil

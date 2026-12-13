@@ -905,9 +905,17 @@ extension SessionManager {
     func reloadConfig(notifyDaemon: Bool, showToast: Bool? = nil, forceThemeReload: Bool = false) {
         prePreviewTheme = nil
         if notifyDaemon {
+            let epoch = Core.shared.connectionEpoch(for: localHost)
             Core.shared.requestAsync(object: "ReloadConfig", timeout: Core.mainThreadTimeout) { resp in
-                if let dict = resp as? [String: Any], let err = dict["error"] as? String {
+                guard Core.shared.connectionEpoch(for: localHost) == epoch else { return }
+                if resp == nil {
+                    tlog("ReloadConfig failed: daemon did not answer")
+                    IrohService.shared.noteReloadFailure("Thurm's daemon did not answer.")
+                } else if let dict = resp as? [String: Any], let err = dict["error"] as? String {
                     tlog("ReloadConfig failed: \(err)")
+                    IrohService.shared.noteReloadFailure(err)
+                } else {
+                    IrohService.shared.refreshStatus()
                 }
             }
         }

@@ -725,3 +725,87 @@ fn detach_peer_keeps_existing_stream_alive_while_next_dial_reconnects() {
     client.shutdown();
     server.shutdown();
 }
+
+#[test]
+fn old_stream_opener_after_detach_cannot_repopulate_slot_for_new_relay_target() {
+    let client_key = generate_secret_key();
+    let client_id = PeerId::from_inner(client_key.public());
+    let (server, accept) = loopback_server(vec![PeerMeta {
+        id: client_id,
+        name: Some("route-refresh".into()),
+        source: PeerSource::Paired,
+    }]);
+    let client = loopback_client(client_key);
+
+    let direct_addrs: Vec<_> = server.addr().ip_addrs().copied().collect();
+    let target_old = IrohTarget::new(server.endpoint_id(), Some("https://relay-a.example.com"))
+        .unwrap()
+        .with_direct_addrs(direct_addrs.iter().copied());
+    let target_new = IrohTarget::new(server.endpoint_id(), Some("https://relay-b.example.com"))
+        .unwrap()
+        .with_direct_addrs(direct_addrs);
+
+    let old_opener = client.opener(target_old.clone());
+
+    // 1. Primary stream opens on the old relay target.
+    let mut cli1 = client
+        .open_stream(&target_old, Duration::from_secs(5))
+        .expect("open primary on old target");
+    cli1.write_all(b"p01").unwrap();
+    let mut srv1 = accept.accept_timeout(Duration::from_secs(5)).unwrap();
+    let mut buf = [0u8; 3];
+    srv1.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"p01");
+    let conn_id_1 = srv1.connection_id().expect("conn_id_1");
+
+    // 2. Relay edit calls detach_peer (leaving existing stream alive).
+    client.detach_peer(&server.endpoint_id());
+
+    // 3. Before the replacement primary connects on target_new, the old session's StreamOpener
+    //    opens a secondary stream (e.g., port forward / transfer) with target_old.
+    let mut cli_old_sec = old_opener
+        .open_raw(Duration::from_secs(5))
+        .expect("open secondary on old target after detach");
+    cli_old_sec.write_all(b"sec").unwrap();
+    let mut srv_old_sec = accept.accept_timeout(Duration::from_secs(5)).unwrap();
+    srv_old_sec.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"sec");
+    let conn_id_old_sec = srv_old_sec.connection_id().expect("conn_id_old_sec");
+    assert_ne!(
+        conn_id_old_sec, conn_id_1,
+        "secondary open after detach dials its own connection for target_old"
+    );
+
+    // 4. Now the replacement primary connects with target_new (different relay hint).
+    //    It MUST dial a brand-new connection and NOT reuse target_old's repopulated pool slot!
+    let mut cli_new = client
+        .open_stream(&target_new, Duration::from_secs(5))
+        .expect("open primary on new target");
+    cli_new.write_all(b"new").unwrap();
+    let mut srv_new = accept.accept_timeout(Duration::from_secs(5)).unwrap();
+    srv_new.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"new");
+    let conn_id_new = srv_new.connection_id().expect("conn_id_new");
+    assert_ne!(
+        conn_id_new, conn_id_1,
+        "new relay target must not reuse pre-detach connection"
+    );
+    assert_ne!(
+        conn_id_new, conn_id_old_sec,
+        "old StreamOpener repopulating target_old must NOT supply the connection for target_new"
+    );
+
+    // 5. Original stream on conn_id_1 still works uninterrupted.
+    cli1.write_all(b"ok!").unwrap();
+    srv1.read_exact(&mut buf).unwrap();
+    assert_eq!(&buf, b"ok!");
+
+    drop(cli1);
+    drop(cli_old_sec);
+    drop(cli_new);
+    drop(srv1);
+    drop(srv_old_sec);
+    drop(srv_new);
+    client.shutdown();
+    server.shutdown();
+}

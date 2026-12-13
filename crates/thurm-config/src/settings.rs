@@ -615,6 +615,9 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         "Socket for tailscale serve",
         Kind::Bool,
     ),
+    ("iroh.listen.enabled", "Serve over Iroh", Kind::Bool),
+    ("iroh.listen.discovery", "Endpoint discovery", Kind::Bool),
+    ("iroh.listen.relay_url", "Custom relay URL", Kind::Text),
     ("updates.channel", "Channel", Kind::Enum(UPDATE_CHANNEL)),
     (
         "updates.check_automatically",
@@ -948,6 +951,18 @@ pub fn set_at(config: &Path, key: &str, value: &Json) -> Result<(), String> {
                     .to_string(),
             )
         }
+        _ if key == "iroh.listen.relay_url" => {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| format!("{key}: expected text"))?;
+            if raw.trim().is_empty() {
+                None
+            } else {
+                let normalized = crate::validate_iroh_relay_url(raw)
+                    .map_err(|e| format!("{key}: {e}"))?;
+                Some(toml_edit::Value::from(normalized.as_str()).to_string())
+            }
+        }
         _ if key == "window.pane_headers" && value.is_boolean() => {
             let mapped = if value.as_bool() == Some(true) {
                 "always"
@@ -1234,9 +1249,10 @@ fn section_of(key: &str) -> &'static str {
     match key.split('.').next() {
         Some("colors" | "cursor") => "appearance",
         Some("keybindings" | "commands" | "on") => "keys",
-        Some("remote" | "push" | "tailscale" | "wireguard" | "ssh_agent" | "ssh_agent_socket") => {
-            "remotes"
-        }
+        Some(
+            "remote" | "push" | "tailscale" | "wireguard" | "iroh" | "ssh_agent"
+            | "ssh_agent_socket",
+        ) => "remotes",
         Some(top) => SECTIONS
             .iter()
             .find(|(id, _)| *id == top)
