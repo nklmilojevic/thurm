@@ -63,6 +63,9 @@ pub struct Handoff {
     /// The Tailscale helper's pid and control socket, which stay open across the exec.
     #[serde(default)]
     pub tailnet: Option<(i32, RawFd)>,
+    /// The isolated Iroh helper's pid and inherited control/stream sockets across the exec.
+    #[serde(default)]
+    pub iroh: Option<crate::iroh_helper::IrohHandoff>,
     /// Panes whose program was still waiting to resume: not handed over (see
     /// `Daemon::handoff`), only noted as skipped in the pane.
     #[serde(default)]
@@ -172,7 +175,7 @@ pub fn print_check() {
 /// Strips a Linux procfs `" (deleted)"` suffix when the executable on disk has been
 /// replaced while running, verifying that a regular file now exists at the replacement path.
 #[cfg(any(target_os = "linux", test))]
-fn resolve_deleted_exe(path: PathBuf) -> Result<PathBuf, String> {
+pub(crate) fn resolve_deleted_exe(path: PathBuf) -> Result<PathBuf, String> {
     use std::os::unix::ffi::OsStrExt;
     let bytes = path.as_os_str().as_bytes();
     let Some(stripped) = bytes.strip_suffix(b" (deleted)") else {
@@ -363,6 +366,12 @@ pub fn perform(
     let fds: Vec<RawFd> = std::iter::once(listener_fd)
         .chain(lock_fd)
         .chain(handoff.tailnet.map(|(_, fd)| fd))
+        .chain(
+            handoff
+                .iroh
+                .into_iter()
+                .flat_map(|ih| [ih.ctl_fd, ih.stream_fd]),
+        )
         .chain(handoff.panes.iter().map(|p| p.fd))
         .chain(std::iter::once(key_fd))
         .collect();
@@ -626,6 +635,7 @@ mod tests {
             restored: false,
             panes: Vec::new(),
             tailnet: None,
+            iroh: None,
             resumes_skipped: Vec::new(),
         }
     }

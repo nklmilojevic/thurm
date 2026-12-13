@@ -4436,12 +4436,39 @@ impl Daemon {
             &active_clients,
         )));
         #[cfg(not(test))]
-        let iroh_dir = thurm_config::config_dir();
+        let iroh = {
+            let iroh_dir = thurm_config::config_dir();
+            let exe = {
+                #[cfg(target_os = "linux")]
+                {
+                    std::env::current_exe()
+                        .map_err(|e| e.to_string())
+                        .and_then(crate::upgrade::resolve_deleted_exe)
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    std::env::current_exe().map_err(|e| e.to_string())
+                }
+            };
+            match exe {
+                Ok(exe) => Arc::new(crate::iroh::IrohServer::new_isolated(
+                    Arc::clone(&active_clients),
+                    iroh_dir,
+                    exe,
+                )),
+                Err(e) => {
+                    log::warn!("locating thurmd for iroh helper failed ({e}); falling back to in-process");
+                    Arc::new(crate::iroh::IrohServer::new_in_dir(
+                        Arc::clone(&active_clients),
+                        iroh_dir,
+                    ))
+                }
+            }
+        };
         #[cfg(test)]
-        let iroh_dir = state_dir.join("iroh");
         let iroh = Arc::new(crate::iroh::IrohServer::new_in_dir(
             Arc::clone(&active_clients),
-            iroh_dir,
+            state_dir.join("iroh"),
         ));
         let policy_audit_max = config.agents.policy.audit_max_entries;
         let ai = ai::Model::new();

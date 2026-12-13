@@ -681,6 +681,7 @@ impl Daemon {
             restored: self.restored.load(Ordering::Relaxed),
             panes,
             tailnet: self.tailnet.handoff(),
+            iroh: self.iroh.handoff(),
             resumes_skipped,
         }
     }

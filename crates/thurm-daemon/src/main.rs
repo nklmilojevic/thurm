@@ -13,6 +13,7 @@ mod daemon;
 mod git;
 mod host_book;
 mod iroh;
+mod iroh_helper;
 mod path_search;
 mod persist;
 mod policy;
@@ -85,6 +86,27 @@ fn parse_args() -> Args {
             }
             "--adopt" => args.adopt = it.next().map(PathBuf::from),
             "--handoff-key-fd" => args.handoff_key_fd = it.next().and_then(|n| n.parse().ok()),
+            "--iroh-helper" => {
+                let mut ctl_fd: Option<RawFd> = None;
+                let mut stream_fd: Option<RawFd> = None;
+                while let Some(flag) = it.next() {
+                    match flag.as_str() {
+                        "--ctl-fd" => ctl_fd = it.next().and_then(|n| n.parse().ok()),
+                        "--stream-fd" => stream_fd = it.next().and_then(|n| n.parse().ok()),
+                        other => {
+                            eprintln!("thurmd --iroh-helper: unknown argument {other:?}");
+                            std::process::exit(2);
+                        }
+                    }
+                }
+                match (ctl_fd, stream_fd) {
+                    (Some(c), Some(s)) => iroh_helper::run_helper(c, s),
+                    _ => {
+                        eprintln!("thurmd --iroh-helper requires --ctl-fd <fd> --stream-fd <fd>");
+                        std::process::exit(2);
+                    }
+                }
+            }
             "--handoff-check" => {
                 upgrade::print_check();
                 std::process::exit(0);
@@ -258,14 +280,19 @@ fn main() {
     }
     let daemon = daemon::Daemon::new(config, socket.clone(), state_dir.clone(), term.clone());
     let mut tailnet = None;
+    let mut iroh_handoff = None;
     if let Some(h) = handoff {
         tailnet = h.tailnet;
+        iroh_handoff = h.iroh;
         daemon.adopt(h);
     } else if !args.no_restore {
         daemon.restore_session();
     }
     daemon.prune_orphan_pane_todos();
     daemon.start_tailnet(tailnet);
+    if let Some(ih) = iroh_handoff {
+        daemon.iroh.adopt(ih);
+    }
     {
         let wg_cfg = daemon.config.read().wireguard_listen.clone();
         if let Err(e) = daemon.wireguard.configure(&wg_cfg) {
