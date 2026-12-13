@@ -428,8 +428,8 @@ struct ResumeOnAbort<'a>(&'a Daemon);
 impl Drop for ResumeOnAbort<'_> {
     fn drop(&mut self) {
         self.0.set_handing_over(false);
-        self.0.reapply_deferred_listener_configs();
         self.0.resume_readers();
+        self.0.reapply_deferred_listener_configs();
     }
 }
 
@@ -776,6 +776,59 @@ mod tests {
         let deleted_dir = PathBuf::from(std::ffi::OsStr::from_bytes(&deleted_dir_bytes));
         assert!(resolve_deleted_exe(deleted_dir).is_err());
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn abort_guard_resumes_readers_before_waiting_on_listener_config_lock() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-upgrade-abort-order-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let daemon = Daemon::new(
+            thurm_config::Config::default(),
+            dir.join("d.sock"),
+            dir.join("state"),
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        assert!(daemon.quiesce_readers(
+            std::time::Duration::from_millis(200),
+            std::time::Duration::from_secs(1),
+        ));
+        assert!(daemon.readers_paused());
+
+        // Hold `listener_config_lock` as if `start_iroh_from_startup` is mid-RPC.
+        let lock_guard = daemon.lock_listener_config_for_test();
+
+        let d_bg = std::sync::Arc::clone(&daemon);
+        let (dropped_tx, dropped_rx) = crossbeam_channel::bounded(1);
+        let abort_thread = std::thread::spawn(move || {
+            let guard = begin_handoff_abort_guard(&d_bg);
+            drop(guard);
+            let _ = dropped_tx.send(());
+        });
+
+        // Readers MUST be resumed promptly while `listener_config_lock` is STILL held!
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while daemon.readers_paused() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "ResumeOnAbort must resume PTY readers before waiting on listener_config_lock"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Release the lock so `reapply_deferred_listener_configs()` finishes cleanly.
+        drop(lock_guard);
+        dropped_rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("abort guard drop should finish after listener_config_lock releases");
+        abort_thread.join().unwrap();
+
+        daemon.notify_shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

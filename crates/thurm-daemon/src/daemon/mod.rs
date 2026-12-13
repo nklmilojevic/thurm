@@ -5527,6 +5527,16 @@ impl Daemon {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn readers_paused(&self) -> bool {
+        self.readers.paused.load(Ordering::Acquire)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn lock_listener_config_for_test(&self) -> parking_lot::MutexGuard<'_, ()> {
+        self.listener_config_lock.lock()
+    }
+
     pub fn apply_config(&self, cfg: Config) {
         let (
             ai_changed,

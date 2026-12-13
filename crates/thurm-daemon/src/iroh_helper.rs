@@ -2264,7 +2264,16 @@ fn parent_stream_rx_loop(
                     false
                 }
                 ReceiveStep::RecoverableError(e) => {
-                    let fd_exhausted = matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE));
+                    let fd_exhausted = matches!(
+                        e.raw_os_error(),
+                        Some(
+                            libc::EMFILE
+                                | libc::ENFILE
+                                | libc::EMSGSIZE
+                                | libc::ENOMEM
+                                | libc::ENOBUFS
+                        )
+                    );
                     log::warn!("iroh: dropping recoverable helper stream handoff error: {e}");
                     fd_exhausted
                 }
@@ -2345,10 +2354,20 @@ fn receive_one_stream_nonblocking(stream_sock: &UnixDatagram, buf: &mut [u8]) ->
             ReceiveStep::Timeout
         }
         // Linux signals descriptor-table exhaustion on `SCM_RIGHTS` via `MSG_CTRUNC` ->
-        // `InvalidData`; macOS/BSD returns `EMFILE`/`ENFILE` directly from `recvmsg`.
+        // `InvalidData`; macOS/XNU `unp_externalize` returns `EMSGSIZE` when no descriptor slots
+        // remain (and other Unix/BSD paths can return `EMFILE`/`ENFILE`/`ENOMEM`/`ENOBUFS`).
         Err(e)
             if e.kind() == io::ErrorKind::InvalidData
-                || matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) =>
+                || matches!(
+                    e.raw_os_error(),
+                    Some(
+                        libc::EMFILE
+                            | libc::ENFILE
+                            | libc::EMSGSIZE
+                            | libc::ENOMEM
+                            | libc::ENOBUFS
+                    )
+                ) =>
         {
             ReceiveStep::RecoverableError(e)
         }
