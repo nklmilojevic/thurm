@@ -615,6 +615,11 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         "Socket for tailscale serve",
         Kind::Bool,
     ),
+    (
+        "tailscale.web_iroh_connect_origins",
+        "Web Iroh CSP connect origins",
+        Kind::List,
+    ),
     ("iroh.listen.enabled", "Serve over Iroh", Kind::Bool),
     ("iroh.listen.discovery", "Endpoint discovery", Kind::Bool),
     ("iroh.listen.relay_url", "Custom relay URL", Kind::Text),

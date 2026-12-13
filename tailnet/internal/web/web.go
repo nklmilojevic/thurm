@@ -6,7 +6,9 @@ import (
 	"embed"
 	"io"
 	"io/fs"
+	"net"
 	"net/http"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -60,10 +62,24 @@ var precompressed = []struct{ coding, ext string }{
 	{"gzip", ".gz"},
 }
 
+// Options controls optional browser-serving capabilities such as operator-configured Iroh relay
+// and discovery origins permitted in Content-Security-Policy `connect-src`.
+type Options struct {
+	// IrohConnectOrigins lists explicit relay and discovery origins (e.g. "https://relay.example.com",
+	// "https://dns.iroh.link") allowed for `#iroh=` browser sessions. Empty preserves the strict
+	// same-origin WebSocket-only policy.
+	IrohConnectOrigins []string
+}
+
 // Handler serves fsys over GET and HEAD. origin is the page's own origin, such as
 // https://thurm.tail1234.ts.net: the page may connect back to it, and nowhere else.
 func Handler(fsys fs.FS, origin string) http.Handler {
-	return &handler{fsys: fsys, csp: contentSecurityPolicy(origin)}
+	return HandlerWithOptions(fsys, origin, Options{})
+}
+
+// HandlerWithOptions serves fsys like [Handler] with explicit operator-configured options.
+func HandlerWithOptions(fsys fs.FS, origin string, opts Options) http.Handler {
+	return &handler{fsys: fsys, csp: contentSecurityPolicy(origin, opts.IrohConnectOrigins)}
 }
 
 type handler struct {
@@ -71,13 +87,70 @@ type handler struct {
 	csp  string
 }
 
-func contentSecurityPolicy(origin string) string {
+func isLoopbackHostname(host string) bool {
+	h := strings.ToLower(strings.Trim(host, "[]"))
+	if h == "localhost" || strings.HasSuffix(h, ".localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
+}
+
+// SanitizeIrohConnectOrigins validates operator-configured Iroh relay/discovery origins for CSP
+// `connect-src`, expanding each valid https/http origin to include its matching wss/ws origin
+// while rejecting wildcards, credentials, paths, queries, fragments, and non-loopback plain HTTP.
+func SanitizeIrohConnectOrigins(raw []string) []string {
+	var out []string
+	seen := make(map[string]struct{})
+	add := func(s string) {
+		if _, ok := seen[s]; !ok {
+			seen[s] = struct{}{}
+			out = append(out, s)
+		}
+	}
+	for _, item := range raw {
+		trimmed := strings.TrimSpace(item)
+		if trimmed == "" || strings.ContainsAny(trimmed, " \t\r\n;,*") {
+			continue
+		}
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Host == "" || u.Hostname() == "" || u.User != nil {
+			continue
+		}
+		if (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+			continue
+		}
+		scheme := strings.ToLower(u.Scheme)
+		host := strings.ToLower(u.Host)
+		switch scheme {
+		case "https":
+			add("https://" + host)
+			add("wss://" + host)
+		case "wss":
+			add("wss://" + host)
+		case "http":
+			if isLoopbackHostname(u.Hostname()) {
+				add("http://" + host)
+				add("ws://" + host)
+			}
+		case "ws":
+			if isLoopbackHostname(u.Hostname()) {
+				add("ws://" + host)
+			}
+		}
+	}
+	return out
+}
+
+func contentSecurityPolicy(origin string, irohConnectOrigins []string) string {
 	// The page connects back over a WebSocket, so the origin's scheme is swapped for its
 	// WebSocket one.
 	ws := strings.Replace(origin, "https://", "wss://", 1)
 	ws = strings.Replace(ws, "http://", "ws://", 1)
+	connectSrc := []string{"'self'", ws}
+	connectSrc = append(connectSrc, SanitizeIrohConnectOrigins(irohConnectOrigins)...)
 	return "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; " +
-		"img-src 'self' data: blob:; font-src 'self'; connect-src 'self' " + ws + "; " +
+		"img-src 'self' data: blob:; font-src 'self'; connect-src " + strings.Join(connectSrc, " ") + "; " +
 		"worker-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 }
 

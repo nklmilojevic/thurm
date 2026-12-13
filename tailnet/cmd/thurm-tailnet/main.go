@@ -44,6 +44,7 @@ type nodeConfig struct {
 	Hostname            string   `json:"hostname"`
 	AllowTailnetMembers bool     `json:"allow_tailnet_members"`
 	Web                 bool     `json:"web"`
+	IrohConnectOrigins  []string `json:"iroh_connect_origins,omitempty"`
 	AdvertiseTags       []string `json:"advertise_tags"`
 	AuthKey             string   `json:"auth_key"`
 	ControlURL          string   `json:"control_url"`
@@ -198,13 +199,14 @@ func (h *helper) apply(c command) error {
 		h.mu.Unlock()
 		if c.Node.Enabled {
 			cfg := node.Config{
-				Hostname:     c.Node.Hostname,
-				AllowMembers: c.Node.AllowTailnetMembers,
-				Web:          c.Node.Web,
-				Tags:         c.Node.AdvertiseTags,
-				AuthKey:      c.Node.AuthKey,
-				ControlURL:   c.Node.ControlURL,
-				PlainListen:  c.Node.PlainListen,
+				Hostname:           c.Node.Hostname,
+				AllowMembers:       c.Node.AllowTailnetMembers,
+				Web:                c.Node.Web,
+				IrohConnectOrigins: c.Node.IrohConnectOrigins,
+				Tags:               c.Node.AdvertiseTags,
+				AuthKey:            c.Node.AuthKey,
+				ControlURL:         c.Node.ControlURL,
+				PlainListen:        c.Node.PlainListen,
 			}
 			if err := h.node.Enable(cfg); err != nil {
 				errs = append(errs, err)

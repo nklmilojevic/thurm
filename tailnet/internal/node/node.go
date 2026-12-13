@@ -45,6 +45,9 @@ type Config struct {
 	// PlainListen is ":port" or "addr:port" for a plain (unencrypted) listener, used while
 	// HTTPS is off. Empty is off.
 	PlainListen string
+	// IrohConnectOrigins lists optional explicit relay/discovery origins permitted in the
+	// browser CSP `connect-src` for `#iroh=` connections. Empty preserves WebSocket-only CSP.
+	IrohConnectOrigins []string
 }
 
 // Node holds the tsnet server while serving is on.
@@ -211,7 +214,9 @@ func (n *Node) serveBrowser() {
 	}
 	var client http.Handler
 	if serve {
-		client = web.Handler(web.Embedded(), origin)
+		client = web.HandlerWithOptions(web.Embedded(), origin, web.Options{
+			IrohConnectOrigins: n.cfg.IrohConnectOrigins,
+		})
 	}
 	gw.SetBrowser(origin, client)
 }

@@ -467,6 +467,9 @@ serve_socket = false
 # Serve the browser client on the node's HTTPS address, at https://HOSTNAME.YOUR-TAILNET.ts.net/.
 # Needs enabled.
 web = false
+# Optional explicit https:// relay/discovery origins permitted in the browser client's CSP
+# `connect-src` for `#iroh=` connections. Empty keeps the strict WebSocket-only CSP.
+web_iroh_connect_origins = []
 
 # Userspace WireGuard tunnels (`[wireguard.<name>]`): connect to remote hosts over an in-app
 # WireGuard tunnel without root or an OS VPN profile.
