@@ -438,6 +438,10 @@ serve_socket = false
 # Serve the browser client on the node's HTTPS address, at https://HOSTNAME.YOUR-TAILNET.ts.net/.
 # Needs enabled.
 web = false
+# Explicit https:// relay and discovery origins permitted in the browser client's CSP
+# `connect-src` for `#iroh=` connections (e.g. ["https://relay.example.com", "https://dns.iroh.link"]).
+# Empty preserves the strict WebSocket-only same-origin CSP.
+web_iroh_connect_origins = []
 # A coordination server to sign in to instead of Tailscale's, e.g. a headscale:
 # "https://headscale.example.com". Empty is Tailscale's. Changing it signs the node in again.
 control_url = ""

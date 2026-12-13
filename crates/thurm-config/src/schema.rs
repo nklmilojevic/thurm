@@ -961,6 +961,10 @@ pub struct TailscaleConfig {
     /// Serve the browser client on the node's HTTPS address (`https://<node name>/`). Needs
     /// `enabled`.
     pub web: bool,
+    /// Optional explicit `https://` relay and discovery origins added to the browser client's
+    /// Content-Security-Policy `connect-src` when serving `#iroh=` connections. Empty preserves
+    /// the strict same-origin WebSocket-only policy.
+    pub web_iroh_connect_origins: Vec<String>,
     /// The coordination server to sign in to, such as a headscale's URL. Empty: Tailscale's.
     pub control_url: String,
     /// While the node has no HTTPS (MagicDNS or certificates off), listen on this tailnet
@@ -980,6 +984,7 @@ impl Default for TailscaleConfig {
             host_allow_identified: false,
             serve_socket: false,
             web: false,
+            web_iroh_connect_origins: Vec::new(),
             control_url: String::new(),
             plain_listen: String::new(),
         }

@@ -47,7 +47,8 @@ mod wasm {
     use std::rc::Rc;
     use std::str::FromStr as _;
 
-    use futures_channel::mpsc;
+    use futures_channel::{mpsc, oneshot};
+    use futures_util::future::{FutureExt as _, Shared};
     use futures_util::StreamExt as _;
     use iroh::endpoint::{ConnectError, ConnectingError, ConnectionError, VarInt, WriteError, presets};
     use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, RelayUrl, SecretKey, TransportAddr};
@@ -127,7 +128,29 @@ mod wasm {
         tx: Option<mpsc::Sender<Vec<u8>>>,
         endpoint: Option<Endpoint>,
         close_cb: Option<Function>,
+        /// Resolves once `endpoint.close().await` completes (shared between `notify_close` and
+        /// `IrohWebClient::shutdown` so the browser holds its identity lock until teardown ends).
+        closed_done: Option<Shared<oneshot::Receiver<()>>>,
         closed: bool,
+    }
+
+    fn begin_endpoint_close(state: &Rc<RefCell<InnerState>>) -> Option<Shared<oneshot::Receiver<()>>> {
+        let mut s = state.borrow_mut();
+        s.closed = true;
+        s.tx = None;
+        if let Some(done) = s.closed_done.clone() {
+            return Some(done);
+        }
+        let ep = s.endpoint.take()?;
+        let (done_tx, done_rx) = oneshot::channel();
+        let shared = done_rx.shared();
+        s.closed_done = Some(shared.clone());
+        drop(s);
+        spawn_local(async move {
+            ep.close().await;
+            let _ = done_tx.send(());
+        });
+        Some(shared)
     }
 
     /// Active browser-to-`thurmd` Iroh QUIC session owning one bidirectional stream.
@@ -211,23 +234,15 @@ mod wasm {
                 tx: Some(tx),
                 endpoint: Some(endpoint),
                 close_cb: Some(on_close),
+                closed_done: None,
                 closed: false,
             }));
 
             let notify_close = {
                 let state = Rc::clone(&state);
                 move |kind: &str, reason: String| {
-                    let (ep, cb) = {
-                        let mut s = state.borrow_mut();
-                        s.closed = true;
-                        s.tx = None;
-                        (s.endpoint.take(), s.close_cb.take())
-                    };
-                    if let Some(ep) = ep {
-                        spawn_local(async move {
-                            ep.close().await;
-                        });
-                    }
+                    let cb = state.borrow_mut().close_cb.take();
+                    let _ = begin_endpoint_close(&state);
                     if let Some(cb) = cb {
                         let _ = cb.call2(
                             &JsValue::NULL,
@@ -310,24 +325,20 @@ mod wasm {
                 .map_err(|e| JsValue::from_str(&format!("iroh send queue full or closed: {e}")))
         }
 
-        /// Closes the QUIC stream and shuts down the browser Iroh endpoint without firing
-        /// `on_close` back into JS (caller initiated shutdown).
+        /// Initiates closing the QUIC stream and browser Iroh endpoint without firing `on_close`.
         #[wasm_bindgen]
         pub fn close(&self) {
-            let ep = {
-                let mut s = self.state.borrow_mut();
-                if s.closed {
-                    return;
-                }
-                s.closed = true;
-                s.tx = None;
-                s.close_cb = None;
-                s.endpoint.take()
-            };
-            if let Some(ep) = ep {
-                spawn_local(async move {
-                    ep.close().await;
-                });
+            self.state.borrow_mut().close_cb = None;
+            let _ = begin_endpoint_close(&self.state);
+        }
+
+        /// Closes the QUIC stream and awaits full `Endpoint::close()` completion so the browser
+        /// can hold its exclusive identity lock until relay teardown finishes.
+        #[wasm_bindgen]
+        pub async fn shutdown(&self) {
+            self.state.borrow_mut().close_cb = None;
+            if let Some(done) = begin_endpoint_close(&self.state) {
+                let _ = done.await;
             }
         }
     }

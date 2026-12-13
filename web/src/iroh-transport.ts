@@ -33,6 +33,7 @@ export interface IrohWebClientHandle {
   local_endpoint_id(): string;
   send(data: Uint8Array): void;
   close(): void;
+  shutdown?(): Promise<void>;
   free(): void;
 }
 
@@ -89,24 +90,75 @@ export const defaultAcquireIdentityLock: IdentityLockAcquirer = (lockName) => {
   });
 };
 
+const IROH_MAX_RELAY_URL_BYTES = 2048;
+const UNSAFE_FORMAT_SCALAR_RE =
+  /[\u0000-\u001f\u007f-\u009f\u0600-\u0605\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/;
+
 /**
- * Validates an optional `https://` relay URL matching `thurm_config::validate_iroh_relay_url`:
- * HTTPS only, non-empty host, no embedded credentials, no query or fragment delimiters (including
- * bare trailing `?` or `#`), and no control/whitespace characters.
+ * Validates an optional `https://` relay URL in strict parity with
+ * `thurm_config::validate_iroh_relay_url`: HTTPS only, <= 2048 UTF-8 bytes, no whitespace/control/
+ * format scalars, no backslashes, no raw `?` or `#`, no `@` or `%` in authority, non-zero port.
  */
 export function validateIrohRelayUrl(raw: string): { ok: true; url: string } | { ok: false; error: string } {
-  if (/[\u0000-\u001f\u007f]/.test(raw)) {
-    return { ok: false, error: "relay URL must not contain control characters" };
+  if (UNSAFE_FORMAT_SCALAR_RE.test(raw)) {
+    return { ok: false, error: "relay URL must not contain control or format characters" };
   }
   const trimmed = raw.trim();
   if (!trimmed) {
     return { ok: false, error: "relay URL must not be empty" };
   }
+  if (new TextEncoder().encode(trimmed).length > IROH_MAX_RELAY_URL_BYTES) {
+    return { ok: false, error: `relay URL exceeds ${IROH_MAX_RELAY_URL_BYTES} bytes` };
+  }
   if (/\s/.test(trimmed)) {
     return { ok: false, error: "relay URL must not contain whitespace" };
   }
+  if (trimmed.includes("\\")) {
+    return { ok: false, error: "relay URL must not contain backslashes" };
+  }
   if (trimmed.includes("?") || trimmed.includes("#")) {
     return { ok: false, error: "relay URL must not contain a query string or fragment" };
+  }
+  const schemeSep = trimmed.indexOf("://");
+  if (schemeSep === -1 || trimmed.slice(0, schemeSep).toLowerCase() !== "https") {
+    return { ok: false, error: "relay URL must use https://" };
+  }
+  const after = trimmed.slice(schemeSep + 3);
+  const slashIdx = after.indexOf("/");
+  const authority = slashIdx === -1 ? after : after.slice(0, slashIdx);
+  if (!authority) {
+    return { ok: false, error: "relay URL must include a hostname" };
+  }
+  if (authority.includes("@")) {
+    return { ok: false, error: "relay URL must not contain credentials" };
+  }
+  if (authority.includes("%")) {
+    return { ok: false, error: "relay URL host contains invalid characters" };
+  }
+  // Reject port 0 or malformed port syntax before WHATWG URL normalization can alter it.
+  if (authority.startsWith("[")) {
+    const closeBracket = authority.indexOf("]");
+    if (closeBracket === -1) {
+      return { ok: false, error: "relay URL has unclosed IPv6 bracket" };
+    }
+    const rest = authority.slice(closeBracket + 1);
+    if (rest) {
+      const m = /^:([0-9]+)$/.exec(rest);
+      const portNum = m ? Number(m[1]) : 0;
+      if (!m || portNum < 1 || portNum > 65535) {
+        return { ok: false, error: "relay URL has an invalid port" };
+      }
+    }
+  } else {
+    const firstColon = authority.indexOf(":");
+    if (firstColon !== -1) {
+      const portPart = authority.slice(firstColon + 1);
+      const m = /^([0-9]+)$/.exec(portPart);
+      const portNum = m ? Number(m[1]) : 0;
+      if (!m || portNum < 1 || portNum > 65535) {
+        return { ok: false, error: "relay URL has an invalid port" };
+      }
+    }
   }
   let parsed: URL;
   try {
@@ -126,7 +178,7 @@ export function validateIrohRelayUrl(raw: string): { ok: true; url: string } | {
   if (parsed.search || parsed.hash) {
     return { ok: false, error: "relay URL must not contain a query string or fragment" };
   }
-  return { ok: true, url: trimmed };
+  return { ok: true, url: `https://${after}` };
 }
 
 /**
@@ -268,11 +320,13 @@ function posixSingleQuote(value: string): string {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 
-/** Derives a distinct, valid device label per browser EndpointId so revoking one never revokes another. */
+/**
+ * Derives a unique, collision-free device label using the full 64-hex EndpointId (72 chars,
+ * within `validate_device_name`'s 128-char limit) so revoking one browser never revokes another.
+ */
 export function defaultBrowserLabel(endpointId: string): string {
   const cleanId = endpointId.trim().toLowerCase();
-  const suffix = IROH_ENDPOINT_ID_RE.test(cleanId) ? cleanId.slice(0, 8) : "web";
-  return `browser-${suffix}`;
+  return IROH_ENDPOINT_ID_RE.test(cleanId) ? `browser-${cleanId}` : "browser-web";
 }
 
 /**
@@ -332,6 +386,7 @@ export class IrohTransportSocket implements TransportSocket {
 
   private client: IrohWebClientHandle | null = null;
   private releaseLock: (() => void) | null = null;
+  private connectInFlight = false;
   private closed = false;
 
   constructor(private readonly opts: IrohSocketOptions) {
@@ -362,32 +417,36 @@ export class IrohTransportSocket implements TransportSocket {
       }
       this.releaseLock = release;
 
-      const handle = await runtime.IrohWebClient.connect(
-        this.opts.seed,
-        this.opts.target.endpointId,
-        this.opts.target.relayUrl ?? undefined,
-        (chunk: Uint8Array) => {
-          if (this.closed || this.readyState !== READY_OPEN) return;
-          // Copy out of WASM linear memory so byteOffset is always 0 and growth cannot detach it.
-          const copy = new Uint8Array(chunk.byteLength);
-          copy.set(chunk);
-          this.onmessage?.({ data: copy.buffer } as MessageEvent);
-        },
-        (kind: string, detail: string) => {
-          const { code, authRequired } = classifyIrohCloseKind(kind);
-          if (authRequired) {
-            this.opts.onAuthRequired?.(detail);
-          }
-          this.finishClose(code, detail);
-        },
-      );
+      this.connectInFlight = true;
+      let handle: IrohWebClientHandle;
+      try {
+        handle = await runtime.IrohWebClient.connect(
+          this.opts.seed,
+          this.opts.target.endpointId,
+          this.opts.target.relayUrl ?? undefined,
+          (chunk: Uint8Array) => {
+            if (this.closed || this.readyState !== READY_OPEN) return;
+            // Copy out of WASM linear memory so byteOffset is always 0 and growth cannot detach it.
+            const copy = new Uint8Array(chunk.byteLength);
+            copy.set(chunk);
+            this.onmessage?.({ data: copy.buffer } as MessageEvent);
+          },
+          (kind: string, detail: string) => {
+            const { code, authRequired } = classifyIrohCloseKind(kind);
+            if (authRequired) {
+              this.opts.onAuthRequired?.(detail);
+            }
+            this.finishClose(code, detail);
+          },
+        );
+      } finally {
+        this.connectInFlight = false;
+      }
 
       if (this.closed) {
-        try {
-          handle.close();
-        } finally {
-          handle.free();
-        }
+        const releaseLate = this.releaseLock;
+        this.releaseLock = null;
+        this.teardownHandleAndReleaseLock(handle, releaseLate);
         return;
       }
 
@@ -395,6 +454,12 @@ export class IrohTransportSocket implements TransportSocket {
       this.readyState = READY_OPEN;
       this.onopen?.({} as Event);
     } catch (err) {
+      if (this.closed) {
+        const releaseErr = this.releaseLock;
+        this.releaseLock = null;
+        releaseErr?.();
+        return;
+      }
       const { kind, message } = extractStructuredError(err);
       const { code, authRequired } = classifyIrohCloseKind(kind);
       if (authRequired) {
@@ -420,22 +485,49 @@ export class IrohTransportSocket implements TransportSocket {
     this.finishClose(code, reason);
   }
 
+  private teardownHandleAndReleaseLock(
+    handle: IrohWebClientHandle | null,
+    release: (() => void) | null,
+  ): void {
+    if (!handle) {
+      release?.();
+      return;
+    }
+    const done = handle.shutdown
+      ? handle.shutdown()
+      : Promise.resolve().then(() => {
+          handle.close();
+        });
+    void done
+      .catch(() => {})
+      .finally(() => {
+        try {
+          handle.free();
+        } finally {
+          release?.();
+        }
+      });
+  }
+
   private finishClose(code: number, reason: string): void {
     if (this.closed) return;
     this.closed = true;
     this.readyState = READY_CLOSED;
-    const release = this.releaseLock;
-    this.releaseLock = null;
     const handle = this.client;
     this.client = null;
+    // Keep the identity lock held until `handle.shutdown()` finishes tearing down the relay
+    // endpoint so a second tab cannot register while the first endpoint is still closing.
+    // If `connect()` is still in flight (handle is null), `start()` will tear it down and release
+    // the lock once `connect()` settles; if no connect is in flight, release immediately.
+    const release = handle ? this.releaseLock : null;
     if (handle) {
-      try {
-        handle.close();
-      } finally {
-        handle.free();
-      }
+      this.releaseLock = null;
+      this.teardownHandleAndReleaseLock(handle, release);
+    } else if (!this.connectInFlight) {
+      const r = this.releaseLock;
+      this.releaseLock = null;
+      r?.();
     }
-    release?.();
     // Deliver `onclose` asynchronously (matching native WebSocket) so synchronous callers like
     // `Conn.pump()` and `Conn.request()` finish before `Conn.onclose` frees the WASM session.
     queueMicrotask(() => {

@@ -69,14 +69,21 @@ test("parseIrohHash validates endpoint ID, rejects all-zero ID, and enforces HTT
   expect(parseIrohHash(`#iroh=%E0%A4%A`).kind).toBe("invalid");
 });
 
-test("validateIrohRelayUrl rejects control chars, non-https, userinfo, query, fragment, and bare ?/#", () => {
+test("validateIrohRelayUrl rejects browser-normalized inputs that Rust refuses", () => {
   expect(validateIrohRelayUrl("https://relay.example.com").ok).toBe(true);
+  expect(validateIrohRelayUrl("https://relay.example.com:8443/path").ok).toBe(true);
   expect(validateIrohRelayUrl("http://relay.example.com").ok).toBe(false);
   expect(validateIrohRelayUrl("javascript:alert(1)").ok).toBe(false);
   expect(validateIrohRelayUrl("https://relay.example.com#frag").ok).toBe(false);
   expect(validateIrohRelayUrl("https://relay.example.com?").ok).toBe(false);
   expect(validateIrohRelayUrl("https://relay.example.com#").ok).toBe(false);
   expect(validateIrohRelayUrl("https://relay.example.com/path\n").ok).toBe(false);
+  // Inputs that WHATWG URL would normalize but thurm_config::validate_iroh_relay_url rejects:
+  expect(validateIrohRelayUrl("https://relay.example.com\\path").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://relay%2eexample.com").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://relay.example.com:0").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://relay.example.com/\u200b").ok).toBe(false);
+  expect(validateIrohRelayUrl(`https://relay.example.com/${"a".repeat(2048)}`).ok).toBe(false);
 });
 
 test("irohBootstrapChanged detects mode and target transitions while ignoring unrelated hashes", () => {
@@ -159,10 +166,13 @@ test("loadOrCreateBrowserSeed persists valid 32-byte seed, regenerates corrupt/z
   }
 });
 
-test("formatAuthorizeCommand derives distinct per-browser labels and POSIX single-quotes", () => {
+test("formatAuthorizeCommand derives full-EndpointId labels and POSIX single-quotes", () => {
+  expect(defaultBrowserLabel(BROWSER_ID)).toBe(`browser-${BROWSER_ID}`);
   expect(defaultBrowserLabel(BROWSER_ID)).not.toBe(defaultBrowserLabel(BROWSER_ID_2));
-  expect(formatAuthorizeCommand(BROWSER_ID)).toBe(`thurm iroh authorize -- 'browser-11111111' ${BROWSER_ID}`);
-  expect(formatAuthorizeCommand(BROWSER_ID_2)).toBe(`thurm iroh authorize -- 'browser-22222222' ${BROWSER_ID_2}`);
+  expect(formatAuthorizeCommand(BROWSER_ID)).toBe(`thurm iroh authorize -- 'browser-${BROWSER_ID}' ${BROWSER_ID}`);
+  expect(formatAuthorizeCommand(BROWSER_ID_2)).toBe(
+    `thurm iroh authorize -- 'browser-${BROWSER_ID_2}' ${BROWSER_ID_2}`,
+  );
   expect(formatAuthorizeCommand(BROWSER_ID, "o'reilly $(rm -rf /)")).toBe(
     `thurm iroh authorize -- 'o'\\''reilly $(rm -rf /)' ${BROWSER_ID}`,
   );
@@ -461,4 +471,46 @@ test("IrohTransportSocket closes handle immediately if closed before connect res
   expect(opened).toBe(false);
   expect(closed).toBe(true);
   expect(freed).toBe(true);
+});
+
+test("IrohTransportSocket holds the identity lock until async endpoint shutdown completes", async () => {
+  const shutdownGate: { resolve: (() => void) | null } = { resolve: null };
+  let lockReleased = false;
+  let freed = false;
+
+  const sock = new IrohTransportSocket({
+    target: { endpointId: VALID_ID, relayUrl: null },
+    seed: new Uint8Array(32).fill(5),
+    acquireIdentityLock: async () => () => {
+      lockReleased = true;
+    },
+    loadRuntime: async () => ({
+      derive_endpoint_id: () => BROWSER_ID,
+      IrohWebClient: {
+        connect: async () => ({
+          local_endpoint_id: () => BROWSER_ID,
+          send: () => {},
+          close: () => {},
+          shutdown: () =>
+            new Promise<void>((resolve) => {
+              shutdownGate.resolve = resolve;
+            }),
+          free: () => {
+            freed = true;
+          },
+        }),
+      },
+    }),
+  });
+  await flushMicrotasks();
+
+  sock.close(1000, "done");
+  await flushMicrotasks();
+  expect(lockReleased).toBe(false);
+  expect(freed).toBe(false);
+
+  shutdownGate.resolve?.();
+  await flushMicrotasks();
+  expect(freed).toBe(true);
+  expect(lockReleased).toBe(true);
 });

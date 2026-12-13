@@ -46,6 +46,9 @@ struct NodeWant {
     auth_key: String,
     /// Serve the browser client on the node's HTTPS address.
     web: bool,
+    /// Explicit relay/discovery origins permitted in browser CSP `connect-src` for `#iroh=`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    iroh_connect_origins: Vec<String>,
     /// The coordination server to sign in to; empty is Tailscale's.
     control_url: String,
     /// The plain listener's address while HTTPS is off; empty is off.
@@ -90,6 +93,7 @@ impl Want {
                 advertise_tags: cfg.advertise_tags.clone(),
                 auth_key,
                 web: cfg.web,
+                iroh_connect_origins: cfg.web_iroh_connect_origins.clone(),
                 control_url: cfg.control_url.clone(),
                 plain_listen: cfg.plain_listen.clone(),
             },

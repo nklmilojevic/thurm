@@ -4031,6 +4031,17 @@ function syncIrohBanner(state: IrohBannerState) {
 async function main() {
   shareBootstrap = parseShareUrl(location, history);
   irohBootstrap = shareBootstrap.isShare ? { kind: "none" } : parseIrohHash(location.hash);
+  if (!shareBootstrap.isShare) {
+    // Register hashchange before async WASM/font startup so fragment-only daemon switches during
+    // startup are never missed.
+    addEventListener("hashchange", () => {
+      const next = parseIrohHash(location.hash);
+      if (irohBootstrapChanged(irohBootstrap, next)) {
+        conn?.disconnect();
+        location.reload();
+      }
+    });
+  }
   panesEl = $("panes");
   const clipToast = $("clipboard-toast");
   const clipCopyBtn = $("clipboard-copy-btn") as HTMLButtonElement;
@@ -4423,24 +4434,7 @@ async function main() {
         shareTerminalError,
       })
     ) {
-      if (!shareBootstrap.isShare) {
-    addEventListener("hashchange", () => {
-      const next = parseIrohHash(location.hash);
-      if (irohBootstrapChanged(irohBootstrap, next)) {
-        conn.disconnect();
-        location.reload();
-      }
-    });
-  }
-  if (irohBootstrap.kind === "invalid") {
-    shareTerminalError = true;
-    const s = $("status");
-    s.textContent = "invalid iroh link";
-    s.className = "status error";
-    syncIrohBanner({ kind: "invalid", error: irohBootstrap.error });
-  } else {
-    conn.connect();
-  }
+      conn.connect();
     }
   });
   // Ctrl+W (delete a word in a shell) would close the tab.
@@ -4452,15 +4446,6 @@ async function main() {
     if (target?.closest("#find-bar, .chat-pane, .pane-chat-pill, .split-divider")) return;
     input.focus();
   });
-  if (!shareBootstrap.isShare) {
-    addEventListener("hashchange", () => {
-      const next = parseIrohHash(location.hash);
-      if (irohBootstrapChanged(irohBootstrap, next)) {
-        conn.disconnect();
-        location.reload();
-      }
-    });
-  }
   if (irohBootstrap.kind === "invalid") {
     shareTerminalError = true;
     const s = $("status");
