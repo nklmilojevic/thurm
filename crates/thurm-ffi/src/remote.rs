@@ -2154,49 +2154,19 @@ fn call(c: Call) -> Result<Value, String> {
                      add an optional SSH target"
                 ));
             }
-            let result = if let Some(sock) = live_local_peer_socket(&name) {
-                match pairing::iroh_status_on_socket(
-                    &sock,
-                    expected_did.as_deref(),
-                    expected_ep.as_deref(),
-                ) {
-                    Ok(s) => s,
-                    Err(sock_err) if sock_err.contains("daemon identity mismatch") => {
-                        return Err(sock_err);
-                    }
-                    Err(_) => {
-                        let ep = ssh_for(&name)?;
-                        pairing::iroh_status_on_remote(
-                            &ep.ssh,
-                            &name,
-                            ep.remote.socket.as_deref(),
-                            expected_did.as_deref(),
-                            expected_ep.as_deref(),
-                        )?
-                    }
-                }
-            } else {
-                let ep = ssh_for(&name)?;
-                pairing::iroh_status_on_remote(
-                    &ep.ssh,
-                    &name,
-                    ep.remote.socket.as_deref(),
-                    expected_did.as_deref(),
-                    expected_ep.as_deref(),
-                )?
-            };
+            let ep = ssh_for(&name)?;
+            let result = pairing::iroh_status_on_remote(
+                &ep.ssh,
+                &name,
+                ep.remote.socket.as_deref(),
+                expected_did.as_deref(),
+                expected_ep.as_deref(),
+            )?;
             let mut out = json!({ "status": result.status });
             if let Some(did) = result.daemon_id {
                 out["daemon_id"] = json!(did);
             }
-            let resolved_socket = result.remote_socket.or_else(|| {
-                remote
-                    .socket
-                    .as_deref()
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned)
-            });
-            if let Some(sock) = resolved_socket {
+            if let Some(sock) = result.remote_socket.filter(|s| !s.trim().is_empty()) {
                 out["remote_socket"] = json!(sock);
             }
             out

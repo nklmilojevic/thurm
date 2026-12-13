@@ -2278,14 +2278,13 @@ final class PairPhoneTests: XCTestCase {
     }
 
     @MainActor
-    func testRevokeRemoteIrohOnlyFetchesAndVerifiesSocketWhenSSHConnectedWithoutExplicitSocket() throws {
+    func testRevokeRemoteIrohOnlyRequiresPeerRowSocketPinAndNeverRevokesDifferentSocketWithSharedDaemonId() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let store = PhonePairing.PendingPushRevokesStore(file: dir.appendingPathComponent("pending.json"))
-        // SSH-connected host with Iroh peer, known DaemonId from live tunnel, no explicit socket override.
-        let sshHost = PhonePairing.RemoteHost(
+        let sshHostWithoutSocket = PhonePairing.RemoteHost(
             name: "devbox",
             address: "devbox.local",
             port: 22,
@@ -2295,62 +2294,88 @@ final class PairPhoneTests: XCTestCase {
             irohEndpointId: validIrohIdA,
             canManageIroh: true,
             managementKey: "remote:devbox\0me@devbox.local:22\0",
-            daemonId: "daemon-devbox-1",
+            daemonId: "shared-daemon-id",
             verifiedRemoteSocket: nil
         )
 
-        // 1. Mismatched DaemonId from SSH identity lookup MUST fail closed without saving or revoking.
-        var savedSocket: String?
+        // 1. A row without a verified socket from the peer-listing session MUST fail closed,
+        //    request a refresh, and NEVER retroactively pin via DaemonId alone or send RevokePhone.
+        var refreshCalls = 0
         var revokedTargets: [PhonePairing.PendingPushRevokesStore.PendingRevokeTarget] = []
+        var unpinnedResult: PhonePairing.RevokeResult?
+        PhonePairing.revokeRemoteIrohOnly(
+            device: "iPhone",
+            host: sshHostWithoutSocket,
+            pinnedDaemonId: "shared-daemon-id",
+            pinnedRemoteSocket: nil,
+            pinnedEndpointId: validIrohIdA,
+            pendingStore: store,
+            onNeedsRefresh: { refreshCalls += 1 },
+            revokePhone: { target, done in
+                revokedTargets.append(target)
+                done(.success)
+            },
+            completion: { unpinnedResult = $0 }
+        )
+        XCTAssertEqual(refreshCalls, 1, "missing socket pin must trigger a peer-list refresh")
+        XCTAssertTrue(revokedTargets.isEmpty, "must never revoke a row without its source socket pin")
+        XCTAssertEqual(store.managementTargets(for: "devbox"), [], "must not queue an unpinned revoke")
+        if case .failed(let msg) = unpinnedResult {
+            XCTAssertTrue(msg.contains("refreshing paired Iroh peers"), msg)
+        } else {
+            XCTFail("expected .failed when socket pin is missing, got \(String(describing: unpinnedResult))")
+        }
+
+        // 2. Peer was listed on socket A (`a.sock `) with shared DaemonId; even if host metadata
+        //    was later refreshed from socket B (`b.sock`, same DaemonId, Iroh disabled), revoking
+        //    the row listed on A MUST stay pinned to socket A so B rejects it and never revokes.
+        let socketA = "/run/user/1000/a.sock "
+        let socketB = "/run/user/1000/b.sock"
+        let hostNowPointingAtB = PhonePairing.RemoteHost(
+            name: "devbox",
+            address: "devbox.local",
+            port: 22,
+            user: "me",
+            hostKeys: ["SHA256:abc"],
+            socket: socketB,
+            irohEndpointId: nil,
+            canManageIroh: true,
+            managementKey: "remote:devbox\0me@devbox.local:22\0",
+            daemonId: "shared-daemon-id",
+            verifiedRemoteSocket: socketB
+        )
+        var revokesSentToB = 0
         var mismatchResult: PhonePairing.RevokeResult?
         PhonePairing.revokeRemoteIrohOnly(
             device: "iPhone",
-            host: sshHost,
+            host: hostNowPointingAtB,
+            pinnedDaemonId: "shared-daemon-id",
+            pinnedRemoteSocket: socketA,
+            pinnedEndpointId: validIrohIdA,
             pendingStore: store,
-            fetchIdentity: { _, done in
-                done(.verified(daemonId: "daemon-other-999", remoteSocket: "/run/user/1000/other.sock"))
-            },
-            onVerifiedSocket: { savedSocket = $0 },
+            onNeedsRefresh: { XCTFail("pinned row should not fail as unpinned") },
             revokePhone: { target, done in
                 revokedTargets.append(target)
-                done(.success)
+                if target.expectedRemoteSocket == socketB {
+                    revokesSentToB += 1
+                    done(.success)
+                } else {
+                    done(.failure("remote socket mismatch: devbox now points to \(socketB), expected \(socketA)"))
+                }
             },
             completion: { mismatchResult = $0 }
         )
-        XCTAssertNil(savedSocket, "mismatched daemon identity must not save remote socket")
-        XCTAssertTrue(revokedTargets.isEmpty, "mismatched daemon identity must not send revocation")
-        XCTAssertEqual(store.managementTargets(for: "devbox"), [], "mismatched identity must not queue pending revoke")
-        if case .failed(let msg) = mismatchResult {
-            XCTAssertTrue(msg.contains("daemon-other-999"), msg)
-        } else {
-            XCTFail("expected .failed on daemon mismatch, got \(String(describing: mismatchResult))")
-        }
-
-        // 2. Matching DaemonId saves the exact socket (preserving trailing whitespace!) and revokes.
-        let exactSocket = "/run/user/1000/thurm.sock "
-        var okResult: PhonePairing.RevokeResult?
-        PhonePairing.revokeRemoteIrohOnly(
-            device: "iPhone",
-            host: sshHost,
-            pendingStore: store,
-            fetchIdentity: { _, done in
-                done(.verified(daemonId: "daemon-devbox-1", remoteSocket: exactSocket))
-            },
-            onVerifiedSocket: { savedSocket = $0 },
-            revokePhone: { target, done in
-                revokedTargets.append(target)
-                done(.success)
-            },
-            completion: { okResult = $0 }
-        )
-        XCTAssertEqual(savedSocket, exactSocket, "exact socket including trailing whitespace must be preserved")
+        XCTAssertEqual(revokesSentToB, 0, "daemon B with shared DaemonId and disabled Iroh must never receive RevokePhone")
         XCTAssertEqual(revokedTargets.count, 1)
-        XCTAssertEqual(revokedTargets.first?.expectedDaemonId, "daemon-devbox-1")
-        XCTAssertEqual(revokedTargets.first?.expectedRemoteSocket, exactSocket)
-        if case .revoked = okResult {} else {
-            XCTFail("expected .revoked, got \(String(describing: okResult))")
+        XCTAssertEqual(revokedTargets.first?.expectedRemoteSocket, socketA, "row pin must preserve exact source socket A")
+        XCTAssertEqual(revokedTargets.first?.expectedDaemonEndpointId, validIrohIdA)
+        if case .revokedKeyPushPending(let msg) = mismatchResult {
+            XCTAssertTrue(msg.contains("remote socket mismatch"), msg)
+        } else {
+            XCTFail("expected .revokedKeyPushPending on socket mismatch, got \(String(describing: mismatchResult))")
         }
-        XCTAssertEqual(store.managementTargets(for: "devbox"), [])
+        // Pending retry stays pinned to socket A (never rewritten to socket B).
+        XCTAssertEqual(store.managementTargets(for: "devbox").map(\.expectedRemoteSocket), [socketA])
     }
 
     @MainActor

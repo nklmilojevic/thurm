@@ -2038,21 +2038,29 @@ enum PhonePairing {
         }
     }
 
+    /// Iroh peer list paired with the exact daemon identity and resolved Unix socket returned by
+    /// the same SSH administrative status session that listed those peers.
+    struct RemoteIrohPeerSnapshot: Equatable, Sendable {
+        var peers: [String]
+        var daemonId: String
+        var remoteSocket: String
+        var endpointId: String?
+    }
+
     /// Revokes an Iroh-only phone on a remote host over its verified SSH management route.
-    /// When `remoteHost.verifiedRemoteSocket` has not been captured yet (for example, because the
-    /// peer list came from a live SSH or WireGuard workspace tunnel with no explicit socket
-    /// override), fetches `(daemon_id, remote_socket)` via `fetchIdentity`, requires `daemon_id`
-    /// to match `remoteHost.daemonId`, persists the verified socket through `onVerifiedSocket`,
-    /// and proceeds with `revokeIrohOnlyWithPushCleanup`.
+    /// Requires the peer row's pinned `daemonId` and exact `remoteSocket` captured from the SAME
+    /// administrative SSH session that listed the peer; never falls back to a separate
+    /// `DaemonId`-only lookup (which could pin a different socket sharing `THURM_STATE_DIR`).
+    /// When the row lacks a verified socket/daemon pin, triggers `onNeedsRefresh` and fails closed.
     @MainActor
     static func revokeRemoteIrohOnly(
         device: String,
         host remoteHost: RemoteHost,
+        pinnedDaemonId: String? = nil,
+        pinnedRemoteSocket: String? = nil,
+        pinnedEndpointId: String? = nil,
         pendingStore: PendingPushRevokesStore = .shared,
-        fetchIdentity: @escaping (_ host: HostId, _ done: @escaping @MainActor @Sendable (RemoteDaemonIdentityOutcome) -> Void) -> Void = { host, done in
-            requestRemoteDaemonIdentity(host: host, done: done)
-        },
-        onVerifiedSocket: @escaping @MainActor (_ remoteSocket: String) -> Void = { _ in },
+        onNeedsRefresh: @escaping @MainActor () -> Void = {},
         revokePhone: @escaping (_ target: PendingPushRevokesStore.PendingRevokeTarget, _ done: @escaping @MainActor @Sendable (CleanupResult) -> Void) -> Void = { target, done in
             requestRevokeRemotePhoneViaManagement(target: target, done: done)
         },
@@ -2062,58 +2070,35 @@ enum PhonePairing {
             completion(.failed("Cannot revoke \(device) on \(remoteHost.name) without an SSH management route; run `\(manualIrohRevokeCommand(device: device))` on \(remoteHost.name)."))
             return
         }
-        guard let expectedDaemonId = remoteHost.daemonId?
+        guard let expectedDaemonId = (pinnedDaemonId ?? remoteHost.daemonId)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
-              !expectedDaemonId.isEmpty
+              !expectedDaemonId.isEmpty,
+              let expectedRemoteSocket = nonBlankSocket(pinnedRemoteSocket ?? remoteHost.verifiedRemoteSocket)
         else {
-            completion(.failed("Cannot revoke \(device) on \(remoteHost.name): remote daemon identity has not been verified yet."))
+            onNeedsRefresh()
+            completion(.failed("Cannot revoke \(device) on \(remoteHost.name) yet: refreshing paired Iroh peers from the host to verify the daemon socket. Select the device again once refreshed."))
             return
         }
 
-        let executeRevoke: @MainActor (_ expectedRemoteSocket: String) -> Void = { expectedRemoteSocket in
-            let target = PendingPushRevokesStore.PendingRevokeTarget(
-                host: remoteHost.name,
-                device: device,
-                viaManagementRoute: true,
-                expectedDaemonId: expectedDaemonId,
-                expectedDaemonEndpointId: remoteHost.irohEndpointId,
-                expectedJournalHostKey: remoteHost.managementKey,
-                expectedRemoteSocket: expectedRemoteSocket
-            )
-            revokeIrohOnlyWithPushCleanup(
-                name: device,
-                on: remoteHost.name,
-                managementTarget: target,
-                pendingStore: pendingStore,
-                revokePhone: { _, _, done in
-                    revokePhone(target, done)
-                },
-                completion: completion
-            )
-        }
-
-        if let expectedRemoteSocket = nonBlankSocket(remoteHost.verifiedRemoteSocket) {
-            executeRevoke(expectedRemoteSocket)
-            return
-        }
-
-        fetchIdentity(remoteHost.name) { outcome in
-            switch outcome {
-            case .verified(let verifiedDaemonId, let verifiedRemoteSocket):
-                guard verifiedDaemonId == expectedDaemonId else {
-                    completion(.failed("Cannot revoke \(device) on \(remoteHost.name): SSH management route reached daemon \(verifiedDaemonId), expected \(expectedDaemonId)."))
-                    return
-                }
-                guard let preservedSocket = nonBlankSocket(verifiedRemoteSocket) else {
-                    completion(.failed("Cannot revoke \(device) on \(remoteHost.name): SSH management route returned an empty remote socket."))
-                    return
-                }
-                onVerifiedSocket(preservedSocket)
-                executeRevoke(preservedSocket)
-            case .failed(let why):
-                completion(.failed("Cannot revoke \(device) on \(remoteHost.name): could not verify remote daemon socket over SSH (\(why))."))
-            }
-        }
+        let target = PendingPushRevokesStore.PendingRevokeTarget(
+            host: remoteHost.name,
+            device: device,
+            viaManagementRoute: true,
+            expectedDaemonId: expectedDaemonId,
+            expectedDaemonEndpointId: pinnedEndpointId ?? remoteHost.irohEndpointId,
+            expectedJournalHostKey: remoteHost.managementKey,
+            expectedRemoteSocket: expectedRemoteSocket
+        )
+        revokeIrohOnlyWithPushCleanup(
+            name: device,
+            on: remoteHost.name,
+            managementTarget: target,
+            pendingStore: pendingStore,
+            revokePhone: { _, _, done in
+                revokePhone(target, done)
+            },
+            completion: completion
+        )
     }
 
     /// Readiness of a pasted phone registration against the hosts currently advertised in the QR code.
@@ -2600,8 +2585,9 @@ struct PairPhoneSheet: View {
     @State private var loadingHosts = true
     /// Devices with a key on each remote host.
     @State private var remoteDevices: [String: [String]] = [:]
-    /// Devices paired over Iroh on each remote host whose daemon could be queried administratively.
-    @State private var remoteIrohDevices: [String: [String]] = [:]
+    /// Devices paired over Iroh on each remote host, bound to the exact daemon ID and resolved
+    /// remote Unix socket captured from the same SSH administrative session that listed them.
+    @State private var remoteIrohSnapshots: [String: PhonePairing.RemoteIrohPeerSnapshot] = [:]
     /// Explicit reason when a remote host's Iroh paired-peer list could not be read.
     @State private var remoteIrohUnavailable: [String: String] = [:]
     /// Separate SSH and Iroh outcomes of adding the device registration on each remote host.
@@ -2625,6 +2611,9 @@ struct PairPhoneSheet: View {
         var host: String
         var name: String
         var irohOnly: Bool = false
+        var irohDaemonId: String? = nil
+        var irohRemoteSocket: String? = nil
+        var irohEndpointId: String? = nil
     }
 
     private var link: String {
@@ -3079,52 +3068,23 @@ struct PairPhoneSheet: View {
         }
     }
 
-    /// Queries the remote daemon's Iroh status and paired peers strictly over a local-peer
-    /// administrative route (never through an Iroh or Tailnet tunnel, which daemon dispatch rejects).
+    /// Queries the remote daemon's Iroh status and paired peers strictly over a fresh non-starting
+    /// SSH administrative session (`op: "remote_iroh_status"`), returning the peers together with
+    /// the exact `daemon_id` and resolved `remote_socket` from that same session so every displayed
+    /// Iroh peer row is bound to its source daemon socket.
     private func loadIroh(on host: PhonePairing.RemoteHost) {
         let name = host.name
         guard host.canManageIroh else {
-            remoteIrohDevices.removeValue(forKey: name)
+            remoteIrohSnapshots.removeValue(forKey: name)
             if host.hasIroh {
                 remoteIrohUnavailable[name] = "Iroh peers on \(name) cannot be listed without an SSH management target; run `thurm iroh status` on \(name)."
             }
             return
         }
-        let statusInfo = Remotes.shared.statuses[name]
-        let isLocalPeerTunnel = statusInfo?.phase == "connected"
-            && (statusInfo?.transport == "ssh" || statusInfo?.transport == "wireguard")
-        if isLocalPeerTunnel {
-            Core.shared.requestAsync(object: "DaemonId", host: name, timeout: 10) { idResp in
-                if let v = JSON.variant(idResp), v.name == "Text",
-                   let did = jsonString(v.payload)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                   !did.isEmpty,
-                   let i = remoteHosts.firstIndex(where: { $0.name == name }) {
-                    remoteHosts[i].daemonId = did
-                }
-                Core.shared.requestAsync(object: "IrohStatus", host: name, timeout: 10) { resp in
-                    if let error = (resp as? [String: Any])?["error"] as? String {
-                        if !error.contains("does not know the request") {
-                            remoteIrohUnavailable[name] = "Could not load Iroh peers on \(name): \(error)"
-                        }
-                        return
-                    }
-                    if let route = PhonePairing.irohRoute(statusResponse: resp),
-                       let i = remoteHosts.firstIndex(where: { $0.name == name }) {
-                        remoteHosts[i].setIroh(endpointId: route.endpointId, relayUrl: route.relayUrl)
-                    }
-                    if let v = JSON.variant(resp), v.name == "IrohStatus",
-                       let status = IrohStatusModel(json: v.payload) {
-                        remoteIrohUnavailable.removeValue(forKey: name)
-                        let paired = status.pairedPeers.compactMap { $0.isPaired ? $0.name : nil }
-                        remoteIrohDevices[name] = paired
-                    }
-                }
-            }
-            return
-        }
 
-        // Active tunnel is Iroh, Tailnet, or offline: query via verified non-starting SSH
-        // administrative tunnel (never starts a stopped remote daemon).
+        // Always query via a verified non-starting SSH administrative tunnel (never starts a
+        // stopped remote daemon and never infers a revocation socket from the workspace tunnel or
+        // current config).
         var req: [String: Any] = ["op": "remote_iroh_status", "name": name]
         if let expectedDid = host.daemonId?.trimmingCharacters(in: .whitespacesAndNewlines),
            !expectedDid.isEmpty {
@@ -3140,39 +3100,52 @@ struct PairPhoneSheet: View {
                 MainActor.assumeIsolated {
                     let r = responseJSON.flatMap(JSON.decode) as? [String: Any]
                     if let err = jsonString(r?["error"]) {
+                        remoteIrohSnapshots.removeValue(forKey: name)
                         if err.contains("does not know the request") {
                             // Older daemon without IrohStatus: still fetch stable DaemonId +
-                            // verified remote socket so phone revocation over SSH works.
+                            // verified remote socket so SSH-paired phone revocation works.
                             loadRemoteDaemonIdentity(on: host)
                         } else {
                             remoteIrohUnavailable[name] = "Could not load Iroh peers on \(name): \(err)"
                         }
                         return
                     }
+                    let did = jsonString(r?["daemon_id"])?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let sock = PhonePairing.nonBlankSocket(jsonString(r?["remote_socket"]))
                     if let i = remoteHosts.firstIndex(where: { $0.name == name }) {
-                        if let did = jsonString(r?["daemon_id"])?.trimmingCharacters(in: .whitespacesAndNewlines),
-                           !did.isEmpty {
+                        if let did, !did.isEmpty {
                             remoteHosts[i].daemonId = did
                         }
-                        if let sock = PhonePairing.nonBlankSocket(jsonString(r?["remote_socket"])) {
+                        if let sock {
                             remoteHosts[i].verifiedRemoteSocket = sock
                         }
                     }
                     guard let statusPayload = r?["status"],
                           let status = IrohStatusModel(json: statusPayload)
                     else {
+                        remoteIrohSnapshots.removeValue(forKey: name)
                         if host.hasIroh {
                             remoteIrohUnavailable[name] = "Could not load Iroh peers on \(name)."
                         }
                         return
                     }
-                    remoteIrohUnavailable.removeValue(forKey: name)
                     if let route = status.pairingRoute,
                        let i = remoteHosts.firstIndex(where: { $0.name == name }) {
                         remoteHosts[i].setIroh(endpointId: route.endpointId, relayUrl: route.relayUrl)
                     }
+                    guard let verifiedDid = did, !verifiedDid.isEmpty, let verifiedSock = sock else {
+                        remoteIrohSnapshots.removeValue(forKey: name)
+                        remoteIrohUnavailable[name] = "Could not verify the remote daemon socket for Iroh peers on \(name)."
+                        return
+                    }
+                    remoteIrohUnavailable.removeValue(forKey: name)
                     let paired = status.pairedPeers.compactMap { $0.isPaired ? $0.name : nil }
-                    remoteIrohDevices[name] = paired
+                    remoteIrohSnapshots[name] = PhonePairing.RemoteIrohPeerSnapshot(
+                        peers: paired,
+                        daemonId: verifiedDid,
+                        remoteSocket: verifiedSock,
+                        endpointId: status.pairingRoute?.endpointId
+                    )
                 }
             }
         }
@@ -3272,9 +3245,21 @@ struct PairPhoneSheet: View {
             let sshNames = remoteDevices[h.name] ?? []
             let sshSet = Set(sshNames)
             let sshEntries = sshNames.map { RemoteDevice(host: h.name, name: $0, irohOnly: false) }
-            let irohOnlyEntries = (remoteIrohDevices[h.name] ?? [])
-                .filter { !sshSet.contains($0) }
-                .map { RemoteDevice(host: h.name, name: $0, irohOnly: true) }
+            let irohOnlyEntries: [RemoteDevice] = {
+                guard let snap = remoteIrohSnapshots[h.name] else { return [] }
+                return snap.peers
+                    .filter { !sshSet.contains($0) }
+                    .map {
+                        RemoteDevice(
+                            host: h.name,
+                            name: $0,
+                            irohOnly: true,
+                            irohDaemonId: snap.daemonId,
+                            irohRemoteSocket: snap.remoteSocket,
+                            irohEndpointId: snap.endpointId
+                        )
+                    }
+            }()
             return sshEntries + irohOnlyEntries
         }
         let unavailableNotes = remoteHosts.compactMap { h -> (String, String)? in
@@ -3606,16 +3591,14 @@ struct PairPhoneSheet: View {
                 message = "Cannot revoke \(device.name) on \(device.host) without an SSH management route; run `\(PhonePairing.manualIrohRevokeCommand(device: device.name))` on \(device.host)."
                 return
             }
-            if remoteHost.canManageIroh && PhonePairing.nonBlankSocket(remoteHost.verifiedRemoteSocket) == nil {
-                message = "Verifying \(device.host) daemon socket over SSH…"
-            }
             PhonePairing.revokeRemoteIrohOnly(
                 device: device.name,
                 host: remoteHost,
-                onVerifiedSocket: { verifiedSocket in
-                    if let i = remoteHosts.firstIndex(where: { $0.name == device.host }) {
-                        remoteHosts[i].verifiedRemoteSocket = verifiedSocket
-                    }
+                pinnedDaemonId: device.irohDaemonId,
+                pinnedRemoteSocket: device.irohRemoteSocket,
+                pinnedEndpointId: device.irohEndpointId,
+                onNeedsRefresh: {
+                    loadIroh(on: remoteHost)
                 },
                 completion: { result in
                     switch result {
