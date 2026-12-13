@@ -511,22 +511,27 @@ fn is_loopback_relay_url(normalized_url: &str) -> bool {
 fn resolve_effective_proxy(
     normalized: &str,
     env_proxy: Option<ureq::Proxy>,
-) -> Option<ureq::Proxy> {
+) -> Result<Option<ureq::Proxy>, String> {
     if is_loopback_relay_url(normalized) {
-        return None;
+        return Ok(None);
     }
     let uri = normalized.parse::<ureq::http::Uri>().ok();
-    let p = env_proxy?;
+    let Some(p) = env_proxy else {
+        return Ok(None);
+    };
     if uri.as_ref().is_some_and(|u| p.is_no_proxy(u)) {
-        return None;
+        return Ok(None);
     }
     match p.protocol() {
-        ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https => Some(p),
+        ureq::ProxyProtocol::Http | ureq::ProxyProtocol::Https => Ok(Some(p)),
+        other if !p.resolve_target() => Err(format!(
+            "relay-check does not support {other:?} remote-DNS SOCKS proxies; refusing to bypass proxy and leak local DNS"
+        )),
         other => {
             eprintln!(
                 "warning: ignoring unsupported {other:?} environment proxy for relay-check; connecting directly"
             );
-            None
+            Ok(None)
         }
     }
 }
@@ -545,7 +550,7 @@ fn probe_relay(relay_url: &str, allow_insecure_http: bool) -> Result<RelayCheckR
     );
     let expected_response = format!("response {challenge}");
 
-    let effective_proxy = resolve_effective_proxy(&normalized, ureq::Proxy::try_from_env());
+    let effective_proxy = resolve_effective_proxy(&normalized, ureq::Proxy::try_from_env())?;
 
     let cfg_builder = ureq::Agent::config_builder()
         .timeout_global(Some(RELAY_PROBE_TIMEOUT))
@@ -1688,19 +1693,37 @@ endpoint_id = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6"
         assert_eq!(report.probe_mode, "websocket");
         proxy_thread.join().unwrap();
 
-        // 4. Shared proxy resolution treats SOCKS proxies as direct (matching ureq) while keeping
-        // HTTP/HTTPS proxies for non-loopback targets and bypassing proxies for loopback targets.
+        // 4. Shared proxy resolution fails closed on remote-DNS SOCKS proxies (socks5h/socks4a),
+        // falls back to direct for locally-resolved socks5, keeps HTTP/HTTPS proxies for
+        // non-loopback targets, and bypasses proxies for loopback targets.
+        let socks5h = ureq::Proxy::new("socks5h://127.0.0.1:1080").unwrap();
+        assert!(
+            resolve_effective_proxy("https://relay.example.com", Some(socks5h.clone())).is_err(),
+            "remote-DNS socks5h proxy must fail closed rather than leaking local DNS"
+        );
+        assert!(
+            resolve_effective_proxy("https://127.0.0.1:8443", Some(socks5h))
+                .unwrap()
+                .is_none(),
+            "loopback relays still bypass socks5h"
+        );
         let socks = ureq::Proxy::new("socks5://127.0.0.1:1080").unwrap();
         assert!(
-            resolve_effective_proxy("https://relay.example.com", Some(socks)).is_none(),
-            "unsupported SOCKS proxy must resolve to direct for both probes"
+            resolve_effective_proxy("https://relay.example.com", Some(socks))
+                .unwrap()
+                .is_none(),
+            "locally-resolved SOCKS proxy falls back to direct for both probes"
         );
         let http_proxy = ureq::Proxy::new("http://127.0.0.1:8080").unwrap();
         assert!(
-            resolve_effective_proxy("https://relay.example.com", Some(http_proxy.clone())).is_some()
+            resolve_effective_proxy("https://relay.example.com", Some(http_proxy.clone()))
+                .unwrap()
+                .is_some()
         );
         assert!(
-            resolve_effective_proxy("https://127.0.0.1:8443", Some(http_proxy)).is_none(),
+            resolve_effective_proxy("https://127.0.0.1:8443", Some(http_proxy))
+                .unwrap()
+                .is_none(),
             "loopback relays must bypass environment proxies"
         );
 
