@@ -46,6 +46,10 @@ pub struct ThurmAccessControl {
     restrict_peers: bool,
     allow_peers_file: Option<PathBuf>,
     max_snapshot_age: Duration,
+    /// Serializes blocking allowlist file reads + snapshot publication so overlapping reloads
+    /// (e.g. periodic reconciler + `reconcile_now`) can never publish an older read over a newer
+    /// revocation snapshot. Never acquired by `on_connect`.
+    reload_lock: Mutex<()>,
     state: Mutex<AccessState>,
     access_token: Option<Zeroizing<String>>,
 }
@@ -115,6 +119,7 @@ impl ThurmAccessControl {
             restrict_peers,
             allow_peers_file,
             max_snapshot_age,
+            reload_lock: Mutex::new(()),
             state: Mutex::new(AccessState {
                 last_loaded: Instant::now(),
                 file_peers,
@@ -128,14 +133,17 @@ impl ThurmAccessControl {
         self.allow_peers_file.is_some()
     }
 
-    /// Reads and parses `allow_peers_file` completely outside `self.state`, then publishes the
-    /// resulting snapshot in a short critical section. Safe to call from `spawn_blocking`.
+    /// Reads and parses `allow_peers_file` completely outside `self.state`, serialized by
+    /// `self.reload_lock` so concurrent callers cannot publish stale reads out of order, then
+    /// publishes the resulting snapshot in a short critical section. Safe to call from
+    /// `spawn_blocking`.
     pub fn reload_allowlist_blocking(&self) {
         let Some(ref path) = self.allow_peers_file else {
             return;
         };
-        // Always open and read (with O_NOFOLLOW | O_NONBLOCK and size cap) outside the lock so
-        // stalled filesystems never block Tokio workers or static-peer handshakes, and
+        let _reload = self.reload_lock.lock();
+        // Always open and read (with O_NOFOLLOW | O_NONBLOCK and size cap) outside `self.state`
+        // so stalled filesystems never block Tokio workers or static-peer handshakes, and
         // permission-only revocations (e.g. chmod 0000) fail closed promptly.
         let loaded = read_allowlist_file(path);
         let now = Instant::now();
@@ -492,6 +500,49 @@ mod tests {
                 "file-only peer must fail closed when snapshot is stale"
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn overlapping_reloads_preserve_newer_atomic_revocation_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-relay-reload-order-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let p1 = iroh_base::SecretKey::from_bytes(&[11u8; 32]).public();
+        let p2 = iroh_base::SecretKey::from_bytes(&[12u8; 32]).public();
+        let file_path = dir.join("peers.txt");
+        let tmp_path = dir.join("peers.txt.tmp");
+        std::fs::write(&file_path, format!("{p1}\n")).unwrap();
+
+        let ac = ThurmAccessControl::new(HashSet::new(), Some(file_path.clone()), None, false)
+            .unwrap();
+        assert_eq!(ac.evaluate(&p1, None), Access::Allow);
+
+        // Hold `reload_lock` to simulate an in-flight reload while a concurrent caller queues
+        // behind it around an atomic replacement that revokes p1 and admits p2.
+        let guard = ac.reload_lock.lock();
+        let ac_bg = Arc::clone(&ac);
+        let bg = std::thread::spawn(move || {
+            ac_bg.reload_allowlist_blocking();
+        });
+
+        // Atomically replace the allowlist file while the first reload holds `reload_lock`, then
+        // release `reload_lock` so the queued reload sees the newer file and cannot be overwritten.
+        std::fs::write(&tmp_path, format!("{p2}\n")).unwrap();
+        std::fs::rename(&tmp_path, &file_path).unwrap();
+        drop(guard);
+
+        bg.join().unwrap();
+        assert!(
+            matches!(ac.evaluate(&p1, None), Access::Deny { .. }),
+            "revoked peer p1 must remain denied after serialized reload"
+        );
+        assert_eq!(ac.evaluate(&p2, None), Access::Allow);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

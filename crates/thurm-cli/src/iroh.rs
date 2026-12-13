@@ -571,13 +571,12 @@ fn probe_relay(relay_url: &str, allow_insecure_http: bool) -> Result<RelayCheckR
 
     // In `iroh-relay` 1.7, a relay running built-in TLS serves `/generate_204` on its plain HTTP
     // captive-portal listener while the HTTPS listener serves `/relay` (WebSocket) and `/ping`.
-    // Never accept `/ping` 200 OK alone as relay proof (any generic HTTPS app or misrouted proxy
-    // can return 200 on `/ping`): verify that `/relay` completes an RFC 6455 WebSocket upgrade and
-    // negotiates a supported `iroh-relay-v*` subprotocol (peer admission happens inside the
-    // upgraded stream, so this works against allowlisted relays without credentials).
+    // Never accept `/ping` 200 OK or a bare `101` alone as relay proof: open a direct TLS stream
+    // to `/relay`, complete the RFC 6455 WebSocket upgrade negotiating a supported `iroh-relay-v*`
+    // subprotocol, AND verify the initial 17-byte `FrameType::ServerChallenge` handshake frame.
     if status == 404 && normalized.starts_with("https://") {
         let base_owned = base.to_owned();
-        return probe_relay_websocket(&agent, &base_owned, &probe_url, normalized);
+        return probe_https_relay_websocket(&base_owned, &probe_url, normalized);
     }
 
     Err(format!(
@@ -585,62 +584,247 @@ fn probe_relay(relay_url: &str, allow_insecure_http: bool) -> Result<RelayCheckR
     ))
 }
 
-fn probe_relay_websocket(
-    agent: &ureq::Agent,
+fn probe_https_relay_websocket(
     base: &str,
     generate_204_url: &str,
     normalized: String,
 ) -> Result<RelayCheckReport, String> {
+    use std::net::{TcpStream, ToSocketAddrs as _};
+
+    let uri: ureq::http::Uri = base
+        .parse()
+        .map_err(|e| format!("invalid relay URI {base}: {e}"))?;
+    let host_raw = uri
+        .host()
+        .ok_or_else(|| format!("relay URL {base} missing host"))?;
+    let port = uri.port_u16().unwrap_or(443);
+    let path_prefix = uri.path().trim_end_matches('/');
     let ws_url = format!("{base}/relay");
-    let ws_started = Instant::now();
-    let ws_resp = agent
-        .get(&ws_url)
-        .header("Connection", "Upgrade")
-        .header("Upgrade", "websocket")
-        .header("Sec-WebSocket-Version", "13")
-        .header("Sec-WebSocket-Key", WS_PROBE_KEY)
-        .header("Sec-WebSocket-Protocol", IROH_RELAY_SUBPROTOCOLS_HEADER)
-        .call()
-        .map_err(|e| format!("probe {ws_url} failed: {e}"))?;
-    let ws_latency_ms = ws_started.elapsed().as_millis().min(u64::MAX as u128) as u64;
-    let ws_status = ws_resp.status().as_u16();
+
+    let host_unbracketed = host_raw.trim_matches(['[', ']']);
+    let host_header = if port == 443 {
+        host_raw.to_owned()
+    } else {
+        format!("{host_raw}:{port}")
+    };
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    let tls_cfg = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::aws_lc_rs::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("TLS protocol versions: {e}"))?
+        .with_root_certificates(roots)
+        .with_no_client_auth(),
+    );
+    let server_name = rustls::pki_types::ServerName::try_from(host_unbracketed.to_owned())
+        .map_err(|e| format!("invalid TLS server name {host_unbracketed}: {e}"))?;
+
+    let started = Instant::now();
+    let addrs: Vec<_> = (host_unbracketed, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("resolve {host_unbracketed}:{port}: {e}"))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("resolve {host_unbracketed}:{port}: no addresses"));
+    }
+    let mut last_err = None;
+    let mut tcp = None;
+    for addr in addrs {
+        let remaining = RELAY_PROBE_TIMEOUT.saturating_sub(started.elapsed());
+        if remaining.is_zero() {
+            break;
+        }
+        match TcpStream::connect_timeout(&addr, remaining) {
+            Ok(s) => {
+                tcp = Some(s);
+                break;
+            }
+            Err(e) => last_err = Some(e),
+        }
+    }
+    let tcp = tcp.ok_or_else(|| {
+        format!(
+            "connect {ws_url}: {}",
+            last_err
+                .map(|e| e.to_string())
+                .unwrap_or_else(|| "timed out".into())
+        )
+    })?;
+    let remaining = RELAY_PROBE_TIMEOUT.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        return Err(format!("probe {ws_url} timed out"));
+    }
+    let _ = tcp.set_read_timeout(Some(remaining));
+    let _ = tcp.set_write_timeout(Some(remaining));
+
+    let tls_conn = rustls::ClientConnection::new(tls_cfg, server_name)
+        .map_err(|e| format!("TLS client init for {ws_url}: {e}"))?;
+    let tls_stream = rustls::StreamOwned::new(tls_conn, tcp);
+    probe_relay_websocket_over_stream(
+        tls_stream,
+        &host_header,
+        path_prefix,
+        &ws_url,
+        generate_204_url,
+        normalized,
+        started,
+    )
+}
+
+fn probe_relay_websocket_over_stream<S: std::io::Read + std::io::Write>(
+    mut stream: S,
+    host_header: &str,
+    path_prefix: &str,
+    ws_url: &str,
+    generate_204_url: &str,
+    normalized: String,
+    started: Instant,
+) -> Result<RelayCheckReport, String> {
+    use std::io::{BufRead as _, BufReader};
+
+    let req = format!(
+        "GET {path_prefix}/relay HTTP/1.1\r\n\
+         Host: {host_header}\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: {WS_PROBE_KEY}\r\n\
+         Sec-WebSocket-Protocol: {IROH_RELAY_SUBPROTOCOLS_HEADER}\r\n\r\n"
+    );
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("probe {ws_url} write failed: {e}"))?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    let n = reader
+        .read_line(&mut status_line)
+        .map_err(|e| format!("probe {ws_url} status read failed: {e}"))?;
+    if n == 0 {
+        return Err(format!("probe {ws_url} closed before HTTP status"));
+    }
+    let ws_status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .ok_or_else(|| format!("probe {ws_url} invalid HTTP status line: {}", status_line.trim()))?;
     if (300..400).contains(&ws_status) {
         return Err(format!(
             "relay probe {ws_url} returned redirect HTTP {ws_status} (redirects are not followed)"
         ));
     }
-    let upgrade_ok = ws_resp
-        .headers()
-        .get("upgrade")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim().eq_ignore_ascii_case("websocket"));
-    let accept_ok = ws_resp
-        .headers()
-        .get("sec-websocket-accept")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.trim() == WS_PROBE_EXPECTED_ACCEPT);
-    let negotiated_proto = ws_resp
-        .headers()
-        .get("sec-websocket-protocol")
-        .and_then(|v| v.to_str().ok())
-        .map(str::trim)
-        .filter(|p| IROH_RELAY_SUBPROTOCOLS.contains(p));
 
-    if ws_status == 101 && upgrade_ok && accept_ok && negotiated_proto.is_some() {
-        return Ok(RelayCheckReport {
-            relay_url: normalized,
-            probe_url: ws_url,
-            probe_mode: "websocket",
-            status: ws_status,
-            challenge_verified: false,
-            latency_ms: ws_latency_ms,
-        });
+    let mut upgrade_ok = false;
+    let mut accept_ok = false;
+    let mut negotiated_proto: Option<String> = None;
+    let mut header_bytes = 0usize;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader
+            .read_line(&mut line)
+            .map_err(|e| format!("probe {ws_url} header read failed: {e}"))?;
+        if read == 0 {
+            return Err(format!("probe {ws_url} closed before end of headers"));
+        }
+        header_bytes += read;
+        if header_bytes > 16 * 1024 {
+            return Err(format!("probe {ws_url} response headers exceeded 16 KiB"));
+        }
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let val = v.trim();
+            if k.eq_ignore_ascii_case("upgrade") && val.eq_ignore_ascii_case("websocket") {
+                upgrade_ok = true;
+            } else if k.eq_ignore_ascii_case("sec-websocket-accept")
+                && val == WS_PROBE_EXPECTED_ACCEPT
+            {
+                accept_ok = true;
+            } else if k.eq_ignore_ascii_case("sec-websocket-protocol")
+                && IROH_RELAY_SUBPROTOCOLS.contains(&val)
+            {
+                negotiated_proto = Some(val.to_owned());
+            }
+        }
     }
-    Err(format!(
-        "relay probe {generate_204_url} returned HTTP 404 and {ws_url} did not complete an Iroh \
-         WebSocket relay upgrade (HTTP {ws_status}, upgrade_ok={upgrade_ok}, \
-         accept_ok={accept_ok}, protocol={negotiated_proto:?})"
-    ))
+
+    if ws_status != 101 || !upgrade_ok || !accept_ok || negotiated_proto.is_none() {
+        return Err(format!(
+            "relay probe {generate_204_url} returned HTTP 404 and {ws_url} did not complete an \
+             Iroh WebSocket relay upgrade (HTTP {ws_status}, upgrade_ok={upgrade_ok}, \
+             accept_ok={accept_ok}, protocol={negotiated_proto:?})"
+        ));
+    }
+
+    read_iroh_server_challenge_frame(&mut reader).map_err(|e| {
+        format!(
+            "relay probe {ws_url} upgraded to WebSocket (protocol={negotiated_proto:?}) but \
+             did not send a valid Iroh ServerChallenge handshake frame: {e}"
+        )
+    })?;
+    let ws_latency_ms = started.elapsed().as_millis().min(u64::MAX as u128) as u64;
+    Ok(RelayCheckReport {
+        relay_url: normalized,
+        probe_url: ws_url.to_owned(),
+        probe_mode: "websocket",
+        status: ws_status,
+        challenge_verified: false,
+        latency_ms: ws_latency_ms,
+    })
+}
+
+fn read_iroh_server_challenge_frame(mut reader: impl std::io::Read) -> Result<(), String> {
+    // Parse one unmasked RFC 6455 server->client binary WebSocket frame. An authentic Iroh relay
+    // immediately emits `FrameType::ServerChallenge` (QUIC varint tag 0x00) + 16-byte random
+    // challenge = 17 payload bytes.
+    let mut header = [0u8; 2];
+    reader
+        .read_exact(&mut header)
+        .map_err(|e| format!("reading WebSocket frame header: {e}"))?;
+    let fin = (header[0] & 0x80) != 0;
+    let rsv = header[0] & 0x70;
+    let opcode = header[0] & 0x0f;
+    let masked = (header[1] & 0x80) != 0;
+    let len_code = header[1] & 0x7f;
+    if !fin || rsv != 0 || opcode != 0x02 || masked {
+        return Err(format!(
+            "unexpected WebSocket frame header (b0=0x{:02x}, b1=0x{:02x})",
+            header[0], header[1]
+        ));
+    }
+    let payload_len: usize = match len_code {
+        0..=125 => len_code as usize,
+        126 => {
+            let mut ext = [0u8; 2];
+            reader
+                .read_exact(&mut ext)
+                .map_err(|e| format!("reading extended WebSocket length: {e}"))?;
+            u16::from_be_bytes(ext) as usize
+        }
+        _ => return Err("unexpected oversized WebSocket handshake frame".into()),
+    };
+    if payload_len != 17 {
+        return Err(format!(
+            "expected 17-byte Iroh ServerChallenge payload (got {payload_len} bytes)"
+        ));
+    }
+    let mut payload = [0u8; 17];
+    reader
+        .read_exact(&mut payload)
+        .map_err(|e| format!("reading Iroh ServerChallenge payload: {e}"))?;
+    if payload[0] != 0x00 {
+        return Err(format!(
+            "expected Iroh FrameType::ServerChallenge tag 0x00 (got 0x{:02x})",
+            payload[0]
+        ));
+    }
+    Ok(())
 }
 
 fn run_relay_check(url: Option<&str>, allow_insecure_http: bool, json: bool) -> R {
@@ -1044,7 +1228,7 @@ endpoint_id = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6"
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let server = std::thread::spawn(move || {
-            for mode in 0..3 {
+            for mode in 0..4 {
                 let (mut stream, _) = listener.accept().unwrap();
                 let mut reader = BufReader::new(stream.try_clone().unwrap());
                 let mut req_line = String::new();
@@ -1071,35 +1255,63 @@ endpoint_id = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6"
                         );
                         stream.write_all(resp.as_bytes()).unwrap();
                     }
-                    // 2: authentic Iroh relay negotiating iroh-relay-v3 -> must succeed.
+                    // 2: generic WebSocket server that echoes iroh-relay-v3 without sending an
+                    // Iroh ServerChallenge frame -> must fail!
+                    2 => {
+                        let resp = format!(
+                            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: upgrade\r\nSec-WebSocket-Accept: {WS_PROBE_EXPECTED_ACCEPT}\r\nSec-WebSocket-Protocol: iroh-relay-v3\r\n\r\n"
+                        );
+                        stream.write_all(resp.as_bytes()).unwrap();
+                        // Send a non-Iroh text WebSocket frame ("hi") and close.
+                        stream.write_all(&[0x81, 0x02, b'h', b'i']).unwrap();
+                    }
+                    // 3: authentic Iroh relay negotiating iroh-relay-v3 + sending 17-byte
+                    // FrameType::ServerChallenge binary frame -> must succeed.
                     _ => {
                         let resp = format!(
                             "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: upgrade\r\nSec-WebSocket-Accept: {WS_PROBE_EXPECTED_ACCEPT}\r\nSec-WebSocket-Protocol: iroh-relay-v3\r\n\r\n"
                         );
                         stream.write_all(resp.as_bytes()).unwrap();
+                        let mut frame = [0u8; 19];
+                        frame[0] = 0x82; // FIN=1, binary
+                        frame[1] = 0x11; // unmasked, len=17
+                        frame[2] = 0x00; // FrameType::ServerChallenge
+                        frame[3..19].copy_from_slice(&[0x42; 16]);
+                        stream.write_all(&frame).unwrap();
                     }
                 }
             }
         });
 
-        let agent: ureq::Agent = ureq::Agent::config_builder()
-            .proxy(None)
-            .max_redirects(0)
-            .http_status_as_error(false)
-            .timeout_global(Some(Duration::from_secs(5)))
-            .build()
-            .into();
-        let base = format!("http://{addr}");
+        let base = format!("https://{addr}");
+        let ws_url = format!("{base}/relay");
         let gen204 = format!("{base}/generate_204");
+        let host = addr.to_string();
+        let probe_once = || {
+            let tcp = std::net::TcpStream::connect(addr).unwrap();
+            tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            probe_relay_websocket_over_stream(
+                tcp,
+                &host,
+                "",
+                &ws_url,
+                &gen204,
+                base.clone(),
+                Instant::now(),
+            )
+        };
 
-        let err_404 = probe_relay_websocket(&agent, &base, &gen204, base.clone()).unwrap_err();
+        let err_404 = probe_once().unwrap_err();
         assert!(err_404.contains("HTTP 404"), "{err_404}");
 
-        let err_proto = probe_relay_websocket(&agent, &base, &gen204, base.clone()).unwrap_err();
+        let err_proto = probe_once().unwrap_err();
         assert!(err_proto.contains("protocol=None"), "{err_proto}");
 
-        let ok = probe_relay_websocket(&agent, &base, &gen204, base.clone())
-            .expect("valid iroh-relay-v3 WebSocket upgrade must succeed");
+        let err_frame = probe_once().unwrap_err();
+        assert!(err_frame.contains("ServerChallenge"), "{err_frame}");
+
+        let ok = probe_once()
+            .expect("valid iroh-relay-v3 WebSocket upgrade + ServerChallenge must succeed");
         assert_eq!(ok.status, 101);
         assert_eq!(ok.probe_mode, "websocket");
         assert!(!ok.challenge_verified);

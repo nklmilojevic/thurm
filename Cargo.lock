@@ -4511,6 +4511,7 @@ dependencies = [
  "toml",
  "toml_edit",
  "ureq",
+ "webpki-roots 1.0.12",
 ]
 
 [[package]]
