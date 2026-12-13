@@ -91,39 +91,92 @@ export const defaultAcquireIdentityLock: IdentityLockAcquirer = (lockName) => {
 };
 
 const IROH_MAX_RELAY_URL_BYTES = 2048;
+// Matches `is_unsafe_format_scalar` in `crates/thurm-config/src/iroh.rs`.
 const UNSAFE_FORMAT_SCALAR_RE =
-  /[\u0000-\u001f\u007f-\u009f\u0600-\u0605\u061c\u200b-\u200f\u2028-\u202e\u2060-\u206f\ufeff]/;
+  /[\u0000-\u001f\u007f-\u009f\u00ad\u0600-\u0605\u061c\u06dd\u070f\u0890-\u0891\u08e2\u180e\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb\u{110bd}\u{110cd}\u{13430}-\u{1343f}\u{1bca0}-\u{1bca3}\u{1d173}-\u{1d17a}\u{e0001}\u{e0020}-\u{e007f}]/u;
+
+const defaultSamePageTeardowns = new Map<string, Promise<void>>();
+
+/** Canonical dotted-quad IPv4 (`0-255` with no leading zeros), matching Rust `Ipv4Addr::from_str`. */
+function isCanonicalIpv4(host: string): boolean {
+  const parts = host.split(".");
+  if (parts.length !== 4) return false;
+  for (const part of parts) {
+    if (!/^(?:0|[1-9][0-9]{0,2})$/.test(part)) return false;
+    if (Number(part) > 255) return false;
+  }
+  return true;
+}
+
+/** RFC 4291 IPv6 literal (without zone ID), matching Rust `Ipv6Addr::from_str`. */
+function isValidIpv6Literal(addr: string): boolean {
+  if (!addr) return false;
+  const halves = addr.split("::");
+  if (halves.length > 2) return false;
+
+  const parseSide = (side: string, allowEmbeddedIpv4: boolean): number | null => {
+    if (!side) return 0;
+    const segments = side.split(":");
+    let groups = 0;
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      if (!seg) return null;
+      if (allowEmbeddedIpv4 && i === segments.length - 1 && seg.includes(".")) {
+        if (!isCanonicalIpv4(seg)) return null;
+        groups += 2;
+      } else if (/^[0-9a-fA-F]{1,4}$/.test(seg)) {
+        groups += 1;
+      } else {
+        return null;
+      }
+    }
+    return groups;
+  };
+
+  if (halves.length === 1) {
+    return parseSide(halves[0], true) === 8;
+  }
+  const left = parseSide(halves[0], false);
+  const right = parseSide(halves[1], true);
+  if (left === null || right === null) return false;
+  return left + right <= 7;
+}
+
+/** Matches `is_whatwg_ipv4_number_label` in `crates/thurm-config/src/iroh.rs`. */
+function isWhatwgIpv4NumberLabel(label: string): boolean {
+  if (!label) return false;
+  if (/^[0-9]+$/.test(label)) return true;
+  if (label.startsWith("0x") || label.startsWith("0X")) {
+    return /^[0-9a-fA-F]*$/.test(label.slice(2));
+  }
+  return false;
+}
 
 /**
  * Validates an optional `https://` relay URL in strict parity with
- * `thurm_config::validate_iroh_relay_url`: HTTPS only, <= 2048 UTF-8 bytes, no whitespace/control/
- * format scalars, no backslashes, no raw `?` or `#`, no `@` or `%` in authority, non-zero port.
+ * `thurm_config::validate_iroh_relay_url`: HTTPS only, 1..=2048 UTF-8 bytes, no whitespace/control/
+ * format scalars, no backslashes, no raw `?` or `#`, no `@` or `%` in authority, port 1..=65535,
+ * and strict canonical IPv4/IPv6 or ASCII DNS hostname (no underscores, non-ASCII, `xn--`, or
+ * numeric/hex final labels).
  */
 export function validateIrohRelayUrl(raw: string): { ok: true; url: string } | { ok: false; error: string } {
-  if (UNSAFE_FORMAT_SCALAR_RE.test(raw)) {
-    return { ok: false, error: "relay URL must not contain control or format characters" };
+  if (!raw || new TextEncoder().encode(raw).length > IROH_MAX_RELAY_URL_BYTES) {
+    return { ok: false, error: `relay URL must be 1..=${IROH_MAX_RELAY_URL_BYTES} bytes` };
   }
-  const trimmed = raw.trim();
-  if (!trimmed) {
-    return { ok: false, error: "relay URL must not be empty" };
+  if (/\s/.test(raw) || UNSAFE_FORMAT_SCALAR_RE.test(raw)) {
+    return { ok: false, error: "relay URL must not contain whitespace, control, or format characters" };
   }
-  if (new TextEncoder().encode(trimmed).length > IROH_MAX_RELAY_URL_BYTES) {
-    return { ok: false, error: `relay URL exceeds ${IROH_MAX_RELAY_URL_BYTES} bytes` };
-  }
-  if (/\s/.test(trimmed)) {
-    return { ok: false, error: "relay URL must not contain whitespace" };
-  }
-  if (trimmed.includes("\\")) {
+  if (raw.includes("\\")) {
     return { ok: false, error: "relay URL must not contain backslashes" };
   }
-  if (trimmed.includes("?") || trimmed.includes("#")) {
+  if (raw.includes("?") || raw.includes("#")) {
     return { ok: false, error: "relay URL must not contain a query string or fragment" };
   }
-  const schemeSep = trimmed.indexOf("://");
-  if (schemeSep === -1 || trimmed.slice(0, schemeSep).toLowerCase() !== "https") {
+  const schemeSep = raw.indexOf("://");
+  if (schemeSep === -1 || raw.slice(0, schemeSep).toLowerCase() !== "https") {
     return { ok: false, error: "relay URL must use https://" };
   }
-  const after = trimmed.slice(schemeSep + 3);
+  const after = raw.slice(schemeSep + 3);
   const slashIdx = after.indexOf("/");
   const authority = slashIdx === -1 ? after : after.slice(0, slashIdx);
   if (!authority) {
@@ -135,34 +188,82 @@ export function validateIrohRelayUrl(raw: string): { ok: true; url: string } | {
   if (authority.includes("%")) {
     return { ok: false, error: "relay URL host contains invalid characters" };
   }
-  // Reject port 0 or malformed port syntax before WHATWG URL normalization can alter it.
+
+  let host: string;
+  let portStr: string | null = null;
   if (authority.startsWith("[")) {
     const closeBracket = authority.indexOf("]");
     if (closeBracket === -1) {
       return { ok: false, error: "relay URL has unclosed IPv6 bracket" };
     }
+    const ipv6 = authority.slice(1, closeBracket);
+    if (!isValidIpv6Literal(ipv6)) {
+      return { ok: false, error: "relay URL has an invalid IPv6 host" };
+    }
     const rest = authority.slice(closeBracket + 1);
     if (rest) {
-      const m = /^:([0-9]+)$/.exec(rest);
-      const portNum = m ? Number(m[1]) : 0;
-      if (!m || portNum < 1 || portNum > 65535) {
-        return { ok: false, error: "relay URL has an invalid port" };
+      if (!rest.startsWith(":")) {
+        return { ok: false, error: "relay URL has invalid characters after IPv6 host" };
       }
+      portStr = rest.slice(1);
     }
+    host = ipv6;
   } else {
+    if (authority.includes("[") || authority.includes("]")) {
+      return { ok: false, error: "relay URL host has stray brackets" };
+    }
     const firstColon = authority.indexOf(":");
     if (firstColon !== -1) {
-      const portPart = authority.slice(firstColon + 1);
-      const m = /^([0-9]+)$/.exec(portPart);
-      const portNum = m ? Number(m[1]) : 0;
-      if (!m || portNum < 1 || portNum > 65535) {
-        return { ok: false, error: "relay URL has an invalid port" };
+      const rest = authority.slice(firstColon + 1);
+      if (rest.includes(":")) {
+        return { ok: false, error: "relay URL host has invalid port separator" };
       }
+      host = authority.slice(0, firstColon);
+      portStr = rest;
+    } else {
+      host = authority;
     }
   }
+
+  if (portStr !== null) {
+    const portNum = /^[0-9]+$/.test(portStr) ? Number(portStr) : 0;
+    if (!portStr || !Number.isSafeInteger(portNum) || portNum < 1 || portNum > 65535) {
+      return { ok: false, error: "relay URL port must be 1..=65535" };
+    }
+  }
+  if (!host) {
+    return { ok: false, error: "relay URL must include a non-empty host" };
+  }
+  if (!authority.startsWith("[") && !isCanonicalIpv4(host)) {
+    const trimmedHost = host.endsWith(".") ? host.slice(0, -1) : host;
+    if (!trimmedHost || trimmedHost.length > 253) {
+      return { ok: false, error: "relay URL has an invalid hostname" };
+    }
+    const labels = trimmedHost.split(".");
+    let lastLabel = "";
+    for (const label of labels) {
+      if (
+        !label ||
+        label.length > 63 ||
+        label.startsWith("-") ||
+        label.endsWith("-") ||
+        !/^[A-Za-z0-9-]+$/.test(label)
+      ) {
+        return { ok: false, error: "relay URL has an invalid hostname" };
+      }
+      if (label.length >= 4 && label.slice(0, 4).toLowerCase() === "xn--") {
+        return { ok: false, error: "relay URL hostname must not contain punycode xn-- labels" };
+      }
+      lastLabel = label;
+    }
+    if (isWhatwgIpv4NumberLabel(lastLabel)) {
+      return { ok: false, error: "relay URL has an invalid IPv4 or numeric-TLD host" };
+    }
+  }
+
   let parsed: URL;
   try {
-    parsed = new URL(trimmed);
+    parsed = new URL(raw);
   } catch {
     return { ok: false, error: "relay URL is not a valid URL" };
   }
@@ -215,6 +316,12 @@ export function parseIrohHash(hash: string): IrohHashParseResult {
     return { kind: "invalid", error: "Invalid percent-encoding in #iroh parameter." };
   }
 
+  if (UNSAFE_FORMAT_SCALAR_RE.test(irohParam)) {
+    return {
+      kind: "invalid",
+      error: "Invalid #iroh endpoint ID (must not contain control or format characters).",
+    };
+  }
   const endpointId = irohParam.trim();
   if (!IROH_ENDPOINT_ID_RE.test(endpointId) || IROH_ZERO_ENDPOINT_ID_RE.test(endpointId)) {
     return {
@@ -368,6 +475,12 @@ export type IrohSocketOptions = {
   seed: Uint8Array;
   loadRuntime: () => Promise<IrohRuntime>;
   acquireIdentityLock?: IdentityLockAcquirer;
+  /**
+   * Optional same-page teardown registry keyed by Web Lock name so replacement sockets in the
+   * same page await a closing socket's endpoint shutdown and lock release before requesting the
+   * nonblocking Web Lock. Defaults to a page-wide map shared across `createIrohConnDeps`.
+   */
+  samePageTeardowns?: Map<string, Promise<void>>;
   onLocalEndpointId?: (endpointId: string) => void;
   onAuthRequired?: (reason: string) => void;
   onTabConflict?: (reason: string) => void;
@@ -385,12 +498,46 @@ export class IrohTransportSocket implements TransportSocket {
   onclose: ((ev: CloseEvent) => unknown) | null = null;
 
   private client: IrohWebClientHandle | null = null;
+  private lockKey: string | null = null;
   private releaseLock: (() => void) | null = null;
+  private teardownPromise: Promise<void> | null = null;
+  private resolveTeardown: (() => void) | null = null;
+  private acquireInFlight = false;
   private connectInFlight = false;
   private closed = false;
 
   constructor(private readonly opts: IrohSocketOptions) {
     void this.start();
+  }
+
+  private get samePageTeardowns(): Map<string, Promise<void>> {
+    return this.opts.samePageTeardowns ?? defaultSamePageTeardowns;
+  }
+
+  private registerTeardownBarrier(): void {
+    if (!this.lockKey || this.teardownPromise) return;
+    const key = this.lockKey;
+    let resolve!: () => void;
+    const promise = new Promise<void>((r) => {
+      resolve = r;
+    });
+    this.teardownPromise = promise;
+    this.resolveTeardown = () => {
+      this.resolveTeardown = null;
+      if (this.samePageTeardowns.get(key) === promise) {
+        this.samePageTeardowns.delete(key);
+      }
+      resolve();
+    };
+    this.samePageTeardowns.set(key, promise);
+  }
+
+  private releaseLockAndCompleteTeardown(release: (() => void) | null): void {
+    try {
+      release?.();
+    } finally {
+      this.resolveTeardown?.();
+    }
   }
 
   private async start() {
@@ -401,15 +548,35 @@ export class IrohTransportSocket implements TransportSocket {
       const localId = runtime.derive_endpoint_id(this.opts.seed);
       this.opts.onLocalEndpointId?.(localId);
 
+      // Wait for any previous socket in this page that is still tearing down this identity
+      // (pending lock acquire, pending dial, `Endpoint::close()`, and lock release) before
+      // requesting the nonblocking Web Lock. Genuine conflicts with other tabs still fail
+      // immediately with 4409.
+      const lockKey = `thurm-iroh-identity-${localId}`;
+      while (true) {
+        const pending = this.samePageTeardowns.get(lockKey);
+        if (!pending) break;
+        await pending;
+        if (this.closed) return;
+      }
+
       // Coordinate browser-wide ownership of this persisted EndpointId so a second tab cannot
       // silently evict the first tab's active relay registration.
       const acquireLock = this.opts.acquireIdentityLock ?? defaultAcquireIdentityLock;
-      const release = await acquireLock(`thurm-iroh-identity-${localId}`);
+      this.lockKey = lockKey;
+      this.acquireInFlight = true;
+      let release: (() => void) | null;
+      try {
+        release = await acquireLock(lockKey);
+      } finally {
+        this.acquireInFlight = false;
+      }
       if (this.closed) {
-        release?.();
+        this.releaseLockAndCompleteTeardown(release);
         return;
       }
       if (!release) {
+        this.lockKey = null;
         const msg = "Another tab is already using this browser's Iroh identity. Close the other tab and click Retry.";
         this.opts.onTabConflict?.(msg);
         this.finishClose(4409, msg);
@@ -457,7 +624,7 @@ export class IrohTransportSocket implements TransportSocket {
       if (this.closed) {
         const releaseErr = this.releaseLock;
         this.releaseLock = null;
-        releaseErr?.();
+        this.releaseLockAndCompleteTeardown(releaseErr);
         return;
       }
       const { kind, message } = extractStructuredError(err);
@@ -490,7 +657,7 @@ export class IrohTransportSocket implements TransportSocket {
     release: (() => void) | null,
   ): void {
     if (!handle) {
-      release?.();
+      this.releaseLockAndCompleteTeardown(release);
       return;
     }
     const done = handle.shutdown
@@ -504,7 +671,7 @@ export class IrohTransportSocket implements TransportSocket {
         try {
           handle.free();
         } finally {
-          release?.();
+          this.releaseLockAndCompleteTeardown(release);
         }
       });
   }
@@ -517,16 +684,19 @@ export class IrohTransportSocket implements TransportSocket {
     this.client = null;
     // Keep the identity lock held until `handle.shutdown()` finishes tearing down the relay
     // endpoint so a second tab cannot register while the first endpoint is still closing.
-    // If `connect()` is still in flight (handle is null), `start()` will tear it down and release
-    // the lock once `connect()` settles; if no connect is in flight, release immediately.
-    const release = handle ? this.releaseLock : null;
+    // Register a same-page teardown barrier synchronously so a Retry / replacement socket in
+    // this tab awaits our pending dial, shutdown, and lock release instead of hitting 4409.
     if (handle) {
+      this.registerTeardownBarrier();
+      const release = this.releaseLock;
       this.releaseLock = null;
       this.teardownHandleAndReleaseLock(handle, release);
-    } else if (!this.connectInFlight) {
+    } else if (this.connectInFlight || this.acquireInFlight) {
+      this.registerTeardownBarrier();
+    } else {
       const r = this.releaseLock;
       this.releaseLock = null;
-      r?.();
+      this.releaseLockAndCompleteTeardown(r);
     }
     // Deliver `onclose` asynchronously (matching native WebSocket) so synchronous callers like
     // `Conn.pump()` and `Conn.request()` finish before `Conn.onclose` frees the WASM session.

@@ -399,19 +399,24 @@ All in `thurm` (public). No change in `thurm-ios` or `thurm-push-relay`.
 | Path | What |
 |---|---|
 | `crates/thurm-web` | Rust, `cdylib` for `wasm32-unknown-unknown`, `wasm-bindgen`: the session, panes, key and mouse mapping, the cell buffer. Builds natively too, for tests. |
-| `web/` | TypeScript, built with `bun build` (no framework: one canvas, a sidebar and a notice list). The worker, the renderer, input, UI. |
+| `crates/thurm-web-iroh` | Optional lazy-loaded `wasm32-unknown-unknown` Iroh 1.7 QUIC transport (`#iroh=` links only); kept outside the core WebSocket bundle budget. |
+| `web/` | TypeScript, built with `bun build` (no framework: one canvas, a sidebar and a notice list). The worker, the renderer, input, UI, and lazy Iroh adapter. |
 | `tailnet/internal/web` | Go: the embedded bundle, headers, compressed variants. |
 | `tailnet/internal/gateway` | the explicit origin and `Host` checks, routing to `web`. |
-| `crates/thurm-config` | `[tailscale] web`; `cfg(unix)` gates. |
+| `crates/thurm-config` | `[tailscale] web`, `[tailscale] web_iroh_connect_origins`; `cfg(unix)` gates. |
 | `crates/thurm-term` | `cfg(unix)` gates, time from the caller. |
 | `ghostty-vt-rs` (separate repo) | the wasm32 target and its prebuilt archive. |
 
-Build: a `just web` recipe (`cargo build -p thurm-web --target wasm32-unknown-unknown
---release`, `wasm-bindgen --target web`, `wasm-opt -Oz`, `bun build`, compress) writes
-`tailnet/internal/web/dist/`, which is gitignored except for a placeholder `index.html` ("built
-without the web client"), so `go build` works without it. The release and nix builds run the
-recipe before building `thurm-tailnet`; the flake's dev shell gains `wasm-bindgen-cli` (matching
-the crate's version), `binaryen`, and the wasm32 target in `rust-toolchain.toml`.
+Build: `scripts/build-web.sh` (`cargo build -p thurm-web --target wasm32-unknown-unknown --release`,
+`wasm-bindgen --target web`, `wasm-opt -Oz`, optional `thurm-web-iroh` build, `bun build`, compress)
+writes `tailnet/internal/web/dist/`, which is gitignored except for a placeholder `index.html`
+("built without the web client"), so `go build` works without it. Building `thurm-web-iroh` compiles
+`ring`'s C sources for wasm32 and requires a `clang` supporting `--target=wasm32-unknown-unknown`
+(auto-detected via `/usr/bin/clang` on macOS or `clang` on Linux; override with
+`CC_wasm32_unknown_unknown`). Set `THURM_WEB_SKIP_IROH=1` to build only the core WebSocket bundle.
+The release and nix builds run the recipe before building `thurm-tailnet`; the flake's dev shell
+gains `wasm-bindgen-cli` (matching the crate's version), `binaryen`, and the wasm32 target in
+`rust-toolchain.toml`.
 
 ## Tests
 

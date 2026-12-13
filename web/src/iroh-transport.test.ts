@@ -69,21 +69,47 @@ test("parseIrohHash validates endpoint ID, rejects all-zero ID, and enforces HTT
   expect(parseIrohHash(`#iroh=%E0%A4%A`).kind).toBe("invalid");
 });
 
-test("validateIrohRelayUrl rejects browser-normalized inputs that Rust refuses", () => {
+test("validateIrohRelayUrl rejects browser-normalized inputs and matches Rust hostname rules", () => {
   expect(validateIrohRelayUrl("https://relay.example.com").ok).toBe(true);
+  expect(validateIrohRelayUrl("https://relay.example.com.").ok).toBe(true);
   expect(validateIrohRelayUrl("https://relay.example.com:8443/path").ok).toBe(true);
+  expect(validateIrohRelayUrl("https://192.0.2.1:8443").ok).toBe(true);
+  expect(validateIrohRelayUrl("https://[2001:db8::1]:8443").ok).toBe(true);
+  expect(validateIrohRelayUrl("https://[::ffff:192.0.2.1]").ok).toBe(true);
+
   expect(validateIrohRelayUrl("http://relay.example.com").ok).toBe(false);
   expect(validateIrohRelayUrl("javascript:alert(1)").ok).toBe(false);
   expect(validateIrohRelayUrl("https://relay.example.com#frag").ok).toBe(false);
   expect(validateIrohRelayUrl("https://relay.example.com?").ok).toBe(false);
   expect(validateIrohRelayUrl("https://relay.example.com#").ok).toBe(false);
   expect(validateIrohRelayUrl("https://relay.example.com/path\n").ok).toBe(false);
+  expect(validateIrohRelayUrl(" https://relay.example.com").ok).toBe(false);
   // Inputs that WHATWG URL would normalize but thurm_config::validate_iroh_relay_url rejects:
   expect(validateIrohRelayUrl("https://relay.example.com\\path").ok).toBe(false);
   expect(validateIrohRelayUrl("https://relay%2eexample.com").ok).toBe(false);
   expect(validateIrohRelayUrl("https://relay.example.com:0").ok).toBe(false);
   expect(validateIrohRelayUrl("https://relay.example.com/\u200b").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://relay.example.com/\u00ad").ok).toBe(false);
   expect(validateIrohRelayUrl(`https://relay.example.com/${"a".repeat(2048)}`).ok).toBe(false);
+  // Hostname & IP parity with thurm_config::validate_relay_authority:
+  expect(validateIrohRelayUrl("https://127.1").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://0177.0.0.1").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://2130706433").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://0x7f000001").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://my_relay.example.com").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://b\u00fccher.example.com").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://xn--bcher-kva.example.com").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://-relay.example.com").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://relay-.example.com").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://relay..example.com").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://.relay.example.com").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://foo.123").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://foo.0x10").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://foo.0X").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://relay].example.com").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://[1:2:3:4:5:6:7::8]").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://[::ffff:192.0.02.1]").ok).toBe(false);
+  expect(validateIrohRelayUrl("https://[::1]extra").ok).toBe(false);
 });
 
 test("irohBootstrapChanged detects mode and target transitions while ignoring unrelated hashes", () => {
@@ -513,4 +539,190 @@ test("IrohTransportSocket holds the identity lock until async endpoint shutdown 
   await flushMicrotasks();
   expect(freed).toBe(true);
   expect(lockReleased).toBe(true);
+});
+
+test("same-page retry via Conn.connect awaits previous endpoint shutdown and lock release without tab conflict", async () => {
+  const shutdownGate: { resolve: (() => void) | null } = { resolve: null };
+  const events: string[] = [];
+  let lockHeld = false;
+  let dialCount = 0;
+  let tabConflicts = 0;
+  const samePageTeardowns = new Map<string, Promise<void>>();
+
+  const acquireStatefulLock = async () => {
+    if (lockHeld) return null;
+    lockHeld = true;
+    events.push(`lock-acquired-${dialCount + 1}`);
+    return () => {
+      lockHeld = false;
+      events.push(`lock-released-${dialCount}`);
+    };
+  };
+
+  const firstHooks: { onClose: ((kind: string, detail: string) => void) | null } = { onClose: null };
+  const fakeClient = () =>
+    ({
+      feed: () => {},
+      take_events: () => "[]",
+      take_outgoing: () => new Uint8Array(0),
+      next_deadline_ms: () => 15_000,
+      request: () => 1,
+      send: () => {},
+      tick: () => {},
+      free: () => {},
+    }) as unknown as Client;
+
+  const deps = createIrohConnDeps(
+    {
+      url: () => "ws://unused",
+      socket: () => {
+        throw new Error("unused");
+      },
+      client: fakeClient,
+      now: () => 0,
+    },
+    {
+      target: { endpointId: VALID_ID, relayUrl: null },
+      seed: new Uint8Array(32).fill(8),
+      samePageTeardowns,
+      acquireIdentityLock: acquireStatefulLock,
+      onTabConflict: () => {
+        tabConflicts++;
+      },
+      loadRuntime: async () => ({
+        derive_endpoint_id: () => BROWSER_ID,
+        IrohWebClient: {
+          connect: async (_seed, _target, _relay, _onChunk, onClose) => {
+            dialCount++;
+            const idx = dialCount;
+            events.push(`dial-${idx}`);
+            if (idx === 1) {
+              firstHooks.onClose = onClose;
+              return {
+                local_endpoint_id: () => BROWSER_ID,
+                send: () => {},
+                close: () => {},
+                shutdown: () =>
+                  new Promise<void>((resolve) => {
+                    shutdownGate.resolve = resolve;
+                  }),
+                free: () => {
+                  events.push("free-1");
+                },
+              };
+            }
+            return {
+              local_endpoint_id: () => BROWSER_ID,
+              send: () => {},
+              close: () => {},
+              shutdown: async () => {},
+              free: () => {
+                events.push("free-2");
+              },
+            };
+          },
+        },
+      }),
+    },
+  );
+
+  const conn = new Conn(() => {}, () => {}, deps);
+  conn.connect();
+  await flushMicrotasks();
+  expect(conn.open).toBe(true);
+  expect(dialCount).toBe(1);
+
+  // Daemon closes first socket while its async `shutdown()` is still draining.
+  firstHooks.onClose?.("closed", "network reset");
+  await flushMicrotasks();
+  expect(conn.open).toBe(false);
+  expect(lockHeld).toBe(true);
+
+  // User clicks Retry / Conn.connect() BEFORE first socket's shutdown finishes.
+  conn.connect();
+  await flushMicrotasks();
+  // Must NOT hit 4409 tab conflict, and must NOT start second dial before first lock releases.
+  expect(tabConflicts).toBe(0);
+  expect(dialCount).toBe(1);
+  expect(lockHeld).toBe(true);
+
+  // Release first endpoint's shutdown -> free -> lock release -> second socket acquires & dials.
+  shutdownGate.resolve?.();
+  await flushMicrotasks(12);
+  expect(tabConflicts).toBe(0);
+  expect(dialCount).toBe(2);
+  expect(conn.open).toBe(true);
+  expect(events).toEqual([
+    "lock-acquired-1",
+    "dial-1",
+    "free-1",
+    "lock-released-1",
+    "lock-acquired-2",
+    "dial-2",
+  ]);
+
+  conn.disconnect();
+  await flushMicrotasks(8);
+  expect(lockHeld).toBe(false);
+});
+
+test("closing a replacement socket while waiting on same-page teardown cancels without dialing", async () => {
+  const shutdownGate: { resolve: (() => void) | null } = { resolve: null };
+  let lockHeld = false;
+  let dialCount = 0;
+  const samePageTeardowns = new Map<string, Promise<void>>();
+
+  const acquireLock = async () => {
+    if (lockHeld) return null;
+    lockHeld = true;
+    return () => {
+      lockHeld = false;
+    };
+  };
+
+  const makeRuntime = async (): Promise<IrohRuntime> => ({
+    derive_endpoint_id: () => BROWSER_ID,
+    IrohWebClient: {
+      connect: async () => {
+        dialCount++;
+        return {
+          local_endpoint_id: () => BROWSER_ID,
+          send: () => {},
+          close: () => {},
+          shutdown: () =>
+            new Promise<void>((resolve) => {
+              shutdownGate.resolve = resolve;
+            }),
+          free: () => {},
+        };
+      },
+    },
+  });
+
+  const sock1 = new IrohTransportSocket({
+    target: { endpointId: VALID_ID, relayUrl: null },
+    seed: new Uint8Array(32).fill(9),
+    samePageTeardowns,
+    acquireIdentityLock: acquireLock,
+    loadRuntime: makeRuntime,
+  });
+  await flushMicrotasks();
+  expect(dialCount).toBe(1);
+
+  sock1.close(1000, "switching");
+  const sock2 = new IrohTransportSocket({
+    target: { endpointId: OTHER_ID, relayUrl: null },
+    seed: new Uint8Array(32).fill(9),
+    samePageTeardowns,
+    acquireIdentityLock: acquireLock,
+    loadRuntime: makeRuntime,
+  });
+  await flushMicrotasks();
+  // Cancel sock2 before sock1 finishes shutting down.
+  sock2.close(1000, "cancelled");
+  shutdownGate.resolve?.();
+  await flushMicrotasks(10);
+
+  expect(dialCount).toBe(1);
+  expect(lockHeld).toBe(false);
 });
