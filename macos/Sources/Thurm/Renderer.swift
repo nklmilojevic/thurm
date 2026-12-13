@@ -3202,10 +3202,44 @@ final class TerminalRenderer: MacOSMainActor {
         )
     }
 
+    private func resolvedLocalEcho(_ p: RenderParams, activeBand: BandScrollParams?) -> LocalEchoOverlay? {
+        guard snapshot.valid,
+              activeBand == nil,
+              let echo = p.localEcho,
+              snapshot.info.display_offset == 0,
+              (snapshot.info.modes & TermMode.altScreen) == 0,
+              p.scrollY == 0,
+              echo.row >= 0 && echo.row < snapshot.rows,
+              (!echo.cells.isEmpty
+                  || echo.row != Int(snapshot.info.cursor_row)
+                  || echo.cursorCol != Int(snapshot.info.cursor_col)) else {
+            return nil
+        }
+        return echo
+    }
+
     private func anchorOffsetY(_ p: RenderParams) -> Float {
-        Float(anchorOffsetPixels(anchorBottom: p.terminalAnchorBottom,
-                                 scrollY: p.scrollY,
-                                 cellHeight: p.shaper.cellHeight))
+        guard snapshot.valid else { return 0 }
+        let activeBand = resolvedBandScroll(p)
+        let effectiveCursorRow: Int
+        if let echo = resolvedLocalEcho(p, activeBand: activeBand) {
+            effectiveCursorRow = max(Int(snapshot.info.cursor_row), echo.row)
+        } else {
+            effectiveCursorRow = Int(snapshot.info.cursor_row)
+        }
+        return Float(TerminalAnchorLayout.pixelOffsetY(
+            anchorBottom: p.terminalAnchorBottom,
+            modes: snapshot.info.modes,
+            displayOffset: snapshot.info.display_offset,
+            scrollY: p.scrollY,
+            cols: snapshot.cols,
+            rows: snapshot.rows,
+            cursorRow: effectiveCursorRow,
+            cellHeight: p.shaper.cellHeight,
+            cells: snapshot.cells,
+            rowClusters: snapshot.rowClusters,
+            images: snapshot.images
+        ))
     }
 
     @discardableResult
@@ -3719,16 +3753,14 @@ final class TerminalRenderer: MacOSMainActor {
         let padY = Float(p.padY)
         let anchorY = anchorOffsetY(p)
 
-        let activeEcho: LocalEchoOverlay?
-        if let echo = p.localEcho,
-           info.display_offset == 0,
-           (info.modes & TermMode.altScreen) == 0,
-           p.scrollY == 0,
-           echo.row >= 0 && echo.row < rows,
-           (!echo.cells.isEmpty || echo.row != Int(info.cursor_row) || echo.cursorCol != Int(info.cursor_col)) {
-            activeEcho = echo
-        } else {
-            activeEcho = nil
+        let activeBand = resolvedBandScroll(p)
+        let activeEcho = resolvedLocalEcho(p, activeBand: activeBand)
+        var activeEchoByCol: [Int: LocalEchoCell] = [:]
+        if let echo = activeEcho, !echo.cells.isEmpty {
+            activeEchoByCol.reserveCapacity(echo.cells.count)
+            for entry in echo.cells where entry.col >= 0 && entry.col < cols {
+                activeEchoByCol[entry.col] = entry
+            }
         }
 
         // Cursor geometry.
@@ -3736,16 +3768,28 @@ final class TerminalRenderer: MacOSMainActor {
         var cursorCol = Int(info.cursor_col)
         var cursorWide = info.cursor_wide
         if let echo = activeEcho {
-            let clampedCol = max(0, min(cols - 1, echo.cursorCol))
-            let movedCursor = echo.row != cursorRow || clampedCol != cursorCol
-            let overwroteCursorCol = echo.cells.contains {
-                $0.col == clampedCol || (cursorWide && $0.col == clampedCol + 1)
+            var resolvedCol = max(0, min(cols - 1, echo.cursorCol))
+            let row = echo.row
+            var resolvedWide = false
+            if activeEchoByCol[resolvedCol] == nil, let dest = snapshot.cell(col: resolvedCol, row: row) {
+                if (dest.flags & CellFlag.wideSpacer) != 0,
+                   resolvedCol > 0,
+                   activeEchoByCol[resolvedCol - 1] == nil,
+                   let lead = snapshot.cell(col: resolvedCol - 1, row: row),
+                   (lead.flags & CellFlag.wide) != 0 {
+                    resolvedCol -= 1
+                    resolvedWide = true
+                } else if (dest.flags & CellFlag.wide) != 0,
+                          resolvedCol + 1 < cols,
+                          activeEchoByCol[resolvedCol + 1] == nil,
+                          let trail = snapshot.cell(col: resolvedCol + 1, row: row),
+                          (trail.flags & CellFlag.wideSpacer) != 0 {
+                    resolvedWide = true
+                }
             }
-            cursorRow = echo.row
-            cursorCol = clampedCol
-            if movedCursor || overwroteCursorCol {
-                cursorWide = false
-            }
+            cursorRow = row
+            cursorCol = resolvedCol
+            cursorWide = resolvedWide
         }
         // The core reports Hidden for a hidden cursor and for one outside the viewport (with
         // its row clamped): the user's shape setting restyles a shown cursor, never shows one.
@@ -3888,43 +3932,40 @@ final class TerminalRenderer: MacOSMainActor {
                     var row = cachedRows[r]
                     cachedRows[r] = CachedRowQuads()
                     row.clear()
-                    var echoByCol: [Int: LocalEchoCell] = [:]
-                    if let echo = wantLocalEcho, !echo.cells.isEmpty {
-                        echoByCol.reserveCapacity(echo.cells.count)
-                        for entry in echo.cells where entry.col >= 0 && entry.col < cols {
-                            echoByCol[entry.col] = entry
-                        }
-                    }
                     let result: (hasLink: Bool, hasSelection: Bool, hadRetryFailure: Bool)
-                    if !echoByCol.isEmpty {
+                    if wantLocalEcho != nil && !activeEchoByCol.isEmpty {
                         var localCells = Array(rowCells)
                         var localClusters = clusters
-                        var blank = thurm_cell()
-                        blank.ch = 0x20
-                        blank.fg = info.foreground
-                        blank.bg = info.background
-                        blank.ul = kNoColor
-                        blank.flags = CellFlag.defaultBackground
-                        blank.link = 0
-                        let sortedEntries = echoByCol.values.sorted { $0.col < $1.col }
+                        func makeEchoCell(scalar: UInt32, committedFlags: UInt16) -> thurm_cell {
+                            var cell = thurm_cell()
+                            cell.ch = scalar
+                            cell.fg = info.foreground
+                            cell.bg = info.background
+                            cell.ul = kNoColor
+                            cell.flags = CellFlag.defaultBackground | (committedFlags & CellFlag.selected)
+                            cell.link = 0
+                            return cell
+                        }
+                        let sortedEntries = activeEchoByCol.values.sorted { $0.col < $1.col }
                         for entry in sortedEntries {
                             let c = entry.col
                             if (localCells[c].flags & CellFlag.wide) != 0,
                                c + 1 < cols,
                                (localCells[c + 1].flags & CellFlag.wideSpacer) != 0 {
-                                localCells[c + 1] = blank
+                                localCells[c + 1] = makeEchoCell(scalar: 0x20, committedFlags: rowCells[c + 1].flags)
                                 localClusters.removeValue(forKey: c + 1)
                             }
                             if (localCells[c].flags & CellFlag.wideSpacer) != 0,
                                c > 0,
                                (localCells[c - 1].flags & CellFlag.wide) != 0 {
-                                localCells[c - 1] = blank
+                                localCells[c - 1] = makeEchoCell(scalar: 0x20, committedFlags: rowCells[c - 1].flags)
                                 localClusters.removeValue(forKey: c - 1)
                             }
                             localClusters.removeValue(forKey: c)
-                            var predicted = blank
-                            predicted.ch = entry.scalar == 0 ? 0x20 : entry.scalar
-                            localCells[c] = predicted
+                            localCells[c] = makeEchoCell(
+                                scalar: entry.scalar == 0 ? 0x20 : entry.scalar,
+                                committedFlags: rowCells[c].flags
+                            )
                         }
                         result = localCells.withUnsafeBufferPointer { localBuf in
                             buildRowQuads(
@@ -3948,11 +3989,17 @@ final class TerminalRenderer: MacOSMainActor {
                         }
                         let ulThickness = max(1, Float(shaper.lineThickness))
                         let ulY = min(Float(shaper.baseline + shaper.underlineOffset), fch - ulThickness)
-                        let ulColor = rgba(info.foreground, 0.42)
+                        let cursorTextRGB = (info.cursor_text_color & kNoColor) != 0
+                            ? info.background
+                            : info.cursor_text_color
                         for entry in sortedEntries where entry.underlined && entry.scalar != 0 {
+                            let underBlockCursor = blockCursor
+                                && r == cursorRow
+                                && (entry.col == cursorCol || (cursorWide && entry.col == cursorCol + 1))
+                            let ulRGB = underBlockCursor ? cursorTextRGB : info.foreground
                             row.decorations.append(QuadInstance(
                                 rect: SIMD4<Float>(padX + Float(entry.col) * fcw, ulY, fcw, ulThickness),
-                                color: ulColor,
+                                color: rgba(ulRGB, 0.42),
                                 kind: QuadKind.solid
                             ))
                         }
@@ -3993,8 +4040,6 @@ final class TerminalRenderer: MacOSMainActor {
                 }
             }
         }
-
-        let activeBand = resolvedBandScroll(p)
 
         if !fractionalScrollY {
             if let band = activeBand {
@@ -4113,9 +4158,10 @@ final class TerminalRenderer: MacOSMainActor {
         // Cursor.
         if cursorShown {
             let cell = snapshot.cell(col: cursorCol, row: cursorRow)
-            let echoOverwroteCursor = activeEcho.map { echo in
-                echo.row == cursorRow && echo.cells.contains { $0.col == cursorCol }
-            } ?? false
+            let echoOverwroteCursor = activeEcho?.row == cursorRow
+                && (activeEchoByCol[cursorCol] != nil
+                    || (((cell?.flags ?? 0) & CellFlag.wide) != 0 && activeEchoByCol[cursorCol + 1] != nil)
+                    || (((cell?.flags ?? 0) & CellFlag.wideSpacer) != 0 && activeEchoByCol[cursorCol - 1] != nil))
             let fallback = echoOverwroteCursor ? info.foreground : (cell?.fg ?? info.foreground)
             let cursorRGB = (info.cursor_color & kNoColor) != 0 ? fallback : info.cursor_color
             let color = rgba(cursorRGB)

@@ -1312,12 +1312,13 @@ final class SharedRendererHardeningTests: XCTestCase {
         let shaper = try makeShaper(device: ctx.device)
         let renderer = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
         let cols = 8
+        let rows = 2
         let cw = shaper.cellWidth
         let ch = shaper.cellHeight
         let texW = cols * cw
-        let texH = ch
+        let texH = rows * ch
 
-        applyEchoTestFrame(to: renderer, lines: ["> hi    "], cols: cols, cursorRow: 0, cursorCol: 4)
+        applyEchoTestFrame(to: renderer, lines: ["> hi    ", "row two "], cols: cols, cursorRow: 0, cursorCol: 4)
 
         let layer = HardeningMetalLayer()
         layer.device = ctx.device
@@ -1332,13 +1333,13 @@ final class SharedRendererHardeningTests: XCTestCase {
         ctx.waitForGPU()
         let baselinePixels = readTexturePixels(try XCTUnwrap(layer.lastDrawable?.texture))
 
+        // Keep cursorCol fixed at the committed cursor column so invalidation is driven solely by appliedLocalEcho.
         params.localEcho = LocalEchoOverlay(
             row: 0,
             cells: [
-                LocalEchoCell(col: 4, scalar: UInt32(UnicodeScalar("X").value), underlined: true),
-                LocalEchoCell(col: 5, scalar: UInt32(UnicodeScalar("Y").value), underlined: true),
+                LocalEchoCell(col: 5, scalar: UInt32(UnicodeScalar("X").value), underlined: true),
             ],
-            cursorCol: 6
+            cursorCol: 4
         )
         XCTAssertTrue(renderer.draw(layer: layer, params: params))
         ctx.waitForGPU()
@@ -1350,7 +1351,18 @@ final class SharedRendererHardeningTests: XCTestCase {
         XCTAssertTrue(renderer.draw(layer: layer, params: params))
         XCTAssertEqual(renderer.lastRebuiltRowCount, 0)
 
-        // Clearing localEcho back to nil invalidates the cached row and restores original pixels cleanly.
+        // Editing the overlay rebuilds only row 0 (leaving row 1 cached).
+        params.localEcho = LocalEchoOverlay(
+            row: 0,
+            cells: [
+                LocalEchoCell(col: 5, scalar: UInt32(UnicodeScalar("Y").value), underlined: true),
+            ],
+            cursorCol: 4
+        )
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        XCTAssertEqual(renderer.lastRebuiltRowCount, 1)
+
+        // Clearing localEcho back to nil invalidates only row 0 and restores exact baseline pixels.
         params.localEcho = nil
         XCTAssertTrue(renderer.draw(layer: layer, params: params))
         ctx.waitForGPU()
@@ -1365,10 +1377,11 @@ final class SharedRendererHardeningTests: XCTestCase {
         let shaper = try makeShaper(device: ctx.device)
         let renderer = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
         let cols = 8
+        let rows = 2
         let cw = shaper.cellWidth
         let ch = shaper.cellHeight
         let texW = cols * cw
-        let texH = ch
+        let texH = rows * ch
 
         let layer = HardeningMetalLayer()
         layer.device = ctx.device
@@ -1381,10 +1394,15 @@ final class SharedRendererHardeningTests: XCTestCase {
             cursorCol: 3
         )
 
-        func renderPair(modes: UInt32, displayOffset: UInt32, scrollY: Float) throws -> (base: [UInt8], withEcho: [UInt8]) {
+        func renderPair(
+            modes: UInt32,
+            displayOffset: UInt32,
+            scrollY: Float,
+            bandScroll: BandScrollParams? = nil
+        ) throws -> (base: [UInt8], withEcho: [UInt8]) {
             applyEchoTestFrame(
                 to: renderer,
-                lines: [">       "],
+                lines: [">       ", "second  "],
                 cols: cols,
                 cursorRow: 0,
                 cursorCol: 2,
@@ -1394,6 +1412,7 @@ final class SharedRendererHardeningTests: XCTestCase {
             var params = makeParams(shaper: shaper, viewportWidth: texW, viewportHeight: texH, scrollY: scrollY)
             params.cursorOn = true
             params.focused = true
+            params.bandScroll = bandScroll
 
             XCTAssertTrue(renderer.draw(layer: layer, params: params))
             ctx.waitForGPU()
@@ -1424,5 +1443,331 @@ final class SharedRendererHardeningTests: XCTestCase {
 
         let fracScroll = try renderPair(modes: TermMode.showCursor, displayOffset: 0, scrollY: 3.5)
         XCTAssertEqual(fracScroll.withEcho, fracScroll.base, "localEcho must be ignored when fractional scrollY != 0")
+
+        // Active band scroll on the primary screen (scrollY == 0, nonzero band offset) ignores localEcho.
+        let band = BandScrollParams(
+            topRow: 0,
+            bottomRow: rows,
+            leftCol: 0,
+            rightCol: cols,
+            offsetY: 6,
+            edgeRows: []
+        )
+        let banded = try renderPair(modes: TermMode.showCursor, displayOffset: 0, scrollY: 0, bandScroll: band)
+        XCTAssertEqual(banded.withEcho, banded.base, "localEcho must be ignored during active band scrolling")
+    }
+
+    func testLocalEchoRemainsVisibleBelowCommittedCursorInBottomAnchorMode() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let renderer = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+        let cols = 8
+        let rows = 4
+        let cw = shaper.cellWidth
+        let ch = shaper.cellHeight
+        let texW = cols * cw
+        let texH = rows * ch
+
+        // Only row 0 has committed content and cursor; rows 1..3 are blank.
+        applyEchoTestFrame(
+            to: renderer,
+            lines: [">       ", "        ", "        ", "        "],
+            cols: cols,
+            cursorRow: 0,
+            cursorCol: 2
+        )
+
+        let layer = HardeningMetalLayer()
+        layer.device = ctx.device
+        layer.textureWidth = texW
+        layer.textureHeight = texH
+
+        var params = makeParams(shaper: shaper, viewportWidth: texW, viewportHeight: texH)
+        params.cursorOn = true
+        params.focused = true
+        params.terminalAnchorBottom = true
+        params.localEcho = LocalEchoOverlay(
+            row: 1,
+            cells: [LocalEchoCell(col: 0, scalar: UInt32(UnicodeScalar("M").value), underlined: true)],
+            cursorCol: 1
+        )
+
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        ctx.waitForGPU()
+        let pixels = readTexturePixels(try XCTUnwrap(layer.lastDrawable?.texture))
+
+        // With bottom anchoring reserving rows 0...1, row 1 maps to the bottom viewport slot (rows - 1 = 3).
+        let predictedSlot = cellPixels(
+            pixels, texWidth: texW, col: 0, row: rows - 1, cw: cw, ch: ch, yRange: 0..<shaper.baseline
+        )
+        XCTAssertTrue(
+            predictedSlot.contains { $0.r > 120 && $0.g > 120 && $0.b > 120 },
+            "bottom-anchored prediction one row below committed cursor must remain visible inside the drawable"
+        )
+        let cursorSlot = cellPixels(pixels, texWidth: texW, col: 1, row: rows - 1, cw: cw, ch: ch)
+        XCTAssertTrue(
+            cursorSlot.contains { $0.g > 180 && $0.r < 40 },
+            "bottom-anchored speculative cursor one row below committed cursor must remain visible"
+        )
+    }
+
+    func testLocalEchoCursorOnlyMoveOntoWidePairUsesDoubleWidthAndNormalizesSpacer() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let renderer = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+        let cols = 8
+        let cw = shaper.cellWidth
+        let ch = shaper.cellHeight
+        let texW = cols * cw
+        let texH = ch
+
+        var info = thurm_grid_info()
+        info.cols = UInt16(cols)
+        info.rows = 1
+        info.cursor_row = 0
+        info.cursor_col = 0
+        info.cursor_shape = CursorShapeCode.block
+        info.cursor_color = 0x00D040
+        info.cursor_text_color = 0x101010
+        info.modes = TermMode.showCursor
+        info.foreground = 0xFFFFFF
+        info.background = 0x101010
+        info.dirty_rows = UInt64.max
+
+        var cells = (0..<cols).map { _ -> thurm_cell in
+            var c = thurm_cell()
+            c.ch = 0x20
+            c.fg = 0xFFFFFF
+            c.bg = 0x101010
+            c.ul = kNoColor
+            c.flags = CellFlag.defaultBackground
+            return c
+        }
+        // Intact wide pair occupying cols 2 and 3.
+        cells[2].ch = 0x4E2D // 中
+        cells[2].flags = CellFlag.defaultBackground | CellFlag.wide
+        cells[3].ch = 0
+        cells[3].flags = CellFlag.defaultBackground | CellFlag.wideSpacer
+        renderer.snapshot.applyTestFrame(info: info, cells: cells)
+
+        let layer = HardeningMetalLayer()
+        layer.device = ctx.device
+        layer.textureWidth = texW
+        layer.textureHeight = texH
+
+        var params = makeParams(shaper: shaper, viewportWidth: texW, viewportHeight: texH)
+        params.cursorOn = true
+        params.focused = true
+
+        // Cursor-only prediction targeting the spacer (col 3) should normalize to lead col 2 and fill cols 2..3.
+        params.localEcho = LocalEchoOverlay(row: 0, cells: [], cursorCol: 3)
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        ctx.waitForGPU()
+        let spacerTargetPixels = readTexturePixels(try XCTUnwrap(layer.lastDrawable?.texture))
+
+        let col2 = cellPixels(spacerTargetPixels, texWidth: texW, col: 2, row: 0, cw: cw, ch: ch)
+        let col3 = cellPixels(spacerTargetPixels, texWidth: texW, col: 3, row: 0, cw: cw, ch: ch)
+        let col4 = cellPixels(spacerTargetPixels, texWidth: texW, col: 4, row: 0, cw: cw, ch: ch)
+        XCTAssertTrue(col2.contains { $0.g > 180 && $0.r < 40 }, "lead col 2 must carry the wide block cursor")
+        XCTAssertTrue(col3.contains { $0.g > 180 && $0.r < 40 }, "spacer col 3 must carry the second half of the wide block cursor")
+        XCTAssertFalse(col4.contains { $0.g > 180 && $0.r < 40 }, "col 4 must not carry cursor fill")
+    }
+
+    func testLocalEchoPreservesSelectionStylingOnOverwrittenSingleSelectedCell() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let renderer = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+        let cols = 8
+        let cw = shaper.cellWidth
+        let ch = shaper.cellHeight
+        let texW = cols * cw
+        let texH = ch
+
+        var info = thurm_grid_info()
+        info.cols = UInt16(cols)
+        info.rows = 1
+        info.cursor_row = 0
+        info.cursor_col = 0
+        info.cursor_shape = CursorShapeCode.block
+        info.cursor_color = 0x00D040
+        info.cursor_text_color = 0x101010
+        info.selection_bg = 0x2040D0
+        info.selection_fg = 0xFFE020
+        info.modes = TermMode.showCursor
+        info.foreground = 0xFFFFFF
+        info.background = 0x101010
+        info.dirty_rows = UInt64.max
+
+        var cells = (0..<cols).map { _ -> thurm_cell in
+            var c = thurm_cell()
+            c.ch = 0x20
+            c.fg = 0xFFFFFF
+            c.bg = 0x101010
+            c.ul = kNoColor
+            c.flags = CellFlag.defaultBackground
+            return c
+        }
+        // Single selected cell at col 3.
+        cells[3].ch = UInt32(UnicodeScalar("A").value)
+        cells[3].flags = CellFlag.defaultBackground | CellFlag.selected
+        renderer.snapshot.applyTestFrame(info: info, cells: cells)
+
+        let layer = HardeningMetalLayer()
+        layer.device = ctx.device
+        layer.textureWidth = texW
+        layer.textureHeight = texH
+
+        var params = makeParams(shaper: shaper, viewportWidth: texW, viewportHeight: texH)
+        params.cursorOn = true
+        params.focused = true
+        params.localEcho = LocalEchoOverlay(
+            row: 0,
+            cells: [LocalEchoCell(col: 3, scalar: UInt32(UnicodeScalar("M").value), underlined: true)],
+            cursorCol: 4
+        )
+
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        ctx.waitForGPU()
+        let pixels = readTexturePixels(try XCTUnwrap(layer.lastDrawable?.texture))
+        let selCell = cellPixels(pixels, texWidth: texW, col: 3, row: 0, cw: cw, ch: ch)
+
+        XCTAssertTrue(
+            selCell.contains { $0.b > 170 && $0.r < 80 },
+            "selection background highlight must remain rendered when localEcho overwrites the only selected cell"
+        )
+        XCTAssertTrue(
+            selCell.contains { $0.r > 180 && $0.g > 150 && $0.b < 100 },
+            "predicted glyph over a selected cell must use selection_fg"
+        )
+    }
+
+    func testLocalEchoUnderlineRemainsVisibleUnderMatchingForegroundBlockCursor() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let renderer = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+        let cols = 8
+        let cw = shaper.cellWidth
+        let ch = shaper.cellHeight
+        let texW = cols * cw
+        let texH = ch
+
+        // Equal foreground and cursor color (like tokyo-night) with dark cursor_text_color.
+        applyEchoTestFrame(
+            to: renderer,
+            lines: [">       "],
+            cols: cols,
+            cursorRow: 0,
+            cursorCol: 2,
+            fg: 0xE0E0E0,
+            bg: 0x101010,
+            cursorColor: 0xE0E0E0
+        )
+
+        let layer = HardeningMetalLayer()
+        layer.device = ctx.device
+        layer.textureWidth = texW
+        layer.textureHeight = texH
+
+        var params = makeParams(shaper: shaper, viewportWidth: texW, viewportHeight: texH)
+        params.cursorOn = true
+        params.focused = true
+        params.localEcho = LocalEchoOverlay(
+            row: 0,
+            cells: [LocalEchoCell(col: 2, scalar: UInt32(UnicodeScalar("a").value), underlined: true)],
+            cursorCol: 2
+        )
+
+        XCTAssertTrue(renderer.draw(layer: layer, params: params))
+        ctx.waitForGPU()
+        let pixels = readTexturePixels(try XCTUnwrap(layer.lastDrawable?.texture))
+
+        let ulThickness = max(1, shaper.lineThickness)
+        let ulY = min(shaper.baseline + shaper.underlineOffset, ch - ulThickness)
+        let ulPixels = cellPixels(
+            pixels, texWidth: texW, col: 2, row: 0, cw: cw, ch: ch, yRange: ulY..<(ulY + ulThickness)
+        )
+        // Blending dark cursor_text_color (0x10) at alpha 0.42 over light cursor fill (0xE0) darkens it noticeably (~137).
+        XCTAssertTrue(
+            ulPixels.allSatisfy { $0.r < 190 && $0.g < 190 && $0.b < 190 },
+            "prediction underline under a block cursor with cursorColor == foreground must blend cursor_text_color so it stays visible"
+        )
+    }
+
+    func testSmoothResizePreviousFrameDoesNotCapturePriorLocalEcho() throws {
+        let ctx = try requireMetal()
+        let shaper = try makeShaper(device: ctx.device)
+        let cw = shaper.cellWidth
+        let ch = shaper.cellHeight
+
+        let rendererWithEcho = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+        let rendererControl = TerminalRenderer(imageCache: ImageTextureCache(cap: 4096))
+
+        let oldCols = 8
+        let newCols = 10
+        let rows = 2
+        let oldW = oldCols * cw
+        let newW = newCols * cw
+        let texH = rows * ch
+
+        applyEchoTestFrame(to: rendererWithEcho, lines: ["> hi    ", "second  "], cols: oldCols, cursorRow: 0, cursorCol: 4)
+        applyEchoTestFrame(to: rendererControl, lines: ["> hi    ", "second  "], cols: oldCols, cursorRow: 0, cursorCol: 4)
+
+        let layerEcho = HardeningMetalLayer()
+        layerEcho.device = ctx.device
+        layerEcho.textureWidth = oldW
+        layerEcho.textureHeight = texH
+
+        let layerCtrl = HardeningMetalLayer()
+        layerCtrl.device = ctx.device
+        layerCtrl.textureWidth = oldW
+        layerCtrl.textureHeight = texH
+
+        var echoParams = makeParams(shaper: shaper, viewportWidth: oldW, viewportHeight: texH)
+        echoParams.cursorOn = true
+        echoParams.focused = true
+        echoParams.localEcho = LocalEchoOverlay(
+            row: 0,
+            cells: [
+                LocalEchoCell(col: 4, scalar: UInt32(UnicodeScalar("X").value), underlined: true),
+                LocalEchoCell(col: 5, scalar: UInt32(UnicodeScalar("Y").value), underlined: true),
+            ],
+            cursorCol: 6
+        )
+
+        var ctrlParams = makeParams(shaper: shaper, viewportWidth: oldW, viewportHeight: texH)
+        ctrlParams.cursorOn = true
+        ctrlParams.focused = true
+
+        XCTAssertTrue(rendererWithEcho.draw(layer: layerEcho, params: echoParams))
+        XCTAssertTrue(rendererControl.draw(layer: layerCtrl, params: ctrlParams))
+        ctx.waitForGPU()
+
+        // Resize both snapshots with localEcho cleared and render smooth resize at progress 0.
+        applyEchoTestFrame(to: rendererWithEcho, lines: ["> hi      ", "second    "], cols: newCols, cursorRow: 0, cursorCol: 4)
+        applyEchoTestFrame(to: rendererControl, lines: ["> hi      ", "second    "], cols: newCols, cursorRow: 0, cursorCol: 4)
+
+        layerEcho.textureWidth = newW
+        layerCtrl.textureWidth = newW
+
+        var resizeParams = makeParams(shaper: shaper, viewportWidth: newW, viewportHeight: texH)
+        resizeParams.cursorOn = true
+        resizeParams.focused = true
+        resizeParams.localEcho = nil
+        resizeParams.smoothResizeProgress = 0.0
+
+        XCTAssertTrue(rendererWithEcho.draw(layer: layerEcho, params: resizeParams))
+        XCTAssertTrue(rendererControl.draw(layer: layerCtrl, params: resizeParams))
+        ctx.waitForGPU()
+
+        XCTAssertTrue(rendererWithEcho.isResizeTransitionActive, "expected resize transition texture path to be active")
+        XCTAssertTrue(rendererControl.isResizeTransitionActive, "expected control resize transition texture path to be active")
+
+        let echoResizePixels = readTexturePixels(try XCTUnwrap(layerEcho.lastDrawable?.texture))
+        let ctrlResizePixels = readTexturePixels(try XCTUnwrap(layerCtrl.lastDrawable?.texture))
+        XCTAssertEqual(
+            echoResizePixels,
+            ctrlResizePixels,
+            "smooth-resize previous-frame texture must not retain transient localEcho from the pre-resize draw"
+        )
     }
 }
