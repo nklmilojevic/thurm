@@ -15,9 +15,10 @@ use crate::types::PeerId;
 /// bidirectional stream (either in-process or transferred from the isolated `thurmd --iroh-helper`
 /// process over `SCM_RIGHTS`).
 ///
-/// Intentionally does **not** expose the inner [`UnixStream`], enforcing at the type level that
-/// remote Iroh streams can never be placed into local peer socket slots (where peer-credential
-/// checks like `ext::peer_is_our_app` run).
+/// The brand prevents accidentally passing remote Iroh streams into local peer socket slots during
+/// normal use (where peer-credential checks like `ext::peer_is_our_app` run). Callers using the
+/// helper-handoff constructors (`from_helper_fd` / `into_fd_for_handoff`) remain responsible for
+/// preserving that trust boundary across the private IPC channel.
 pub struct IrohStream {
     stream: UnixStream,
     peer_id: PeerId,
@@ -42,6 +43,11 @@ impl IrohStream {
 
     /// Wraps a `UnixStream` FD received via `SCM_RIGHTS` from the isolated Iroh helper process
     /// into a branded [`IrohStream`].
+    ///
+    /// **Trust boundary:** this constructor performs **no** authentication of either `stream` or
+    /// `peer_id`. It must only be called with a socket and peer identity received over a private,
+    /// trusted IPC channel from the daemon's own Iroh helper after the helper authenticated the
+    /// remote QUIC peer.
     pub fn from_helper_fd(stream: UnixStream, peer_id: PeerId, peer_name: Option<String>) -> Self {
         Self {
             stream,

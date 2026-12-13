@@ -4457,10 +4457,12 @@ impl Daemon {
                     exe,
                 )),
                 Err(e) => {
-                    log::warn!("locating thurmd for iroh helper failed ({e}); falling back to in-process");
-                    Arc::new(crate::iroh::IrohServer::new_in_dir(
+                    let msg = format!("locating thurmd for isolated iroh helper failed: {e}");
+                    log::warn!("{msg}; leaving Iroh listener disabled instead of running in-process");
+                    Arc::new(crate::iroh::IrohServer::new_isolated_unavailable(
                         Arc::clone(&active_clients),
                         iroh_dir,
+                        msg,
                     ))
                 }
             }

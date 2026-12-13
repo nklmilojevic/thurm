@@ -29,10 +29,15 @@ use crate::pty;
 /// Bumped when [`Handoff`] changes incompatibly. A new daemon reads every version up to its own.
 /// 2: the file is sealed. An image that reads only 1 (a downgrade) is not exec'd: it would need
 /// the scrollback in a plain file. Plain files from older images are still read.
-pub const HANDOFF_VERSION: u32 = 2;
+/// 3: carries optional isolated Iroh helper sockets (`Handoff::iroh`). Targets reporting version 2
+/// still receive sealed pane + Tailscale handoffs without inheriting Iroh helper descriptors.
+pub const HANDOFF_VERSION: u32 = 3;
 
 /// The first version that is sealed, the oldest a target must read.
 const SEALED_VERSION: u32 = 2;
+
+/// The first version whose target knows how to adopt (and close) inherited Iroh helper FDs.
+const IROH_HANDOFF_VERSION: u32 = 3;
 
 /// What a sealed hand-off file starts with, followed by the nonce and the ciphertext.
 const SEALED_MAGIC: &[u8] = b"THURMSEAL1";
@@ -327,7 +332,14 @@ pub fn perform(
     // From here nothing pending resumes in this image (the next one doesn't take it over).
     daemon.set_handing_over(true);
     daemon.wake_all_suspended_panes();
-    let mut handoff = daemon.handoff(listener_fd, log_to_file);
+    // Pin owned CLOEXEC duplicates of the isolated Iroh helper sockets (and pause parent stream
+    // reception so queued SCM_RIGHTS handoffs stay intact) BEFORE building the handoff snapshot.
+    // Only carry Iroh helper sockets to targets advertising version >= IROH_HANDOFF_VERSION.
+    let carry_iroh_helper = version >= IROH_HANDOFF_VERSION;
+    let owned_iroh_handoff = daemon.iroh.begin_upgrade_handoff(carry_iroh_helper);
+    let _restore_iroh = RestoreIrohOnAbort(daemon);
+    let iroh_wire = owned_iroh_handoff.as_ref().map(|h| h.wire());
+    let mut handoff = daemon.handoff(listener_fd, log_to_file, iroh_wire);
     handoff.version = version;
     handoff.lock_fd = lock_fd;
     let path = handoff_path(state_dir);
@@ -348,7 +360,10 @@ pub fn perform(
     }
     daemon.drain_and_reap_undo_quarantine_for_upgrade();
     let _restore_wg = stop_wireguard_with_abort_guard(daemon);
-    let _restore_iroh = stop_iroh_with_abort_guard(daemon);
+    // In in-process mode (tests), stop the local Iroh listener only after sealing succeeds.
+    if !daemon.iroh.is_isolated() {
+        daemon.iroh.suspend_for_upgrade();
+    }
     // From here to the exec no process may start: it would inherit the fds made inheritable
     // below, the key's among them.
     let _spawning = pty::SPAWN_LOCK.lock();
@@ -403,6 +418,7 @@ pub fn perform(
     let err = exec(&exe, &args);
     log::warn!("upgrade failed: exec {}: {err}", exe.display());
     restore_cloexec(&fds);
+    drop(owned_iroh_handoff);
     close_key();
     let _ = std::fs::remove_file(&path);
 }
@@ -442,6 +458,7 @@ impl Drop for RestoreIrohOnAbort<'_> {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn stop_iroh_with_abort_guard(daemon: &Daemon) -> impl Drop + '_ {
     daemon.iroh.suspend_for_upgrade();
     RestoreIrohOnAbort(daemon)

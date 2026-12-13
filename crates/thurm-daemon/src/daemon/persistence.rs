@@ -619,7 +619,12 @@ impl Daemon {
     /// here in case the upgrade gives up: input that should cancel one could end with this
     /// image, unseen (keystrokes get no reply), while the next resumed the program anyway. The
     /// next image only notes them as skipped in their panes (`resumes_skipped`).
-    pub fn handoff(&self, listener_fd: RawFd, log_to_file: bool) -> upgrade::Handoff {
+    pub fn handoff(
+        &self,
+        listener_fd: RawFd,
+        log_to_file: bool,
+        iroh: Option<crate::iroh_helper::IrohHandoff>,
+    ) -> upgrade::Handoff {
         let now = Instant::now();
         let mut resumes_skipped: Vec<PaneId> = self
             .resume_tickets
@@ -681,7 +686,7 @@ impl Daemon {
             restored: self.restored.load(Ordering::Relaxed),
             panes,
             tailnet: self.tailnet.handoff(),
-            iroh: self.iroh.handoff(),
+            iroh,
             resumes_skipped,
         }
     }

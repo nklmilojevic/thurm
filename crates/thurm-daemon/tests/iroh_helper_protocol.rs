@@ -2,7 +2,8 @@
 //!
 //! Spawns the real `thurmd --iroh-helper --ctl-fd 3 --stream-fd 4` child binary and verifies:
 //! - Authorized QUIC peer connects over loopback and arrives as a `UnixStream` FD via `SCM_RIGHTS`
-//!   with `FD_CLOEXEC` set and bidirectional byte forwarding working end-to-end.
+//!   with bidirectional byte forwarding working end-to-end (production `FD_CLOEXEC` handling is
+//!   verified directly in `iroh_helper::tests::scm_rights_roundtrip_transfers_usable_unix_stream_with_cloexec`).
 //! - Unauthorized QUIC peers are rejected inside the helper before any `SCM_RIGHTS` FD is sent.
 //! - Re-sending `Configure` with the same endpoint fingerprint reuses the running QUIC endpoint
 //!   in place (`in_place_reused: true`) without interrupting active streams.
@@ -215,7 +216,36 @@ fn iroh_helper_scm_rights_auth_reuse_and_live_revocation() {
 
     // 2. Unauthorized peer is rejected inside the helper before any SCM_RIGHTS FD reaches parent.
     let denied_client = offline_client(denied_sk);
-    let _ = denied_client.open_stream(&target, Duration::from_secs(2));
+    match denied_client.open_stream(&target, Duration::from_secs(3)) {
+        Ok(mut stream) => {
+            stream
+                .set_read_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(3)))
+                .unwrap();
+            // Actively write on the stream so the helper's accept_bi would observe it if the peer
+            // were mistakenly admitted; require explicit EOF or non-timeout closure.
+            let _ = stream.write_all(b"unauthorized-probe");
+            let _ = stream.flush();
+            let mut probe_buf = [0u8; 16];
+            match stream.read(&mut probe_buf) {
+                Ok(0) => {}
+                Err(e)
+                    if !matches!(
+                        e.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                other => panic!("unauthorized peer stream was not rejected: {other:?}"),
+            }
+        }
+        Err(e) => {
+            assert!(
+                !matches!(e, thurm_iroh::IrohError::Timeout),
+                "unauthorized peer dial timed out instead of being rejected: {e}"
+            );
+        }
+    }
     stream_sock
         .set_read_timeout(Some(Duration::from_millis(300)))
         .unwrap();
@@ -312,7 +342,8 @@ fn iroh_helper_scm_rights_auth_reuse_and_live_revocation() {
     );
     let mut eof_buf = [0u8; 16];
     match server_stream.read(&mut eof_buf) {
-        Ok(0) | Err(_) => {}
+        Ok(0) => {}
+        Err(e) => panic!("expected EOF on the revoked stream, got {e}"),
         Ok(k) => panic!("expected revoked stream to close, got {k} bytes"),
     }
 

@@ -188,9 +188,28 @@ fn main() {
     let lock_fd: Option<std::os::fd::RawFd>;
     let (listener, handoff, log_to_file, socket_id) = match handoff {
         // Replacing ourselves: already daemonized, and the socket never stopped listening.
-        Some(Ok(h)) => {
+        Some(Ok(mut h)) => {
             let listener = unsafe { UnixListener::from_raw_fd(h.listener_fd) };
             let _ = pty::set_cloexec(listener.as_raw_fd(), true);
+            // Restore FD_CLOEXEC on inherited Iroh helper sockets immediately, before any child
+            // process (Tailscale, panes, plugins) can be spawned. Discard a broken Iroh handoff
+            // cleanly without abandoning valid PTY adoption.
+            if let Some(ih) = h.iroh {
+                let valid_nums = ih.pid > 0
+                    && ih.ctl_fd >= 3
+                    && ih.stream_fd >= 3
+                    && ih.ctl_fd != ih.stream_fd;
+                if !valid_nums
+                    || pty::set_cloexec(ih.ctl_fd, true).is_err()
+                    || pty::set_cloexec(ih.stream_fd, true).is_err()
+                {
+                    eprintln!(
+                        "thurmd: discarding invalid inherited iroh helper handoff ({ih:?})"
+                    );
+                    iroh_helper::close_handoff_fds(ih);
+                    h.iroh = None;
+                }
+            }
             let socket_id = socket_identity(&socket);
             let log_to_file = h.log_to_file;
             if log_to_file && rotate_log_if_oversized(&log_path) {
@@ -289,23 +308,40 @@ fn main() {
         daemon.restore_session();
     }
     daemon.prune_orphan_pane_todos();
+    // Raise the soft FD limit BEFORE launching helpers so child processes (Tailscale, Iroh)
+    // inherit the raised limit.
+    transfer::raise_fd_limit();
     daemon.start_tailnet(tailnet);
-    if let Some(ih) = iroh_handoff {
-        daemon.iroh.adopt(ih);
-    }
     {
         let wg_cfg = daemon.config.read().wireguard_listen.clone();
         if let Err(e) = daemon.wireguard.configure(&wg_cfg) {
             log::warn!("wireguard listener failed to start: {e}");
         }
+    }
+    // Run Iroh adoption + initial configure in one ordered background worker so an unresponsive
+    // inherited helper can never block starting the local socket accept thread.
+    {
+        let d = daemon.clone();
         let iroh_cfg = daemon.config.read().iroh_listen.clone();
-        if let Err(e) = daemon.iroh.configure(&iroh_cfg) {
-            log::warn!("iroh listener failed to start: {e}");
+        if let Err(e) = std::thread::Builder::new()
+            .name("iroh-startup".into())
+            .spawn(move || {
+                if let Some(ih) = iroh_handoff {
+                    d.iroh.adopt(ih);
+                }
+                if let Err(e) = d.iroh.configure(&iroh_cfg) {
+                    log::warn!("iroh listener failed to start: {e}");
+                }
+            })
+        {
+            log::warn!("failed to spawn iroh-startup thread: {e}");
+            if let Some(ih) = iroh_handoff {
+                iroh_helper::close_handoff_fds(ih);
+            }
         }
     }
     daemon.start_plugins();
     daemon.schedule_host_book_sync();
-    transfer::raise_fd_limit();
     transfer::start_pruning(&daemon);
 
     {

@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crossbeam_channel::{Sender, bounded};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use thurm_iroh::{
@@ -40,10 +40,14 @@ const MAX_CTL_LINE_BYTES: usize = 256 * 1024;
 const MAX_STREAM_NOTICE_BYTES: usize = 2048;
 /// Maximum time a control RPC to the helper may block.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// Bounded timeout for live user-facing status refreshes.
+const STATUS_REFRESH_TIMEOUT: Duration = Duration::from_secs(2);
 /// Maximum time a retired helper gets to exit cleanly before `SIGKILL`.
 const RETIRE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Poll interval for the helper's accept loop and parent's stream-rx loop.
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+/// Maximum time `helper_forward_loop` retries a full handoff queue before dropping one stream.
+const STREAM_SEND_BACKPRESSURE_LIMIT: Duration = Duration::from_secs(1);
 /// Maximum backoff between repeated helper respawns.
 const MAX_BACKOFF: Duration = Duration::from_secs(60);
 
@@ -53,6 +57,21 @@ pub struct IrohHandoff {
     pub pid: i32,
     pub ctl_fd: RawFd,
     pub stream_fd: RawFd,
+}
+
+/// Owned close-on-exec duplicates of the helper IPC sockets pinned for the duration of an
+/// in-place `SIGUSR2` upgrade so `ctl_read_loop` dropping the live helper cannot close or recycle
+/// the descriptor numbers before `exec()`.
+pub struct OwnedIrohHandoff {
+    wire: IrohHandoff,
+    _ctl: OwnedFd,
+    _stream: OwnedFd,
+}
+
+impl OwnedIrohHandoff {
+    pub fn wire(&self) -> IrohHandoff {
+        self.wire
+    }
 }
 
 /// Wire representation of one allowlisted peer sent to the helper.
@@ -99,12 +118,44 @@ pub struct HelperWant {
     pub generation: u64,
 }
 
+/// Outcome of [`HelperSupervisor::configure`].
+#[derive(Clone, Debug)]
+pub struct HelperConfigureOk {
+    pub status: HelperStatus,
+    pub in_place_reused: bool,
+    /// When `in_place_reused` is `true`, the generation active in the helper prior to this call
+    /// (allowing streams queued during an in-place `SIGUSR2` handoff to be admitted cleanly).
+    pub previous_generation: Option<u64>,
+}
+
+/// Distinguishes a configuration/validation error (fail closed, do not retry) from a child crash
+/// or IPC transport failure (keep desired config and arm supervised recovery).
+#[derive(Clone, Debug)]
+pub enum HelperConfigureError {
+    ConfigRejected(String),
+    TransportOrExit(String),
+}
+
+mod serde_zeroizing_string {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use zeroize::Zeroizing;
+
+    pub fn serialize<S: Serializer>(val: &Zeroizing<String>, ser: S) -> Result<S::Ok, S::Error> {
+        ser.serialize_str(val.as_str())
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(de: D) -> Result<Zeroizing<String>, D::Error> {
+        String::deserialize(de).map(Zeroizing::new)
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 enum HelperCommand {
     Configure {
         id: u64,
-        secret_key_hex: String,
+        #[serde(with = "serde_zeroizing_string")]
+        secret_key_hex: Zeroizing<String>,
         relay_url: Option<String>,
         discovery: bool,
         disable_relay: bool,
@@ -135,6 +186,8 @@ pub struct HelperReply {
     pub running: bool,
     #[serde(default)]
     pub in_place_reused: bool,
+    #[serde(default)]
+    pub previous_generation: Option<u64>,
     #[serde(default)]
     pub endpoint_id: Option<String>,
     #[serde(default)]
@@ -170,6 +223,150 @@ pub struct HelperStatus {
 }
 
 // ---------------------------------------------------------------------------
+// Bounded zeroizing serialization / framing helpers
+// ---------------------------------------------------------------------------
+
+/// Writes into a preallocated `Vec<u8>` up to `limit` bytes without ever reallocating, preventing
+/// secret-bearing buffers from leaving unzeroized copies in freed heap allocations.
+struct FixedZeroizingWriter<'a> {
+    buf: &'a mut Vec<u8>,
+    limit: usize,
+}
+
+impl Write for FixedZeroizingWriter<'_> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let remaining = self.limit.saturating_sub(self.buf.len());
+        if data.len() > remaining {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("control command exceeded {} bytes", self.limit),
+            ));
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialize_command_bounded(cmd: &HelperCommand) -> Result<Zeroizing<Vec<u8>>, String> {
+    // Preallocate the exact maximum capacity up front so serde_json never reallocates.
+    let mut buf = Zeroizing::new(Vec::with_capacity(MAX_CTL_LINE_BYTES + 1));
+    let mut writer = FixedZeroizingWriter {
+        buf: &mut buf,
+        limit: MAX_CTL_LINE_BYTES,
+    };
+    serde_json::to_writer(&mut writer, cmd).map_err(|e| e.to_string())?;
+    buf.push(b'\n');
+    Ok(buf)
+}
+
+/// Secret-aware line reader for the helper process: never uses `BufReader`'s unzeroized heap
+/// buffer, wipes consumed bytes immediately on extraction, and wipes all buffered bytes on drop.
+struct SecretLineReader<R: Read> {
+    inner: R,
+    buf: Zeroizing<Vec<u8>>,
+    filled: usize,
+}
+
+impl<R: Read> SecretLineReader<R> {
+    fn new(inner: R) -> Self {
+        Self {
+            inner,
+            buf: Zeroizing::new(vec![0u8; 8192]),
+            filled: 0,
+        }
+    }
+
+    fn read_line_bounded(&mut self, limit: usize) -> io::Result<Option<Zeroizing<String>>> {
+        let mut line = Zeroizing::new(Vec::new());
+        loop {
+            if let Some(nl_pos) = self.buf[..self.filled].iter().position(|&b| b == b'\n') {
+                let take_len = nl_pos;
+                if line.len() + take_len > limit {
+                    self.consume(nl_pos + 1);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("control line exceeded {limit} bytes"),
+                    ));
+                }
+                line.extend_from_slice(&self.buf[..take_len]);
+                self.consume(nl_pos + 1);
+                while matches!(line.last(), Some(b'\r' | b'\n')) {
+                    line.pop();
+                }
+                let raw = std::mem::take(&mut *line);
+                let s = String::from_utf8(raw).map_err(|e| {
+                    let mut invalid = e.into_bytes();
+                    for b in &mut invalid {
+                        unsafe { std::ptr::write_volatile(b, 0) };
+                    }
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in control line")
+                })?;
+                return Ok(Some(Zeroizing::new(s)));
+            }
+
+            if self.filled > 0 {
+                if line.len() + self.filled > limit {
+                    self.clear_buf();
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("control line exceeded {limit} bytes"),
+                    ));
+                }
+                line.extend_from_slice(&self.buf[..self.filled]);
+                self.clear_buf();
+            }
+
+            let n = match self.inner.read(&mut self.buf) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            if n == 0 {
+                if line.is_empty() {
+                    return Ok(None);
+                }
+                while matches!(line.last(), Some(b'\r' | b'\n')) {
+                    line.pop();
+                }
+                let raw = std::mem::take(&mut *line);
+                let s = String::from_utf8(raw).map_err(|e| {
+                    let mut invalid = e.into_bytes();
+                    for b in &mut invalid {
+                        unsafe { std::ptr::write_volatile(b, 0) };
+                    }
+                    io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in control line")
+                })?;
+                return Ok(Some(Zeroizing::new(s)));
+            }
+            self.filled = n;
+        }
+    }
+
+    fn consume(&mut self, count: usize) {
+        let count = count.min(self.filled);
+        let remaining = self.filled - count;
+        if remaining > 0 {
+            self.buf.copy_within(count..self.filled, 0);
+        }
+        for b in &mut self.buf[remaining..self.filled] {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        self.filled = remaining;
+    }
+
+    fn clear_buf(&mut self) {
+        for b in &mut self.buf[..self.filled] {
+            unsafe { std::ptr::write_volatile(b, 0) };
+        }
+        self.filled = 0;
+    }
+}
+
+// ---------------------------------------------------------------------------
 // SCM_RIGHTS helpers (macOS & Linux)
 // ---------------------------------------------------------------------------
 
@@ -179,7 +376,17 @@ union CmsgBuf {
     _align: libc::cmsghdr,
 }
 
+#[cfg(test)]
 pub(crate) fn send_stream_fd(sock: &UnixDatagram, payload: &[u8], fd: RawFd) -> io::Result<()> {
+    send_stream_fd_flags(sock, payload, fd, 0)
+}
+
+fn send_stream_fd_flags(
+    sock: &UnixDatagram,
+    payload: &[u8],
+    fd: RawFd,
+    flags: libc::c_int,
+) -> io::Result<()> {
     let cmsg_space = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as usize;
     let cmsg_len = unsafe { libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) };
     debug_assert!(cmsg_space <= std::mem::size_of::<CmsgBuf>());
@@ -211,7 +418,7 @@ pub(crate) fn send_stream_fd(sock: &UnixDatagram, payload: &[u8], fd: RawFd) -> 
     }
 
     loop {
-        let sent = unsafe { libc::sendmsg(sock.as_raw_fd(), &msg, 0) };
+        let sent = unsafe { libc::sendmsg(sock.as_raw_fd(), &msg, flags) };
         if sent < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
@@ -226,6 +433,38 @@ pub(crate) fn send_stream_fd(sock: &UnixDatagram, payload: &[u8], fd: RawFd) -> 
             ));
         }
         return Ok(());
+    }
+}
+
+/// Sends a stream notice + `SCM_RIGHTS` FD without blocking indefinitely when the datagram queue
+/// is saturated, checking `stop` between bounded retries. Returns `Ok(true)` if delivered,
+/// `Ok(false)` if dropped due to stop or persistent queue backpressure, or `Err` on fatal socket
+/// closure.
+fn send_stream_fd_interruptible(
+    sock: &UnixDatagram,
+    payload: &[u8],
+    fd: RawFd,
+    stop: &AtomicBool,
+    limit: Duration,
+) -> io::Result<bool> {
+    let deadline = Instant::now() + limit;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return Ok(false);
+        }
+        match send_stream_fd_flags(sock, payload, fd, libc::MSG_DONTWAIT) {
+            Ok(()) => return Ok(true),
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock
+                    || e.raw_os_error() == Some(libc::ENOBUFS) =>
+            {
+                if Instant::now() >= deadline {
+                    return Ok(false);
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
@@ -300,7 +539,6 @@ fn recv_stream_fd_flags(
     }
 
     if (msg.msg_flags & libc::MSG_CTRUNC) != 0 || (msg.msg_flags & libc::MSG_TRUNC) != 0 {
-        // Drop closes every received FD cleanly.
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "truncated SCM_RIGHTS message on iroh stream handoff socket",
@@ -313,6 +551,68 @@ fn recv_stream_fd_flags(
         ));
     }
     Ok((n, received.pop()))
+}
+
+fn dup_fd_cloexec(fd: RawFd) -> io::Result<OwnedFd> {
+    let duped = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 3) };
+    if duped < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { OwnedFd::from_raw_fd(duped) })
+}
+
+fn validate_connected_unix_socket(fd: RawFd, expected_sock_type: libc::c_int) -> Result<(), String> {
+    if fd < 3 {
+        return Err(format!("descriptor {fd} must be >= 3"));
+    }
+    crate::pty::set_cloexec(fd, true)
+        .map_err(|e| format!("fd {fd} is not a valid open descriptor: {e}"))?;
+
+    let mut sock_type: libc::c_int = 0;
+    let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut sock_type as *mut libc::c_int).cast(),
+            &mut len,
+        )
+    };
+    if rc < 0 {
+        return Err(format!(
+            "fd {fd} is not a socket: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    if sock_type != expected_sock_type {
+        return Err(format!(
+            "fd {fd} has socket type {sock_type}, expected {expected_sock_type}"
+        ));
+    }
+
+    let mut peer: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut peer_len = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    let prc = unsafe {
+        libc::getpeername(
+            fd,
+            (&mut peer as *mut libc::sockaddr_storage).cast(),
+            &mut peer_len,
+        )
+    };
+    if prc < 0 {
+        return Err(format!(
+            "fd {fd} is not a connected socket: {}",
+            io::Error::last_os_error()
+        ));
+    }
+    if peer.ss_family as libc::c_int != libc::AF_UNIX {
+        return Err(format!(
+            "fd {fd} is address family {}, expected AF_UNIX",
+            peer.ss_family
+        ));
+    }
+    Ok(())
 }
 
 fn read_bounded_line<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<Option<String>> {
@@ -360,6 +660,21 @@ fn file_build(path: &Path) -> io::Result<String> {
     Ok(hex_lower(&hasher.finalize()))
 }
 
+fn running_helper_build() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        // Hash `/proc/self/exe` directly so an atomic binary replacement cannot cause the old
+        // helper process to hash the newly installed image.
+        file_build(Path::new("/proc/self/exe")).ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::env::current_exe()
+            .ok()
+            .and_then(|p| file_build(&p).ok())
+    }
+}
+
 fn decode_secret_key_hex(hex_str: &str) -> Result<SecretKey, String> {
     thurm_iroh::parse_secret_key_hex(hex_str.trim())
         .map_err(|e| format!("invalid helper secret key hex: {e}"))
@@ -389,15 +704,6 @@ fn endpoint_fingerprint(
     }
     h.update([u8::from(discovery), u8::from(disable_relay)]);
     h.finalize().into()
-}
-
-fn zeroize_string(s: &mut str) {
-    // SAFETY: writing ASCII zeroes preserves valid UTF-8 and overwrites the underlying buffer.
-    unsafe {
-        for b in s.as_bytes_mut() {
-            std::ptr::write_volatile(b, 0);
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -433,15 +739,21 @@ impl HelperActive {
 
 /// Entry point for the isolated child process (`thurmd --iroh-helper`).
 pub fn run_helper(ctl_fd: RawFd, stream_fd: RawFd) -> ! {
-    if ctl_fd < 3 || stream_fd < 3 || ctl_fd == stream_fd {
-        eprintln!("thurmd --iroh-helper: invalid control/stream FDs ({ctl_fd}, {stream_fd})");
+    if ctl_fd == stream_fd {
+        eprintln!("thurmd --iroh-helper: control and stream FDs must be distinct ({ctl_fd})");
+        std::process::exit(2);
+    }
+    if let Err(e) = validate_connected_unix_socket(ctl_fd, libc::SOCK_STREAM) {
+        eprintln!("thurmd --iroh-helper: invalid --ctl-fd: {e}");
+        std::process::exit(2);
+    }
+    if let Err(e) = validate_connected_unix_socket(stream_fd, libc::SOCK_DGRAM) {
+        eprintln!("thurmd --iroh-helper: invalid --stream-fd: {e}");
         std::process::exit(2);
     }
     unsafe {
         libc::signal(libc::SIGPIPE, libc::SIG_IGN);
     }
-    let _ = crate::pty::set_cloexec(ctl_fd, true);
-    let _ = crate::pty::set_cloexec(stream_fd, true);
 
     let ctl = unsafe { UnixStream::from_raw_fd(ctl_fd) };
     let stream_sock = Arc::new(unsafe { UnixDatagram::from_raw_fd(stream_fd) });
@@ -452,19 +764,16 @@ pub fn run_helper(ctl_fd: RawFd, stream_fd: RawFd) -> ! {
             std::process::exit(1);
         }
     };
-    let mut reader = BufReader::new(ctl);
-    let build = std::env::current_exe()
-        .ok()
-        .and_then(|p| file_build(&p).ok());
+    let mut reader = SecretLineReader::new(ctl);
+    let build = running_helper_build();
 
     let mut active: Option<HelperActive> = None;
 
-    while let Ok(Some(mut line)) = read_bounded_line(&mut reader, MAX_CTL_LINE_BYTES) {
+    while let Ok(Some(line)) = reader.read_line_bounded(MAX_CTL_LINE_BYTES) {
         if line.is_empty() {
             continue;
         }
         let cmd_res: Result<HelperCommand, _> = serde_json::from_str(&line);
-        zeroize_string(&mut line);
         drop(line);
         let cmd = match cmd_res {
             Ok(c) => c,
@@ -486,7 +795,7 @@ pub fn run_helper(ctl_fd: RawFd, stream_fd: RawFd) -> ! {
         let reply = match cmd {
             HelperCommand::Configure {
                 id,
-                mut secret_key_hex,
+                secret_key_hex,
                 relay_url,
                 discovery,
                 disable_relay,
@@ -494,15 +803,11 @@ pub fn run_helper(ctl_fd: RawFd, stream_fd: RawFd) -> ! {
                 generation,
             } => {
                 let secret_res = decode_secret_key_hex(&secret_key_hex);
-                zeroize_string(&mut secret_key_hex);
                 drop(secret_key_hex);
 
                 match (
                     secret_res,
-                    peers
-                        .iter()
-                        .map(HelperPeer::to_meta)
-                        .collect::<Result<Vec<_>, _>>(),
+                    peers.iter().map(HelperPeer::to_meta).collect::<Result<Vec<_>, _>>(),
                 ) {
                     (Ok(secret_key), Ok(initial_peers)) => {
                         let fp = endpoint_fingerprint(
@@ -514,10 +819,11 @@ pub fn run_helper(ctl_fd: RawFd, stream_fd: RawFd) -> ! {
                         if let Some(a) = active.as_ref()
                             && a.fingerprint == fp
                         {
-                            a.generation.store(generation, Ordering::Release);
+                            let prev_gen = a.generation.swap(generation, Ordering::AcqRel);
                             a.handle.set_peers(initial_peers);
                             let mut reply = status_reply(id, Some(a), build.as_deref());
                             reply.in_place_reused = true;
+                            reply.previous_generation = Some(prev_gen);
                             reply
                         } else {
                             if let Some(mut prev) = active.take() {
@@ -567,6 +873,7 @@ pub fn run_helper(ctl_fd: RawFd, stream_fd: RawFd) -> ! {
                                                 ok: true,
                                                 running: true,
                                                 in_place_reused: false,
+                                                previous_generation: None,
                                                 endpoint_id: Some(ep_id),
                                                 relay_url: resolved_relay,
                                                 build: build.clone(),
@@ -614,11 +921,7 @@ pub fn run_helper(ctl_fd: RawFd, stream_fd: RawFd) -> ! {
                 }
             }
             HelperCommand::SetPeers { id, peers } => {
-                match peers
-                    .iter()
-                    .map(HelperPeer::to_meta)
-                    .collect::<Result<Vec<_>, _>>()
-                {
+                match peers.iter().map(HelperPeer::to_meta).collect::<Result<Vec<_>, _>>() {
                     Ok(metas) => {
                         if let Some(a) = active.as_ref() {
                             a.handle.set_peers(metas);
@@ -731,12 +1034,28 @@ fn helper_forward_loop(
                 let Ok(payload) = serde_json::to_vec(&notice) else {
                     continue;
                 };
-                if let Err(e) = send_stream_fd(&stream_sock, &payload, fd.as_raw_fd()) {
-                    // Parent closed the handoff socket or exited: stop forwarding.
-                    if !stop.load(Ordering::Acquire) {
-                        eprintln!("thurmd --iroh-helper: send_stream_fd failed: {e}");
+                match send_stream_fd_interruptible(
+                    &stream_sock,
+                    &payload,
+                    fd.as_raw_fd(),
+                    &stop,
+                    STREAM_SEND_BACKPRESSURE_LIMIT,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        if !stop.load(Ordering::Acquire) {
+                            eprintln!(
+                                "thurmd --iroh-helper: dropping stream for {} after handoff queue saturation",
+                                notice.peer_id
+                            );
+                        }
                     }
-                    break;
+                    Err(e) => {
+                        if !stop.load(Ordering::Acquire) {
+                            eprintln!("thurmd --iroh-helper: send_stream_fd failed: {e}");
+                        }
+                        break;
+                    }
                 }
                 // `fd` drops here, closing our copy after kernel queued it via SCM_RIGHTS.
             }
@@ -871,13 +1190,87 @@ impl ChildReaper {
     }
 }
 
+/// Gate controlling whether `parent_stream_rx_loop` reads `SCM_RIGHTS` datagrams from the
+/// handoff socket. Pausing it across `SIGUSR2` upgrade and during initial `adopt()` leaves
+/// pending handoffs queued in the kernel socket buffer until parent policy is ready.
+struct StreamRxGate {
+    state: Mutex<StreamRxGateState>,
+    cv: Condvar,
+}
+
+struct StreamRxGateState {
+    active: bool,
+    stop: bool,
+    in_recv: bool,
+}
+
+impl StreamRxGate {
+    fn new(initially_active: bool) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(StreamRxGateState {
+                active: initially_active,
+                stop: false,
+                in_recv: false,
+            }),
+            cv: Condvar::new(),
+        })
+    }
+
+    /// Blocks `parent_stream_rx_loop` before reading any further datagrams and waits for any
+    /// in-flight poll/recv iteration to settle (bounded by `ACCEPT_POLL_INTERVAL`).
+    fn pause_and_quiesce(&self) {
+        let mut s = self.state.lock();
+        s.active = false;
+        self.cv.notify_all();
+        let deadline = Instant::now() + ACCEPT_POLL_INTERVAL + Duration::from_millis(100);
+        while s.in_recv && !s.stop {
+            if self.cv.wait_until(&mut s, deadline).timed_out() {
+                break;
+            }
+        }
+    }
+
+    fn set_active(&self, active: bool) {
+        let mut s = self.state.lock();
+        s.active = active;
+        self.cv.notify_all();
+    }
+
+    fn stop(&self) {
+        let mut s = self.state.lock();
+        s.stop = true;
+        self.cv.notify_all();
+    }
+
+    /// Waits until either `active` or `stop`. Returns `false` if stopped.
+    fn wait_until_active_or_stop(&self) -> bool {
+        let mut s = self.state.lock();
+        loop {
+            if s.stop {
+                return false;
+            }
+            if s.active {
+                s.in_recv = true;
+                return true;
+            }
+            self.cv.wait(&mut s);
+        }
+    }
+
+    fn finish_recv(&self) {
+        let mut s = self.state.lock();
+        s.in_recv = false;
+        self.cv.notify_all();
+    }
+}
+
 struct RunningHelper {
     ctl: UnixStream,
     stream_sock: Arc<UnixDatagram>,
     pid: i32,
     reaper: Arc<ChildReaper>,
     supervisor_gen: u64,
-    stream_stop: Arc<AtomicBool>,
+    stream_gate: Arc<StreamRxGate>,
     stream_thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -903,6 +1296,7 @@ pub struct HelperSupervisor {
     ops: Mutex<()>,
     inner: Mutex<SupervisorInner>,
     next_id: AtomicU64,
+    recovery_running: AtomicBool,
 }
 
 impl HelperSupervisor {
@@ -927,11 +1321,38 @@ impl HelperSupervisor {
                 stopped: false,
             }),
             next_id: AtomicU64::new(1),
+            recovery_running: AtomicBool::new(false),
         })
     }
 
+    /// Returns the cached status snapshot without issuing any IPC (safe while holding locks).
     pub fn status(&self) -> HelperStatus {
         self.inner.lock().status.clone()
+    }
+
+    /// Queries the live helper with a bounded timeout so user-facing `status` calls reflect home
+    /// relay updates made after initial `Configure`. Never silently presents a stale relay after a
+    /// refresh failure.
+    pub fn refresh_status(self: &Arc<Self>) -> HelperStatus {
+        let _ops = self.ops.lock();
+        {
+            let inner = self.inner.lock();
+            if inner.helper.is_none() || inner.stopped {
+                return inner.status.clone();
+            }
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        match self.request_timeout(HelperCommand::Status { id }, STATUS_REFRESH_TIMEOUT) {
+            Ok(reply) => self.apply_reply_status(&reply),
+            Err(e) => {
+                let mut inner = self.inner.lock();
+                let mut st = inner.status.clone();
+                st.relay_url = None;
+                st.error = Some(format!("iroh helper status refresh failed: {e}"));
+                inner.status = st.clone();
+                st
+            }
+        }
     }
 
     pub fn is_running(&self) -> bool {
@@ -939,54 +1360,147 @@ impl HelperSupervisor {
         inner.helper.is_some() && inner.status.running
     }
 
-    /// Returns the running helper's `(pid, ctl_fd, stream_fd)` for `SIGUSR2` in-place upgrade.
-    pub fn handoff(&self) -> Option<IrohHandoff> {
+    pub fn has_want(&self) -> bool {
         let inner = self.inner.lock();
-        inner.helper.as_ref().map(|h| IrohHandoff {
-            pid: h.pid,
-            ctl_fd: h.ctl.as_raw_fd(),
-            stream_fd: h.stream_sock.as_raw_fd(),
+        !inner.stopped && inner.want.is_some()
+    }
+
+    /// Pauses stream reception & crash restarts and acquires owned `FD_CLOEXEC` duplicates of both
+    /// helper sockets under one lock so they stay valid through `exec()` or abort.
+    pub fn prepare_upgrade_handoff(&self) -> Option<OwnedIrohHandoff> {
+        let (gate, pid, ctl_raw, stream_raw) = {
+            let mut inner = self.inner.lock();
+            inner.stopped = true;
+            let helper = inner.helper.as_ref()?;
+            (
+                Arc::clone(&helper.stream_gate),
+                helper.pid,
+                helper.ctl.as_raw_fd(),
+                helper.stream_sock.as_raw_fd(),
+            )
+        };
+        // Stop draining queued SCM_RIGHTS datagrams before exec so incoming streams stay in the
+        // kernel buffer for the adopted image.
+        gate.pause_and_quiesce();
+
+        // Duplicate both sockets under the supervisor lock so the PID and duplicates are atomic.
+        let inner = self.inner.lock();
+        let helper = inner.helper.as_ref()?;
+        if helper.pid != pid
+            || helper.ctl.as_raw_fd() != ctl_raw
+            || helper.stream_sock.as_raw_fd() != stream_raw
+        {
+            return None;
+        }
+        let dup_ctl = match dup_fd_cloexec(ctl_raw) {
+            Ok(fd) => fd,
+            Err(e) => {
+                log::warn!("iroh: dup ctl fd for upgrade handoff failed: {e}");
+                return None;
+            }
+        };
+        let dup_stream = match dup_fd_cloexec(stream_raw) {
+            Ok(fd) => fd,
+            Err(e) => {
+                log::warn!("iroh: dup stream fd for upgrade handoff failed: {e}");
+                return None;
+            }
+        };
+        let wire = IrohHandoff {
+            pid,
+            ctl_fd: dup_ctl.as_raw_fd(),
+            stream_fd: dup_stream.as_raw_fd(),
+        };
+        Some(OwnedIrohHandoff {
+            wire,
+            _ctl: dup_ctl,
+            _stream: dup_stream,
         })
+    }
+
+    /// Resumes stream reception and crash supervision after an aborted `SIGUSR2` upgrade.
+    pub fn resume_after_upgrade_abort(&self) {
+        let gate = {
+            let mut inner = self.inner.lock();
+            inner.stopped = false;
+            inner.helper.as_ref().map(|h| Arc::clone(&h.stream_gate))
+        };
+        if let Some(gate) = gate {
+            gate.set_active(true);
+        }
+    }
+
+    /// Resumes stream reception once parent policy is installed after adoption/configuration.
+    pub fn resume_stream_rx(&self) {
+        let gate = self
+            .inner
+            .lock()
+            .helper
+            .as_ref()
+            .map(|h| Arc::clone(&h.stream_gate));
+        if let Some(gate) = gate {
+            gate.set_active(true);
+        }
     }
 
     /// Starts (if needed) and configures the isolated helper with `want`.
     ///
-    /// Returns `(status, in_place_reused)` where `in_place_reused` is `true` when an already
-    /// running (or adopted) helper had the identical endpoint fingerprint and updated its peer
-    /// allowlist in place without restarting QUIC.
-    pub fn configure(self: &Arc<Self>, want: HelperWant) -> Result<(HelperStatus, bool), String> {
+    /// Returns [`HelperConfigureOk`] on success, or [`HelperConfigureError`] distinguishing
+    /// configuration rejection (fail closed) from helper exit/transport failure (arm recovery).
+    pub fn configure(
+        self: &Arc<Self>,
+        want: HelperWant,
+    ) -> Result<HelperConfigureOk, HelperConfigureError> {
         let _ops = self.ops.lock();
         {
             let mut inner = self.inner.lock();
             inner.stopped = false;
             inner.want = Some(want.clone());
         }
-        self.ensure_spawned()?;
+        self.ensure_spawned(true)
+            .map_err(HelperConfigureError::TransportOrExit)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let reply = self.request(HelperCommand::Configure {
+        let reply = match self.request(HelperCommand::Configure {
             id,
-            secret_key_hex: (*want.secret_key_hex).clone(),
+            secret_key_hex: want.secret_key_hex.clone(),
             relay_url: want.relay_url.clone(),
             discovery: want.discovery,
             disable_relay: want.disable_relay,
             peers: want.peers.clone(),
             generation: want.generation,
-        })?;
+        }) {
+            Ok(r) => r,
+            Err(e) => {
+                // Helper exited or hung mid-Configure: retire it, keep `want`, and arm recovery.
+                self.retire_locked();
+                {
+                    let mut inner = self.inner.lock();
+                    inner.status.running = false;
+                    inner.status.error = Some(e.clone());
+                }
+                self.schedule_recovery(self.initial_backoff);
+                return Err(HelperConfigureError::TransportOrExit(e));
+            }
+        };
         let status = self.apply_reply_status(&reply);
         if !reply.ok {
-            return Err(reply
-                .error
-                .unwrap_or_else(|| "iroh helper configure failed".into()));
+            return Err(HelperConfigureError::ConfigRejected(
+                reply
+                    .error
+                    .unwrap_or_else(|| "iroh helper configure failed".into()),
+            ));
         }
-        Ok((status, reply.in_place_reused))
-    }
-
-    /// Pauses automatic crash-restarts while an in-place upgrade prepares to `exec()`.
-    pub fn set_upgrade_suspended(&self, suspended: bool) {
-        self.inner.lock().stopped = suspended;
+        Ok(HelperConfigureOk {
+            status,
+            in_place_reused: reply.in_place_reused,
+            previous_generation: reply.previous_generation,
+        })
     }
 
     /// Updates the live peer allowlist in the running helper without restarting the QUIC endpoint.
+    ///
+    /// On live IPC failure, retires the unhealthy helper and schedules bounded recovery so the
+    /// persisted allowlist is reconciled automatically.
     pub fn set_peers(self: &Arc<Self>, peers: Vec<HelperPeer>) -> Result<(), String> {
         let _ops = self.ops.lock();
         {
@@ -999,34 +1513,22 @@ impl HelperSupervisor {
             }
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let reply = self.request(HelperCommand::SetPeers { id, peers })?;
+        let reply = match self.request(HelperCommand::SetPeers { id, peers }) {
+            Ok(r) => r,
+            Err(e) => {
+                self.retire_and_schedule_recovery(&e);
+                return Err(e);
+            }
+        };
         let _ = self.apply_reply_status(&reply);
         if !reply.ok {
-            return Err(reply
+            let err = reply
                 .error
-                .unwrap_or_else(|| "iroh helper set_peers failed".into()));
+                .unwrap_or_else(|| "iroh helper set_peers failed".into());
+            self.retire_and_schedule_recovery(&err);
+            return Err(err);
         }
         Ok(())
-    }
-
-    /// Immediately closes active QUIC connections for `peer_id` inside the helper.
-    pub fn revoke_peer(self: &Arc<Self>, peer_id: &PeerId) -> Result<usize, String> {
-        let _ops = self.ops.lock();
-        if self.inner.lock().helper.is_none() {
-            return Ok(0);
-        }
-        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let reply = self.request(HelperCommand::RevokePeer {
-            id,
-            endpoint_id: peer_id.to_string(),
-        })?;
-        let _ = self.apply_reply_status(&reply);
-        if !reply.ok {
-            return Err(reply
-                .error
-                .unwrap_or_else(|| "iroh helper revoke_peer failed".into()));
-        }
-        Ok(reply.closed_conns)
     }
 
     /// Stops and reaps the helper process and clears `want` so it will not auto-restart.
@@ -1041,9 +1543,11 @@ impl HelperSupervisor {
         self.retire_locked();
     }
 
-    /// Adopts a live helper handed over across a `SIGUSR2` in-place upgrade. If the installed
-    /// `thurmd` binary hash differs from the adopted helper's build hash, retires and respawns it
-    /// from the new binary on a background thread.
+    /// Adopts a live helper handed over across a `SIGUSR2` in-place upgrade.
+    ///
+    /// Keeps the stream receiver **paused** until the daemon's initial `configure()` installs the
+    /// validated allowlist and generation. Retires an unresponsive adopted helper immediately so
+    /// the subsequent `configure()` can launch a fresh helper instead of waiting a second timeout.
     pub fn adopt(self: &Arc<Self>, handoff: IrohHandoff) {
         let _ops = self.ops.lock();
         if handoff.pid <= 0
@@ -1061,7 +1565,7 @@ impl HelperSupervisor {
         let stream_sock = unsafe { UnixDatagram::from_raw_fd(handoff.stream_fd) };
         let reaper = ChildReaper::adopted(handoff.pid);
         log::info!("iroh: adopted helper {}", handoff.pid);
-        let adopted_gen = match self.attach(ctl, stream_sock, handoff.pid, reaper) {
+        let adopted_gen = match self.attach(ctl, stream_sock, handoff.pid, reaper, false) {
             Ok(g) => g,
             Err(e) => {
                 log::warn!("iroh: failed to attach adopted helper {}: {e}", handoff.pid);
@@ -1069,14 +1573,29 @@ impl HelperSupervisor {
             }
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        match self.request(HelperCommand::Status { id }) {
-            Ok(reply) => {
+        match self.request_timeout(HelperCommand::Status { id }, STATUS_REFRESH_TIMEOUT) {
+            Ok(reply) if reply.ok => {
                 let _ = self.apply_reply_status(&reply);
             }
+            Ok(reply) => {
+                log::warn!(
+                    "iroh: adopted helper {} returned error to Status ({:?}); retiring",
+                    handoff.pid,
+                    reply.error
+                );
+                self.retire_locked();
+                return;
+            }
             Err(e) => {
-                log::warn!("iroh: status query on adopted helper {}: {e}", handoff.pid);
+                log::warn!(
+                    "iroh: adopted helper {} unresponsive ({e}); retiring",
+                    handoff.pid
+                );
+                self.retire_locked();
+                return;
             }
         }
+
         let this = Arc::clone(self);
         let _ = std::thread::Builder::new()
             .name("iroh-adopt".into())
@@ -1116,26 +1635,121 @@ impl HelperSupervisor {
                     && let Err(e) = this.spawn_and_configure_locked(&want)
                 {
                     log::warn!("iroh: failed to restart replaced helper: {e}");
+                    this.retire_and_schedule_recovery(&e);
                 }
             });
     }
 
-    fn ensure_spawned(self: &Arc<Self>) -> Result<(), String> {
+    fn retire_and_schedule_recovery(self: &Arc<Self>, reason: &str) {
+        self.retire_locked();
+        let should_recover = {
+            let mut inner = self.inner.lock();
+            inner.status.running = false;
+            inner.status.relay_url = None;
+            inner.status.error = Some(reason.to_owned());
+            !inner.stopped && inner.want.is_some()
+        };
+        if should_recover {
+            self.schedule_recovery(self.initial_backoff);
+        }
+    }
+
+    fn schedule_recovery(self: &Arc<Self>, initial_wait: Duration) {
+        if self
+            .recovery_running
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let this = Arc::clone(self);
+        if let Err(e) = std::thread::Builder::new()
+            .name("iroh-recover".into())
+            .spawn(move || {
+                this.recovery_loop(initial_wait);
+            })
+        {
+            self.recovery_running.store(false, Ordering::Release);
+            log::warn!("iroh: failed to spawn recovery thread: {e}");
+        }
+    }
+
+    fn recovery_loop(self: Arc<Self>, initial_wait: Duration) {
+        struct ResetFlag<'a>(&'a AtomicBool);
+        impl Drop for ResetFlag<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _reset = ResetFlag(&self.recovery_running);
+
+        let mut wait = initial_wait;
+        loop {
+            log::warn!(
+                "iroh: helper recovery scheduled in {} ms",
+                wait.as_millis()
+            );
+            let deadline = Instant::now() + wait;
+            while Instant::now() < deadline {
+                let inner = self.inner.lock();
+                if inner.stopped || inner.want.is_none() || inner.helper.is_some() {
+                    return;
+                }
+                drop(inner);
+                std::thread::sleep(Duration::from_millis(50));
+            }
+
+            let _ops = self.ops.lock();
+            let want = {
+                let inner = self.inner.lock();
+                if inner.stopped || inner.helper.is_some() {
+                    return;
+                }
+                inner.want.clone()
+            };
+            let Some(want) = want else {
+                return;
+            };
+            match self.spawn_and_configure_locked(&want) {
+                Ok(status) => {
+                    log::info!(
+                        "iroh: helper recovered cleanly (endpoint_id={})",
+                        status.endpoint_id.as_deref().unwrap_or("unknown")
+                    );
+                    return;
+                }
+                Err(e) => {
+                    log::warn!("iroh: helper recovery attempt failed: {e}");
+                    // Retire any attached helper that returned a Configure error so the next
+                    // iteration can spawn cleanly instead of exiting on `helper.is_some()`.
+                    self.retire_locked();
+                    let mut inner = self.inner.lock();
+                    inner.status.running = false;
+                    inner.status.relay_url = None;
+                    inner.status.error = Some(e);
+                    wait = (wait * 2).min(MAX_BACKOFF);
+                    inner.restart_backoff = wait;
+                }
+            }
+        }
+    }
+
+    fn ensure_spawned(self: &Arc<Self>, stream_rx_active: bool) -> Result<(), String> {
         if self.inner.lock().helper.is_some() {
             return Ok(());
         }
-        self.spawn_locked()
+        self.spawn_locked(stream_rx_active)
     }
 
     fn spawn_and_configure_locked(
         self: &Arc<Self>,
         want: &HelperWant,
     ) -> Result<HelperStatus, String> {
-        self.ensure_spawned()?;
+        self.ensure_spawned(true)?;
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let reply = self.request(HelperCommand::Configure {
             id,
-            secret_key_hex: (*want.secret_key_hex).clone(),
+            secret_key_hex: want.secret_key_hex.clone(),
             relay_url: want.relay_url.clone(),
             discovery: want.discovery,
             disable_relay: want.disable_relay,
@@ -1151,7 +1765,7 @@ impl HelperSupervisor {
         Ok(status)
     }
 
-    fn spawn_locked(self: &Arc<Self>) -> Result<(), String> {
+    fn spawn_locked(self: &Arc<Self>, stream_rx_active: bool) -> Result<(), String> {
         if !self.helper_exe.exists() {
             return Err(format!(
                 "iroh helper binary not found ({})",
@@ -1174,7 +1788,6 @@ impl HelperSupervisor {
         // SAFETY: only async-signal-safe libc calls between fork and exec.
         unsafe {
             cmd.pre_exec(move || {
-                // Handle collision if `raw_stream == 3` before dup2(raw_ctl, 3).
                 let mut s_fd = raw_stream;
                 let mut temp_fd: Option<RawFd> = None;
                 if s_fd == 3 {
@@ -1218,7 +1831,8 @@ impl HelperSupervisor {
         let pid = child.id() as i32;
         let reaper = ChildReaper::spawned(child);
         log::info!("iroh: started helper {pid}");
-        self.attach(ctl_ours, stream_ours, pid, reaper).map(|_| ())
+        self.attach(ctl_ours, stream_ours, pid, reaper, stream_rx_active)
+            .map(|_| ())
     }
 
     fn attach(
@@ -1227,6 +1841,7 @@ impl HelperSupervisor {
         stream_sock: UnixDatagram,
         pid: i32,
         reaper: Arc<ChildReaper>,
+        stream_rx_active: bool,
     ) -> Result<u64, String> {
         let ctl_reader = match ctl.try_clone() {
             Ok(r) => r,
@@ -1237,15 +1852,26 @@ impl HelperSupervisor {
         };
         let _ = stream_sock.set_read_timeout(Some(ACCEPT_POLL_INTERVAL));
         let stream_sock = Arc::new(stream_sock);
-        let stream_stop = Arc::new(AtomicBool::new(false));
+        let stream_gate = StreamRxGate::new(stream_rx_active);
         let stream_sock_bg = Arc::clone(&stream_sock);
-        let stream_stop_bg = Arc::clone(&stream_stop);
+        let stream_gate_bg = Arc::clone(&stream_gate);
         let on_stream = Arc::clone(&self.on_stream);
+        let fatal_sup = Arc::clone(self);
+
+        let supervisor_gen = {
+            let mut inner = self.inner.lock();
+            inner.supervisor_gen += 1;
+            inner.supervisor_gen
+        };
 
         let stream_thread = match std::thread::Builder::new()
             .name("iroh-stream-rx".into())
             .spawn(move || {
-                parent_stream_rx_loop(stream_sock_bg, stream_stop_bg, on_stream);
+                let fatal =
+                    parent_stream_rx_loop(stream_sock_bg, stream_gate_bg, on_stream);
+                if let Some(err) = fatal {
+                    fatal_sup.handle_fatal_stream_rx_error(supervisor_gen, err);
+                }
             }) {
             Ok(t) => t,
             Err(e) => {
@@ -1254,21 +1880,18 @@ impl HelperSupervisor {
             }
         };
 
-        let supervisor_gen = {
+        {
             let mut inner = self.inner.lock();
-            inner.supervisor_gen += 1;
-            let sup_gen = inner.supervisor_gen;
             inner.helper = Some(RunningHelper {
                 ctl,
                 stream_sock,
                 pid,
                 reaper: Arc::clone(&reaper),
-                supervisor_gen: sup_gen,
-                stream_stop: Arc::clone(&stream_stop),
+                supervisor_gen,
+                stream_gate: Arc::clone(&stream_gate),
                 stream_thread: Some(stream_thread),
             });
-            sup_gen
-        };
+        }
 
         let this = Arc::clone(self);
         let reader_reaper = Arc::clone(&reaper);
@@ -1286,7 +1909,7 @@ impl HelperSupervisor {
                 }
             }
             if let Some(mut h) = old {
-                h.stream_stop.store(true, Ordering::Release);
+                h.stream_gate.stop();
                 let _ = h.ctl.shutdown(Shutdown::Both);
                 if let Some(t) = h.stream_thread.take() {
                     let _ = t.join();
@@ -1299,7 +1922,36 @@ impl HelperSupervisor {
         Ok(supervisor_gen)
     }
 
-    fn request(&self, mut cmd: HelperCommand) -> Result<HelperReply, String> {
+    fn handle_fatal_stream_rx_error(self: &Arc<Self>, supervisor_gen: u64, err: io::Error) {
+        // Trigger retirement & recovery via the control socket (closing it lets `ctl_read_loop`
+        // reap cleanly if it hasn't already exited) without deadlocking by joining ourselves.
+        let ctl_to_close = {
+            let inner = self.inner.lock();
+            if inner.helper.as_ref().map(|h| h.supervisor_gen) == Some(supervisor_gen)
+                && !inner.stopped
+            {
+                inner.helper.as_ref().and_then(|h| h.ctl.try_clone().ok())
+            } else {
+                None
+            }
+        };
+        if let Some(ctl) = ctl_to_close {
+            log::warn!(
+                "iroh: fatal stream handoff receive error ({err}); recycling helper for recovery"
+            );
+            let _ = ctl.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn request(&self, cmd: HelperCommand) -> Result<HelperReply, String> {
+        self.request_timeout(cmd, REQUEST_TIMEOUT)
+    }
+
+    fn request_timeout(
+        &self,
+        cmd: HelperCommand,
+        timeout: Duration,
+    ) -> Result<HelperReply, String> {
         let id = match &cmd {
             HelperCommand::Configure { id, .. }
             | HelperCommand::SetPeers { id, .. }
@@ -1307,45 +1959,33 @@ impl HelperSupervisor {
             | HelperCommand::Status { id }
             | HelperCommand::Shutdown { id } => *id,
         };
-        let mut line = serde_json::to_string(&cmd).map_err(|e| e.to_string())?;
-        if let HelperCommand::Configure {
-            ref mut secret_key_hex,
-            ..
-        } = cmd
-        {
-            zeroize_string(secret_key_hex);
-        }
-        line.push('\n');
+        let line = serialize_command_bounded(&cmd)?;
+        drop(cmd);
 
         let (tx, rx) = bounded(1);
         let ctl_writer = {
             let mut inner = self.inner.lock();
             let Some(helper) = inner.helper.as_ref() else {
-                zeroize_string(&mut line);
                 return Err("iroh helper is not running".into());
             };
-            let writer = match helper.ctl.try_clone() {
-                Ok(w) => w,
-                Err(e) => {
-                    zeroize_string(&mut line);
-                    return Err(format!("cloning iroh helper ctl socket: {e}"));
-                }
-            };
+            let writer = helper
+                .ctl
+                .try_clone()
+                .map_err(|e| format!("cloning iroh helper ctl socket: {e}"))?;
             inner.pending.insert(id, tx);
             writer
         };
-        let _ = ctl_writer.set_write_timeout(Some(REQUEST_TIMEOUT));
+        let _ = ctl_writer.set_write_timeout(Some(timeout));
         let mut ctl_writer = ctl_writer;
         let write_res = ctl_writer
-            .write_all(line.as_bytes())
+            .write_all(&line)
             .and_then(|_| ctl_writer.flush());
-        zeroize_string(&mut line);
         drop(line);
         if let Err(e) = write_res {
             self.inner.lock().pending.remove(&id);
             return Err(format!("sending command to iroh helper: {e}"));
         }
-        match rx.recv_timeout(REQUEST_TIMEOUT) {
+        match rx.recv_timeout(timeout) {
             Ok(res) => res,
             Err(_) => {
                 self.inner.lock().pending.remove(&id);
@@ -1383,11 +2023,14 @@ impl HelperSupervisor {
             inner.helper.take()
         };
         let Some(mut helper) = helper else { return };
-        helper.stream_stop.store(true, Ordering::Release);
+        helper.stream_gate.stop();
         let _ = helper.ctl.shutdown(Shutdown::Both);
         if let Some(t) = helper.stream_thread.take() {
             let _ = t.join();
         }
+        // Close our copy of `stream_sock` before waiting on the helper so any blocked datagram
+        // send in the child gets an immediate socket error.
+        drop(helper.stream_sock);
         let deadline = Instant::now() + RETIRE_TIMEOUT;
         loop {
             if helper.reaper.try_reap() {
@@ -1434,7 +2077,7 @@ impl HelperSupervisor {
             let mut thread = None;
             if current {
                 if let Some(mut h) = inner.helper.take() {
-                    h.stream_stop.store(true, Ordering::Release);
+                    h.stream_gate.stop();
                     thread = h.stream_thread.take();
                 }
                 for (_, tx) in inner.pending.drain() {
@@ -1444,6 +2087,7 @@ impl HelperSupervisor {
                 let restart = !inner.stopped && inner.want.is_some();
                 if restart {
                     inner.status.running = false;
+                    inner.status.relay_url = None;
                     inner.status.error = Some("iroh helper exited unexpectedly; restarting".into());
                 } else {
                     inner.status = HelperStatus::default();
@@ -1463,101 +2107,33 @@ impl HelperSupervisor {
             reaper.reap_blocking();
         }
 
-        if !should_restart {
-            return;
-        }
-
-        let mut wait = backoff;
-        loop {
+        if should_restart {
             log::warn!(
-                "iroh: helper {pid} exited unexpectedly; restarting in {} ms",
-                wait.as_millis()
+                "iroh: helper {pid} exited unexpectedly; scheduling recovery"
             );
-            let deadline = Instant::now() + wait;
-            while Instant::now() < deadline {
-                let inner = self.inner.lock();
-                if inner.stopped || inner.want.is_none() || inner.helper.is_some() {
-                    return;
-                }
-                drop(inner);
-                std::thread::sleep(Duration::from_millis(50));
-            }
-
-            let _ops = self.ops.lock();
-            let want = {
-                let inner = self.inner.lock();
-                if inner.stopped || inner.helper.is_some() {
-                    return;
-                }
-                inner.want.clone()
-            };
-            let Some(want) = want else {
-                return;
-            };
-            match self.spawn_and_configure_locked(&want) {
-                Ok(status) => {
-                    log::info!(
-                        "iroh: helper restarted cleanly (endpoint_id={})",
-                        status.endpoint_id.as_deref().unwrap_or("unknown")
-                    );
-                    return;
-                }
-                Err(e) => {
-                    log::warn!("iroh: failed to restart helper: {e}");
-                    let mut inner = self.inner.lock();
-                    inner.status.running = false;
-                    inner.status.error = Some(e);
-                    wait = (wait * 2).min(MAX_BACKOFF);
-                    inner.restart_backoff = wait;
-                }
-            }
+            self.schedule_recovery(backoff);
         }
     }
 }
 
+/// Receives `SCM_RIGHTS` stream handoffs while `gate` is active. Returns `Some(err)` only on an
+/// unrecoverable socket failure (when not stopped), so the supervisor can recycle the helper.
 fn parent_stream_rx_loop(
     stream_sock: Arc<UnixDatagram>,
-    stop: Arc<AtomicBool>,
+    gate: Arc<StreamRxGate>,
     on_stream: StreamCallback,
-) {
+) -> Option<io::Error> {
     let mut buf = [0u8; MAX_STREAM_NOTICE_BYTES];
-    while !stop.load(Ordering::Acquire) {
-        #[cfg(not(target_os = "linux"))]
-        let recv_res = {
-            // Wait for readability without holding `SPAWN_LOCK`, then hold `SPAWN_LOCK` only
-            // across non-blocking `recvmsg` + `FD_CLOEXEC` so concurrent child spawns cannot
-            // inherit a freshly transferred FD on platforms without `MSG_CMSG_CLOEXEC`.
-            let mut pfd = libc::pollfd {
-                fd: stream_sock.as_raw_fd(),
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            let pr = unsafe {
-                libc::poll(
-                    &mut pfd,
-                    1,
-                    ACCEPT_POLL_INTERVAL.as_millis().min(i32::MAX as u128) as libc::c_int,
-                )
-            };
-            if pr == 0 {
-                continue;
-            }
-            if pr < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                Err(err)
-            } else {
-                let _spawning = crate::pty::SPAWN_LOCK.lock();
-                recv_stream_fd_flags(&stream_sock, &mut buf, libc::MSG_DONTWAIT)
-            }
-        };
-        #[cfg(target_os = "linux")]
-        let recv_res = recv_stream_fd(&stream_sock, &mut buf);
+    loop {
+        if !gate.wait_until_active_or_stop() {
+            return None;
+        }
+        let recv_res = receive_one_stream(&stream_sock, &mut buf);
+        gate.finish_recv();
 
         match recv_res {
-            Ok((n, Some(fd))) => {
+            ReceiveStep::Timeout => {}
+            ReceiveStep::Message(n, Some(fd)) => {
                 let Ok(notice) = serde_json::from_slice::<StreamNotice>(&buf[..n]) else {
                     log::warn!("iroh: invalid stream notice JSON from helper; dropping FD");
                     continue;
@@ -1572,26 +2148,82 @@ fn parent_stream_rx_loop(
                     IrohStream::from_helper_fd(unix_stream, peer_id, notice.peer_name);
                 on_stream(iroh_stream, notice.generation);
             }
-            Ok((_, None)) => {
+            ReceiveStep::Message(_, None) => {
                 log::warn!("iroh: helper sent stream notice without SCM_RIGHTS FD");
             }
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
-                ) => {}
-            Err(e) => {
-                if !stop.load(Ordering::Acquire) {
+            ReceiveStep::RecoverableError(e) => {
+                log::warn!("iroh: dropping invalid/truncated helper stream handoff: {e}");
+            }
+            ReceiveStep::FatalError(e) => {
+                let stopped = gate.state.lock().stop;
+                if !stopped {
                     log::debug!("iroh: stream handoff socket closed: {e}");
+                    return Some(e);
                 }
-                break;
+                return None;
             }
         }
     }
 }
 
+enum ReceiveStep {
+    Timeout,
+    Message(usize, Option<OwnedFd>),
+    RecoverableError(io::Error),
+    FatalError(io::Error),
+}
+
+fn receive_one_stream(stream_sock: &UnixDatagram, buf: &mut [u8]) -> ReceiveStep {
+    #[cfg(not(target_os = "linux"))]
+    let recv_res = {
+        // Wait for readability without holding `SPAWN_LOCK`, then hold `SPAWN_LOCK` only across
+        // non-blocking `recvmsg` + `FD_CLOEXEC` so concurrent child spawns cannot inherit a
+        // freshly transferred FD on platforms without `MSG_CMSG_CLOEXEC`.
+        let mut pfd = libc::pollfd {
+            fd: stream_sock.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let pr = unsafe {
+            libc::poll(
+                &mut pfd,
+                1,
+                ACCEPT_POLL_INTERVAL.as_millis().min(i32::MAX as u128) as libc::c_int,
+            )
+        };
+        if pr == 0 {
+            return ReceiveStep::Timeout;
+        }
+        if pr < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                return ReceiveStep::Timeout;
+            }
+            Err(err)
+        } else {
+            let _spawning = crate::pty::SPAWN_LOCK.lock();
+            recv_stream_fd_flags(stream_sock, buf, libc::MSG_DONTWAIT)
+        }
+    };
+    #[cfg(target_os = "linux")]
+    let recv_res = recv_stream_fd(stream_sock, buf);
+
+    match recv_res {
+        Ok((n, fd)) => ReceiveStep::Message(n, fd),
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+            ) =>
+        {
+            ReceiveStep::Timeout
+        }
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => ReceiveStep::RecoverableError(e),
+        Err(e) => ReceiveStep::FatalError(e),
+    }
+}
+
 /// Drops an unused [`IrohHandoff`]'s inherited FDs (for example, if adoption is skipped).
-#[allow(dead_code)]
 pub fn close_handoff_fds(handoff: IrohHandoff) {
     unsafe {
         if handoff.ctl_fd >= 3 {
@@ -1606,6 +2238,7 @@ pub fn close_handoff_fds(handoff: IrohHandoff) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
 
     #[test]
     fn scm_rights_roundtrip_transfers_usable_unix_stream_with_cloexec() {
@@ -1633,5 +2266,190 @@ mod tests {
         let mut msg = [0u8; 20];
         received_stream.read_exact(&mut msg).unwrap();
         assert_eq!(&msg, b"ping-over-scm-rights");
+    }
+
+    #[test]
+    fn send_stream_fd_interruptible_unblocks_on_stop_when_queue_saturated() {
+        let (tx, _rx) = UnixDatagram::pair().unwrap();
+        let (_a, b) = UnixStream::pair().unwrap();
+        let b_fd: OwnedFd = b.into();
+        let payload = vec![b'x'; 1024];
+
+        // Fill the kernel datagram queue until MSG_DONTWAIT reports backpressure.
+        let mut filled = 0usize;
+        while send_stream_fd_flags(&tx, &payload, b_fd.as_raw_fd(), libc::MSG_DONTWAIT).is_ok() {
+            filled += 1;
+            if filled > 10_000 {
+                break;
+            }
+        }
+        assert!(filled > 0, "expected at least one datagram queued");
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let t = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            stop_bg.store(true, Ordering::Release);
+        });
+        let started = Instant::now();
+        let delivered = send_stream_fd_interruptible(
+            &tx,
+            &payload,
+            b_fd.as_raw_fd(),
+            &stop,
+            Duration::from_secs(5),
+        )
+        .expect("stop should return Ok(false), not error");
+        t.join().unwrap();
+        assert!(!delivered);
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "saturated forwarder must stop promptly when stop flag is set"
+        );
+    }
+
+    #[test]
+    fn parent_stream_rx_recovers_after_truncated_or_invalid_datagram() {
+        let (tx, rx) = UnixDatagram::pair().unwrap();
+        rx.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        let rx = Arc::new(rx);
+        let gate = StreamRxGate::new(true);
+        let gate_bg = Arc::clone(&gate);
+        let (delivered_tx, delivered_rx) = bounded(4);
+        let rx_bg = Arc::clone(&rx);
+        let handle = std::thread::spawn(move || {
+            parent_stream_rx_loop(
+                rx_bg,
+                gate_bg,
+                Arc::new(move |stream, gen_id| {
+                    let _ = delivered_tx.send((stream.peer_id(), gen_id));
+                }),
+            )
+        });
+
+        // 1. Send an oversized datagram (triggers MSG_TRUNC -> InvalidData in recv_stream_fd_flags).
+        let huge = vec![b'A'; MAX_STREAM_NOTICE_BYTES + 256];
+        let _ = tx.send(&huge);
+        // 2. Send a valid-length notice without an FD and invalid JSON.
+        let _ = tx.send(b"{not-json");
+
+        // 3. Follow up with a completely valid SCM_RIGHTS handoff: receiver must still be alive!
+        let peer_id = PeerId::from(thurm_iroh::generate_secret_key().public());
+        let (_a, b) = UnixStream::pair().unwrap();
+        let b_fd: OwnedFd = b.into();
+        let notice = serde_json::to_vec(&StreamNotice {
+            peer_id: peer_id.to_string(),
+            peer_name: Some("recovered".into()),
+            generation: 9,
+        })
+        .unwrap();
+        send_stream_fd(&tx, &notice, b_fd.as_raw_fd()).unwrap();
+        drop(b_fd);
+
+        let (got_peer, got_gen) = delivered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("receiver must remain alive after InvalidData");
+        assert_eq!(got_peer, peer_id);
+        assert_eq!(got_gen, 9);
+
+        gate.stop();
+        assert!(handle.join().unwrap().is_none());
+    }
+
+    #[test]
+    fn recovery_retries_when_first_replacement_fails_configure_without_closing_ctl() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-iroh-recover-retry-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let counter_path = dir.join("attempt");
+        let stub_exe = dir.join("fake-helper.sh");
+        let ep_id = PeerId::from(thurm_iroh::generate_secret_key().public()).to_string();
+
+        // Attempt 1: answer Configure with ok=false and stay alive (keep ctl open!).
+        // Attempt 2+: answer Configure with ok=true, running=true, and stay alive until EOF.
+        let script = format!(
+            r#"#!/bin/sh
+n=0
+if [ -f "{counter}" ]; then
+  n=$(cat "{counter}")
+fi
+n=$((n + 1))
+printf '%s' "$n" > "{counter}"
+while IFS= read -r line <&3; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  if [ "$n" -eq 1 ]; then
+    printf '{{"id":%s,"ok":false,"running":false,"error":"transient bind error"}}\n' "$id" >&3
+  else
+    printf '{{"id":%s,"ok":true,"running":true,"endpoint_id":"{ep}","relay_url":"https://relay.example.com"}}\n' "$id" >&3
+  fi
+done
+"#,
+            counter = counter_path.display(),
+            ep = ep_id
+        );
+        std::fs::write(&stub_exe, script).unwrap();
+        std::fs::set_permissions(&stub_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sup = HelperSupervisor::with_backoff(
+            stub_exe,
+            Duration::from_millis(50),
+            |_stream, _gen| {},
+        );
+        let sk = thurm_iroh::generate_secret_key();
+        let want = HelperWant {
+            secret_key_hex: encode_secret_key_hex(&sk),
+            relay_url: None,
+            discovery: false,
+            disable_relay: true,
+            peers: Vec::new(),
+            generation: 1,
+        };
+
+        // Arm desired state directly and trigger recovery (simulating a helper crash).
+        {
+            let mut inner = sup.inner.lock();
+            inner.want = Some(want);
+            inner.stopped = false;
+        }
+        sup.schedule_recovery(Duration::from_millis(20));
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !sup.is_running() {
+            assert!(
+                Instant::now() < deadline,
+                "supervisor must retry past first failed Configure and recover: {:?}",
+                sup.status()
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(sup.status().endpoint_id.as_deref(), Some(ep_id.as_str()));
+        let attempts: usize = std::fs::read_to_string(&counter_path)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(attempts >= 2, "expected at least 2 spawn attempts, got {attempts}");
+
+        sup.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn secret_line_reader_reads_bounded_lines_and_rejects_oversized() {
+        let (mut a, b) = UnixStream::pair().unwrap();
+        a.write_all(b"{\"cmd\":\"status\",\"id\":1}\n").unwrap();
+        a.write_all(b"01234567890123456789\n").unwrap();
+        drop(a);
+
+        let mut reader = SecretLineReader::new(b);
+        let first = reader.read_line_bounded(64).unwrap().unwrap();
+        assert_eq!(&*first, "{\"cmd\":\"status\",\"id\":1}");
+
+        let err = reader.read_line_bounded(10).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
     }
 }

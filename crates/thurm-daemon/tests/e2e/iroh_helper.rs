@@ -88,9 +88,17 @@ discovery = false
     let daemon_pid = daemon.child.id();
     let (client, _rx) = env.connect();
 
-    // Start a real PTY pane so we prove helper crash/restart and SIGUSR2 never disrupt shells.
+    // Start a real PTY pane and set a shell variable so post-upgrade and post-SIGKILL checks prove
+    // the exact original shell survived (using split printf arguments that cannot match typed echo).
     let pane = create(&client, &env.dir);
     wait_match(&client, pane, r"\$");
+    client
+        .request(Request::Input {
+            pane,
+            data: b"MARKER=live42; printf '%s_%s\\n' INIT \"$MARKER\"\r".to_vec(),
+        })
+        .unwrap();
+    wait_match(&client, pane, "INIT_live42");
 
     let initial_status = wait_iroh_running(&client, Duration::from_secs(10));
     let endpoint_id = initial_status.endpoint_id.clone().expect("endpoint_id");
@@ -130,14 +138,14 @@ discovery = false
         "current helper binary must be adopted in-place across SIGUSR2 without respawn"
     );
 
-    // Verify PTY is still alive after upgrade.
+    // Verify the original shell survived the upgrade (assembled output cannot match typed input).
     client
         .request(Request::Input {
             pane,
-            data: b"echo UPGRADE_OK\r".to_vec(),
+            data: b"printf '%s_%s\\n' AFTER_UPG \"$MARKER\"\r".to_vec(),
         })
         .unwrap();
-    wait_match(&client, pane, "UPGRADE_OK");
+    wait_match(&client, pane, "AFTER_UPG_live42");
 
     // SIGKILL the isolated helper: PTY must survive untouched and supervisor must respawn a new PID.
     assert_eq!(unsafe { libc::kill(helper_pid, libc::SIGKILL) }, 0);
@@ -150,14 +158,14 @@ discovery = false
         "respawned helper must recover the same endpoint_id"
     );
 
-    // Prove the PTY shell is still alive and responsive after helper SIGKILL.
+    // Prove the original PTY shell is still alive and responsive after helper SIGKILL.
     client
         .request(Request::Input {
             pane,
-            data: b"echo CRASH_ISOLATED_OK\r".to_vec(),
+            data: b"printf '%s_%s\\n' AFTER_KILL \"$MARKER\"\r".to_vec(),
         })
         .unwrap();
-    wait_match(&client, pane, "CRASH_ISOLATED_OK");
+    wait_match(&client, pane, "AFTER_KILL_live42");
 
     // Revoke the paired peer and verify cleanup succeeds cleanly against the respawned helper.
     let revoke_resp = client
