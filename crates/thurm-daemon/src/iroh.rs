@@ -233,16 +233,23 @@ impl IrohServer {
         self.helper.is_some() || self.helper_unavailable_error.is_some()
     }
 
-    /// Pauses stream reception & crash restarts and returns owned `FD_CLOEXEC` duplicates of the
-    /// helper sockets for an in-place `SIGUSR2` upgrade (when `carry_helper` is `true` and an
-    /// isolated helper is running).
+    /// Pauses stream reception & crash restarts, quiesces any already-committed stream dispatch,
+    /// and returns owned `FD_CLOEXEC` duplicates of the helper sockets for an in-place `SIGUSR2`
+    /// upgrade (when `carry_helper` is `true` and an isolated helper is running).
     pub fn begin_upgrade_handoff(&self, carry_helper: bool) -> Option<OwnedIrohHandoff> {
         if let Some(sup) = self.helper.as_ref() {
+            // Pause and quiesce committed stream dispatches BEFORE setting
+            // `suspended_for_upgrade` (and without holding `self.lifecycle` during the wait) so
+            // any already-dequeued stream finishes dispatching cleanly and any later stream stays
+            // queued in the kernel socket buffer for the adopted image.
+            let handoff = if carry_helper {
+                sup.prepare_upgrade_handoff()
+            } else {
+                sup.pause_stream_rx_for_upgrade();
+                None
+            };
             self.lifecycle.lock().suspended_for_upgrade = true;
-            if carry_helper {
-                return sup.prepare_upgrade_handoff();
-            }
-            return None;
+            return handoff;
         }
         None
     }
@@ -359,7 +366,12 @@ impl IrohServer {
     /// [`Self::begin_upgrade_handoff`]). In in-process mode, stops the local listener and
     /// disconnects active Iroh clients.
     pub fn suspend_for_upgrade(&self) {
-        if self.helper.is_some() || self.helper_unavailable_error.is_some() {
+        if let Some(sup) = self.helper.as_ref() {
+            sup.pause_stream_rx_for_upgrade();
+            self.lifecycle.lock().suspended_for_upgrade = true;
+            return;
+        }
+        if self.helper_unavailable_error.is_some() {
             self.lifecycle.lock().suspended_for_upgrade = true;
             return;
         }
@@ -512,9 +524,11 @@ impl IrohServer {
             Err(HelperConfigureError::TransportOrExit(e)) => {
                 // Keep crash recovery armed (scheduled inside `HelperSupervisor::configure`)
                 // instead of calling `sup.stop()`, which would clear `want`.
+                // Transient transport/spawn errors are recorded in `HelperSupervisor`'s status so
+                // `status().error` clears automatically once supervised recovery succeeds.
                 let mut state = self.lifecycle.lock();
                 state.helper_fingerprint = None;
-                state.last_error = Some(e.clone());
+                state.last_error = None;
                 (
                     Err(e),
                     DisconnectPolicy::RetiredIroh {
@@ -3199,6 +3213,97 @@ done
         drop(stream_child);
         sup.stop();
         let _ = child_thread.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn initial_spawn_failure_arms_recovery_and_clears_status_error_on_retry() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = temp_dir("spawn-fail-recovery");
+        let stub_exe = dir.join("appearing-helper.sh");
+        let ep_id = PeerId::from(thurm_iroh::generate_secret_key().public()).to_string();
+
+        // Start with a non-existent helper executable so `ensure_spawned` fails transiently.
+        let server = IrohServer::new_isolated_with_backoff(
+            Arc::new(AtomicUsize::new(0)),
+            dir.clone(),
+            stub_exe.clone(),
+            Duration::from_millis(40),
+        );
+        let cfg = IrohListenConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let err = server
+            .configure_offline(&cfg)
+            .expect_err("initial configure should fail while helper exe is absent");
+        assert!(!err.is_empty());
+        assert!(
+            server.status().error.is_some(),
+            "status should surface initial spawn error before recovery"
+        );
+
+        // Now materialize the helper executable WITHOUT calling `configure` again.
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line <&3; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  printf '{{"id":%s,"ok":true,"running":true,"endpoint_id":"{ep}","relay_url":"https://relay.example.com"}}\n' "$id" >&3
+done
+"#,
+            ep = ep_id
+        );
+        std::fs::write(&stub_exe, script).unwrap();
+        std::fs::set_permissions(&stub_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let st = server.status();
+            if st.running && st.error.is_none() {
+                assert_eq!(st.endpoint_id.as_deref(), Some(ep_id.as_str()));
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "supervised recovery must recover from spawn failure and clear status.error: {st:?}"
+            );
+            std::thread::sleep(Duration::from_millis(30));
+        }
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delayed_startup_does_not_overwrite_completed_disabling_reload() {
+        let dir = temp_dir("delayed-startup-reload");
+        let mut initial_cfg = Config::default();
+        initial_cfg.iroh_listen.enabled = true;
+        initial_cfg.iroh_listen.discovery = false;
+        let daemon = Daemon::new(
+            initial_cfg,
+            dir.join("d.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        // Simulate a local ReloadConfig disabling `[iroh.listen]` completing BEFORE the async
+        // `iroh-startup` worker runs `start_iroh_from_startup`.
+        let mut disabled_cfg = Config::default();
+        disabled_cfg.iroh_listen.enabled = false;
+        daemon.apply_config(disabled_cfg);
+
+        // Now the delayed startup worker runs; it must read the current config under
+        // `listener_config_lock` and keep the listener disabled.
+        daemon.start_iroh_from_startup(None);
+
+        let st = daemon.iroh.status();
+        assert!(
+            !st.enabled && !st.running,
+            "delayed startup must not re-enable Iroh after a completed disabling reload: {st:?}"
+        );
+        daemon.notify_shutdown();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

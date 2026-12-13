@@ -5502,6 +5502,31 @@ impl Daemon {
         }
     }
 
+    /// Adopts an optional upgraded Iroh helper and applies the **current** `[iroh.listen]`
+    /// configuration under `listener_config_lock`, matching [`Self::apply_config`] so an early
+    /// `ReloadConfig` completed before startup finishes can never be overwritten by a stale
+    /// startup snapshot.
+    pub fn start_iroh_from_startup(&self, handoff: Option<crate::iroh_helper::IrohHandoff>) {
+        let _guard = self.listener_config_lock.lock();
+        if let Some(ih) = handoff {
+            self.iroh.adopt(ih);
+        }
+        let should_configure = if self.handing_over.load(Ordering::SeqCst) {
+            self.listener_reload_deferred.store(true, Ordering::SeqCst);
+            !self.handing_over.load(Ordering::SeqCst)
+                && self.listener_reload_deferred.swap(false, Ordering::SeqCst)
+        } else {
+            true
+        };
+        if !should_configure {
+            return;
+        }
+        let iroh_cfg = self.config.read().iroh_listen.clone();
+        if let Err(e) = self.iroh.configure(&iroh_cfg) {
+            log::warn!("iroh listener failed to start: {e}");
+        }
+    }
+
     pub fn apply_config(&self, cfg: Config) {
         let (
             ai_changed,

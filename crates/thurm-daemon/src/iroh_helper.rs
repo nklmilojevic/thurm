@@ -32,7 +32,7 @@ use thurm_iroh::{
     IrohAcceptStream, IrohServerConfig, IrohServerHandle, IrohStream, PeerId, PeerMeta, PeerSource,
     SecretKey,
 };
-use zeroize::Zeroizing;
+use zeroize::{Zeroize as _, Zeroizing};
 
 /// Upper bound on one JSON line over the private control channel.
 const MAX_CTL_LINE_BYTES: usize = 256 * 1024;
@@ -40,8 +40,12 @@ const MAX_CTL_LINE_BYTES: usize = 256 * 1024;
 const MAX_STREAM_NOTICE_BYTES: usize = 2048;
 /// Maximum time a control RPC to the helper may block.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
-/// Bounded timeout for live user-facing status refreshes.
-const STATUS_REFRESH_TIMEOUT: Duration = Duration::from_secs(2);
+/// Bounded total deadline for live user-facing status refreshes (strictly shorter than
+/// `thurm-remote`'s 2 s `IROH_QUERY_TIMEOUT` so pairing queries never time out waiting on status).
+const STATUS_REFRESH_TIMEOUT: Duration = Duration::from_millis(1200);
+/// Brief backoff after `EMFILE`/`ENFILE` on `SCM_RIGHTS` receive so the loop never busy-spins
+/// while the process is out of descriptor slots.
+const FD_EXHAUSTION_BACKOFF: Duration = Duration::from_millis(50);
 /// Maximum time a retired helper gets to exit cleanly before `SIGKILL`.
 const RETIRE_TIMEOUT: Duration = Duration::from_secs(5);
 /// Poll interval for the helper's accept loop and parent's stream-rx loop.
@@ -281,7 +285,9 @@ impl<R: Read> SecretLineReader<R> {
     }
 
     fn read_line_bounded(&mut self, limit: usize) -> io::Result<Option<Zeroizing<String>>> {
-        let mut line = Zeroizing::new(Vec::new());
+        // Preallocate the exact upper bound up front so extending with chunks never reallocates
+        // and leaves unzeroized copies of `secret_key_hex` in freed heap buffers.
+        let mut line = Zeroizing::new(Vec::with_capacity(limit));
         loop {
             if let Some(nl_pos) = self.buf[..self.filled].iter().position(|&b| b == b'\n') {
                 let take_len = nl_pos;
@@ -295,14 +301,15 @@ impl<R: Read> SecretLineReader<R> {
                 line.extend_from_slice(&self.buf[..take_len]);
                 self.consume(nl_pos + 1);
                 while matches!(line.last(), Some(b'\r' | b'\n')) {
+                    if let Some(last) = line.last_mut() {
+                        last.zeroize();
+                    }
                     line.pop();
                 }
                 let raw = std::mem::take(&mut *line);
                 let s = String::from_utf8(raw).map_err(|e| {
-                    let mut invalid = e.into_bytes();
-                    for b in &mut invalid {
-                        unsafe { std::ptr::write_volatile(b, 0) };
-                    }
+                    let mut invalid = Zeroizing::new(e.into_bytes());
+                    invalid.zeroize();
                     io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in control line")
                 })?;
                 return Ok(Some(Zeroizing::new(s)));
@@ -330,14 +337,15 @@ impl<R: Read> SecretLineReader<R> {
                     return Ok(None);
                 }
                 while matches!(line.last(), Some(b'\r' | b'\n')) {
+                    if let Some(last) = line.last_mut() {
+                        last.zeroize();
+                    }
                     line.pop();
                 }
                 let raw = std::mem::take(&mut *line);
                 let s = String::from_utf8(raw).map_err(|e| {
-                    let mut invalid = e.into_bytes();
-                    for b in &mut invalid {
-                        unsafe { std::ptr::write_volatile(b, 0) };
-                    }
+                    let mut invalid = Zeroizing::new(e.into_bytes());
+                    invalid.zeroize();
                     io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in control line")
                 })?;
                 return Ok(Some(Zeroizing::new(s)));
@@ -352,16 +360,12 @@ impl<R: Read> SecretLineReader<R> {
         if remaining > 0 {
             self.buf.copy_within(count..self.filled, 0);
         }
-        for b in &mut self.buf[remaining..self.filled] {
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
+        self.buf[remaining..self.filled].zeroize();
         self.filled = remaining;
     }
 
     fn clear_buf(&mut self) {
-        for b in &mut self.buf[..self.filled] {
-            unsafe { std::ptr::write_volatile(b, 0) };
-        }
+        self.buf[..self.filled].zeroize();
         self.filled = 0;
     }
 }
@@ -1201,7 +1205,9 @@ struct StreamRxGate {
 struct StreamRxGateState {
     active: bool,
     stop: bool,
-    in_recv: bool,
+    /// `true` only while a committed nonblocking `recvmsg` + `on_stream` dispatch is executing
+    /// (never while blocked in `poll`).
+    in_dispatch: bool,
 }
 
 impl StreamRxGate {
@@ -1210,20 +1216,20 @@ impl StreamRxGate {
             state: Mutex::new(StreamRxGateState {
                 active: initially_active,
                 stop: false,
-                in_recv: false,
+                in_dispatch: false,
             }),
             cv: Condvar::new(),
         })
     }
 
-    /// Blocks `parent_stream_rx_loop` before reading any further datagrams and waits for any
-    /// in-flight poll/recv iteration to settle (bounded by `ACCEPT_POLL_INTERVAL`).
+    /// Blocks `parent_stream_rx_loop` from committing any further nonblocking dequeues and waits
+    /// for any already-committed receive + dispatch callback to finish.
     fn pause_and_quiesce(&self) {
         let mut s = self.state.lock();
         s.active = false;
         self.cv.notify_all();
-        let deadline = Instant::now() + ACCEPT_POLL_INTERVAL + Duration::from_millis(100);
-        while s.in_recv && !s.stop {
+        let deadline = Instant::now() + RETIRE_TIMEOUT;
+        while s.in_dispatch && !s.stop {
             if self.cv.wait_until(&mut s, deadline).timed_out() {
                 break;
             }
@@ -1242,7 +1248,8 @@ impl StreamRxGate {
         self.cv.notify_all();
     }
 
-    /// Waits until either `active` or `stop`. Returns `false` if stopped.
+    /// Waits until either `active` or `stop` without committing a receive. Returns `false` if
+    /// stopped.
     fn wait_until_active_or_stop(&self) -> bool {
         let mut s = self.state.lock();
         loop {
@@ -1250,17 +1257,35 @@ impl StreamRxGate {
                 return false;
             }
             if s.active {
-                s.in_recv = true;
                 return true;
             }
             self.cv.wait(&mut s);
         }
     }
 
-    fn finish_recv(&self) {
+    /// Atomically verifies the gate is still active and marks a committed receive + dispatch
+    /// in flight. Returns `false` if paused or stopped while polling.
+    fn try_begin_dispatch(&self) -> bool {
         let mut s = self.state.lock();
-        s.in_recv = false;
+        if !s.active || s.stop {
+            return false;
+        }
+        s.in_dispatch = true;
+        true
+    }
+
+    fn finish_dispatch(&self) {
+        let mut s = self.state.lock();
+        s.in_dispatch = false;
         self.cv.notify_all();
+    }
+}
+
+struct FinishDispatchGuard<'a>(&'a StreamRxGate);
+
+impl Drop for FinishDispatchGuard<'_> {
+    fn drop(&mut self) {
+        self.0.finish_dispatch();
     }
 }
 
@@ -1283,6 +1308,9 @@ struct SupervisorInner {
     supervisor_gen: u64,
     restart_backoff: Duration,
     stopped: bool,
+    /// Synchronized under `inner` so worker exit and `ctl_read_loop` helper detachment cannot race
+    /// and drop a recovery notification.
+    recovery_active: bool,
 }
 
 type StreamCallback = Arc<dyn Fn(IrohStream, u64) + Send + Sync>;
@@ -1296,7 +1324,6 @@ pub struct HelperSupervisor {
     ops: Mutex<()>,
     inner: Mutex<SupervisorInner>,
     next_id: AtomicU64,
-    recovery_running: AtomicBool,
 }
 
 impl HelperSupervisor {
@@ -1319,9 +1346,9 @@ impl HelperSupervisor {
                 supervisor_gen: 0,
                 restart_backoff: initial_backoff,
                 stopped: false,
+                recovery_active: false,
             }),
             next_id: AtomicU64::new(1),
-            recovery_running: AtomicBool::new(false),
         })
     }
 
@@ -1330,11 +1357,14 @@ impl HelperSupervisor {
         self.inner.lock().status.clone()
     }
 
-    /// Queries the live helper with a bounded timeout so user-facing `status` calls reflect home
-    /// relay updates made after initial `Configure`. Never silently presents a stale relay after a
-    /// refresh failure.
+    /// Queries the live helper with a bounded total deadline so user-facing `status` calls
+    /// reflect home relay updates made after initial `Configure`. If another operation holds
+    /// `self.ops`, returns the cached snapshot immediately rather than blocking behind a slow
+    /// `Configure`/`SetPeers` RPC.
     pub fn refresh_status(self: &Arc<Self>) -> HelperStatus {
-        let _ops = self.ops.lock();
+        let Some(_ops) = self.ops.try_lock() else {
+            return self.status();
+        };
         {
             let inner = self.inner.lock();
             if inner.helper.is_none() || inner.stopped {
@@ -1418,6 +1448,20 @@ impl HelperSupervisor {
         })
     }
 
+    /// Pauses stream reception & crash restarts and quiesces any already-committed stream
+    /// dispatch without acquiring socket duplicates (used when `SIGUSR2` will not hand off the
+    /// helper or when `suspend_for_upgrade` is called directly).
+    pub fn pause_stream_rx_for_upgrade(&self) {
+        let gate = {
+            let mut inner = self.inner.lock();
+            inner.stopped = true;
+            inner.helper.as_ref().map(|h| Arc::clone(&h.stream_gate))
+        };
+        if let Some(gate) = gate {
+            gate.pause_and_quiesce();
+        }
+    }
+
     /// Resumes stream reception and crash supervision after an aborted `SIGUSR2` upgrade.
     pub fn resume_after_upgrade_abort(&self) {
         let gate = {
@@ -1457,8 +1501,10 @@ impl HelperSupervisor {
             inner.stopped = false;
             inner.want = Some(want.clone());
         }
-        self.ensure_spawned(true)
-            .map_err(HelperConfigureError::TransportOrExit)?;
+        if let Err(e) = self.ensure_spawned(true) {
+            self.retire_and_schedule_recovery(&e);
+            return Err(HelperConfigureError::TransportOrExit(e));
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let reply = match self.request(HelperCommand::Configure {
             id,
@@ -1472,13 +1518,7 @@ impl HelperSupervisor {
             Ok(r) => r,
             Err(e) => {
                 // Helper exited or hung mid-Configure: retire it, keep `want`, and arm recovery.
-                self.retire_locked();
-                {
-                    let mut inner = self.inner.lock();
-                    inner.status.running = false;
-                    inner.status.error = Some(e.clone());
-                }
-                self.schedule_recovery(self.initial_backoff);
+                self.retire_and_schedule_recovery(&e);
                 return Err(HelperConfigureError::TransportOrExit(e));
             }
         };
@@ -1655,12 +1695,12 @@ impl HelperSupervisor {
     }
 
     fn schedule_recovery(self: &Arc<Self>, initial_wait: Duration) {
-        if self
-            .recovery_running
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
         {
-            return;
+            let mut inner = self.inner.lock();
+            if inner.recovery_active || inner.stopped || inner.want.is_none() {
+                return;
+            }
+            inner.recovery_active = true;
         }
         let this = Arc::clone(self);
         if let Err(e) = std::thread::Builder::new()
@@ -1669,19 +1709,27 @@ impl HelperSupervisor {
                 this.recovery_loop(initial_wait);
             })
         {
-            self.recovery_running.store(false, Ordering::Release);
+            self.inner.lock().recovery_active = false;
             log::warn!("iroh: failed to spawn recovery thread: {e}");
         }
     }
 
     fn recovery_loop(self: Arc<Self>, initial_wait: Duration) {
-        struct ResetFlag<'a>(&'a AtomicBool);
-        impl Drop for ResetFlag<'_> {
+        struct PanicReset<'a> {
+            inner: &'a Mutex<SupervisorInner>,
+            disarmed: bool,
+        }
+        impl Drop for PanicReset<'_> {
             fn drop(&mut self) {
-                self.0.store(false, Ordering::Release);
+                if !self.disarmed {
+                    self.inner.lock().recovery_active = false;
+                }
             }
         }
-        let _reset = ResetFlag(&self.recovery_running);
+        let mut reset = PanicReset {
+            inner: &self.inner,
+            disarmed: false,
+        };
 
         let mut wait = initial_wait;
         loop {
@@ -1691,8 +1739,10 @@ impl HelperSupervisor {
             );
             let deadline = Instant::now() + wait;
             while Instant::now() < deadline {
-                let inner = self.inner.lock();
+                let mut inner = self.inner.lock();
                 if inner.stopped || inner.want.is_none() || inner.helper.is_some() {
+                    inner.recovery_active = false;
+                    reset.disarmed = true;
                     return;
                 }
                 drop(inner);
@@ -1701,14 +1751,20 @@ impl HelperSupervisor {
 
             let _ops = self.ops.lock();
             let want = {
-                let inner = self.inner.lock();
+                let mut inner = self.inner.lock();
                 if inner.stopped || inner.helper.is_some() {
+                    inner.recovery_active = false;
+                    reset.disarmed = true;
                     return;
                 }
-                inner.want.clone()
-            };
-            let Some(want) = want else {
-                return;
+                match inner.want.clone() {
+                    Some(w) => w,
+                    None => {
+                        inner.recovery_active = false;
+                        reset.disarmed = true;
+                        return;
+                    }
+                }
             };
             match self.spawn_and_configure_locked(&want) {
                 Ok(status) => {
@@ -1716,7 +1772,22 @@ impl HelperSupervisor {
                         "iroh: helper recovered cleanly (endpoint_id={})",
                         status.endpoint_id.as_deref().unwrap_or("unknown")
                     );
-                    return;
+                    // Atomically verify the replacement is still attached before releasing
+                    // recovery ownership so a crash right after Configure cannot be dropped.
+                    let should_exit = {
+                        let mut inner = self.inner.lock();
+                        if inner.helper.is_some() || inner.stopped || inner.want.is_none() {
+                            inner.recovery_active = false;
+                            reset.disarmed = true;
+                            true
+                        } else {
+                            wait = inner.restart_backoff;
+                            false
+                        }
+                    };
+                    if should_exit {
+                        return;
+                    }
                 }
                 Err(e) => {
                     log::warn!("iroh: helper recovery attempt failed: {e}");
@@ -1975,7 +2046,13 @@ impl HelperSupervisor {
             inner.pending.insert(id, tx);
             writer
         };
-        let _ = ctl_writer.set_write_timeout(Some(timeout));
+        let deadline = Instant::now() + timeout;
+        let write_budget = deadline.saturating_duration_since(Instant::now());
+        if write_budget.is_zero() {
+            self.inner.lock().pending.remove(&id);
+            return Err("iroh helper did not answer in time".into());
+        }
+        let _ = ctl_writer.set_write_timeout(Some(write_budget));
         let mut ctl_writer = ctl_writer;
         let write_res = ctl_writer
             .write_all(&line)
@@ -1985,7 +2062,12 @@ impl HelperSupervisor {
             self.inner.lock().pending.remove(&id);
             return Err(format!("sending command to iroh helper: {e}"));
         }
-        match rx.recv_timeout(timeout) {
+        let reply_budget = deadline.saturating_duration_since(Instant::now());
+        if reply_budget.is_zero() {
+            self.inner.lock().pending.remove(&id);
+            return Err("iroh helper did not answer in time".into());
+        }
+        match rx.recv_timeout(reply_budget) {
             Ok(res) => res,
             Err(_) => {
                 self.inner.lock().pending.remove(&id);
@@ -2118,6 +2200,11 @@ impl HelperSupervisor {
 
 /// Receives `SCM_RIGHTS` stream handoffs while `gate` is active. Returns `Some(err)` only on an
 /// unrecoverable socket failure (when not stopped), so the supervisor can recycle the helper.
+///
+/// Readiness polling happens **outside** the gate's committed-dispatch window; after `poll`
+/// reports readability, the loop re-checks `gate.try_begin_dispatch()` before issuing a
+/// nonblocking `recvmsg` so a stream arriving during `SIGUSR2` pause stays queued in the kernel
+/// socket buffer for the new image rather than being dequeued and rejected by the old daemon.
 fn parent_stream_rx_loop(
     stream_sock: Arc<UnixDatagram>,
     gate: Arc<StreamRxGate>,
@@ -2128,42 +2215,105 @@ fn parent_stream_rx_loop(
         if !gate.wait_until_active_or_stop() {
             return None;
         }
-        let recv_res = receive_one_stream(&stream_sock, &mut buf);
-        gate.finish_recv();
-
-        match recv_res {
-            ReceiveStep::Timeout => {}
-            ReceiveStep::Message(n, Some(fd)) => {
-                let Ok(notice) = serde_json::from_slice::<StreamNotice>(&buf[..n]) else {
-                    log::warn!("iroh: invalid stream notice JSON from helper; dropping FD");
-                    continue;
-                };
-                let Ok(peer_id) = PeerId::from_str(notice.peer_id.trim()) else {
-                    log::warn!("iroh: invalid peer_id in helper stream notice; dropping FD");
-                    continue;
-                };
-                let unix_stream = UnixStream::from(fd);
-                let _ = unix_stream.set_nonblocking(false);
-                let iroh_stream =
-                    IrohStream::from_helper_fd(unix_stream, peer_id, notice.peer_name);
-                on_stream(iroh_stream, notice.generation);
-            }
-            ReceiveStep::Message(_, None) => {
-                log::warn!("iroh: helper sent stream notice without SCM_RIGHTS FD");
-            }
-            ReceiveStep::RecoverableError(e) => {
-                log::warn!("iroh: dropping invalid/truncated helper stream handoff: {e}");
-            }
-            ReceiveStep::FatalError(e) => {
+        match poll_stream_readable(&stream_sock, ACCEPT_POLL_INTERVAL) {
+            PollReady::Timeout => continue,
+            PollReady::Error(e) => {
                 let stopped = gate.state.lock().stop;
                 if !stopped {
-                    log::debug!("iroh: stream handoff socket closed: {e}");
+                    log::debug!("iroh: stream handoff socket poll error: {e}");
                     return Some(e);
                 }
                 return None;
             }
+            PollReady::Ready => {}
+        }
+        if !gate.try_begin_dispatch() {
+            continue;
+        }
+        let backoff_for_fd_exhaustion = {
+            let _dispatch_guard = FinishDispatchGuard(&gate);
+            match receive_one_stream_nonblocking(&stream_sock, &mut buf) {
+                ReceiveStep::Timeout => false,
+                ReceiveStep::Message(n, Some(fd)) => {
+                    match serde_json::from_slice::<StreamNotice>(&buf[..n]) {
+                        Ok(notice) => match PeerId::from_str(notice.peer_id.trim()) {
+                            Ok(peer_id) => {
+                                let unix_stream = UnixStream::from(fd);
+                                let _ = unix_stream.set_nonblocking(false);
+                                let iroh_stream = IrohStream::from_helper_fd(
+                                    unix_stream,
+                                    peer_id,
+                                    notice.peer_name,
+                                );
+                                on_stream(iroh_stream, notice.generation);
+                            }
+                            Err(_) => {
+                                log::warn!(
+                                    "iroh: invalid peer_id in helper stream notice; dropping FD"
+                                );
+                            }
+                        },
+                        Err(_) => {
+                            log::warn!("iroh: invalid stream notice JSON from helper; dropping FD");
+                        }
+                    }
+                    false
+                }
+                ReceiveStep::Message(_, None) => {
+                    log::warn!("iroh: helper sent stream notice without SCM_RIGHTS FD");
+                    false
+                }
+                ReceiveStep::RecoverableError(e) => {
+                    let fd_exhausted = matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE));
+                    log::warn!("iroh: dropping recoverable helper stream handoff error: {e}");
+                    fd_exhausted
+                }
+                ReceiveStep::FatalError(e) => {
+                    let stopped = gate.state.lock().stop;
+                    if !stopped {
+                        log::debug!("iroh: stream handoff socket closed: {e}");
+                        return Some(e);
+                    }
+                    return None;
+                }
+            }
+        };
+        if backoff_for_fd_exhaustion {
+            std::thread::sleep(FD_EXHAUSTION_BACKOFF);
         }
     }
+}
+
+enum PollReady {
+    Ready,
+    Timeout,
+    Error(io::Error),
+}
+
+fn poll_stream_readable(stream_sock: &UnixDatagram, timeout: Duration) -> PollReady {
+    let mut pfd = libc::pollfd {
+        fd: stream_sock.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let pr = unsafe {
+        libc::poll(
+            &mut pfd,
+            1,
+            timeout.as_millis().min(i32::MAX as u128) as libc::c_int,
+        )
+    };
+    if pr == 0 {
+        return PollReady::Timeout;
+    }
+    if pr < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() == io::ErrorKind::Interrupted {
+            return PollReady::Timeout;
+        }
+        return PollReady::Error(err);
+    }
+    PollReady::Ready
 }
 
 enum ReceiveStep {
@@ -2173,40 +2323,16 @@ enum ReceiveStep {
     FatalError(io::Error),
 }
 
-fn receive_one_stream(stream_sock: &UnixDatagram, buf: &mut [u8]) -> ReceiveStep {
+fn receive_one_stream_nonblocking(stream_sock: &UnixDatagram, buf: &mut [u8]) -> ReceiveStep {
     #[cfg(not(target_os = "linux"))]
     let recv_res = {
-        // Wait for readability without holding `SPAWN_LOCK`, then hold `SPAWN_LOCK` only across
-        // non-blocking `recvmsg` + `FD_CLOEXEC` so concurrent child spawns cannot inherit a
-        // freshly transferred FD on platforms without `MSG_CMSG_CLOEXEC`.
-        let mut pfd = libc::pollfd {
-            fd: stream_sock.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let pr = unsafe {
-            libc::poll(
-                &mut pfd,
-                1,
-                ACCEPT_POLL_INTERVAL.as_millis().min(i32::MAX as u128) as libc::c_int,
-            )
-        };
-        if pr == 0 {
-            return ReceiveStep::Timeout;
-        }
-        if pr < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                return ReceiveStep::Timeout;
-            }
-            Err(err)
-        } else {
-            let _spawning = crate::pty::SPAWN_LOCK.lock();
-            recv_stream_fd_flags(stream_sock, buf, libc::MSG_DONTWAIT)
-        }
+        // Hold `SPAWN_LOCK` only across non-blocking `recvmsg` + `FD_CLOEXEC` so concurrent child
+        // spawns cannot inherit a freshly transferred FD on platforms without `MSG_CMSG_CLOEXEC`.
+        let _spawning = crate::pty::SPAWN_LOCK.lock();
+        recv_stream_fd_flags(stream_sock, buf, libc::MSG_DONTWAIT)
     };
     #[cfg(target_os = "linux")]
-    let recv_res = recv_stream_fd(stream_sock, buf);
+    let recv_res = recv_stream_fd_flags(stream_sock, buf, libc::MSG_DONTWAIT);
 
     match recv_res {
         Ok((n, fd)) => ReceiveStep::Message(n, fd),
@@ -2218,7 +2344,14 @@ fn receive_one_stream(stream_sock: &UnixDatagram, buf: &mut [u8]) -> ReceiveStep
         {
             ReceiveStep::Timeout
         }
-        Err(e) if e.kind() == io::ErrorKind::InvalidData => ReceiveStep::RecoverableError(e),
+        // Linux signals descriptor-table exhaustion on `SCM_RIGHTS` via `MSG_CTRUNC` ->
+        // `InvalidData`; macOS/BSD returns `EMFILE`/`ENFILE` directly from `recvmsg`.
+        Err(e)
+            if e.kind() == io::ErrorKind::InvalidData
+                || matches!(e.raw_os_error(), Some(libc::EMFILE | libc::ENFILE)) =>
+        {
+            ReceiveStep::RecoverableError(e)
+        }
         Err(e) => ReceiveStep::FatalError(e),
     }
 }
@@ -2451,5 +2584,254 @@ done
 
         let err = reader.read_line_bounded(10).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn stream_arriving_after_pause_stays_queued_and_in_flight_dispatch_quiesces() {
+        let (tx, rx) = UnixDatagram::pair().unwrap();
+        let rx = Arc::new(rx);
+        let gate = StreamRxGate::new(true);
+        let (started_tx, started_rx) = bounded(2);
+        let (release_tx, release_rx) = bounded(2);
+        let (delivered_tx, delivered_rx) = bounded(4);
+        let rx_bg = Arc::clone(&rx);
+        let gate_bg = Arc::clone(&gate);
+        let handle = std::thread::spawn(move || {
+            parent_stream_rx_loop(
+                rx_bg,
+                gate_bg,
+                Arc::new(move |stream, gen_id| {
+                    let _ = started_tx.send(gen_id);
+                    if gen_id == 1 {
+                        // Hold the first committed dispatch open until the test lets it finish.
+                        let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                    }
+                    let _ = delivered_tx.send((stream.peer_id(), gen_id));
+                }),
+            )
+        });
+
+        let send_notice = |gen_id: u64| {
+            let peer_id = PeerId::from(thurm_iroh::generate_secret_key().public());
+            let (_a, b) = UnixStream::pair().unwrap();
+            let b_fd: OwnedFd = b.into();
+            let notice = serde_json::to_vec(&StreamNotice {
+                peer_id: peer_id.to_string(),
+                peer_name: None,
+                generation: gen_id,
+            })
+            .unwrap();
+            send_stream_fd(&tx, &notice, b_fd.as_raw_fd()).unwrap();
+            drop(b_fd);
+            peer_id
+        };
+
+        // 1. Trigger a committed dispatch and start pausing while it is inside `on_stream`.
+        let p1 = send_notice(1);
+        assert_eq!(started_rx.recv_timeout(Duration::from_secs(3)).unwrap(), 1);
+
+        let gate_pause = Arc::clone(&gate);
+        let (paused_tx, paused_rx) = bounded(1);
+        let pause_thread = std::thread::spawn(move || {
+            gate_pause.pause_and_quiesce();
+            let _ = paused_tx.send(());
+        });
+
+        // `pause_and_quiesce` must wait for the in-flight dispatch to finish.
+        assert!(
+            paused_rx.recv_timeout(Duration::from_millis(80)).is_err(),
+            "pause_and_quiesce must wait for in-flight dispatch"
+        );
+        release_tx.send(()).unwrap();
+        paused_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("pause_and_quiesce should return once in-flight dispatch finishes");
+        pause_thread.join().unwrap();
+        assert_eq!(
+            delivered_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            (p1, 1)
+        );
+
+        // 2. A stream arriving AFTER pause must stay queued in the kernel socket (not dequeued).
+        let p2 = send_notice(2);
+        assert!(
+            delivered_rx.recv_timeout(Duration::from_millis(200)).is_err(),
+            "stream arriving after pause must stay queued, not be dequeued"
+        );
+
+        // 3. Re-enabling the gate (or adopting the socket) delivers the queued stream intact.
+        gate.set_active(true);
+        assert_eq!(
+            delivered_rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+            (p2, 2)
+        );
+
+        gate.stop();
+        assert!(handle.join().unwrap().is_none());
+    }
+
+    #[test]
+    fn refresh_status_returns_cached_promptly_when_ops_lock_is_busy() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-iroh-status-busy-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let stub_exe = dir.join("hang-set-peers.sh");
+        let ep_id = PeerId::from(thurm_iroh::generate_secret_key().public()).to_string();
+
+        // Answers Configure immediately, then stalls on SetPeers.
+        let script = format!(
+            r#"#!/bin/sh
+while IFS= read -r line <&3; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"cmd":"set_peers"'*)
+      sleep 5
+      ;;
+    *)
+      printf '{{"id":%s,"ok":true,"running":true,"endpoint_id":"{ep}","relay_url":"https://relay.example.com"}}\n' "$id" >&3
+      ;;
+  esac
+done
+"#,
+            ep = ep_id
+        );
+        std::fs::write(&stub_exe, script).unwrap();
+        std::fs::set_permissions(&stub_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sup = HelperSupervisor::with_backoff(
+            stub_exe,
+            Duration::from_secs(60),
+            |_stream, _gen| {},
+        );
+        let sk = thurm_iroh::generate_secret_key();
+        let want = HelperWant {
+            secret_key_hex: encode_secret_key_hex(&sk),
+            relay_url: None,
+            discovery: false,
+            disable_relay: true,
+            peers: Vec::new(),
+            generation: 1,
+        };
+        sup.configure(want).expect("initial configure should succeed");
+
+        // Hold `ops` via an unanswered `set_peers` on a background thread.
+        let sup_bg = Arc::clone(&sup);
+        let (entered_tx, entered_rx) = bounded(1);
+        let set_peers_thread = std::thread::spawn(move || {
+            let _ = entered_tx.send(());
+            let _ = sup_bg.set_peers(Vec::new());
+        });
+        entered_rx.recv().unwrap();
+        // Wait briefly until `set_peers` has acquired `ops`.
+        let lock_deadline = Instant::now() + Duration::from_secs(2);
+        while sup.ops.try_lock().is_some() && Instant::now() < lock_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        let started = Instant::now();
+        let st = sup.refresh_status();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(250),
+            "refresh_status must return cached status promptly when ops is busy (took {elapsed:?})"
+        );
+        assert!(st.running);
+        assert_eq!(st.endpoint_id.as_deref(), Some(ep_id.as_str()));
+
+        // Close the helper cleanly so the hung set_peers unblocks immediately.
+        let ctl_shutdown = sup
+            .inner
+            .lock()
+            .helper
+            .as_ref()
+            .and_then(|h| h.ctl.try_clone().ok());
+        if let Some(ctl) = ctl_shutdown {
+            let _ = ctl.shutdown(Shutdown::Both);
+        }
+        let _ = set_peers_thread.join();
+        sup.stop();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recovery_continues_if_replacement_exits_right_after_configure() {
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-iroh-recover-quick-exit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let counter_path = dir.join("attempt");
+        let stub_exe = dir.join("quick-exit-helper.sh");
+        let ep_id = PeerId::from(thurm_iroh::generate_secret_key().public()).to_string();
+
+        // Attempt 1: answer Configure with ok=true and IMMEDIATELY exit (races recovery exit).
+        // Attempt 2+: answer Configure with ok=true and stay alive.
+        let script = format!(
+            r#"#!/bin/sh
+n=0
+if [ -f "{counter}" ]; then
+  n=$(cat "{counter}")
+fi
+n=$((n + 1))
+printf '%s' "$n" > "{counter}"
+while IFS= read -r line <&3; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  printf '{{"id":%s,"ok":true,"running":true,"endpoint_id":"{ep}"}}\n' "$id" >&3
+  if [ "$n" -eq 1 ]; then
+    exit 0
+  fi
+done
+"#,
+            counter = counter_path.display(),
+            ep = ep_id
+        );
+        std::fs::write(&stub_exe, script).unwrap();
+        std::fs::set_permissions(&stub_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let sup = HelperSupervisor::with_backoff(
+            stub_exe,
+            Duration::from_millis(30),
+            |_stream, _gen| {},
+        );
+        let sk = thurm_iroh::generate_secret_key();
+        let want = HelperWant {
+            secret_key_hex: encode_secret_key_hex(&sk),
+            relay_url: None,
+            discovery: false,
+            disable_relay: true,
+            peers: Vec::new(),
+            generation: 1,
+        };
+        {
+            let mut inner = sup.inner.lock();
+            inner.want = Some(want);
+            inner.stopped = false;
+        }
+        sup.schedule_recovery(Duration::from_millis(20));
+
+        // Wait until attempt >= 2 has settled and helper is stably running.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let attempts: usize = std::fs::read_to_string(&counter_path)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+                .unwrap_or(0);
+            if attempts >= 2 && sup.is_running() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "supervisor lost crash notification after quick-exit replacement (attempts={attempts}, status={:?})",
+                sup.status()
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        sup.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

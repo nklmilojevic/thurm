@@ -318,20 +318,15 @@ fn main() {
             log::warn!("wireguard listener failed to start: {e}");
         }
     }
-    // Run Iroh adoption + initial configure in one ordered background worker so an unresponsive
-    // inherited helper can never block starting the local socket accept thread.
+    // Run Iroh adoption + initial configure in one ordered background worker serialized under
+    // `listener_config_lock`, so an unresponsive inherited helper never delays opening the local
+    // socket and a completed `ReloadConfig` can never be overwritten by a stale startup snapshot.
     {
         let d = daemon.clone();
-        let iroh_cfg = daemon.config.read().iroh_listen.clone();
         if let Err(e) = std::thread::Builder::new()
             .name("iroh-startup".into())
             .spawn(move || {
-                if let Some(ih) = iroh_handoff {
-                    d.iroh.adopt(ih);
-                }
-                if let Err(e) = d.iroh.configure(&iroh_cfg) {
-                    log::warn!("iroh listener failed to start: {e}");
-                }
+                d.start_iroh_from_startup(iroh_handoff);
             })
         {
             log::warn!("failed to spawn iroh-startup thread: {e}");
