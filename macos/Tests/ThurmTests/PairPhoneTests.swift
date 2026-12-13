@@ -2114,10 +2114,287 @@ final class PairPhoneTests: XCTestCase {
         )
         XCTAssertEqual(autoIrohCalls, 0)
         if case .manual(_, let cmd) = remoteResults["studio-manual"]?.iroh {
-            XCTAssertEqual(cmd, "thurm iroh authorize iPhone \(validIrohIdB)")
+            XCTAssertEqual(cmd, "thurm iroh authorize -- 'iPhone' \(validIrohIdB)")
         } else {
             XCTFail("expected .manual Iroh instructions, got \(String(describing: remoteResults["studio-manual"]?.iroh))")
         }
+    }
+
+    @MainActor
+    func testManualIrohCommandsQuoteMetacharactersSingleQuotesAndLeadingDashes() {
+        XCTAssertEqual(
+            PhonePairing.manualIrohAuthorizeCommand(device: "iPhone $(id);rm", endpointId: validIrohIdB),
+            "thurm iroh authorize -- 'iPhone $(id);rm' \(validIrohIdB)"
+        )
+        XCTAssertEqual(
+            PhonePairing.manualIrohRevokeCommand(device: "--Nikola's $(id)"),
+            "thurm iroh revoke -- '--Nikola'\\''s $(id)'"
+        )
+
+        // End-to-end manual authorize command through submitDeviceRegistration with shell metacharacters.
+        let manualRemote = PhonePairing.RemoteHost(
+            name: "studio-manual",
+            address: "",
+            port: 22,
+            user: "",
+            hostKeys: [],
+            error: "no SSH",
+            irohEndpointId: validIrohIdA,
+            canManageIroh: false
+        )
+        var remoteResults: [String: PhonePairing.RemoteAuthResult] = [:]
+        PhonePairing.submitDeviceRegistration(
+            text: "thurm-iroh:\(validIrohIdB) --phone;id|echo",
+            localHasSSH: false,
+            localHasTailnet: true,
+            localHasIroh: false,
+            remotes: [manualRemote],
+            shouldTrustSync: false,
+            addLocalSSH: { _, _, _ in XCTFail("no local SSH") },
+            trustLocalSync: { _, _, _ in XCTFail("no sync") },
+            authorizeLocalIroh: { _, _, _ in XCTFail("no local Iroh") },
+            authorizeRemoteSSH: { _, _, _ in XCTFail("no remote SSH") },
+            authorizeRemoteIroh: { _, _, _, _ in XCTFail("no auto remote Iroh") },
+            onMessage: { _ in },
+            onClearInput: {},
+            onRemoteResult: { name, update in
+                var current = remoteResults[name] ?? PhonePairing.RemoteAuthResult()
+                update(&current)
+                remoteResults[name] = current
+            },
+            onBusyChanged: { _ in }
+        )
+        if case .manual(_, let cmd) = remoteResults["studio-manual"]?.iroh {
+            XCTAssertEqual(cmd, "thurm iroh authorize -- '--phone;id|echo' \(validIrohIdB)")
+        } else {
+            XCTFail("expected quoted .manual command, got \(String(describing: remoteResults["studio-manual"]?.iroh))")
+        }
+    }
+
+    @MainActor
+    func testManualIrohHostShowsRegistrationInputAndEnforcesCombinedReadiness() {
+        let manualRemote = PhonePairing.RemoteHost(
+            name: "studio-manual",
+            address: "",
+            port: 22,
+            user: "",
+            hostKeys: [],
+            error: "no SSH",
+            irohEndpointId: validIrohIdA,
+            canManageIroh: false
+        )
+        let sshKey = deviceKey
+        let irohLine = "thurm-iroh:\(validIrohIdB) iPhone"
+        let combined = "\(sshKey)\n\(irohLine)"
+
+        // 1. Tailnet-only Mac + selected manual Iroh-only remote MUST show the Iroh registration input.
+        XCTAssertTrue(PhonePairing.needsIrohRegistration(localHasIroh: false, remotes: [manualRemote]))
+        XCTAssertTrue(PhonePairing.needsDeviceRegistration(localHasSSH: false, localHasIroh: false, remotes: [manualRemote]))
+
+        let tailnetMacIrohOnly = PhonePairing.registrationReadiness(
+            text: irohLine,
+            localHasSSH: false,
+            localHasTailnet: true,
+            localHasIroh: false,
+            remotes: [manualRemote]
+        )
+        XCTAssertTrue(tailnetMacIrohOnly.isReady)
+        XCTAssertNil(tailnetMacIrohOnly.missingMessage)
+
+        let tailnetMacSSHOnly = PhonePairing.registrationReadiness(
+            text: sshKey,
+            localHasSSH: false,
+            localHasTailnet: true,
+            localHasIroh: false,
+            remotes: [manualRemote]
+        )
+        XCTAssertFalse(tailnetMacSSHOnly.isReady)
+        XCTAssertNotNil(tailnetMacSSHOnly.missingMessage)
+
+        // 2. SSH-only Mac + selected manual Iroh-only remote requires BOTH SSH (for Mac) and Iroh (for remote).
+        let sshMacIrohOnly = PhonePairing.registrationReadiness(
+            text: irohLine,
+            localHasSSH: true,
+            localHasTailnet: false,
+            localHasIroh: false,
+            remotes: [manualRemote]
+        )
+        XCTAssertFalse(sshMacIrohOnly.isReady)
+        XCTAssertTrue(sshMacIrohOnly.missingMessage?.contains("this Mac") == true, String(describing: sshMacIrohOnly.missingMessage))
+
+        let sshMacSSHOnly = PhonePairing.registrationReadiness(
+            text: sshKey,
+            localHasSSH: true,
+            localHasTailnet: false,
+            localHasIroh: false,
+            remotes: [manualRemote]
+        )
+        XCTAssertFalse(sshMacSSHOnly.isReady)
+        XCTAssertTrue(sshMacSSHOnly.missingMessage?.contains("studio-manual") == true, String(describing: sshMacSSHOnly.missingMessage))
+
+        let sshMacCombined = PhonePairing.registrationReadiness(
+            text: combined,
+            localHasSSH: true,
+            localHasTailnet: false,
+            localHasIroh: false,
+            remotes: [manualRemote]
+        )
+        XCTAssertTrue(sshMacCombined.isReady)
+        XCTAssertNil(sshMacCombined.missingMessage)
+
+        // Submitting combined paste installs local SSH AND renders the quoted manual Iroh command.
+        var addedLocalSSH = false
+        var remoteResults: [String: PhonePairing.RemoteAuthResult] = [:]
+        PhonePairing.submitDeviceRegistration(
+            text: combined,
+            localHasSSH: true,
+            localHasTailnet: false,
+            localHasIroh: false,
+            remotes: [manualRemote],
+            shouldTrustSync: false,
+            addLocalSSH: { _, _, done in
+                addedLocalSSH = true
+                done(.added(replaced: false))
+            },
+            trustLocalSync: { _, _, _ in XCTFail("no sync") },
+            authorizeLocalIroh: { _, _, _ in XCTFail("no local Iroh") },
+            authorizeRemoteSSH: { _, _, _ in XCTFail("no remote SSH") },
+            authorizeRemoteIroh: { _, _, _, _ in XCTFail("no auto remote Iroh") },
+            onMessage: { _ in },
+            onClearInput: {},
+            onRemoteResult: { name, update in
+                var current = remoteResults[name] ?? PhonePairing.RemoteAuthResult()
+                update(&current)
+                remoteResults[name] = current
+            },
+            onBusyChanged: { _ in }
+        )
+        XCTAssertTrue(addedLocalSSH)
+        if case .manual(_, let cmd) = remoteResults["studio-manual"]?.iroh {
+            XCTAssertEqual(cmd, "thurm iroh authorize -- 'iPhone' \(validIrohIdB)")
+        } else {
+            XCTFail("expected manual Iroh command after local SSH succeeded")
+        }
+    }
+
+    @MainActor
+    func testRevokeRemoteIrohOnlyFetchesAndVerifiesSocketWhenSSHConnectedWithoutExplicitSocket() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let store = PhonePairing.PendingPushRevokesStore(file: dir.appendingPathComponent("pending.json"))
+        // SSH-connected host with Iroh peer, known DaemonId from live tunnel, no explicit socket override.
+        let sshHost = PhonePairing.RemoteHost(
+            name: "devbox",
+            address: "devbox.local",
+            port: 22,
+            user: "me",
+            hostKeys: ["SHA256:abc"],
+            socket: nil,
+            irohEndpointId: validIrohIdA,
+            canManageIroh: true,
+            managementKey: "remote:devbox\0me@devbox.local:22\0",
+            daemonId: "daemon-devbox-1",
+            verifiedRemoteSocket: nil
+        )
+
+        // 1. Mismatched DaemonId from SSH identity lookup MUST fail closed without saving or revoking.
+        var savedSocket: String?
+        var revokedTargets: [PhonePairing.PendingPushRevokesStore.PendingRevokeTarget] = []
+        var mismatchResult: PhonePairing.RevokeResult?
+        PhonePairing.revokeRemoteIrohOnly(
+            device: "iPhone",
+            host: sshHost,
+            pendingStore: store,
+            fetchIdentity: { _, done in
+                done(.verified(daemonId: "daemon-other-999", remoteSocket: "/run/user/1000/other.sock"))
+            },
+            onVerifiedSocket: { savedSocket = $0 },
+            revokePhone: { target, done in
+                revokedTargets.append(target)
+                done(.success)
+            },
+            completion: { mismatchResult = $0 }
+        )
+        XCTAssertNil(savedSocket, "mismatched daemon identity must not save remote socket")
+        XCTAssertTrue(revokedTargets.isEmpty, "mismatched daemon identity must not send revocation")
+        XCTAssertEqual(store.managementTargets(for: "devbox"), [], "mismatched identity must not queue pending revoke")
+        if case .failed(let msg) = mismatchResult {
+            XCTAssertTrue(msg.contains("daemon-other-999"), msg)
+        } else {
+            XCTFail("expected .failed on daemon mismatch, got \(String(describing: mismatchResult))")
+        }
+
+        // 2. Matching DaemonId saves the exact socket (preserving trailing whitespace!) and revokes.
+        let exactSocket = "/run/user/1000/thurm.sock "
+        var okResult: PhonePairing.RevokeResult?
+        PhonePairing.revokeRemoteIrohOnly(
+            device: "iPhone",
+            host: sshHost,
+            pendingStore: store,
+            fetchIdentity: { _, done in
+                done(.verified(daemonId: "daemon-devbox-1", remoteSocket: exactSocket))
+            },
+            onVerifiedSocket: { savedSocket = $0 },
+            revokePhone: { target, done in
+                revokedTargets.append(target)
+                done(.success)
+            },
+            completion: { okResult = $0 }
+        )
+        XCTAssertEqual(savedSocket, exactSocket, "exact socket including trailing whitespace must be preserved")
+        XCTAssertEqual(revokedTargets.count, 1)
+        XCTAssertEqual(revokedTargets.first?.expectedDaemonId, "daemon-devbox-1")
+        XCTAssertEqual(revokedTargets.first?.expectedRemoteSocket, exactSocket)
+        if case .revoked = okResult {} else {
+            XCTFail("expected .revoked, got \(String(describing: okResult))")
+        }
+        XCTAssertEqual(store.managementTargets(for: "devbox"), [])
+    }
+
+    @MainActor
+    func testRequestRemoteDaemonIdentityAndManagementRevokePreserveTrailingWhitespaceSocket() {
+        let exactSocket = "/run/user/1000/thurm.sock "
+        XCTAssertNil(PhonePairing.nonBlankSocket(nil))
+        XCTAssertNil(PhonePairing.nonBlankSocket("   \t\n "))
+        XCTAssertEqual(PhonePairing.nonBlankSocket(exactSocket), exactSocket)
+
+        let idExp = expectation(description: "identity preserves trailing space")
+        var idOutcome: PhonePairing.RemoteDaemonIdentityOutcome?
+        PhonePairing.requestRemoteDaemonIdentity(
+            host: "ws-box",
+            remoteCallRaw: { _ in
+                #"{"daemon_id":"daemon-ws","remote_socket":"/run/user/1000/thurm.sock "}"#
+            },
+            done: { res in
+                idOutcome = res
+                idExp.fulfill()
+            }
+        )
+        wait(for: [idExp], timeout: 2)
+        XCTAssertEqual(idOutcome, .verified(daemonId: "daemon-ws", remoteSocket: exactSocket))
+
+        let revExp = expectation(description: "revoke preserves trailing space")
+        var sentReq: String?
+        let target = PhonePairing.PendingPushRevokesStore.PendingRevokeTarget(
+            host: "ws-box",
+            device: "iPhone",
+            viaManagementRoute: true,
+            expectedDaemonId: "daemon-ws",
+            expectedRemoteSocket: exactSocket
+        )
+        PhonePairing.requestRevokeRemotePhoneViaManagement(
+            target: target,
+            remoteCallRaw: { req in
+                sentReq = req
+                return #"{"ok":true}"#
+            },
+            done: { _ in revExp.fulfill() }
+        )
+        wait(for: [revExp], timeout: 2)
+        let decoded = sentReq.flatMap(JSON.decode) as? [String: Any]
+        XCTAssertEqual(decoded?["expected_remote_socket"] as? String, exactSocket)
     }
 
     @MainActor

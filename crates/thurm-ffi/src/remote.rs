@@ -2193,8 +2193,7 @@ fn call(c: Call) -> Result<Value, String> {
                 remote
                     .socket
                     .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
+                    .filter(|s| !s.trim().is_empty())
                     .map(str::to_owned)
             });
             if let Some(sock) = resolved_socket {
@@ -2247,8 +2246,7 @@ fn call(c: Call) -> Result<Value, String> {
                 })?;
             let expected_sock = expected_remote_socket
                 .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
+                .filter(|s| !s.trim().is_empty())
                 .ok_or_else(|| {
                     format!(
                         "remote socket mismatch: expected_remote_socket is required to revoke on \

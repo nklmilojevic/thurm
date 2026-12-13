@@ -1044,8 +1044,7 @@ pub fn daemon_identity_on_remote(
     let daemon_id = session.daemon_id()?;
     let remote_socket = session
         .remote_socket()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .map(str::to_owned)
         .ok_or_else(|| format!("could not determine remote daemon socket on {host_label}"))?;
     Ok(RemoteDaemonIdentityResult {
@@ -1063,11 +1062,10 @@ pub fn resolve_remote_socket(
 ) -> Result<String, String> {
     match configured_socket {
         Some(s) => {
-            let trimmed = s.trim();
-            if trimmed.is_empty() {
+            if s.trim().is_empty() {
                 Err(format!("configured remote socket for {host_label} is empty"))
             } else {
-                Ok(trimmed.to_owned())
+                Ok(s.to_owned())
             }
         }
         None => {
@@ -1106,8 +1104,7 @@ pub fn revoke_phone_on_remote(
                 .to_owned()
         })?;
     let expected_sock = expected_remote_socket
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| {
             "remote socket mismatch: expected_remote_socket is required for remote revocation"
                 .to_owned()
@@ -3064,20 +3061,14 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize};
         use thurm_proto::{Envelope, PROTOCOL_VERSION, ServerMessage, codec};
 
-        let dir = std::env::temp_dir().join(format!(
-            "thurm-pair-socket-pin-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = std::env::temp_dir().join(format!("tp-sp-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let harness = FakeSshTunnelHarness::new(&dir);
 
         let ep_a = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
-        let sock_a = dir.join("daemon-a.sock");
-        let sock_b = dir.join("daemon-b.sock");
+        let sock_a = dir.join("a.sock");
+        let sock_b = dir.join("b.sock");
         let stop = Arc::new(AtomicBool::new(false));
         let revokes_b = Arc::new(AtomicUsize::new(0));
 
@@ -3224,20 +3215,14 @@ mod tests {
         use std::sync::atomic::AtomicBool;
         use thurm_proto::{Envelope, PROTOCOL_VERSION, ServerMessage, codec};
 
-        let dir = std::env::temp_dir().join(format!(
-            "thurm-pair-disabled-iroh-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = std::env::temp_dir().join(format!("tp-di-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let harness = FakeSshTunnelHarness::new(&dir);
 
         let server_ep = "ae58ff8833241ac82d6ff7611046ed67b5072d142c588d0063e942d9a75502b6";
         let phone_ep = "1b4b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef";
-        let sock = dir.join("daemon.sock");
+        let sock = dir.join("d.sock");
         let stop = Arc::new(AtomicBool::new(false));
         let listener_enabled = Arc::new(AtomicBool::new(true));
         let peers = Arc::new(Mutex::new(vec![thurm_proto::IrohPeerInfo {
@@ -3374,17 +3359,11 @@ mod tests {
         use std::sync::atomic::{AtomicBool, AtomicUsize};
         use thurm_proto::{Envelope, PROTOCOL_VERSION, ServerMessage, codec};
 
-        let dir = std::env::temp_dir().join(format!(
-            "thurm-pair-old-daemon-id-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let dir = std::env::temp_dir().join(format!("tp-od-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let harness = FakeSshTunnelHarness::new(&dir);
-        let sock = dir.join("old-daemon.sock");
+        let sock = dir.join("o.sock");
         let stop = Arc::new(AtomicBool::new(false));
         let revokes = Arc::new(AtomicUsize::new(0));
 
@@ -3457,6 +3436,135 @@ mod tests {
 
         stop.store(true, Ordering::Release);
         daemon.join().unwrap();
+        drop(harness);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revoke_phone_on_remote_preserves_exact_trailing_whitespace_in_socket_pins() {
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+        use thurm_proto::{Envelope, PROTOCOL_VERSION, ServerMessage, codec};
+
+        let dir = std::env::temp_dir().join(format!("tp-ws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let harness = FakeSshTunnelHarness::new(&dir);
+        let sock_plain = dir.join("d.sock");
+        let sock_trailing = dir.join("d.sock ");
+        let stop = Arc::new(AtomicBool::new(false));
+        let revokes_plain = Arc::new(AtomicUsize::new(0));
+        let revokes_trailing = Arc::new(AtomicUsize::new(0));
+
+        let spawn_mock = |path: PathBuf, stop: Arc<AtomicBool>, revokes: Arc<AtomicUsize>| {
+            let ln = UnixListener::bind(&path).unwrap();
+            ln.set_nonblocking(true).unwrap();
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Acquire) {
+                    match ln.accept() {
+                        Ok((mut stream, _)) => {
+                            let _ = stream.set_nonblocking(false);
+                            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut stream) {
+                                let result = match env.request {
+                                    Request::Hello { .. } => Ok(Response::Hello {
+                                        version: PROTOCOL_VERSION,
+                                        daemon_pid: std::process::id(),
+                                        restored: false,
+                                        build: "0.40.0".into(),
+                                        capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()],
+                                    }),
+                                    Request::DaemonId => Ok(Response::Text("shared-daemon-id".into())),
+                                    Request::RevokePhone { .. } => {
+                                        revokes.fetch_add(1, Ordering::SeqCst);
+                                        Ok(Response::Ok)
+                                    }
+                                    other => Err(format!("unexpected request: {other:?}")),
+                                };
+                                if codec::write_message(
+                                    &mut stream,
+                                    &ServerMessage::Response { id: env.id, result },
+                                )
+                                .is_err()
+                                {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+        };
+
+        let t_plain = spawn_mock(sock_plain.clone(), Arc::clone(&stop), Arc::clone(&revokes_plain));
+        let t_trailing = spawn_mock(
+            sock_trailing.clone(),
+            Arc::clone(&stop),
+            Arc::clone(&revokes_trailing),
+        );
+
+        let plain_str = sock_plain.to_str().unwrap();
+        let trailing_str = sock_trailing.to_str().unwrap();
+        assert_eq!(trailing_str, format!("{plain_str} "));
+
+        // Blank socket still fails closed.
+        assert!(resolve_remote_socket(&harness.ssh, "box", Some("   \t ")).is_err());
+
+        // Discovery preserves the exact trailing space.
+        let id_trailing = daemon_identity_on_remote(&harness.ssh, "box", Some(trailing_str)).unwrap();
+        assert_eq!(id_trailing.daemon_id, "shared-daemon-id");
+        assert_eq!(id_trailing.remote_socket, trailing_str);
+
+        // Pin for `d.sock ` MUST reject `d.sock` even though both share the same DaemonId!
+        let err_plain = revoke_phone_on_remote(
+            &harness.ssh,
+            "box",
+            Some(plain_str),
+            "iPhone",
+            Some(&id_trailing.daemon_id),
+            None,
+            Some(&id_trailing.remote_socket),
+        )
+        .unwrap_err();
+        assert!(err_plain.contains("remote socket mismatch"), "{err_plain}");
+        assert_eq!(revokes_plain.load(Ordering::SeqCst), 0);
+        assert_eq!(revokes_trailing.load(Ordering::SeqCst), 0);
+
+        // Pin for `d.sock` MUST also reject `d.sock `.
+        let err_trailing = revoke_phone_on_remote(
+            &harness.ssh,
+            "box",
+            Some(trailing_str),
+            "iPhone",
+            Some("shared-daemon-id"),
+            None,
+            Some(plain_str),
+        )
+        .unwrap_err();
+        assert!(err_trailing.contains("remote socket mismatch"), "{err_trailing}");
+        assert_eq!(revokes_plain.load(Ordering::SeqCst), 0);
+        assert_eq!(revokes_trailing.load(Ordering::SeqCst), 0);
+
+        // Exact match (`d.sock ` == `d.sock `) succeeds on the trailing-space daemon ONLY.
+        revoke_phone_on_remote(
+            &harness.ssh,
+            "box",
+            Some(trailing_str),
+            "iPhone",
+            Some(&id_trailing.daemon_id),
+            None,
+            Some(&id_trailing.remote_socket),
+        )
+        .unwrap();
+        assert_eq!(revokes_plain.load(Ordering::SeqCst), 0);
+        assert_eq!(revokes_trailing.load(Ordering::SeqCst), 1);
+
+        stop.store(true, Ordering::Release);
+        t_plain.join().unwrap();
+        t_trailing.join().unwrap();
         drop(harness);
         let _ = std::fs::remove_dir_all(&dir);
     }
