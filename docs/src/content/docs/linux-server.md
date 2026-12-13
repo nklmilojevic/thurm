@@ -121,6 +121,24 @@ The in-tunnel TCP listener admits only peers listed in
 It listens on `port`. Client profiles on macOS or iOS connect to it with
 [`[wireguard.<name>]`](/remote/#wireguard).
 
+## Iroh listener
+
+`thurmd` can accept peer-to-peer Iroh QUIC connections without Tailscale, port
+forwarding, or a public IP address. Enable it on the server, print the server's
+`EndpointId`, and authorize each desktop or mobile client:
+
+```sh
+thurm iroh enable
+thurm iroh id
+thurm iroh authorize laptop CLIENT_ENDPOINT_ID
+```
+
+The listener runs in an isolated helper process (`thurmd --iroh-helper`) and
+admits only authorized Ed25519 peers. To use a private relay instead of n0's
+public relay fleet, pass `--relay https://relay.example.com --no-discovery` to
+`thurm iroh enable` and see [Self-Hosted Iroh Relay](/iroh-relay/). For desktop,
+iOS, and browser `#iroh=` setup, see [Iroh](/remote/#iroh).
+
 ## Web Cockpit and share links
 
 To turn on the embedded Tailscale node and the Web Cockpit on a Linux server,

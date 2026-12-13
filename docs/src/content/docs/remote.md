@@ -14,19 +14,21 @@ computer sleeps, changes networks, or quits.
 See [Use Thurm](/usage/) for the full list of shortcuts.
 
 For `thurmd` hosts (`mode = "thurmd"`, the default), the connection runs over the
-system `ssh` (one tunnel per host), over Tailscale, or through a [userspace
-WireGuard profile](#wireguard). For hosts without `thurmd`,
-[`mode = "direct"`](#direct-ssh-and-mosh) uses Thurm's pure-Rust SSH and Mosh
-engine. Your phone and other devices can reach a `thurmd` daemon over
-Tailscale without ssh. See [Serve over Tailscale](#serve-over-tailscale). This
-Mac can also reach a daemon that serves over Tailscale. See
-[Reach a host over Tailscale](#reach-a-host-over-tailscale).
+system `ssh` (one tunnel per host), over Tailscale, peer-to-peer over
+[Iroh](#iroh), or through a [userspace WireGuard profile](#wireguard). For hosts
+without `thurmd`, [`mode = "direct"`](#direct-ssh-and-mosh) uses Thurm's
+pure-Rust SSH and Mosh engine. Your phone and other devices can reach a `thurmd`
+daemon without ssh over Tailscale (see
+[Serve over Tailscale](#serve-over-tailscale)) or over Iroh (see [Iroh](#iroh)).
+This Mac can also reach a daemon that serves over Tailscale (see
+[Reach a host over Tailscale](#reach-a-host-over-tailscale)) or over Iroh.
 
 ## Add a host
 
 ```sh
 thurm remote add devbox me@devbox.example.org
 thurm remote add bastion bastion.YOUR-TAILNET.ts.net
+thurm remote add studio --iroh 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 ```
 
 `thurm remote add NAME ADDRESS` takes one address and picks the connection from
@@ -64,6 +66,7 @@ host = "me@devbox.example.org"   # a Host alias, user@host, or ssh://user@host:p
 # clipboard_read = "ask"   # "ask", "always" or "never"
 # forward_links = true     # ⌘-click on a localhost link forwards that port here
 # tailnet = "wss://devbox.YOUR-TAILNET.ts.net/v1/connect"   # over Tailscale instead of ssh
+# iroh = { endpoint_id = "0123456789abcdef..." }            # over Iroh QUIC instead of ssh (optional relay_url)
 # wireguard = "office"     # route SSH/Mosh through [wireguard.office]
 # icon = "server"          # sidebar icon preset or SF Symbol
 # mode = "thurmd"          # "thurmd" (default) or "direct" (pure-Rust SSH/Mosh)
@@ -333,6 +336,51 @@ fragment. The page removes it from the browser address bar with
 banner that counts down to expiry. Shares require `thurm tailscale on` with
 HTTPS ready, and `tailscale.web = true`.
 
+#### Connect over Iroh
+
+The Web Cockpit also includes a lazy-loaded browser Iroh QUIC transport
+(`thurm-web-iroh`). Ordinary Cockpit URLs and `/s/<share_id>` share links keep
+using WebSockets and never download the Iroh module.
+
+To connect a browser directly to a daemon serving over [Iroh](#iroh), open the
+Cockpit URL with a `#iroh=` fragment:
+
+```text
+https://thurm.YOUR-TAILNET.ts.net/#iroh=<64-hex-host-endpoint-id>
+https://thurm.YOUR-TAILNET.ts.net/#iroh=<64-hex-host-endpoint-id>&relay=https%3A%2F%2Frelay.example.com
+```
+
+Keeping the target `EndpointId` and optional `relay` parameter in the URL
+fragment prevents browsers from sending them in HTTP request paths.
+
+- **Browser identity and authorization.** On first Iroh use, the browser
+  generates a 32-byte Ed25519 seed and stores it in `localStorage`. If the
+  daemon does not recognize that browser yet, the Cockpit stops reconnecting and
+  shows a banner with the exact `thurm iroh authorize` command to run on the
+  host, plus a **Retry** button.
+- **Single-tab ownership.** Only one browser tab uses a given browser Iroh
+  identity at a time (coordinated through the browser Web Locks API). Opening a
+  second tab with the same identity shows a tab conflict banner instead of
+  evicting the active tab's relay registration.
+- **Content Security Policy on Tailscale-served Cockpit.** By default,
+  `thurm-tailnet` serves the Cockpit with a strict same-origin WebSocket-only
+  `connect-src` policy. To allow `#iroh=` connections from a Tailscale-served
+  Cockpit page, list the exact `https://` relay and discovery origins in
+  `tailscale.web_iroh_connect_origins`:
+
+```toml
+[tailscale]
+enabled = true
+web = true
+web_iroh_connect_origins = [
+  "https://relay.example.com",
+  "https://dns.iroh.link",
+]
+```
+
+Leave `web_iroh_connect_origins` empty when you do not use `#iroh=` from a
+Tailscale-served Cockpit.
+
 | Command | What it does |
 | --- | --- |
 | `thurm tailscale status` | State, address, account, and the sign-in link while one is needed |
@@ -491,6 +539,94 @@ thurm wireguard remove office --force
 
 To let a Linux or Mac `thurmd` daemon accept inbound WireGuard peers directly,
 see [WireGuard listener](/linux-server/#wireguard-listener).
+
+## Iroh
+
+`thurmd` can accept peer-to-peer QUIC connections (`ALPN thurm/1`) over Iroh
+with automatic NAT traversal and relay fallback. Traffic is end-to-end encrypted
+with TLS 1.3 and mutually authenticated by 64-character lowercase hexadecimal
+Ed25519 `EndpointId`s. On the daemon host, the Iroh endpoint runs in an isolated
+helper process (`thurmd --iroh-helper`) that passes accepted streams to `thurmd`
+over a private Unix socket.
+
+### Enable Iroh on a host
+
+Turn on the daemon's Iroh listener with the CLI, or in
+**Settings › Remotes › Iroh** (**Serve over Iroh**):
+
+```sh
+thurm iroh enable
+thurm iroh id
+thurm iroh status
+```
+
+The first enable generates a `0600` Ed25519 key at `~/.config/thurm/iroh.key`
+(override with `iroh.listen.secret_key_file`). By default, `[iroh.listen]` uses
+public Pkarr and DNS discovery (`discovery = true`) and n0's public relay fleet.
+To point the daemon at a private relay, pass `--relay` and optionally
+`--no-discovery`:
+
+```sh
+thurm iroh enable --relay https://relay.example.com --no-discovery
+thurm iroh relay-check https://relay.example.com
+```
+
+See [Self-Hosted Iroh Relay](/iroh-relay/) to run your own `thurm-iroh-relay`
+server. Run `thurm iroh disable` to turn `[iroh.listen]` off and reload the
+daemon.
+
+### Authorize and revoke clients
+
+An Iroh daemon fails closed and refuses every peer that is not allowlisted.
+Clients can be authorized in three ways:
+
+- **Desktop clients.** Print the client machine's `EndpointId` with
+  `thurm iroh id --client`, then authorize it on the host:
+
+  ```sh
+  thurm iroh authorize laptop CLIENT_ENDPOINT_ID
+  ```
+
+- **iPhone and iPad.** When a Mac or connected remote host is serving over Iroh,
+  **Thurm › Remotes… › Pair iPhone…** includes its Iroh `EndpointId` (and custom
+  relay URL, if set) in the pairing code and authorizes the phone's Keychain
+  `EndpointId` when you complete pairing.
+- **Static config peers.** Add `[[iroh.listen.peers]]` entries with `name` and
+  `endpoint_id` in `~/.config/thurm/config.toml` (up to 64 static peers).
+
+CLI-authorized and paired peers are stored in `~/.config/thurm/iroh-peers.json`
+with `0600` permissions. To revoke a paired peer and immediately close its
+active Iroh sessions, run:
+
+```sh
+thurm iroh revoke laptop
+```
+
+Revoking a phone from **Pair iPhone…** also revokes its Iroh authorization and
+closes active sessions.
+
+### Reach a host over Iroh
+
+After authorizing your desktop client on the host, add the host with `--iroh`:
+
+```sh
+thurm remote add devbox --iroh HOST_ENDPOINT_ID
+thurm remote add devbox --iroh HOST_ENDPOINT_ID --iroh-relay https://relay.example.com
+```
+
+You can combine `--iroh` with an SSH target so `thurm remote doctor`,
+`thurm remote install`, and `thurm handoff` keep working over SSH while live
+terminal sessions run over Iroh:
+
+```sh
+thurm remote add devbox me@devbox.example.org --iroh HOST_ENDPOINT_ID
+```
+
+`--iroh` requires `mode = "thurmd"` and cannot be combined with `--tailnet` or
+`--wireguard`. `--iroh-relay` requires `--iroh`.
+
+You can also connect from a browser using the Web Cockpit's `#iroh=` fragment.
+See [Connect over Iroh](#connect-over-iroh).
 
 ## What runs where
 
@@ -848,6 +984,13 @@ host cannot reach the Mac's disk, clipboard, or credentials unless you act:
 - **Over Tailscale.** The host admits this Mac by its Tailscale identity. On
   this Mac, the tunnel's socket and Thurm's dial socket (next to the daemon's)
   are yours alone, and the dial socket reaches tailnet devices only.
+- **Over Iroh.** Every connection is end-to-end encrypted with QUIC TLS 1.3 and
+  mutually authenticated by Ed25519 `EndpointId`. The daemon rejects unknown
+  peers before accepting streams, runs the QUIC listener in an isolated helper
+  process (`thurmd --iroh-helper`), keeps its private key (`iroh.key`) and
+  paired-peer registry (`iroh-peers.json`) at `0600` with `O_NOFOLLOW`, and
+  terminates active sessions immediately on `thurm iroh revoke` or phone
+  revocation.
 
 ## Troubleshooting
 
