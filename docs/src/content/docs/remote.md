@@ -38,6 +38,10 @@ the tailnet. See [Reach a host over Tailscale](#reach-a-host-over-tailscale).
 The command refuses an address with a port but no scheme, and the error spells
 out both readings.
 
+For Iroh, pass `--iroh ENDPOINT_ID` with the 64-character hex ID from
+`thurm iroh id` on the host. An SSH `ADDRESS` is optional; see
+[Reach a host over Iroh](#reach-a-host-over-iroh).
+
 Over ssh, the command connects once, shows the host's platform, offers to
 install this build of Thurm there, and writes the entry to your config. Then it
 checks everything else the host needs and offers each fix. See
@@ -354,19 +358,40 @@ Keeping the target `EndpointId` and optional `relay` parameter in the URL
 fragment prevents browsers from sending them in HTTP request paths.
 
 - **Browser identity and authorization.** On first Iroh use, the browser
-  generates a 32-byte Ed25519 seed and stores it in `localStorage`. If the
-  daemon does not recognize that browser yet, the Cockpit stops reconnecting and
-  shows a banner with the exact `thurm iroh authorize` command to run on the
-  host, plus a **Retry** button.
-- **Single-tab ownership.** Only one browser tab uses a given browser Iroh
-  identity at a time (coordinated through the browser Web Locks API). Opening a
-  second tab with the same identity shows a tab conflict banner instead of
-  evicting the active tab's relay registration.
+  generates a 32-byte Ed25519 seed and stores it in `localStorage` when
+  available. If storage is blocked or writing fails, the identity lasts only
+  until the page is reloaded or closed. If the daemon does not recognize the
+  browser yet, the Cockpit stops reconnecting and shows a banner with the exact
+  `thurm iroh authorize` command to run on the host, plus a **Retry** button. If
+  your self-hosted relay uses a peer allowlist, add the browser's `EndpointId`
+  from that command to the relay's allowlist too, then retry.
+- **Single-tab ownership.** When the browser's Web Locks API is available and
+  working, only one tab can use a given browser Iroh identity at a time. A
+  second tab shows a tab conflict banner instead of evicting the active tab's
+  relay registration. Without working Web Locks, use only one Iroh tab per
+  identity.
 - **Content Security Policy on Tailscale-served Cockpit.** By default,
   `thurm-tailnet` serves the Cockpit with a strict same-origin WebSocket-only
   `connect-src` policy. To allow `#iroh=` connections from a Tailscale-served
   Cockpit page, list the exact `https://` relay and discovery origins in
-  `tailscale.web_iroh_connect_origins`:
+  `tailscale.web_iroh_connect_origins`.
+
+  For default n0 relays (`#iroh=<endpoint-id>` without `relay=`):
+
+```toml
+[tailscale]
+enabled = true
+web = true
+web_iroh_connect_origins = [
+  "https://dns.iroh.link",
+  "https://use1-1.relay.n0.iroh.link.",
+  "https://usw1-1.relay.n0.iroh.link.",
+  "https://euc1-1.relay.n0.iroh.link.",
+  "https://aps1-1.relay.n0.iroh.link.",
+]
+```
+
+  For an explicit custom relay (`#iroh=<endpoint-id>&relay=...`):
 
 ```toml
 [tailscale]
@@ -560,8 +585,10 @@ thurm iroh id
 thurm iroh status
 ```
 
-The first enable generates a `0600` Ed25519 key at `~/.config/thurm/iroh.key`
-(override with `iroh.listen.secret_key_file`). By default, `[iroh.listen]` uses
+On first startup of the listener, the daemon creates a `0600` Ed25519 key at
+`~/.config/thurm/iroh.key` by default. To use an existing key instead, set
+`iroh.listen.secret_key_file` to a `0600` private key file owned by the daemon
+user. By default, `[iroh.listen]` uses
 public Pkarr and DNS discovery (`discovery = true`) and n0's public relay fleet.
 To point the daemon at a private relay, pass `--relay` and optionally
 `--no-discovery`:
@@ -587,23 +614,31 @@ Clients can be authorized in three ways:
   thurm iroh authorize laptop CLIENT_ENDPOINT_ID
   ```
 
-- **iPhone and iPad.** When a Mac or connected remote host is serving over Iroh,
-  **Thurm › Remotes… › Pair iPhone…** includes its Iroh `EndpointId` (and custom
-  relay URL, if set) in the pairing code and authorizes the phone's Keychain
-  `EndpointId` when you complete pairing.
+- **iPhone and iPad.** In **Thurm › Remotes… › Pair iPhone…**, the pairing code
+  includes the Iroh `EndpointId` and any custom relay URL for hosts that serve
+  over Iroh. The Mac authorizes the phone's Iroh identity on the local daemon
+  and on remotes that have an SSH management target. For a remote without an SSH
+  management target, run the `thurm iroh authorize` command shown by the pairing
+  dialog on that host.
 - **Static config peers.** Add `[[iroh.listen.peers]]` entries with `name` and
   `endpoint_id` in `~/.config/thurm/config.toml` (up to 64 static peers).
 
 CLI-authorized and paired peers are stored in `~/.config/thurm/iroh-peers.json`
-with `0600` permissions. To revoke a paired peer and immediately close its
-active Iroh sessions, run:
+with `0600` permissions. `thurm iroh revoke NAME` removes every pairing with
+that name and closes active Iroh sessions for endpoints that are no longer
+allowlisted. Use distinct names when you need to revoke clients independently:
 
 ```sh
 thurm iroh revoke laptop
 ```
 
-Revoking a phone from **Pair iPhone…** also revokes its Iroh authorization and
-closes active sessions.
+If an endpoint is also listed in `[[iroh.listen.peers]]`, CLI or phone
+revocation does not disconnect it; remove its `config.toml` entry and reload the
+daemon to revoke access.
+
+Revoking a phone from **Pair iPhone…** also removes its Iroh pairing on the
+local Mac and on remotes that the Mac can manage over SSH. If a remote has no
+SSH management target, run `thurm iroh revoke PHONE_NAME` on the remote itself.
 
 ### Reach a host over Iroh
 
@@ -989,8 +1024,9 @@ host cannot reach the Mac's disk, clipboard, or credentials unless you act:
   peers before accepting streams, runs the QUIC listener in an isolated helper
   process (`thurmd --iroh-helper`), keeps its private key (`iroh.key`) and
   paired-peer registry (`iroh-peers.json`) at `0600` with `O_NOFOLLOW`, and
-  terminates active sessions immediately on `thurm iroh revoke` or phone
-  revocation.
+  closes active Iroh sessions when CLI or phone revocation removes an endpoint
+  from the allowlist. If an endpoint is also listed in `[[iroh.listen.peers]]`,
+  remove that entry and reload the daemon to revoke access.
 
 ## Troubleshooting
 

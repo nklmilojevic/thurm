@@ -75,7 +75,8 @@ turn notifications off.
 
 ## Pair the iPhone
 
-You can pair the phone in two ways, and it can use either or both.
+You can pair the phone over Tailscale, SSH, or Iroh, and it can use any
+combination of them.
 
 **Over Tailscale, from the host.** When the host is on your tailnet and serves
 over Tailscale (see [Remote](/remote/#serve-over-tailscale)), run:
@@ -95,6 +96,15 @@ key the phone shows to the host's `authorized_keys`. A key added this way carrie
 the `restrict` option, which blocks terminals. The phone can reach the host but
 cannot open a shell there. For a host the phone should open
 shells on, add the key yourself without `restrict`, or use the Tailscale route.
+
+**Over Iroh, through a Mac.** Enable the [Iroh listener](#iroh-listener) on the
+Linux host and connect your Mac to it before opening
+**Thurm › Remotes… › Pair iPhone…**. The Mac includes the host's Iroh
+`EndpointId` (and custom relay URL, if set) in the pairing code and authorizes
+the phone on remotes that have an SSH management target. For an Iroh-only remote
+without an SSH management target, run the `thurm iroh authorize` command shown
+by the pairing dialog on the Linux host. See
+[Authorize and revoke clients](/remote/#authorize-and-revoke-clients).
 
 ## WireGuard listener
 
