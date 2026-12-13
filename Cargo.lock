@@ -1347,8 +1347,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ff2abc00be7fca6ebc474524697ae276ad847ad0a6b3faa4bcb027e9a4614ad0"
 dependencies = [
  "cfg-if",
+ "js-sys",
  "libc",
  "wasi",
+ "wasm-bindgen",
 ]
 
 [[package]]
@@ -2663,6 +2665,7 @@ dependencies = [
  "lru-slab",
  "rand",
  "rand_pcg",
+ "ring",
  "rustc-hash",
  "rustls",
  "rustls-pki-types",
@@ -3619,6 +3622,7 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -4623,6 +4627,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "thurm-web-iroh"
+version = "0.40.0"
+dependencies = [
+ "futures-channel",
+ "futures-util",
+ "getrandom 0.4.3",
+ "iroh",
+ "js-sys",
+ "ring",
+ "thurm-config",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "zeroize",
+]
+
+[[package]]
 name = "thurm-wg"
 version = "0.40.0"
 dependencies = [
@@ -4779,6 +4799,7 @@ dependencies = [
  "http",
  "httparse",
  "rand",
+ "ring",
  "rustls-pki-types",
  "sha1_smol",
  "simdutf8",

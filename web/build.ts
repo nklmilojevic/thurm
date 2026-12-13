@@ -1,9 +1,9 @@
 // Builds the web client into tailnet/internal/web/dist, which thurm-tailnet embeds: `just web`
-// runs it after wasm-bindgen has written pkg/. Assets get content-hashed names (served as
-// immutable) and .br / .gz copies; index.html names them.
+// runs it after wasm-bindgen has written pkg/ (and optional lazy pkg-iroh/). Assets get
+// content-hashed names (served as immutable) and .br / .gz copies; index.html names them.
 import { brotliCompressSync, constants, gzipSync } from "node:zlib";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, extname, join } from "node:path";
 
 const root = import.meta.dir;
@@ -44,6 +44,22 @@ async function bundle(entry: string, define: Record<string, string> = {}): Promi
 const wasm = asset("thurm_web", ".wasm", readFileSync(join(root, "pkg/thurm_web_bg.wasm")));
 const clock = asset("clock", ".js", await bundle("src/clock.ts"));
 
+const lazyAssets = new Set<string>();
+let irohModule = "";
+const irohWasmPath = join(root, "pkg-iroh/thurm_web_iroh_bg.wasm");
+if (existsSync(irohWasmPath)) {
+  const irohWasm = asset("thurm_web_iroh", ".wasm", readFileSync(irohWasmPath));
+  irohModule = asset(
+    "iroh",
+    ".js",
+    await bundle("src/iroh-loader.ts", {
+      __IROH_WASM_URL__: JSON.stringify(irohWasm),
+    }),
+  );
+  lazyAssets.add(basename(irohWasm));
+  lazyAssets.add(basename(irohModule));
+}
+
 const font = (style: string) =>
   asset(
     `jetbrains-mono-${style}`,
@@ -66,6 +82,7 @@ const app = asset(
   await bundle("src/main.ts", {
     __WASM_URL__: JSON.stringify(wasm),
     __CLOCK_URL__: JSON.stringify(clock),
+    __IROH_MODULE_URL__: JSON.stringify(irohModule),
   }),
 );
 
@@ -77,7 +94,9 @@ writeFileSync(
 );
 
 // Precompressed copies the server picks by Accept-Encoding.
-let total = 0;
+// Core budget counts only assets loaded on initial page open (never the lazy-loaded #iroh chunk).
+let coreTotal = 0;
+let irohTotal = 0;
 for (const dir of [out, assets]) {
   for (const name of readdirSync(dir)) {
     if (![".html", ".js", ".css", ".wasm"].includes(extname(name))) continue;
@@ -87,15 +106,27 @@ for (const dir of [out, assets]) {
     });
     writeFileSync(join(dir, `${name}.br`), br);
     writeFileSync(join(dir, `${name}.gz`), gzipSync(data, { level: 9 }));
-    total += br.length;
+    if (dir === assets && lazyAssets.has(name)) {
+      irohTotal += br.length;
+    } else {
+      coreTotal += br.length;
+    }
   }
 }
 for (const name of readdirSync(assets).filter((n) => extname(n) === ".woff2")) {
-  total += readFileSync(join(assets, name)).length;
+  coreTotal += readFileSync(join(assets, name)).length;
 }
-console.log(`web client: ${out} (${Math.round(total / 1024)} KiB over the wire with brotli)`);
+const irohSummary = irohTotal > 0 ? `, ${Math.round(irohTotal / 1024)} KiB lazy iroh` : "";
+console.log(
+  `web client: ${out} (${Math.round(coreTotal / 1024)} KiB core${irohSummary} over the wire with brotli)`,
+);
 const budget = Number(process.env.THURM_WEB_BUDGET_KIB ?? 0);
-if (budget && total / 1024 > budget) {
-  console.error(`over the ${budget} KiB budget (${basename(out)})`);
+if (budget && coreTotal / 1024 > budget) {
+  console.error(`over the ${budget} KiB core budget (${basename(out)})`);
+  process.exit(1);
+}
+const irohBudget = Number(process.env.THURM_WEB_IROH_BUDGET_KIB ?? 0);
+if (irohBudget && irohTotal / 1024 > irohBudget) {
+  console.error(`over the ${irohBudget} KiB lazy iroh budget (${basename(out)})`);
   process.exit(1);
 }

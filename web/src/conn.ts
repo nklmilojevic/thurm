@@ -22,10 +22,21 @@ export type Incoming =
 
 export type ConnState = "connecting" | "connected" | "closed";
 
+/** Minimal socket contract satisfied by native WebSocket and the lazy-loaded Iroh transport. */
+export interface TransportSocket {
+  readonly readyState: number;
+  binaryType: string;
+  onopen: ((ev: Event) => unknown) | null;
+  onmessage: ((ev: MessageEvent) => unknown) | null;
+  onclose: ((ev: CloseEvent) => unknown) | null;
+  send(data: Uint8Array<ArrayBuffer>): void;
+  close(code?: number, reason?: string): void;
+}
+
 /** What a connection is made of; tests swap in fakes. */
 export type ConnDeps = {
   url: () => string;
-  socket: (url: string) => WebSocket;
+  socket: (url: string) => TransportSocket;
   client: () => Client;
   now: () => number;
 };
@@ -40,7 +51,7 @@ export const browserDeps: ConnDeps = {
 
 export class Conn {
   client: Client | null = null;
-  private ws: WebSocket | null = null;
+  private ws: TransportSocket | null = null;
   private pending = new Map<number, (ok: unknown, error?: string) => void>();
   private backoff = 1000;
   private stopped = false;
