@@ -483,6 +483,17 @@ impl Daemon {
         build_launch_options(&cfg, &tool_dirs, allow_full_access)
     }
 
+    fn normalize_launcher_cwd_path(expanded: PathBuf, fallback: &str) -> String {
+        let mut s = expanded
+            .into_os_string()
+            .into_string()
+            .unwrap_or_else(|_| fallback.to_owned());
+        while s.len() > 1 && s.ends_with('/') {
+            s.pop();
+        }
+        s
+    }
+
     fn resolve_effective_launcher_cwd(
         &self,
         cwd: Option<&str>,
@@ -493,7 +504,7 @@ impl Daemon {
             if !expanded.is_dir() {
                 return Err(format!("working directory is not available: {raw}"));
             }
-            return Ok(Some(raw.to_owned()));
+            return Ok(Some(Self::normalize_launcher_cwd_path(expanded, raw)));
         }
         if let Some(src_id) = inherit_cwd_from {
             let src = self
@@ -513,9 +524,21 @@ impl Daemon {
                     "working directory from pane {src_id} is not available: {inherited}"
                 ));
             }
-            return Ok(Some(inherited));
+            return Ok(Some(Self::normalize_launcher_cwd_path(expanded, &inherited)));
         }
-        Ok(None)
+        // Match `shell::direct_spawn_options_with`'s `HOME` fallback so `PaneInfo.cwd` and
+        // `PaneSnapshot.cwd` record the same normalized directory as ordinary panes.
+        let fallback_home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+            .and_then(|p| {
+                let mut s = p.into_os_string().into_string().ok()?;
+                while s.len() > 1 && s.ends_with('/') {
+                    s.pop();
+                }
+                Some(s)
+            });
+        Ok(fallback_home)
     }
 
     pub(super) fn launch_agent_pane(
@@ -3426,14 +3449,14 @@ mod tests {
             assert_eq!(st.agent.state().map(|a| a.kind.as_str()), Some("codex"));
         }
 
-        // 2. Direct-launcher `codex` pane in the same directory BEFORE foreground agent detection
-        // completes (`st.agent.state()` is still `None`).
+        // 2. Direct-launcher `codex` pane in the same directory (supplied with a trailing slash to
+        // verify cwd normalization) BEFORE foreground agent detection completes.
         let launcher_id = daemon
             .launch_agent_pane_with_dirs(
                 &local,
                 LaunchAgentPaneParams {
                     preset: "codex".into(),
-                    cwd: Some(dir.display().to_string()),
+                    cwd: Some(format!("{}/", dir.display())),
                     inherit_cwd_from: None,
                     size: PaneSize::default(),
                     model: None,
@@ -3452,7 +3475,104 @@ mod tests {
                 "foreground agent detection must not have run yet"
             );
             assert_eq!(st.direct_launcher_agent.as_deref(), Some("codex"));
+            assert_eq!(st.info.cwd.as_deref(), Some(dir.to_str().unwrap()));
         }
+
+        // 2b. Verify `~/` and `cwd: None` both normalize to `$HOME` without trailing slash, and
+        // count against an ordinary pane running in `$HOME`.
+        let home_dir = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_dir())
+            .and_then(|p| p.into_os_string().into_string().ok())
+            .map(|mut s| {
+                while s.len() > 1 && s.ends_with('/') {
+                    s.pop();
+                }
+                s
+            })
+            .expect("HOME directory should exist in test environment");
+        assert_eq!(
+            daemon
+                .resolve_effective_launcher_cwd(Some("~/"), None)
+                .unwrap()
+                .as_deref(),
+            Some(home_dir.as_str())
+        );
+        assert_eq!(
+            daemon
+                .resolve_effective_launcher_cwd(None, None)
+                .unwrap()
+                .as_deref(),
+            Some(home_dir.as_str())
+        );
+
+        let ordinary_home_id = match daemon
+            .dispatch(
+                &local,
+                Request::CreatePane(thurm_proto::CreatePane {
+                    cwd: Some(home_dir.clone()),
+                    command: None,
+                    size: PaneSize::default(),
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+        {
+            Response::PaneCreated { pane } => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        {
+            let defs = daemon.agent_defs.read().clone();
+            let pane = daemon.pane(ordinary_home_id).unwrap();
+            let mut st = pane.state.lock();
+            st.info.cwd = Some(home_dir.clone());
+            let fg_pid = st.pty.foreground_pgrp().unwrap_or(1);
+            let proc_info = thurm_proto::ProcessInfo {
+                pid: fg_pid,
+                name: "codex".into(),
+                argv: vec!["codex".into()],
+            };
+            st.agent.update_without_transcript_io(
+                &defs,
+                Some(&proc_info),
+                "",
+                Duration::from_secs(10),
+                Duration::from_secs(1),
+            );
+            assert_eq!(st.agent.state().map(|a| a.kind.as_str()), Some("codex"));
+        }
+        let launcher_home_none_id = daemon
+            .launch_agent_pane_with_dirs(
+                &local,
+                LaunchAgentPaneParams {
+                    preset: "codex".into(),
+                    cwd: None,
+                    inherit_cwd_from: None,
+                    size: PaneSize::default(),
+                    model: None,
+                    mode: AgentLaunchMode::Standard,
+                    initial_prompt: None,
+                    idempotency_key: None,
+                },
+                &tool_dirs,
+            )
+            .unwrap();
+        let launcher_home_tilde_id = daemon
+            .launch_agent_pane_with_dirs(
+                &local,
+                LaunchAgentPaneParams {
+                    preset: "codex".into(),
+                    cwd: Some("~/".into()),
+                    inherit_cwd_from: None,
+                    size: PaneSize::default(),
+                    model: None,
+                    mode: AgentLaunchMode::Standard,
+                    initial_prompt: None,
+                    idempotency_key: None,
+                },
+                &tool_dirs,
+            )
+            .unwrap();
 
         daemon.save_session().unwrap();
         let store = crate::persist::Store::new(state_dir.clone());
@@ -3461,13 +3581,28 @@ mod tests {
         assert!(lnch_snap.direct_launcher);
         assert!(lnch_snap.agent.is_none());
         assert_eq!(lnch_snap.launcher_agent.as_deref(), Some("codex"));
+        assert_eq!(lnch_snap.cwd.as_deref(), Some(dir.to_str().unwrap()));
 
-        let _ = daemon.close_pane(ordinary_id);
-        let _ = daemon.close_pane(launcher_id);
+        for id in [launcher_home_none_id, launcher_home_tilde_id] {
+            let p_snap = snap.panes.iter().find(|p| p.id == id).unwrap();
+            assert!(p_snap.direct_launcher);
+            assert_eq!(p_snap.launcher_agent.as_deref(), Some("codex"));
+            assert_eq!(p_snap.cwd.as_deref(), Some(home_dir.as_str()));
+        }
+
+        for id in [
+            ordinary_id,
+            launcher_id,
+            ordinary_home_id,
+            launcher_home_none_id,
+            launcher_home_tilde_id,
+        ] {
+            let _ = daemon.close_pane(id);
+        }
         drop(daemon);
 
-        // Restore: the ordinary pane MUST skip ambiguous `d.resume` because the undetected
-        // launcher pane recorded `launcher_agent = Some("codex")`.
+        // Restore: BOTH ordinary panes (`dir` and `$HOME`) MUST skip ambiguous `d.resume` because
+        // the undetected launcher panes normalized their `cwd` and recorded `launcher_agent`.
         let daemon2 = Daemon::new(
             cfg,
             dir.join("s2.sock"),
@@ -3476,7 +3611,7 @@ mod tests {
         );
         daemon2.restore_session();
         let restored = daemon2.all_panes();
-        assert_eq!(restored.len(), 2);
+        assert_eq!(restored.len(), 5);
         for p in &restored {
             assert!(
                 p.state.lock().pending_input.is_none(),
@@ -3487,6 +3622,232 @@ mod tests {
         for p in restored {
             let _ = daemon2.close_pane(p.id);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_access_and_detected_program_resume_suppressed_on_direct_launcher_panes() {
+        use crate::program_resume::{ResumeHandoff, ResumeRecord};
+
+        let dir = temp_bin_dir("prog-resume-suppress");
+        let bin_dir = dir.join("bin");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_claude = bin_dir.join("claude");
+        std::fs::write(&fake_claude, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fake_claude_canonical = std::fs::canonicalize(&fake_claude).unwrap();
+
+        let make_record = |fg_pid: u32, detected: bool, argv: Vec<String>| ResumeRecord {
+            pid: fg_pid,
+            birth: crate::procinfo::process_birth(fg_pid).unwrap_or(1),
+            reported_at: crate::persist::now_secs(),
+            argv: argv.clone(),
+            cwd: Some(dir.display().to_string()),
+            cwd_from_report: false,
+            first_process: true,
+            uid: unsafe { libc::geteuid() },
+            process_name: "claude".into(),
+            process_exe: fake_claude_canonical.display().to_string(),
+            process_argv: argv,
+            script_target: None,
+            ancestors: Vec::new(),
+            wrapped: false,
+            exited_at_ms: None,
+            order: 1,
+            env: Vec::new(),
+            detected,
+        };
+
+        // Case 1: FullAccess launcher pane with `resume_programs = All` and an OSC 7577 record
+        // containing `--dangerously-skip-permissions` must NOT persist `program_resume`.
+        let mut cfg_all = Config::default();
+        cfg_all.agents.install_hooks = false;
+        cfg_all.agents.launcher_allow_full_access = true;
+        cfg_all.session.persist = true;
+        cfg_all.session.resume_programs = thurm_config::ResumeProgramsMode::All;
+        cfg_all.session.resume_detect_foreground = true;
+        cfg_all.session.resume_agents = false;
+
+        let daemon = Daemon::new(
+            cfg_all.clone(),
+            dir.join("s1.sock"),
+            state_dir.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let local = add_local_desktop_app_client(&daemon);
+        let tool_dirs = vec![bin_dir.clone()];
+        let fa_pane = daemon
+            .launch_agent_pane_with_dirs(
+                &local,
+                LaunchAgentPaneParams {
+                    preset: "claude".into(),
+                    cwd: Some(dir.display().to_string()),
+                    inherit_cwd_from: None,
+                    size: PaneSize::default(),
+                    model: None,
+                    mode: AgentLaunchMode::FullAccess,
+                    initial_prompt: None,
+                    idempotency_key: None,
+                },
+                &tool_dirs,
+            )
+            .unwrap();
+        {
+            let pane = daemon.pane(fa_pane).unwrap();
+            let mut st = pane.state.lock();
+            let fg_pid = st.pty.foreground_pgrp().expect("fg pgrp");
+            let rec = make_record(
+                fg_pid,
+                false,
+                vec![
+                    fake_claude_canonical.display().to_string(),
+                    "--dangerously-skip-permissions".into(),
+                ],
+            );
+            st.resume.restore_handoff(ResumeHandoff {
+                records: vec![rec],
+                last_times: Vec::new(),
+                next_order: 2,
+                cleared_owners: Vec::new(),
+                restored_record: None,
+            });
+            // Confirm `chosen_for_save` WOULD return this record if not suppressed.
+            assert!(
+                st.resume
+                    .chosen_for_save(
+                        Some(fg_pid),
+                        thurm_config::ResumeProgramsMode::All,
+                        &cfg_all.resume_rules(),
+                        true,
+                    )
+                    .is_some(),
+                "precondition: record is otherwise eligible under ResumeProgramsMode::All"
+            );
+        }
+        daemon.save_session().unwrap();
+        let store = crate::persist::Store::new(state_dir.clone());
+        let snap1 = store.load().expect("snapshot 1 saved");
+        assert!(
+            snap1.panes[0].program_resume.is_none(),
+            "FullAccess launcher must suppress program_resume under ResumeProgramsMode::All"
+        );
+        let _ = daemon.close_pane(fa_pane);
+        drop(daemon);
+
+        // Cold restore with Full Access revoked and `resume_programs = All` restores plain shell.
+        let mut cfg_revoked = cfg_all;
+        cfg_revoked.agents.launcher_allow_full_access = false;
+        let daemon_r1 = Daemon::new(
+            cfg_revoked,
+            dir.join("s1r.sock"),
+            state_dir.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        daemon_r1.restore_session();
+        let restored1 = daemon_r1.all_panes();
+        assert_eq!(restored1.len(), 1);
+        assert!(restored1[0].state.lock().pending_input.is_none());
+        for p in restored1 {
+            let _ = daemon_r1.close_pane(p.id);
+        }
+        drop(daemon_r1);
+
+        // Case 2: `resume_programs = Rules` with `detect = true`:
+        // - FullAccess launcher suppresses foreground-detected `program_resume`.
+        // - Standard direct-launcher ALSO discards `detected == true` records (no `--continue`
+        //   synthesis), while still allowing genuine OSC 7577 records (`detected == false`).
+        let mut cfg_rules = Config::default();
+        cfg_rules.agents.install_hooks = false;
+        cfg_rules.agents.launcher_allow_full_access = true;
+        cfg_rules.session.persist = true;
+        cfg_rules.session.resume_programs = thurm_config::ResumeProgramsMode::Rules;
+        cfg_rules.session.resume_detect_foreground = true;
+        cfg_rules.session.resume_agents = false;
+        cfg_rules.session.resume_rules.push(thurm_config::ResumeRule {
+            name: "claude-detect-test".into(),
+            command: vec!["claude".into(), "--continue".into()],
+            enabled: true,
+            detect: true,
+            ..Default::default()
+        });
+
+        let daemon2 = Daemon::new(
+            cfg_rules.clone(),
+            dir.join("s2.sock"),
+            state_dir.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let local2 = add_local_desktop_app_client(&daemon2);
+        let fa_rules_pane = daemon2
+            .launch_agent_pane_with_dirs(
+                &local2,
+                LaunchAgentPaneParams {
+                    preset: "claude".into(),
+                    cwd: Some(dir.display().to_string()),
+                    inherit_cwd_from: None,
+                    size: PaneSize::default(),
+                    model: None,
+                    mode: AgentLaunchMode::FullAccess,
+                    initial_prompt: None,
+                    idempotency_key: None,
+                },
+                &tool_dirs,
+            )
+            .unwrap();
+        let std_detected_pane = daemon2
+            .launch_agent_pane_with_dirs(
+                &local2,
+                LaunchAgentPaneParams {
+                    preset: "claude".into(),
+                    cwd: Some(dir.display().to_string()),
+                    inherit_cwd_from: None,
+                    size: PaneSize::default(),
+                    model: None,
+                    mode: AgentLaunchMode::Standard,
+                    initial_prompt: None,
+                    idempotency_key: None,
+                },
+                &tool_dirs,
+            )
+            .unwrap();
+
+        let rules = cfg_rules.resume_rules();
+        for pid_pane in [fa_rules_pane, std_detected_pane] {
+            let pane = daemon2.pane(pid_pane).unwrap();
+            let mut st = pane.state.lock();
+            let fg_pid = st.pty.foreground_pgrp().expect("fg pgrp");
+            let rec = make_record(
+                fg_pid,
+                true,
+                vec!["claude".into(), "--continue".into()],
+            );
+            st.resume.upsert_detected(rec, Some(fg_pid));
+            assert!(
+                st.resume
+                    .chosen_for_save(
+                        Some(fg_pid),
+                        thurm_config::ResumeProgramsMode::Rules,
+                        &rules,
+                        true,
+                    )
+                    .is_some_and(|r| r.detected),
+                "precondition: detected record is otherwise eligible under ResumeProgramsMode::Rules"
+            );
+        }
+
+        daemon2.save_session().unwrap();
+        let snap2 = store.load().expect("snapshot 2 saved");
+        for pid_pane in [fa_rules_pane, std_detected_pane] {
+            let p_snap = snap2.panes.iter().find(|p| p.id == pid_pane).unwrap();
+            assert!(
+                p_snap.program_resume.is_none(),
+                "detected program_resume must be suppressed on direct launcher pane {pid_pane}"
+            );
+        }
+
+        let _ = daemon2.close_pane(fa_rules_pane);
+        let _ = daemon2.close_pane(std_detected_pane);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

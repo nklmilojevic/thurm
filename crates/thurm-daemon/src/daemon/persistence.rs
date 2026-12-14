@@ -214,12 +214,27 @@ impl Daemon {
                 continue;
             }
             let foreground = st.pty.foreground_pgrp();
-            let program_resume = st.resume.chosen_for_save(
-                foreground,
-                resume_mode,
-                &resume_rules,
-                detect_foreground,
-            );
+            let program_resume = if st.direct_launcher_full_access {
+                // Never persist OSC 7577 or foreground-detected program_resume records for Full
+                // Access direct-launcher panes: `resume_programs = "all"` or `detect = true` rules
+                // could persist and replay Full Access bypass flags after host revocation.
+                None
+            } else {
+                let chosen = st.resume.chosen_for_save(
+                    foreground,
+                    resume_mode,
+                    &resume_rules,
+                    detect_foreground,
+                );
+                if st.direct_launcher {
+                    // Discard foreground-detected records (`detect = true`) on direct-launcher
+                    // panes so detection rules cannot synthesize `--continue` / `resume --last`
+                    // guesses.
+                    chosen.filter(|r| !r.detected)
+                } else {
+                    chosen
+                }
+            };
             let agent_kind = st.agent.state().map(|a| a.kind.clone());
             let agent_session = st
                 .agent
