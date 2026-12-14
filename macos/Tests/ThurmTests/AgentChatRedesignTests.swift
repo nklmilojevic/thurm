@@ -48,7 +48,7 @@ final class AgentChatRedesignTests: XCTestCase {
             AgentStreamStore.shared.clearPane(.local(id))
             AgentPromptQueue.shared.clearPane(PaneKey(testHost, id))
         }
-        AgentStreamStore.shared.resetHostFreshnessForTesting(testHost)
+        AgentStreamStore.shared.noteHostResynced(testHost)
         TodoStore.shared.clearHost(testHost)
         try await super.tearDown()
     }
@@ -427,6 +427,10 @@ final class AgentChatRedesignTests: XCTestCase {
         await withCheckedContinuation { cont in
             state.uploadStartedCont = cont
             store.notePaneInfoUpdated(idleInfo)
+            if !store.drainInFlight.contains(pane) {
+                state.uploadStartedCont = nil
+                cont.resume()
+            }
         }
         let finishUpload = try XCTUnwrap(state.heldUploadCompletion)
 
@@ -598,9 +602,12 @@ final class AgentChatRedesignTests: XCTestCase {
 
     func testDisconnectDuringAttachmentPreparationRestoresQueuedPromptPausedWithoutSubmitting() async throws {
         let store = AgentStreamStore.shared
-        let remoteHost = HostId("remote-box")
+        let remoteHost = HostId("remote-box-\(UUID().uuidString)")
         let pane = PaneKey(remoteHost, 9408)
-        defer { store.clearPane(pane) }
+        defer {
+            store.clearPane(pane)
+            store.noteHostResynced(remoteHost)
+        }
 
         @MainActor final class PrepState {
             var epoch = 1
@@ -642,6 +649,10 @@ final class AgentChatRedesignTests: XCTestCase {
         await withCheckedContinuation { cont in
             state.uploadStartedCont = cont
             store.notePaneInfoUpdated(idleInfo)
+            if !store.drainInFlight.contains(pane) {
+                state.uploadStartedCont = nil
+                cont.resume()
+            }
         }
         XCTAssertNotNil(state.heldUploadCompletion)
         XCTAssertTrue(state.submittedPrompts.isEmpty)
@@ -1013,7 +1024,7 @@ final class AgentChatRedesignTests: XCTestCase {
                 XCTFail("Current directory launch must not prepare a worktree")
                 throw AgentLauncherError.invalidResponse
             },
-            cleanupWorktreeTask: { _ in },
+            cleanupWorktreeTask: { _, _ in },
             setTaskPane: { _, _ in },
             openLaunchedPaneInChat: { src, dst in state.openedInChat.append((src, dst)) },
             surfacePromptOutcomeInDestination: { pane, prompt, outcome in
@@ -1079,7 +1090,7 @@ final class AgentChatRedesignTests: XCTestCase {
         @MainActor final class WorktreeState {
             var capturedRepoPaths: [String] = []
             var capturedNoSetupFlags: [Bool] = []
-            var cleanedUpTasks: [String] = []
+            var cleanedUpTasks: [(id: String, runTeardown: Bool)] = []
             var openedTabs = 0
             var dispatchedPrompts = 0
             var epoch = 1
@@ -1138,7 +1149,7 @@ final class AgentChatRedesignTests: XCTestCase {
                 }
                 return self.sampleTaskRecord()
             },
-            cleanupWorktreeTask: { id in state.cleanedUpTasks.append(id) },
+            cleanupWorktreeTask: { id, runTeardown in state.cleanedUpTasks.append((id: id, runTeardown: runTeardown)) },
             setTaskPane: { _, _ in
                 if state.supersedeDuringSetTaskPane {
                     state.epoch += 1
@@ -1269,7 +1280,8 @@ final class AgentChatRedesignTests: XCTestCase {
         } catch let err as AgentLauncherError {
             XCTAssertEqual(err, .daemon("spawn failed"))
         }
-        XCTAssertEqual(state.cleanedUpTasks, ["task-wt-1"])
+        XCTAssertEqual(state.cleanedUpTasks.map(\.id), ["task-wt-1"])
+        XCTAssertEqual(state.cleanedUpTasks.map(\.runTeardown), [true])
 
         // 4. Superseded connection epoch rejects PaneCreated and never opens a tab.
         let tabsBefore = state.openedTabs
@@ -1310,7 +1322,8 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertEqual(state.openedTabs, tabsBefore)
         XCTAssertEqual(state.dispatchedPrompts, promptsBefore)
 
-        // 4c. Epoch changing during prepareWorktree cleans up the prepared worktree before throwing connectionSuperseded.
+        // 4c. Epoch changing during prepareWorktree cleans up the prepared worktree before throwing connectionSuperseded,
+        //     respecting skipProjectHooks (runTeardown == false) so untrusted-hook repos never leak orphaned worktrees.
         state.cleanedUpTasks.removeAll()
         state.replyMode = "ok"
         state.supersedeDuringPrepareWorktree = true
@@ -1321,16 +1334,18 @@ final class AgentChatRedesignTests: XCTestCase {
                 model: nil,
                 mode: .standard,
                 workspace: .newWorktree,
-                initialPrompt: nil
+                initialPrompt: nil,
+                skipProjectHooks: true
             )
             XCTFail("Expected connectionSuperseded after prepareWorktree")
         } catch let err as AgentLauncherError {
             XCTAssertEqual(err, .connectionSuperseded(testHost))
         }
         state.supersedeDuringPrepareWorktree = false
-        XCTAssertEqual(state.cleanedUpTasks, ["task-wt-1"], "Worktree prepared on superseded epoch must be cleaned up")
+        XCTAssertEqual(state.cleanedUpTasks.map(\.id), ["task-wt-1"], "Worktree prepared on superseded epoch must be cleaned up")
+        XCTAssertEqual(state.cleanedUpTasks.map(\.runTeardown), [false], "Rollback cleanup must pass runTeardown=false when skipProjectHooks is true")
 
-        // 4d. Definite daemon rejection coinciding with epoch change still cleans up the prepared worktree.
+        // 4d. Definite daemon rejection coinciding with epoch change still cleans up the prepared worktree and respects skipProjectHooks.
         state.cleanedUpTasks.removeAll()
         state.replyMode = "explicitError"
         state.supersedeDuringExplicitError = true
@@ -1341,14 +1356,16 @@ final class AgentChatRedesignTests: XCTestCase {
                 model: nil,
                 mode: .standard,
                 workspace: .newWorktree,
-                initialPrompt: nil
+                initialPrompt: nil,
+                skipProjectHooks: true
             )
             XCTFail("Expected connectionSuperseded on superseded definite rejection")
         } catch let err as AgentLauncherError {
             XCTAssertEqual(err, .connectionSuperseded(testHost))
         }
         state.supersedeDuringExplicitError = false
-        XCTAssertEqual(state.cleanedUpTasks, ["task-wt-1"], "Definite rejection on superseded epoch must still clean up worktree")
+        XCTAssertEqual(state.cleanedUpTasks.map(\.id), ["task-wt-1"], "Definite rejection on superseded epoch must still clean up worktree")
+        XCTAssertEqual(state.cleanedUpTasks.map(\.runTeardown), [false], "Definite rejection rollback must respect skipProjectHooks")
 
         // 5. Non-repository shell directory (gitRoot == nil) rejects .newWorktree.
         state.gitRootForPane = nil
@@ -1404,7 +1421,7 @@ final class AgentChatRedesignTests: XCTestCase {
             paneInfo: { _ in nil },
             gridMetrics: { _ in (120, 36, 8, 16) },
             prepareWorktree: { _, _, _, _ in self.sampleTaskRecord() },
-            cleanupWorktreeTask: { _ in },
+            cleanupWorktreeTask: { _, _ in },
             setTaskPane: { _, _ in },
             openLaunchedPaneInChat: { _, _ in },
             surfacePromptOutcomeInDestination: { _, _, _ in true },
@@ -1418,6 +1435,10 @@ final class AgentChatRedesignTests: XCTestCase {
         await withCheckedContinuation { cont in
             state.requestStartedCont = cont
             launchTask = vm.launchAgentFromDraft(service: service)
+            if launchTask == nil {
+                state.requestStartedCont = nil
+                cont.resume()
+            }
         }
         let awaitedLaunchTask = try XCTUnwrap(launchTask)
         XCTAssertEqual(vm.composerDraft.draftText, "", "Submitted snapshot should be consumed before awaiting")
@@ -1436,6 +1457,10 @@ final class AgentChatRedesignTests: XCTestCase {
         await withCheckedContinuation { cont in
             state.requestStartedCont = cont
             failTask = vm.launchAgentFromDraft(service: service)
+            if failTask == nil {
+                state.requestStartedCont = nil
+                cont.resume()
+            }
         }
         let awaitedFailTask = try XCTUnwrap(failTask)
         vm.composerDraft.draftText = "Newer note"
@@ -1553,7 +1578,7 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertEqual(replaced, "Please run $refactor , then check logs")
     }
 
-    func testSendButtonForegroundMaintainsReadableContrastOnWhiteAccent() {
+    func testSendButtonForegroundMaintainsReadableContrastOnWhiteAccent() throws {
         let palette = Array(repeating: UInt32(0xFFFFFF), count: 16)
         let colors = ChromeColors(
             background: 0x111111,
@@ -1576,6 +1601,51 @@ final class AgentChatRedesignTests: XCTestCase {
         )
         XCTAssertGreaterThanOrEqual(ChromeColors.contrastRatio(normalFg, over: whiteAccent), 4.5)
         XCTAssertGreaterThanOrEqual(ChromeColors.contrastRatio(highContrastFg, over: whiteAccent), 7.0)
+
+        // Pattern NSColor cannot convert to sRGB/deviceRGB; rgba(from:fallback:) must return fallback without throwing.
+        let patternColor = NSColor(patternImage: NSImage(size: NSSize(width: 1, height: 1)))
+        let expectedFallback = ChromeRGBA(0x123456)
+        XCTAssertEqual(AgentChatComposerStyle.rgba(from: patternColor, fallback: expectedFallback), expectedFallback)
+
+        // sendButtonForeground prefers chromeColors.accent when non-nil and falls back to rgba(from: accent) when nil.
+        XCTAssertNotNil(colors.accent)
+        let preferredColor = AgentChatComposerStyle.sendButtonForeground(
+            accent: .black,
+            chromeColors: colors,
+            increasedContrast: false
+        )
+        let preferredRGBA = AgentChatComposerStyle.rgba(from: NSColor(preferredColor))
+        XCTAssertGreaterThanOrEqual(
+            ChromeColors.contrastRatio(preferredRGBA, over: try XCTUnwrap(colors.accent)),
+            4.5,
+            "sendButtonForeground must prefer non-nil chromeColors.accent over the fallback NSColor"
+        )
+
+        let noAccentColors = ChromeColors(
+            background: 0x111111,
+            foreground: 0xEEEEEE,
+            cursor: 0x111111,
+            palette: [],
+            isDark: true,
+            p3: false
+        )
+        XCTAssertNil(noAccentColors.accent)
+        let fallbackOnWhite = AgentChatComposerStyle.rgba(
+            from: NSColor(AgentChatComposerStyle.sendButtonForeground(
+                accent: .white,
+                chromeColors: noAccentColors,
+                increasedContrast: false
+            ))
+        )
+        let fallbackOnBlack = AgentChatComposerStyle.rgba(
+            from: NSColor(AgentChatComposerStyle.sendButtonForeground(
+                accent: .black,
+                chromeColors: noAccentColors,
+                increasedContrast: false
+            ))
+        )
+        XCTAssertGreaterThanOrEqual(ChromeColors.contrastRatio(fallbackOnWhite, over: whiteAccent), 4.5)
+        XCTAssertGreaterThanOrEqual(ChromeColors.contrastRatio(fallbackOnBlack, over: ChromeRGBA(0x000000)), 4.5)
     }
 
     func testEditAndResendPrefillsComposerBumpsGenerationAndFocusesComposer() {
@@ -1673,7 +1743,7 @@ final class AgentChatRedesignTests: XCTestCase {
             paneInfo: { _ in try? self.makePaneInfo(id: 9401, agentKind: nil, cwd: "/tmp/plain-dir", gitRoot: nil) },
             gridMetrics: { _ in (120, 36, 8, 16) },
             prepareWorktree: { _, _, _, _ in self.sampleTaskRecord() },
-            cleanupWorktreeTask: { _ in },
+            cleanupWorktreeTask: { _, _ in },
             setTaskPane: { _, _ in },
             openLaunchedPaneInChat: { _, _ in },
             surfacePromptOutcomeInDestination: { _, _, _ in true },
@@ -1814,7 +1884,7 @@ final class AgentChatRedesignTests: XCTestCase {
             paneInfo: { _ in nil },
             gridMetrics: { _ in (120, 36, 8, 16) },
             prepareWorktree: { _, _, _, _ in self.sampleTaskRecord() },
-            cleanupWorktreeTask: { _ in },
+            cleanupWorktreeTask: { _, _ in },
             setTaskPane: { _, _ in },
             openLaunchedPaneInChat: { _, _ in },
             surfacePromptOutcomeInDestination: { _, _, _ in false },
@@ -1868,8 +1938,15 @@ final class AgentChatRedesignTests: XCTestCase {
     func testComposerDraftAttachPreservesInputOrderAcrossOutOfOrderConcurrentDecodes() async throws {
         final class OrderGate: @unchecked Sendable {
             private let sem = DispatchSemaphore(value: 0)
-            func waitForSecond() { _ = sem.wait(timeout: .now() + 2) }
-            func signalSecondFinished() { sem.signal() }
+            private let lock = NSLock()
+            private var acquired = false
+            func waitForRelease() -> Bool {
+                let ok = sem.wait(timeout: .now() + 2) == .success
+                lock.withLock { acquired = ok }
+                return ok
+            }
+            func signalRelease() { sem.signal() }
+            var didAcquireSignal: Bool { lock.withLock { acquired } }
         }
         let gate = OrderGate()
         let draft = ComposerDraftState()
@@ -1882,14 +1959,10 @@ final class AgentChatRedesignTests: XCTestCase {
             to: draft,
             fileLoader: { url in
                 if url == firstURL {
-                    gate.waitForSecond()
+                    _ = gate.waitForRelease()
                     return .success(AgentPendingAttachment(filename: "first.png", mimeType: "image/png", localURL: url, byteCount: 10))
                 } else {
-                    let result = Result<AgentPendingAttachment, AgentChatAttachmentError>.success(
-                        AgentPendingAttachment(filename: "second.png", mimeType: "image/png", localURL: url, byteCount: 20)
-                    )
-                    gate.signalSecondFinished()
-                    return result
+                    return .success(AgentPendingAttachment(filename: "second.png", mimeType: "image/png", localURL: url, byteCount: 20))
                 }
             },
             memoryLoader: { _, _ in
@@ -1897,7 +1970,19 @@ final class AgentChatRedesignTests: XCTestCase {
             },
             onError: { _ in }
         )
-        for task in tasks { await task.value }
+        XCTAssertEqual(tasks.count, 3)
+
+        // Wait deterministically for tasks[1] and tasks[2] to complete while tasks[0] is still blocked.
+        await tasks[1].value
+        await tasks[2].value
+        XCTAssertTrue(
+            draft.attachments.isEmpty,
+            "Out-of-order completions must remain buffered behind blocked head index 0"
+        )
+
+        gate.signalRelease()
+        await tasks[0].value
+        XCTAssertTrue(gate.didAcquireSignal, "Head task must have waited for explicit signal without timing out")
         XCTAssertEqual(
             draft.attachments.map(\.filename),
             ["first.png", "second.png", "third-memory.png"],
@@ -1925,11 +2010,12 @@ final class AgentChatRedesignTests: XCTestCase {
         vm.composerDraft.clear()
         XCTAssertTrue(vm.composerDraft.unconfirmedPromptRecoveries.isEmpty)
 
-        // 2. Stale post-await launch failure after composerDraft.clear() or paneState.hasAgent becoming true
-        //    must NOT mutate draft/recoveries/errorMessage, while still resetting isLaunching = false.
+        // 2. Verify generation guard AND hasAgent guard independently across both catch (error) and do (unpreserved outcome) paths.
         @MainActor final class StaleLaunchGate {
             var release: (@MainActor () -> Void)?
             var startedCont: CheckedContinuation<Void, Never>?
+            var replyPayload: [String: Any] = ["error": "stale failure"]
+            var promptOutcome: AgentInitialPromptOutcome = .unconfirmedDelivery("timed out")
         }
         let gate = StaleLaunchGate()
         let transport = AgentLauncherService.Transport(
@@ -1937,7 +2023,8 @@ final class AgentChatRedesignTests: XCTestCase {
             isConnected: { _ in true },
             connectionEpoch: { _ in 1 },
             requestAsync: { _, _, _, completion in
-                gate.release = { completion(["error": "stale failure"]) }
+                let payload = gate.replyPayload
+                gate.release = { completion(payload) }
                 gate.startedCont?.resume()
                 gate.startedCont = nil
             },
@@ -1945,35 +2032,84 @@ final class AgentChatRedesignTests: XCTestCase {
             paneInfo: { _ in nil },
             gridMetrics: { _ in (120, 36, 8, 16) },
             prepareWorktree: { _, _, _, _ in self.sampleTaskRecord() },
-            cleanupWorktreeTask: { _ in },
+            cleanupWorktreeTask: { _, _ in },
             setTaskPane: { _, _ in },
             openLaunchedPaneInChat: { _, _ in },
             surfacePromptOutcomeInDestination: { _, _, _ in false },
-            dispatchInitialPrompt: { _, _, _ in .delivered }
+            dispatchInitialPrompt: { _, _, _ in gate.promptOutcome }
         )
         let service = AgentLauncherService(transport: transport, preferences: AgentLauncherPreferences(defaults: defaults))
 
-        vm.composerDraft.draftText = "Old session launch prompt"
-        var task: Task<Void, Never>?
-        await withCheckedContinuation { cont in
-            gate.startedCont = cont
-            task = vm.launchAgentFromDraft(service: service)
+        func startLaunch(_ prompt: String) async throws -> Task<Void, Never> {
+            gate.release = nil
+            vm.composerDraft.draftText = prompt
+            var task: Task<Void, Never>?
+            await withCheckedContinuation { cont in
+                gate.startedCont = cont
+                task = vm.launchAgentFromDraft(service: service)
+                if task == nil {
+                    gate.startedCont = nil
+                    cont.resume()
+                }
+            }
+            return try XCTUnwrap(task)
         }
-        let awaited = try XCTUnwrap(task)
-        XCTAssertTrue(vm.launcherState.isLaunching)
 
-        // Session resets / pane acquires a live agent while launch is in flight.
+        // 2a. Catch branch: generation changes ONLY (paneState.hasAgent remains false).
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9409, agentKind: nil))
+        XCTAssertFalse(vm.paneState.hasAgent)
+        gate.replyPayload = ["error": "stale failure"]
+        let catchGenTask = try await startLaunch("Catch gen prompt")
         vm.composerDraft.clear()
-        store.notePaneInfoUpdated(try makePaneInfo(id: 9409, agentKind: "claude", status: "Idle", sessionId: "sess-live"))
+        XCTAssertFalse(vm.paneState.hasAgent)
+        try XCTUnwrap(gate.release)()
+        await catchGenTask.value
+        XCTAssertFalse(vm.launcherState.isLaunching)
+        XCTAssertEqual(vm.composerDraft.draftText, "")
+        XCTAssertNil(vm.composerDraft.composerBannerError)
+        XCTAssertNil(vm.launcherState.errorMessage)
+        XCTAssertTrue(vm.composerDraft.unconfirmedPromptRecoveries.isEmpty)
+
+        // 2b. Catch branch: paneState.hasAgent becomes true ONLY (generation unchanged).
+        let catchAgentTask = try await startLaunch("Catch agent prompt")
+        let genDuringCatchAgent = vm.composerDraft.generation
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9409, agentKind: "claude", status: "Idle", sessionId: "sess-live-1"))
         XCTAssertTrue(vm.paneState.hasAgent)
+        XCTAssertEqual(vm.composerDraft.generation, genDuringCatchAgent)
+        try XCTUnwrap(gate.release)()
+        await catchAgentTask.value
+        XCTAssertFalse(vm.launcherState.isLaunching)
+        XCTAssertEqual(vm.composerDraft.draftText, "")
+        XCTAssertNil(vm.composerDraft.composerBannerError)
+        XCTAssertNil(vm.launcherState.errorMessage)
+        XCTAssertTrue(vm.composerDraft.unconfirmedPromptRecoveries.isEmpty)
 
-        let release = try XCTUnwrap(gate.release)
-        release()
-        await awaited.value
+        // 2c. Do branch (.unconfirmedDelivery, !preservedInDestination): generation changes ONLY.
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9409, agentKind: nil))
+        gate.replyPayload = ["PaneCreated": ["pane": NSNumber(value: UInt64(99))]]
+        gate.promptOutcome = .unconfirmedDelivery("thurmd did not answer in time")
+        let doGenTask = try await startLaunch("Do gen unconfirmed prompt")
+        vm.composerDraft.clear()
+        XCTAssertFalse(vm.paneState.hasAgent)
+        try XCTUnwrap(gate.release)()
+        await doGenTask.value
+        XCTAssertFalse(vm.launcherState.isLaunching)
+        XCTAssertEqual(vm.composerDraft.draftText, "")
+        XCTAssertNil(vm.composerDraft.composerBannerError)
+        XCTAssertTrue(vm.composerDraft.unconfirmedPromptRecoveries.isEmpty)
 
-        XCTAssertFalse(vm.launcherState.isLaunching, "isLaunching must always reset even when launch result is stale")
-        XCTAssertEqual(vm.composerDraft.draftText, "", "Stale launch failure must not restore prompt into new session")
-        XCTAssertNil(vm.launcherState.errorMessage, "Stale launch failure must not overwrite launcher error")
+        // 2d. Do branch (.definiteRejection, !preservedInDestination): hasAgent becomes true ONLY.
+        gate.promptOutcome = .definiteRejection("agent exited")
+        let doAgentTask = try await startLaunch("Do agent rejected prompt")
+        let genDuringDoAgent = vm.composerDraft.generation
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9409, agentKind: "claude", status: "Idle", sessionId: "sess-live-2"))
+        XCTAssertTrue(vm.paneState.hasAgent)
+        XCTAssertEqual(vm.composerDraft.generation, genDuringDoAgent)
+        try XCTUnwrap(gate.release)()
+        await doAgentTask.value
+        XCTAssertFalse(vm.launcherState.isLaunching)
+        XCTAssertEqual(vm.composerDraft.draftText, "")
+        XCTAssertNil(vm.composerDraft.composerBannerError)
         XCTAssertTrue(vm.composerDraft.unconfirmedPromptRecoveries.isEmpty)
     }
 
@@ -2054,7 +2190,7 @@ final class AgentChatRedesignTests: XCTestCase {
         let pane = PaneKey(freshHost, 9411)
         defer {
             store.clearPane(pane)
-            store.resetHostFreshnessForTesting(freshHost)
+            store.noteHostResynced(freshHost)
             SessionManager.shared.panes.removeValue(forKey: pane)
         }
 
@@ -2216,5 +2352,260 @@ final class AgentChatRedesignTests: XCTestCase {
         let mdSteps = try XCTUnwrap(AgentPlanCardModel.parseSteps(from: crlfMarkdown))
         XCTAssertEqual(mdSteps.map(\.text), ["Done step", "Active star step", "Pending step"])
         XCTAssertEqual(mdSteps.map(\.status), [.done, .active, .pending])
+    }
+
+    // MARK: - 5. Round-6 Kritika Regression Tests
+
+    func testLauncherLoadOptionsSupersedesInFlightLoadOnReconnectWithoutDroppingReload() async throws {
+        let suiteName = "thurm.test.launcher.supersede.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        @MainActor final class LoadGate {
+            var epoch = 1
+            var heldCompletions: [(@MainActor @Sendable (Any?) -> Void)] = []
+            var startedCont: CheckedContinuation<Void, Never>?
+        }
+        let gate = LoadGate()
+
+        let transport = AgentLauncherService.Transport(
+            hasCapability: { _, cap in cap == "agent-launcher" },
+            isConnected: { _ in true },
+            connectionEpoch: { _ in gate.epoch },
+            requestAsync: { _, _, _, completion in
+                gate.heldCompletions.append(completion)
+                gate.startedCont?.resume()
+                gate.startedCont = nil
+            },
+            cachedPresets: { _ in [] },
+            paneInfo: { _ in nil },
+            gridMetrics: { _ in (120, 36, 8, 16) },
+            prepareWorktree: { _, _, _, _ in self.sampleTaskRecord() },
+            cleanupWorktreeTask: { _, _ in },
+            setTaskPane: { _, _ in },
+            openLaunchedPaneInChat: { _, _ in },
+            surfacePromptOutcomeInDestination: { _, _, _ in true },
+            dispatchInitialPrompt: { _, _, _ in .delivered }
+        )
+        let service = AgentLauncherService(transport: transport, preferences: AgentLauncherPreferences(defaults: defaults))
+        let state = AgentLauncherState()
+
+        // Start epoch-1 load (held in flight).
+        var task1: Task<Void, Never>?
+        await withCheckedContinuation { cont in
+            gate.startedCont = cont
+            task1 = Task { @MainActor in
+                await state.loadOptions(for: testHost, service: service)
+            }
+        }
+        XCTAssertTrue(state.isLoadingOptions)
+        XCTAssertEqual(gate.heldCompletions.count, 1)
+
+        // Reconnect bumps epoch to 2 while epoch-1 load is still in flight -> must NOT exit early!
+        gate.epoch = 2
+        var task2: Task<Void, Never>?
+        await withCheckedContinuation { cont in
+            gate.startedCont = cont
+            task2 = Task { @MainActor in
+                await state.loadOptions(for: testHost, service: service)
+            }
+        }
+        XCTAssertEqual(gate.heldCompletions.count, 2, "Reconnect loadOptions must supersede in-flight load instead of exiting early")
+
+        // Epoch-2 reply lands first -> applies fresh options and epoch 2.
+        let complete1 = gate.heldCompletions[0]
+        let complete2 = gate.heldCompletions[1]
+        complete2([
+            "AgentLaunchOptions": [[
+                "kind": "codex",
+                "name": "Codex",
+                "preset": "codex",
+                "available": true,
+                "default_model": "gpt-5.4",
+                "models": ["gpt-5.4"],
+                "modes": ["standard"],
+            ]],
+        ])
+        await task2?.value
+        XCTAssertEqual(state.options.map(\.preset), ["codex"])
+        XCTAssertEqual(state.loadedConnectionEpoch, 2)
+        XCTAssertFalse(state.isLoadingOptions)
+
+        // Stale epoch-1 reply lands later -> ignored, must NOT overwrite epoch-2 options.
+        complete1([
+            "AgentLaunchOptions": [[
+                "kind": "claude",
+                "name": "Claude",
+                "preset": "claude",
+                "available": true,
+                "default_model": "sonnet",
+                "models": ["sonnet"],
+                "modes": ["standard"],
+            ]],
+        ])
+        await task1?.value
+        XCTAssertEqual(state.options.map(\.preset), ["codex"], "Stale loadOptions reply must not overwrite newer reconnect options")
+        XCTAssertEqual(state.loadedConnectionEpoch, 2)
+    }
+
+    func testAgentPromptQueuePostDisconnectResumeSeedsStatusAndSendNextNowClearsPauseImmediately() throws {
+        let queue = AgentPromptQueue.shared
+        let pane = PaneKey(testHost, 9410)
+        var status: AgentStatus = .working
+        var connected = true
+        var sent: [String] = []
+        var heldCompletion: (@MainActor @Sendable (Result<Void, Error>) -> Void)?
+        var holdSubmit = false
+
+        queue.isConnected = { _ in connected }
+        queue.agentForPane = { _ in
+            AgentState(name: "Claude", kind: "claude", status: status)
+        }
+        queue.submitPrompt = { _, text, _, completion in
+            if holdSubmit {
+                heldCompletion = { res in
+                    if case .success = res { sent.append(text) }
+                    completion(res)
+                }
+            } else {
+                sent.append(text)
+                completion(.success(()))
+            }
+        }
+
+        // 1. handleDisconnect clears lastObservedStatus -> resumeQueue on .error seeds .error so next .error tick does NOT re-pause.
+        queue.enqueueOrSend(pane: pane, locationLabel: "a.swift:L1", promptText: "Err item 1", singleLineFallback: "Err item 1")
+        queue.enqueueOrSend(pane: pane, locationLabel: "a.swift:L2", promptText: "Err item 2", singleLineFallback: "Err item 2")
+        connected = false
+        queue.handleDisconnect(host: testHost)
+        XCTAssertTrue(queue.state(for: pane).isPaused)
+
+        connected = true
+        status = .error
+        queue.resumeQueue(for: pane)
+        XCTAssertEqual(sent, ["Err item 1"])
+        XCTAssertFalse(queue.state(for: pane).isPaused)
+        queue.handlePaneInfoUpdated(try makePaneInfo(id: 9410, status: "Error"))
+        XCTAssertFalse(queue.state(for: pane).isPaused, "Seeded .error status after reconnect resume must prevent repeated .error tick from re-pausing")
+
+        // 2. handleDisconnect -> resumeQueue while .working seeds .working so subsequent .idle drains resumed queue.
+        connected = false
+        queue.handleDisconnect(host: testHost)
+        connected = true
+        status = .working
+        queue.resumeQueue(for: pane)
+        XCTAssertFalse(queue.state(for: pane).isPaused)
+        XCTAssertEqual(sent, ["Err item 1"])
+        status = .idle
+        queue.handlePaneInfoUpdated(try makePaneInfo(id: 9410, status: "Idle"))
+        XCTAssertEqual(sent, ["Err item 1", "Err item 2"], "Seeded .working status must allow subsequent .idle to drain resumed queue")
+
+        // 3. Paused 1-item queue -> sendNextNow clears isPaused immediately so concurrent enqueue while in-flight does not stay stuck paused.
+        status = .working
+        queue.enqueueOrSend(pane: pane, locationLabel: "b.swift:L1", promptText: "In-flight item", singleLineFallback: "In-flight item")
+        queue.pauseQueue(for: pane)
+        XCTAssertTrue(queue.state(for: pane).isPaused)
+        holdSubmit = true
+        queue.sendNextNow(for: pane)
+        XCTAssertFalse(queue.state(for: pane).isPaused, "sendNextNow emptying queue must clear isPaused immediately")
+        queue.enqueueOrSend(pane: pane, locationLabel: "b.swift:L2", promptText: "Concurrent follow-up", singleLineFallback: "Concurrent follow-up")
+        heldCompletion?(.success(()))
+        heldCompletion = nil
+        XCTAssertFalse(queue.state(for: pane).isPaused, "Concurrent enqueue during sendNextNow must not stay stuck paused after success")
+        XCTAssertEqual(queue.state(for: pane).queued.map(\.promptText), ["Concurrent follow-up"])
+
+        // 4. Busy race during paused sendNextNow restores wasPaused when re-inserting at front.
+        queue.pauseQueue(for: pane)
+        XCTAssertTrue(queue.state(for: pane).isPaused)
+        queue.sendNextNow(for: pane)
+        XCTAssertFalse(queue.state(for: pane).isPaused)
+        heldCompletion?(.failure(NSError(domain: "test", code: 2, userInfo: [NSLocalizedDescriptionKey: "the agent is working"])))
+        XCTAssertTrue(queue.state(for: pane).isPaused, "Busy-race re-insert from paused sendNextNow must restore wasPaused")
+        XCTAssertEqual(queue.state(for: pane).queued.map(\.promptText), ["Concurrent follow-up"])
+    }
+
+    func testAgentStreamStoreHostResyncDeferredErrorResumeAndOverlappingSendTokens() throws {
+        let store = AgentStreamStore.shared
+        let host = HostId("r6-store-host-\(UUID().uuidString)")
+        let paneA = PaneKey(host, 9501)
+        let paneB = PaneKey(host, 9502)
+        defer {
+            store.clearPane(paneA)
+            store.clearPane(paneB)
+            store.noteHostResynced(host)
+            SessionManager.shared.panes.removeValue(forKey: paneA)
+            SessionManager.shared.panes.removeValue(forKey: paneB)
+        }
+
+        var submitted: [String] = []
+        var heldCompletions: [(@MainActor @Sendable (Any?) -> Void)] = []
+        var holdNext = false
+        store.isConnected = { _ in true }
+        store.connectionEpoch = { _ in 2 }
+        store.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any],
+               let payload = dict["AgentPrompt"] as? [String: Any],
+               let text = payload["text"] as? String {
+                submitted.append(text)
+                if holdNext {
+                    heldCompletions.append(completion)
+                } else {
+                    completion(["AgentPrompt": "Submitted"])
+                }
+                return
+            }
+            completion(nil)
+        }
+
+        // 1. After clearHost, noteHostResynced clears hostsRequiringFreshPaneInfo so newly restored panes
+        //    written to SessionManager.shared.panes work without waiting for a live PaneActivity event.
+        store.clearHost(host)
+        SessionManager.shared.panes[paneA] = try makePaneInfo(host: host, id: 9501, status: "Idle", sessionId: "sess-a")
+        store.queuePrompt(pane: paneA, text: "After resync", attachments: [])
+        store.pauseQueue(for: paneA, reason: .user)
+        XCTAssertFalse(store.canResumeQueue(for: paneA), "Must stay gated before noteHostResynced")
+
+        store.noteHostResynced(host)
+        XCTAssertTrue(store.canResumeQueue(for: paneA), "noteHostResynced must unlock fresh SessionManager.shared.panes metadata")
+        XCTAssertTrue(store.canSendQueuedPromptNow(for: paneA))
+        store.resumeQueue(for: paneA)
+        XCTAssertEqual(submitted, ["After resync"])
+
+        // 2. Deferred error-state resume during inline editing drains immediately when editing ends on .error.
+        store.notePaneInfoUpdated(try makePaneInfo(host: host, id: 9501, status: "Working", sessionId: "sess-a"))
+        store.queuePrompt(pane: paneA, text: "Edit during error", attachments: [])
+        let editID = try XCTUnwrap(store.promptQueue(for: paneA).items.first?.id)
+        store.notePaneInfoUpdated(try makePaneInfo(host: host, id: 9501, status: "Error", sessionId: "sess-a"))
+        XCTAssertTrue(store.promptQueue(for: paneA).isPaused)
+
+        store.setEditingQueuedPrompt(true, for: paneA)
+        store.resumeQueue(for: paneA)
+        XCTAssertFalse(store.promptQueue(for: paneA).isPaused)
+        XCTAssertEqual(submitted, ["After resync"], "Must defer dispatch until inline edit finishes")
+
+        XCTAssertTrue(store.updateQueuedPrompt(id: editID, text: "Edited during error", for: paneA))
+        store.setEditingQueuedPrompt(false, for: paneA)
+        XCTAssertEqual(submitted, ["After resync", "Edited during error"], "Ending inline edit after deferred error resume must drain immediately on .error")
+
+        // 3. Overlapping same-epoch sendPrompt calls keep sendingPanes/isSending true until BOTH complete.
+        holdNext = true
+        let paneBState = store.paneState(for: paneB)
+        store.sendPrompt(pane: paneB, text: "Overlap 1", attachments: []) { _ in }
+        store.sendPrompt(pane: paneB, text: "Overlap 2", attachments: []) { _ in }
+        XCTAssertEqual(heldCompletions.count, 2)
+        XCTAssertTrue(store.sendingPanes.contains(paneB))
+        XCTAssertTrue(paneBState.isSending)
+
+        // Newer send completes first -> older send is still in flight, so isSending MUST remain true!
+        let completeFirst = heldCompletions[0]
+        let completeSecond = heldCompletions[1]
+        completeSecond(["AgentPrompt": "Submitted"])
+        XCTAssertTrue(store.sendingPanes.contains(paneB), "Completing newer overlapping send must not clear sendingPanes while earlier send is still in flight")
+        XCTAssertTrue(paneBState.isSending)
+
+        // Earlier send completes -> now sendingPanes/isSending clear cleanly.
+        completeFirst(["AgentPrompt": "Submitted"])
+        XCTAssertFalse(store.sendingPanes.contains(paneB))
+        XCTAssertFalse(paneBState.isSending)
     }
 }

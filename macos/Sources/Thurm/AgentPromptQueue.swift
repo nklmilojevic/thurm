@@ -61,6 +61,7 @@ final class AgentPromptQueue: ObservableObject {
 
     private struct InFlightDispatch {
         let item: QueuedReviewPrompt
+        let wasPaused: Bool
         let completion: (@MainActor @Sendable (EnqueueResult) -> Void)?
     }
 
@@ -202,6 +203,10 @@ final class AgentPromptQueue: ObservableObject {
         guard var current = queues[pane], !current.queued.isEmpty else { return }
         current.isPaused = false
         queues[pane] = current
+        if let agent = agentForPane(pane) {
+            lastObservedStatus[pane] = agent.status
+            lastObservedPermission[pane] = agent.permission
+        }
         dispatchNextIfReady(for: pane, allowErrorStatus: true)
     }
 
@@ -212,7 +217,11 @@ final class AgentPromptQueue: ObservableObject {
             completion?(.rejected("No coding agent is active in this pane."))
             return
         }
+        let wasPaused = current.isPaused
         let next = current.queued.removeFirst()
+        if current.queued.isEmpty {
+            current.isPaused = false
+        }
         current.lastAgentName = agent.name
         queues[pane] = current
         dispatch(
@@ -221,6 +230,7 @@ final class AgentPromptQueue: ObservableObject {
             insertAtFrontOnBusy: true,
             clearFailedPrompt: false,
             useSingleLine: false,
+            wasPaused: wasPaused,
             completion: completion
         )
     }
@@ -375,6 +385,7 @@ final class AgentPromptQueue: ObservableObject {
         insertAtFrontOnBusy: Bool,
         clearFailedPrompt: Bool,
         useSingleLine: Bool,
+        wasPaused: Bool = false,
         completion: (@MainActor @Sendable (EnqueueResult) -> Void)?
     ) {
         let gen = dispatchGenerations[pane] ?? 0
@@ -384,12 +395,12 @@ final class AgentPromptQueue: ObservableObject {
             current.failedPrompt = nil
         }
         queues[pane] = current
-        inFlightDispatches[pane] = InFlightDispatch(item: item, completion: completion)
+        inFlightDispatches[pane] = InFlightDispatch(item: item, wasPaused: wasPaused, completion: completion)
 
         let text = useSingleLine ? item.singleLineFallback : item.promptText
         submitPrompt(pane, text, AgentStreamStore.defaultPromptTimeoutMs) { [weak self] result in
             guard let self, (self.dispatchGenerations[pane] ?? 0) == gen else { return }
-            self.inFlightDispatches.removeValue(forKey: pane)
+            let inFlight = self.inFlightDispatches.removeValue(forKey: pane)
             var state = self.queues[pane] ?? PaneQueueState()
             state.isSending = false
 
@@ -410,6 +421,9 @@ final class AgentPromptQueue: ObservableObject {
                 if classification.isBusy {
                     if insertAtFrontOnBusy {
                         state.queued.insert(item, at: 0)
+                        if inFlight?.wasPaused == true {
+                            state.isPaused = true
+                        }
                     } else if state.queued.count < Self.maxQueuedPerPane {
                         state.queued.append(item)
                     } else {
@@ -418,9 +432,6 @@ final class AgentPromptQueue: ObservableObject {
                             errorMessage: "Review queue is full",
                             kind: .other
                         )
-                        if state.queued.isEmpty {
-                            state.isPaused = false
-                        }
                         self.queues[pane] = state
                         completion?(.rejected("Review queue is full"))
                         return

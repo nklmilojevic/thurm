@@ -27,7 +27,15 @@ pub(super) fn update_pane_cwd(st: &mut PaneState, next: String) -> bool {
 impl Daemon {
     /// Runs the git probes requested by the monitor, one at a time.
     pub fn git_worker(self: Arc<Self>) {
-        while let Ok((id, cwd)) = self.git_rx.recv() {
+        loop {
+            if self.shutdown.load(Ordering::Acquire) {
+                break;
+            }
+            let (id, cwd) = match self.git_rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(item) => item,
+                Err(crossbeam_channel::RecvTimeoutError::Timeout) => continue,
+                Err(crossbeam_channel::RecvTimeoutError::Disconnected) => break,
+            };
             let info = crate::git::probe(&cwd);
             let Some(pane) = self.pane(id) else { continue };
             let mut st = pane.state.lock();
@@ -743,11 +751,13 @@ impl Daemon {
                     None
                 } else {
                     self.flush_pending_meta(pane, &mut st);
-                    if let Some(c) = probed_cwd
+                    let cwd_changed = if let Some(c) = probed_cwd
                         && (st.osc_cwd.is_none() || !st.shell_integration_seen)
                     {
-                        update_pane_cwd(&mut st, c);
-                    }
+                        update_pane_cwd(&mut st, c)
+                    } else {
+                        false
+                    };
                     let before_agent = st.info.agent.clone();
                     let before_fg = st.info.foreground.clone();
                     let invalidated = report_live.is_some_and(|(pid, birth, live_birth, live_grp)| {
@@ -801,16 +811,15 @@ impl Daemon {
                     };
                     st.info.foreground = fg;
                     let fg_changed = st.info.foreground != before_fg;
-                    if (invalidated || agent_changed || fg_changed)
-                        && !st.agent.is_policy_pending()
-                    {
+                    let any_changed = invalidated || agent_changed || fg_changed || cwd_changed;
+                    if any_changed && !st.agent.is_policy_pending() {
                         st.info.title = pane_title(&st, st.info.foreground.as_ref());
                         self.broadcast_pane_info(&mut st, false);
                         for ev in events {
                             self.broadcast_outgoing(ev, true);
                         }
                     }
-                    Some((transcript_poll, invalidated || agent_changed || fg_changed))
+                    Some((transcript_poll, any_changed))
                 }
             };
             if let Some((transcript_poll, should_notify)) = outcome {

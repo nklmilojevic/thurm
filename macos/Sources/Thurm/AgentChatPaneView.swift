@@ -1336,7 +1336,7 @@ private struct AgentChatTimelineView: View {
     let onRefreshLauncherOptions: () -> Void
 
     @State private var expandedActivityGroups: Set<String> = []
-    @State private var launcherConnectionRevision: UInt64 = 0
+    @State private var launcherConnectedEpoch: Int? = nil
     @State private var expandedThinking: Set<UInt64> = []
     @State private var expandedTools: Set<String> = []
     @State private var scrollPin = AgentChatScrollPinPolicy()
@@ -1522,15 +1522,26 @@ private struct AgentChatTimelineView: View {
                     if scrollPin.shouldScrollToBottomOnAppear() {
                         proxy.scrollTo("bottom-anchor", anchor: .bottom)
                     }
-                }
-                .onReceive(Core.shared.connectionDidChange) { changedHost in
-                    if changedHost == pane.host, store.isConnected(pane.host) {
-                        launcherConnectionRevision &+= 1
+                    let nextEpoch: Int? = store.isConnected(pane.host) ? store.connectionEpoch(pane.host) : nil
+                    if launcherConnectedEpoch != nextEpoch {
+                        launcherConnectedEpoch = nextEpoch
                     }
                 }
-                .task(id: "\(pane.host)/\(paneState.hasAgent)/\(launcherConnectionRevision)") {
+                .onReceive(Core.shared.connectionDidChange) { changedHost in
+                    if changedHost == pane.host {
+                        let nextEpoch: Int? = store.isConnected(pane.host) ? store.connectionEpoch(pane.host) : nil
+                        if launcherConnectedEpoch != nextEpoch {
+                            launcherConnectedEpoch = nextEpoch
+                        }
+                    }
+                }
+                .task(id: "\(pane.host)/\(paneState.hasAgent)/\(launcherConnectedEpoch.map(String.init) ?? "offline")") {
                     guard !paneState.hasAgent else { return }
-                    if !launcherState.hasLoadedOnce || launcherConnectionRevision > 0 {
+                    let currentEpoch: Int? = store.isConnected(pane.host) ? store.connectionEpoch(pane.host) : nil
+                    if launcherConnectedEpoch != currentEpoch {
+                        launcherConnectedEpoch = currentEpoch
+                    }
+                    if !launcherState.hasLoadedOnce || launcherState.loadedConnectionEpoch != currentEpoch {
                         await launcherState.loadOptions(for: pane.host)
                     }
                 }

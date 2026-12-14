@@ -29,6 +29,7 @@ extension SessionManager {
         restoreFailures = 0
         panes = panes.filter { $0.key.isRemote }
         for info in infos { panes[info.key] = info }
+        AgentStreamStore.shared.noteHostResynced(localHost)
         let listed = Set(infos.map(\.key))
         // Remote tabs come back as they were and attach once their host connects (tabs of a
         // host no longer configured go).

@@ -1482,6 +1482,7 @@ extension SessionManager {
             if panes[info.key] == nil { panes[info.key] = info }
             paneInfoUpdated(info)
         }
+        AgentStreamStore.shared.noteHostResynced(host)
         PendingPermissionStore.shared.syncFromPanes(infos, hostFilter: host)
         if let remoteLayout {
             reconcileRemoteLayout(remoteLayout.layout, revision: remoteLayout.rev, host: host, livePanes: listed)

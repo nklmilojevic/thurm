@@ -444,7 +444,7 @@ final class AgentLauncherService {
             _ preset: String,
             _ noSetup: Bool
         ) async throws -> TaskRecord
-        var cleanupWorktreeTask: @MainActor @Sendable (_ taskId: String) async -> Void
+        var cleanupWorktreeTask: @MainActor @Sendable (_ taskId: String, _ runTeardown: Bool) async -> Void
         var setTaskPane: @MainActor @Sendable (_ taskId: String, _ paneId: UInt64?) async throws -> Void
         var openLaunchedPaneInChat: @MainActor @Sendable (_ sourcePane: PaneKey, _ newPane: PaneKey) -> Void
         /// Surfaces an undelivered/unconfirmed initial prompt into the destination tab (live or parked).
@@ -502,11 +502,11 @@ final class AgentLauncherService {
                     noSetup: noSetup
                 )
             },
-            cleanupWorktreeTask: { id in
+            cleanupWorktreeTask: { id, runTeardown in
                 _ = try? await TasksStore.shared.cleanup(
                     id: id,
                     force: false,
-                    runTeardown: true,
+                    runTeardown: runTeardown,
                     deferOnOffline: true
                 )
             },
@@ -561,10 +561,19 @@ final class AgentLauncherService {
                 if let liveTab,
                    liveTab.isSelected,
                    liveTab.content.isChatActive(pane),
-                   liveTab.content.focusedPane == pane,
+                   liveTab.content.focusedSurface == .pane(pane),
                    !liveTab.content.isChatDrawerOpen(pane),
-                   !chatCtrl.view.isHiddenOrHasHiddenAncestor {
-                    chatCtrl.focusComposer()
+                   !chatCtrl.viewModel.isFindVisible,
+                   !chatCtrl.view.isHiddenOrHasHiddenAncestor,
+                   let window = chatCtrl.view.window,
+                   window.isKeyWindow {
+                    let responderOutsideChat: Bool = {
+                        guard let responderView = window.firstResponder as? NSView else { return false }
+                        return !responderView.isDescendant(of: chatCtrl.view)
+                    }()
+                    if !responderOutsideChat {
+                        chatCtrl.focusComposer()
+                    }
                 }
                 return true
             },
@@ -789,7 +798,7 @@ final class AgentLauncherService {
             )
             let record = try await transport.prepareWorktree(host, sourceDirectory, option.preset, skipProjectHooks)
             guard transport.isConnected(host), transport.connectionEpoch(host) == launchEpoch else {
-                await transport.cleanupWorktreeTask(record.id)
+                await transport.cleanupWorktreeTask(record.id, !skipProjectHooks)
                 throw AgentLauncherError.connectionSuperseded(host)
             }
             createdTask = record
@@ -842,7 +851,7 @@ final class AgentLauncherService {
         }
 
         if case .definiteRejection = createResult, let taskId = createdTask?.id {
-            await transport.cleanupWorktreeTask(taskId)
+            await transport.cleanupWorktreeTask(taskId, !skipProjectHooks)
         }
 
         guard transport.isConnected(host), transport.connectionEpoch(host) == launchEpoch else {
@@ -920,6 +929,8 @@ final class AgentLauncherState {
     private(set) var options: [AgentLaunchOption] = []
     private(set) var isLoadingOptions = false
     private(set) var hasLoadedOnce = false
+    private(set) var loadedConnectionEpoch: Int? = nil
+    private var optionsLoadToken: UInt64 = 0
     var selectedPreset: String? = nil
     var selectedModel: String? = nil
     var selectedMode: AgentLaunchMode = .standard
@@ -1012,9 +1023,15 @@ final class AgentLauncherState {
     }
 
     func loadOptions(for host: HostId, service: AgentLauncherService = .shared) async {
-        guard !isLoadingOptions else { return }
+        optionsLoadToken &+= 1
+        let token = optionsLoadToken
+        let targetEpoch: Int? = service.transport.isConnected(host)
+            ? service.transport.connectionEpoch(host)
+            : nil
         isLoadingOptions = true
         let loaded = await service.fetchOptions(for: host)
+        guard optionsLoadToken == token else { return }
+        loadedConnectionEpoch = targetEpoch
         applyOptions(loaded, host: host, preferences: service.preferences)
     }
 }

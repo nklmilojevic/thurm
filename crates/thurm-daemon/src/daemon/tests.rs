@@ -18142,4 +18142,125 @@ mod ai_and_replay_tests {
         daemon.close_pane(pane_id);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn exact_git_root_git_worker_discards_stale_probe_and_converges_to_new_repo() {
+        let dir = test_dir("exact-git-root-worker");
+        let repo_a = dir.join("repo-a");
+        let repo_b = dir.join("repo-b");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+        for repo in [&repo_a, &repo_b] {
+            let mut cmd = std::process::Command::new("git");
+            cmd.args(["init", "-q"]).current_dir(repo);
+            let status = crate::pty::status_locked(&mut cmd).expect("git init");
+            assert!(status.success(), "git init failed for {repo:?}");
+        }
+        let repo_a_str = repo_a.to_string_lossy().into_owned();
+        let repo_b_str = repo_b.to_string_lossy().into_owned();
+        let expected_a = crate::git::probe(&repo_a_str).expect("probe repo_a");
+        let expected_b = crate::git::probe(&repo_b_str).expect("probe repo_b");
+        assert_ne!(expected_a.root, expected_b.root);
+
+        let daemon = Daemon::new(
+            Config::default(),
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let (client, rx) = daemon.add_client();
+        client.ui.store(true, Ordering::Relaxed);
+        let pane_id = daemon
+            .create_pane(
+                CreatePane {
+                    size: PaneSize {
+                        cols: 80,
+                        rows: 24,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
+                    command: Some(vec!["/bin/sh".into(), "-c".into(), "sleep 30".into()]),
+                    cwd: Some(repo_b_str.clone()),
+                    env: Vec::new(),
+                    hold: false,
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("create_pane");
+        let pane = daemon.pane(pane_id).expect("pane");
+        {
+            let mut st = pane.state.lock();
+            st.info.cwd = Some(repo_b_str.clone());
+            st.info.git = None;
+            st.git_pending = true;
+            st.git_probe = None;
+        }
+        while rx.try_recv().is_ok() {}
+
+        // Queue a stale probe for repo_a while pane.info.cwd is already repo_b.
+        daemon
+            .git_tx
+            .try_send((pane_id, repo_a_str.clone()))
+            .expect("enqueue stale probe");
+
+        let worker_daemon = Arc::clone(&daemon);
+        let worker = std::thread::spawn(move || worker_daemon.git_worker());
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut saw_repo_a_broadcast = false;
+        let mut converged_to_b = false;
+        while Instant::now() < deadline {
+            while let Ok(msg) = rx.try_recv() {
+                if let ServerMessage::Event(Event::PaneInfo(info)) = msg
+                    && info.id == pane_id
+                    && let Some(git) = info.git
+                {
+                    if git.root == expected_a.root {
+                        saw_repo_a_broadcast = true;
+                    }
+                    if git.root == expected_b.root {
+                        converged_to_b = true;
+                    }
+                }
+            }
+            {
+                let st = pane.state.lock();
+                if let Some(git) = st.info.git.as_ref() {
+                    assert_ne!(
+                        git.root, expected_a.root,
+                        "stale probe for repo_a must never be stored on pane in repo_b"
+                    );
+                    if git.root == expected_b.root && !st.git_pending {
+                        converged_to_b = true;
+                        break;
+                    }
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        daemon.shutdown.store(true, Ordering::Release);
+        worker.join().unwrap();
+
+        assert!(
+            !saw_repo_a_broadcast,
+            "stale probe for repo_a must never be broadcast for a pane in repo_b"
+        );
+        assert!(
+            converged_to_b,
+            "git_worker must re-enqueue current cwd and converge st.info.git to repo_b"
+        );
+        {
+            let st = pane.state.lock();
+            assert_eq!(
+                st.info.git.as_ref().map(|g| g.root.as_str()),
+                Some(expected_b.root.as_str())
+            );
+            assert!(!st.git_pending);
+        }
+
+        daemon.close_pane(pane_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
