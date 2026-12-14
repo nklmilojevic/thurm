@@ -3285,6 +3285,8 @@ pub struct Pane {
     /// Monotonic ms timestamp (1-based relative to `Daemon::started_at`, `0` = never) of the last
     /// PTY-output agent stream wake, used for 40 ms coalescing.
     pub(super) last_agent_stream_wake_ms: AtomicU64,
+    /// Shared per-pane coordinator for OS transcript watch revisions and permanent retirement.
+    pub(super) watch_lifecycle: Arc<crate::transcript_watch::WatchLifecycle>,
     pub(super) pty_writer: File,
     pub(super) pty_nonblocking: bool,
     pub(super) pty_outbox: Arc<PtyOutbox>,
@@ -3722,9 +3724,6 @@ pub struct PaneState {
     /// Number of `SubscribeAgent*` calls currently constructing a snapshot before inserting into
     /// `agent_subscribers`, so watcher callbacks do not tear down the reserved watch mid-subscribe.
     pub(super) pending_agent_subscribes: usize,
-    /// Monotonic revision bumped under `pane.state` on every subscriber or pane lifecycle
-    /// transition that affects transcript watch registration.
-    pub(super) watch_rev: u64,
     pub terminal_attachment: Option<(u64, PaneSize)>,
     pub(super) attachment_owner_atomic: Arc<AtomicU64>,
     /// Per client, the size it shows the pane at (see `active_size`).
@@ -4071,9 +4070,13 @@ pub struct Daemon {
     #[cfg(test)]
     pub(super) test_after_delta_sync_hook: TestPaneHook,
     #[cfg(test)]
+    pub(super) test_before_busy_handoff_release_hook: TestPaneHook,
+    #[cfg(test)]
     pub(super) test_before_agent_refresh_apply_hook: TestPaneHook,
     #[cfg(test)]
     pub(super) test_prompt_discovery_hook: TestPaneHook,
+    #[cfg(test)]
+    pub(super) test_before_prompt_write_hook: TestPaneHook,
     #[cfg(test)]
     pub(super) test_home_override: Mutex<Option<PathBuf>>,
     pub(super) save_pool: WorkerPool,
@@ -4585,9 +4588,13 @@ impl Daemon {
             #[cfg(test)]
             test_after_delta_sync_hook: Mutex::new(None),
             #[cfg(test)]
+            test_before_busy_handoff_release_hook: Mutex::new(None),
+            #[cfg(test)]
             test_before_agent_refresh_apply_hook: Mutex::new(None),
             #[cfg(test)]
             test_prompt_discovery_hook: Mutex::new(None),
+            #[cfg(test)]
+            test_before_prompt_write_hook: Mutex::new(None),
             #[cfg(test)]
             test_home_override: Mutex::new(None),
             save_pool: WorkerPool::new("session-save", 1, 2),
@@ -5471,7 +5478,7 @@ impl Daemon {
         self.streams.client_gone(id);
         self.evict_undo_for_connection(id);
         self.remove_share_client_state(id);
-        let mut unwatch_panes: Vec<(PaneId, u64)> = Vec::new();
+        let mut unwatch_panes: Vec<(PaneId, crate::transcript_watch::WatchToken)> = Vec::new();
         for p in self.all_panes() {
             let mut st = p.state.lock();
             self.flush_pending_meta(&p, &mut st);
@@ -5480,8 +5487,8 @@ impl Daemon {
                 && st.agent_subscribers.is_empty()
                 && st.pending_agent_subscribes == 0
             {
-                st.watch_rev = st.watch_rev.wrapping_add(1);
-                unwatch_panes.push((p.id, st.watch_rev));
+                self.pty_wake_scheduler.cancel(p.id);
+                unwatch_panes.push((p.id, p.watch_lifecycle.deactivate()));
             }
             if st.pending_osc52_read == Some(id) {
                 st.pending_osc52_read = None;
@@ -5493,9 +5500,8 @@ impl Daemon {
             self.release_terminal(&mut st, id);
             self.forget_size(&mut st, id);
         }
-        for (pane_id, rev) in unwatch_panes {
-            self.pty_wake_scheduler.cancel(pane_id);
-            self.transcript_watcher.unwatch(pane_id, rev);
+        for (pane_id, token) in unwatch_panes {
+            self.transcript_watcher.unwatch(pane_id, &token);
         }
         *self.last_activity.lock() = Instant::now();
         self.state_notify.notify();

@@ -93,6 +93,14 @@ impl Daemon {
                 )
             });
 
+            #[cfg(test)]
+            {
+                let hook = self.test_before_prompt_write_hook.lock().clone();
+                if let Some(h) = hook {
+                    h(pane);
+                }
+            }
+
             let polled = polled_transcript.take();
             let attempt = self.with_awake_pane(pane, |p, st| -> Result<Option<PromptTicket>, String> {
                 if !st.info.alive || st.pending_input.is_some() || st.terminal_attachment.is_some()
@@ -143,10 +151,12 @@ impl Daemon {
                 }
                 bytes.push(b'\r');
 
-                // Intentional short revalidation inside the write critical section: a group
-                // leader that exec'd another program keeps the same `raw_pgrp` and `birth`, so
-                // verify live `(pid, name, argv, birth)` immediately before reserving and writing.
+                // Intentional short revalidation inside the write critical section: verify both
+                // the outer PTY foreground group (`terminal_pgrp`) and the resolved inner job
+                // behind any PTY proxy (`foreground_pgrp`), plus live `(pid, name, argv, birth)`,
+                // immediately before reserving and writing.
                 let live_matches = st.pty.terminal_pgrp() == Some(raw_pgrp)
+                    && st.pty.foreground_pgrp() == Some(fg_pgrp)
                     && procinfo::process_info(fg_pgrp).as_ref() == Some(&process)
                     && procinfo::process_birth(process.pid) == Some(birth);
                 if !live_matches {

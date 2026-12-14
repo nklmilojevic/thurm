@@ -1490,22 +1490,21 @@ impl Daemon {
 
             for &pane_id in &departed {
                 if let Some(p) = self.pane(pane_id) {
-                    let unwatch_rev = {
+                    let unwatch_token = {
                         let mut st = p.state.lock();
                         st.subscribers.remove(&client.id);
                         if st.agent_subscribers.remove(&client.id).is_some()
                             && st.agent_subscribers.is_empty()
                             && st.pending_agent_subscribes == 0
                         {
-                            st.watch_rev = st.watch_rev.wrapping_add(1);
-                            Some(st.watch_rev)
+                            self.pty_wake_scheduler.cancel(pane_id);
+                            Some(p.watch_lifecycle.deactivate())
                         } else {
                             None
                         }
                     };
-                    if let Some(rev) = unwatch_rev {
-                        self.pty_wake_scheduler.cancel(pane_id);
-                        self.transcript_watcher.unwatch(pane_id, rev);
+                    if let Some(token) = unwatch_token {
+                        self.transcript_watcher.unwatch(pane_id, &token);
                     }
                 }
                 client.remove_pane(pane_id);

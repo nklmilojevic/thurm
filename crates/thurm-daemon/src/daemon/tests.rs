@@ -2709,18 +2709,14 @@ fn agent_stream_second_wake_while_parse_in_flight_is_not_dropped() {
             },
         )
         .unwrap();
-    // Wait for initial catch-up worker to drain, then disable OS watcher so only explicit
-    // schedule_agent_stream_delta calls drive the test.
+    // Wait for initial catch-up worker to drain, then shut down the OS watcher completely so
+    // `reconcile_transcript_watch` inside worker 1 cannot re-arm a filesystem wake and ONLY the
+    // in-flight `agent_stream_dirty` loop can deliver line 3.
     std::thread::sleep(Duration::from_millis(20));
     while rx.try_recv().is_ok() {}
-    {
-        let mut st = pane.state.lock();
-        st.watch_rev = st.watch_rev.wrapping_add(1);
-        let rev = st.watch_rev;
-        drop(st);
-        daemon.transcript_watcher.unwatch(pane_id, rev);
-        daemon.transcript_watcher.flush();
-    }
+    daemon.transcript_watcher.shutdown();
+    assert_eq!(daemon.transcript_watcher.active_watch_count(), 0);
+    assert!(!daemon.transcript_watcher.is_running());
 
     // Pause the worker AFTER reading line 2 and BEFORE `agent_stream_queued` clears.
     let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
@@ -3311,6 +3307,801 @@ fn codex_unresolved_session_watches_sessions_dir_and_promotes_on_rollout_creatio
 }
 
 #[test]
+fn codex_cold_open_discovers_rollout_in_new_sibling_day_dir_without_monitor() {
+    let dir = std::env::temp_dir().join(format!(
+        "thurm-codex-sibling-day-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let home = dir.join("home");
+    let yesterday = home
+        .join(".codex")
+        .join("sessions")
+        .join("2026")
+        .join("04")
+        .join("09");
+    std::fs::create_dir_all(&yesterday).unwrap();
+
+    if std::env::var_os("CODEX_HOME").is_some_and(|v| !v.is_empty()) {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("test.sock"),
+        dir.clone(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    *daemon.test_home_override.lock() = Some(home.clone());
+    let pane_id = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+
+    let sid = "codex-sibling-5678";
+    let (sub, rx) = daemon.add_client();
+    sub.agent_stream.store(true, Ordering::Relaxed);
+    daemon
+        .dispatch(
+            &sub,
+            Request::AgentHook {
+                pane: pane_id,
+                agent: "codex".into(),
+                event: "session-start".into(),
+                session_id: Some(sid.into()),
+                message: None,
+                transcript_path: None,
+                pgrp: None,
+            },
+        )
+        .unwrap();
+
+    // Subscribe while yesterday's `2026/04/09` already exists (no monitor(), no PTY output).
+    let Response::AgentStreamV2(snap) = daemon
+        .dispatch(
+            &sub,
+            Request::SubscribeAgentV2 {
+                pane: pane_id,
+                limit: Some(20),
+            },
+        )
+        .unwrap()
+    else {
+        panic!("expected AgentStreamV2 snapshot");
+    };
+    assert!(!snap.supported);
+    assert_eq!(daemon.transcript_watcher.watched_pane_count(), 1);
+    while rx.try_recv().is_ok() {}
+
+    // Create a brand-new sibling day directory `2026/04/10` and write the rollout inside it.
+    let today = home
+        .join(".codex")
+        .join("sessions")
+        .join("2026")
+        .join("04")
+        .join("10");
+    std::fs::create_dir_all(&today).unwrap();
+    let rollout = today.join(format!("rollout-2026-04-10T00-01-00-{sid}.jsonl"));
+    std::fs::write(
+        &rollout,
+        "{\"type\":\"response_item\",\"payload\":{\"type\":\"message\",\"role\":\"user\",\"content\":[{\"type\":\"input_text\",\"text\":\"new day rollout\"}]}}\n",
+    )
+    .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_item = false;
+    while !saw_item && Instant::now() < deadline {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(ServerMessage::Event(Event::AgentStreamV2(d)))
+                if d.supported && !d.items.is_empty() =>
+            {
+                saw_item = true;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(
+        saw_item,
+        "creating a sibling Codex YYYY/MM/DD+1 directory and rollout must deliver AgentStreamV2 without monitor"
+    );
+    assert_eq!(
+        daemon
+            .pane(pane_id)
+            .unwrap()
+            .state
+            .lock()
+            .agent
+            .transcript_hint()
+            .and_then(|h| h.conversation_path),
+        Some(rollout)
+    );
+
+    daemon.close_pane(pane_id);
+    daemon.notify_shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn undo_close_restores_transcript_watch_even_after_quarantine_callback() {
+    let dir = std::env::temp_dir().join(format!(
+        "thurm-undo-watch-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let transcript = dir.join("claude-undo.jsonl");
+    std::fs::write(
+        &transcript,
+        "{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"before undo\"}]}}\n",
+    )
+    .unwrap();
+
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("test.sock"),
+        dir.clone(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, rx) = daemon.add_client();
+    client.ui.store(true, Ordering::Relaxed);
+    client.agent_stream.store(true, Ordering::Relaxed);
+    *client.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::Peer,
+        uid: Some(501),
+        ..Default::default()
+    });
+
+    let pane_id = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    daemon
+        .dispatch(
+            &client,
+            Request::AgentHook {
+                pane: pane_id,
+                agent: "claude".into(),
+                event: "session-start".into(),
+                session_id: Some("sess-undo".into()),
+                message: None,
+                transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                pgrp: None,
+            },
+        )
+        .unwrap();
+    let _ = daemon
+        .dispatch(
+            &client,
+            Request::SubscribeAgentV2 {
+                pane: pane_id,
+                limit: Some(10),
+            },
+        )
+        .unwrap();
+    assert_eq!(daemon.transcript_watcher.watched_pane_count(), 1);
+
+    // Quarantine pane for undo close.
+    daemon
+        .dispatch(
+            &client,
+            Request::ClosePaneUndoable {
+                pane: pane_id,
+                undoable_for_secs: 60,
+            },
+        )
+        .unwrap();
+    daemon.transcript_watcher.flush();
+    assert_eq!(daemon.transcript_watcher.watched_pane_count(), 0);
+    assert!(daemon.pane(pane_id).is_none());
+
+    // Simulate an in-flight OS watcher callback arriving while the pane is quarantined.
+    daemon.on_transcript_watch_event(pane_id);
+    daemon.transcript_watcher.flush();
+
+    // Restore pane via UndoClose and re-subscribe; OS watch must re-register and stream appends.
+    let Response::UndoRestored { panes } =
+        daemon.dispatch(&client, Request::UndoClose).unwrap()
+    else {
+        panic!("expected UndoRestored");
+    };
+    assert_eq!(panes.len(), 1);
+    assert_eq!(panes[0].id, pane_id);
+
+    let _ = daemon
+        .dispatch(
+            &client,
+            Request::SubscribeAgentV2 {
+                pane: pane_id,
+                limit: Some(10),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        daemon.transcript_watcher.watched_pane_count(),
+        1,
+        "restored pane must be able to re-enable its OS transcript watch"
+    );
+    while rx.try_recv().is_ok() {}
+
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"assistant","isSidechain":false,"message":{{"role":"assistant","content":[{{"type":"text","text":"after undo"}}]}}}}"#
+        )
+        .unwrap();
+    }
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_after_undo = false;
+    while !saw_after_undo && Instant::now() < deadline {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(ServerMessage::Event(Event::AgentStreamV2(d)))
+                if d.items.iter().any(|it| it.seq == 2) =>
+            {
+                saw_after_undo = true;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(
+        saw_after_undo,
+        "restored pane must stream live AgentStreamV2 deltas via OS watch without PTY or monitor"
+    );
+
+    daemon.close_pane(pane_id);
+    daemon.notify_shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn permanent_pane_close_reclaims_watcher_state_and_blocks_stale_watch() {
+    let dir = std::env::temp_dir().join(format!(
+        "thurm-watch-reclaim-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let transcript = dir.join("claude-reclaim.jsonl");
+    std::fs::write(
+        &transcript,
+        "{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}}\n",
+    )
+    .unwrap();
+
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("test.sock"),
+        dir.clone(),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    // Create and permanently close panes that were NEVER subscribed to agent streams.
+    for _ in 0..8 {
+        let p = daemon
+            .create_pane(
+                CreatePane {
+                    command: Some(vec!["/bin/cat".into()]),
+                    ..Default::default()
+                },
+                None,
+            )
+            .unwrap();
+        daemon.close_pane(p);
+    }
+    assert_eq!(
+        daemon.transcript_watcher.tracked_state_count(),
+        0,
+        "closing never-watched panes must retain zero state in TranscriptWatcher"
+    );
+
+    // Subscribe to a pane, capture its pre-close token, then permanently close it.
+    let watched_id = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let (client, _rx) = daemon.add_client();
+    client.agent_stream.store(true, Ordering::Relaxed);
+    daemon
+        .dispatch(
+            &client,
+            Request::AgentHook {
+                pane: watched_id,
+                agent: "claude".into(),
+                event: "session-start".into(),
+                session_id: Some("sess-reclaim".into()),
+                message: None,
+                transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                pgrp: None,
+            },
+        )
+        .unwrap();
+    let _ = daemon
+        .dispatch(
+            &client,
+            Request::SubscribeAgentV2 {
+                pane: watched_id,
+                limit: Some(10),
+            },
+        )
+        .unwrap();
+    assert_eq!(daemon.transcript_watcher.watched_pane_count(), 1);
+    let stale_token = daemon.pane(watched_id).unwrap().watch_lifecycle.token();
+
+    daemon.close_pane(watched_id);
+    daemon.transcript_watcher.flush();
+    assert_eq!(daemon.transcript_watcher.watched_pane_count(), 0);
+    assert_eq!(daemon.transcript_watcher.tracked_state_count(), 0);
+
+    // Delayed worker attempting to reinstall a watch with the pre-close token must be rejected.
+    daemon.transcript_watcher.watch_sync(
+        watched_id,
+        crate::transcript_watch::WatchSpec::File(transcript),
+        &stale_token,
+    );
+    assert_eq!(daemon.transcript_watcher.watched_pane_count(), 0);
+    assert_eq!(daemon.transcript_watcher.tracked_state_count(), 0);
+
+    daemon.notify_shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn agent_stream_busy_read_handoff_delivers_when_holder_drains_before_queued_release() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!(
+        "thurm-busy-handoff-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let transcript = dir.join("handoff.jsonl");
+    std::fs::write(
+        &transcript,
+        "{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"line 1\"}]}}\n",
+    )
+    .unwrap();
+
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("test.sock"),
+        dir.clone(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let pane_id = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane = daemon.pane(pane_id).unwrap();
+    let (client, rx) = daemon.add_client();
+    client.agent_stream.store(true, Ordering::Relaxed);
+    daemon
+        .dispatch(
+            &client,
+            Request::AgentHook {
+                pane: pane_id,
+                agent: "claude".into(),
+                event: "session-start".into(),
+                session_id: Some("sess-handoff".into()),
+                message: None,
+                transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                pgrp: None,
+            },
+        )
+        .unwrap();
+    let _ = daemon
+        .dispatch(
+            &client,
+            Request::SubscribeAgentV2 {
+                pane: pane_id,
+                limit: Some(10),
+            },
+        )
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    while rx.try_recv().is_ok() {}
+    daemon.transcript_watcher.shutdown();
+
+    // Pause the delta worker AFTER its second failed `try_lock` and BEFORE it clears
+    // `agent_stream_queued`.
+    let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
+    let (release_tx, release_rx) = crossbeam_channel::bounded(1);
+    let paused_once = Arc::new(AtomicBool::new(false));
+    *daemon.test_before_busy_handoff_release_hook.lock() = Some(Arc::new(move |pid| {
+        if pid == pane_id && !paused_once.swap(true, Ordering::AcqRel) {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+        }
+    }));
+
+    // Hold `pane.agent_stream` (simulating a concurrent AgentStreamPage), append line 2, and
+    // trigger a background delta worker that hits Busy twice.
+    let guard = pane.agent_stream.lock();
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"assistant","isSidechain":false,"message":{{"role":"assistant","content":[{{"type":"text","text":"line 2"}}]}}}}"#
+        )
+        .unwrap();
+    }
+    daemon.schedule_agent_stream_delta(&pane);
+    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+    // Lock holder releases `pane.agent_stream` and drains `agent_stream_deferred` BEFORE the
+    // paused worker clears `agent_stream_queued`.
+    assert!(pane.agent_stream_queued.load(Ordering::SeqCst));
+    assert!(pane.agent_stream_deferred.load(Ordering::SeqCst));
+    drop(guard);
+    daemon.drain_deferred_agent_stream(&pane);
+    assert!(!pane.agent_stream_deferred.load(Ordering::SeqCst));
+
+    // Resume the paused worker: it must clear `agent_stream_queued`, observe the drained
+    // handoff/dirty state, reschedule, and deliver line 2 without any monitor tick.
+    let _ = release_tx.send(());
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_line2 = false;
+    while !saw_line2 && Instant::now() < deadline {
+        match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(ServerMessage::Event(Event::AgentStreamV2(d)))
+                if d.items.iter().any(|it| it.seq == 2) =>
+            {
+                saw_line2 = true;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(
+        saw_line2,
+        "busy-read handoff must deliver line 2 when holder drains deferred before queued clears"
+    );
+
+    *daemon.test_before_busy_handoff_release_hook.lock() = None;
+    daemon.close_pane(pane_id);
+    daemon.notify_shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn share_layout_departure_cancels_trailing_wake_under_lock_without_dropping_new_subscriber() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!(
+        "thurm-share-wake-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let transcript = dir.join("share-wake.jsonl");
+    std::fs::write(
+        &transcript,
+        "{\"type\":\"assistant\",\"isSidechain\":false,\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"init\"}]}}\n",
+    )
+    .unwrap();
+
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("test.sock"),
+        dir.clone(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let pane_id = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(vec!["/bin/cat".into()]),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane = daemon.pane(pane_id).unwrap();
+
+    // Configure an authenticated workspace-share client subscribed to `pane_id`.
+    let (guest, _guest_rx) = daemon.add_client();
+    guest.share_authenticated.store(true, Ordering::Release);
+    guest.share_pending.store(false, Ordering::Release);
+    *guest.share_scope.lock() = Some(thurm_proto::ShareScope::Workspace(1));
+    guest.share_allowed_panes.lock().insert(pane_id);
+    pane.state
+        .lock()
+        .agent_subscribers
+        .insert(guest.id, AgentStreamVersion::V2);
+
+    // Queue a trailing PTY wake for `pane_id`, then remove `pane_id` from workspace 1 layout.
+    daemon
+        .pty_wake_scheduler
+        .schedule_trailing(pane_id, Instant::now() + Duration::from_secs(10));
+    assert!(daemon.pty_wake_scheduler.has_pending(pane_id));
+
+    let empty_layout = r#"{"workspaces":[{"id":1,"name":"w1","tabs":[]}]}"#;
+    daemon.on_layout_committed(None, empty_layout);
+    assert!(
+        !daemon.pty_wake_scheduler.has_pending(pane_id),
+        "departing last share subscriber must cancel the pending trailing wake under pane.state"
+    );
+
+    // A new subscriber arriving immediately after layout departure gets its own trailing wake
+    // preserved and delivered without monitor.
+    let (local, local_rx) = daemon.add_client();
+    local.agent_stream.store(true, Ordering::Relaxed);
+    daemon
+        .dispatch(
+            &local,
+            Request::AgentHook {
+                pane: pane_id,
+                agent: "claude".into(),
+                event: "session-start".into(),
+                session_id: Some("sess-share-wake".into()),
+                message: None,
+                transcript_path: Some(transcript.to_string_lossy().into_owned()),
+                pgrp: None,
+            },
+        )
+        .unwrap();
+    let _ = daemon
+        .dispatch(
+            &local,
+            Request::SubscribeAgentV2 {
+                pane: pane_id,
+                limit: Some(10),
+            },
+        )
+        .unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    while local_rx.try_recv().is_ok() {}
+    daemon.transcript_watcher.shutdown();
+
+    // Trigger immediate wake then a suppressed burst within 40 ms so the trailing wake fires.
+    daemon.parse_output(&pane, b"lead", None);
+    {
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&transcript)
+            .unwrap();
+        writeln!(
+            f,
+            r#"{{"type":"assistant","isSidechain":false,"message":{{"role":"assistant","content":[{{"type":"text","text":"trailing after share"}}]}}}}"#
+        )
+        .unwrap();
+    }
+    daemon.parse_output(&pane, b"trail", None);
+
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut saw_trailing = false;
+    while !saw_trailing && Instant::now() < deadline {
+        match local_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+            Ok(ServerMessage::Event(Event::AgentStreamV2(d)))
+                if d.items.iter().any(|it| it.seq == 2) =>
+            {
+                saw_trailing = true;
+            }
+            Ok(_) => {}
+            Err(_) => break,
+        }
+    }
+    assert!(
+        saw_trailing,
+        "new subscriber's trailing wake must fire cleanly after share departure"
+    );
+
+    daemon.close_pane(pane_id);
+    daemon.notify_shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn submit_agent_prompt_rejects_when_inner_foreground_behind_proxy_changes() {
+    let dir = std::env::temp_dir().join(format!(
+        "thurm-proxy-prompt-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let sentinel = dir.join("pwned");
+
+    let daemon = Daemon::new(
+        Config::default(),
+        dir.join("test.sock"),
+        dir.clone(),
+        Arc::new(AtomicBool::new(false)),
+    );
+    // Run an interactive shell behind the `script` PTY proxy so `terminal_pgrp()` stays on
+    // `script` while `foreground_pgrp()` traverses through `script` to the inner job.
+    let cmd = if cfg!(target_os = "linux") {
+        vec![
+            "script".into(),
+            "-q".into(),
+            "-c".into(),
+            "/bin/sh -i".into(),
+            "/dev/null".into(),
+        ]
+    } else {
+        vec![
+            "script".into(),
+            "-q".into(),
+            "/dev/null".into(),
+            "/bin/sh".into(),
+            "-i".into(),
+        ]
+    };
+    let pane_id = daemon
+        .create_pane(
+            CreatePane {
+                command: Some(cmd),
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+    let pane = daemon.pane(pane_id).unwrap();
+
+    // Wait for `script` to attach to the outer PTY AND spawn the inner interactive `/bin/sh`
+    // before writing commands so stdin is never sent before `script` opens the inner PTY.
+    let start_deadline = Instant::now() + Duration::from_secs(5);
+    let mut raw_pgrp = None;
+    let mut inner_sh_ready = false;
+    while Instant::now() < start_deadline {
+        let (raw, fg) = {
+            let st = pane.state.lock();
+            (st.pty.terminal_pgrp(), st.pty.foreground_pgrp())
+        };
+        if let Some(raw) = raw
+            && crate::procinfo::process_info(raw).is_some_and(|p| p.name == "script")
+        {
+            raw_pgrp = Some(raw);
+            if let Some(fg) = fg
+                && fg != raw
+                && crate::procinfo::process_info(fg)
+                    .is_some_and(|p| crate::procinfo::is_shell(&p.name))
+            {
+                inner_sh_ready = true;
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let Some(raw_pgrp) = raw_pgrp else {
+        // Environment without `script` binary: skip gracefully.
+        daemon.close_pane(pane_id);
+        daemon.notify_shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    };
+    assert!(
+        inner_sh_ready,
+        "expected interactive /bin/sh behind script PTY proxy"
+    );
+
+    pane.write(b"set -m; /bin/cat\r".to_vec());
+
+    // Wait until `foreground_pgrp()` resolves behind `script` to `cat`.
+    let fg_deadline = Instant::now() + Duration::from_secs(5);
+    let mut cat_pgrp = None;
+    while Instant::now() < fg_deadline {
+        if let Some(fg) = pane.state.lock().pty.foreground_pgrp()
+            && fg != raw_pgrp
+            && crate::procinfo::process_info(fg).is_some_and(|p| p.name == "cat")
+        {
+            cat_pgrp = Some(fg);
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let cat_pgrp = cat_pgrp.expect("expected /bin/cat foreground job behind script PTY proxy");
+
+    // Register an agent on the inner `cat` process group.
+    let (client, _rx) = daemon.add_client();
+    daemon
+        .dispatch(
+            &client,
+            Request::AgentHook {
+                pane: pane_id,
+                agent: "claude".into(),
+                event: "session-start".into(),
+                session_id: Some("sess-proxy".into()),
+                message: None,
+                transcript_path: None,
+                pgrp: Some(cat_pgrp),
+            },
+        )
+        .unwrap();
+
+    // Right after `submit_agent_prompt` validates `cat_pgrp` and BEFORE it enters the write
+    // critical section, suspend `cat` (`SIGTSTP`) so the inner `/bin/sh` reclaims the inner PTY
+    // foreground while BOTH `script` (`raw_pgrp`) and the stopped `cat` process remain alive!
+    let pane_for_hook = Arc::clone(&pane);
+    let stopped_once = Arc::new(AtomicBool::new(false));
+    *daemon.test_before_prompt_write_hook.lock() = Some(Arc::new(move |pid| {
+        if pid == pane_id && !stopped_once.swap(true, Ordering::AcqRel) {
+            unsafe {
+                libc::kill(-(cat_pgrp as libc::pid_t), libc::SIGTSTP);
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if pane_for_hook.state.lock().pty.foreground_pgrp() != Some(cat_pgrp) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+    }));
+
+    let prompt = format!("touch {}", sentinel.display());
+    let res = daemon.submit_agent_prompt(pane_id, &prompt, 3000);
+    *daemon.test_before_prompt_write_hook.lock() = None;
+
+    // Confirm `script` (`raw_pgrp`) AND the stopped `cat` process stayed alive, yet prompt
+    // submission rejected instead of writing to the inner shell!
+    assert_eq!(pane.state.lock().pty.terminal_pgrp(), Some(raw_pgrp));
+    assert!(
+        crate::procinfo::process_info(cat_pgrp).is_some_and(|p| p.name == "cat"),
+        "stopped inner cat process should still be alive"
+    );
+    assert!(
+        res.is_err(),
+        "submit_agent_prompt must reject when inner foreground job behind proxy changed to shell"
+    );
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(
+        !sentinel.exists(),
+        "prompt must never be written to the inner shell after foreground job changes behind proxy"
+    );
+
+    daemon.close_pane(pane_id);
+    daemon.notify_shutdown();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn refresh_pane_agent_now_discards_stale_foreground_probe() {
     let dir = std::env::temp_dir().join(format!(
         "thurm-stale-fg-{}-{}",
@@ -3472,10 +4263,11 @@ fn pty_output_coalesces_agent_stream_wakes_at_40ms() {
     std::thread::sleep(Duration::from_millis(20));
     while rx.try_recv().is_ok() {}
 
-    // Permanently unwatch this pane by giving the watcher a higher revision than pane's watch_rev
-    // so ONLY the PTY-output wake (leading + trailing) can deliver deltas.
-    daemon.transcript_watcher.unwatch(pane_id, u64::MAX);
-    daemon.transcript_watcher.flush();
+    // Shut down the OS watcher completely so ONLY the PTY-output wake (leading + trailing)
+    // can deliver deltas.
+    daemon.transcript_watcher.shutdown();
+    assert_eq!(daemon.transcript_watcher.active_watch_count(), 0);
+    assert!(!daemon.transcript_watcher.is_running());
 
     {
         let mut f = std::fs::OpenOptions::new()
@@ -4993,6 +5785,7 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
             agent_stream_dirty: AtomicBool::new(false),
             agent_stream_deferred: AtomicBool::new(false),
             last_agent_stream_wake_ms: AtomicU64::new(0),
+            watch_lifecycle: Arc::new(crate::transcript_watch::WatchLifecycle::new()),
             pty_writer,
             pty_nonblocking,
             pty_outbox: Arc::new(PtyOutbox::default()),
@@ -5022,7 +5815,6 @@ fn pane_try_write_falls_back_to_outbox_without_blocking() {
                 next_attach_gen: 0,
                 agent_subscribers: HashMap::new(),
                 pending_agent_subscribes: 0,
-                watch_rev: 0,
                 terminal_attachment: None,
                 attachment_owner_atomic: attachment_owner,
                 wanted: HashMap::new(),
@@ -5491,6 +6283,7 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
         agent_stream_dirty: AtomicBool::new(false),
         agent_stream_deferred: AtomicBool::new(false),
         last_agent_stream_wake_ms: AtomicU64::new(0),
+        watch_lifecycle: Arc::new(crate::transcript_watch::WatchLifecycle::new()),
         pty_writer,
         pty_nonblocking: false,
         pty_outbox: Arc::new(PtyOutbox::default()),
@@ -5520,7 +6313,6 @@ fn resize_for_propagates_pty_resize_error_on_live_pane_without_desyncing_state()
             next_attach_gen: 0,
             agent_subscribers: HashMap::new(),
             pending_agent_subscribes: 0,
-            watch_rev: 0,
             terminal_attachment: None,
             attachment_owner_atomic: attachment_owner,
             wanted: HashMap::new(),

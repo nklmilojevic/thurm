@@ -288,6 +288,7 @@ impl Daemon {
             agent_stream_dirty: AtomicBool::new(false),
             agent_stream_deferred: AtomicBool::new(false),
             last_agent_stream_wake_ms: AtomicU64::new(0),
+            watch_lifecycle: Arc::new(crate::transcript_watch::WatchLifecycle::new()),
             pty_writer,
             pty_nonblocking: true,
             pty_outbox: pty_outbox.clone(),
@@ -316,7 +317,6 @@ impl Daemon {
                 subscribers: HashMap::new(),
                 agent_subscribers: HashMap::new(),
                 pending_agent_subscribes: 0,
-                watch_rev: 0,
                 terminal_attachment: None,
                 attachment_owner_atomic: attachment_owner,
                 wanted: HashMap::new(),
@@ -1259,13 +1259,13 @@ impl Daemon {
             log::info!("pane {} ended with the daemon", pane.id);
             return;
         }
-        let (hold, info, closed, quarantined, restoring, unwatch_rev) = {
+        let (hold, info, closed, quarantined, restoring, unwatch_token) = {
             let mut st = pane.state.lock();
             st.info.alive = false;
             st.info.exit_code = code;
             st.nvim_owner = None;
-            st.watch_rev = st.watch_rev.wrapping_add(1);
-            let unwatch_rev = st.watch_rev;
+            self.pty_wake_scheduler.cancel(pane.id);
+            let unwatch_token = pane.watch_lifecycle.retire();
             let quiet = st.is_hidden();
             // Closed, quarantined, or mid-restore: a PaneInfo or notification now would bring the
             // pane back to clients that already dropped it or race with restore finalization.
@@ -1309,11 +1309,10 @@ impl Daemon {
                 st.closed,
                 st.quarantined,
                 st.restoring,
-                unwatch_rev,
+                unwatch_token,
             )
         };
-        self.pty_wake_scheduler.cancel(pane.id);
-        self.transcript_watcher.unwatch(pane.id, unwatch_rev);
+        self.transcript_watcher.unwatch(pane.id, &unwatch_token);
         if quarantined {
             if !hold && let Some(p) = self.undo_quarantine.remove_pane(pane.id) {
                 self.finalize_quarantined_pane(p);
@@ -1803,6 +1802,11 @@ impl PtyWakeScheduler {
         if inner.pending.remove(&pane).is_some() {
             self.cv.notify_one();
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_pending(&self, pane: PaneId) -> bool {
+        self.inner.lock().pending.contains_key(&pane)
     }
 
     pub(super) fn shutdown(&self) {

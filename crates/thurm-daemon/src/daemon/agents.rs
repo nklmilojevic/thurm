@@ -499,6 +499,23 @@ impl Daemon {
                             d.push_agent_stream_delta(&pane_ref, true),
                             PushDeltaOutcome::Busy
                         ) {
+                            #[cfg(test)]
+                            {
+                                let hook = d.test_before_busy_handoff_release_hook.lock().clone();
+                                if let Some(h) = hook {
+                                    h(pane_ref.id);
+                                }
+                            }
+                            // Release `agent_stream_queued` BEFORE rechecking deferred/dirty so a
+                            // lock holder that already drained `agent_stream_deferred` while we
+                            // still owned `queued` cannot drop its catch-up wake.
+                            reset.armed = false;
+                            pane_ref.agent_stream_queued.store(false, Ordering::SeqCst);
+                            if !pane_ref.agent_stream_deferred.load(Ordering::SeqCst)
+                                || pane_ref.agent_stream_dirty.load(Ordering::SeqCst)
+                            {
+                                d.schedule_agent_stream_delta(&pane_ref);
+                            }
                             return;
                         }
                         pane_ref.agent_stream_deferred.store(false, Ordering::SeqCst);
@@ -581,32 +598,40 @@ impl Daemon {
         if self.shutting_down.load(Ordering::Acquire) || self.shutdown.load(Ordering::Acquire) {
             return;
         }
+        // If the pane is absent (closed or currently quarantined for undo), return quietly:
+        // close, exit, and quarantine already issue revisioned unwatch commands, and a quarantined
+        // pane must remain watchable if restored via `undo_close`.
         let Some(pane) = self.pane(pane_id) else {
-            self.transcript_watcher.unwatch(pane_id, u64::MAX);
             return;
         };
         self.schedule_agent_stream_delta(&pane);
     }
 
     /// Synchronize the OS transcript watch for `pane` strictly outside `pane.state` using the
-    /// pane's monotonic `watch_rev`. Removes any prior watch when the pane is inactive OR when
-    /// `spec` is `None` (transcript source disappeared). Returns whether `pane` has active
-    /// `agent_subscribers`.
+    /// pane's [`crate::transcript_watch::WatchLifecycle`]. Removes any prior watch when the pane
+    /// is inactive OR when `spec` is `None` (transcript source disappeared). Returns whether
+    /// `pane` has active `agent_subscribers`.
     pub(super) fn reconcile_transcript_watch(
         &self,
         pane: &Arc<Pane>,
         spec: Option<crate::transcript_watch::WatchSpec>,
         mode: WatchAdmitMode,
     ) -> bool {
-        let (want_watch, has_subs, rev) = {
+        let (want_watch, has_subs, token) = {
             let st = pane.state.lock();
             let alive = !st.is_hidden() && st.info.alive;
             let has_subs = alive && !st.agent_subscribers.is_empty();
             let want_watch = alive
                 && (!st.agent_subscribers.is_empty() || st.pending_agent_subscribes > 0);
-            (want_watch, has_subs, st.watch_rev)
+            let token = if want_watch {
+                pane.watch_lifecycle.activate()
+            } else {
+                self.pty_wake_scheduler.cancel(pane.id);
+                pane.watch_lifecycle.token()
+            };
+            (want_watch, has_subs, token)
         };
-        self.apply_transcript_watch(pane.id, want_watch, spec, rev, mode);
+        self.apply_transcript_watch(pane.id, want_watch, spec, &token, mode);
         has_subs
     }
 
@@ -615,24 +640,21 @@ impl Daemon {
         pane_id: PaneId,
         want_watch: bool,
         spec: Option<crate::transcript_watch::WatchSpec>,
-        rev: u64,
+        token: &crate::transcript_watch::WatchToken,
         mode: WatchAdmitMode,
     ) {
         if want_watch && let Some(watch_spec) = spec {
             match mode {
                 WatchAdmitMode::Explicit => {
-                    self.transcript_watcher.watch(pane_id, watch_spec, rev);
+                    self.transcript_watcher.watch(pane_id, watch_spec, token);
                 }
                 WatchAdmitMode::Refresh => {
                     self.transcript_watcher
-                        .watch_refresh(pane_id, watch_spec, rev);
+                        .watch_refresh(pane_id, watch_spec, token);
                 }
             }
         } else {
-            self.transcript_watcher.unwatch(pane_id, rev);
-            if !want_watch {
-                self.pty_wake_scheduler.cancel(pane_id);
-            }
+            self.transcript_watcher.unwatch(pane_id, token);
         }
     }
 
@@ -1033,7 +1055,7 @@ impl Daemon {
         on_snapshot: impl FnOnce(S),
     ) -> Result<S, String> {
         let will_subscribe = client.agent_stream.load(Ordering::Relaxed);
-        let (p, pre_rev) = self.with_pane(pane, |p, st| {
+        let (p, pre_token) = self.with_pane(pane, |p, st| {
             // Opening a pane in Agent view reads it without taking terminal resize ownership.
             self.pane_read(pane);
             st.agent.acknowledge();
@@ -1042,11 +1064,13 @@ impl Daemon {
                 st.info.agent = new;
                 self.broadcast_pane_info(st, false);
             }
-            if will_subscribe {
+            let token = if will_subscribe {
                 st.pending_agent_subscribes = st.pending_agent_subscribes.saturating_add(1);
-                st.watch_rev = st.watch_rev.wrapping_add(1);
-            }
-            (p.clone(), st.watch_rev)
+                p.watch_lifecycle.activate()
+            } else {
+                p.watch_lifecycle.token()
+            };
+            (p.clone(), token)
         })?;
 
         struct PendingSubGuard<'a> {
@@ -1059,18 +1083,21 @@ impl Daemon {
                 if !self.armed {
                     return;
                 }
-                let (want_watch, rev) = {
+                let unwatch_token = {
                     let mut st = self.pane.state.lock();
                     st.pending_agent_subscribes = st.pending_agent_subscribes.saturating_sub(1);
-                    st.watch_rev = st.watch_rev.wrapping_add(1);
                     let want = !st.is_hidden()
                         && st.info.alive
                         && (!st.agent_subscribers.is_empty() || st.pending_agent_subscribes > 0);
-                    (want, st.watch_rev)
+                    if !want {
+                        self.daemon.pty_wake_scheduler.cancel(self.pane.id);
+                        Some(self.pane.watch_lifecycle.deactivate())
+                    } else {
+                        None
+                    }
                 };
-                if !want_watch {
-                    self.daemon.transcript_watcher.unwatch(self.pane.id, rev);
-                    self.daemon.pty_wake_scheduler.cancel(self.pane.id);
+                if let Some(token) = unwatch_token {
+                    self.daemon.transcript_watcher.unwatch(self.pane.id, &token);
                 }
             }
         }
@@ -1087,10 +1114,10 @@ impl Daemon {
         let resolved = self.resolve_pane_transcript_with_watch(&p);
         if will_subscribe && let Some(ref spec) = resolved.watch_spec {
             self.transcript_watcher
-                .watch_sync(pane, spec.clone(), pre_rev);
+                .watch_sync(pane, spec.clone(), &pre_token);
         }
 
-        let (snap, keep_watch, subscribed, post_rev) = {
+        let (snap, keep_watch, subscribed, post_token) = {
             let mut guard = p.agent_stream.lock();
             let cached = guard.get_or_insert_with(|| CachedAgentStream {
                 stream: crate::agent_stream::AgentStream::new(),
@@ -1113,12 +1140,21 @@ impl Daemon {
             if will_subscribe && !client.gone.load(Ordering::SeqCst) && !st.is_hidden() {
                 st.agent_subscribers.insert(client.id, version);
             }
-            st.watch_rev = st.watch_rev.wrapping_add(1);
             let alive = !st.is_hidden() && st.info.alive;
             let subscribed = alive && !st.agent_subscribers.is_empty();
             let keep_watch =
                 alive && (!st.agent_subscribers.is_empty() || st.pending_agent_subscribes > 0);
-            (snap, keep_watch, subscribed, st.watch_rev)
+            let token = if keep_watch {
+                p.watch_lifecycle.activate()
+            } else {
+                self.pty_wake_scheduler.cancel(pane);
+                if will_subscribe {
+                    p.watch_lifecycle.deactivate()
+                } else {
+                    p.watch_lifecycle.token()
+                }
+            };
+            (snap, keep_watch, subscribed, token)
         };
 
         // Reconcile the watch AFTER committing subscriber registration (and after releasing
@@ -1128,7 +1164,7 @@ impl Daemon {
             pane,
             keep_watch,
             resolved.watch_spec,
-            post_rev,
+            &post_token,
             WatchAdmitMode::Explicit,
         );
         let deferred = p.agent_stream_deferred.swap(false, Ordering::SeqCst);
@@ -1141,7 +1177,7 @@ impl Daemon {
     /// Read a chunk of inline or local-path raster media registered for `pane`.
     /// Acquires `pane.agent_stream` only for memory lookup and drops all locks before disk I/O.
     pub(super) fn read_agent_media(
-        &self,
+        self: &Arc<Self>,
         pane_id: PaneId,
         id: &str,
         offset: u64,
@@ -1183,17 +1219,21 @@ impl Daemon {
                 Lookup::Missing
             }
         };
+        self.drain_deferred_agent_stream(&p);
 
         match lookup {
             Lookup::Hit(res) => res,
             Lookup::Rehydrate(origin) => {
                 let (mime, bytes) = crate::agent_stream::rehydrate_inline_media(&origin, id)?;
                 let chunk = crate::agent_stream::slice_media_bytes(&mime, &bytes, offset, cap)?;
-                let mut guard = p.agent_stream.lock();
-                if let Some(cached) = guard.as_mut() {
-                    cached.last_used = Instant::now();
-                    cached.stream.media_store.rehydrate_insert(id, &mime, bytes);
+                {
+                    let mut guard = p.agent_stream.lock();
+                    if let Some(cached) = guard.as_mut() {
+                        cached.last_used = Instant::now();
+                        cached.stream.media_store.rehydrate_insert(id, &mime, bytes);
+                    }
                 }
+                self.drain_deferred_agent_stream(&p);
                 Ok(chunk)
             }
             Lookup::Path(entry) => {
@@ -1297,7 +1337,7 @@ impl Daemon {
     /// subscribed clients. When `nonblocking` is true, returns [`PushDeltaOutcome::Busy`] if
     /// another thread currently holds `pane.agent_stream` so shared pool workers never stall.
     pub(super) fn push_agent_stream_delta(
-        &self,
+        self: &Arc<Self>,
         pane: &Arc<Pane>,
         nonblocking: bool,
     ) -> PushDeltaOutcome {
@@ -1331,6 +1371,9 @@ impl Daemon {
             self.broadcast_agent_stream_delta(pane, delta_v1, delta_v2, None);
         }
         drop(guard);
+        if !nonblocking {
+            self.drain_deferred_agent_stream(pane);
+        }
         #[cfg(test)]
         {
             let hook = self.test_after_delta_sync_hook.lock().clone();

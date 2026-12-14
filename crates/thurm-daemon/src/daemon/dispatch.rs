@@ -2692,18 +2692,17 @@ impl Daemon {
                 .subscribe_agent_v2_inner(client, pane, limit, |_| {})
                 .map(Response::AgentStreamV2),
             Request::UnsubscribeAgent { pane } => {
-                let unwatch_rev = self.with_pane(pane, |_, st| {
+                let unwatch_token = self.with_pane(pane, |p, st| {
                     st.agent_subscribers.remove(&client.id);
                     if st.agent_subscribers.is_empty() && st.pending_agent_subscribes == 0 {
-                        st.watch_rev = st.watch_rev.wrapping_add(1);
-                        Some(st.watch_rev)
+                        self.pty_wake_scheduler.cancel(pane);
+                        Some(p.watch_lifecycle.deactivate())
                     } else {
                         None
                     }
                 })?;
-                if let Some(rev) = unwatch_rev {
-                    self.pty_wake_scheduler.cancel(pane);
-                    self.transcript_watcher.unwatch(pane, rev);
+                if let Some(token) = unwatch_token {
+                    self.transcript_watcher.unwatch(pane, &token);
                 }
                 Ok(Response::Ok)
             }

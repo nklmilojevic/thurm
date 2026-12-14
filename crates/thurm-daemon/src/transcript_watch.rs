@@ -13,7 +13,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -26,7 +26,7 @@ pub const DEFAULT_MAX_WATCH_FDS: usize = 128;
 /// Maximum parent-directory hops upward when a transcript's parent directory does not exist yet.
 const MAX_ANCESTOR_WALK: usize = 4;
 
-/// Maximum depth walked downward when locating the newest subdirectory inside a discovery root.
+/// Maximum depth walked downward when locating the newest subdirectory chain inside a discovery root.
 const MAX_DISCOVERY_DEPTH: usize = 3;
 
 /// Maximum time `watch_sync` waits for the watcher thread to finish registering a command.
@@ -36,6 +36,128 @@ type EventCallback = Arc<dyn Fn(PaneId) + Send + Sync>;
 
 #[cfg(test)]
 type InstallHook = Arc<dyn Fn(PaneId) + Send + Sync>;
+
+/// Per-pane shared lifecycle coordinator for OS transcript watch operations.
+///
+/// Stored on each `Pane` as `Arc<WatchLifecycle>` and passed into [`TranscriptWatcher`] via
+/// [`WatchToken`] so out-of-order workers are rejected without retaining a daemon-wide per-pane
+/// revision map after panes close.
+///
+/// State encoding:
+/// - `u64::MAX` (`RETIRED`): pane is permanently closed/exited; no future watch can register.
+/// - Even values (`bit 0 == 0`): watch is currently inactive (unsubscribed or quarantined).
+/// - Odd values (`bit 0 == 1`): watch is currently active (subscribed or pending subscribe).
+pub struct WatchLifecycle {
+    state: AtomicU64,
+}
+
+impl WatchLifecycle {
+    const RETIRED: u64 = u64::MAX;
+
+    pub fn new() -> Self {
+        Self {
+            state: AtomicU64::new(0),
+        }
+    }
+
+    /// Snapshot a token at the current lifecycle state without advancing it.
+    pub fn token(self: &Arc<Self>) -> WatchToken {
+        WatchToken {
+            lifecycle: Arc::clone(self),
+            rev: self.state.load(Ordering::Acquire),
+        }
+    }
+
+    /// Transition into an active watch epoch (odd revision) unless permanently retired.
+    /// If already active, returns the current active token without invalidating in-flight watches
+    /// of the same active epoch.
+    pub fn activate(self: &Arc<Self>) -> WatchToken {
+        let mut cur = self.state.load(Ordering::Acquire);
+        let rev = loop {
+            if cur == Self::RETIRED || (cur & 1) == 1 {
+                break cur;
+            }
+            let next = match cur.checked_add(1) {
+                Some(n) if n < Self::RETIRED => n,
+                _ => break cur,
+            };
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break next,
+                Err(actual) => cur = actual,
+            }
+        };
+        WatchToken {
+            lifecycle: Arc::clone(self),
+            rev,
+        }
+    }
+
+    /// Transition into an inactive epoch (even revision), invalidating all prior active watch
+    /// tokens while still allowing future `activate()` calls (e.g. after unsubscribe or undo-close).
+    pub fn deactivate(self: &Arc<Self>) -> WatchToken {
+        let mut cur = self.state.load(Ordering::Acquire);
+        let rev = loop {
+            if cur == Self::RETIRED {
+                break cur;
+            }
+            let delta = if (cur & 1) == 1 { 1 } else { 2 };
+            let next = match cur.checked_add(delta) {
+                Some(n) if n < Self::RETIRED => n,
+                _ => break cur,
+            };
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break next,
+                Err(actual) => cur = actual,
+            }
+        };
+        WatchToken {
+            lifecycle: Arc::clone(self),
+            rev,
+        }
+    }
+
+    /// Permanently retire this pane's watch lifecycle so no delayed watch command can ever
+    /// re-register a watch for it, while letting [`TranscriptWatcher`] drop all state for it.
+    pub fn retire(self: &Arc<Self>) -> WatchToken {
+        self.state.store(Self::RETIRED, Ordering::Release);
+        WatchToken {
+            lifecycle: Arc::clone(self),
+            rev: Self::RETIRED,
+        }
+    }
+}
+
+impl Default for WatchLifecycle {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Snapshot of a pane's [`WatchLifecycle`] epoch paired with its shared coordinator.
+#[derive(Clone)]
+pub struct WatchToken {
+    lifecycle: Arc<WatchLifecycle>,
+    rev: u64,
+}
+
+impl WatchToken {
+    fn is_valid_watch(&self) -> bool {
+        self.rev != WatchLifecycle::RETIRED
+            && (self.rev & 1) == 1
+            && self.lifecycle.state.load(Ordering::Acquire) == self.rev
+    }
+
+    fn is_valid_unwatch(&self) -> bool {
+        let cur = self.lifecycle.state.load(Ordering::Acquire);
+        cur == self.rev || cur == WatchLifecycle::RETIRED
+    }
+}
 
 /// Caller-requested watch target for a pane.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -228,11 +350,13 @@ fn open_regular_file_at(dir_fd: RawFd, name: &CStr) -> std::io::Result<(OwnedFd,
     Ok((owned, FileId::from_stat(&st)))
 }
 
-/// Walk up to [`MAX_DISCOVERY_DEPTH`] levels downward from `root` picking the lexicographically
-/// greatest non-symlink subdirectory at each level (e.g. `YYYY/MM/DD` under Codex `sessions/`).
-fn newest_discovery_subdir(root: &Path) -> Option<PathBuf> {
+/// Walk up to [`MAX_DISCOVERY_DEPTH`] levels downward from `root`, collecting every existing
+/// non-symlink directory along the lexicographically greatest branch (e.g. `[YYYY, YYYY/MM,
+/// YYYY/MM/DD]` under Codex `sessions/`). Watching every intermediate directory ensures sibling
+/// day/month/year rollovers emit a directory event immediately.
+fn newest_discovery_chain(root: &Path) -> Vec<PathBuf> {
+    let mut chain = Vec::with_capacity(MAX_DISCOVERY_DEPTH);
     let mut cur = root.to_path_buf();
-    let mut descended = false;
     for _ in 0..MAX_DISCOVERY_DEPTH {
         let Ok(rd) = std::fs::read_dir(&cur) else {
             break;
@@ -253,10 +377,10 @@ fn newest_discovery_subdir(root: &Path) -> Option<PathBuf> {
         let Some((_, next)) = best else {
             break;
         };
+        chain.push(next.clone());
         cur = next;
-        descended = true;
     }
-    descended.then_some(cur)
+    chain
 }
 
 enum OpenDirResult {
@@ -392,6 +516,7 @@ enum PendingOp {
         target: ValidatedTarget,
         generation: u64,
         allow_evict: bool,
+        token: WatchToken,
     },
     Unwatch,
 }
@@ -409,9 +534,6 @@ struct SharedInner {
     /// Panes evicted due to the descriptor cap; kept here so periodic same-path `watch_refresh`
     /// polls stay on the 500 ms fallback instead of thrashing already-admitted watches.
     evicted: HashMap<PaneId, WatchSpec>,
-    /// Highest lifecycle revision accepted per pane; stale commands with `rev < last_rev` are
-    /// dropped so out-of-order background workers cannot overwrite newer unwatch/subscribe calls.
-    last_rev: HashMap<PaneId, u64>,
     /// Coalesced per-pane pending operations paired with their enqueue sequence for ordered apply.
     pending: HashMap<PaneId, (u64, PendingOp)>,
     next_gen: u64,
@@ -431,6 +553,8 @@ struct Shared {
     on_event: EventCallback,
     #[cfg(test)]
     fail_next_init: AtomicBool,
+    #[cfg(test)]
+    fail_next_add_watch: AtomicBool,
     #[cfg(test)]
     before_dir_register_hook: Mutex<Option<InstallHook>>,
 }
@@ -525,7 +649,6 @@ impl TranscriptWatcher {
                 inner: Mutex::new(SharedInner {
                     desired: HashMap::new(),
                     evicted: HashMap::new(),
-                    last_rev: HashMap::new(),
                     pending: HashMap::new(),
                     next_gen: 0,
                     next_seq: 0,
@@ -542,6 +665,8 @@ impl TranscriptWatcher {
                 #[cfg(test)]
                 fail_next_init: AtomicBool::new(false),
                 #[cfg(test)]
+                fail_next_add_watch: AtomicBool::new(false),
+                #[cfg(test)]
                 before_dir_register_hook: Mutex::new(None),
             }),
             thread: Mutex::new(None),
@@ -550,47 +675,43 @@ impl TranscriptWatcher {
 
     /// Explicit watch admission (e.g. subscribe, prompt, or path change); may evict the oldest
     /// watched pane when at capacity.
-    pub fn watch(&self, pane: PaneId, spec: WatchSpec, rev: u64) {
-        let _ = self.watch_inner(pane, spec, rev, true);
+    pub fn watch(&self, pane: PaneId, spec: WatchSpec, token: &WatchToken) {
+        let _ = self.watch_inner(pane, spec, token, true);
     }
 
     /// Explicit watch admission that waits briefly until the watcher thread has processed this
     /// registration (including waiting on an already-pending identical registration).
-    pub fn watch_sync(&self, pane: PaneId, spec: WatchSpec, rev: u64) {
-        if let Some(seq) = self.watch_inner(pane, spec, rev, true) {
+    pub fn watch_sync(&self, pane: PaneId, spec: WatchSpec, token: &WatchToken) {
+        if let Some(seq) = self.watch_inner(pane, spec, token, true) {
             self.wait_for_seq(seq);
         }
     }
 
     /// Background/polling refresh admission: deduplicates both active watches and capacity-evicted
     /// panes for the same target so monitor ticks do not churn the watch cap.
-    pub fn watch_refresh(&self, pane: PaneId, spec: WatchSpec, rev: u64) {
-        let _ = self.watch_inner(pane, spec, rev, false);
+    pub fn watch_refresh(&self, pane: PaneId, spec: WatchSpec, token: &WatchToken) {
+        let _ = self.watch_inner(pane, spec, token, false);
     }
 
     fn watch_inner(
         &self,
         pane: PaneId,
         spec: WatchSpec,
-        rev: u64,
+        token: &WatchToken,
         allow_evict: bool,
     ) -> Option<u64> {
-        if self.shared.max_watches == 0 {
+        if self.shared.max_watches == 0 || !token.is_valid_watch() {
             return None;
         }
         let Some(target) = ValidatedTarget::from_spec(&spec) else {
-            self.unwatch(pane, rev);
+            self.unwatch(pane, token);
             return None;
         };
         let (seq, need_spawn) = {
             let mut inner = self.shared.inner.lock();
-            if inner.shutdown {
+            if inner.shutdown || !token.is_valid_watch() {
                 return None;
             }
-            if inner.last_rev.get(&pane).is_some_and(|&prev| rev < prev) {
-                return None;
-            }
-            inner.last_rev.insert(pane, rev);
             if let Some(existing) = inner.desired.get(&pane)
                 && existing.spec == spec
             {
@@ -628,6 +749,7 @@ impl TranscriptWatcher {
                         target,
                         generation,
                         allow_evict,
+                        token: token.clone(),
                     },
                 ),
             );
@@ -644,17 +766,16 @@ impl TranscriptWatcher {
         Some(seq)
     }
 
-    /// Remove any watch associated with `pane` when `rev` is at least the pane's latest accepted
-    /// lifecycle revision.
-    pub fn unwatch(&self, pane: PaneId, rev: u64) {
+    /// Remove any watch associated with `pane` when `token` matches the pane's current lifecycle
+    /// revision (or the pane has been permanently retired). Retains zero state for unwatched panes.
+    pub fn unwatch(&self, pane: PaneId, token: &WatchToken) {
+        if !token.is_valid_unwatch() {
+            return;
+        }
         let mut inner = self.shared.inner.lock();
-        if inner.shutdown {
+        if inner.shutdown || !token.is_valid_unwatch() {
             return;
         }
-        if inner.last_rev.get(&pane).is_some_and(|&prev| rev < prev) {
-            return;
-        }
-        inner.last_rev.insert(pane, rev);
         let removed_desired = inner.desired.remove(&pane).is_some();
         let removed_evicted = inner.evicted.remove(&pane).is_some();
         let had_pending = inner.pending.contains_key(&pane);
@@ -730,10 +851,25 @@ impl TranscriptWatcher {
         self.wait_for_seq(seq);
     }
 
+    /// Total map entries currently retained across `desired`, `evicted`, and `pending`.
+    #[cfg(test)]
+    pub fn tracked_state_count(&self) -> usize {
+        let inner = self.shared.inner.lock();
+        inner.desired.len() + inner.evicted.len() + inner.pending.len()
+    }
+
     /// Inject a one-shot backend initialization failure (tests recovery on next watch).
     #[cfg(test)]
     pub fn inject_init_failure_once(&self) {
         self.shared.fail_next_init.store(true, Ordering::Release);
+    }
+
+    /// Inject a one-shot kernel watch-registration error (`kevent` / `inotify_add_watch`).
+    #[cfg(test)]
+    pub fn inject_add_watch_failure_once(&self) {
+        self.shared
+            .fail_next_add_watch
+            .store(true, Ordering::Release);
     }
 
     /// Install a test hook invoked right before registering a directory watch in `install_watch`.
@@ -881,7 +1017,7 @@ mod backend {
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum WatchRole {
         Dir,
-        LeafDir,
+        DiscoveryDir,
         File,
     }
 
@@ -889,10 +1025,11 @@ mod backend {
         spec: WatchSpec,
         target: ValidatedTarget,
         generation: u64,
+        token: WatchToken,
         order: u64,
         dir_fd: Option<OwnedFd>,
         watching_ancestor: bool,
-        leaf_dir_fd: Option<OwnedFd>,
+        discovery_dir_fds: Vec<OwnedFd>,
         file_fd: Option<OwnedFd>,
         file_id: Option<FileId>,
     }
@@ -900,7 +1037,7 @@ mod backend {
     impl WatchedPane {
         fn fd_count(&self) -> usize {
             usize::from(self.dir_fd.is_some())
-                + usize::from(self.leaf_dir_fd.is_some())
+                + self.discovery_dir_fds.len()
                 + usize::from(self.file_fd.is_some())
         }
     }
@@ -957,7 +1094,13 @@ mod backend {
             self.fd_index.len()
         }
 
-        fn register_vnode(&self, fd: RawFd, fflags: u32) -> std::io::Result<()> {
+        fn register_vnode(&self, shared: &Shared, fd: RawFd, fflags: u32) -> std::io::Result<()> {
+            #[cfg(test)]
+            if shared.fail_next_add_watch.swap(false, Ordering::AcqRel) {
+                return Err(std::io::Error::from_raw_os_error(libc::ENOMEM));
+            }
+            #[cfg(not(test))]
+            let _ = shared;
             let ev = libc::kevent {
                 ident: fd as libc::uintptr_t,
                 filter: libc::EVFILT_VNODE,
@@ -988,7 +1131,7 @@ mod backend {
                 self.fd_index.remove(&fd.as_raw_fd());
                 drop(fd);
             }
-            if let Some(fd) = entry.leaf_dir_fd {
+            for fd in entry.discovery_dir_fds {
                 self.fd_index.remove(&fd.as_raw_fd());
                 drop(fd);
             }
@@ -1040,6 +1183,7 @@ mod backend {
 
         /// Install watch for `pane`. Returns `true` if post-registration recheck discovered a
         /// file/directory change that occurred during setup and needs an immediate callback.
+        #[allow(clippy::too_many_arguments)]
         fn install_watch(
             &mut self,
             shared: &Shared,
@@ -1047,6 +1191,7 @@ mod backend {
             spec: WatchSpec,
             target: ValidatedTarget,
             generation: u64,
+            token: WatchToken,
             allow_evict: bool,
         ) -> bool {
             self.remove_pane(pane);
@@ -1055,18 +1200,19 @@ mod backend {
                 return false;
             }
 
-            // Reserve capacity BEFORE opening any target descriptor so open watch-target FDs
-            // never exceed `max_watches`.
-            let want_slots = self.max_watches.min(2);
-            let avail = self.reserve_capacity(shared, pane, 0, want_slots, allow_evict);
+            // Reserve only the 1 slot needed for the initial watch target BEFORE opening any
+            // descriptor so missing files or empty discovery roots never evict an existing pane
+            // when one free slot is already available.
+            let avail = self.reserve_capacity(shared, pane, 0, 1, allow_evict);
             if avail == 0 {
                 shared.mark_capacity_evicted(pane, generation, spec);
                 return false;
             }
 
-            // One-slot cap for an existing regular file: check with lstat (0 FDs) and open the
-            // file directly so we never briefly hold 2 target FDs.
-            if avail == 1
+            // One-slot budget (global cap == 1 or non-evicting refresh with 1 free slot) for an
+            // existing regular file: check with lstat (0 FDs) and open the file directly so we
+            // never hold 2 target FDs at once.
+            if (self.max_watches == 1 || (!allow_evict && avail == 1))
                 && let ValidatedTarget::File(ref ft) = target
             {
                 match lstat_path(&ft.file_path) {
@@ -1074,7 +1220,7 @@ mod backend {
                         match open_regular_file_path_nofollow(&ft.file_path) {
                             Ok((ffd, fid)) => {
                                 let raw = ffd.as_raw_fd();
-                                if self.register_vnode(raw, FILE_VNODE_FFLAGS).is_ok() {
+                                if self.register_vnode(shared, raw, FILE_VNODE_FFLAGS).is_ok() {
                                     self.fd_index.insert(raw, (pane, WatchRole::File));
                                     self.next_order = self.next_order.wrapping_add(1);
                                     self.panes.insert(
@@ -1083,10 +1229,11 @@ mod backend {
                                             spec,
                                             target,
                                             generation,
+                                            token,
                                             order: self.next_order,
                                             dir_fd: None,
                                             watching_ancestor: false,
-                                            leaf_dir_fd: None,
+                                            discovery_dir_fds: Vec::new(),
                                             file_fd: Some(ffd),
                                             file_id: Some(fid),
                                         },
@@ -1151,7 +1298,7 @@ mod backend {
             // Register directory watch FIRST, then recheck target/ancestor to close the
             // probe-before-registration race window.
             let dir_raw = dir_fd.as_raw_fd();
-            if self.register_vnode(dir_raw, DIR_VNODE_FFLAGS).is_err() {
+            if self.register_vnode(shared, dir_raw, DIR_VNODE_FFLAGS).is_err() {
                 shared.clear_failed_desired(pane, generation);
                 return false;
             }
@@ -1163,10 +1310,11 @@ mod backend {
                     spec,
                     target: target.clone(),
                     generation,
+                    token,
                     order: self.next_order,
                     dir_fd: Some(dir_fd),
                     watching_ancestor,
-                    leaf_dir_fd: None,
+                    discovery_dir_fds: Vec::new(),
                     file_fd: None,
                     file_id: None,
                 },
@@ -1178,77 +1326,105 @@ mod backend {
                 return self.reconcile_pane(shared, pane, true, allow_evict);
             }
 
-            // 2) Attach file watch (or discovery leaf subdir watch) after directory watch is live.
+            // 2) Attach file watch (or discovery subdir chain) after directory watch is live.
+            // Probe file existence via `fstatat_nofollow` BEFORE reserving an extra slot so a
+            // missing file never evicts another pane.
             match &target {
                 ValidatedTarget::File(ft) if !watching_ancestor => {
-                    if self.reserve_capacity(shared, pane, 0, 1, allow_evict) >= 1 {
-                        let d_raw = self
-                            .panes
-                            .get(&pane)
-                            .and_then(|p| p.dir_fd.as_ref().map(AsRawFd::as_raw_fd));
-                        if let Some(d_raw) = d_raw {
-                            match try_open_regular_file(d_raw, &ft.file_name) {
-                                OpenFileOutcome::Opened(ffd, fid) => {
-                                    let f_raw = ffd.as_raw_fd();
-                                    if self.register_vnode(f_raw, FILE_VNODE_FFLAGS).is_ok() {
-                                        self.fd_index.insert(f_raw, (pane, WatchRole::File));
-                                        if let Some(entry) = self.panes.get_mut(&pane) {
-                                            entry.file_fd = Some(ffd);
-                                            entry.file_id = Some(fid);
+                    let d_raw = self
+                        .panes
+                        .get(&pane)
+                        .and_then(|p| p.dir_fd.as_ref().map(AsRawFd::as_raw_fd));
+                    if let Some(d_raw) = d_raw {
+                        match fstatat_nofollow(d_raw, &ft.file_name) {
+                            Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFREG => {
+                                if self.reserve_capacity(shared, pane, 0, 1, allow_evict) >= 1 {
+                                    match try_open_regular_file(d_raw, &ft.file_name) {
+                                        OpenFileOutcome::Opened(ffd, fid) => {
+                                            let f_raw = ffd.as_raw_fd();
+                                            if self
+                                                .register_vnode(shared, f_raw, FILE_VNODE_FFLAGS)
+                                                .is_ok()
+                                            {
+                                                self.fd_index
+                                                    .insert(f_raw, (pane, WatchRole::File));
+                                                if let Some(entry) = self.panes.get_mut(&pane) {
+                                                    entry.file_fd = Some(ffd);
+                                                    entry.file_id = Some(fid);
+                                                }
+                                                return !existed_before_dir_reg;
+                                            }
                                         }
-                                        return !existed_before_dir_reg;
+                                        OpenFileOutcome::Missing => {}
+                                        OpenFileOutcome::Rejected => {
+                                            if let Some((g, _)) = self.remove_pane(pane) {
+                                                shared.clear_failed_desired(pane, g);
+                                            }
+                                            return false;
+                                        }
                                     }
                                 }
-                                OpenFileOutcome::Missing => {}
-                                OpenFileOutcome::Rejected => {
-                                    if let Some((g, _)) = self.remove_pane(pane) {
-                                        shared.clear_failed_desired(pane, g);
-                                    }
-                                    return false;
+                            }
+                            Ok(_) => {
+                                if let Some((g, _)) = self.remove_pane(pane) {
+                                    shared.clear_failed_desired(pane, g);
                                 }
+                                return false;
+                            }
+                            Err(e) if e.kind() == ErrorKind::NotFound => {}
+                            Err(_) => {
+                                if let Some((g, _)) = self.remove_pane(pane) {
+                                    shared.clear_failed_desired(pane, g);
+                                }
+                                return false;
                             }
                         }
                     }
                 }
                 ValidatedTarget::DiscoveryDir(root) if !watching_ancestor => {
-                    self.attach_discovery_leaf(shared, pane, root, allow_evict);
+                    return self.attach_discovery_chain(shared, pane, root, allow_evict);
                 }
                 _ => {}
             }
             false
         }
 
-        fn attach_discovery_leaf(
+        fn attach_discovery_chain(
             &mut self,
             shared: &Shared,
             pane: PaneId,
             root: &Path,
             allow_evict: bool,
-        ) {
-            if let Some(old_leaf) = self
-                .panes
-                .get_mut(&pane)
-                .and_then(|entry| entry.leaf_dir_fd.take())
-            {
-                self.fd_index.remove(&old_leaf.as_raw_fd());
-                drop(old_leaf);
-            }
-            let Some(leaf_path) = newest_discovery_subdir(root) else {
-                return;
-            };
-            if self.reserve_capacity(shared, pane, 0, 1, allow_evict) < 1 {
-                return;
-            }
-            let Ok((leaf_fd, _)) = open_dir_nofollow(&leaf_path) else {
-                return;
-            };
-            let raw = leaf_fd.as_raw_fd();
-            if self.register_vnode(raw, DIR_VNODE_FFLAGS).is_ok() {
-                self.fd_index.insert(raw, (pane, WatchRole::LeafDir));
-                if let Some(entry) = self.panes.get_mut(&pane) {
-                    entry.leaf_dir_fd = Some(leaf_fd);
+        ) -> bool {
+            if let Some(entry) = self.panes.get_mut(&pane) {
+                for old_fd in entry.discovery_dir_fds.drain(..) {
+                    self.fd_index.remove(&old_fd.as_raw_fd());
+                    drop(old_fd);
                 }
             }
+            let chain = newest_discovery_chain(root);
+            if chain.is_empty() {
+                return false;
+            }
+            // Attach deepest-to-shallowest so tight watch caps prioritize the active leaf day
+            // directory while normal caps watch every intermediate year/month/day directory.
+            for dir_path in chain.iter().rev() {
+                if self.reserve_capacity(shared, pane, 0, 1, allow_evict) < 1 {
+                    break;
+                }
+                let Ok((dfd, _)) = open_dir_nofollow(dir_path) else {
+                    continue;
+                };
+                let raw = dfd.as_raw_fd();
+                if self.register_vnode(shared, raw, DIR_VNODE_FFLAGS).is_ok() {
+                    self.fd_index.insert(raw, (pane, WatchRole::DiscoveryDir));
+                    if let Some(entry) = self.panes.get_mut(&pane) {
+                        entry.discovery_dir_fds.push(dfd);
+                    }
+                }
+            }
+            // Recheck whether a newer sibling directory appeared while attaching the chain.
+            newest_discovery_chain(root) != chain
         }
 
         /// Re-open directory/file FDs after creation, deletion, rotation, directory move, or
@@ -1269,16 +1445,16 @@ mod backend {
             let prev_file_id = existing.file_id;
             let was_ancestor = existing.watching_ancestor;
 
-            // Drop stale file/leaf FDs first so capacity accounting is exact before reopening.
+            // Drop stale file/discovery-chain FDs first so capacity accounting is exact before reopening.
             if let Some(old) = self.panes.get_mut(&pane) {
                 if let Some(ffd) = old.file_fd.take() {
                     self.fd_index.remove(&ffd.as_raw_fd());
                     drop(ffd);
                 }
                 old.file_id = None;
-                if let Some(lfd) = old.leaf_dir_fd.take() {
-                    self.fd_index.remove(&lfd.as_raw_fd());
-                    drop(lfd);
+                for dfd in old.discovery_dir_fds.drain(..) {
+                    self.fd_index.remove(&dfd.as_raw_fd());
+                    drop(dfd);
                 }
                 let need_dir_reopen = force_reopen_dir
                     || old.watching_ancestor
@@ -1310,7 +1486,7 @@ mod backend {
                             ..
                         } => {
                             let raw = dfd.as_raw_fd();
-                            if self.register_vnode(raw, DIR_VNODE_FFLAGS).is_ok() {
+                            if self.register_vnode(shared, raw, DIR_VNODE_FFLAGS).is_ok() {
                                 self.fd_index.insert(raw, (pane, WatchRole::Dir));
                                 if let Some(entry) = self.panes.get_mut(&pane) {
                                     entry.dir_fd = Some(dfd);
@@ -1346,23 +1522,32 @@ mod backend {
                         }
                         _ => None,
                     };
-                    if let Some(dir_raw) = dir_raw
-                        && self.reserve_capacity(shared, pane, 0, 1, allow_evict) >= 1
-                    {
-                        match try_open_regular_file(dir_raw, &ft.file_name) {
-                            OpenFileOutcome::Opened(ffd, new_id) => {
-                                let raw = ffd.as_raw_fd();
-                                if self.register_vnode(raw, FILE_VNODE_FFLAGS).is_ok() {
-                                    self.fd_index.insert(raw, (pane, WatchRole::File));
-                                    if let Some(entry) = self.panes.get_mut(&pane) {
-                                        entry.file_fd = Some(ffd);
-                                        entry.file_id = Some(new_id);
-                                        should_trigger = prev_file_id != Some(new_id);
+                    if let Some(dir_raw) = dir_raw {
+                        match fstatat_nofollow(dir_raw, &ft.file_name) {
+                            Ok(st) if (st.st_mode & libc::S_IFMT) == libc::S_IFREG => {
+                                if self.reserve_capacity(shared, pane, 0, 1, allow_evict) >= 1 {
+                                    match try_open_regular_file(dir_raw, &ft.file_name) {
+                                        OpenFileOutcome::Opened(ffd, new_id) => {
+                                            let raw = ffd.as_raw_fd();
+                                            if self
+                                                .register_vnode(shared, raw, FILE_VNODE_FFLAGS)
+                                                .is_ok()
+                                            {
+                                                self.fd_index
+                                                    .insert(raw, (pane, WatchRole::File));
+                                                if let Some(entry) = self.panes.get_mut(&pane) {
+                                                    entry.file_fd = Some(ffd);
+                                                    entry.file_id = Some(new_id);
+                                                    should_trigger = prev_file_id != Some(new_id);
+                                                }
+                                            }
+                                        }
+                                        OpenFileOutcome::Missing => {}
+                                        OpenFileOutcome::Rejected => return false,
                                     }
                                 }
                             }
-                            OpenFileOutcome::Missing => {}
-                            OpenFileOutcome::Rejected => return false,
+                            Ok(_) | Err(_) => {}
                         }
                     }
                 }
@@ -1372,8 +1557,8 @@ mod backend {
                         .get(&pane)
                         .is_some_and(|e| !e.watching_ancestor && e.dir_fd.is_some());
                     if is_real_root {
-                        self.attach_discovery_leaf(shared, pane, root, allow_evict);
-                        should_trigger = was_ancestor || force_reopen_dir;
+                        let changed = self.attach_discovery_chain(shared, pane, root, allow_evict);
+                        should_trigger = was_ancestor || force_reopen_dir || changed;
                     }
                 }
             }
@@ -1398,8 +1583,24 @@ mod backend {
                         target,
                         generation,
                         allow_evict,
+                        token,
                     } => {
-                        if self.install_watch(shared, pane, spec, target, generation, allow_evict) {
+                        if !token.is_valid_watch() {
+                            if self.remove_pane(pane).is_some() {
+                                freed_any = true;
+                            }
+                            shared.clear_failed_desired(pane, generation);
+                            continue;
+                        }
+                        if self.install_watch(
+                            shared,
+                            pane,
+                            spec,
+                            target,
+                            generation,
+                            token,
+                            allow_evict,
+                        ) {
                             triggered.insert(pane);
                         }
                     }
@@ -1434,7 +1635,11 @@ mod backend {
             return;
         }
         for pane_id in init_triggered {
-            if state.panes.contains_key(&pane_id) {
+            if state
+                .panes
+                .get(&pane_id)
+                .is_some_and(|p| p.token.is_valid_watch())
+            {
                 (shared.on_event)(pane_id);
             }
         }
@@ -1482,9 +1687,14 @@ mod backend {
                             reconcile_panes.entry(pane_id).or_insert(false);
                         }
                     }
-                    WatchRole::LeafDir => {
+                    WatchRole::DiscoveryDir => {
                         triggered_panes.insert(pane_id);
-                        if ev.fflags & (libc::NOTE_DELETE | libc::NOTE_RENAME | libc::NOTE_WRITE)
+                        if ev.fflags
+                            & (libc::NOTE_DELETE
+                                | libc::NOTE_RENAME
+                                | libc::NOTE_WRITE
+                                | libc::NOTE_EXTEND
+                                | libc::NOTE_LINK)
                             != 0
                         {
                             reconcile_panes.entry(pane_id).or_insert(false);
@@ -1555,7 +1765,11 @@ mod backend {
                 .store(state.panes.len(), Ordering::Release);
 
             for pane_id in triggered_panes {
-                if state.panes.contains_key(&pane_id) {
+                if state
+                    .panes
+                    .get(&pane_id)
+                    .is_some_and(|p| p.token.is_valid_watch())
+                {
                     (shared.on_event)(pane_id);
                 }
             }
@@ -1586,6 +1800,12 @@ mod backend {
         | libc::IN_MOVE_SELF
         | libc::IN_ONLYDIR;
 
+    enum AttachWdResult {
+        Attached(i32),
+        CapExhausted,
+        SyscallError,
+    }
+
     struct WdEntry {
         is_dir: bool,
         id: FileId,
@@ -1596,10 +1816,11 @@ mod backend {
         spec: WatchSpec,
         target: ValidatedTarget,
         generation: u64,
+        token: WatchToken,
         order: u64,
         dir_wd: Option<i32>,
         watching_ancestor: bool,
-        leaf_dir_wd: Option<i32>,
+        discovery_dir_wds: Vec<i32>,
         file_wd: Option<i32>,
         file_id: Option<FileId>,
     }
@@ -1656,7 +1877,7 @@ mod backend {
             if let Some(wd) = entry.dir_wd {
                 self.detach_wd(wd, pane);
             }
-            if let Some(wd) = entry.leaf_dir_wd {
+            for wd in entry.discovery_dir_wds {
                 self.detach_wd(wd, pane);
             }
             if let Some(wd) = entry.file_wd {
@@ -1702,6 +1923,7 @@ mod backend {
 
         /// Attach `pane` to an existing WD for `(id, is_dir)` if present (consuming zero new
         /// slots), or register a new WD directly on the validated descriptor via `/proc/self/fd`.
+        #[allow(clippy::too_many_arguments)]
         fn attach_or_add_fd(
             &mut self,
             shared: &Shared,
@@ -1711,21 +1933,27 @@ mod backend {
             is_dir: bool,
             pane: PaneId,
             allow_evict: bool,
-        ) -> Option<i32> {
+        ) -> AttachWdResult {
             if let Some(&existing_wd) = self.id_to_wd.get(&(id, is_dir))
                 && let Some(entry) = self.wds.get_mut(&existing_wd)
             {
                 entry.panes.insert(pane);
-                return Some(existing_wd);
+                return AttachWdResult::Attached(existing_wd);
             }
             if self.ensure_capacity(shared, pane, 1, allow_evict) < 1 {
-                return None;
+                return AttachWdResult::CapExhausted;
             }
-            let proc_path = CString::new(format!("/proc/self/fd/{fd}")).ok()?;
+            #[cfg(test)]
+            if shared.fail_next_add_watch.swap(false, Ordering::AcqRel) {
+                return AttachWdResult::SyscallError;
+            }
+            let Ok(proc_path) = CString::new(format!("/proc/self/fd/{fd}")) else {
+                return AttachWdResult::SyscallError;
+            };
             let wd =
                 unsafe { libc::inotify_add_watch(self.ifd.as_raw_fd(), proc_path.as_ptr(), mask) };
             if wd < 0 {
-                return None;
+                return AttachWdResult::SyscallError;
             }
             let entry = self.wds.entry(wd).or_insert_with(|| WdEntry {
                 is_dir,
@@ -1736,9 +1964,10 @@ mod backend {
             entry.id = id;
             entry.panes.insert(pane);
             self.id_to_wd.insert((id, is_dir), wd);
-            Some(wd)
+            AttachWdResult::Attached(wd)
         }
 
+        #[allow(clippy::too_many_arguments)]
         fn install_watch(
             &mut self,
             shared: &Shared,
@@ -1746,6 +1975,7 @@ mod backend {
             spec: WatchSpec,
             target: ValidatedTarget,
             generation: u64,
+            token: WatchToken,
             allow_evict: bool,
         ) -> bool {
             self.remove_pane(pane);
@@ -1796,7 +2026,7 @@ mod backend {
                 if let OpenFileOutcome::Opened(file_fd, file_id) =
                     try_open_regular_file(dir_fd.as_raw_fd(), &ft.file_name)
                 {
-                    if let Some(fwd) = self.attach_or_add_fd(
+                    match self.attach_or_add_fd(
                         shared,
                         file_fd.as_raw_fd(),
                         file_id,
@@ -1805,31 +2035,40 @@ mod backend {
                         pane,
                         allow_evict,
                     ) {
-                        self.next_order = self.next_order.wrapping_add(1);
-                        self.panes.insert(
-                            pane,
-                            WatchedPane {
-                                spec,
-                                target,
-                                generation,
-                                order: self.next_order,
-                                dir_wd: None,
-                                watching_ancestor: false,
-                                leaf_dir_wd: None,
-                                file_wd: Some(fwd),
-                                file_id: Some(file_id),
-                            },
-                        );
-                        return false;
+                        AttachWdResult::Attached(fwd) => {
+                            self.next_order = self.next_order.wrapping_add(1);
+                            self.panes.insert(
+                                pane,
+                                WatchedPane {
+                                    spec,
+                                    target,
+                                    generation,
+                                    token,
+                                    order: self.next_order,
+                                    dir_wd: None,
+                                    watching_ancestor: false,
+                                    discovery_dir_wds: Vec::new(),
+                                    file_wd: Some(fwd),
+                                    file_id: Some(file_id),
+                                },
+                            );
+                            return false;
+                        }
+                        AttachWdResult::CapExhausted => {
+                            shared.mark_capacity_evicted(pane, generation, spec);
+                            return false;
+                        }
+                        AttachWdResult::SyscallError => {
+                            shared.clear_failed_desired(pane, generation);
+                            return false;
+                        }
                     }
-                    shared.mark_capacity_evicted(pane, generation, spec);
-                    return false;
                 }
             }
 
             // Register directory watch FIRST using the validated `dir_fd` (reusing shared WD
             // without evicting any pane), then probe file/ancestor to close registration gaps.
-            let Some(dir_wd) = self.attach_or_add_fd(
+            let dir_wd = match self.attach_or_add_fd(
                 shared,
                 dir_fd.as_raw_fd(),
                 dir_id,
@@ -1837,9 +2076,16 @@ mod backend {
                 true,
                 pane,
                 allow_evict,
-            ) else {
-                shared.mark_capacity_evicted(pane, generation, spec);
-                return false;
+            ) {
+                AttachWdResult::Attached(wd) => wd,
+                AttachWdResult::CapExhausted => {
+                    shared.mark_capacity_evicted(pane, generation, spec);
+                    return false;
+                }
+                AttachWdResult::SyscallError => {
+                    shared.clear_failed_desired(pane, generation);
+                    return false;
+                }
             };
 
             self.next_order = self.next_order.wrapping_add(1);
@@ -1849,10 +2095,11 @@ mod backend {
                     spec,
                     target: target.clone(),
                     generation,
+                    token,
                     order: self.next_order,
                     dir_wd: Some(dir_wd),
                     watching_ancestor,
-                    leaf_dir_wd: None,
+                    discovery_dir_wds: Vec::new(),
                     file_wd: None,
                     file_id: None,
                 },
@@ -1867,7 +2114,7 @@ mod backend {
                 ValidatedTarget::File(ft) if !watching_ancestor => {
                     match try_open_regular_file(dir_fd.as_raw_fd(), &ft.file_name) {
                         OpenFileOutcome::Opened(file_fd, file_id) => {
-                            if let Some(fwd) = self.attach_or_add_fd(
+                            if let AttachWdResult::Attached(fwd) = self.attach_or_add_fd(
                                 shared,
                                 file_fd.as_raw_fd(),
                                 file_id,
@@ -1893,45 +2140,52 @@ mod backend {
                     }
                 }
                 ValidatedTarget::DiscoveryDir(root) if !watching_ancestor => {
-                    self.attach_discovery_leaf(shared, pane, root, allow_evict);
+                    return self.attach_discovery_chain(shared, pane, root, allow_evict);
                 }
                 _ => {}
             }
             false
         }
 
-        fn attach_discovery_leaf(
+        fn attach_discovery_chain(
             &mut self,
             shared: &Shared,
             pane: PaneId,
             root: &Path,
             allow_evict: bool,
-        ) {
-            if let Some(old_leaf) = self
+        ) -> bool {
+            let old_wds: Vec<i32> = self
                 .panes
                 .get_mut(&pane)
-                .and_then(|entry| entry.leaf_dir_wd.take())
-            {
-                self.detach_wd(old_leaf, pane);
+                .map(|entry| entry.discovery_dir_wds.drain(..).collect())
+                .unwrap_or_default();
+            for old_wd in old_wds {
+                self.detach_wd(old_wd, pane);
             }
-            let Some(leaf_path) = newest_discovery_subdir(root) else {
-                return;
-            };
-            let Ok((leaf_fd, leaf_id)) = open_dir_nofollow(&leaf_path) else {
-                return;
-            };
-            if let Some(wd) = self.attach_or_add_fd(
-                shared,
-                leaf_fd.as_raw_fd(),
-                leaf_id,
-                DIR_INOTIFY_MASK,
-                true,
-                pane,
-                allow_evict,
-            ) && let Some(entry) = self.panes.get_mut(&pane)
-            {
-                entry.leaf_dir_wd = Some(wd);
+            let chain = newest_discovery_chain(root);
+            if chain.is_empty() {
+                return false;
             }
+            for dir_path in chain.iter().rev() {
+                let Ok((dfd, dir_id)) = open_dir_nofollow(dir_path) else {
+                    continue;
+                };
+                if let AttachWdResult::Attached(wd) = self.attach_or_add_fd(
+                    shared,
+                    dfd.as_raw_fd(),
+                    dir_id,
+                    DIR_INOTIFY_MASK,
+                    true,
+                    pane,
+                    allow_evict,
+                ) && let Some(entry) = self.panes.get_mut(&pane)
+                    && entry.dir_wd != Some(wd)
+                    && !entry.discovery_dir_wds.contains(&wd)
+                {
+                    entry.discovery_dir_wds.push(wd);
+                }
+            }
+            newest_discovery_chain(root) != chain
         }
 
         fn reconcile_pane(
@@ -1956,12 +2210,13 @@ mod backend {
             if let Some(wd) = old_file_wd {
                 self.detach_wd(wd, pane);
             }
-            if let Some(old_leaf_wd) = self
+            let old_discovery_wds: Vec<i32> = self
                 .panes
                 .get_mut(&pane)
-                .and_then(|p| p.leaf_dir_wd.take())
-            {
-                self.detach_wd(old_leaf_wd, pane);
+                .map(|p| p.discovery_dir_wds.drain(..).collect())
+                .unwrap_or_default();
+            for old_wd in old_discovery_wds {
+                self.detach_wd(old_wd, pane);
             }
 
             let need_dir = force_reopen_dir
@@ -1989,7 +2244,7 @@ mod backend {
                                 pane,
                                 allow_evict,
                             );
-                            if let Some(wd) = attached
+                            if let AttachWdResult::Attached(wd) = attached
                                 && let Some(entry) = self.panes.get_mut(&pane)
                             {
                                 entry.dir_wd = Some(wd);
@@ -2026,7 +2281,7 @@ mod backend {
                     {
                         match try_open_regular_file(dir_fd.as_raw_fd(), &ft.file_name) {
                             OpenFileOutcome::Opened(file_fd, new_id) => {
-                                if let Some(wd) = self.attach_or_add_fd(
+                                if let AttachWdResult::Attached(wd) = self.attach_or_add_fd(
                                     shared,
                                     file_fd.as_raw_fd(),
                                     new_id,
@@ -2052,17 +2307,15 @@ mod backend {
                         .get(&pane)
                         .is_some_and(|e| !e.watching_ancestor && e.dir_wd.is_some());
                     if is_real_root {
-                        self.attach_discovery_leaf(shared, pane, root, allow_evict);
-                        should_trigger = was_ancestor || force_reopen_dir;
+                        let changed = self.attach_discovery_chain(shared, pane, root, allow_evict);
+                        should_trigger = was_ancestor || force_reopen_dir || changed;
                     }
                 }
             }
 
-            if self
-                .panes
-                .get(&pane)
-                .is_some_and(|p| p.dir_wd.is_none() && p.leaf_dir_wd.is_none() && p.file_wd.is_none())
-            {
+            if self.panes.get(&pane).is_some_and(|p| {
+                p.dir_wd.is_none() && p.discovery_dir_wds.is_empty() && p.file_wd.is_none()
+            }) {
                 self.remove_pane(pane);
                 shared.clear_failed_desired(pane, generation);
             }
@@ -2082,8 +2335,24 @@ mod backend {
                         target,
                         generation,
                         allow_evict,
+                        token,
                     } => {
-                        if self.install_watch(shared, pane, spec, target, generation, allow_evict) {
+                        if !token.is_valid_watch() {
+                            if self.remove_pane(pane).is_some() {
+                                freed_any = true;
+                            }
+                            shared.clear_failed_desired(pane, generation);
+                            continue;
+                        }
+                        if self.install_watch(
+                            shared,
+                            pane,
+                            spec,
+                            target,
+                            generation,
+                            token,
+                            allow_evict,
+                        ) {
                             triggered.insert(pane);
                         }
                     }
@@ -2118,7 +2387,11 @@ mod backend {
             return;
         }
         for pid in init_triggered {
-            if state.panes.contains_key(&pid) {
+            if state
+                .panes
+                .get(&pid)
+                .is_some_and(|p| p.token.is_valid_watch())
+            {
                 (shared.on_event)(pid);
             }
         }
@@ -2214,9 +2487,7 @@ mod backend {
                                         if p.dir_wd == Some(ev.wd) {
                                             p.dir_wd = None;
                                         }
-                                        if p.leaf_dir_wd == Some(ev.wd) {
-                                            p.leaf_dir_wd = None;
-                                        }
+                                        p.discovery_dir_wds.retain(|&wd| wd != ev.wd);
                                         if p.file_wd == Some(ev.wd) {
                                             p.file_wd = None;
                                             p.file_id = None;
@@ -2257,9 +2528,7 @@ mod backend {
                                         p.dir_wd = None;
                                         reopen_root = true;
                                     }
-                                    if p.leaf_dir_wd == Some(ev.wd) {
-                                        p.leaf_dir_wd = None;
-                                    }
+                                    p.discovery_dir_wds.retain(|&wd| wd != ev.wd);
                                 }
                                 let entry = reconcile_panes.entry(pid).or_insert(false);
                                 *entry |= reopen_root;
@@ -2347,7 +2616,11 @@ mod backend {
                 .store(state.panes.len(), Ordering::Release);
 
             for pid in triggered_panes {
-                if state.panes.contains_key(&pid) {
+                if state
+                    .panes
+                    .get(&pid)
+                    .is_some_and(|p| p.token.is_valid_watch())
+                {
                     (shared.on_event)(pid);
                 }
             }
@@ -2408,25 +2681,47 @@ mod tests {
     fn watches_appends_creation_and_rotation() {
         let dir = temp_dir("lifecycle");
         let file_path = dir.join("session.jsonl");
+        let cb_path = file_path.clone();
         let (tx, rx) = crossbeam_channel::unbounded();
         let watcher = TranscriptWatcher::new(
             16,
             Arc::new(move |pane_id| {
-                let _ = tx.send(pane_id);
+                let contents = std::fs::read_to_string(&cb_path).unwrap_or_default();
+                let _ = tx.send((pane_id, contents));
             }),
         );
+        let settle = |watcher: &TranscriptWatcher,
+                      rx: &crossbeam_channel::Receiver<(PaneId, String)>| {
+            watcher.flush();
+            while rx.recv_timeout(Duration::from_millis(25)).is_ok() {}
+        };
+        let wait_for = |rx: &crossbeam_channel::Receiver<(PaneId, String)>, needle: &str| {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                let rem = deadline.saturating_duration_since(Instant::now());
+                let (pid, body) = rx
+                    .recv_timeout(rem)
+                    .unwrap_or_else(|e| panic!("timed out waiting for {needle}: {e}"));
+                assert_eq!(pid, 1);
+                if body.contains(needle) {
+                    return;
+                }
+            }
+        };
 
-        watcher.watch_sync(1, WatchSpec::File(file_path.clone()), 1);
+        let lc = Arc::new(WatchLifecycle::new());
+        let tok1 = lc.activate();
+        watcher.watch_sync(1, WatchSpec::File(file_path.clone()), &tok1);
         assert_eq!(watcher.watched_pane_count(), 1);
         assert_eq!(watcher.active_watch_count(), 1);
 
+        // Phase 1: initial file creation.
         std::fs::write(&file_path, "{\"line\":1}\n").unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
-        while rx.try_recv().is_ok() {}
-
-        watcher.flush();
+        wait_for(&rx, "\"line\":1");
+        settle(&watcher, &rx);
         assert_eq!(watcher.active_watch_count(), 2);
 
+        // Phase 2: in-place append on the newly created file.
         {
             let mut f = std::fs::OpenOptions::new()
                 .append(true)
@@ -2434,18 +2729,17 @@ mod tests {
                 .unwrap();
             writeln!(f, "{{\"line\":2}}").unwrap();
         }
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
-        while rx.try_recv().is_ok() {}
+        wait_for(&rx, "\"line\":2");
+        settle(&watcher, &rx);
 
-        // Atomic rotation via rename(tmp, file_path).
+        // Phase 3: atomic rotation via rename(tmp, file_path).
         let tmp_path = dir.join("session.jsonl.tmp");
         std::fs::write(&tmp_path, "{\"line\":3}\n").unwrap();
         std::fs::rename(&tmp_path, &file_path).unwrap();
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
-        while rx.try_recv().is_ok() {}
+        wait_for(&rx, "\"line\":3");
+        settle(&watcher, &rx);
 
-        // Append after rotation must still be watched on the new inode.
-        watcher.flush();
+        // Phase 4: append after rotation must still be watched on the new inode.
         {
             let mut f = std::fs::OpenOptions::new()
                 .append(true)
@@ -2453,12 +2747,14 @@ mod tests {
                 .unwrap();
             writeln!(f, "{{\"line\":4}}").unwrap();
         }
-        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        wait_for(&rx, "\"line\":4");
 
-        watcher.unwatch(1, 2);
+        let tok2 = lc.deactivate();
+        watcher.unwatch(1, &tok2);
         watcher.flush();
         assert_eq!(watcher.watched_pane_count(), 0);
         assert_eq!(watcher.active_watch_count(), 0);
+        assert_eq!(watcher.tracked_state_count(), 0);
 
         watcher.shutdown();
         assert!(!watcher.is_running());
@@ -2488,19 +2784,25 @@ mod tests {
                 let _ = tx.send(pane_id);
             }),
         );
-        watcher.watch_sync(1, WatchSpec::File(f1.clone()), 1);
-        watcher.watch_sync(2, WatchSpec::File(f2.clone()), 1);
+        let lc1 = Arc::new(WatchLifecycle::new());
+        let lc2 = Arc::new(WatchLifecycle::new());
+        let lc3 = Arc::new(WatchLifecycle::new());
+        let t1 = lc1.activate();
+        let t2 = lc2.activate();
+        let t3 = lc3.activate();
+        watcher.watch_sync(1, WatchSpec::File(f1.clone()), &t1);
+        watcher.watch_sync(2, WatchSpec::File(f2.clone()), &t2);
         assert_eq!(watcher.watched_pane_count(), 2);
         assert_eq!(watcher.active_watch_count(), 4);
 
         // Explicit admission for pane 3 evicts oldest (pane 1).
-        watcher.watch_sync(3, WatchSpec::File(f3.clone()), 1);
+        watcher.watch_sync(3, WatchSpec::File(f3.clone()), &t3);
         assert_eq!(watcher.watched_pane_count(), 2);
         assert!(watcher.active_watch_count() <= 4);
 
         // Repeated monitor-style refreshes for evicted pane 1 must NOT thrash panes 2 & 3.
         for _ in 0..5 {
-            watcher.watch_refresh(1, WatchSpec::File(f1.clone()), 1);
+            watcher.watch_refresh(1, WatchSpec::File(f1.clone()), &t1);
         }
         watcher.flush();
 
@@ -2524,9 +2826,10 @@ mod tests {
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 3);
 
         // Once pane 2 unwatches and opens capacity, pane 1 can be promoted on refresh.
-        watcher.unwatch(2, 2);
+        let t2_off = lc2.deactivate();
+        watcher.unwatch(2, &t2_off);
         watcher.flush();
-        watcher.watch_refresh(1, WatchSpec::File(f1.clone()), 1);
+        watcher.watch_refresh(1, WatchSpec::File(f1.clone()), &t1);
         watcher.flush();
         assert_eq!(watcher.watched_pane_count(), 2);
         {
@@ -2550,7 +2853,7 @@ mod tests {
             std::fs::create_dir_all(&sub).unwrap();
             let f = sub.join("t.jsonl");
             std::fs::write(&f, "init\n").unwrap();
-            files.push((i, f));
+            files.push((i, f, Arc::new(WatchLifecycle::new())));
         }
 
         let (tx, rx) = crossbeam_channel::unbounded();
@@ -2570,12 +2873,14 @@ mod tests {
             }
         })));
 
-        watcher.watch(1, WatchSpec::File(files[0].1.clone()), 1);
+        let tok1 = files[0].2.activate();
+        watcher.watch(1, WatchSpec::File(files[0].1.clone()), &tok1);
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
         // Batch panes 2..=6 while worker is paused on pane 1; pane 6 (newest) must survive!
-        for (pid, path) in &files[1..] {
-            watcher.watch(*pid, WatchSpec::File(path.clone()), 1);
+        for (pid, path, lc) in &files[1..] {
+            let tok = lc.activate();
+            watcher.watch(*pid, WatchSpec::File(path.clone()), &tok);
         }
         let _ = release_tx.send(());
         watcher.flush();
@@ -2602,6 +2907,8 @@ mod tests {
         let file = dir.join("t.jsonl");
         std::fs::write(&file, "init\n").unwrap();
         let watcher = Arc::new(TranscriptWatcher::new(8, Arc::new(|_| {})));
+        let lc = Arc::new(WatchLifecycle::new());
+        let tok = lc.activate();
 
         let (entered_tx, entered_rx) = crossbeam_channel::bounded(1);
         let (release_tx, release_rx) = crossbeam_channel::bounded(1);
@@ -2611,16 +2918,17 @@ mod tests {
         })));
 
         // Async watch starts installation and pauses inside the worker.
-        watcher.watch(1, WatchSpec::File(file.clone()), 1);
+        watcher.watch(1, WatchSpec::File(file.clone()), &tok);
         entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
 
         // A concurrent watch_sync for the EXACT same path must wait until installation finishes.
         let w2 = Arc::clone(&watcher);
         let f2 = file.clone();
+        let tok2 = tok.clone();
         let done = Arc::new(AtomicBool::new(false));
         let done2 = Arc::clone(&done);
         let t = std::thread::spawn(move || {
-            w2.watch_sync(1, WatchSpec::File(f2), 1);
+            w2.watch_sync(1, WatchSpec::File(f2), &tok2);
             done2.store(true, Ordering::Release);
         });
 
@@ -2653,9 +2961,11 @@ mod tests {
             }),
         );
         watcher.inject_init_failure_once();
+        let lc = Arc::new(WatchLifecycle::new());
+        let tok = lc.activate();
 
         // First registration hits the injected backend init failure and worker exits.
-        watcher.watch_sync(1, WatchSpec::File(file.clone()), 1);
+        watcher.watch_sync(1, WatchSpec::File(file.clone()), &tok);
         let deadline = Instant::now() + Duration::from_secs(2);
         while watcher.is_running() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(2));
@@ -2663,7 +2973,7 @@ mod tests {
         assert!(!watcher.is_running());
 
         // Subsequent registration for the SAME pane and path must restart the worker and watch.
-        watcher.watch_sync(1, WatchSpec::File(file.clone()), 1);
+        watcher.watch_sync(1, WatchSpec::File(file.clone()), &tok);
         assert!(watcher.is_running());
         assert_eq!(watcher.watched_pane_count(), 1);
 
@@ -2694,7 +3004,9 @@ mod tests {
                 let _ = tx.send(pane_id);
             }),
         );
-        watcher.watch_sync(1, WatchSpec::File(file.clone()), 1);
+        let lc = Arc::new(WatchLifecycle::new());
+        let tok1 = lc.activate();
+        watcher.watch_sync(1, WatchSpec::File(file.clone()), &tok1);
         while rx.try_recv().is_ok() {}
 
         // Move parent directory away (keeping links > 0) and recreate it at the same path.
@@ -2713,7 +3025,8 @@ mod tests {
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
 
         // Unwatch must release every watch descriptor cleanly (including on Linux IN_MOVE_SELF).
-        watcher.unwatch(1, 2);
+        let tok2 = lc.deactivate();
+        watcher.unwatch(1, &tok2);
         watcher.flush();
         assert_eq!(watcher.active_watch_count(), 0);
         assert_eq!(watcher.watched_pane_count(), 0);
@@ -2733,6 +3046,8 @@ mod tests {
                 let _ = tx.send(pane_id);
             }),
         );
+        let lc = Arc::new(WatchLifecycle::new());
+        let tok = lc.activate();
 
         let file_for_hook = file.clone();
         watcher.set_before_dir_register_hook(Some(Arc::new(move |_| {
@@ -2741,7 +3056,7 @@ mod tests {
 
         // File does not exist before watch_sync, and is created by the hook right before
         // dir watch registration: post-registration recheck must attach the file watch and fire.
-        watcher.watch_sync(1, WatchSpec::File(file.clone()), 1);
+        watcher.watch_sync(1, WatchSpec::File(file.clone()), &tok);
         watcher.set_before_dir_register_hook(None);
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
         assert_eq!(watcher.active_watch_count(), 2);
@@ -2764,26 +3079,188 @@ mod tests {
         let file = dir.join("rev.jsonl");
         std::fs::write(&file, "init\n").unwrap();
         let watcher = TranscriptWatcher::new(8, Arc::new(|_| {}));
+        let lc = Arc::new(WatchLifecycle::new());
 
-        watcher.watch_sync(1, WatchSpec::File(file.clone()), 5);
+        let tok_watch = lc.activate();
+        watcher.watch_sync(1, WatchSpec::File(file.clone()), &tok_watch);
         assert_eq!(watcher.watched_pane_count(), 1);
 
-        // Newer unwatch (rev 6) removes the watch.
-        watcher.unwatch(1, 6);
+        // Newer unwatch removes the watch.
+        let tok_unwatch = lc.deactivate();
+        watcher.unwatch(1, &tok_unwatch);
         watcher.flush();
         assert_eq!(watcher.watched_pane_count(), 0);
+        assert_eq!(watcher.tracked_state_count(), 0);
 
-        // Stale watch (rev 5) must be ignored.
-        watcher.watch_sync(1, WatchSpec::File(file.clone()), 5);
+        // Stale watch token must be ignored without installing or retaining state.
+        watcher.watch_sync(1, WatchSpec::File(file.clone()), &tok_watch);
         assert_eq!(watcher.watched_pane_count(), 0);
         assert_eq!(watcher.active_watch_count(), 0);
+        assert_eq!(watcher.tracked_state_count(), 0);
 
-        // Fresh subscribe (rev 7) succeeds, and stale unwatch (rev 6) is ignored.
-        watcher.watch_sync(1, WatchSpec::File(file), 7);
+        // Fresh subscribe succeeds, and stale unwatch is ignored.
+        let tok_resub = lc.activate();
+        watcher.watch_sync(1, WatchSpec::File(file.clone()), &tok_resub);
         assert_eq!(watcher.watched_pane_count(), 1);
-        watcher.unwatch(1, 6);
+        watcher.unwatch(1, &tok_unwatch);
         watcher.flush();
         assert_eq!(watcher.watched_pane_count(), 1);
+
+        // Permanent retirement reclaims all watcher state and rejects delayed watches.
+        let tok_retired = lc.retire();
+        watcher.unwatch(1, &tok_retired);
+        watcher.flush();
+        assert_eq!(watcher.watched_pane_count(), 0);
+        assert_eq!(watcher.tracked_state_count(), 0);
+        watcher.watch_sync(1, WatchSpec::File(file), &tok_resub);
+        assert_eq!(watcher.watched_pane_count(), 0);
+        assert_eq!(watcher.tracked_state_count(), 0);
+
+        // Unwatching a never-watched pane inserts zero state into the watcher.
+        let never_watched_lc = Arc::new(WatchLifecycle::new());
+        let never_retired = never_watched_lc.retire();
+        watcher.unwatch(999, &never_retired);
+        assert_eq!(watcher.tracked_state_count(), 0);
+
+        watcher.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn missing_file_watch_uses_single_slot_without_evicting_existing_pane() {
+        let dir = temp_dir("single-slot");
+        let d1 = dir.join("p1");
+        let d2 = dir.join("p2");
+        std::fs::create_dir_all(&d1).unwrap();
+        std::fs::create_dir_all(&d2).unwrap();
+        let existing = d1.join("existing.jsonl");
+        std::fs::write(&existing, "init\n").unwrap();
+        let missing = d2.join("not-yet-created.jsonl");
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        // Cap = 3: pane 1 takes 2 slots (dir + file), leaving 1 slot for pane 2's missing file.
+        let watcher = TranscriptWatcher::new(
+            3,
+            Arc::new(move |pane_id| {
+                let _ = tx.send(pane_id);
+            }),
+        );
+        let lc1 = Arc::new(WatchLifecycle::new());
+        let lc2 = Arc::new(WatchLifecycle::new());
+        let t1 = lc1.activate();
+        let t2 = lc2.activate();
+
+        watcher.watch_sync(1, WatchSpec::File(existing.clone()), &t1);
+        assert_eq!(watcher.watched_pane_count(), 1);
+        assert_eq!(watcher.active_watch_count(), 2);
+
+        watcher.watch_sync(2, WatchSpec::File(missing.clone()), &t2);
+        assert_eq!(
+            watcher.watched_pane_count(),
+            2,
+            "missing-file watch needs only 1 dir slot and must not evict pane 1"
+        );
+        assert_eq!(watcher.active_watch_count(), 3);
+
+        // Pane 1's existing file must still emit events.
+        while rx.try_recv().is_ok() {}
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&existing)
+                .unwrap();
+            writeln!(f, "still-alive").unwrap();
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+
+        // Pane 2's missing file creation must also emit an event.
+        while rx.try_recv().is_ok() {}
+        std::fs::write(&missing, "appeared\n").unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 2);
+
+        watcher.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn discovery_dir_watches_intermediate_date_chain_for_sibling_day_rollover() {
+        let dir = temp_dir("discovery-chain");
+        let sessions = dir.join("sessions");
+        let yesterday = sessions.join("2026").join("04").join("09");
+        std::fs::create_dir_all(&yesterday).unwrap();
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let watcher = TranscriptWatcher::new(
+            16,
+            Arc::new(move |pane_id| {
+                let _ = tx.send(pane_id);
+            }),
+        );
+        let lc = Arc::new(WatchLifecycle::new());
+        let tok = lc.activate();
+
+        watcher.watch_sync(1, WatchSpec::DiscoveryDir(sessions.clone()), &tok);
+        assert_eq!(watcher.watched_pane_count(), 1);
+        // sessions/, 2026/, 2026/04/, and 2026/04/09/ must all be watched.
+        assert_eq!(watcher.active_watch_count(), 4);
+        watcher.flush();
+        while rx.try_recv().is_ok() {}
+
+        // Creating a new sibling day directory (2026/04/10) modifies intermediate 2026/04/.
+        let today = sessions.join("2026").join("04").join("10");
+        std::fs::create_dir_all(&today).unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+        watcher.flush();
+        while rx.recv_timeout(Duration::from_millis(25)).is_ok() {}
+
+        // After reconciling onto 2026/04/10, creating a rollout file inside today fires too.
+        let rollout = today.join("rollout-new-day.jsonl");
+        std::fs::write(&rollout, "{\"ok\":true}\n").unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+
+        watcher.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn watch_refresh_retries_after_transient_kernel_watch_error() {
+        let dir = temp_dir("transient-err");
+        let file = dir.join("retry.jsonl");
+        std::fs::write(&file, "init\n").unwrap();
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let watcher = TranscriptWatcher::new(
+            8,
+            Arc::new(move |pane_id| {
+                let _ = tx.send(pane_id);
+            }),
+        );
+        let lc = Arc::new(WatchLifecycle::new());
+        let tok = lc.activate();
+
+        watcher.inject_add_watch_failure_once();
+        watcher.watch_sync(1, WatchSpec::File(file.clone()), &tok);
+        assert_eq!(
+            watcher.watched_pane_count(),
+            0,
+            "injected kernel watch failure should not register the pane"
+        );
+        assert_eq!(
+            watcher.tracked_state_count(),
+            0,
+            "kernel watch failure must clear desired without marking pane capacity-evicted"
+        );
+
+        // Next background watch_refresh for the exact same spec must retry and succeed.
+        watcher.watch_refresh(1, WatchSpec::File(file.clone()), &tok);
+        watcher.flush();
+        assert_eq!(watcher.watched_pane_count(), 1);
+
+        {
+            let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
+            writeln!(f, "after-retry").unwrap();
+        }
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
 
         watcher.shutdown();
         let _ = std::fs::remove_dir_all(&dir);
@@ -2808,7 +3285,9 @@ mod tests {
             }),
         ));
         *holder.lock() = Some(Arc::clone(&watcher));
-        watcher.watch_sync(1, WatchSpec::File(file.clone()), 1);
+        let lc = Arc::new(WatchLifecycle::new());
+        let tok = lc.activate();
+        watcher.watch_sync(1, WatchSpec::File(file.clone()), &tok);
 
         {
             let mut f = std::fs::OpenOptions::new().append(true).open(&file).unwrap();
@@ -2846,16 +3325,29 @@ mod tests {
             }),
         );
 
-        watcher.watch_sync(10, WatchSpec::File(link_file), 1);
+        let lc10 = Arc::new(WatchLifecycle::new());
+        let lc11 = Arc::new(WatchLifecycle::new());
+        let lc12 = Arc::new(WatchLifecycle::new());
+        let lc13 = Arc::new(WatchLifecycle::new());
+        let t10 = lc10.activate();
+        let t11 = lc11.activate();
+        let t12 = lc12.activate();
+        let t13 = lc13.activate();
+
+        watcher.watch_sync(10, WatchSpec::File(link_file), &t10);
         assert_eq!(watcher.watched_pane_count(), 0);
         assert_eq!(watcher.active_watch_count(), 0);
 
-        watcher.watch_sync(11, WatchSpec::File(link_dir.join("nested.jsonl")), 1);
+        watcher.watch_sync(11, WatchSpec::File(link_dir.join("nested.jsonl")), &t11);
         assert_eq!(watcher.watched_pane_count(), 0);
         assert_eq!(watcher.active_watch_count(), 0);
 
-        watcher.watch_sync(12, WatchSpec::File(PathBuf::from("relative/transcript.jsonl")), 1);
-        watcher.watch_sync(13, WatchSpec::File(dir.join("../escape.jsonl")), 1);
+        watcher.watch_sync(
+            12,
+            WatchSpec::File(PathBuf::from("relative/transcript.jsonl")),
+            &t12,
+        );
+        watcher.watch_sync(13, WatchSpec::File(dir.join("../escape.jsonl")), &t13);
         assert_eq!(watcher.watched_pane_count(), 0);
         assert_eq!(watcher.active_watch_count(), 0);
 
@@ -2885,7 +3377,11 @@ mod tests {
         assert!(!idle.is_running());
 
         let active = TranscriptWatcher::new(8, Arc::new(|_| {}));
-        active.watch_sync(1, WatchSpec::File(file), 1);
+        let lc1 = Arc::new(WatchLifecycle::new());
+        let lc2 = Arc::new(WatchLifecycle::new());
+        let t1 = lc1.activate();
+        let t2 = lc2.activate();
+        active.watch_sync(1, WatchSpec::File(file), &t1);
         assert!(active.is_running());
         assert_eq!(active.active_watch_count(), 2);
         active.shutdown();
@@ -2893,7 +3389,7 @@ mod tests {
         assert_eq!(active.active_watch_count(), 0);
         assert_eq!(active.watched_pane_count(), 0);
 
-        active.watch_sync(2, WatchSpec::File(dir.join("after.jsonl")), 1);
+        active.watch_sync(2, WatchSpec::File(dir.join("after.jsonl")), &t2);
         assert!(!active.is_running());
         assert_eq!(active.active_watch_count(), 0);
 
@@ -2915,8 +3411,10 @@ mod tests {
                 let _ = tx.send(pane_id);
             }),
         );
+        let lc = Arc::new(WatchLifecycle::new());
+        let tok = lc.activate();
 
-        watcher.watch_sync(7, WatchSpec::File(target_file.clone()), 1);
+        watcher.watch_sync(7, WatchSpec::File(target_file.clone()), &tok);
         assert_eq!(watcher.watched_pane_count(), 1);
         assert_eq!(watcher.active_watch_count(), 1);
 
@@ -2960,8 +3458,12 @@ mod tests {
                 let _ = tx.send(pane_id);
             }),
         );
-        watcher.watch_sync(1, WatchSpec::File(file.clone()), 1);
-        watcher.watch_sync(2, WatchSpec::File(file.clone()), 1);
+        let lc1 = Arc::new(WatchLifecycle::new());
+        let lc2 = Arc::new(WatchLifecycle::new());
+        let t1 = lc1.activate();
+        let t2 = lc2.activate();
+        watcher.watch_sync(1, WatchSpec::File(file.clone()), &t1);
+        watcher.watch_sync(2, WatchSpec::File(file.clone()), &t2);
         assert_eq!(watcher.watched_pane_count(), 2);
         assert_eq!(watcher.active_watch_count(), 2);
 
