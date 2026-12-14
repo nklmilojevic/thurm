@@ -697,6 +697,66 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertEqual(subscribedPanes.filter { $0 == hiddenSplitPane }.count, 0)
     }
 
+    func testSnapshotBeforePruningVanishedTabAvoidsDoubleSubscribingPromotedTab() throws {
+        try requireMetal()
+        let vanishedPane = PaneKey.local(9008)
+        let promotedPane = PaneKey.local(9009)
+        let manager = SessionManager.shared
+        let store = AgentStreamStore.shared
+
+        let cfg = AppConfig()
+        cfg.agentDefaultView = .chat
+        cfg.sidebarTabs = true
+        manager.config = cfg
+        manager.agentStreamCapabilityChecker = { _ in true }
+        store.hasCapability = { _, cap in cap == "agent-stream" }
+        store.isConnected = { _ in true }
+
+        var subscribedPanes: [PaneKey] = []
+        store.requestAsync = { obj, host, _, reply in
+            if let dict = obj as? [String: Any],
+               let payload = (dict["SubscribeAgent"] ?? dict["SubscribeAgentV2"]) as? [String: Any],
+               let id = payload["pane"] as? UInt64 {
+                subscribedPanes.append(PaneKey(host, id))
+            }
+            reply(nil)
+        }
+        store.sendOneWay = { _, _ in }
+
+        let vanishedTab = TabItem(root: .leaf(vanishedPane), focused: vanishedPane, zoomed: nil)
+        let siblingTab = TabItem(root: .leaf(promotedPane), focused: promotedPane, zoomed: nil)
+        let wc = manager.makeController(tabs: [vanishedTab, siblingTab], selectedIndex: 0, frame: nil)
+        wc.window?.orderFront(nil)
+        defer {
+            wc.closingWithoutConfirmation = true
+            wc.keySequenceController.teardown()
+            vanishedTab.content.detachAll()
+            siblingTab.content.detachAll()
+            wc.close()
+            store.clearPane(vanishedPane)
+            store.clearPane(promotedPane)
+            manager.panes.removeValue(forKey: vanishedPane)
+            manager.panes.removeValue(forKey: promotedPane)
+        }
+
+        let siblingAgent = try makePaneInfo(id: promotedPane.id, agentKind: "claude", sessionId: "sib-1")
+        manager.panes.removeValue(forKey: vanishedPane)
+        manager.panes[promotedPane] = siblingAgent
+        subscribedPanes.removeAll()
+
+        // Snapshot before pruning vanished tabs so a sibling tab auto-activated during tab removal
+        // is not subscribed a second time by resubscribeLocalChatPanes.
+        let priorChat = manager.localChatPaneIds()
+        XCTAssertTrue(priorChat.isEmpty)
+        store.clearPane(vanishedPane)
+        manager.removePaneFromUI(vanishedPane)
+        manager.reconcileLocalPaneInfosAfterResync([siblingAgent])
+        manager.resubscribeLocalChatPanes(previouslyActive: priorChat)
+
+        XCTAssertTrue(siblingTab.content.isChatActive(promotedPane))
+        XCTAssertEqual(subscribedPanes.filter { $0 == promotedPane }.count, 1)
+    }
+
     func testStaleComposerCallbacksAreRejectedAfterSessionReset() async throws {
         @MainActor final class DeferredOpenPresenter: FilePanelPresenting {
             var pendingCompletion: (@MainActor ([URL]?) -> Void)?
