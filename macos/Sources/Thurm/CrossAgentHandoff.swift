@@ -139,13 +139,14 @@ final class CrossAgentHandoffCoordinator {
             },
             fetchAgentStreamPage: { pane, limit in
                 guard Core.shared.isConnected(pane.host) else { return nil }
-                return await withCheckedContinuation { continuation in
-                    Core.shared.requestAsync(
-                        object: ["AgentStreamPage": ["pane": pane.number, "limit": NSNumber(value: limit)]],
-                        host: pane.host,
-                        timeout: 10
-                    ) { resp in
-                        continuation.resume(returning: AgentStreamSnapshot(json: resp))
+                return await CrossAgentHandoffCoordinator.history(pane: pane) { before, timeout in
+                    var args = ["pane": pane.number, "limit": NSNumber(value: limit)]
+                    if let before { args["before_seq"] = NSNumber(value: before) }
+                    return await withCheckedContinuation { continuation in
+                        Core.shared.requestAsync(object: ["AgentStreamPage": args], host: pane.host,
+                                                 timeout: timeout) { resp in
+                            continuation.resume(returning: AgentStreamSnapshot(json: resp))
+                        }
                     }
                 }
             },
@@ -274,6 +275,44 @@ final class CrossAgentHandoffCoordinator {
         self.transport = transport
     }
 
+    /// Only a gapless walk to sequence one in the same session verifies the original request.
+    static func history(pane: PaneKey, page: (UInt64?, TimeInterval) async -> AgentStreamSnapshot?) async -> AgentStreamSnapshot? {
+        let deadline = ProcessInfo.processInfo.systemUptime + 3
+        var budget = 2 * 1024 * 1024
+        var before: UInt64?
+        var result: AgentStreamSnapshot?
+        var items: [AgentItem] = []
+        pages: for _ in 0..<16 {
+            let timeout = deadline - ProcessInfo.processInfo.systemUptime
+            guard timeout > 0, let snap = await page(before, timeout), snap.pane == pane.id,
+                  snap.supported, !snap.items.isEmpty else { break }
+            if result == nil {
+                result = snap
+                result?.hasMore = true
+            } else if result?.sessionId != snap.sessionId || result?.agentKind != snap.agentKind {
+                break
+            }
+            var expected = before.map { $0 - 1 } ?? snap.totalItems
+            for item in snap.items.reversed() {
+                guard item.seq > 0, item.seq == expected, ProcessInfo.processInfo.systemUptime < deadline,
+                      let bytes = try? JSONEncoder().encode(WireAgentItem(from: item)).count,
+                      bytes <= budget else { break pages }
+                budget -= bytes
+                before = item.seq
+                expected -= 1
+                if case .thinking = item.kind { continue }
+                items.append(item)
+            }
+            if !snap.hasMore || expected == 0 {
+                result?.hasMore = snap.hasMore || expected != 0
+                break
+            }
+            guard snap.sessionId?.isEmpty == false else { break }
+        }
+        result?.items = items.reversed()
+        return result
+    }
+
     // MARK: - Execution
 
     @discardableResult
@@ -291,8 +330,13 @@ final class CrossAgentHandoffCoordinator {
         }
 
         var transcriptItems: [WireAgentItem] = []
+        var paneTitle = info?.title
         if transport.hasCapability(pane.host, "agent-stream") {
-            if let snapshot = await transport.fetchAgentStreamPage(pane, 40) {
+            let history = await transport.fetchAgentStreamPage(pane, 40)
+            if history?.hasMore != false {
+                paneTitle = "[Original request unavailable, transcript incomplete] " + (paneTitle ?? "")
+            }
+            if let snapshot = history {
                 if (sourceAgent == nil || sourceAgent?.isEmpty == true), let kind = snapshot.agentKind {
                     sourceAgent = kind
                 }
@@ -354,7 +398,7 @@ final class CrossAgentHandoffCoordinator {
             mode: request.mode,
             sourceAgent: sourceAgent,
             targetAgent: targetPreset,
-            paneTitle: info?.title,
+            paneTitle: paneTitle,
             cwd: targetCwd,
             branch: branch,
             instruction: request.instruction,

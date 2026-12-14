@@ -218,6 +218,10 @@ final class SessionManager: NSObject, CoreDelegate {
     var agentStreamStore: AgentStreamStore { AgentStreamStore.shared }
     var agentStreamCapabilityChecker: @MainActor (HostId) -> Bool = { Core.shared.hasCapability($0, "agent-stream") }
 
+    func supportsManagedChat(for pane: PaneKey) -> Bool {
+        panes[pane]?.alive == true && Core.shared.hasCapability(pane.host, "managed-chat-v1")
+    }
+
     func supportsAgentChat(for pane: PaneKey) -> Bool {
         hasChatSource(for: pane) && agentStreamCapabilityChecker(pane.host)
     }

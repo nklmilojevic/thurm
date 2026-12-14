@@ -413,6 +413,8 @@ extension View {
 @MainActor
 final class AgentChatPaneViewModel: ObservableObject {
     let pane: PaneKey
+    let managed: ManagedChat
+    @Published var showManaged: Bool
     let composerDraft = ComposerDraftState()
     let permissionState: AgentPanePermissionState
     @Published var showsFloatingTerminalPill = false
@@ -429,6 +431,9 @@ final class AgentChatPaneViewModel: ObservableObject {
 
     init(pane: PaneKey, permissionStore: PendingPermissionStore = .shared) {
         self.pane = pane
+        self.managed = AgentStreamStore.shared.stream(for: pane).managedChat(for: pane)
+        self.showManaged = SessionManager.shared.supportsManagedChat(for: pane)
+            && !SessionManager.shared.supportsAgentChat(for: pane)
         self.permissionState = AgentPanePermissionState(pane: pane, permissionStore: permissionStore)
     }
 
@@ -466,6 +471,22 @@ final class AgentChatPaneViewModel: ObservableObject {
 @MainActor
 final class AgentChatHostView: NSView {
     weak var controller: AgentChatPaneController?
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        controller?.viewModel.managed.visible = window != nil && !isHiddenOrHasHiddenAncestor
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        controller?.viewModel.managed.visible = false
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        controller?.viewModel.managed.visible = window != nil
+    }
+
     var previewURL: URL?
     var pinchZoom = PinchZoomAccumulator()
 
@@ -724,6 +745,7 @@ final class AgentChatPaneController: NSViewController, @preconcurrency QLPreview
 
     func teardown() {
         isTornDown = true
+        viewModel.managed.visible = false
         if QLPreviewPanel.sharedPreviewPanelExists(),
            let panel = QLPreviewPanel.shared(),
            panel.currentController as AnyObject? === hostView {
@@ -791,7 +813,36 @@ struct AgentChatPaneView: View {
         }
     }
 
+    @State private var managedAvailable = false
+    @State private var terminalAvailable = false
+
     var body: some View {
+        VStack(spacing: 0) {
+            if terminalAvailable && (managedAvailable || viewModel.showManaged) {
+                Picker("Chat source", selection: $viewModel.showManaged) {
+                    Text("Terminal agent").tag(false)
+                    Text("Managed chat").tag(true)
+                }
+                .labelsHidden().pickerStyle(.segmented).padding(8)
+            }
+            if viewModel.showManaged {
+                ManagedChatView(chat: viewModel.managed, viewModel: viewModel, terminal: onSwitchToTerminal)
+            } else {
+                terminalChat
+            }
+        }
+        .onReceive(SessionManager.shared.chatSourceChanges(for: pane)
+            .merge(with: Core.shared.connectionDidChange.filter { $0 == pane.host }.map { _ in () })) { _ in
+            terminalAvailable = SessionManager.shared.supportsAgentChat(for: pane)
+            managedAvailable = SessionManager.shared.supportsManagedChat(for: pane)
+        }
+        .onChange(of: viewModel.showManaged) { _, managed in
+            if managed { store.unsubscribe(pane) }
+            else { store.subscribe(pane) }
+        }
+    }
+
+    private var terminalChat: some View {
         ZStack(alignment: .topTrailing) {
             VStack(spacing: 0) {
                 AgentChatTimelineView(

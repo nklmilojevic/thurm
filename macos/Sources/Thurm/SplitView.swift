@@ -1408,7 +1408,7 @@ final class TabContentView: NSView {
     }
 
     func canShowChat(_ pane: PaneKey) -> Bool {
-        SessionManager.shared.supportsAgentChat(for: pane)
+        SessionManager.shared.supportsAgentChat(for: pane) || SessionManager.shared.supportsManagedChat(for: pane)
     }
 
     func canToggleChat(_ pane: PaneKey) -> Bool {
@@ -1459,7 +1459,9 @@ final class TabContentView: NSView {
             }
             if !alreadyActive {
                 SessionManager.shared.paneDidReceiveUserInteraction(pane)
-                AgentStreamStore.shared.subscribe(pane)
+                if SessionManager.shared.supportsAgentChat(for: pane) {
+                    AgentStreamStore.shared.subscribe(pane)
+                }
                 layoutPanes()
                 refreshHeaders()
             } else if userInitiated {
@@ -1495,6 +1497,7 @@ final class TabContentView: NSView {
         guard views[pane] != nil else { return }
         if info?.agent == nil {
             explicitTerminalPanes.remove(pane)
+            if chatControllers[pane]?.viewModel.showManaged == true { return }
             if chatPanes.contains(pane) {
                 setChatActive(false, for: pane, userInitiated: false)
             } else {
@@ -1503,7 +1506,7 @@ final class TabContentView: NSView {
             return
         }
         if SessionManager.shared.config.agentDefaultView == .chat,
-           canShowChat(pane),
+           SessionManager.shared.supportsAgentChat(for: pane),
            !explicitTerminalPanes.contains(pane),
            !chatPanes.contains(pane) {
             setChatActive(true, for: pane, userInitiated: false)

@@ -629,14 +629,16 @@ final class PaneHeader: NSView {
         updateDragHandle(fg: fg)
         icon.contentTintColor = fg.withAlphaComponent(focused ? 0.9 : 0.55)
         let chatActive = content?.isChatActive(pane) ?? false
-        let showChatToggle = chatActive || SessionManager.shared.supportsAgentChat(for: pane)
+        let managed = SessionManager.shared.supportsManagedChat(for: pane)
+        let showChatToggle = chatActive || managed || SessionManager.shared.supportsAgentChat(for: pane)
         for case let b as HeaderButton in buttons.arrangedSubviews {
             if b === moreButton, b.isHidden {
                 b.isHidden = false
             }
             if b === chatButton {
                 let symbol = chatActive ? "terminal" : "bubble.left.and.text.bubble.right"
-                let label = chatActive ? "Show Terminal (⇧⌘M)" : "Show Agent Chat (⇧⌘M)"
+                let chatLabel = managed ? "Show Agent Chat and Managed Chat (⇧⌘M)" : "Show Agent Chat (⇧⌘M)"
+                let label = chatActive ? "Show Terminal (⇧⌘M)" : chatLabel
                 if b.toolTip != label {
                     b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: label)
                     b.toolTip = label
