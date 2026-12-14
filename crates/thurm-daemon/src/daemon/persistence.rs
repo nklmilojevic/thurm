@@ -226,8 +226,16 @@ impl Daemon {
                 .state()
                 .and(st.agent.session_id())
                 .map(str::to_owned);
-            let agent_resume = st.agent.resume_argv().map(<[String]>::to_vec);
-            let has_reported_resume = agent_session.is_some()
+            // Never persist report-supplied `agent_resume` argv for direct-launcher panes started
+            // in Full Access mode: reported arguments can retain bypass flags that would replay
+            // after Full Access is revoked on the host.
+            let agent_resume = if st.direct_launcher_full_access {
+                None
+            } else {
+                st.agent.resume_argv().map(<[String]>::to_vec)
+            };
+            let has_reported_resume = !st.direct_launcher_full_access
+                && agent_session.is_some()
                 && agent_resume
                     .as_deref()
                     .is_some_and(|argv| crate::agents::reporting::validate_resume(argv).is_ok());
@@ -239,13 +247,14 @@ impl Daemon {
                         .is_some_and(|d| d.resume_session.is_some())
             });
             // For direct-launcher panes:
-            // - Always record the provider kind in `launcher_agent` so shared-directory ambiguity
-            //   checks count this pane alongside ordinary panes.
-            // - Only expose legacy `agent` when an exact `resume_session` template exists, so an
-            //   older daemon (e.g. v0.40.0 ignoring `direct_launcher`) cannot fall back to
-            //   guessing `d.resume` ("last conversation in directory") on cold restore.
-            // - Preserve `agent_session` whenever EITHER a `resume_session` template OR a valid
-            //   reported `agent_resume` argv is available, so exact reported resumes keep working.
+            // - Always record the provider kind in `launcher_agent` (falling back to the launch
+            //   request's provider kind before foreground agent detection completes) so
+            //   shared-directory ambiguity checks count this pane alongside ordinary panes.
+            // - Only expose legacy `agent` when a safe daemon-built `resume_session` template
+            //   exists, so an older daemon (e.g. v0.40.0 ignoring `direct_launcher`) cannot fall
+            //   back to guessing `d.resume` ("last conversation in directory") on cold restore.
+            // - Preserve `agent_session` whenever EITHER a safe `resume_session` template OR
+            //   (for non-FullAccess launches) a valid reported `agent_resume` argv is available.
             let (snap_agent, snap_agent_session, snap_launcher_agent) = if st.direct_launcher {
                 let snap_agent = has_template_resume
                     .then(|| agent_kind.clone())
@@ -253,7 +262,8 @@ impl Daemon {
                 let snap_session = (has_template_resume || has_reported_resume)
                     .then_some(agent_session)
                     .flatten();
-                (snap_agent, snap_session, agent_kind)
+                let snap_launcher_agent = agent_kind.or_else(|| st.direct_launcher_agent.clone());
+                (snap_agent, snap_session, snap_launcher_agent)
             } else {
                 (agent_kind, agent_session, None)
             };
@@ -714,6 +724,8 @@ impl Daemon {
                 typed: st.typed,
                 osc_7577_discard: st.term.osc_7577_discard(),
                 direct_launcher: st.direct_launcher,
+                direct_launcher_agent: st.direct_launcher_agent.clone(),
+                direct_launcher_full_access: st.direct_launcher_full_access,
                 launcher_command: st.direct_launcher.then(|| st.command.clone()).flatten(),
             });
         }
@@ -818,6 +830,8 @@ impl Daemon {
                         p.command
                     },
                     direct_launcher: p.direct_launcher,
+                    direct_launcher_agent: p.direct_launcher_agent,
+                    direct_launcher_full_access: p.direct_launcher_full_access,
                     shell: None,
                     hold: p.hold,
                     osc_cwd: p.osc_cwd,

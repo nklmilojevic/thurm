@@ -170,9 +170,18 @@ impl Daemon {
         let resume_token = (!program_resume::is_root())
             .then(program_resume::generate_token)
             .transpose()?;
-        let (spawn_command, resume_hook, title_override, direct_exec) = match resume_launch {
-            RestoreLaunch::Normal => (command.clone(), None, None, false),
-            RestoreLaunch::Hook { exec, ticket } => (None, Some((exec, ticket)), None, false),
+        let (
+            spawn_command,
+            resume_hook,
+            title_override,
+            direct_exec,
+            direct_launcher_agent,
+            direct_launcher_full_access,
+        ) = match resume_launch {
+            RestoreLaunch::Normal => (command.clone(), None, None, false, None, false),
+            RestoreLaunch::Hook { exec, ticket } => {
+                (None, Some((exec, ticket)), None, false, None, false)
+            }
             RestoreLaunch::FirstProcess {
                 exec,
                 ticket,
@@ -193,8 +202,21 @@ impl Daemon {
                 None,
                 Some(title),
                 false,
+                None,
+                false,
             ),
-            RestoreLaunch::DirectCommand { title } => (command.clone(), None, Some(title), true),
+            RestoreLaunch::DirectCommand {
+                title,
+                provider_kind,
+                full_access,
+            } => (
+                command.clone(),
+                None,
+                Some(title),
+                true,
+                Some(provider_kind),
+                full_access,
+            ),
         };
         let opts = if direct_exec {
             let cmd = spawn_command
@@ -269,6 +291,8 @@ impl Daemon {
                 info,
                 command,
                 direct_launcher: direct_exec,
+                direct_launcher_agent,
+                direct_launcher_full_access,
                 shell: resolved_shell,
                 hold: req.hold,
                 osc_cwd: None,
@@ -343,6 +367,8 @@ impl Daemon {
                 info: p.info,
                 command: p.command,
                 direct_launcher: p.direct_launcher,
+                direct_launcher_agent: p.direct_launcher_agent,
+                direct_launcher_full_access: p.direct_launcher_full_access,
                 shell: p.shell,
                 pending_osc52_read: None,
                 hold: p.hold,

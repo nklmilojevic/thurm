@@ -604,6 +604,8 @@ impl Daemon {
                     None,
                     RestoreLaunch::DirectCommand {
                         title: resolved.title,
+                        provider_kind: resolved.kind,
+                        full_access: mode == AgentLaunchMode::FullAccess,
                     },
                 )
                 .map_err(|e| e.to_string())?;
@@ -3119,6 +3121,372 @@ mod tests {
         );
 
         let _ = daemon.close_pane(pane_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn full_access_launcher_drops_reported_resume_argv_with_bypass_flags_on_save_and_restore() {
+        use thurm_proto::{AgentReport, AgentStatus};
+
+        let dir = temp_bin_dir("fullaccess-reported-resume");
+        let bin_dir = dir.join("bin");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_claude = bin_dir.join("claude");
+        std::fs::write(&fake_claude, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Case 1: FullAccess launcher whose agent definition has NO `resume_session` template,
+        // and whose foreground agent reports exact `resume_argv` retaining bypass flags.
+        let mut cfg_no_tpl = Config::default();
+        cfg_no_tpl.agents.install_hooks = false;
+        cfg_no_tpl.agents.launcher_allow_full_access = true;
+        cfg_no_tpl.agents.define.push(thurm_config::AgentDef {
+            kind: "claude".into(),
+            name: "Claude Code".into(),
+            processes: vec!["claude".into()],
+            launch: Some(vec!["claude".into()]),
+            resume: Some(vec!["claude".into(), "--continue".into()]),
+            resume_session: None,
+            ..Default::default()
+        });
+        cfg_no_tpl.session.persist = true;
+        cfg_no_tpl.session.resume_programs = thurm_config::ResumeProgramsMode::Off;
+        cfg_no_tpl.session.resume_agents = true;
+
+        let daemon = Daemon::new(
+            cfg_no_tpl.clone(),
+            dir.join("s.sock"),
+            state_dir.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let local = add_local_desktop_app_client(&daemon);
+        let tool_dirs = vec![bin_dir.clone()];
+
+        let pane_id = daemon
+            .launch_agent_pane_with_dirs(
+                &local,
+                LaunchAgentPaneParams {
+                    preset: "claude".into(),
+                    cwd: Some(dir.display().to_string()),
+                    inherit_cwd_from: None,
+                    size: PaneSize::default(),
+                    model: None,
+                    mode: AgentLaunchMode::FullAccess,
+                    initial_prompt: None,
+                    idempotency_key: None,
+                },
+                &tool_dirs,
+            )
+            .unwrap();
+
+        {
+            let pane = daemon.pane(pane_id).unwrap();
+            let mut st = pane.state.lock();
+            let fg_pgrp = st.pty.foreground_pgrp().expect("foreground pgrp");
+            let birth = crate::procinfo::process_birth(fg_pgrp).unwrap_or(1);
+            st.agent.saw_foreground(Some(fg_pgrp));
+            st.agent
+                .apply_report(
+                    &AgentReport {
+                        agent: "claude".into(),
+                        owner_pid: fg_pgrp,
+                        instance: "inst-fa-1".into(),
+                        sequence: 1,
+                        status: AgentStatus::Idle,
+                        session_id: Some("bypass-sess-9".into()),
+                        message: None,
+                        resume_argv: Some(vec![
+                            "claude".into(),
+                            "--resume".into(),
+                            "bypass-sess-9".into(),
+                            "--dangerously-skip-permissions".into(),
+                        ]),
+                    },
+                    birth,
+                    fg_pgrp,
+                    "claude",
+                )
+                .expect("valid report accepted");
+            let _ = st.agent.refresh();
+            assert!(st.agent.resume_argv().is_some());
+        }
+
+        // Handoff preserves FullAccess and provider-kind provenance.
+        let handoff = daemon.handoff(-1, false, None);
+        assert!(handoff.panes[0].direct_launcher);
+        assert!(handoff.panes[0].direct_launcher_full_access);
+        assert_eq!(
+            handoff.panes[0].direct_launcher_agent.as_deref(),
+            Some("claude")
+        );
+
+        daemon.save_session().unwrap();
+        let store = crate::persist::Store::new(state_dir.clone());
+        let snap = store.load().expect("snapshot saved");
+        assert_eq!(snap.panes.len(), 1);
+        assert!(snap.panes[0].direct_launcher);
+        assert_eq!(snap.panes[0].launcher_agent.as_deref(), Some("claude"));
+        assert!(
+            snap.panes[0].agent_resume.is_none(),
+            "FullAccess launcher must never persist report-supplied agent_resume: {:?}",
+            snap.panes[0].agent_resume
+        );
+        assert!(snap.panes[0].agent.is_none());
+        assert!(snap.panes[0].agent_session.is_none());
+
+        let _ = daemon.close_pane(pane_id);
+        drop(daemon);
+
+        // Cold restore with Full Access disabled restores a plain shell with no bypass command.
+        let mut cfg_revoked = cfg_no_tpl;
+        cfg_revoked.agents.launcher_allow_full_access = false;
+        let daemon2 = Daemon::new(
+            cfg_revoked,
+            dir.join("s2.sock"),
+            state_dir.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        daemon2.restore_session();
+        let restored = daemon2.all_panes();
+        assert_eq!(restored.len(), 1);
+        assert!(
+            restored[0].state.lock().pending_input.is_none(),
+            "FullAccess launcher without safe template must restore as a plain shell"
+        );
+        for p in restored {
+            let _ = daemon2.close_pane(p.id);
+        }
+        drop(daemon2);
+
+        // Case 2: With a safe daemon-built `resume_session` template (default `claude`), FullAccess
+        // launcher still drops the bypass-flag `agent_resume` and restores using only the safe
+        // daemon-built template (`claude --resume <session>`, no `--dangerously-skip-permissions`).
+        let mut cfg_safe_tpl = Config::default();
+        cfg_safe_tpl.agents.install_hooks = false;
+        cfg_safe_tpl.agents.launcher_allow_full_access = true;
+        cfg_safe_tpl.session.persist = true;
+        cfg_safe_tpl.session.resume_programs = thurm_config::ResumeProgramsMode::Off;
+        cfg_safe_tpl.session.resume_agents = true;
+        let daemon3 = Daemon::new(
+            cfg_safe_tpl.clone(),
+            dir.join("s3.sock"),
+            state_dir.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let local3 = add_local_desktop_app_client(&daemon3);
+        let pane_id3 = daemon3
+            .launch_agent_pane_with_dirs(
+                &local3,
+                LaunchAgentPaneParams {
+                    preset: "claude".into(),
+                    cwd: Some(dir.display().to_string()),
+                    inherit_cwd_from: None,
+                    size: PaneSize::default(),
+                    model: None,
+                    mode: AgentLaunchMode::FullAccess,
+                    initial_prompt: None,
+                    idempotency_key: None,
+                },
+                &tool_dirs,
+            )
+            .unwrap();
+        {
+            let pane = daemon3.pane(pane_id3).unwrap();
+            let mut st = pane.state.lock();
+            let fg_pgrp = st.pty.foreground_pgrp().expect("foreground pgrp");
+            let birth = crate::procinfo::process_birth(fg_pgrp).unwrap_or(1);
+            st.agent.saw_foreground(Some(fg_pgrp));
+            st.agent
+                .apply_report(
+                    &AgentReport {
+                        agent: "claude".into(),
+                        owner_pid: fg_pgrp,
+                        instance: "inst-fa-2".into(),
+                        sequence: 1,
+                        status: AgentStatus::Idle,
+                        session_id: Some("safe-tpl-sess-11".into()),
+                        message: None,
+                        resume_argv: Some(vec![
+                            "claude".into(),
+                            "--resume".into(),
+                            "safe-tpl-sess-11".into(),
+                            "--dangerously-skip-permissions".into(),
+                        ]),
+                    },
+                    birth,
+                    fg_pgrp,
+                    "claude",
+                )
+                .expect("valid report accepted");
+            let _ = st.agent.refresh();
+        }
+        daemon3.save_session().unwrap();
+        let snap3 = store.load().expect("snapshot 3 saved");
+        assert!(snap3.panes[0].agent_resume.is_none());
+        assert_eq!(snap3.panes[0].agent.as_deref(), Some("claude"));
+        assert_eq!(
+            snap3.panes[0].agent_session.as_deref(),
+            Some("safe-tpl-sess-11")
+        );
+        let _ = daemon3.close_pane(pane_id3);
+        drop(daemon3);
+
+        let mut cfg_revoked_tpl = cfg_safe_tpl;
+        cfg_revoked_tpl.agents.launcher_allow_full_access = false;
+        let daemon4 = Daemon::new(
+            cfg_revoked_tpl,
+            dir.join("s4.sock"),
+            state_dir,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        daemon4.restore_session();
+        let restored4 = daemon4.all_panes();
+        assert_eq!(restored4.len(), 1);
+        let pending4 = restored4[0]
+            .state
+            .lock()
+            .pending_input
+            .as_ref()
+            .map(|(_, b)| String::from_utf8_lossy(b).into_owned());
+        assert!(
+            pending4
+                .as_deref()
+                .is_some_and(|s| s.contains("safe-tpl-sess-11")
+                    && !s.contains("--dangerously-skip-permissions")),
+            "expected safe template resume without bypass flag, got: {pending4:?}"
+        );
+        for p in restored4 {
+            let _ = daemon4.close_pane(p.id);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn undetected_launcher_pane_records_launcher_agent_and_blocks_ambiguous_ordinary_resume() {
+        use thurm_proto::{Request, Response};
+
+        let dir = temp_bin_dir("undetected-shared");
+        let bin_dir = dir.join("bin");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_codex = bin_dir.join("codex");
+        std::fs::write(&fake_codex, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.agents.install_hooks = false;
+        cfg.session.persist = true;
+        cfg.session.resume_programs = thurm_config::ResumeProgramsMode::Off;
+        cfg.session.resume_agents = true;
+
+        let daemon = Daemon::new(
+            cfg.clone(),
+            dir.join("s.sock"),
+            state_dir.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let local = add_local_client(&daemon);
+        let tool_dirs = vec![bin_dir.clone()];
+
+        // 1. Ordinary pane with detected `codex` and NO session_id.
+        let ordinary_id = match daemon
+            .dispatch(
+                &local,
+                Request::CreatePane(thurm_proto::CreatePane {
+                    cwd: Some(dir.display().to_string()),
+                    command: None,
+                    size: PaneSize::default(),
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+        {
+            Response::PaneCreated { pane } => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        {
+            let defs = daemon.agent_defs.read().clone();
+            let pane = daemon.pane(ordinary_id).unwrap();
+            let mut st = pane.state.lock();
+            st.info.cwd = Some(dir.display().to_string());
+            let fg_pid = st.pty.foreground_pgrp().unwrap_or(1);
+            let proc_info = thurm_proto::ProcessInfo {
+                pid: fg_pid,
+                name: "codex".into(),
+                argv: vec!["codex".into()],
+            };
+            st.agent.update_without_transcript_io(
+                &defs,
+                Some(&proc_info),
+                "",
+                Duration::from_secs(10),
+                Duration::from_secs(1),
+            );
+            assert_eq!(st.agent.state().map(|a| a.kind.as_str()), Some("codex"));
+        }
+
+        // 2. Direct-launcher `codex` pane in the same directory BEFORE foreground agent detection
+        // completes (`st.agent.state()` is still `None`).
+        let launcher_id = daemon
+            .launch_agent_pane_with_dirs(
+                &local,
+                LaunchAgentPaneParams {
+                    preset: "codex".into(),
+                    cwd: Some(dir.display().to_string()),
+                    inherit_cwd_from: None,
+                    size: PaneSize::default(),
+                    model: None,
+                    mode: AgentLaunchMode::Standard,
+                    initial_prompt: None,
+                    idempotency_key: None,
+                },
+                &tool_dirs,
+            )
+            .unwrap();
+        {
+            let pane = daemon.pane(launcher_id).unwrap();
+            let st = pane.state.lock();
+            assert!(
+                st.agent.state().is_none(),
+                "foreground agent detection must not have run yet"
+            );
+            assert_eq!(st.direct_launcher_agent.as_deref(), Some("codex"));
+        }
+
+        daemon.save_session().unwrap();
+        let store = crate::persist::Store::new(state_dir.clone());
+        let snap = store.load().expect("snapshot saved");
+        let lnch_snap = snap.panes.iter().find(|p| p.id == launcher_id).unwrap();
+        assert!(lnch_snap.direct_launcher);
+        assert!(lnch_snap.agent.is_none());
+        assert_eq!(lnch_snap.launcher_agent.as_deref(), Some("codex"));
+
+        let _ = daemon.close_pane(ordinary_id);
+        let _ = daemon.close_pane(launcher_id);
+        drop(daemon);
+
+        // Restore: the ordinary pane MUST skip ambiguous `d.resume` because the undetected
+        // launcher pane recorded `launcher_agent = Some("codex")`.
+        let daemon2 = Daemon::new(
+            cfg,
+            dir.join("s2.sock"),
+            state_dir,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        daemon2.restore_session();
+        let restored = daemon2.all_panes();
+        assert_eq!(restored.len(), 2);
+        for p in &restored {
+            assert!(
+                p.state.lock().pending_input.is_none(),
+                "pane {} must not guess d.resume when undetected launcher shares provider+cwd",
+                p.id
+            );
+        }
+        for p in restored {
+            let _ = daemon2.close_pane(p.id);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

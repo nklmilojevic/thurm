@@ -149,6 +149,12 @@ pub struct PaneHandoff {
     /// and never sent in the legacy `command` field so older daemons cannot adopt or replay argv.
     #[serde(default)]
     pub direct_launcher: bool,
+    /// Provider kind resolved at `Request::LaunchAgentPane` creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_launcher_agent: Option<String>,
+    /// True when started in `AgentLaunchMode::FullAccess`.
+    #[serde(default)]
+    pub direct_launcher_full_access: bool,
     /// Direct-launcher argv preserved only for newer adopters (ignored by older daemons).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launcher_command: Option<Vec<String>>,

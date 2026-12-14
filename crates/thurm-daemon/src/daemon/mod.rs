@@ -3830,6 +3830,12 @@ pub struct PaneState {
     pub command: Option<Vec<String>>,
     /// Started via `Request::LaunchAgentPane` direct exec: never persisted as `PaneSnapshot.command`.
     pub(super) direct_launcher: bool,
+    /// Provider kind resolved at `Request::LaunchAgentPane` creation (e.g. `"claude"`, `"codex"`),
+    /// available even before foreground agent detection completes.
+    pub(super) direct_launcher_agent: Option<String>,
+    /// True when started in `AgentLaunchMode::FullAccess`: never persists report-supplied
+    /// `agent_resume` argv that could retain bypass flags after Full Access is revoked.
+    pub(super) direct_launcher_full_access: bool,
     pub(super) shell: Option<String>,
     pub(super) pending_osc52_read: Option<u64>,
     pub hold: bool,
@@ -4033,6 +4039,8 @@ pub(super) enum RestoreLaunch<'a> {
     /// login shell, using `title` as the initial pane title.
     DirectCommand {
         title: String,
+        provider_kind: String,
+        full_access: bool,
     },
 }
 
@@ -4059,6 +4067,8 @@ pub(super) struct InstallPane {
     pub(super) info: PaneInfo,
     pub(super) command: Option<Vec<String>>,
     pub(super) direct_launcher: bool,
+    pub(super) direct_launcher_agent: Option<String>,
+    pub(super) direct_launcher_full_access: bool,
     pub(super) shell: Option<String>,
     pub(super) hold: bool,
     pub(super) osc_cwd: Option<String>,
