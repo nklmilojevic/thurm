@@ -1,6 +1,7 @@
 //! Built-in typed Model Context Protocol (MCP) server (`thurm mcp`) with fail-closed
 //! workspace and pane authorization.
 
+mod delegation;
 pub mod http;
 pub mod protocol;
 pub mod scope;
@@ -33,6 +34,19 @@ pub struct McpArgs {
     #[arg(long = "todo-list", value_name = "NAME")]
     pub todo_list: Vec<String>,
 
+    /// Serve only delegation tools for this managed parent in --pane. Local worktrees only.
+    #[arg(
+        long,
+        value_name = "THREAD",
+        requires_all = ["pane", "delegate_provider"],
+        conflicts_with_all = ["workspace", "todo_list"]
+    )]
+    pub delegate_from: Option<String>,
+
+    /// Authorize this provider to run delegated tasks in new worktrees.
+    #[arg(long, value_name = "PROVIDER", requires = "delegate_from")]
+    pub delegate_provider: Option<String>,
+
     /// Serve Streamable-HTTP on a loopback address instead of stdio (default: 127.0.0.1:0).
     #[arg(
         long,
@@ -53,6 +67,11 @@ pub(crate) fn validate_startup_args(
     remote: Option<&str>,
     env_pane_id: Option<&str>,
 ) -> Result<(), String> {
+    // Global flags before the subcommand are propagated after clap checks conflicts.
+    if args.delegate_from.is_some() && remote.is_some() {
+        return Err("managed delegation requires a local daemon".into());
+    }
+
     if let Some(addr) = args.http
         && !addr.ip().is_loopback()
     {
@@ -87,12 +106,18 @@ pub fn run(args: McpArgs, remote: Option<&str>) -> crate::R {
         None => crate::connect(false)?,
     };
 
-    let scope = Arc::new(AuthorizedScope::resolve(
-        &client,
-        &args,
-        remote.is_some(),
-        env_pane_id.as_deref(),
-    )?);
+    let mut scope =
+        AuthorizedScope::resolve(&client, &args, remote.is_some(), env_pane_id.as_deref())?;
+    if let (Some(parent), Some(provider)) = (args.delegate_from, args.delegate_provider) {
+        if !client.has_capability(thurm_proto::CAP_MANAGED_CHAT) {
+            return Err("daemon does not support managed chat".into());
+        }
+        let grant = delegation::Grant { parent, provider };
+        let list = crate::chat::request(&client, serde_json::json!({"op":"list"}), None)?;
+        grant.check(&list, scope.anchor_pane.ok_or("missing parent pane")?)?;
+        scope.delegation = Some(grant);
+    }
+    let scope = Arc::new(scope);
 
     if args.allow_all_workspaces {
         eprintln!(
@@ -157,6 +182,21 @@ mod tests {
         let (remote, m) = parse_mcp(&["--remote", "devbox", "mcp", "--allow-all-workspaces"]).unwrap();
         assert_eq!(remote.as_deref(), Some("devbox"));
         assert!(m.allow_all_workspaces);
+
+        let delegation = ["mcp", "--delegate-from", "t", "--delegate-provider", "codex"];
+        assert!(parse_mcp(&delegation).is_err());
+        let mut pinned = delegation.to_vec();
+        pinned.extend(["--pane", "1"]);
+        assert!(parse_mcp(&pinned).is_ok());
+        let (remote, args) = parse_mcp(&pinned).unwrap();
+        validate_startup_args(&args, remote.as_deref(), None).unwrap();
+        for at in [0, pinned.len()] {
+            let mut flags = pinned.clone();
+            flags.splice(at..at, ["--remote", "devbox"]);
+            let (remote, args) = parse_mcp(&flags).unwrap();
+            let err = validate_startup_args(&args, remote.as_deref(), None).unwrap_err();
+            assert!(err.contains("requires a local daemon"));
+        }
 
         // Conflicts and requires checks.
         assert!(parse_mcp(&["mcp", "--workspace", "a", "--allow-all-workspaces"]).is_err());
