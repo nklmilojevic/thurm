@@ -305,10 +305,12 @@ fn chat_terminal_and_interactive_attachment() {
     let (publish, updates) = mpsc::channel();
     let server = std::thread::spawn(move || {
         let mut subscription = Value::Null;
+        let mut turn = "a";
         for _ in 0..2 {
             let (mut stream, _) = listener.accept().unwrap();
             while let Ok(Some(frame)) = codec::read_frame(&mut stream) {
                 let env: Envelope = codec::decode(&frame).unwrap();
+                let mut rejection = None;
                 let response = match env.request {
                     Request::Hello { .. } => Response::Hello {
                         version: thurm_proto::PROTOCOL_VERSION,
@@ -344,12 +346,17 @@ fn chat_terminal_and_interactive_attachment() {
                                     3 => json!([]),
                                     _ => panic!("bad cursor"),
                                 };
-                                json!({"thread":{"id":"t","turn_id":"a","status":"completed"},"events":events})
+                                json!({"thread":{"id":"t","turn_id":turn,"status":"completed"},"events":events})
                             }
                             "submit" => {
                                 assert!(req["operation_id"].is_string());
                                 assert_eq!(req["thread_id"], "t");
-                                tx.send(req["text"].clone()).unwrap();
+                                // Another client completes a turn between the last page and Enter.
+                                turn = "b";
+                                if req["expected_turn_id"] != turn {
+                                    rejection = Some("stale turn".to_owned());
+                                }
+                                tx.send(req).unwrap();
                                 json!({})
                             }
                             "unsubscribe" => {
@@ -368,7 +375,7 @@ fn chat_terminal_and_interactive_attachment() {
                     .write_all(
                         &codec::encode(&ServerMessage::Response {
                             id: env.id,
-                            result: Ok(response),
+                            result: rejection.map_or(Ok(response), Err),
                         })
                         .unwrap(),
                     )
@@ -409,11 +416,20 @@ fn chat_terminal_and_interactive_attachment() {
     });
     assert!(String::from_utf8_lossy(&update).contains("other client"));
     assert!(!String::from_utf8_lossy(&update).contains("\x1b[2J"));
-    master.write_all(b" message\r").unwrap();
-    assert_eq!(
-        rx.recv_timeout(Duration::from_secs(3)).unwrap(),
-        "plain message"
-    );
+    master.write_all(b" message\r\r").unwrap();
+    let rejected = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(rejected["text"], "plain message");
+    assert_eq!(rejected["expected_turn_id"], "a");
+    let refreshed = read_until(&mut master, deadline, |bytes| {
+        String::from_utf8_lossy(bytes).contains("Turn b · completed")
+            && bytes.ends_with(b"> plain message")
+    });
+    assert!(String::from_utf8_lossy(&refreshed).contains("stale turn"));
+    master.write_all(b"!\r").unwrap();
+    let retry = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(retry["text"], "plain message!");
+    assert_eq!(retry["expected_turn_id"], "b");
+    assert_ne!(retry["operation_id"], rejected["operation_id"]);
     master.write_all(b"/quit\rignored\r").unwrap();
     loop {
         if let Some(status) = child.try_wait().unwrap() {
