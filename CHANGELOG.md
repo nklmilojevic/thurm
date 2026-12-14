@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Breaking changes
+
+- Removed the parallel managed chat stack (`thurm chat`, managed daemon threads, and managed chat views) in favor of terminal-native agent chat. New builds cannot open old managed threads, and starting an agent in a terminal pane does not import managed transcripts.
+- Terminal handoffs on macOS and the CLI now read only the latest transcript page (up to 40 items), and `thurm task handoff --review-history` reviews that page without fetching older pages.
+- Before upgrading from a managed-chat build, finish or stop active turns and save needed transcripts privately with the old CLI (`thurm chat list` and `thurm --json chat page THREAD --after SEQ` until `more` is `false`). Save memory-only threads while the old daemon is still running because they disappear on a full restart.
+- Persisted encrypted journals (`managed-chat/state.seal` in the daemon state directory) are left untouched on disk and not deleted on startup. To recover a persisted journal later, preserve the encrypted state file, original keyring key, state path, trusted-root config, and a compatible old build (subject to the old journal's expiry behavior).
+
 ## v0.40.0 - 2026-12-10
 
 This release lets you open remote folders in local Zed. It also adds pane drag handles and fixes macOS crashes, memory leaks, and accessibility issues.

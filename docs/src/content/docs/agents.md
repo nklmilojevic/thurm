@@ -132,28 +132,12 @@ thurm agent audit --clear
 
 ## Agent chat
 
-To run agents through the daemon, switch providers or delegate a task, see the
-[managed chat setup guide](https://github.com/nklmilojevic/thurm/blob/main/docs/managed-chat.md).
-For new managed Codex chats, the host owner can enable **Full Access** with
-`thurm set agents.managed_codex_full_access true` on the host. This lets all
-authorized managed clients run commands outside the project and use the
-network without approval. Supported apps default to Full Access on that host
-until you choose standard access in the new chat composer. Each device
-remembers its selection per host. Set the option to `false` to revoke it.
-
-Managed chat is opt-in. Terminal chat works without that setup.
-
-**View › Show Chat** (⌘⇧M) opens the running agent’s transcript in a pane
-with a supported terminal agent. Choose **New Chat** to start a separate
-daemon conversation. Use **Open in Terminal** in a daemon thread to follow it
-in a dedicated pane. Messages and decisions use the same conversation in both views.
-Anyone with interactive access to that pane can send messages, stop turns and
-answer approvals. Share it read-only with observers.
-Press ⌘⇧M again to return to Terminal. To open agent panes in
+**View › Show Agent Chat** (⌘⇧M) shows or hides a native view of the structured
+transcript, for panes that run a supported coding agent. To open agent panes in
 chat view by default, set `[agents] default_view = "chat"`. The default is
 `"terminal"`.
 
-The terminal transcript shows the structured turn history as it arrives. Its composer has
+Agent chat shows the structured turn history as it arrives. Its composer has
 autocomplete, and images show as inline previews. You can open referenced files
 with Quick Look, in a Neovim split or tab, or in Leaf. The
 [Web Cockpit](/remote/#in-a-browser) also shows the transcript.
@@ -161,6 +145,26 @@ with Quick Look, in a Neovim split or tab, or in Leaf. The
 On macOS only, use the composer’s **Hand Off → Continue…** to have another
 agent pick up the work, or **Hand Off → Review…** to ask for a review.
 Choose a target preset in the sheet and confirm the handoff.
+
+### Upgrading from managed chat
+
+The parallel managed chat stack (`thurm chat` and daemon-hosted managed threads)
+has been removed in favor of terminal-native agent chat. Terminal panes do not
+import managed threads, and this build does not open old managed journals.
+
+Before shutting down an older daemon or replacing the binaries:
+
+1. Finish or stop any active managed turns.
+2. Save any transcript content you want to keep privately using the old CLI:
+   run `thurm chat list` to list threads, then page each thread with
+   `thurm --json chat page THREAD --after SEQ` until `more` is `false`.
+3. Memory-only managed threads vanish on a full daemon restart and can only be
+   saved while the old daemon is still running.
+4. Persisted journals (`managed-chat/state.seal` in the daemon state directory)
+   are left untouched on disk and are not deleted on startup. To inspect a
+   sealed journal later, keep a compatible older build alongside the encrypted
+   state file, the original keyring key, the state path, and your trusted-root
+   config (subject to the older journal's expiry window).
 
 ## Diff inspector
 

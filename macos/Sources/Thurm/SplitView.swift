@@ -910,13 +910,20 @@ final class TabContentView: NSView {
     /// new surfaces grow out of their split edge and fade in, and closed ones shrink into theirs
     /// and fade out. Terminals hold their grid until it settles, so the text does not reflow
     /// per frame; a new pane sizes its grid for its place first, so it opens at its final size.
-    func transitionLayout(_ change: () -> Void) {
+    func transitionLayout(previouslyVisible: Set<PaneKey>? = nil, _ change: () -> Void) {
+        let previouslyVisible = previouslyVisible ?? Set(visiblePaneIds)
         let duration = Motion.duration(Motion.paneSettle)
         let from = Dictionary(frames(at: CACurrentMediaTime()), uniquingKeysWith: { first, _ in first })
         let oldRoot = root
         let oldCards = Set(floating.map(\.surfaceKey))
         let before = Set(surfaceIds)
         finishLayoutMove()
+        defer {
+            let newlyVisible = visiblePaneIds.filter { !previouslyVisible.contains($0) }
+            if !newlyVisible.isEmpty {
+                reconcileVisibleAgentChatModes(for: newlyVisible)
+            }
+        }
         guard duration > 0 else {
             change()
             syncViews()
@@ -1329,6 +1336,7 @@ final class TabContentView: NSView {
             }
             return false
         }
+        let previouslyVisible = Set(visiblePaneIds)
         if zoomedSurface == surface { zoomedSurface = nil }
         // The splits' last surface closing: the frontmost card takes its place.
         let promoted: SplitNode? = (root.surfaces == [surface]) ? floating.last.map { card in
@@ -1368,7 +1376,7 @@ final class TabContentView: NSView {
                 ?? newRoot.surfaces.first
                 ?? surface
         }
-        transitionLayout {
+        transitionLayout(previouslyVisible: previouslyVisible) {
             root = newRoot
             if promoted != nil { floating.removeLast() }
             if floating.isEmpty { floatingHidden = false }
@@ -1407,12 +1415,8 @@ final class TabContentView: NSView {
         chatPanes.contains(pane)
     }
 
-    var terminalChatPanes: Set<PaneKey> {
-        chatPanes.filter { chatControllers[$0]?.viewModel.showManaged == false }
-    }
-
     func canShowChat(_ pane: PaneKey) -> Bool {
-        SessionManager.shared.supportsAgentChat(for: pane) || SessionManager.shared.supportsManagedChat(for: pane)
+        SessionManager.shared.supportsAgentChat(for: pane)
     }
 
     func canToggleChat(_ pane: PaneKey) -> Bool {
@@ -1450,6 +1454,7 @@ final class TabContentView: NSView {
             if chatControllers[pane] == nil {
                 let ctrl = AgentChatPaneController(
                     pane: pane,
+                    composerDraft: AgentStreamStore.shared.terminalComposerDraft(for: pane),
                     onSwitchToTerminal: { [weak self] in
                         self?.setChatActive(false, for: pane, userInitiated: true)
                     },
@@ -1463,9 +1468,7 @@ final class TabContentView: NSView {
             }
             if !alreadyActive {
                 SessionManager.shared.paneDidReceiveUserInteraction(pane)
-                if terminalChatPanes.contains(pane), SessionManager.shared.supportsAgentChat(for: pane) {
-                    AgentStreamStore.shared.subscribe(pane)
-                }
+                AgentStreamStore.shared.subscribe(pane)
                 layoutPanes()
                 refreshHeaders()
             } else if userInitiated {
@@ -1497,15 +1500,10 @@ final class TabContentView: NSView {
         setChatActive(target, for: pane, userInitiated: true)
     }
 
-    func syncAgentChatMode(for pane: PaneKey, info: PaneInfo?) {
+    func syncAgentChatMode(for pane: PaneKey, info: PaneInfo?, allowAutoActivate: Bool = true) {
         guard views[pane] != nil else { return }
         if info?.agent == nil {
             explicitTerminalPanes.remove(pane)
-            if let model = chatControllers[pane]?.viewModel, SessionManager.shared.supportsManagedChat(for: pane) {
-                model.showManaged = true
-                return
-            }
-            if chatControllers[pane]?.viewModel.showManaged == true && info?.alive == true { return }
             if chatPanes.contains(pane) {
                 setChatActive(false, for: pane, userInitiated: false)
             } else {
@@ -1513,13 +1511,31 @@ final class TabContentView: NSView {
             }
             return
         }
-        if SessionManager.shared.config.agentDefaultView == .chat,
-           SessionManager.shared.supportsAgentChat(for: pane),
+        if allowAutoActivate,
+           SessionManager.shared.config.agentDefaultView == .chat,
+           canShowChat(pane),
            !explicitTerminalPanes.contains(pane),
            !chatPanes.contains(pane) {
             setChatActive(true, for: pane, userInitiated: false)
         } else {
             refreshHeaders()
+        }
+    }
+
+    /// Reconciles Chat mode for currently visible panes (when the hosting window is visible) so
+    /// panes skipped while hidden behind a zoomed split, minimized/hidden floating card, or
+    /// inactive window apply `default_view = "chat"` once revealed while honoring explicit
+    /// Terminal overrides.
+    func reconcileVisibleAgentChatModes(for panes: [PaneKey]? = nil) {
+        guard window?.isVisible == true else { return }
+        let visible = Set(visiblePaneIds)
+        let candidates = panes ?? visiblePaneIds
+        for pane in candidates where visible.contains(pane) {
+            syncAgentChatMode(
+                for: pane,
+                info: SessionManager.shared.panes[pane],
+                allowAutoActivate: true
+            )
         }
     }
 

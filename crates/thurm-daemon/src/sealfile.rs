@@ -1524,7 +1524,7 @@ impl SealStore {
     }
 }
 
-pub(crate) fn verify_private_regular_fd(fd: std::os::fd::RawFd, max_bytes: u64) -> io::Result<u64> {
+fn verify_private_regular_fd(fd: std::os::fd::RawFd, max_bytes: u64) -> io::Result<u64> {
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     if unsafe { libc::fstat(fd, &mut st) } != 0 {
         return Err(io::Error::last_os_error());
@@ -1690,7 +1690,7 @@ fn open_or_create_private_lock_at(
     ))
 }
 
-pub(crate) fn flock_retry(fd: RawFd, op: libc::c_int) -> io::Result<()> {
+fn flock_retry(fd: RawFd, op: libc::c_int) -> io::Result<()> {
     loop {
         if unsafe { libc::flock(fd, op) } == 0 {
             return Ok(());
@@ -1732,7 +1732,8 @@ fn verify_private_dir_fd(fd: RawFd, label: &str) -> io::Result<()> {
 }
 
 /// Pin each ancestor before descending, including during recursive creation.
-pub(crate) fn private_dir_walk(path: &Path, create: bool) -> io::Result<OwnedFd> {
+#[cfg(any(not(target_os = "macos"), test))]
+fn private_dir_walk(path: &Path, create: bool) -> io::Result<OwnedFd> {
     // macOS returns /var/folders/... for temporary directories. Start at
     // the physical path for system aliases without following any symlink.
     #[cfg(target_os = "macos")]
@@ -1763,9 +1764,13 @@ pub(crate) fn private_dir_walk(path: &Path, create: bool) -> io::Result<OwnedFd>
             libc::O_RDONLY
         } else {
             #[cfg(target_os = "linux")]
-            { libc::O_PATH }
+            {
+                libc::O_PATH
+            }
             #[cfg(not(target_os = "linux"))]
-            { libc::O_RDONLY }
+            {
+                libc::O_RDONLY
+            }
         };
         let open = || unsafe {
             libc::openat(
@@ -1779,8 +1784,11 @@ pub(crate) fn private_dir_walk(path: &Path, create: bool) -> io::Result<OwnedFd>
             // Reopen the pinned directory before making a change. O_PATH
             // descriptors cannot be synced and the parent may have moved.
             let sync_parent = unsafe {
-                libc::openat(parent, c".".as_ptr(),
-                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC)
+                libc::openat(
+                    parent,
+                    c".".as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
             };
             let sync_parent = if sync_parent >= 0 {
                 Some(unsafe { OwnedFd::from_raw_fd(sync_parent) })
@@ -1829,7 +1837,7 @@ fn open_private_dir_nofollow(dir: &Path, label: &str) -> io::Result<OwnedFd> {
     Ok(owned)
 }
 
-pub(crate) fn open_private_dir_at_nofollow(
+fn open_private_dir_at_nofollow(
     parent_fd: &OwnedFd,
     name_c: &std::ffi::CStr,
     label: &str,
@@ -1879,50 +1887,6 @@ fn derive_file_key(
             &expires_at.to_le_bytes(),
         ],
     )
-}
-
-// Managed chat has its own keyring account and key domain. The v2 envelope
-// authenticates the snapshot timestamp and every chunk, including the last.
-impl SealKey {
-    pub(crate) fn seal_chat(
-        &self,
-        bytes: &[u8],
-        now: u64,
-        ttl: u64,
-        cap: u64,
-    ) -> io::Result<Vec<u8>> {
-        let mut id = [0; FILE_ID_LEN];
-        read_random(&mut id)?;
-        let expires = now
-            .checked_add(ttl)
-            .ok_or_else(|| io::Error::other("invalid expiry"))?;
-        let master = hmac_sha256(self, &[b"thurm-managed-chat-v1"]);
-        let key = derive_file_key(&master, &id, now, expires);
-        encrypt_chunks_v2(&key, 0, &id, read_nonzero_u64()?, now, expires, bytes, cap)
-    }
-
-    pub(crate) fn unseal_chat(
-        &self,
-        mut reader: impl Read,
-        now: u64,
-        ttl: u64,
-        cap: u64,
-    ) -> io::Result<Option<Vec<u8>>> {
-        let header = read_header_v2(&mut reader)?;
-        let master = hmac_sha256(self, &[b"thurm-managed-chat-v1"]);
-        let key = derive_file_key(
-            &master,
-            &header.file_id,
-            header.created_at,
-            header.expires_at,
-        );
-        let bytes = decrypt_chunks_v2(&key, &mut reader, 0, &header, cap)?;
-        if now == 0 || header.created_at > now.saturating_add(MAX_FUTURE_CREATED_SKEW_SECS) {
-            return Err(io::Error::other("managed chat clock rollback"));
-        }
-        let deadline = header.expires_at.min(header.created_at.saturating_add(ttl));
-        Ok((now < deadline).then_some(bytes))
-    }
 }
 
 fn is_expired_v2(
@@ -2382,6 +2346,43 @@ mod tests {
             std::env::temp_dir().join(format!("thurm-sealfile-{name}-{}-{n}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         dir
+    }
+
+    #[test]
+    fn file_keyring_rejects_intermediate_symlink_for_open_and_create() {
+        let root = temp_dir("keyring-intermediate-symlink");
+        let real_target = root.join("real-target");
+        let existing_leaf = real_target.join("keys");
+        std::fs::create_dir_all(&existing_leaf).unwrap();
+        std::fs::set_permissions(&existing_leaf, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let link = root.join("ancestor-link");
+        std::os::unix::fs::symlink(&real_target, &link).unwrap();
+
+        // Opening an existing private 0o700 leaf through an intermediate symlink must fail.
+        let open_keyring = FileKeyring::new(link.join("keys"));
+        assert!(
+            open_keyring.open_private_dir_fd().is_err(),
+            "open_private_dir_fd must reject intermediate symlinks even with a 0o700 leaf"
+        );
+        assert!(
+            open_keyring.ensure_private_dir_fd().is_err(),
+            "ensure_private_dir_fd must reject intermediate symlinks for existing leaf"
+        );
+
+        // Creating a missing leaf through an intermediate symlink must also fail without creating it.
+        let missing_leaf = real_target.join("new-keys");
+        let create_keyring = FileKeyring::new(link.join("new-keys"));
+        assert!(
+            create_keyring.ensure_private_dir_fd().is_err(),
+            "ensure_private_dir_fd must reject intermediate symlinks during creation"
+        );
+        assert!(
+            !missing_leaf.exists(),
+            "intermediate symlink rejection must not create target directory"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[cfg(target_os = "linux")]

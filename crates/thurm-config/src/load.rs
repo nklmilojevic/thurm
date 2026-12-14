@@ -135,7 +135,7 @@ impl Config {
         let overlay_path = overlay::path_beside(&path);
         // Whether program resume or encrypted scrollback persistence settings in the overlay may
         // have been lost: it could not be read or parsed, or one of them was left out.
-        let (merged_text, mut warnings, resume_lost, persist_scrollback_lost, managed_lost) =
+        let (merged_text, mut warnings, resume_lost, persist_scrollback_lost) =
             match overlay::read_for_load(&overlay_path) {
                 Ok(overlay) => {
                     let merged = overlay::merge(&text, &overlay).map_err(fail)?;
@@ -150,15 +150,11 @@ impl Config {
                             || k == "session.persist_scrollback_encrypted"
                             || k == "session.persist_scrollback_ttl_secs"
                     });
-                    let managed = merged.rejected.iter().any(|k| {
-                        k == "*" || k == "agents" || k.starts_with("agents.managed_")
-                    });
-                    (merged.text, merged.warnings, r_lost, p_lost, managed)
+                    (merged.text, merged.warnings, r_lost, p_lost)
                 }
                 Err(e) => (
                     text,
                     vec![format!("{}: {e}", overlay_path.display())],
-                    true,
                     true,
                     true,
                 ),
@@ -186,12 +182,6 @@ impl Config {
                 "{}: agents.policy overlay ignored to preserve config.toml guardrails",
                 overlay_path.display()
             ));
-        }
-        if managed_lost {
-            cfg.agents.managed_roots.clear();
-            cfg.agents.managed_remote = false;
-            cfg.agents.managed_codex_full_access = false;
-            cfg.agents.managed_persist = false;
         }
         // It may have been the overlay that turned program resume off: the base config (or the
         // defaults) must not run a saved command the user meant to stop.
@@ -266,11 +256,6 @@ impl Config {
     }
 
     fn validate(&self) -> Result<(), String> {
-        for root in &self.agents.managed_roots {
-            if !root.is_absolute() || root.parent().is_none() {
-                return Err(format!("agents.managed_roots requires absolute project paths, got {root:?}"));
-            }
-        }
         // Numbers the app turns into sizes and pixel counts: a value out of these ranges would
         // be saved and then break (or crash) every launch.
         let f = &self.font;

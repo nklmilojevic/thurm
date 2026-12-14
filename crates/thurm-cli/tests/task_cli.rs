@@ -525,54 +525,8 @@ fn task_compare_creates_parallel_worktrees_with_open_split_equalize_and_no_agent
 }
 
 #[test]
-fn legacy_history_uses_one_page_and_fails_closed_without_a_terminal() {
-    use std::os::unix::process::CommandExt;
-    let f = TempFixture::new("legacy-history");
-    let mut caps = all_caps();
-    caps.retain(|cap| cap != thurm_proto::CAP_AGENT_HISTORY);
-    let server = spawn_single_conn_daemon(&f.socket, caps, |req, _| match req {
-        Request::PaneInfo { .. } => Ok(Response::PaneInfo(PaneInfo::default())),
-        Request::AgentStreamPage { pane: 5, before_seq: None, .. } => {
-            Ok(Response::AgentStream(AgentStreamSnapshot {
-                pane: 5,
-                supported: true,
-                session_id: Some("legacy".into()),
-                items: vec![AgentItem {
-                    seq: 2,
-                    timestamp_ms: None,
-                    kind: AgentItemKind::User { text: "private credential".into() },
-                }],
-                has_more: true,
-                total_items: 2,
-                ..Default::default()
-            }))
-        }
-        other => panic!("unexpected request: {other:?}"),
-    });
-    let mut cmd = f.thurm();
-    unsafe {
-        cmd.pre_exec(|| {
-            if libc::setsid() < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
-    }
-    let out = cmd
-        .args(["task", "handoff", "--to", "codex", "--from-pane", "5", "--review-history"])
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("controlling terminal"));
-    for captured in [&out.stdout, &out.stderr] {
-        assert!(!String::from_utf8_lossy(captured).contains("private credential"));
-    }
-    assert_eq!(server.join().unwrap().len(), 2);
-}
-
-#[test]
 fn task_handoff_respects_capabilities_falls_back_gracefully_and_omits_secrets() {
-    // 1. Full capabilities: AgentHistory + TodoGet + GitDiffScoped + GitCommits + new worktree.
+    // 1. Full capabilities: AgentStreamPage + TodoGet + GitDiffScoped + GitCommits + new worktree.
     let f = TempFixture::new("handoff-full");
     let repo_str = f.repo.display().to_string();
     let repo_str_diff = repo_str.clone();
@@ -598,68 +552,34 @@ fn task_handoff_respects_capabilities_falls_back_gracefully_and_omits_secrets() 
             }),
             ..Default::default()
         })),
-        Request::AgentHistory {
+        Request::AgentStreamPage {
             pane: 5,
             before_seq: None,
-            ..
-        } => Ok(Response::AgentHistory {
-            generation: 7,
-            snapshot: AgentStreamSnapshot {
-                pane: 5,
-                supported: true,
-                agent_kind: Some("claude".into()),
-                session_id: Some("same".into()),
-                items: (3..=42)
-                    .map(|seq| AgentItem {
-                        seq,
-                        timestamp_ms: None,
-                        kind: AgentItemKind::Assistant {
-                            text: format!("update {seq}"),
-                        },
-                    })
-                    .collect(),
-                has_more: true,
-                total_items: 42,
-            },
-        }),
-        Request::AgentHistory {
+            limit: Some(40),
+        } => Ok(Response::AgentStream(AgentStreamSnapshot {
             pane: 5,
-            before_seq: Some(4),
-            ..
-        } => Ok(Response::AgentHistory {
-            generation: 7,
-            snapshot: AgentStreamSnapshot {
-                pane: 5,
-                supported: true,
-                agent_kind: Some("claude".into()),
-                session_id: Some("same".into()),
-                items: vec![
-                    AgentItem {
-                        seq: 1,
-                        timestamp_ms: None,
-                        kind: AgentItemKind::User {
-                            text: "Implement auth".into(),
-                        },
+            supported: true,
+            agent_kind: Some("claude".into()),
+            session_id: None,
+            items: vec![
+                AgentItem {
+                    seq: 1,
+                    timestamp_ms: None,
+                    kind: AgentItemKind::User {
+                        text: "Implement auth".into(),
                     },
-                    AgentItem {
-                        seq: 2,
-                        timestamp_ms: None,
-                        kind: AgentItemKind::Thinking {
-                            text: "PRIVATE_THINKING_SHOULD_NOT_APPEAR".into(),
-                        },
+                },
+                AgentItem {
+                    seq: 2,
+                    timestamp_ms: None,
+                    kind: AgentItemKind::Thinking {
+                        text: "PRIVATE_THINKING_SHOULD_NOT_APPEAR".into(),
                     },
-                    AgentItem {
-                        seq: 3,
-                        timestamp_ms: None,
-                        kind: AgentItemKind::Assistant {
-                            text: "update 3".into(),
-                        },
-                    },
-                ],
-                has_more: false,
-                total_items: 42,
-            },
-        }),
+                },
+            ],
+            has_more: false,
+            total_items: 2,
+        })),
         Request::TodoGet {
             list: TodoListKey::Pane(5),
         } => Ok(Response::TodoList(Some(TodoList {
@@ -720,37 +640,8 @@ fn task_handoff_respects_capabilities_falls_back_gracefully_and_omits_secrets() 
         other => panic!("unexpected request: {other:?}"),
     });
 
-    use std::io::{Read, Write};
-    use std::os::fd::{AsRawFd, FromRawFd};
-    use std::os::unix::process::CommandExt;
-    let mut master = -1;
-    let mut slave = -1;
-    unsafe {
-        assert_eq!(
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null_mut(),
-                std::ptr::null_mut()
-            ),
-            0
-        );
-    }
-    let mut terminal = unsafe { std::fs::File::from_raw_fd(master) };
-    let slave_file = unsafe { std::fs::File::from_raw_fd(slave) };
-    let mut cmd = f.thurm();
-    unsafe {
-        cmd.pre_exec(move || {
-            if libc::setsid() < 0 || libc::ioctl(slave, libc::TIOCSCTTY as _, 0) < 0 {
-                return Err(std::io::Error::last_os_error());
-            }
-            libc::close(master);
-            libc::close(slave);
-            Ok(())
-        });
-    }
-    let handoff = cmd
+    let out = f
+        .thurm()
         .args([
             "--json",
             "task",
@@ -761,7 +652,6 @@ fn task_handoff_respects_capabilities_falls_back_gracefully_and_omits_secrets() 
             "5",
             "--mode",
             "review",
-            "--review-history",
             "--instruction",
             "Focus on edge cases",
             "--new-worktree",
@@ -772,40 +662,8 @@ fn task_handoff_respects_capabilities_falls_back_gracefully_and_omits_secrets() 
             "--split",
             "right",
         ])
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
+        .output()
         .unwrap();
-    // Drain the echoed answer as well. macOS waits for pending terminal
-    // output when the session leader exits.
-    let mut preview = Vec::new();
-    let mut sent = false;
-    loop {
-        let mut poll = libc::pollfd {
-            fd: terminal.as_raw_fd(),
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        assert!(unsafe { libc::poll(&mut poll, 1, 5000) } > 0);
-        let mut buf = [0; 4096];
-        let n = terminal.read(&mut buf).unwrap();
-        assert!(n > 0 && preview.len() < 65536);
-        preview.extend_from_slice(&buf[..n]);
-        if sent && preview.ends_with(b"\n") {
-            break;
-        }
-        if !sent && preview.ends_with(b"press Enter to cancel: ") {
-            assert!(String::from_utf8_lossy(&preview).contains("Implement auth"));
-            terminal.write_all(b"send\n").unwrap();
-            sent = true;
-        }
-    }
-    drop(slave_file);
-    let out = handoff.wait_with_output().unwrap();
-    for captured in [&out.stdout, &out.stderr] {
-        assert!(!String::from_utf8_lossy(captured).contains("Implement auth"));
-    }
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -818,6 +676,13 @@ fn task_handoff_respects_capabilities_falls_back_gracefully_and_omits_secrets() 
     assert_eq!(res["task"]["pane"], 55);
 
     let reqs = srv_full.join().unwrap();
+    assert_eq!(
+        reqs.iter()
+            .filter(|r| matches!(r, Request::AgentStreamPage { .. }))
+            .count(),
+        1,
+        "expected exactly one AgentStreamPage request"
+    );
     let prompt_text = reqs
         .iter()
         .find_map(|r| match r {
@@ -828,8 +693,6 @@ fn task_handoff_respects_capabilities_falls_back_gracefully_and_omits_secrets() 
     assert!(prompt_text.contains("Please review the following changes"));
     assert!(prompt_text.contains("Focus on edge cases"));
     assert!(prompt_text.contains("Implement auth"));
-    assert!(prompt_text.contains("update 42"));
-    assert!(!prompt_text.contains("Original request unavailable"));
     assert!(prompt_text.contains("Write unit tests"));
     assert!(prompt_text.contains("wip auth"));
     assert!(prompt_text.contains("src/lib.rs"));
@@ -984,123 +847,77 @@ fn task_new_supports_stdin_prompt_wait_exit_code_and_rejects_bad_base_before_con
 }
 
 #[test]
-fn managed_chat_gates_legacy_daemons_and_preserves_retry_identity() {
-    let legacy = TempFixture::new("chat-legacy");
-    let server = spawn_single_conn_daemon(&legacy.socket, vec![CAP_ACTIVE_SIZE.to_owned()], |req, _| {
-        panic!("sent unsupported request {req:?}")
-    });
-    let out = legacy.thurm().args(["chat", "list"]).output().unwrap();
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("managed-chat-v2"), "{out:?}");
-    assert!(server.join().unwrap().is_empty());
+fn task_handoff_review_history_refuses_without_controlling_terminal_before_creating_pane() {
+    use std::os::unix::process::CommandExt;
 
-    let f = TempFixture::new("chat-start");
-    let server = spawn_single_conn_daemon(&f.socket, all_caps(), |req, _| {
-        let Request::ManagedChat { payload } = req else { panic!("{req:?}") };
-        let body: serde_json::Value = serde_json::from_str(payload).unwrap();
-        assert_eq!(body, serde_json::json!({
-            "op":"start","pane":5,"provider":"codex","text":"Review 🦀",
-            "options":{"plan":true,"effort":"high"},
-            "operation_id":"01234567-1234-4123-8123-0123456789ab","issued_at_ms":123,"receipt_only":true
-        }));
-        Ok(Response::ManagedChat { payload: r#"{"thread":{"id":"new"}}"#.into() })
+    let f = TempFixture::new("handoff-review-notty");
+    let repo_str = f.repo.display().to_string();
+    let srv = spawn_single_conn_daemon(&f.socket, all_caps(), move |req, _| match req {
+        Request::PaneInfo { pane: 5 } => Ok(Response::PaneInfo(PaneInfo {
+            id: 5,
+            title: "auth-fix".into(),
+            cwd: Some(repo_str.clone()),
+            alive: true,
+            ..Default::default()
+        })),
+        Request::AgentStreamPage {
+            pane: 5,
+            before_seq: None,
+            limit: Some(40),
+        } => Ok(Response::AgentStream(AgentStreamSnapshot {
+            pane: 5,
+            supported: true,
+            agent_kind: Some("claude".into()),
+            session_id: Some("s1".into()),
+            items: vec![AgentItem {
+                seq: 1,
+                timestamp_ms: None,
+                kind: AgentItemKind::User {
+                    text: "Inspect credentials".into(),
+                },
+            }],
+            has_more: false,
+            total_items: 1,
+        })),
+        other => panic!("must not create task or pane without a controlling terminal: {other:?}"),
     });
-    let out = f.thurm().args([
-        "chat", "start", "--json", "--pane", "5", "--provider", "codex",
-        "--plan", "--effort", "high", "Review 🦀",
-        "--retry", "01234567-1234-4123-8123-0123456789ab@123",
-    ]).output().unwrap();
-    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(out.stdout, b"{\"thread\":{\"id\":\"new\"}}\n");
-    assert_eq!(server.join().unwrap().len(), 1);
-}
 
-#[test]
-fn managed_follow_resets_the_cursor_and_unsubscribes_on_interrupt() {
-    use serde_json::{Value, json};
-    use std::process::Stdio;
-    let f = TempFixture::new("chat-follow");
-    let (ready, rx) = std::sync::mpsc::channel();
-    let server = spawn_single_conn_daemon(&f.socket, all_caps(), move |req, log| {
-        let Request::ManagedChat { payload } = req else { panic!("{req:?}") };
-        let body: Value = serde_json::from_str(payload).unwrap();
-        assert!(body.get("operation_id").is_none());
-        let id = body["subscription_id"].as_str().unwrap();
-        assert_eq!(id.len(), 36);
-        if let Some(Request::ManagedChat { payload }) = log.first() {
-            let first: Value = serde_json::from_str(payload).unwrap();
-            assert_eq!(id, first["subscription_id"]);
-        }
-        let reply = if body["op"] == "unsubscribe" {
-            json!({})
-        } else {
-            assert_eq!(body["op"], "page");
-            match log.len() {
-                0 => {
-                    assert_eq!(body["after"], 99);
-                    json!({"thread":{"id":"t"},"reset":true,"events":[{"seq":3}],"more":true})
-                }
-                1 => {
-                    assert_eq!(body["after"], 3);
-                    ready.send(()).unwrap();
-                    json!({"thread":{"id":"t"},"reset":false,"events":[{"seq":4}],"more":false})
-                }
-                _ => return Err("expected unsubscribe".into()),
+    let mut cmd = f.thurm();
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
             }
-        };
-        Ok(Response::ManagedChat { payload: reply.to_string() })
-    });
-    let child = f.thurm().args(["chat", "page", "t", "--after", "99", "--follow", "--json"])
-        .stdout(Stdio::piped()).spawn().unwrap();
-    rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    // The child is ours and has not been reaped.
-    assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) }, 0);
-    let out = child.wait_with_output().unwrap();
-    assert!(out.status.success());
-    assert_eq!(String::from_utf8(out.stdout).unwrap().lines().count(), 2);
-    let requests = server.join().unwrap();
-    assert_eq!(requests.len(), 3);
-    let Request::ManagedChat { payload } = &requests[2] else {
-        unreachable!()
-    };
-    assert_eq!(
-        serde_json::from_str::<Value>(payload).unwrap()["op"],
-        "unsubscribe"
-    );
-}
-
-#[test]
-fn managed_follow_exits_even_when_page_and_unsubscribe_stall() {
-    let f = TempFixture::new("stall");
-    let (ready, rx) = std::sync::mpsc::channel();
-    let (release, wait) = std::sync::mpsc::channel::<()>();
-    let wait = Mutex::new(wait);
-    let server = spawn_single_conn_daemon(&f.socket, all_caps(), move |req, _| {
-        assert!(matches!(req, Request::ManagedChat { .. }));
-        ready.send(()).unwrap();
-        let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(5));
-        Err("stalled".into())
-    });
-    let mut child = f
-        .thurm()
-        .args(["chat", "page", "t", "--follow"])
-        .spawn()
+            Ok(())
+        });
+    }
+    let out = cmd
+        .args([
+            "task",
+            "handoff",
+            "--to",
+            "codex",
+            "--from-pane",
+            "5",
+            "--review-history",
+            "--new-worktree",
+            "--backend",
+            "git-worktree",
+        ])
+        .stdin(std::process::Stdio::null())
+        .output()
         .unwrap();
-    rx.recv_timeout(Duration::from_secs(10)).unwrap();
-    assert_eq!(
-        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) },
-        0
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("controlling terminal"),
+        "unexpected stderr: {stderr}"
     );
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    let status = child.try_wait().unwrap();
-    drop(release);
-    if status.is_none() {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
-    server.join().unwrap();
-    assert!(status.is_some_and(|s| s.success()));
+    let reqs = srv.join().unwrap();
+    assert!(
+        !reqs
+            .iter()
+            .any(|r| matches!(r, Request::CreatePane(_) | Request::AgentPrompt { .. })),
+        "no pane or prompt should be created when /dev/tty is unavailable"
+    );
 }

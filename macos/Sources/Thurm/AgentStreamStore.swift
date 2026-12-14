@@ -520,7 +520,7 @@ final class AgentStreamStore: ObservableObject {
 
     func notePaneInfoUpdated(_ info: PaneInfo) {
         let key = info.key
-        managedChats[key]?.updateTerminalAgent(info.agent)
+        updateTerminalDraftIdentity(for: key, agent: info.agent)
         paneInfoRevision[key, default: 0] &+= 1
         paneStates[key]?.sync(info: info, bumpRevision: true)
         if let permId = info.agent?.permission {
@@ -1247,28 +1247,105 @@ final class AgentStreamStore: ObservableObject {
         }
     }
 
-    private var managedChats: [PaneKey: ManagedChat] = [:]
-
-    func managedChat(for pane: PaneKey) -> ManagedChat {
-        if let chat = managedChats[pane] { return chat }
-        let chat = ManagedChat(pane: pane)
-        managedChats[pane] = chat
-        return chat
+    private struct TerminalDraftEntry {
+        let draft: ComposerDraftState
+        var agentKind: String?
+        var sessionId: String?
     }
 
-    let managedHostRemoved = PassthroughSubject<HostId, Never>()
+    private struct WeakDraftOwner {
+        weak var value: AnyObject?
+    }
 
-    func discardManagedChats(for host: HostId) {
-        let removed = managedChats.filter { $0.key.host == host }
-        for pane in removed.keys { managedChats.removeValue(forKey: pane) }
-        managedHostRemoved.send(host)
-        for chat in removed.values { chat.visible = false }
+    private var terminalDrafts: [PaneKey: TerminalDraftEntry] = [:]
+    private var mountedDraftOwners: [PaneKey: [WeakDraftOwner]] = [:]
+
+    func registerMountedDraftOwner(_ owner: AnyObject, for pane: PaneKey) {
+        var owners = (mountedDraftOwners[pane] ?? []).filter { $0.value != nil }
+        if !owners.contains(where: { $0.value === owner }) {
+            owners.append(WeakDraftOwner(value: owner))
+        }
+        mountedDraftOwners[pane] = owners
+    }
+
+    func unregisterMountedDraftOwner(_ owner: AnyObject, for pane: PaneKey) {
+        guard var owners = mountedDraftOwners[pane] else { return }
+        owners.removeAll { $0.value == nil || $0.value === owner }
+        if owners.isEmpty {
+            mountedDraftOwners.removeValue(forKey: pane)
+        } else {
+            mountedDraftOwners[pane] = owners
+        }
+    }
+
+    private func hasMountedDraftOwner(for pane: PaneKey) -> Bool {
+        guard var owners = mountedDraftOwners[pane] else { return false }
+        owners.removeAll { $0.value == nil }
+        if owners.isEmpty {
+            mountedDraftOwners.removeValue(forKey: pane)
+            return false
+        }
+        mountedDraftOwners[pane] = owners
+        return true
+    }
+
+    private static func normalizedSessionId(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    func terminalComposerDraft(for pane: PaneKey) -> ComposerDraftState {
+        if let existing = terminalDrafts[pane] {
+            return existing.draft
+        }
+        let agent = SessionManager.shared.panes[pane]?.agent
+        let entry = TerminalDraftEntry(
+            draft: ComposerDraftState(),
+            agentKind: agent?.kind,
+            sessionId: Self.normalizedSessionId(agent?.sessionId)
+        )
+        terminalDrafts[pane] = entry
+        return entry.draft
+    }
+
+    private func updateTerminalDraftIdentity(for pane: PaneKey, agent: AgentState?) {
+        guard var entry = terminalDrafts[pane] else { return }
+        let nextKind = agent?.kind
+        let nextSession = Self.normalizedSessionId(agent?.sessionId)
+
+        let agentDisappeared = entry.agentKind != nil && nextKind == nil
+        let kindChanged = entry.agentKind != nil && nextKind != nil && entry.agentKind != nextKind
+        let sessionChanged: Bool = {
+            guard let prev = entry.sessionId, let next = nextSession else { return false }
+            return prev != next
+        }()
+
+        if agentDisappeared || kindChanged || sessionChanged {
+            entry.draft.clear()
+        }
+
+        if agent == nil || kindChanged {
+            entry.agentKind = nextKind
+            entry.sessionId = nextSession
+        } else {
+            if let nextKind {
+                entry.agentKind = nextKind
+            }
+            if let nextSession {
+                entry.sessionId = nextSession
+            }
+        }
+        terminalDrafts[pane] = entry
     }
 
     func clearPane(_ pane: PaneKey) {
-        managedChats.removeValue(forKey: pane)?.visible = false
         unsubscribe(pane)
         streams.removeValue(forKey: pane)
+        terminalDrafts.removeValue(forKey: pane)?.draft.clear()
+        mountedDraftOwners.removeValue(forKey: pane)
         pendingPrompts.removeValue(forKey: pane)
         queuedPrompts.removeValue(forKey: pane)
         sendingPanes.remove(pane)
@@ -1281,6 +1358,23 @@ final class AgentStreamStore: ObservableObject {
         turnSummaryCaches.removeValue(forKey: pane)
         AgentMediaLoader.shared.cancelPane(hostId: pane.host, paneId: pane.id)
         cleanupQLTempFiles(for: pane)
+    }
+
+    func discardTerminalDrafts(for host: HostId) {
+        let keys = terminalDrafts.keys.filter { $0.host == host }
+        for key in keys {
+            if hasMountedDraftOwner(for: key), var entry = terminalDrafts[key] {
+                // Keep mounted/cached composers registered so re-adding the host name and
+                // reconciling this pane still tracks and invalidates future session changes.
+                entry.draft.clear()
+                entry.agentKind = nil
+                entry.sessionId = nil
+                terminalDrafts[key] = entry
+            } else {
+                terminalDrafts.removeValue(forKey: key)?.draft.clear()
+                mountedDraftOwners.removeValue(forKey: key)
+            }
+        }
     }
 
     func clearHost(_ host: HostId) {

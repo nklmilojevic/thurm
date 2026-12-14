@@ -15,6 +15,19 @@ import sys
 
 MAX_ENTRIES = 50
 MERGE_PR = re.compile(r"^Merge pull request #(\d+) from ")
+# Keep this notice on rolling Tip builds throughout the managed-chat removal migration window so
+# users who skip the first post-removal Tip still see export instructions before replacing the app.
+INCLUDE_MANAGED_CHAT_UPGRADE_WARNING = True
+MANAGED_CHAT_UPGRADE_WARNING = (
+    "> **Upgrading from a managed-chat build:** Parallel managed chat (`thurm chat`, "
+    "`managed-chat/state.seal`) has been removed in favor of terminal-native agent chat. "
+    "Before replacing the app or restarting an older daemon, finish or stop active turns "
+    "and save needed transcripts privately with the old CLI (`thurm chat list` and "
+    "`thurm --json chat page THREAD --after SEQ` until `more` is `false`). "
+    "Memory-only threads disappear on restart, and terminal panes do not import managed "
+    "journals. See the [Upgrading from managed chat guide]"
+    "(https://docs.thurm.rs/agents/#upgrading-from-managed-chat)."
+)
 
 
 def commits(sha, since=None, limit=None):
@@ -46,6 +59,9 @@ def entry(repo, h, subject, body):
 
 def render(repo, sha, since, items):
     lines = [f"**Tip build** of [`{sha[:7]}`](https://github.com/{repo}/commit/{sha})", ""]
+    if INCLUDE_MANAGED_CHAT_UPGRADE_WARNING:
+        lines.append(MANAGED_CHAT_UPGRADE_WARNING)
+        lines.append("")
     entries = [entry(repo, *c) for c in items]
     if since:
         compare = f"https://github.com/{repo}/compare/{since[:7]}...{sha[:7]}"

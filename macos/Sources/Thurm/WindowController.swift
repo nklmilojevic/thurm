@@ -956,6 +956,15 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func syncTabMetadata(_ tab: TabItem) {
+        let windowVisible = window?.isVisible == true
+        let visiblePanes = windowVisible ? Set(tab.content.visiblePaneIds) : []
+        for key in tab.content.paneIds {
+            tab.content.syncAgentChatMode(
+                for: key,
+                info: SessionManager.shared.panes[key],
+                allowAutoActivate: windowVisible && visiblePanes.contains(key)
+            )
+        }
         tab.content.refreshHeaders()
         for (key, view) in tab.content.views {
             view.setProgress(TerminalView.shownProgress(SessionManager.shared.panes[key]))
@@ -1522,6 +1531,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             pendingSidebarMatch = nil
             tabSplit?.match(pending)
         }
+        content.reconcileVisibleAgentChatModes()
         // A tab AppKit brings forward (the neighbour of one that closed) keeps the responder
         // it was left with: its sidebar, clicked to switch away, or none if never shown.
         // The terminal takes it back; the find bar's field, inside `content`, keeps it.
@@ -1863,11 +1873,11 @@ extension TerminalWindowController: NSMenuItemValidation {
             return !tv.isDetached && !tv.isOffline
         case #selector(togglePaneChat(_:)):
             guard !content.focusedSurface.isBrowser else {
-                menuItem.title = "Show Chat"
+                menuItem.title = "Show Agent Chat"
                 return false
             }
             let pane = content.focusedPane
-            menuItem.title = content.isChatActive(pane) ? "Show Terminal" : "Show Chat"
+            menuItem.title = content.isChatActive(pane) ? "Show Terminal" : "Show Agent Chat"
             return !isQuick && content.canToggleChat(pane)
         case #selector(toggleFloat(_:)):
             let floats = content.isFloatingSurface(content.focusedSurface)

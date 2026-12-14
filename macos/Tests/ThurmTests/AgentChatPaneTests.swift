@@ -1,6 +1,7 @@
 import AppKit
 import Combine
 import Metal
+import UniformTypeIdentifiers
 import XCTest
 @testable import Thurm
 
@@ -57,7 +58,8 @@ final class AgentChatPaneTests: XCTestCase {
         id: UInt64,
         agentKind: String?,
         status: String = "Working",
-        permission: UInt64? = nil
+        permission: UInt64? = nil,
+        sessionId: String? = nil
     ) throws -> PaneInfo {
         var json: [String: Any] = [
             "id": id,
@@ -74,6 +76,9 @@ final class AgentChatPaneTests: XCTestCase {
             ]
             if let permission {
                 agent["permission"] = permission
+            }
+            if let sessionId {
+                agent["session_id"] = sessionId
             }
             json["agent"] = agent
         }
@@ -219,7 +224,7 @@ final class AgentChatPaneTests: XCTestCase {
         }
 
         let chatItem = viewMenu.items[todoIdx + 1]
-        XCTAssertEqual(chatItem.title, "Show Chat")
+        XCTAssertEqual(chatItem.title, "Show Agent Chat")
         XCTAssertEqual(chatItem.identifier, chatId)
         XCTAssertEqual(chatItem.action, #selector(TerminalWindowController.togglePaneChat(_:)))
         XCTAssertEqual(chatItem.keyEquivalent, "m")
@@ -253,7 +258,7 @@ final class AgentChatPaneTests: XCTestCase {
 
         XCTAssertFalse(header1.isChatToggleVisibleForTesting, "Plain shell pane must hide Chat toggle")
         XCTAssertTrue(header2.isChatToggleVisibleForTesting, "Claude + CAP_AGENT_STREAM must show Chat toggle")
-        XCTAssertEqual(header2.chatToggleToolTipForTesting, "Show Chat (⇧⌘M)")
+        XCTAssertEqual(header2.chatToggleToolTipForTesting, "Show Agent Chat (⇧⌘M)")
 
         for kind in ["claude", "codex", "pi", "agy", "opencode"] {
             SessionManager.shared.panes[p1] = try makePaneInfo(id: 9001, agentKind: kind)
@@ -376,101 +381,803 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertFalse(content.isChatActive(p1))
     }
 
-    func testTerminalDraftAndExplicitSourceSurviveReopeningUntilAgentChanges() throws {
+    func testTerminalDraftSurvivesViewToggleAndClearsOnSessionOrAgentChange() throws {
         let pane = PaneKey.local(9001)
         let manager = SessionManager.shared
-        let original = manager.managedChatCapabilityChecker
-        manager.managedChatCapabilityChecker = { _ in true }
-        defer { manager.managedChatCapabilityChecker = original }
+        let store = AgentStreamStore.shared
+        defer { store.clearPane(pane) }
+
         manager.agentStreamCapabilityChecker = { _ in true }
-        manager.panes[pane] = try makePaneInfo(id: pane.id, agentKind: "codex")
+        let initial = try makePaneInfo(id: pane.id, agentKind: "agy", sessionId: "session-1")
+        manager.panes[pane] = initial
+
         let first = AgentChatPaneViewModel(pane: pane)
-        XCTAssertFalse(first.showManaged)
-        first.composerDraft.draftText = "Live draft"
-        first.managed.newChat()
-        first.managed.draft.text = "Native draft"
-        XCTAssertTrue(AgentChatPaneViewModel(pane: pane).showManaged)
-        first.managed.chooseSource(managed: false)
+        let attachment = AgentPendingAttachment(
+            filename: "shot.png",
+            mimeType: "image/png",
+            localURL: nil,
+            imageData: Data([0x89, 0x50, 0x4E, 0x47]),
+            pixelWidth: 1,
+            pixelHeight: 1,
+            byteCount: 4
+        )
+        first.composerDraft.draftText = "Unsent draft"
+        first.composerDraft.attachments = [attachment]
+        first.composerDraft.composerBannerError = "Transient error"
+
+        // Recreating the chat view model (as SplitView does when toggling Chat -> Terminal -> Chat)
+        // preserves the unsent draft text and attachments for the same live agent session.
         let reopened = AgentChatPaneViewModel(pane: pane)
-        XCTAssertFalse(reopened.showManaged)
-        XCTAssertEqual(reopened.composerDraft.draftText, "Live draft")
-        manager.panes[pane] = try makePaneInfo(id: pane.id, agentKind: "claude")
-        let replacement = AgentChatPaneViewModel(pane: pane)
-        XCTAssertTrue(replacement.showManaged)
-        XCTAssertTrue(replacement.composerDraft.draftText.isEmpty)
-        XCTAssertEqual(replacement.managed.draft.text, "Native draft")
+        XCTAssertTrue(reopened.composerDraft === first.composerDraft)
+        XCTAssertEqual(reopened.composerDraft.draftText, "Unsent draft")
+        XCTAssertEqual(reopened.composerDraft.attachments, [attachment])
+
+        // Transient nil session_id on the same agent does not wipe the draft.
+        let transientNilSession = try makePaneInfo(id: pane.id, agentKind: "agy", sessionId: nil)
+        manager.panes[pane] = transientNilSession
+        store.notePaneInfoUpdated(transientNilSession)
+        XCTAssertEqual(reopened.composerDraft.draftText, "Unsent draft")
+        XCTAssertEqual(reopened.composerDraft.attachments, [attachment])
+
+        // Direct session_id replacement (e.g. /new in the same pane) clears text, attachments, and error.
+        let newSession = try makePaneInfo(id: pane.id, agentKind: "agy", sessionId: "session-2")
+        manager.panes[pane] = newSession
+        store.notePaneInfoUpdated(newSession)
+        XCTAssertTrue(reopened.composerDraft.draftText.isEmpty)
+        XCTAssertTrue(reopened.composerDraft.attachments.isEmpty)
+        XCTAssertNil(reopened.composerDraft.composerBannerError)
+
+        // Switching agent kind also clears any new draft.
+        reopened.composerDraft.draftText = "Second draft"
+        let switchedKind = try makePaneInfo(id: pane.id, agentKind: "claude", sessionId: "session-3")
+        manager.panes[pane] = switchedKind
+        store.notePaneInfoUpdated(switchedKind)
+        XCTAssertTrue(reopened.composerDraft.draftText.isEmpty)
+
+        // Pane teardown removes the stored draft entry so a future pane starts fresh.
+        reopened.composerDraft.draftText = "Before close"
+        store.clearPane(pane)
+        let afterClose = AgentChatPaneViewModel(pane: pane)
+        XCTAssertFalse(afterClose.composerDraft === reopened.composerDraft)
+        XCTAssertTrue(afterClose.composerDraft.draftText.isEmpty)
     }
 
-    func testManagedSourceFocusReconnectSelectionAndTerminalExit() async throws {
-        try requireMetal()
-        let pane = PaneKey.local(9001)
-        let other = PaneKey.local(9002)
+    func testMountedDraftRemainsTrackedAcrossHostDisconnectAndClearsOnReconnectSessionChange() throws {
+        let host: HostId = "devbox"
+        let pane = PaneKey(host, 42)
         let manager = SessionManager.shared
-        let original = manager.managedChatCapabilityChecker
-        manager.managedChatCapabilityChecker = { _ in true }
-        defer { manager.managedChatCapabilityChecker = original }
+        let store = AgentStreamStore.shared
+        defer {
+            store.discardTerminalDrafts(for: host)
+            manager.panes.removeValue(forKey: pane)
+        }
+
+        func makeRemotePane(agentKind: String?, sessionId: String?) throws -> PaneInfo {
+            var json: [String: Any] = [
+                "id": pane.id,
+                "title": "Remote \(pane.id)",
+                "alive": true,
+                "cwd": "/srv/repo",
+            ]
+            if let agentKind {
+                var agent: [String: Any] = [
+                    "kind": agentKind,
+                    "name": agentKind.capitalized,
+                    "status": "Idle",
+                    "message": "Ready",
+                ]
+                if let sessionId { agent["session_id"] = sessionId }
+                json["agent"] = agent
+            }
+            return try XCTUnwrap(PaneInfo(json: json, host: host))
+        }
+
+        let initial = try makeRemotePane(agentKind: "claude", sessionId: "remote-s1")
+        manager.panes[pane] = initial
+        let mounted = AgentChatPaneViewModel(pane: pane)
+        let att = AgentPendingAttachment(filename: "screen.png", mimeType: "image/png", byteCount: 32)
+        mounted.composerDraft.draftText = "Draft before disconnect"
+        mounted.composerDraft.attachments = [att]
+        let initialGeneration = mounted.composerDraft.generation
+
+        // Transient host disconnect (clearHost) must keep tracking the mounted draft.
+        store.clearHost(host)
+        XCTAssertTrue(store.terminalComposerDraft(for: pane) === mounted.composerDraft)
+        XCTAssertEqual(mounted.composerDraft.draftText, "Draft before disconnect")
+        XCTAssertEqual(mounted.composerDraft.generation, initialGeneration)
+
+        // Same-session reconnect preserves draft text, attachments, and generation.
+        store.notePaneInfoUpdated(initial)
+        XCTAssertEqual(mounted.composerDraft.draftText, "Draft before disconnect")
+        XCTAssertEqual(mounted.composerDraft.attachments, [att])
+        XCTAssertEqual(mounted.composerDraft.generation, initialGeneration)
+
+        // Disconnect again, then reconnect into a different session on the same pane ID:
+        // the still-mounted draft must clear and bump its generation.
+        store.clearHost(host)
+        let reconnectedNewSession = try makeRemotePane(agentKind: "claude", sessionId: "remote-s2")
+        manager.panes[pane] = reconnectedNewSession
+        store.notePaneInfoUpdated(reconnectedNewSession)
+        XCTAssertTrue(mounted.composerDraft.draftText.isEmpty)
+        XCTAssertTrue(mounted.composerDraft.attachments.isEmpty)
+        XCTAssertNil(mounted.composerDraft.composerBannerError)
+        XCTAssertGreaterThan(mounted.composerDraft.generation, initialGeneration)
+
+        // Permanent host removal while the composer is still mounted clears the draft and bumps
+        // its generation, while keeping it tracked so re-adding the same remote name still
+        // invalidates future session changes on that mounted composer.
+        mounted.composerDraft.draftText = "Removed host draft"
+        let beforeRemoveGen = mounted.composerDraft.generation
+        store.discardTerminalDrafts(for: host)
+        XCTAssertTrue(mounted.composerDraft.draftText.isEmpty)
+        XCTAssertGreaterThan(mounted.composerDraft.generation, beforeRemoveGen)
+        XCTAssertTrue(store.terminalComposerDraft(for: pane) === mounted.composerDraft)
+
+        // Re-add the same host name with the same PaneKey: seed new session, type a draft, then
+        // switch sessions and verify the still-mounted composer clears again.
+        let readdedSession1 = try makeRemotePane(agentKind: "claude", sessionId: "readded-s1")
+        manager.panes[pane] = readdedSession1
+        store.notePaneInfoUpdated(readdedSession1)
+        mounted.composerDraft.draftText = "Draft after re-add"
+        mounted.composerDraft.attachments = [att]
+        let afterReaddGen = mounted.composerDraft.generation
+
+        let readdedSession2 = try makeRemotePane(agentKind: "claude", sessionId: "readded-s2")
+        manager.panes[pane] = readdedSession2
+        store.notePaneInfoUpdated(readdedSession2)
+        XCTAssertTrue(mounted.composerDraft.draftText.isEmpty)
+        XCTAssertTrue(mounted.composerDraft.attachments.isEmpty)
+        XCTAssertGreaterThan(mounted.composerDraft.generation, afterReaddGen)
+
+        // Once the mounted composer is actually torn down, permanent host removal removes the entry.
+        store.unregisterMountedDraftOwner(mounted, for: pane)
+        store.discardTerminalDrafts(for: host)
+        XCTAssertFalse(store.terminalComposerDraft(for: pane) === mounted.composerDraft)
+    }
+
+    func testLocalReconnectReconcilesDraftIdentityBeforeResubscribing() throws {
+        let pane = PaneKey.local(9003)
+        let manager = SessionManager.shared
+        let store = AgentStreamStore.shared
+        defer {
+            store.clearPane(pane)
+            manager.panes.removeValue(forKey: pane)
+        }
+
+        let initial = try makePaneInfo(id: pane.id, agentKind: "claude", sessionId: "local-s1")
+        manager.panes[pane] = initial
+        let mounted = AgentChatPaneViewModel(pane: pane)
+        let att = AgentPendingAttachment(filename: "local.png", mimeType: "image/png", byteCount: 16)
+        mounted.composerDraft.draftText = "Local draft before daemon restart"
+        mounted.composerDraft.attachments = [att]
+        let beforeGen = mounted.composerDraft.generation
+
+        // Simulate local daemon disconnect followed by resync with a new session on the same pane ID.
+        store.clearHost(localHost)
+        let replaced = try makePaneInfo(id: pane.id, agentKind: "claude", sessionId: "local-s2")
+        manager.panes[pane] = replaced
+        manager.reconcileLocalPaneInfosAfterResync([replaced])
+
+        XCTAssertTrue(mounted.composerDraft.draftText.isEmpty)
+        XCTAssertTrue(mounted.composerDraft.attachments.isEmpty)
+        XCTAssertGreaterThan(mounted.composerDraft.generation, beforeGen)
+    }
+
+    func testLocalReconnectDoesNotActivateOrAcknowledgeUnreadCachedTerminalTab() throws {
+        try requireMetal()
+        let cachedPane = PaneKey.local(9004)
+        let exitedChatPane = PaneKey.local(9005)
+        let manager = SessionManager.shared
+        let store = AgentStreamStore.shared
+
+        let savedWorkspaces = manager.workspaces
+        let cfg = AppConfig()
+        cfg.agentDefaultView = .chat
+        manager.config = cfg
         manager.agentStreamCapabilityChecker = { _ in true }
-        manager.panes[pane] = try makePaneInfo(id: 9001, agentKind: "codex", permission: 77)
-        manager.panes[other] = try makePaneInfo(id: 9002, agentKind: nil)
-        let tab = TabItem(root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(pane), second: .leaf(other)),
-                          focused: other, zoomed: nil)
-        let wc = TerminalWindowController(tabs: [tab], selectedIndex: 0, contentSize: NSSize(width: 1000, height: 600))
-        let content = tab.content
-        defer { wc.keySequenceController.teardown(); content.detachAll(); wc.close() }
-        content.layoutPanes()
-        XCTAssertEqual(content.headerForTesting(other)?.chatToggleToolTipForTesting, "Show Chat (⇧⌘M)")
-        XCTAssertEqual(content.headerForTesting(pane)?.chatToggleToolTipForTesting, "Show Chat (⇧⌘M)")
-        content.setChatActive(true, for: pane, userInitiated: true)
-        let controller = try XCTUnwrap(content.chatController(for: pane))
-        let model = controller.viewModel
-        XCTAssertTrue(content.terminalChatPanes.contains(pane))
-        func descendants(_ view: NSView) -> [NSView] {
-            [view] + view.subviews.flatMap { descendants($0) }
+        store.hasCapability = { _, cap in cap == "agent-stream" }
+        store.isConnected = { _ in true }
+
+        var subscribedPanes: [PaneKey] = []
+        store.requestAsync = { obj, host, _, reply in
+            if let dict = obj as? [String: Any],
+               let payload = (dict["SubscribeAgent"] ?? dict["SubscribeAgentV2"]) as? [String: Any],
+               let id = payload["pane"] as? UInt64 {
+                subscribedPanes.append(PaneKey(host, id))
+            }
+            reply(nil)
         }
-        func renderedControls() -> [NSView] {
-            controller.view.layoutSubtreeIfNeeded()
-            return descendants(controller.view).filter { !$0.isHiddenOrHasHiddenAncestor }
+        store.sendOneWay = { _, _ in }
+
+        let cachedTab = TabItem(root: .leaf(cachedPane), focused: cachedPane, zoomed: nil)
+        cachedTab.unread = true
+        let exitedChatTab = TabItem(root: .leaf(exitedChatPane), focused: exitedChatPane, zoomed: nil)
+        let ws = Workspace(id: 99_904, name: "Cached Background")
+        manager.workspaces.append(ws)
+        defer {
+            ws.invalidateCachedTabs()
+            manager.workspaces = savedWorkspaces
+            store.clearPane(cachedPane)
+            store.clearPane(exitedChatPane)
+            manager.panes.removeValue(forKey: cachedPane)
+            manager.panes.removeValue(forKey: exitedChatPane)
         }
-        func selectSource(_ index: Int) async throws {
-            await Task.yield()
-            let picker = try XCTUnwrap(renderedControls().compactMap { $0 as? NSSegmentedControl }
-                .first { $0.segmentCount == 2 && $0.label(forSegment: 0) == "Chat" })
-            XCTAssertEqual(picker.label(forSegment: 1), model.showManaged ? "Review terminal request" : "Terminal agent")
-            picker.selectedSegment = index
-            XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
-            await Task.yield()
+
+        // Seed one cached tab in Terminal mode with an unread agent, and another already in Chat
+        // mode whose agent has since exited back to a shell.
+        let unreadAgent = try makePaneInfo(id: cachedPane.id, agentKind: "claude", status: "NeedsInput", sessionId: "bg-s1")
+        let priorAgent = try makePaneInfo(id: exitedChatPane.id, agentKind: "codex", sessionId: "bg-s2")
+        manager.panes[cachedPane] = unreadAgent
+        manager.panes[exitedChatPane] = priorAgent
+        exitedChatTab.content.setChatActive(true, for: exitedChatPane, userInitiated: true)
+        subscribedPanes.removeAll()
+        ws.parkTabs([cachedTab, exitedChatTab], selected: 0)
+
+        XCTAssertFalse(cachedTab.content.isChatActive(cachedPane))
+        XCTAssertTrue(exitedChatTab.content.isChatActive(exitedChatPane))
+
+        // Reconcile after local reconnect: the cached Terminal-mode pane must stay in Terminal
+        // mode without subscribing or clearing unread, while the dead Chat view still closes.
+        let shellNow = try makePaneInfo(id: exitedChatPane.id, agentKind: nil)
+        manager.panes[exitedChatPane] = shellNow
+        manager.reconcileLocalPaneInfosAfterResync([unreadAgent, shellNow])
+
+        XCTAssertFalse(cachedTab.content.isChatActive(cachedPane))
+        XCTAssertTrue(cachedTab.unread)
+        XCTAssertFalse(subscribedPanes.contains(cachedPane))
+        XCTAssertFalse(exitedChatTab.content.isChatActive(exitedChatPane))
+    }
+
+    func testLocalReconnectSubscribesNewlyActivatedVisiblePaneOnceAndSkipsZoomHiddenPane() throws {
+        try requireMetal()
+        let zoomedPane = PaneKey.local(9006)
+        let hiddenSplitPane = PaneKey.local(9007)
+        let manager = SessionManager.shared
+        let store = AgentStreamStore.shared
+
+        let cfg = AppConfig()
+        cfg.agentDefaultView = .chat
+        manager.config = cfg
+        manager.agentStreamCapabilityChecker = { _ in true }
+        store.hasCapability = { _, cap in cap == "agent-stream" }
+        store.isConnected = { _ in true }
+
+        var subscribedPanes: [PaneKey] = []
+        store.requestAsync = { obj, host, _, reply in
+            if let dict = obj as? [String: Any],
+               let payload = (dict["SubscribeAgent"] ?? dict["SubscribeAgentV2"]) as? [String: Any],
+               let id = payload["pane"] as? UInt64 {
+                subscribedPanes.append(PaneKey(host, id))
+            }
+            reply(nil)
         }
-        func assertManaged(_ managed: Bool) {
-            let controls = renderedControls()
-            XCTAssertEqual(controls.contains { $0 is AgentMacComposerTextView.ComposerNSTextView }, !managed)
-            let composer = controls.compactMap { $0 as? NSTextField }.first { $0.placeholderString == "Message agent…" }
-            XCTAssertEqual(composer != nil, managed)
-            if managed { XCTAssertEqual(composer?.stringValue, model.managed.draft.text) }
+        store.sendOneWay = { _, _ in }
+
+        let tab = TabItem(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(zoomedPane), second: .leaf(hiddenSplitPane)),
+            focused: zoomedPane,
+            zoomed: zoomedPane
+        )
+        let wc = manager.makeController(tabs: [tab], selectedIndex: 0, frame: nil)
+        wc.window?.orderFront(nil)
+        defer {
+            wc.closingWithoutConfirmation = true
+            wc.keySequenceController.teardown()
+            tab.content.detachAll()
+            wc.close()
+            store.clearPane(zoomedPane)
+            store.clearPane(hiddenSplitPane)
+            manager.panes.removeValue(forKey: zoomedPane)
+            manager.panes.removeValue(forKey: hiddenSplitPane)
         }
-        await Task.yield()
-        assertManaged(false)
-        model.composerDraft.draftText = "Terminal only"
-        try await selectSource(0)
-        assertManaged(true)
-        XCTAssertTrue(model.managed.draft.text.isEmpty)
-        model.managed.draft.text = "Unsent"
-        XCTAssertFalse(content.terminalChatPanes.contains(pane))
-        controller.onFocusPane()
-        XCTAssertEqual(content.focusedPane, pane)
-        try await selectSource(1)
-        assertManaged(false)
-        XCTAssertTrue(content.terminalChatPanes.contains(pane))
-        XCTAssertEqual(model.composerDraft.draftText, "Terminal only")
-        try await selectSource(0)
-        assertManaged(true)
-        XCTAssertEqual(model.managed.draft.text, "Unsent")
-        try await selectSource(1)
-        manager.panes[pane] = try makePaneInfo(id: 9001, agentKind: nil)
-        content.syncAgentChatMode(for: pane, info: manager.panes[pane])
-        controller.view.layoutSubtreeIfNeeded()
-        XCTAssertTrue(model.showManaged)
-        XCTAssertTrue(content.chatController(for: pane) === controller)
-        XCTAssertEqual(model.managed.draft.text, "Unsent")
+
+        XCTAssertEqual(wc.window?.isVisible, true)
+        XCTAssertTrue(tab.content.visiblePaneIds.contains(zoomedPane))
+        XCTAssertFalse(tab.content.visiblePaneIds.contains(hiddenSplitPane))
+
+        // Both panes start in Terminal mode before reconnect; fresh ListPanes reports supported
+        // agents on both, with zoomedPane visible and hiddenSplitPane occluded behind the zoom.
+        let visibleAgent = try makePaneInfo(id: zoomedPane.id, agentKind: "claude", sessionId: "vis-1")
+        let hiddenAgent = try makePaneInfo(id: hiddenSplitPane.id, agentKind: "codex", status: "NeedsInput", sessionId: "hid-1")
+        subscribedPanes.removeAll()
+
+        XCTAssertTrue(manager.applyLocalResyncPanes([visibleAgent, hiddenAgent], resubscribeTerminalViews: false))
+
+        // Visible pane auto-activates into Chat and subscribes exactly once (not twice).
+        XCTAssertTrue(tab.content.isChatActive(zoomedPane))
+        XCTAssertEqual(subscribedPanes.filter { $0 == zoomedPane }.count, 1)
+
+        // Pane hidden behind the zoomed split stays in Terminal mode and receives zero subscribe calls.
+        XCTAssertFalse(tab.content.isChatActive(hiddenSplitPane))
+        XCTAssertEqual(subscribedPanes.filter { $0 == hiddenSplitPane }.count, 0)
+
+        // Unzooming reveals hiddenSplitPane: deferred Chat mode activates and subscribes exactly
+        // once without needing another PaneInfo update.
+        tab.content.toggleZoom()
+        XCTAssertTrue(tab.content.isChatActive(hiddenSplitPane))
+        XCTAssertEqual(subscribedPanes.filter { $0 == hiddenSplitPane }.count, 1)
+        XCTAssertEqual(subscribedPanes.filter { $0 == zoomedPane }.count, 1)
+    }
+
+    func testImplicitUnzoomOnCloseAndSplitReconcilesDeferredAgentChatMode() throws {
+        try requireMetal()
+        let zoomedPane = PaneKey.local(9010)
+        let hiddenAgentPane = PaneKey.local(9011)
+        let splitNewPane = PaneKey.local(9012)
+        let manager = SessionManager.shared
+        let store = AgentStreamStore.shared
+
+        let cfg = AppConfig()
+        cfg.agentDefaultView = .chat
+        manager.config = cfg
+        manager.agentStreamCapabilityChecker = { _ in true }
+        store.hasCapability = { _, cap in cap == "agent-stream" }
+        store.isConnected = { _ in true }
+
+        var subscribedPanes: [PaneKey] = []
+        store.requestAsync = { obj, host, _, reply in
+            if let dict = obj as? [String: Any],
+               let payload = (dict["SubscribeAgent"] ?? dict["SubscribeAgentV2"]) as? [String: Any],
+               let id = payload["pane"] as? UInt64 {
+                subscribedPanes.append(PaneKey(host, id))
+            }
+            reply(nil)
+        }
+        store.sendOneWay = { _, _ in }
+
+        let closeTab = TabItem(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(zoomedPane), second: .leaf(hiddenAgentPane)),
+            focused: zoomedPane,
+            zoomed: zoomedPane
+        )
+        let wc = manager.makeController(tabs: [closeTab], selectedIndex: 0, frame: nil)
+        wc.window?.orderFront(nil)
+        defer {
+            wc.closingWithoutConfirmation = true
+            wc.keySequenceController.teardown()
+            closeTab.content.detachAll()
+            wc.close()
+            for key in [zoomedPane, hiddenAgentPane, splitNewPane] {
+                store.clearPane(key)
+                manager.panes.removeValue(forKey: key)
+            }
+        }
+
+        let visibleShell = try makePaneInfo(id: zoomedPane.id, agentKind: nil)
+        let hiddenAgent = try makePaneInfo(id: hiddenAgentPane.id, agentKind: "codex", status: "NeedsInput", sessionId: "implicit-1")
+        subscribedPanes.removeAll()
+
+        // Reconnect while zoomedPane hides hiddenAgentPane: hiddenAgentPane stays deferred.
+        XCTAssertTrue(manager.applyLocalResyncPanes([visibleShell, hiddenAgent], resubscribeTerminalViews: false))
+        XCTAssertFalse(closeTab.content.isChatActive(hiddenAgentPane))
+        XCTAssertEqual(subscribedPanes.filter { $0 == hiddenAgentPane }.count, 0)
+
+        // Implicit unzoom via splitting the zoomed pane reveals hiddenAgentPane and activates Chat.
+        closeTab.content.split(target: zoomedPane, newPane: splitNewPane, direction: .right)
+        XCTAssertNil(closeTab.content.zoomedSurface)
+        XCTAssertTrue(closeTab.content.isChatActive(hiddenAgentPane))
+        XCTAssertEqual(subscribedPanes.filter { $0 == hiddenAgentPane }.count, 1)
+
+        // Reset hiddenAgentPane to Terminal mode, zoom zoomedPane again, reconnect while hidden,
+        // and reveal hiddenAgentPane by closing the zoomed sibling (implicit unzoom in removeSurface).
+        closeTab.content.setChatActive(false, for: hiddenAgentPane, userInitiated: false)
+        closeTab.content.zoom(zoomedPane, true)
+        XCTAssertFalse(closeTab.content.visiblePaneIds.contains(hiddenAgentPane))
+        subscribedPanes.removeAll()
+
+        let splitShell = try makePaneInfo(id: splitNewPane.id, agentKind: nil)
+        let refreshedAgent = try makePaneInfo(id: hiddenAgentPane.id, agentKind: "codex", status: "NeedsInput", sessionId: "implicit-2")
+        XCTAssertTrue(manager.applyLocalResyncPanes([visibleShell, splitShell, refreshedAgent], resubscribeTerminalViews: false))
+        XCTAssertFalse(closeTab.content.isChatActive(hiddenAgentPane))
+        XCTAssertEqual(subscribedPanes.filter { $0 == hiddenAgentPane }.count, 0)
+
+        closeTab.content.remove(pane: zoomedPane)
+        XCTAssertNil(closeTab.content.zoomedSurface)
+        XCTAssertTrue(closeTab.content.visiblePaneIds.contains(hiddenAgentPane))
+        XCTAssertTrue(closeTab.content.isChatActive(hiddenAgentPane))
+        XCTAssertEqual(subscribedPanes.filter { $0 == hiddenAgentPane }.count, 1)
+    }
+
+    func testStaleQuickLookMediaFetchIsDiscardedAfterSessionReset() async throws {
+        let pane = PaneKey.local(9013)
+        let manager = SessionManager.shared
+        let store = AgentStreamStore.shared
+        defer {
+            store.cleanupQLTempFiles(for: pane)
+            store.clearPane(pane)
+            manager.panes.removeValue(forKey: pane)
+        }
+
+        let s1 = try makePaneInfo(id: pane.id, agentKind: "claude", sessionId: "ql-s1")
+        manager.panes[pane] = s1
+        store.notePaneInfoUpdated(s1)
+
+        let controller = AgentChatPaneController(
+            pane: pane,
+            composerDraft: store.terminalComposerDraft(for: pane),
+            onSwitchToTerminal: {},
+            onFocusPane: {}
+        )
+        defer { controller.teardown() }
+
+        let media = AgentMediaRef.inline(
+            id: "ql-img-1",
+            mime: "image/png",
+            width: 4,
+            height: 4,
+            byteLen: 16,
+            alt: "diagram.png"
+        )
+        let validPNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+
+        actor FetchGate {
+            private var startedContinuation: CheckedContinuation<Void, Never>?
+            private var releaseContinuation: CheckedContinuation<Void, Never>?
+            private var started = false
+            private var released = false
+
+            func waitForRelease() async {
+                started = true
+                startedContinuation?.resume()
+                startedContinuation = nil
+                if !released {
+                    await withCheckedContinuation { cont in
+                        releaseContinuation = cont
+                    }
+                }
+            }
+
+            func waitUntilStarted() async {
+                if started { return }
+                await withCheckedContinuation { cont in
+                    startedContinuation = cont
+                }
+            }
+
+            func release() {
+                released = true
+                releaseContinuation?.resume()
+                releaseContinuation = nil
+            }
+        }
+
+        let successGate = FetchGate()
+        let errorGate = FetchGate()
+        var presented: [(URL, Bool)] = []
+
+        let staleSuccessTask = controller.presentQuickLook(
+            for: media,
+            loadOriginalData: {
+                await successGate.waitForRelease()
+                return AgentMediaLoader.LoadedMedia(data: validPNG, mimeType: "image/png", diskURL: nil)
+            },
+            presentURL: { url, isTemp in
+                presented.append((url, isTemp))
+            }
+        )
+        let staleErrorTask = controller.presentQuickLook(
+            for: media,
+            loadOriginalData: {
+                await errorGate.waitForRelease()
+                throw URLError(.cannotLoadFromNetwork)
+            },
+            presentURL: { url, isTemp in
+                presented.append((url, isTemp))
+            }
+        )
+
+        await successGate.waitUntilStarted()
+        await errorGate.waitUntilStarted()
+
+        // Advance to a new agent session while both fetches are in flight.
+        let s2 = try makePaneInfo(id: pane.id, agentKind: "claude", sessionId: "ql-s2")
+        manager.panes[pane] = s2
+        store.notePaneInfoUpdated(s2)
+
+        await successGate.release()
+        await errorGate.release()
+        await staleSuccessTask?.value
+        await staleErrorTask?.value
+
+        // Neither the stale success nor the stale error from session 1 may present Quick Look or
+        // surface an error banner in session 2.
+        XCTAssertTrue(presented.isEmpty)
+        XCTAssertNil(controller.viewModel.composerDraft.composerBannerError)
+
+        // A current-generation fetch in session 2 still materializes and presents normally.
+        let freshTask = controller.presentQuickLook(
+            for: media,
+            loadOriginalData: {
+                AgentMediaLoader.LoadedMedia(data: validPNG, mimeType: "image/png", diskURL: nil)
+            },
+            presentURL: { url, isTemp in
+                presented.append((url, isTemp))
+            }
+        )
+        await freshTask?.value
+
+        XCTAssertEqual(presented.count, 1)
+        XCTAssertEqual(presented.first?.1, true)
+        if let tempURL = presented.first?.0 {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: tempURL.path))
+            store.cleanupQLTempFiles(for: pane)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: tempURL.path))
+        }
+    }
+
+    func testSnapshotBeforePruningVanishedTabAvoidsDoubleSubscribingPromotedTab() throws {
+        try requireMetal()
+        let vanishedPane = PaneKey.local(9008)
+        let promotedPane = PaneKey.local(9009)
+        let manager = SessionManager.shared
+        let store = AgentStreamStore.shared
+
+        let cfg = AppConfig()
+        cfg.agentDefaultView = .chat
+        cfg.sidebarTabs = true
+        manager.config = cfg
+        manager.agentStreamCapabilityChecker = { _ in true }
+        store.hasCapability = { _, cap in cap == "agent-stream" }
+        store.isConnected = { _ in true }
+
+        var subscribedPanes: [PaneKey] = []
+        store.requestAsync = { obj, host, _, reply in
+            if let dict = obj as? [String: Any],
+               let payload = (dict["SubscribeAgent"] ?? dict["SubscribeAgentV2"]) as? [String: Any],
+               let id = payload["pane"] as? UInt64 {
+                subscribedPanes.append(PaneKey(host, id))
+            }
+            reply(nil)
+        }
+        store.sendOneWay = { _, _ in }
+
+        let vanishedTab = TabItem(root: .leaf(vanishedPane), focused: vanishedPane, zoomed: nil)
+        let siblingTab = TabItem(root: .leaf(promotedPane), focused: promotedPane, zoomed: nil)
+        let wc = manager.makeController(tabs: [vanishedTab, siblingTab], selectedIndex: 0, frame: nil)
+        wc.window?.orderFront(nil)
+        defer {
+            wc.closingWithoutConfirmation = true
+            wc.keySequenceController.teardown()
+            vanishedTab.content.detachAll()
+            siblingTab.content.detachAll()
+            wc.close()
+            store.clearPane(vanishedPane)
+            store.clearPane(promotedPane)
+            manager.panes.removeValue(forKey: vanishedPane)
+            manager.panes.removeValue(forKey: promotedPane)
+        }
+
+        let siblingAgent = try makePaneInfo(id: promotedPane.id, agentKind: "claude", sessionId: "sib-1")
+        subscribedPanes.removeAll()
+
+        // Exercise the production local-resync sequence directly (snapshot -> prune vanished tabs
+        // -> reconcile -> resubscribe surviving chats) so moving the snapshot below removal breaks
+        // this test immediately.
+        XCTAssertTrue(manager.applyLocalResyncPanes([siblingAgent], resubscribeTerminalViews: false))
+
+        XCTAssertTrue(siblingTab.content.isChatActive(promotedPane))
+        XCTAssertEqual(subscribedPanes.filter { $0 == promotedPane }.count, 1)
+    }
+
+    func testStaleComposerCallbacksAreRejectedAfterSessionReset() async throws {
+        @MainActor final class DeferredOpenPresenter: FilePanelPresenting {
+            var pendingCompletion: (@MainActor ([URL]?) -> Void)?
+            func presentOpen(
+                options: FilePanelService.OpenOptions,
+                mode: FilePanelService.PresentationMode,
+                completion: @escaping @MainActor ([URL]?) -> Void
+            ) {
+                pendingCompletion = completion
+            }
+            func presentSave(
+                options: FilePanelService.SaveOptions,
+                mode: FilePanelService.PresentationMode,
+                completion: @escaping @MainActor (URL?) -> Void
+            ) {
+                completion(nil)
+            }
+        }
+
+        final class LockedCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() {
+                lock.lock()
+                value += 1
+                lock.unlock()
+            }
+            var count: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
+            }
+        }
+
+        let pane = PaneKey.local(9002)
+        let manager = SessionManager.shared
+        let store = AgentStreamStore.shared
+        defer {
+            store.clearPane(pane)
+            manager.panes.removeValue(forKey: pane)
+        }
+
+        manager.panes[pane] = try makePaneInfo(id: pane.id, agentKind: "codex", sessionId: "s1")
+        let vm = AgentChatPaneViewModel(pane: pane)
+        let draft = vm.composerDraft
+        let startGen = draft.generation
+
+        // Recreating the view model on the same session preserves generation and draft.
+        draft.draftText = "Keep across toggle"
+        let toggled = AgentChatPaneViewModel(pane: pane)
+        XCTAssertTrue(toggled.composerDraft === draft)
+        XCTAssertEqual(toggled.composerDraft.generation, startGen)
+        XCTAssertEqual(toggled.composerDraft.draftText, "Keep across toggle")
+
+        let presenter = DeferredOpenPresenter()
+        let fileService = FilePanelService(presenter: presenter, keyWindowProvider: { nil })
+        var reportedErrors: [String] = []
+        let pickerLoadCount = LockedCounter()
+        var stalePickerFinished = false
+        var stalePickerTasks: [Task<Void, Never>] = []
+        ComposerDraftState.presentImageFilePicker(
+            for: draft,
+            using: fileService,
+            fileLoader: { url in
+                pickerLoadCount.increment()
+                return AgentChatAttachmentBuilder.loadFileAttachment(at: url)
+            },
+            onError: { reportedErrors.append($0) },
+            onFinished: { tasks in
+                stalePickerFinished = true
+                stalePickerTasks = tasks
+            }
+        )
+        XCTAssertNotNil(presenter.pendingCompletion)
+
+        // Build a valid PNG fixture + invalid inputs so both .success and .failure branches execute.
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("thurm-stale-attach-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: 4,
+            height: 4,
+            bitsPerComponent: 8,
+            bytesPerRow: 16,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let cgImage = try XCTUnwrap(ctx.makeImage())
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        let validPNG = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        let validURL = tmpDir.appendingPathComponent("valid.png")
+        try validPNG.write(to: validURL)
+        let missingURL = tmpDir.appendingPathComponent("missing.png")
+
+        // Gate every detached loader so all callbacks are guaranteed in-flight across the session reset.
+        let releaseGate = DispatchSemaphore(value: 0)
+        let attachTasks = ComposerDraftState.attach(
+            dataList: [validPNG, Data([0x00, 0x01, 0x02])],
+            urls: [validURL, missingURL],
+            to: draft,
+            fileLoader: { url in
+                releaseGate.wait()
+                return AgentChatAttachmentBuilder.loadFileAttachment(at: url)
+            },
+            memoryLoader: { data, name in
+                releaseGate.wait()
+                return AgentChatAttachmentBuilder.loadMemoryAttachment(data: data, filename: name)
+            },
+            onError: { reportedErrors.append($0) }
+        )
+        XCTAssertEqual(attachTasks.count, 4)
+
+        // Also kick off drag-and-drop providers (file URL + PNG image) before the session reset.
+        let fileProvider = NSItemProvider()
+        fileProvider.registerDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier, visibility: .all) { completion in
+            DispatchQueue.global().async {
+                releaseGate.wait()
+                completion(validURL.dataRepresentation, nil)
+            }
+            return nil
+        }
+        let imageProvider = NSItemProvider()
+        imageProvider.registerDataRepresentation(forTypeIdentifier: UTType.png.identifier, visibility: .all) { completion in
+            DispatchQueue.global().async {
+                releaseGate.wait()
+                completion(validPNG, nil)
+            }
+            return nil
+        }
+        var dropFinishedCount = 0
+        var dropContinuation: CheckedContinuation<Void, Never>?
+        let dropAccepted = ComposerDraftState.handleDropProviders(
+            [fileProvider, imageProvider],
+            for: draft,
+            onError: { reportedErrors.append($0) },
+            onProviderFinished: {
+                dropFinishedCount += 1
+                if dropFinishedCount == 2 {
+                    dropContinuation?.resume()
+                    dropContinuation = nil
+                }
+            }
+        )
+        XCTAssertTrue(dropAccepted)
+
+        // Trigger a session reset before any async callback finishes.
+        let nextSession = try makePaneInfo(id: pane.id, agentKind: "codex", sessionId: "s2")
+        manager.panes[pane] = nextSession
+        store.notePaneInfoUpdated(nextSession)
+        XCTAssertGreaterThan(draft.generation, startGen)
+        XCTAssertTrue(draft.draftText.isEmpty)
+
+        // Complete the deferred file picker after the reset and verify it never starts decoding.
+        presenter.pendingCompletion?([validURL])
+        XCTAssertTrue(stalePickerFinished)
+        XCTAssertTrue(stalePickerTasks.isEmpty)
+        XCTAssertEqual(pickerLoadCount.count, 0)
+
+        // Release all 6 blocked background loaders (4 attach + 2 drop) and deterministically await every completion.
+        for _ in 0..<6 { releaseGate.signal() }
+        for task in attachTasks { await task.value }
+        if dropFinishedCount < 2 {
+            await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+                if dropFinishedCount >= 2 {
+                    cont.resume()
+                } else {
+                    dropContinuation = cont
+                }
+            }
+        }
+        XCTAssertEqual(dropFinishedCount, 2)
+
+        // Attempt stale failed-send restoration from the previous generation.
+        let staleAtt = AgentPendingAttachment(filename: "old.png", mimeType: "image/png", byteCount: 16)
+        draft.restoreFailedSend(
+            text: "Old session message",
+            attachments: [staleAtt],
+            errorMessage: "Old session failure",
+            expectedGeneration: startGen
+        )
+
+        XCTAssertTrue(draft.draftText.isEmpty)
+        XCTAssertTrue(draft.attachments.isEmpty)
+        XCTAssertNil(draft.composerBannerError)
+        XCTAssertTrue(reportedErrors.isEmpty)
+
+        // Current-generation file picker selection DOES invoke the loader and attach the image.
+        var currentPickerTasks: [Task<Void, Never>] = []
+        ComposerDraftState.presentImageFilePicker(
+            for: draft,
+            using: fileService,
+            fileLoader: { url in
+                pickerLoadCount.increment()
+                return AgentChatAttachmentBuilder.loadFileAttachment(at: url)
+            },
+            onError: { reportedErrors.append($0) },
+            onFinished: { currentPickerTasks = $0 }
+        )
+        presenter.pendingCompletion?([validURL])
+        XCTAssertEqual(currentPickerTasks.count, 1)
+        for task in currentPickerTasks { await task.value }
+        XCTAssertEqual(pickerLoadCount.count, 1)
+        XCTAssertEqual(draft.attachments.count, 1)
+        draft.attachments.removeAll()
+
+        // Current-generation failed-send restoration still works normally.
+        let currentGen = draft.generation
+        draft.restoreFailedSend(
+            text: "Current session message",
+            attachments: [staleAtt],
+            errorMessage: "Current error",
+            expectedGeneration: currentGen
+        )
+        XCTAssertEqual(draft.draftText, "Current session message")
+        XCTAssertEqual(draft.attachments, [staleAtt])
+        XCTAssertEqual(draft.composerBannerError, "Current error")
     }
 
     func testHiddenHeadersModeShowsFloatingTerminalEscapePill() throws {
@@ -568,12 +1275,12 @@ final class AgentChatPaneTests: XCTestCase {
         defer { wc.keySequenceController.teardown(); tab.content.detachAll(); wc.close() }
 
         let chatMenuItem = NSMenuItem(
-            title: "Show Chat",
+            title: "Show Agent Chat",
             action: #selector(TerminalWindowController.togglePaneChat(_:)),
             keyEquivalent: "m"
         )
         XCTAssertTrue(wc.validateMenuItem(chatMenuItem))
-        XCTAssertEqual(chatMenuItem.title, "Show Chat")
+        XCTAssertEqual(chatMenuItem.title, "Show Agent Chat")
 
         wc.togglePaneChat(nil)
         XCTAssertTrue(tab.content.isChatActive(p1))

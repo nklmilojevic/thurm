@@ -18,7 +18,7 @@ pub(super) const IDEMPOTENCY_INFLIGHT_WAIT_TIMEOUT: Duration = Duration::from_se
 ///
 /// Two distinct callers/principals must never map to the same scope so one peer can never
 /// discover or replay another peer's created `PaneId`.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) enum IdempotencyScope {
     LocalUid(u32),
     TailscaleUser {

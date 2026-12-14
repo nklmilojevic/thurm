@@ -263,6 +263,30 @@ final class ComposerDraftState {
     var draftText = ""
     var attachments: [AgentPendingAttachment] = []
     var composerBannerError: String? = nil
+    @ObservationIgnored private(set) var generation: UInt64 = 0
+
+    func clear() {
+        generation &+= 1
+        draftText = ""
+        attachments = []
+        composerBannerError = nil
+    }
+
+    func restoreFailedSend(
+        text: String,
+        attachments: [AgentPendingAttachment],
+        errorMessage: String,
+        expectedGeneration: UInt64
+    ) {
+        guard generation == expectedGeneration else { return }
+        composerBannerError = errorMessage
+        AgentChatDraftRestorePolicy.restore(
+            failedText: text,
+            failedAttachments: attachments,
+            intoDraft: &draftText,
+            attachments: &self.attachments
+        )
+    }
 }
 
 /// Scoped per-pane permission observer for `AgentChatBottomStackView` so global
@@ -413,10 +437,7 @@ extension View {
 @MainActor
 final class AgentChatPaneViewModel: ObservableObject {
     let pane: PaneKey
-    @Published private(set) var managed: ManagedChat
-    private var hostRemoval: AnyCancellable?
-    @Published var showManaged: Bool
-    var composerDraft: ComposerDraftState { managed.terminalDraft }
+    let composerDraft: ComposerDraftState
     let permissionState: AgentPanePermissionState
     @Published var showsFloatingTerminalPill = false
     @Published var isDimmed = false
@@ -430,21 +451,16 @@ final class AgentChatPaneViewModel: ObservableObject {
     @Published var scrollToItemRequest: (id: String, token: Int)? = nil
     @Published var lightboxGallery: AgentLightboxGallery? = nil
 
-    init(pane: PaneKey, permissionStore: PendingPermissionStore = .shared) {
+    init(
+        pane: PaneKey,
+        store: AgentStreamStore = .shared,
+        composerDraft: ComposerDraftState? = nil,
+        permissionStore: PendingPermissionStore = .shared
+    ) {
         self.pane = pane
-        let chat = AgentStreamStore.shared.managedChat(for: pane)
-        self.managed = chat
-        self.showManaged = chat.enterChat(hasAgent: SessionManager.shared.supportsAgentChat(for: pane))
-            && SessionManager.shared.supportsManagedChat(for: pane)
+        self.composerDraft = composerDraft ?? store.terminalComposerDraft(for: pane)
         self.permissionState = AgentPanePermissionState(pane: pane, permissionStore: permissionStore)
-        hostRemoval = AgentStreamStore.shared.managedHostRemoved.sink { [weak self] host in
-            guard let self, pane.host == host else { return }
-            let replacement = AgentStreamStore.shared.managedChat(for: pane)
-            replacement.visible = managed.visible
-            managed = replacement
-            showManaged = replacement.enterChat(hasAgent: SessionManager.shared.supportsAgentChat(for: pane))
-                && SessionManager.shared.supportsManagedChat(for: pane)
-        }
+        store.registerMountedDraftOwner(self, for: pane)
     }
 
     var activeFindMatchID: String? {
@@ -454,10 +470,6 @@ final class AgentChatPaneViewModel: ObservableObject {
 
     func updateFindMatches(in displayItems: [AgentChatDisplayItem]) {
         let matches = AgentChatSearchMatcher.matchingItemIDs(query: findQuery, in: displayItems)
-        setFindMatches(matches)
-    }
-
-    func setFindMatches(_ matches: [String]) {
         findMatches = matches
         if matches.isEmpty {
             activeFindMatchIndex = 0
@@ -485,22 +497,6 @@ final class AgentChatPaneViewModel: ObservableObject {
 @MainActor
 final class AgentChatHostView: NSView {
     weak var controller: AgentChatPaneController?
-
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        controller?.viewModel.managed.visible = window != nil && !isHiddenOrHasHiddenAncestor
-    }
-
-    override func viewDidHide() {
-        super.viewDidHide()
-        controller?.viewModel.managed.visible = false
-    }
-
-    override func viewDidUnhide() {
-        super.viewDidUnhide()
-        controller?.viewModel.managed.visible = window != nil
-    }
-
     var previewURL: URL?
     var pinchZoom = PinchZoomAccumulator()
 
@@ -571,12 +567,13 @@ final class AgentChatPaneController: NSViewController, @preconcurrency QLPreview
 
     init(
         pane: PaneKey,
+        composerDraft: ComposerDraftState? = nil,
         onSwitchToTerminal: @escaping @MainActor () -> Void,
         onFocusPane: @escaping @MainActor () -> Void,
         onOpenFileDiff: (@MainActor (String) -> Void)? = nil
     ) {
         self.pane = pane
-        self.viewModel = AgentChatPaneViewModel(pane: pane)
+        self.viewModel = AgentChatPaneViewModel(pane: pane, composerDraft: composerDraft)
         self.onSwitchToTerminal = onSwitchToTerminal
         self.onFocusPane = onFocusPane
         self.onOpenFileDiff = onOpenFileDiff
@@ -681,8 +678,9 @@ final class AgentChatPaneController: NSViewController, @preconcurrency QLPreview
         let cwd = SessionManager.shared.panes[pane]?.cwd
         let request = FilePreviewRequest(reference: .path(path), cwd: cwd, isRemote: pane.isRemote)
         if request.isRemote, Core.shared.canTransfer(pane.host) {
+            let draftGeneration = viewModel.composerDraft.generation
             _ = RemoteFileCache.shared.fetch(.path(path), pane: pane, cwd: cwd, progress: { _ in }) { [weak self] result in
-                guard let self, !self.isTornDown else { return }
+                guard let self, !self.isTornDown, self.viewModel.composerDraft.generation == draftGeneration else { return }
                 if case .success(let url) = result {
                     self.presentQuickLookURL(url, isTemporary: false)
                 }
@@ -694,31 +692,44 @@ final class AgentChatPaneController: NSViewController, @preconcurrency QLPreview
         }
     }
 
-    func presentQuickLook(for media: AgentMediaRef) {
+    @discardableResult
+    func presentQuickLook(
+        for media: AgentMediaRef,
+        loadOriginalData: (@Sendable () async throws -> AgentMediaLoader.LoadedMedia)? = nil,
+        presentURL: ((URL, Bool) -> Void)? = nil
+    ) -> Task<Void, Never>? {
+        let present: (URL, Bool) -> Void = presentURL ?? { [weak self] url, isTemporary in
+            self?.presentQuickLookURL(url, isTemporary: isTemporary)
+        }
         if !pane.isRemote, let rawPath = media.filePath {
             let cwd = media.cwdPath ?? SessionManager.shared.panes[pane]?.cwd
             if let local = try? TerminalFileReference.path(rawPath).localFile(cwd: cwd, isRemote: false) {
-                presentQuickLookURL(local, isTemporary: false)
-                return
+                present(local, false)
+                return nil
             }
         }
         let scope = AgentStreamStore.shared.mediaScope(for: pane, media: media)
         let fetcher = AgentStreamStore.shared.mediaFetcher(for: pane)
+        let loader: @Sendable () async throws -> AgentMediaLoader.LoadedMedia = loadOriginalData ?? {
+            try await AgentMediaLoader.shared.loadOriginalData(scope: scope, fetcher: fetcher)
+        }
         let paneKey = pane
-        Task { @MainActor [weak self] in
-            guard let self, !self.isTornDown else { return }
+        let draftGeneration = viewModel.composerDraft.generation
+        return Task { @MainActor [weak self] in
+            guard let self, !self.isTornDown, self.viewModel.composerDraft.generation == draftGeneration else { return }
             do {
-                let loaded = try await AgentMediaLoader.shared.loadOriginalData(scope: scope, fetcher: fetcher)
-                guard !self.isTornDown else { return }
+                let loaded = try await loader()
+                guard !self.isTornDown, self.viewModel.composerDraft.generation == draftGeneration else { return }
                 if let tempURL = AgentStreamStore.shared.materializeQLTempFile(
                     for: paneKey,
                     data: loaded.data,
                     mimeType: loaded.mimeType,
                     preferredName: media.displayTitle
                 ) {
-                    self.presentQuickLookURL(tempURL, isTemporary: true)
+                    present(tempURL, true)
                 }
             } catch {
+                guard !self.isTornDown, self.viewModel.composerDraft.generation == draftGeneration else { return }
                 self.viewModel.composerDraft.composerBannerError = "Quick Look could not load \(media.displayTitle)."
             }
         }
@@ -759,7 +770,7 @@ final class AgentChatPaneController: NSViewController, @preconcurrency QLPreview
 
     func teardown() {
         isTornDown = true
-        viewModel.managed.visible = false
+        AgentStreamStore.shared.unregisterMountedDraftOwner(viewModel, for: pane)
         if QLPreviewPanel.sharedPreviewPanelExists(),
            let panel = QLPreviewPanel.shared(),
            panel.currentController as AnyObject? === hostView {
@@ -827,66 +838,7 @@ struct AgentChatPaneView: View {
         }
     }
 
-    @State private var managedAvailable = false
-    @State private var terminalAvailable = false
-
     var body: some View {
-        VStack(spacing: 0) {
-            if terminalAvailable && (managedAvailable || viewModel.showManaged) {
-                HStack {
-                    Picker("Chat source", selection: Binding(get: { viewModel.showManaged }, set: { managed in
-                        viewModel.managed.chooseSource(managed: managed)
-                        viewModel.showManaged = managed
-                    })) {
-                        Text("Chat").tag(true)
-                        Text(viewModel.showManaged && viewModel.permissionState.prompt != nil
-                             ? "Review terminal request" : "Terminal agent").tag(false)
-                    }
-                    .labelsHidden().pickerStyle(.segmented)
-                    if !viewModel.showManaged {
-                        Button("New Chat", systemImage: "square.and.pencil") {
-                            viewModel.managed.newChat()
-                            viewModel.showManaged = true
-                        }
-                        .disabled(viewModel.managed.busy || viewModel.managed.canRetry)
-                    }
-                }.padding(8)
-            }
-            if viewModel.showManaged {
-                ManagedChatView(chat: viewModel.managed, viewModel: viewModel, terminal: onSwitchToTerminal, onFocusPane: onFocusPane)
-                    .id(ObjectIdentifier(viewModel.managed))
-            } else {
-                terminalChat
-                    .task(id: managedAvailable && viewModel.managed.visible) {
-                        guard managedAvailable else { return }
-                        if await viewModel.managed.checkTerminalMapping() { viewModel.showManaged = true }
-                    }
-            }
-        }
-        .onReceive(SessionManager.shared.chatSourceChanges(for: pane)
-            .merge(with: Core.shared.connectionDidChange.filter { $0 == pane.host }.map { _ in () })) { _ in
-            terminalAvailable = SessionManager.shared.supportsAgentChat(for: pane)
-            managedAvailable = SessionManager.shared.supportsManagedChat(for: pane)
-        }
-        .onChange(of: terminalAvailable) {
-            if terminalAvailable && viewModel.showManaged && viewModel.managed.prefersTerminal {
-                viewModel.showManaged = false
-            } else if !terminalAvailable && managedAvailable && !viewModel.showManaged {
-                viewModel.showManaged = true
-            }
-        }
-        .onChange(of: paneState.paneInfoRevision) { _, _ in
-            if viewModel.showManaged {
-                viewModel.permissionState.refresh(info: SessionManager.shared.panes[pane])
-            }
-        }
-        .onChange(of: viewModel.showManaged) { _, managed in
-            if managed { store.unsubscribe(pane) }
-            else { store.subscribe(pane) }
-        }
-    }
-
-    private var terminalChat: some View {
         ZStack(alignment: .topTrailing) {
             VStack(spacing: 0) {
                 AgentChatTimelineView(
@@ -1045,65 +997,12 @@ struct AgentChatPaneView: View {
     }
 
     private func handleDropProviders(_ providers: [NSItemProvider]) -> Bool {
-        var accepted = false
-        for provider in providers {
-            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
-                accepted = true
-                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { item, _ in
-                    let url: URL? = {
-                        if let data = item as? Data {
-                            return URL(dataRepresentation: data, relativeTo: nil)
-                        }
-                        if let u = item as? URL { return u }
-                        if let s = item as? String { return URL(string: s) }
-                        return nil
-                    }()
-                    guard let url, url.isFileURL else { return }
-                    Task { @MainActor in
-                        appendAttachment(fromFileURL: url)
-                    }
-                }
-            } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
-                accepted = true
-                provider.loadDataRepresentation(forTypeIdentifier: UTType.png.identifier) { data, _ in
-                    guard let data, !data.isEmpty else { return }
-                    Task { @MainActor in
-                        appendAttachment(fromPNGData: data, filename: "dropped-\(UUID().uuidString.prefix(6)).png")
-                    }
-                }
-            }
-        }
-        return accepted
-    }
-
-    private func appendAttachment(fromFileURL url: URL) {
         let draft = viewModel.composerDraft
-        Task.detached(priority: .userInitiated) {
-            let outcome = AgentChatAttachmentBuilder.loadFileAttachment(at: url)
-            await MainActor.run {
-                switch outcome {
-                case .success(let item):
-                    draft.attachments.append(item)
-                case .failure(let error):
-                    draft.composerBannerError = error.localizedDescription
-                }
-            }
-        }
-    }
-
-    private func appendAttachment(fromPNGData data: Data, filename: String) {
-        let draft = viewModel.composerDraft
-        Task.detached(priority: .userInitiated) {
-            let outcome = AgentChatAttachmentBuilder.loadMemoryAttachment(data: data, filename: filename)
-            await MainActor.run {
-                switch outcome {
-                case .success(let item):
-                    draft.attachments.append(item)
-                case .failure(let error):
-                    draft.composerBannerError = error.localizedDescription
-                }
-            }
-        }
+        return ComposerDraftState.handleDropProviders(
+            providers,
+            for: draft,
+            onError: ComposerDraftState.makeErrorReporter(for: draft)
+        )
     }
 }
 
@@ -1590,7 +1489,7 @@ private struct AgentChatBottomStackView: View {
                     },
                     onFocusRequested: { wantsFocus in
                         if !wantsFocus {
-                            onFocusPane()
+                            onRequestComposerFocus()
                         }
                     }
                 )
@@ -1617,7 +1516,9 @@ private struct AgentChatBottomStackView: View {
                     chrome: currentChrome,
                     typography: currentTypography,
                     onSendNow: {
+                        let generation = draftState.generation
                         store.sendQueuedPromptNow(pane: pane) { result in
+                            guard draftState.generation == generation else { return }
                             if case .failure(let err) = result {
                                 draftState.composerBannerError = err.message
                             }
@@ -1657,7 +1558,9 @@ private struct AgentChatBottomStackView: View {
                 onError: ComposerDraftState.makeErrorReporter(for: draftState),
                 onSend: handleSendOrQueue,
                 onInterrupt: {
+                    let generation = draftState.generation
                     store.interruptAgent(pane: pane) { err in
+                        guard draftState.generation == generation else { return }
                         if let err { draftState.composerBannerError = err }
                     }
                 },
@@ -1717,14 +1620,14 @@ private struct AgentChatBottomStackView: View {
         draftState.draftText = ""
         draftState.attachments = []
         onScrollToBottom()
+        let generation = draftState.generation
         store.sendPrompt(pane: pane, text: text, attachments: attachments) { result in
             if case .failure(let err) = result {
-                draftState.composerBannerError = err.message
-                AgentChatDraftRestorePolicy.restore(
-                    failedText: text,
-                    failedAttachments: attachments,
-                    intoDraft: &draftState.draftText,
-                    attachments: &draftState.attachments
+                draftState.restoreFailedSend(
+                    text: text,
+                    attachments: attachments,
+                    errorMessage: err.message,
+                    expectedGeneration: generation
                 )
             }
         }
@@ -4468,49 +4371,144 @@ extension ComposerDraftState {
     static func presentImageFilePicker(
         for draft: ComposerDraftState,
         using filePanelService: FilePanelService = .shared,
-        onError: @escaping @MainActor (String) -> Void
+        fileLoader: @escaping @Sendable (URL) -> Result<AgentPendingAttachment, AgentChatAttachmentError> = {
+            AgentChatAttachmentBuilder.loadFileAttachment(at: $0)
+        },
+        onError: @escaping @MainActor (String) -> Void,
+        onFinished: (@MainActor ([Task<Void, Never>]) -> Void)? = nil
     ) {
+        let generation = draft.generation
         filePanelService.open(options: imageAttachmentOpenOptions) { [weak draft] urls in
-            guard let draft, let urls, !urls.isEmpty else { return }
-            attach(dataList: [], urls: urls, to: draft, onError: onError)
+            guard let draft, draft.generation == generation, let urls, !urls.isEmpty else {
+                onFinished?([])
+                return
+            }
+            let tasks = attach(
+                dataList: [],
+                urls: urls,
+                to: draft,
+                expectedGeneration: generation,
+                fileLoader: fileLoader,
+                onError: onError
+            )
+            onFinished?(tasks)
         }
     }
 
+    @discardableResult
+    static func handleDropProviders(
+        _ providers: [NSItemProvider],
+        for draft: ComposerDraftState,
+        fileLoader: @escaping @Sendable (URL) -> Result<AgentPendingAttachment, AgentChatAttachmentError> = {
+            AgentChatAttachmentBuilder.loadFileAttachment(at: $0)
+        },
+        memoryLoader: @escaping @Sendable (Data, String) -> Result<AgentPendingAttachment, AgentChatAttachmentError> = {
+            AgentChatAttachmentBuilder.loadMemoryAttachment(data: $0, filename: $1)
+        },
+        onError: @escaping @MainActor (String) -> Void,
+        onProviderFinished: (@MainActor () -> Void)? = nil
+    ) -> Bool {
+        let generation = draft.generation
+        var accepted = false
+        for provider in providers {
+            if provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier) {
+                accepted = true
+                provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier, options: nil) { [weak draft] item, _ in
+                    let url: URL? = {
+                        if let data = item as? Data {
+                            return URL(dataRepresentation: data, relativeTo: nil)
+                        }
+                        if let u = item as? URL { return u }
+                        if let s = item as? String { return URL(string: s) }
+                        return nil
+                    }()
+                    Task { @MainActor in
+                        defer { onProviderFinished?() }
+                        guard let draft, draft.generation == generation, let url, url.isFileURL else { return }
+                        let tasks = attach(
+                            dataList: [],
+                            urls: [url],
+                            to: draft,
+                            expectedGeneration: generation,
+                            fileLoader: fileLoader,
+                            memoryLoader: memoryLoader,
+                            onError: onError
+                        )
+                        for task in tasks { await task.value }
+                    }
+                }
+            } else if provider.hasItemConformingToTypeIdentifier(UTType.image.identifier) {
+                accepted = true
+                provider.loadDataRepresentation(forTypeIdentifier: UTType.png.identifier) { [weak draft] data, _ in
+                    Task { @MainActor in
+                        defer { onProviderFinished?() }
+                        guard let draft, draft.generation == generation, let data, !data.isEmpty else { return }
+                        let tasks = attach(
+                            dataList: [data],
+                            urls: [],
+                            to: draft,
+                            expectedGeneration: generation,
+                            filenamePrefix: "dropped",
+                            fileLoader: fileLoader,
+                            memoryLoader: memoryLoader,
+                            onError: onError
+                        )
+                        for task in tasks { await task.value }
+                    }
+                }
+            }
+        }
+        return accepted
+    }
+
+    @discardableResult
     static func attach(
         dataList: [Data],
         urls: [URL],
         to draft: ComposerDraftState,
+        expectedGeneration: UInt64? = nil,
+        filenamePrefix: String = "paste",
+        fileLoader: @escaping @Sendable (URL) -> Result<AgentPendingAttachment, AgentChatAttachmentError> = {
+            AgentChatAttachmentBuilder.loadFileAttachment(at: $0)
+        },
+        memoryLoader: @escaping @Sendable (Data, String) -> Result<AgentPendingAttachment, AgentChatAttachmentError> = {
+            AgentChatAttachmentBuilder.loadMemoryAttachment(data: $0, filename: $1)
+        },
         onError: @escaping @MainActor (String) -> Void
-    ) {
+    ) -> [Task<Void, Never>] {
+        let generation = expectedGeneration ?? draft.generation
+        guard draft.generation == generation else { return [] }
+        var tasks: [Task<Void, Never>] = []
         for url in urls where url.isFileURL {
-            Task { @MainActor [weak draft] in
+            tasks.append(Task { @MainActor [weak draft] in
                 let outcome = await Task.detached(priority: .userInitiated) {
-                    AgentChatAttachmentBuilder.loadFileAttachment(at: url)
+                    fileLoader(url)
                 }.value
-                guard let draft else { return }
+                guard let draft, draft.generation == generation else { return }
                 switch outcome {
                 case .success(let item):
                     draft.attachments.append(item)
                 case .failure(let error):
                     onError(error.localizedDescription)
                 }
-            }
+            })
         }
         for data in dataList {
-            Task { @MainActor [weak draft] in
-                let filename = "paste-\(UUID().uuidString.prefix(6)).png"
+            tasks.append(Task { @MainActor [weak draft] in
+                let filename = "\(filenamePrefix)-\(UUID().uuidString.prefix(6)).png"
                 let outcome = await Task.detached(priority: .userInitiated) {
-                    AgentChatAttachmentBuilder.loadMemoryAttachment(data: data, filename: filename)
+                    memoryLoader(data, filename)
                 }.value
-                guard let draft else { return }
+                guard let draft, draft.generation == generation else { return }
                 switch outcome {
                 case .success(let item):
                     draft.attachments.append(item)
                 case .failure(let error):
                     onError(error.localizedDescription)
                 }
-            }
+            })
         }
+        return tasks
     }
 }
 

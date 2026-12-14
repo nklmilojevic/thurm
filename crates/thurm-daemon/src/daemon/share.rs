@@ -754,7 +754,6 @@ impl Client {
         self.pane_owner.store(false, Ordering::Relaxed);
         self.state_events.store(false, Ordering::Relaxed);
         self.agent_policy.store(false, Ordering::Relaxed);
-        self.managed_chat.store(false, Ordering::Release);
         self.ui_layout.store(false, Ordering::Relaxed);
         self.agent_wall.store(false, Ordering::Relaxed);
         self.floating.store(false, Ordering::Relaxed);
@@ -922,7 +921,6 @@ impl Daemon {
             | Request::SubscribeAgent { pane, .. }
             | Request::SubscribeAgentV2 { pane, .. }
             | Request::UnsubscribeAgent { pane }
-            | Request::AgentHistory { pane, .. }
             | Request::AgentStreamPage { pane, .. }
             | Request::AgentStreamPageV2 { pane, .. }
             | Request::ReadAgentMedia { pane, .. }
@@ -986,7 +984,8 @@ impl Daemon {
             | Request::IrohStatus
             | Request::IrohAuthorizePeer { .. }
             | Request::IrohRevokePeer { .. }
-            | Request::ManagedChat { .. }
+            | Request::RetiredManagedChat { .. }
+            | Request::RetiredAgentHistory { .. }
             | Request::TailnetDiscover(_)
             | Request::HostBookGet
             | Request::HostBookSyncPush(_)

@@ -335,17 +335,20 @@ impl Daemon {
                     req,
                     Request::Hello { .. }
                         | Request::Ext { .. }
-                        | Request::ManagedChat { .. }
                         | Request::GetPolicyAudit(_)
                         | Request::ClearPolicyAudit
                         | Request::ExportReplay { .. }
+                        | Request::RetiredManagedChat { .. }
+                        | Request::RetiredAgentHistory { .. }
                 ) {
                     return Err("not through `request`".into());
                 }
                 if let Request::SetSetting { ref key, .. } = req
                     && super::dispatch::is_protected_agent_setting_key(key)
                 {
-                    return Err("Agent policy and managed chat settings cannot be modified by extensions".into());
+                    return Err(
+                        "agents.policy and reserved legacy managed chat settings cannot be modified by extensions".into(),
+                    );
                 }
                 // Clipboard requests carry up to 32 MiB, which JSON would make many times that,
                 // past the daemon's bound on clipboard data: sent as themselves.

@@ -14,7 +14,6 @@ mod git;
 mod host_book;
 mod iroh;
 mod iroh_helper;
-mod managed;
 mod path_search;
 mod persist;
 mod policy;
