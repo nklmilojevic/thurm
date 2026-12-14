@@ -232,6 +232,12 @@ final class ManagedChat {
     var model = "" {
         didSet { if oldValue != model { draft.effort = "" } }
     }
+    struct QueueEdit: Equatable {
+        let snapshot: ManagedQueue
+        let id: String
+        var text: String
+    }
+    var queueEdit: QueueEdit?
     private(set) var serverQueue: ManagedQueue?
     private var discovery: (scope: ManagedScope, value: ManagedDiscovery)?
 
@@ -246,7 +252,9 @@ final class ManagedChat {
     var currentScope: ManagedScope? { scope(for: provider?.id ?? "") }
     var metadata: ManagedDiscovery? { discovery?.scope == currentScope ? discovery?.value : nil }
     var efforts: [String] {
-        guard supports("catalog") else { return ["low", "medium", "high"] }
+        if !supports("catalog") || (provider?.id == "claude" && metadata?.models.isEmpty != false) {
+            return ["low", "medium", "high"]
+        }
         let selected = thread == nil ? model : thread?.model ?? ""
         return metadata?.models.first { $0.id == selected }?.efforts ?? []
     }
@@ -684,6 +692,10 @@ final class ManagedChat {
         perform(snapshot.request(action), as: Outcome.self) { [weak self] reply in
             guard let self, reply.thread?.id == snapshot.threadId else { return }
             if case .add = action, self.draft == sent { self.draft = ManagedDraft() }
+            if case let .edit(id, text) = action,
+               self.queueEdit == QueueEdit(snapshot: snapshot, id: id, text: text) {
+                self.queueEdit = nil
+            }
             self.serverQueue = nil
             self.refresh = UUID()
         }

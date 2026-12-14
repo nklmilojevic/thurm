@@ -249,6 +249,8 @@ struct Journal {
     #[serde(skip)]
     admission: Option<queue::Admission>,
     trusted_roots: BTreeSet<PathBuf>,
+    #[serde(default)]
+    task_worktrees: BTreeSet<PathBuf>,
     clock: u64,
     chats: HashMap<String, Chat>,
     receipts: HashMap<String, Receipt>,
@@ -263,11 +265,12 @@ impl Journal {
                 ..Self::default()
             });
         };
-        let journal: Self =
+        let mut journal: Self =
             serde_json::from_slice(&bytes).map_err(|_| "invalid managed chat journal")?;
         if journal.trusted_roots != trusted_roots {
             return Err("Managed chat project roots changed. Restore the original list or archive the existing journal.".into());
         }
+        journal.restore_worktrees()?;
         Ok(journal)
     }
 
@@ -276,11 +279,14 @@ impl Journal {
         for chat in self.chats.values_mut() {
             changed |= chat.queue.pause();
             if matches!(chat.status.as_str(), "running" | "waiting") {
-                chat.event(
-                    "notice",
+                let mut notice = String::from(
                     "Delivery uncertain after restart. Check the provider before retrying.",
-                    Value::Null,
                 );
+                if let Some(item) = chat.queue.uncertain.take() {
+                    notice.push_str("\n\n");
+                    notice.push_str(item.text());
+                }
+                chat.event("notice", &notice, Value::Null);
                 chat.finish("interrupted");
                 changed = true;
             }
@@ -568,6 +574,21 @@ impl Actor {
         Ok(())
     }
 
+    // Return the queued launch's remote authorization requirement. Until the
+    // next save, a restart cannot tell whether the worker received permission.
+    fn checkpoint_launch(&mut self, id: &str) -> Result<Option<bool>, String> {
+        let Some(chat) = self.journal.chats.get_mut(id) else {
+            return Ok(None);
+        };
+        let Some(item) = chat.queue.pending.take() else {
+            return Ok(None);
+        };
+        let remote = item.remote;
+        chat.queue.uncertain = Some(item);
+        self.save()?;
+        Ok(Some(remote))
+    }
+
     fn run(
         mut self,
         rx: Receiver<Message>,
@@ -622,19 +643,15 @@ impl Actor {
                 recv(rx) -> msg=>msg.map_err(|_|crossbeam_channel::RecvTimeoutError::Disconnected),
                 default(Duration::from_millis(100))=>Err(crossbeam_channel::RecvTimeoutError::Timeout)
             };
-            // Commit removal before the worker can deliver a queued prompt.
-            let pending = if let Ok(Message::Ready(id, _)) = &message {
-                self.journal
-                    .chats
-                    .get_mut(id)
-                    .and_then(|chat| chat.queue.pending.take())
+            let queued_remote = if let Ok(Message::Ready(id, _)) = &message {
+                let Ok(remote) = self.checkpoint_launch(id) else {
+                    return;
+                };
+                remote
             } else {
                 None
             };
-            if pending.is_some() && self.save().is_err() {
-                return;
-            }
-            let paused = pending.is_some() && self.journal.launch_paused();
+            let paused = queued_remote.is_some() && self.journal.launch_paused();
             // Publish readiness under the same short lock as revocation.
             let mut retained = policy.retained.lock();
             if let Some(roots) = retained.take() {
@@ -647,8 +664,8 @@ impl Actor {
             }
             let ready = if let Ok(Message::Ready(id, ack)) = &message {
                 let allowed = self.live.get(id).is_some_and(|live| !live.cancelled)
-                    && match &pending {
-                        Some(item) => !paused && self.journal.allowed(item.remote),
+                    && match queued_remote {
+                        Some(remote) => !paused && self.journal.allowed(remote),
                         None => true,
                     };
                 Some((id, ack.try_send(allowed).is_ok() && allowed))
@@ -656,12 +673,15 @@ impl Actor {
                 None
             };
             drop(retained);
-            if let (Some((id, granted)), Some(item)) = (ready, pending) {
-                let chat = self.journal.chats.get_mut(id).unwrap();
+            if let Some((id, granted)) = ready
+                && let Some(chat) = self.journal.chats.get_mut(id)
+                && let Some(item) = chat.queue.uncertain.take()
+            {
                 if granted {
                     chat.event("user", item.text(), Value::Null);
                 } else {
                     chat.queue.pending = Some(item);
+                    chat.queue.restore_pending();
                 }
                 if self.save().is_err() {
                     return;
@@ -1198,6 +1218,9 @@ impl Actor {
         if let Some(native) = &session.native_id {
             input["native_id"] = json!(native);
         }
+        if checkout.is_some() {
+            self.journal.reserve_worktree()?;
+        }
         let chat = if let Some(key) = reuse {
             let chat = self.journal.chats.get_mut(&key).unwrap();
             // Older snapshots predate terminal task results.
@@ -1266,6 +1289,11 @@ impl Actor {
         };
         if op != "queue" {
             chat.event("user", &text, Value::Null);
+        }
+        if let Some(plan) = &checkout {
+            self.journal
+                .task_worktrees
+                .insert(PathBuf::from(&plan.dest));
         }
         chat.status("running");
         Ok(Job {

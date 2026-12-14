@@ -57,6 +57,7 @@ struct ManagedActivity {
     var tools: [String] = []
     var files: [Data: String] = [:]
     var failed = false
+    private var unnamedPatches = 0
 
     init(_ events: [ManagedEvent]) {
         for event in events {
@@ -88,23 +89,39 @@ struct ManagedActivity {
             }
             return
         }
-        var path = "Patch"
-        var lines: [Substring] = []
-        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
-            if line.hasPrefix("diff --git ") && !lines.isEmpty {
-                files[Data(path.utf8)] = lines.joined(separator: "\n")
-                lines.removeAll()
-                path = "Patch"
-            }
-            if line.hasPrefix("+++ b/") || line.hasPrefix("--- a/") {
-                path = String(line.dropFirst(6))
-                let suffix = Data(("/" + path).utf8)
-                let matches = files.keys.filter { $0.first == 47 && $0.suffix(suffix.count) == suffix }
-                if matches.count == 1, let absolute = matches.first { files.removeValue(forKey: absolute) }
-            }
-            lines.append(line)
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        var start = lines.startIndex
+        for index in lines.indices where index != start && lines[index].hasPrefix("diff --git ") {
+            storePatch(lines[start..<index])
+            start = index
         }
-        files[Data(path.utf8)] = lines.joined(separator: "\n")
+        storePatch(lines[start...])
+    }
+
+    private mutating func storePatch(_ lines: ArraySlice<Substring>) {
+        var path: Substring?
+        for line in lines {
+            if line.hasPrefix("@@") { break }
+            if line.hasPrefix("--- a/") || line.hasPrefix("+++ b/") {
+                path = line.dropFirst(6).prefix { $0 != "\t" }
+            } else if line.hasPrefix("rename to ") || line.hasPrefix("copy to ") {
+                path = line.dropFirst(line.hasPrefix("rename") ? 10 : 8)
+            } else if line.hasPrefix("diff --git a/"), let separator = line.range(of: " b/") {
+                path = line[separator.upperBound...]
+            }
+        }
+        let key: Data
+        if let path, !path.isEmpty {
+            key = Data(path.utf8)
+            let suffix = Data(("/" + path).utf8)
+            let matches = files.keys.filter { $0.first == 47 && $0.suffix(suffix.count) == suffix }
+            if matches.count == 1, let absolute = matches.first { files.removeValue(forKey: absolute) }
+        } else {
+            unnamedPatches += 1
+            // NUL keeps unnamed sections distinct from real filenames.
+            key = Data("\0Patch \(unnamedPatches)".utf8)
+        }
+        files[key] = lines.joined(separator: "\n")
     }
 }
 
@@ -122,7 +139,7 @@ struct ManagedWorkView: View {
             if let first = paths.first {
                 let current = work.files[path] == nil ? first : path
                 Picker("File", selection: Binding(get: { current }, set: { path = $0 })) {
-                    ForEach(paths, id: \.self) { Text(verbatim: String(decoding: $0, as: UTF8.self)).tag($0) }
+                    ForEach(paths, id: \.self) { Text(verbatim: String(decoding: $0.drop(while: { $0 == 0 }), as: UTF8.self)).tag($0) }
                 }
                 Text(verbatim: work.files[current] ?? "").font(.callout.monospaced())
             }

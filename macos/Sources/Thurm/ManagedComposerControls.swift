@@ -3,9 +3,6 @@ import SwiftUI
 struct ManagedQueueControls: View {
     let chat: ManagedChat
     let queue: ManagedQueue
-    @State private var editing: ManagedQueue.Entry?
-    @State private var original: ManagedQueue?
-    @State private var text = ""
     @State private var expanded = false
 
     var body: some View {
@@ -14,28 +11,15 @@ struct ManagedQueueControls: View {
                 VStack(alignment: .leading) {
                     ForEach(queue.entries) { item in
                         HStack {
-                            if editing?.id == item.id {
-                                TextField("Queued prompt", text: $text, axis: .vertical).lineLimit(1...5)
-                                Button("Save") {
-                                    if let original { chat.updateQueue(original, .edit(item.id, text)) }
-                                }.disabled(original != queue || text.utf8.count > 32768 ||
-                                           text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                                Button("Cancel") { editing = nil }
-                            } else {
-                                Text(verbatim: item.text).lineLimit(2).help(item.text)
-                                Spacer()
-                                Button("Edit") {
-                                    original = queue
-                                    editing = item
-                                    text = item.text
-                                }.accessibilityLabel("Edit queued prompt \(item.text.prefix(40))")
-                                Button("Remove", role: .destructive) { chat.updateQueue(queue, .remove(item.id)) }
-                                    .accessibilityLabel("Remove queued prompt \(item.text.prefix(40))")
-                            }
+                            Text(verbatim: item.text).lineLimit(2).help(item.text)
+                            Spacer()
+                            Button("Edit") {
+                                chat.queueEdit = .init(snapshot: queue, id: item.id, text: item.text)
+                            }.disabled(chat.queueEdit != nil)
+                                .accessibilityLabel("Edit queued prompt \(item.text.prefix(40))")
+                            Button("Remove", role: .destructive) { chat.updateQueue(queue, .remove(item.id)) }
+                                .accessibilityLabel("Remove queued prompt \(item.text.prefix(40))")
                         }
-                    }
-                    if editing != nil && original != queue {
-                        Text("Queue changed. Copy your edits and reopen the item.").foregroundStyle(.orange)
                     }
                 }
             }.frame(maxHeight: 140)
@@ -48,6 +32,28 @@ struct ManagedQueueControls: View {
                 }.disabled(queue.paused && queue.turn == nil)
             }
         }.disabled(chat.offline != nil)
+    }
+}
+
+struct ManagedQueueEditor: View {
+    let chat: ManagedChat
+    @Binding var edit: ManagedChat.QueueEdit
+
+    var body: some View {
+        let stale = edit.snapshot != chat.serverQueue
+        VStack(alignment: .leading) {
+            if stale {
+                Text("Queue changed. Copy your edits before discarding them.").foregroundStyle(.orange)
+            }
+            TextField("Queued prompt", text: $edit.text, axis: .vertical).lineLimit(1...5)
+            HStack {
+                Button("Save") {
+                    chat.updateQueue(edit.snapshot, .edit(edit.id, edit.text))
+                }.disabled(stale || chat.offline != nil || edit.text.utf8.count > 32768 ||
+                           edit.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Button("Discard edit", role: .destructive) { chat.queueEdit = nil }
+            }
+        }
     }
 }
 

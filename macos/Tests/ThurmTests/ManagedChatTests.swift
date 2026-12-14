@@ -744,16 +744,20 @@ final class ManagedChatTests: XCTestCase {
 }
 
 extension ManagedChatTests {
-    private func parityChat(_ handle: @escaping (ManagedRequest, [String: Any]) throws -> String) async throws -> ManagedChat {
+    private func parityChat(
+        provider: String = "codex",
+        queue: @escaping () -> String = { #"[{"id":"a","text":"first"}]"# },
+        _ handle: @escaping (ManagedRequest, [String: Any]) throws -> String
+    ) async throws -> ManagedChat {
         let chat = ManagedChat(pane: .local(7)) { request in
             let body = try XCTUnwrap(JSON.decode(request.payload) as? [String: Any])
-            let root = #"{"id":"root","title":"Example","pane":7,"provider":"codex","model":"m","status":"running","turn_id":"one","cwd":"/tmp","seq":0,"pin":true,"archived":false,"queue_count":1}"#
+            let root = #"{"id":"root","title":"Example","pane":7,"provider":"\#(provider)","model":"m","status":"running","turn_id":"one","cwd":"/tmp","seq":0,"pin":true,"archived":false,"queue_count":1}"#
             switch body["op"] as? String {
             case "list":
-                return #"{"threads":[\#(root)],"providers":[{"id":"codex","name":"Codex","models":[],"capabilities":["plan","images","handoff","effort","resume_session"],"available":true},{"id":"other","name":"Other","models":[],"capabilities":[],"available":true}],"persistent":true,"features":["queue","catalog","changes","library"]}"#
+                return #"{"threads":[\#(root)],"providers":[{"id":"\#(provider)","name":"Provider","models":[],"capabilities":["plan","images","handoff","effort","resume_session"],"available":true},{"id":"other","name":"Other","models":[],"capabilities":[],"available":true}],"persistent":true,"features":["queue","catalog","changes","library"]}"#
             case "tasks": return #"{"tasks":[]}"#
             case "page":
-                return #"{"thread":\#(root),"queue_revision":5,"queue_paused":true,"queue":[{"id":"a","text":"first"}],"events":[],"more":false,"reset":false}"#
+                return #"{"thread":\#(root),"queue_revision":5,"queue_paused":true,"queue":\#(queue()),"events":[],"more":false,"reset":false}"#
             case "unsubscribe": return "{}"
             default: return try handle(request, body)
             }
@@ -765,6 +769,62 @@ extension ManagedChatTests {
         await loader.value
         XCTAssertNotNil(chat.serverQueue)
         return chat
+    }
+
+    func testQueueEditSurvivesHostRemovingEntry() async throws {
+        for remaining in ["[]", #"[{"id":"b","text":"second"}]"#] {
+            var entries = #"[{"id":"a","text":"first"}]"#
+            let chat = try await parityChat(queue: { entries }) { _, _ in
+                XCTFail("Stale edits must not be sent")
+                return "{}"
+            }
+            let snapshot = try XCTUnwrap(chat.serverQueue)
+            chat.queueEdit = .init(snapshot: snapshot, id: "a", text: "unsaved")
+            entries = remaining
+            let loader = Task { await chat.poll() }
+            for _ in 0..<100 where chat.serverQueue == snapshot { try await Task.sleep(for: .milliseconds(5)) }
+            loader.cancel()
+            await loader.value
+            let updated = try XCTUnwrap(chat.serverQueue)
+            XCTAssertEqual(updated.entries.count, remaining == "[]" ? 0 : 1)
+            XCTAssertNotEqual(updated, snapshot)
+            chat.updateQueue(snapshot, .edit("a", "unsaved"))
+            XCTAssertFalse(chat.busy)
+            XCTAssertEqual(chat.queueEdit?.text, "unsaved")
+        }
+    }
+
+    func testQueueEditClearsOnlyAfterConfirmedSave() async throws {
+        var attempts = 0
+        let chat = try await parityChat { _, body in
+            XCTAssertEqual(body["action"] as? String, "edit")
+            attempts += 1
+            if attempts == 1 { throw DeliveryUnknown() }
+            return #"{"thread":{"id":"root","title":"Example","pane":7,"provider":"codex","status":"running","cwd":"/tmp","seq":0}}"#
+        }
+        let snapshot = try XCTUnwrap(chat.serverQueue)
+        chat.queueEdit = .init(snapshot: snapshot, id: "a", text: "replacement")
+        chat.updateQueue(snapshot, .edit("a", "replacement"))
+        try await waitForMutation(chat)
+        XCTAssertEqual(chat.queueEdit?.text, "replacement")
+        chat.retry()
+        try await waitForMutation(chat)
+        XCTAssertNil(chat.queueEdit)
+    }
+
+    func testClaudeEffortFallbackRespectsDiscoveredModel() async throws {
+        var models = "[]"
+        let chat = try await parityChat(provider: "claude") { _, _ in
+            return #"{"models":\#(models),"permission":"Read only","skills":[],"commands":[]}"#
+        }
+        chat.draft.effort = "high"
+        await chat.refreshDiscovery(chat.currentScope)
+        XCTAssertEqual(chat.efforts, ["low", "medium", "high"])
+        XCTAssertEqual(chat.draft.effort, "high")
+        models = #"[{"id":"m","efforts":[]}]"#
+        await chat.refreshDiscovery(chat.currentScope)
+        XCTAssertTrue(chat.efforts.isEmpty)
+        XCTAssertTrue(chat.draft.effort.isEmpty)
     }
 
     func testHostQueueUsesRevisionAndReceiptWithoutLocalDispatch() async throws {
@@ -944,6 +1004,28 @@ extension ManagedChatTests {
         }
         XCTAssertTrue(keys.isEmpty)
         XCTAssertEqual(chat.thread?.unread, false)
+    }
+
+    func testPatchHunkCannotRenameFile() {
+        var patch = event(1, kind: "diff")
+        let first = "diff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n--- a/b\n+++ b/b"
+        let second = "diff --git a/b b/b\n--- a/b\n+++ b/b\n@@ -0,0 +1 @@\n+new"
+        patch.text = first + "\n" + second
+        XCTAssertEqual(ManagedActivity([patch]).files, [Data("a".utf8): first, Data("b".utf8): second])
+    }
+
+    func testPatchesWithoutTextHeadersRemainDistinct() {
+        var patch = event(1, kind: "diff")
+        let sections = ["diff --git a/c b/c\nold mode 100644\nnew mode 100755",
+                        "diff --git a/d b/d\nold mode 100755\nnew mode 100644",
+                        "diff --git a/e b/f\nsimilarity index 100%\nrename from e\nrename to f",
+                        "diff --git unknown1", "diff --git unknown2"]
+        patch.text = sections.joined(separator: "\n")
+        let files = ManagedActivity([patch]).files
+        XCTAssertEqual(Set(files.values), Set(sections))
+        for (index, name) in ["c", "d", "f"].enumerated() {
+            XCTAssertEqual(files[Data(name.utf8)], sections[index])
+        }
     }
 
     func testActivityLatestPatchesPlanAndUsage() throws {

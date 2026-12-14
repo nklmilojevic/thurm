@@ -281,6 +281,9 @@ struct ManagedChatView: View {
             if let queue = chat.serverQueue, !queue.entries.isEmpty {
                 ManagedQueueControls(chat: chat, queue: queue).id(queue.threadId)
             }
+            if let edit = Binding($chat.queueEdit) {
+                ManagedQueueEditor(chat: chat, edit: edit)
+            }
             if !chat.draft.images.isEmpty {
                 ManagedAttachments(images: $chat.draft.images)
                 if !chat.canAttachImages {

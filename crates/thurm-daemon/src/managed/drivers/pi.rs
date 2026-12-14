@@ -169,6 +169,14 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>) -> Outcome {
                     event(emit, "usage", &message["usage"].to_string())
                 }
             }
+            "agent_settled" if pending > 0 || !early.0.is_empty() => {
+                event(
+                    emit,
+                    "notice",
+                    "Pi may have missed a steering message. Check the reply before retrying.",
+                );
+                return Err("Pi settled before confirming steering delivery.".into());
+            }
             "agent_settled" => {
                 return if completed && v["aborted"] == false {
                     Ok(())

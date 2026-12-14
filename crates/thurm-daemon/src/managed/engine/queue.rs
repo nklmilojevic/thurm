@@ -28,6 +28,8 @@ pub(super) struct Queue {
     // Remote authorization must remain valid for the whole armed batch.
     remote: bool,
     pub(super) pending: Option<PendingLaunch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) uncertain: Option<PendingLaunch>,
 }
 
 pub(super) struct Admission {
@@ -573,8 +575,7 @@ mod checks {
         assert_eq!(wait(&e, &key, "completed"), paused);
     }
 
-    #[test]
-    fn recovery_before_ready_and_worker_spawn_failure_restore_the_front() {
+    fn starting_queue() -> (Project, Actor, Request, String, Job) {
         let dir = Project::new();
         let mut actor = Actor {
             journal: Journal {
@@ -608,6 +609,73 @@ mod checks {
             });
         }
         let job = actor.advance_queue(&key).unwrap();
+        (dir, actor, start, key, job)
+    }
+
+    #[test]
+    fn readiness_checkpoint_recovers_text_only_as_a_notice() {
+        let (dir, mut actor, start, key, _job) = starting_queue();
+        let ring = crate::sealfile::InMemoryKeyring::new();
+        actor.storage = Storage::with_keyring(&dir.0, &ring).unwrap();
+        actor.checkpoint_launch(&key).unwrap().unwrap();
+        actor.journal = Journal::open(actor.storage.load().unwrap(), &[]).unwrap();
+        assert!(actor.journal.recover());
+        assert!(!actor.journal.recover());
+        let chat = &actor.journal.chats[&key];
+        let page = chat.page(&json!({})).unwrap();
+        assert_eq!(page["thread"]["status"], "interrupted");
+        assert_eq!(page["queue_paused"], true);
+        assert_eq!(page["queue"].as_array().unwrap().len(), 1);
+        assert_eq!(page["queue"][0]["text"], "next");
+        let matches: Vec<_> = page["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|event| {
+                event["text"]
+                    .as_str()
+                    .unwrap()
+                    .contains("unsent-private-prompt")
+            })
+            .map(|event| event["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(matches, ["notice"]);
+        let preview = Request {
+            req: json!({"op":"preview","mode":"continue","provider":"fake","thread_id":key,
+                "seq":chat.seq,"isolation":"shared","text":"continue"}),
+            ..start
+        };
+        let (_, reply) = actor.preview(&preview, chat).unwrap();
+        let content = reply["content"].as_str().unwrap();
+        assert!(content.contains("initial"));
+        assert!(!content.contains("unsent-private-prompt"));
+        assert!(actor.advance_queue(&key).is_none());
+    }
+
+    #[test]
+    fn denied_readiness_restores_the_paused_front_before_done() {
+        let (dir, mut actor, _, key, _job) = starting_queue();
+        let ring = crate::sealfile::InMemoryKeyring::new();
+        actor.storage = Storage::with_keyring(&dir.0, &ring).unwrap();
+        let (tx, rx) = bounded(1);
+        let (_control, control_rx) = bounded(1);
+        let (ack, reply) = bounded(1);
+        tx.send(Message::Ready(key.clone(), ack)).unwrap();
+        drop(tx);
+        // No live worker remains to authorize.
+        actor.serve(&rx, control_rx, &AtomicBool::new(false), &Policy::default());
+        assert!(!reply.recv().unwrap());
+        let journal = Journal::open(actor.storage.load().unwrap(), &[]).unwrap();
+        let page = journal.chats[&key].page(&json!({})).unwrap();
+        assert_eq!(page["queue_paused"], true);
+        assert_eq!(page["queue"][0]["text"], "unsent-private-prompt");
+        assert_eq!(page["queue"][1]["text"], "next");
+        assert!(!page["events"].to_string().contains("unsent-private-prompt"));
+    }
+
+    #[test]
+    fn recovery_before_ready_and_worker_spawn_failure_restore_the_front() {
+        let (_dir, mut actor, start, key, job) = starting_queue();
         let mut recovered =
             Journal::open(Some(serde_json::to_vec(&actor.journal).unwrap()), &[]).unwrap();
         assert!(recovered.recover());
