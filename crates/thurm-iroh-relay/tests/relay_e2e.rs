@@ -237,6 +237,78 @@ async fn allowlist_file_revocation_disconnects_active_peer_without_new_handshake
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+fn probe_tls_relay_ws(
+    https_addr: SocketAddr,
+    cert_der: &CertificateDer<'static>,
+    provider: rustls::crypto::CryptoProvider,
+) -> (u16, Option<String>, Option<rustls::NamedGroup>) {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert_der.clone()).unwrap();
+    let tls_cfg = Arc::new(
+        rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let tcp = std::net::TcpStream::connect(https_addr).unwrap();
+    tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    tcp.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+    let server_name = rustls::pki_types::ServerName::try_from("localhost".to_owned()).unwrap();
+    let tls_conn = rustls::ClientConnection::new(tls_cfg, server_name).unwrap();
+    let mut tls = rustls::StreamOwned::new(tls_conn, tcp);
+    let req = format!(
+        "GET /relay HTTP/1.1\r\n\
+         Host: localhost:{}\r\n\
+         Connection: Upgrade\r\n\
+         Upgrade: websocket\r\n\
+         Sec-WebSocket-Version: 13\r\n\
+         Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+         Sec-WebSocket-Protocol: iroh-relay-v3, iroh-relay-v2, iroh-relay-v1\r\n\r\n",
+        https_addr.port()
+    );
+    std::io::Write::write_all(&mut tls, req.as_bytes()).unwrap();
+    std::io::Write::flush(&mut tls).unwrap();
+    let mut reader = std::io::BufReader::new(tls);
+    let mut status_line = String::new();
+    std::io::BufRead::read_line(&mut reader, &mut status_line).unwrap();
+    let status: u16 = status_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let mut proto = None;
+    let mut line = String::new();
+    loop {
+        line.clear();
+        std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
+        if line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':')
+            && k.eq_ignore_ascii_case("sec-websocket-protocol")
+        {
+            proto = Some(v.trim().to_owned());
+        }
+    }
+    let mut ws_frame = [0u8; 19];
+    std::io::Read::read_exact(&mut reader, &mut ws_frame)
+        .expect("read initial Iroh ServerChallenge WebSocket frame");
+    assert_eq!(ws_frame[0], 0x82, "expected FIN binary WS frame");
+    assert_eq!(
+        ws_frame[1], 0x11,
+        "expected unmasked 17-byte ServerChallenge payload"
+    );
+    assert_eq!(ws_frame[2], 0x00, "expected FrameType::ServerChallenge tag");
+    let negotiated_kx = reader
+        .get_ref()
+        .conn
+        .negotiated_key_exchange_group()
+        .map(|g| g.name());
+    (status, proto, negotiated_kx)
+}
+
 #[tokio::test]
 async fn built_in_tls_listener_serves_https_ping_and_http_generate_204() {
     assert_eq!(
@@ -284,8 +356,9 @@ async fn built_in_tls_listener_serves_https_ping_and_http_generate_204() {
     let cert_der = CertificateDer::from_pem_file(&cert_path).unwrap();
 
     // Verify built-in HTTPS listener returns 404 for /generate_204, 200 for /ping, and 101 with
-    // a negotiated `iroh-relay-v*` WebSocket subprotocol and post-quantum key exchange on /relay.
-    let (gen204_status, ping_status, ws_status, ws_proto, negotiated_kx) =
+    // a negotiated `iroh-relay-v*` subprotocol on /relay for both post-quantum and classical-only
+    // TLS clients.
+    let (gen204_status, ping_status, pq_probe, classical_probe) =
         tokio::task::spawn_blocking(move || {
         let ureq_cert = ureq::tls::Certificate::from_der(cert_der.as_ref()).to_owned();
         let agent = ureq::Agent::config_builder()
@@ -314,72 +387,28 @@ async fn built_in_tls_listener_serves_https_ping_and_http_generate_204() {
             .get(&format!("{https_base}/ping"))
             .call()
             .expect("GET /ping over HTTPS");
-        // Open a direct TLS socket to `/relay` (matching `thurm iroh relay-check`'s fallback)
-        // and verify `101 Switching Protocols`, negotiated `iroh-relay-v*` subprotocol, AND the
-        // immediate 19-byte RFC 6455 binary `ServerChallenge` frame (0x82, 0x11, 0x00, 16B).
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add(cert_der).unwrap();
-        let tls_cfg = Arc::new(
-            rustls::ClientConfig::builder_with_provider(Arc::new(
-                rustls::crypto::aws_lc_rs::default_provider(),
-            ))
-            .with_safe_default_protocol_versions()
-            .unwrap()
-            .with_root_certificates(roots)
-            .with_no_client_auth(),
+        // Open direct TLS sockets to `/relay` (matching `thurm iroh relay-check`'s fallback)
+        // and verify `101 Switching Protocols`, negotiated `iroh-relay-v*` subprotocol, the
+        // immediate 19-byte RFC 6455 binary `ServerChallenge` frame, and negotiated key exchange
+        // for both post-quantum default and classical X25519-only clients.
+        let pq_probe = probe_tls_relay_ws(
+            https_addr,
+            &cert_der,
+            rustls::crypto::aws_lc_rs::default_provider(),
         );
-        let tcp = std::net::TcpStream::connect(https_addr).unwrap();
-        tcp.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        let server_name = rustls::pki_types::ServerName::try_from("localhost".to_owned()).unwrap();
-        let tls_conn = rustls::ClientConnection::new(tls_cfg, server_name).unwrap();
-        let mut tls = rustls::StreamOwned::new(tls_conn, tcp);
-        let req = format!(
-            "GET /relay HTTP/1.1\r\n\
-             Host: localhost:{}\r\n\
-             Connection: Upgrade\r\n\
-             Upgrade: websocket\r\n\
-             Sec-WebSocket-Version: 13\r\n\
-             Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
-             Sec-WebSocket-Protocol: iroh-relay-v3, iroh-relay-v2, iroh-relay-v1\r\n\r\n",
-            https_addr.port()
+        let classical_probe = probe_tls_relay_ws(
+            https_addr,
+            &cert_der,
+            rustls::crypto::CryptoProvider {
+                kx_groups: vec![rustls::crypto::aws_lc_rs::kx_group::X25519],
+                ..rustls::crypto::aws_lc_rs::default_provider()
+            },
         );
-        std::io::Write::write_all(&mut tls, req.as_bytes()).unwrap();
-        std::io::Write::flush(&mut tls).unwrap();
-        let mut reader = std::io::BufReader::new(tls);
-        let mut status_line = String::new();
-        std::io::BufRead::read_line(&mut reader, &mut status_line).unwrap();
-        let status: u16 = status_line.split_whitespace().nth(1).unwrap().parse().unwrap();
-        let mut proto = None;
-        let mut line = String::new();
-        loop {
-            line.clear();
-            std::io::BufRead::read_line(&mut reader, &mut line).unwrap();
-            if line == "\r\n" || line == "\n" {
-                break;
-            }
-            if let Some((k, v)) = line.split_once(':')
-                && k.eq_ignore_ascii_case("sec-websocket-protocol")
-            {
-                proto = Some(v.trim().to_owned());
-            }
-        }
-        let mut ws_frame = [0u8; 19];
-        std::io::Read::read_exact(&mut reader, &mut ws_frame)
-            .expect("read initial Iroh ServerChallenge WebSocket frame");
-        assert_eq!(ws_frame[0], 0x82, "expected FIN binary WS frame");
-        assert_eq!(ws_frame[1], 0x11, "expected unmasked 17-byte ServerChallenge payload");
-        assert_eq!(ws_frame[2], 0x00, "expected FrameType::ServerChallenge tag");
-        let negotiated_kx = reader
-            .get_ref()
-            .conn
-            .negotiated_key_exchange_group()
-            .map(|g| g.name());
         (
             r204.status().as_u16(),
             rping.status().as_u16(),
-            status,
-            proto,
-            negotiated_kx,
+            pq_probe,
+            classical_probe,
         )
     })
     .await
@@ -387,15 +416,35 @@ async fn built_in_tls_listener_serves_https_ping_and_http_generate_204() {
 
     assert_eq!(gen204_status, 404);
     assert_eq!(ping_status, 200);
-    assert_eq!(ws_status, 101);
+
+    let (pq_status, pq_proto, pq_kx) = pq_probe;
+    assert_eq!(pq_status, 101);
     assert!(
-        matches!(ws_proto.as_deref(), Some("iroh-relay-v3" | "iroh-relay-v2" | "iroh-relay-v1")),
-        "expected negotiated iroh-relay-v* subprotocol, got {ws_proto:?}"
+        matches!(
+            pq_proto.as_deref(),
+            Some("iroh-relay-v3" | "iroh-relay-v2" | "iroh-relay-v1")
+        ),
+        "expected negotiated iroh-relay-v* subprotocol, got {pq_proto:?}"
     );
     assert_eq!(
-        negotiated_kx,
+        pq_kx,
         Some(rustls::NamedGroup::X25519MLKEM768),
-        "built-in HTTPS relay listener must negotiate X25519MLKEM768"
+        "built-in HTTPS relay listener must negotiate X25519MLKEM768 with default clients"
+    );
+
+    let (classical_status, classical_proto, classical_kx) = classical_probe;
+    assert_eq!(classical_status, 101);
+    assert!(
+        matches!(
+            classical_proto.as_deref(),
+            Some("iroh-relay-v3" | "iroh-relay-v2" | "iroh-relay-v1")
+        ),
+        "expected negotiated iroh-relay-v* subprotocol for classical client, got {classical_proto:?}"
+    );
+    assert_eq!(
+        classical_kx,
+        Some(rustls::NamedGroup::X25519),
+        "built-in HTTPS relay listener must interoperate with classical X25519-only clients"
     );
 
     relay.shutdown().await.expect("shutdown TLS relay");

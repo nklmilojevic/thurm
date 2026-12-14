@@ -810,16 +810,25 @@ fn old_stream_opener_after_detach_cannot_repopulate_slot_for_new_relay_target() 
     server.shutdown();
 }
 
-fn single_kx_provider(
-    kx: &'static dyn rustls::crypto::SupportedKxGroup,
+fn negotiated_kx(conn: &iroh::endpoint::Connection) -> Option<rustls::NamedGroup> {
+    conn.handshake_data()
+        .and_then(|d| d.downcast::<noq::crypto::rustls::HandshakeData>().ok())
+        .and_then(|d| d.negotiated_key_exchange_group)
+}
+
+fn kx_provider(
+    kx_groups: Vec<&'static dyn rustls::crypto::SupportedKxGroup>,
 ) -> Arc<rustls::crypto::CryptoProvider> {
     Arc::new(rustls::crypto::CryptoProvider {
-        kx_groups: vec![kx],
+        kx_groups,
         ..rustls::crypto::aws_lc_rs::default_provider()
     })
 }
 
-fn assert_server_handshakes_with_kx(kx: &'static dyn rustls::crypto::SupportedKxGroup) {
+fn assert_server_handshakes_with_kx(
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    expected_kx: rustls::NamedGroup,
+) {
     let client_key = generate_secret_key();
     let client_id = PeerId::from_inner(client_key.public());
     let (server, accept) = loopback_server(vec![PeerMeta {
@@ -833,6 +842,12 @@ fn assert_server_handshakes_with_kx(kx: &'static dyn rustls::crypto::SupportedKx
         let mut stream = accept
             .accept_timeout(Duration::from_secs(5))
             .expect("server accepts stream with restricted client kx");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("set read timeout");
+        stream
+            .set_write_timeout(Some(Duration::from_secs(5)))
+            .expect("set write timeout");
         assert_eq!(stream.peer_id(), client_id);
         let mut buf = [0u8; 8];
         stream.read_exact(&mut buf).expect("server read");
@@ -849,7 +864,7 @@ fn assert_server_handshakes_with_kx(kx: &'static dyn rustls::crypto::SupportedKx
         let raw_client = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
             .relay_mode(iroh::RelayMode::Disabled)
             .secret_key(client_key)
-            .crypto_provider(single_kx_provider(kx))
+            .crypto_provider(provider)
             .bind()
             .await
             .expect("bind raw client endpoint");
@@ -858,11 +873,19 @@ fn assert_server_handshakes_with_kx(kx: &'static dyn rustls::crypto::SupportedKx
             .connect(server_addr, thurm_iroh::ALPN)
             .await
             .expect("raw client connects to IrohServerHandle");
+        assert_eq!(
+            negotiated_kx(&conn),
+            Some(expected_kx),
+            "IrohServerHandle negotiated unexpected TLS key exchange group"
+        );
         let (mut send, mut recv) = conn.open_bi().await.expect("open_bi");
         send.write_all(b"kx-hello").await.expect("client write");
         send.finish().expect("client finish");
         let mut reply = [0u8; 8];
-        recv.read_exact(&mut reply).await.expect("client read");
+        tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut reply))
+            .await
+            .expect("client read timeout")
+            .expect("client read");
         assert_eq!(&reply, b"kx-reply");
         raw_client.close().await;
     });
@@ -871,7 +894,10 @@ fn assert_server_handshakes_with_kx(kx: &'static dyn rustls::crypto::SupportedKx
     server.shutdown();
 }
 
-fn assert_client_handshakes_with_kx(kx: &'static dyn rustls::crypto::SupportedKxGroup) {
+fn assert_client_handshakes_with_kx(
+    provider: Arc<rustls::crypto::CryptoProvider>,
+    expected_kx: rustls::NamedGroup,
+) {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
         .enable_all()
@@ -883,7 +909,7 @@ fn assert_client_handshakes_with_kx(kx: &'static dyn rustls::crypto::SupportedKx
             .relay_mode(iroh::RelayMode::Disabled)
             .secret_key(generate_secret_key())
             .alpns(vec![thurm_iroh::ALPN.to_vec()])
-            .crypto_provider(single_kx_provider(kx))
+            .crypto_provider(provider)
             .bind()
             .await
             .expect("bind raw server endpoint");
@@ -896,9 +922,17 @@ fn assert_client_handshakes_with_kx(kx: &'static dyn rustls::crypto::SupportedKx
     let srv_task = rt.spawn(async move {
         let incoming = srv_ep.accept().await.expect("incoming connection");
         let conn = incoming.await.expect("complete handshake with IrohClient");
+        assert_eq!(
+            negotiated_kx(&conn),
+            Some(expected_kx),
+            "IrohClient negotiated unexpected TLS key exchange group"
+        );
         let (mut send, mut recv) = conn.accept_bi().await.expect("accept_bi");
         let mut buf = [0u8; 8];
-        recv.read_exact(&mut buf).await.expect("raw server read");
+        tokio::time::timeout(Duration::from_secs(5), recv.read_exact(&mut buf))
+            .await
+            .expect("raw server read timeout")
+            .expect("raw server read");
         assert_eq!(&buf, b"kx-hello");
         send.write_all(b"kx-reply").await.expect("raw server write");
         send.finish().expect("raw server finish");
@@ -910,6 +944,12 @@ fn assert_client_handshakes_with_kx(kx: &'static dyn rustls::crypto::SupportedKx
     let mut cli_stream = client
         .open_stream(&target, Duration::from_secs(5))
         .expect("IrohClient connects to restricted server");
+    cli_stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .expect("set read timeout");
+    cli_stream
+        .set_write_timeout(Some(Duration::from_secs(5)))
+        .expect("set write timeout");
     cli_stream.write_all(b"kx-hello").expect("client write");
     cli_stream.flush().expect("client flush");
     let mut reply = [0u8; 8];
@@ -936,8 +976,27 @@ fn post_quantum_x25519_mlkem768_preferred_and_interop_with_classical_x25519() {
         "iroh default TLS provider must prefer X25519MLKEM768"
     );
 
-    assert_server_handshakes_with_kx(rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768);
-    assert_client_handshakes_with_kx(rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768);
-    assert_server_handshakes_with_kx(rustls::crypto::aws_lc_rs::kx_group::X25519);
-    assert_client_handshakes_with_kx(rustls::crypto::aws_lc_rs::kx_group::X25519);
+    let default_provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let pq_only = kx_provider(vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768]);
+    let classical_only = kx_provider(vec![rustls::crypto::aws_lc_rs::kx_group::X25519]);
+    let classical_first_dual = kx_provider(vec![
+        rustls::crypto::aws_lc_rs::kx_group::X25519,
+        rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768,
+    ]);
+
+    // When both hybrid PQ and classical groups are available, both IrohServerHandle and
+    // IrohClient negotiate X25519MLKEM768. Even against a server listing classical X25519 first,
+    // IrohClient's client preference negotiates X25519MLKEM768.
+    assert_server_handshakes_with_kx(
+        Arc::clone(&default_provider),
+        rustls::NamedGroup::X25519MLKEM768,
+    );
+    assert_client_handshakes_with_kx(default_provider, rustls::NamedGroup::X25519MLKEM768);
+    assert_client_handshakes_with_kx(classical_first_dual, rustls::NamedGroup::X25519MLKEM768);
+
+    // Single-group peers verify strict PQ negotiation and classical X25519 fallback interop.
+    assert_server_handshakes_with_kx(Arc::clone(&pq_only), rustls::NamedGroup::X25519MLKEM768);
+    assert_client_handshakes_with_kx(pq_only, rustls::NamedGroup::X25519MLKEM768);
+    assert_server_handshakes_with_kx(Arc::clone(&classical_only), rustls::NamedGroup::X25519);
+    assert_client_handshakes_with_kx(classical_only, rustls::NamedGroup::X25519);
 }

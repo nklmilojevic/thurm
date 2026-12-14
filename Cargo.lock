@@ -4623,6 +4623,7 @@ dependencies = [
  "crossbeam-channel",
  "iroh",
  "log",
+ "noq",
  "parking_lot 0.13.0",
  "rustls",
  "thiserror 2.0.21",

@@ -124,6 +124,16 @@ mod wasm {
         Ok(sk.public().to_string())
     }
 
+    /// Returns the TLS 1.3 key-exchange groups offered by this browser WASM build in preference order.
+    #[wasm_bindgen]
+    pub fn tls_key_exchange_groups() -> Vec<String> {
+        iroh::tls::default_provider()
+            .kx_groups
+            .iter()
+            .map(|group| format!("{:?}", group.name()))
+            .collect()
+    }
+
     struct InnerState {
         tx: Option<mpsc::Sender<Vec<u8>>>,
         endpoint: Option<Endpoint>,

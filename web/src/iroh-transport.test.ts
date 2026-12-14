@@ -1,3 +1,5 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { expect, test } from "bun:test";
 import type { Client } from "../pkg/thurm_web.js";
 import { Conn } from "./conn";
@@ -844,4 +846,28 @@ test("defaultAcquireIdentityLock waits for navigator.locks.request settlement be
       value: originalNavigator,
     });
   }
+});
+
+test("thurm-web-iroh WASM artifact prefers X25519MLKEM768 and retains X25519 fallback", async () => {
+  const pkgDir = join(import.meta.dir, "../pkg-iroh");
+  const jsPath = join(pkgDir, "thurm_web_iroh.js");
+  const wasmPath = join(pkgDir, "thurm_web_iroh_bg.wasm");
+  if (!existsSync(jsPath) || !existsSync(wasmPath)) {
+    if (process.env.CI) {
+      throw new Error(
+        `Missing built thurm-web-iroh WASM artifact in ${pkgDir}; run scripts/build-web.sh first`,
+      );
+    }
+    return;
+  }
+
+  const mod = await import("../pkg-iroh/thurm_web_iroh.js");
+  await mod.default({ module_or_path: readFileSync(wasmPath) });
+
+  const endpointId = mod.derive_endpoint_id(new Uint8Array(32).fill(7));
+  expect(endpointId).toMatch(/^[0-9a-f]{64}$/);
+
+  const groups = mod.tls_key_exchange_groups();
+  expect(groups[0]).toBe("X25519MLKEM768");
+  expect(groups).toContain("X25519");
 });
