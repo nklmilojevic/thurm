@@ -2,7 +2,7 @@
 
 use super::*;
 
-pub(super) fn is_protected_agent_policy_setting_key(key: &str) -> bool {
+pub(super) fn is_protected_agent_setting_key(key: &str) -> bool {
     let mut parts = key.split('.').map(str::trim);
     parts.next() == Some("agents")
         && parts.next().is_none_or(|part| {
@@ -2294,7 +2294,7 @@ impl Daemon {
                 Ok(Response::Ok)
             }
             Request::SetSetting { key, value } => {
-                if is_protected_agent_policy_setting_key(&key)
+                if is_protected_agent_setting_key(&key)
                     && (!client.is_verified_local_peer() || !client.is_local_cli())
                 {
                     return Err(

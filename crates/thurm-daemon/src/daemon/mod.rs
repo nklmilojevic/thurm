@@ -6051,39 +6051,24 @@ mod policy_tests {
             );
         }
 
-        // Local peer whose executable is NOT `thurm` CLI cannot mutate agents / agents.policy* via SetSetting.
-        for protected_key in ["agents", " agents ", "agents.policy", "agents.policy.default"] {
-            let non_cli_err = daemon
-                .dispatch(
-                    &local,
-                    Request::SetSetting {
-                        key: protected_key.into(),
-                        value: "deny".into(),
-                    },
-                )
-                .unwrap_err();
-            assert!(non_cli_err.contains("thurm CLI"), "key={protected_key}: {non_cli_err}");
-        }
-
-        // Extension API (`ext` method::REQUEST) blocks SetSetting on agents / agents.policy* and audit RPCs.
-        for protected_key in ["agents", "agents.policy", "agents.policy.default"] {
-            assert!(
-                daemon
-                    .ext_call(
-                        &local,
-                        thurm_proto::ext::method::REQUEST,
-                        serde_json::json!({
-                            "request": {
-                                "SetSetting": {
-                                    "key": protected_key,
-                                    "value": "ask"
-                                }
-                            }
-                        }),
-                    )
-                    .is_err(),
-                "ext SetSetting should block {protected_key}"
-            );
+        for (key, value) in [
+            ("agents", "deny"),
+            (" agents ", "deny"),
+            ("agents.policy", "deny"),
+            ("agents.policy.default", "deny"),
+            ("agents.managed_roots", r#"["/project"]"#),
+            ("agents.managed_remote", "true"),
+            ("agents.managed_persist", "true"),
+        ] {
+            let request = Request::SetSetting { key: key.into(), value: value.into() };
+            let error = daemon.dispatch(&local, request.clone()).unwrap_err();
+            assert!(error.contains("thurm CLI"), "{key}: {error}");
+            let error = daemon.ext_call(
+                &local,
+                thurm_proto::ext::method::REQUEST,
+                serde_json::json!({"request": request}),
+            ).unwrap_err();
+            assert!(error.contains("extensions"), "{key}: {error}");
         }
         assert!(
             daemon

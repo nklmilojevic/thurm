@@ -342,7 +342,7 @@ impl Daemon {
                     return Err("not through `request`".into());
                 }
                 if let Request::SetSetting { ref key, .. } = req
-                    && super::dispatch::is_protected_agent_policy_setting_key(key)
+                    && super::dispatch::is_protected_agent_setting_key(key)
                 {
                     return Err("Agent policy and managed chat settings cannot be modified by extensions".into());
                 }

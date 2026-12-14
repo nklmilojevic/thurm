@@ -315,7 +315,7 @@ session_titles = true
 # Default view for panes running a supported coding agent: "terminal" or "chat".
 default_view = "terminal"
 # Managed chat is off until you list trusted absolute project directories.
-# Restart the daemon after changes. Remote access includes history and agent controls.
+# Reserved for daemons with managed-chat-v1. Remote access includes history and control.
 # managed_roots = ["/path/to/trusted/project"]
 managed_roots = []
 # Let authenticated remote peers use managed chat on this host.
