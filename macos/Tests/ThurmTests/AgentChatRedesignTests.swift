@@ -2795,25 +2795,23 @@ final class AgentChatRedesignTests: XCTestCase {
         queue.handlePaneInfoUpdated(try makePaneInfo(id: 9410, status: "Idle"))
         XCTAssertEqual(sent, ["Busy race unseeded"], "Seeded .working from dispatch() busy failure must allow subsequent .idle to drain")
 
-        // 8. Stale non-busy baseline (.idle) in lastObservedStatus while agentForPane already reports .needsInput + permission:
-        //    both enqueueOrSend and dispatch() busy failure must sync the busy baseline so subsequent .idle drains without refreshPaneInfo.
+        // 8a. Stale non-busy baseline (.idle) in lastObservedStatus while agentForPane reports .needsInput
+        //     with permission == nil: both enqueueOrSend and dispatch() busy failure must overwrite
+        //     lastObservedStatus so a subsequent .idle event auto-drains without calling refreshPaneInfo.
         queue.clearPane(pane)
         sent.removeAll()
         refreshCalls = 0
         status = .idle
         permission = nil
         queue.handlePaneInfoUpdated(try makePaneInfo(id: 9410, status: "Idle"))
-        // Simulate SessionManager updating panes[pane] directly to .needsInput + permission without notifying queue.
         status = .needsInput
-        permission = 42
-        queue.enqueueOrSend(pane: pane, locationLabel: "e.swift:L1", promptText: "Stale idle enqueue", singleLineFallback: "Stale idle enqueue")
-        XCTAssertEqual(queue.state(for: pane).queued.map(\.promptText), ["Stale idle enqueue"])
-        status = .idle
         permission = nil
+        queue.enqueueOrSend(pane: pane, locationLabel: "e.swift:L1", promptText: "Stale idle needsInput enqueue", singleLineFallback: "Stale idle needsInput enqueue")
+        XCTAssertEqual(queue.state(for: pane).queued.map(\.promptText), ["Stale idle needsInput enqueue"])
+        status = .idle
         queue.handlePaneInfoUpdated(try makePaneInfo(id: 9410, status: "Idle"))
-        XCTAssertEqual(sent, ["Stale idle enqueue"], "enqueueOrSend must overwrite stale .idle baseline when agentForPane is busy")
+        XCTAssertEqual(sent, ["Stale idle needsInput enqueue"], "enqueueOrSend must overwrite stale .idle baseline when status is .needsInput")
 
-        // Same stale .idle baseline scenario on dispatch() busy-race recovery with permission.
         queue.clearPane(pane)
         sent.removeAll()
         refreshCalls = 0
@@ -2821,17 +2819,51 @@ final class AgentChatRedesignTests: XCTestCase {
         permission = nil
         queue.handlePaneInfoUpdated(try makePaneInfo(id: 9410, status: "Idle"))
         holdSubmit = true
-        queue.enqueueOrSend(pane: pane, locationLabel: "f.swift:L1", promptText: "Stale idle dispatch busy", singleLineFallback: "Stale idle dispatch busy")
+        queue.enqueueOrSend(pane: pane, locationLabel: "f.swift:L1", promptText: "Stale idle needsInput dispatch", singleLineFallback: "Stale idle needsInput dispatch")
         status = .needsInput
-        permission = 77
+        permission = nil
         heldCompletion?(.failure(NSError(domain: "test", code: 2, userInfo: [NSLocalizedDescriptionKey: "the agent is working"])))
         heldCompletion = nil
         XCTAssertEqual(refreshCalls, 0)
         holdSubmit = false
         status = .idle
+        queue.handlePaneInfoUpdated(try makePaneInfo(id: 9410, status: "Idle"))
+        XCTAssertEqual(sent, ["Stale idle needsInput dispatch"], "dispatch() busy failure must overwrite stale .idle baseline when status is .needsInput")
+
+        // 8b. Stale non-busy baseline (.idle) while agentForPane reports status == .idle with a pending
+        //     permission: both enqueueOrSend and dispatch() busy failure must recognize knownIsBusy and sync
+        //     lastObservedPermission so clearing the permission triggers auto-drain without refreshPaneInfo.
+        queue.clearPane(pane)
+        sent.removeAll()
+        refreshCalls = 0
+        status = .idle
         permission = nil
         queue.handlePaneInfoUpdated(try makePaneInfo(id: 9410, status: "Idle"))
-        XCTAssertEqual(sent, ["Stale idle dispatch busy"], "dispatch() busy failure must overwrite stale .idle baseline when agentForPane is busy")
+        status = .idle
+        permission = 42
+        queue.enqueueOrSend(pane: pane, locationLabel: "g.swift:L1", promptText: "Stale idle perm enqueue", singleLineFallback: "Stale idle perm enqueue")
+        XCTAssertEqual(queue.state(for: pane).queued.map(\.promptText), ["Stale idle perm enqueue"])
+        permission = nil
+        queue.handlePaneInfoUpdated(try makePaneInfo(id: 9410, status: "Idle"))
+        XCTAssertEqual(sent, ["Stale idle perm enqueue"], "enqueueOrSend must sync lastObservedPermission when status is .idle with pending permission")
+
+        queue.clearPane(pane)
+        sent.removeAll()
+        refreshCalls = 0
+        status = .idle
+        permission = nil
+        queue.handlePaneInfoUpdated(try makePaneInfo(id: 9410, status: "Idle"))
+        holdSubmit = true
+        queue.enqueueOrSend(pane: pane, locationLabel: "h.swift:L1", promptText: "Stale idle perm dispatch", singleLineFallback: "Stale idle perm dispatch")
+        status = .idle
+        permission = 77
+        heldCompletion?(.failure(NSError(domain: "test", code: 2, userInfo: [NSLocalizedDescriptionKey: "the agent is working"])))
+        heldCompletion = nil
+        XCTAssertEqual(refreshCalls, 0, "dispatch() busy failure with status == .idle and pending permission must sync baseline instead of refreshing")
+        holdSubmit = false
+        permission = nil
+        queue.handlePaneInfoUpdated(try makePaneInfo(id: 9410, status: "Idle"))
+        XCTAssertEqual(sent, ["Stale idle perm dispatch"], "dispatch() busy failure must sync lastObservedPermission so clearedPermission drains")
     }
 
     func testAgentStreamStoreHostResyncDeferredErrorResumeAndOverlappingSendTokens() throws {
@@ -3152,13 +3184,15 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertEqual(reloadState.selectedMode, .plan, "Automatic preset fallback must never silently escalate .plan to .standard")
         XCTAssertFalse(reloadState.isSelectedModeSupported)
 
-        // By contrast, .fullAccess DOES still reset to .standard when preset falls back.
+        // By contrast, .fullAccess DOES still reset to .standard when preset falls back even when
+        // the fallback preset itself allows .fullAccess.
+        let codexWithFullAccess = AgentLaunchOption(kind: "codex", name: "Codex", preset: "codex", available: true, modes: [.standard, .fullAccess])
         reloadState.applyOptions([claudeWithPlan], host: host, preferences: prefs)
         reloadState.selectMode(.fullAccess)
         XCTAssertEqual(reloadState.selectedMode, .fullAccess)
-        reloadState.applyOptions([claudeUnavailable, codexStandardOnly], host: host, preferences: prefs)
+        reloadState.applyOptions([claudeUnavailable, codexWithFullAccess], host: host, preferences: prefs)
         XCTAssertEqual(reloadState.selectedPreset, "codex")
-        XCTAssertEqual(reloadState.selectedMode, .standard, "Automatic preset fallback must reset .fullAccess to .standard")
+        XCTAssertEqual(reloadState.selectedMode, .standard, "Automatic preset fallback must explicitly reset .fullAccess to .standard even if fallback supports .fullAccess")
     }
 
     func testRemoteWorktreeLauncherStateRequiresExplicitLocalCheckoutAndResetsOnHostSwitch() throws {
@@ -3321,5 +3355,171 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertTrue(store.canSendQueuedPromptNow(for: pane))
         store.resumeQueue(for: pane)
         XCTAssertEqual(submitted, ["Replacement host prompt"])
+    }
+
+    func testConfigDrivenHostRemovalPurgesAgentQueuesOnlyWhenConfigLoadedCleanly() throws {
+        let host: HostId = "config-removed-host-\(UUID().uuidString)"
+        let pane = PaneKey(host, 9711)
+        let store = AgentStreamStore.shared
+        let promptQueue = AgentPromptQueue.shared
+        let remotes = Remotes.shared
+
+        var inFlightResult: AgentPromptQueue.EnqueueResult?
+        let prevConnected = store.isConnected
+        let prevEpoch = store.connectionEpoch
+        store.isConnected = { $0 == host }
+        store.connectionEpoch = { _ in 1 }
+        promptQueue.isConnected = { _ in true }
+        var queueBusy = false
+        promptQueue.agentForPane = { _ in
+            AgentState(name: "Claude", kind: "claude", status: queueBusy ? .working : .idle)
+        }
+        promptQueue.submitPrompt = { _, _, _, _ in }
+
+        let mountedVM = AgentChatPaneViewModel(pane: pane, store: store)
+        store.registerStreamObserver(mountedVM, for: pane)
+
+        defer {
+            store.unregisterStreamObserver(mountedVM, for: pane)
+            store.isConnected = prevConnected
+            store.connectionEpoch = prevEpoch
+            store.clearPane(pane)
+            store.discardTerminalDrafts(for: host)
+            store.noteHostResynced(host)
+            promptQueue.clearHost(host)
+            remotes.setStatusForTesting(nil, for: host)
+            SessionManager.shared.panes.removeValue(forKey: pane)
+        }
+
+        // Seed remote status, mounted composer draft, queued chat prompt, and diff-review queue.
+        remotes.setStatusForTesting(RemoteStatus(name: host, host: host, phase: "connected", socket: ""), for: host)
+        store.notePaneInfoUpdated(try makePaneInfo(host: host, id: 9711, status: "Working", sessionId: "cfg-s1"))
+        mountedVM.composerDraft.draftText = "Unsent draft"
+        store.queuePrompt(pane: pane, text: "Queued chat prompt", attachments: [])
+        promptQueue.enqueueOrSend(pane: pane, locationLabel: "x.swift:L1", promptText: "In-flight review", singleLineFallback: "In-flight review") { res in
+            inFlightResult = res
+        }
+        queueBusy = true
+        promptQueue.enqueueOrSend(pane: pane, locationLabel: "x.swift:L2", promptText: "Queued review", singleLineFallback: "Queued review")
+        XCTAssertEqual(mountedVM.paneState.promptQueue.items.count, 1)
+        XCTAssertEqual(promptQueue.state(for: pane).queued.count, 1)
+
+        // 1. Broken settings.toml reload (configLoadError != nil) must disconnect (pause) WITHOUT purging queues or drafts.
+        remotes.reconcileRemovedHosts(remainingNames: [], configLoadError: "syntax error at line 4")
+        XCTAssertEqual(mountedVM.composerDraft.draftText, "Unsent draft", "Broken config load must preserve mounted draft")
+        XCTAssertEqual(store.promptQueue(for: pane).items.count, 1, "Broken config load must not purge queued chat prompts")
+        XCTAssertEqual(mountedVM.paneState.promptQueue.items.count, 1)
+        XCTAssertEqual(promptQueue.state(for: pane).queued.count, 1, "Broken config load must not purge diff review queue")
+        XCTAssertEqual(inFlightResult, .rejected("Disconnected"))
+
+        // 2. Clean config-driven removal (e.g. `thurm remote remove`, configLoadError == nil) MUST purge
+        //    AgentStreamStore queues/drafts (rebinding mounted observers), keep resync gate closed, and clear AgentPromptQueue.
+        inFlightResult = nil
+        remotes.setStatusForTesting(RemoteStatus(name: host, host: host, phase: "connected", socket: ""), for: host)
+        promptQueue.clearHost(host)
+        queueBusy = false
+        promptQueue.enqueueOrSend(pane: pane, locationLabel: "y.swift:L1", promptText: "In-flight review 2", singleLineFallback: "In-flight review 2") { res in
+            inFlightResult = res
+        }
+        queueBusy = true
+        promptQueue.enqueueOrSend(pane: pane, locationLabel: "y.swift:L2", promptText: "Queued review 2", singleLineFallback: "Queued review 2")
+
+        remotes.reconcileRemovedHosts(remainingNames: [], configLoadError: nil)
+        XCTAssertTrue(mountedVM.composerDraft.draftText.isEmpty, "Clean config-driven removal must clear mounted draft")
+        XCTAssertTrue(store.promptQueue(for: pane).isEmpty, "Clean config-driven removal must purge chat prompt queue")
+        XCTAssertTrue(mountedVM.paneState.promptQueue.isEmpty, "Clean config-driven removal must rebind mounted observer to empty queue")
+        XCTAssertTrue(promptQueue.state(for: pane).queued.isEmpty, "Clean config-driven removal must purge diff review queue")
+        XCTAssertNil(promptQueue.state(for: pane).failedPrompt)
+        XCTAssertFalse(promptQueue.state(for: pane).isSending)
+        // Note: Core.disconnect runs before clearHost, so in-flight rejects with Disconnected and failedPrompt is then purged by clearHost.
+        XCTAssertNotNil(inFlightResult)
+    }
+
+    func testRemoteCheckoutPickerUsesFilePanelServiceAndGuardsLateCallbacks() {
+        @MainActor final class MockLauncherPanelPresenter: FilePanelPresenting {
+            var openCalls: [(options: FilePanelService.OpenOptions, completion: @MainActor ([URL]?) -> Void)] = []
+            func presentOpen(
+                options: FilePanelService.OpenOptions,
+                mode: FilePanelService.PresentationMode,
+                completion: @escaping @MainActor ([URL]?) -> Void
+            ) {
+                openCalls.append((options: options, completion: completion))
+            }
+            func presentSave(
+                options: FilePanelService.SaveOptions,
+                mode: FilePanelService.PresentationMode,
+                completion: @escaping @MainActor (URL?) -> Void
+            ) {
+                completion(nil)
+            }
+        }
+
+        let suiteName = "thurm.test.launcher.picker.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        // 1. Verify OpenOptions defaults and pre-populated directoryURL.
+        let emptyOpts = AgentMacNewChatLauncherView.explicitLocalRepositoryOpenOptions(currentPath: nil)
+        XCTAssertTrue(emptyOpts.canChooseDirectories)
+        XCTAssertFalse(emptyOpts.canChooseFiles)
+        XCTAssertFalse(emptyOpts.allowsMultipleSelection)
+        XCTAssertNil(emptyOpts.directoryURL)
+
+        let existingOpts = AgentMacNewChatLauncherView.explicitLocalRepositoryOpenOptions(currentPath: "/Users/dev/existing-repo ")
+        XCTAssertEqual(existingOpts.directoryURL, URL(fileURLWithPath: "/Users/dev/existing-repo "))
+
+        let presenter = MockLauncherPanelPresenter()
+        let filePanelService = FilePanelService(presenter: presenter, keyWindowProvider: { nil })
+        let launcherState = AgentLauncherState()
+        let hostA: HostId = "picker-host-a"
+        let hostB: HostId = "picker-host-b"
+        let opt = AgentLaunchOption(kind: "claude", name: "Claude", preset: "claude", available: true, modes: [.standard])
+        launcherState.applyOptions([opt], host: hostA, preferences: AgentLauncherPreferences(defaults: defaults))
+        launcherState.errorMessage = AgentLauncherError.unverifiedRemoteRepositoryRoot.localizedDescription
+
+        let view = AgentMacNewChatLauncherView(
+            pane: PaneKey(hostA, 101),
+            cwd: "/srv/repo",
+            gitRoot: "/srv/repo",
+            launcherState: launcherState,
+            chrome: SessionManager.shared.config.chrome,
+            typography: AgentChatTypography(baseSize: AgentChatTypography.defaultBaseSize),
+            onRefreshOptions: {}
+        )
+
+        // 2. Normal directory selection sets explicitLocalRepositoryPath and clears errorMessage.
+        view.chooseExplicitLocalRepository(using: filePanelService)
+        XCTAssertEqual(presenter.openCalls.count, 1)
+        XCTAssertTrue(presenter.openCalls[0].options.canChooseDirectories)
+        XCTAssertFalse(presenter.openCalls[0].options.canChooseFiles)
+        presenter.openCalls[0].completion([URL(fileURLWithPath: "/Users/dev/picked-repo ")])
+        XCTAssertEqual(launcherState.explicitLocalRepositoryPath, "/Users/dev/picked-repo ")
+        XCTAssertNil(launcherState.errorMessage)
+
+        // 3. Cancel (nil) leaves existing path and errorMessage untouched.
+        launcherState.errorMessage = "Keep this error on cancel"
+        view.chooseExplicitLocalRepository(using: filePanelService)
+        XCTAssertEqual(presenter.openCalls.count, 2)
+        XCTAssertEqual(presenter.openCalls[1].options.directoryURL, URL(fileURLWithPath: "/Users/dev/picked-repo "))
+        presenter.openCalls[1].completion(nil)
+        XCTAssertEqual(launcherState.explicitLocalRepositoryPath, "/Users/dev/picked-repo ")
+        XCTAssertEqual(launcherState.errorMessage, "Keep this error on cancel")
+
+        // 4. Late callback while isLaunching == true is ignored.
+        view.chooseExplicitLocalRepository(using: filePanelService)
+        XCTAssertEqual(presenter.openCalls.count, 3)
+        launcherState.isLaunching = true
+        presenter.openCalls[2].completion([URL(fileURLWithPath: "/Users/dev/late-while-launching")])
+        XCTAssertEqual(launcherState.explicitLocalRepositoryPath, "/Users/dev/picked-repo ", "Late panel callback during launch must be ignored")
+        XCTAssertEqual(launcherState.errorMessage, "Keep this error on cancel")
+        launcherState.isLaunching = false
+
+        // 5. Late callback after loadedHost switched to another host is ignored.
+        view.chooseExplicitLocalRepository(using: filePanelService)
+        XCTAssertEqual(presenter.openCalls.count, 4)
+        launcherState.applyOptions([opt], host: hostB, preferences: AgentLauncherPreferences(defaults: defaults))
+        XCTAssertNil(launcherState.explicitLocalRepositoryPath)
+        presenter.openCalls[3].completion([URL(fileURLWithPath: "/Users/dev/late-wrong-host")])
+        XCTAssertNil(launcherState.explicitLocalRepositoryPath, "Late panel callback after switching hosts must be ignored")
     }
 }
