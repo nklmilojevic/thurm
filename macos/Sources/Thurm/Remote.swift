@@ -1495,13 +1495,13 @@ extension SessionManager {
         }
         BrowserManager.shared.remoteReconnected(host)
         for t in liveTabs {
-            for pane in t.content.chatPanes where pane.host == host {
+            for pane in t.content.terminalChatPanes where pane.host == host {
                 AgentStreamStore.shared.subscribe(pane)
             }
         }
         for ws in workspaces where !isShown(ws) {
             for tab in ws.cachedTabs ?? [] {
-                for pane in tab.content.chatPanes where pane.host == host {
+                for pane in tab.content.terminalChatPanes where pane.host == host {
                     AgentStreamStore.shared.subscribe(pane)
                 }
             }
@@ -2837,6 +2837,7 @@ final class RemoteHosts: ObservableObject {
         edit(["op": "remove", "name": host]) { error in
             if error == nil {
                 AgentMediaLoader.shared.purgeHost(host)
+                AgentStreamStore.shared.discardManagedChats(for: host)
                 self.reports[host] = nil
                 self.busy[host] = nil
                 if self.sheet == .details(host) { self.sheet = nil }

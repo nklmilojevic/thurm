@@ -69,6 +69,7 @@ final class CrossAgentHandoffCoordinator {
     static let shared = CrossAgentHandoffCoordinator()
 
     struct Transport: Sendable {
+        var epoch: @MainActor @Sendable (HostId) -> Int = { Core.shared.connectionEpoch(for: $0) }
         var paneInfo: @MainActor @Sendable (PaneKey) -> PaneInfo?
         var hasCapability: @MainActor @Sendable (HostId, String) -> Bool
         var fetchAgentStreamPage: @MainActor @Sendable (PaneKey, Int) async -> AgentStreamSnapshot?
@@ -139,13 +140,22 @@ final class CrossAgentHandoffCoordinator {
             },
             fetchAgentStreamPage: { pane, limit in
                 guard Core.shared.isConnected(pane.host) else { return nil }
-                return await withCheckedContinuation { continuation in
-                    Core.shared.requestAsync(
-                        object: ["AgentStreamPage": ["pane": pane.number, "limit": NSNumber(value: limit)]],
-                        host: pane.host,
-                        timeout: 10
-                    ) { resp in
-                        continuation.resume(returning: AgentStreamSnapshot(json: resp))
+                let core = Core.shared
+                let epoch = core.connectionEpoch(for: pane.host)
+                let versioned = core.hasCapability(pane.host, "agent-history-v1")
+                return await CrossAgentHandoffCoordinator.history(pane: pane) { before, timeout in
+                    guard core.connectionEpoch(for: pane.host) == epoch else { return nil }
+                    var args = ["pane": pane.number, "limit": NSNumber(value: limit)]
+                    if let before { args["before_seq"] = NSNumber(value: before) }
+                    let name = versioned ? "AgentHistory" : "AgentStreamPage"
+                    return await withCheckedContinuation { continuation in
+                        core.requestAsync(object: [name: args], host: pane.host, timeout: timeout) { resp in
+                            guard core.connectionEpoch(for: pane.host) == epoch else {
+                                continuation.resume(returning: nil)
+                                return
+                            }
+                            continuation.resume(returning: HistoryPage(json: resp, versioned: versioned))
+                        }
                     }
                 }
             },
@@ -270,20 +280,114 @@ final class CrossAgentHandoffCoordinator {
     private var activeSheetWindow: NSWindow?
     private weak var sheetHostWindow: NSWindow?
 
-    init(transport: Transport = .live) {
+    private let review: @MainActor (NSWindow?, String, String) async -> Bool
+
+    init(transport: Transport = .live,
+         review: @escaping @MainActor (NSWindow?, String, String) async -> Bool = CrossAgentHandoffCoordinator.reviewPrompt) {
+        self.review = review
         self.transport = transport
+    }
+
+    private static func reviewPrompt(_ origin: NSWindow?, _ preset: String, _ prompt: String) async -> Bool {
+        guard let window = origin, window.isVisible, window.attachedSheet == nil else { return false }
+        let alert = NSAlert()
+        alert.messageText = "Send this prompt to \(preset)?"
+        alert.informativeText = "Review the full handoff, including earlier conversation history."
+        alert.addButton(withTitle: "Send")
+        alert.addButton(withTitle: "Cancel")
+        let scroll = NSTextView.scrollableTextView()
+        scroll.frame = NSRect(x: 0, y: 0, width: 520, height: 320)
+        guard let text = scroll.documentView as? NSTextView else { return false }
+        text.isEditable = false
+        text.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        text.string = prompt
+        text.scrollRangeToVisible(NSRange(location: 0, length: 0))
+        alert.accessoryView = scroll
+        return await alert.beginSheetModal(for: window) == .alertFirstButtonReturn && window.isVisible
+    }
+
+    struct HistoryPage {
+        let generation: UInt64?
+        let snapshot: AgentStreamSnapshot
+
+        init(generation: UInt64?, snapshot: AgentStreamSnapshot) {
+            self.generation = generation
+            self.snapshot = snapshot
+        }
+
+        init?(json: Any?, versioned: Bool) {
+            if versioned {
+                guard let payload = (json as? [String: Any])?["AgentHistory"] as? [String: Any],
+                      let number = payload["generation"] as? NSNumber,
+                      CFGetTypeID(number) != CFBooleanGetTypeID(),
+                      let generation = UInt64(number.stringValue),
+                      let snapshot = AgentStreamSnapshot(json: payload["snapshot"]) else { return nil }
+                self.init(generation: generation, snapshot: snapshot)
+            } else {
+                guard let snapshot = AgentStreamSnapshot(json: json) else { return nil }
+                self.init(generation: nil, snapshot: snapshot)
+            }
+        }
+    }
+
+    /// Only a gapless walk to sequence one in the same session verifies the original request.
+    static func history(pane: PaneKey, uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+                        page: (UInt64?, TimeInterval) async -> HistoryPage?) async -> AgentStreamSnapshot? {
+        let deadline = uptime() + 3
+        var budget = 2 * 1024 * 1024
+        var before: UInt64?
+        var generation: UInt64?
+        var result: AgentStreamSnapshot?
+        var items: [AgentItem] = []
+        pages: for _ in 0..<16 {
+            let timeout = deadline - uptime()
+            guard timeout >= 0.001, let response = await page(before, timeout) else { break }
+            let snap = response.snapshot
+            guard snap.pane == pane.id,
+                  snap.supported, !snap.items.isEmpty else { break }
+            if result == nil {
+                generation = response.generation
+                result = snap
+                result?.hasMore = true
+            } else if generation != response.generation || result?.sessionId != snap.sessionId
+                        || result?.agentKind != snap.agentKind {
+                break
+            }
+            var expected = before.map { $0 - 1 } ?? snap.totalItems
+            for item in snap.items.reversed() {
+                guard item.seq > 0, item.seq == expected, uptime() < deadline,
+                      let bytes = try? JSONEncoder().encode(WireAgentItem(from: item)).count,
+                      bytes <= budget else { break pages }
+                budget -= bytes
+                before = item.seq
+                expected -= 1
+                if case .thinking = item.kind { continue }
+                items.append(item)
+            }
+            if !snap.hasMore || expected == 0 {
+                result?.hasMore = snap.hasMore || expected != 0
+                break
+            }
+            guard generation != nil, snap.sessionId?.isEmpty == false else { break }
+        }
+        result?.items = items.reversed()
+        return result
     }
 
     // MARK: - Execution
 
     @discardableResult
-    func performHandoff(_ request: CrossAgentHandoffRequest) async throws -> CrossAgentHandoffResult {
+    func performHandoff(_ request: CrossAgentHandoffRequest, origin: NSWindow? = nil) async throws -> CrossAgentHandoffResult {
         let targetPreset = request.targetPreset.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !targetPreset.isEmpty else {
             throw CrossAgentHandoffError.emptyTargetPreset
         }
 
         let pane = request.sourcePane
+        let epoch = transport.epoch(pane.host)
+        func checkConnection() throws {
+            guard transport.epoch(pane.host) == epoch, !Task.isCancelled else { throw CancellationError() }
+        }
         let info = transport.paneInfo(pane)
         var sourceAgent = info?.agent?.kind.trimmingCharacters(in: .whitespacesAndNewlines)
         if sourceAgent?.isEmpty == true {
@@ -291,8 +395,13 @@ final class CrossAgentHandoffCoordinator {
         }
 
         var transcriptItems: [WireAgentItem] = []
-        if transport.hasCapability(pane.host, "agent-stream") {
-            if let snapshot = await transport.fetchAgentStreamPage(pane, 40) {
+        var paneTitle = info?.title
+        if transport.hasCapability(pane.host, "agent-history-v1") || transport.hasCapability(pane.host, "agent-stream") {
+            let history = await transport.fetchAgentStreamPage(pane, 40)
+            if history?.hasMore != false {
+                paneTitle = "[Original request unavailable, transcript incomplete] " + (paneTitle ?? "")
+            }
+            if let snapshot = history {
                 if (sourceAgent == nil || sourceAgent?.isEmpty == true), let kind = snapshot.agentKind {
                     sourceAgent = kind
                 }
@@ -323,10 +432,29 @@ final class CrossAgentHandoffCoordinator {
         }
 
         let sourceCwd = info?.cwd ?? rawDiff?.root
-        var createdTask: TaskRecord? = nil
-        let targetCwd: String?
-        let branch: String?
+        let branch = rawDiff?.branch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let input = HandoffBundleInput(
+            mode: request.mode,
+            sourceAgent: sourceAgent,
+            targetAgent: targetPreset,
+            paneTitle: paneTitle,
+            cwd: request.createNewWorktree ? nil : sourceCwd,
+            branch: !request.createNewWorktree && branch?.isEmpty == false ? branch : nil,
+            instruction: request.instruction,
+            transcriptItems: transcriptItems,
+            todo: wireTodo,
+            diff: rawDiff.map(WireGitDiff.init(from:)),
+            commits: rawCommits.map(WireGitCommitInfo.init(from:))
+        )
 
+        try checkConnection()
+        let bundle = try await transport.buildBundle(input)
+        try checkConnection()
+        guard await review(origin, targetPreset, bundle.prompt) else { throw CancellationError() }
+        try checkConnection()
+
+        var createdTask: TaskRecord? = nil
+        var targetCwd = sourceCwd
         if request.createNewWorktree {
             guard let repoPath = (info?.git?.root ?? sourceCwd)?.trimmingCharacters(in: .whitespacesAndNewlines),
                   !repoPath.isEmpty else {
@@ -337,37 +465,17 @@ final class CrossAgentHandoffCoordinator {
                let sha = request.projectBootstrap.sha256?.trimmingCharacters(in: .whitespacesAndNewlines),
                !sha.isEmpty {
                 try await transport.setProjectTrusted(repoPath, sha)
+                try checkConnection()
             }
             var prepareRequest = request
             prepareRequest.trustProject = false
             let record = try await transport.prepareTask(prepareRequest, repoPath)
             createdTask = record
             targetCwd = record.worktree
-            branch = record.branch
-        } else {
-            targetCwd = sourceCwd
-            let b = rawDiff?.branch.trimmingCharacters(in: .whitespacesAndNewlines)
-            branch = (b?.isEmpty == false) ? b : nil
         }
-
-        let input = HandoffBundleInput(
-            mode: request.mode,
-            sourceAgent: sourceAgent,
-            targetAgent: targetPreset,
-            paneTitle: info?.title,
-            cwd: targetCwd,
-            branch: branch,
-            instruction: request.instruction,
-            transcriptItems: transcriptItems,
-            todo: wireTodo,
-            diff: rawDiff.map(WireGitDiff.init(from:)),
-            commits: rawCommits.map(WireGitCommitInfo.init(from:))
-        )
-
-        let bundle: HandoffBundleOutput
         let targetPane: PaneKey
         do {
-            bundle = try await transport.buildBundle(input)
+            try checkConnection()
             targetPane = try await transport.openTargetPane(
                 pane,
                 targetPreset,
@@ -376,17 +484,19 @@ final class CrossAgentHandoffCoordinator {
                 request.splitDirection
             )
         } catch {
-            if let taskId = createdTask?.id {
+            if let taskId = createdTask?.id, transport.epoch(pane.host) == epoch {
                 await transport.cleanupTask(taskId)
             }
             throw error
         }
 
+        try checkConnection()
         if let taskId = createdTask?.id {
             try? await transport.setTaskPane(taskId, targetPane.id)
             createdTask?.pane = targetPane.id
         }
 
+        try checkConnection()
         try await transport.dispatchPrompt(targetPane, bundle.prompt)
 
         return CrossAgentHandoffResult(
@@ -443,14 +553,17 @@ final class CrossAgentHandoffCoordinator {
 
     func runInteractiveHandoff(_ request: CrossAgentHandoffRequest, sourcePane: PaneKey) {
         let sm = SessionManager.shared
+        let origin = sm.controller(for: sourcePane)?.window
         sm.view(for: sourcePane)?.showToast("Preparing handoff to \(request.targetPreset)…", duration: 4)
         Task { @MainActor [weak self] in
             guard let self else { return }
             do {
-                let result = try await self.performHandoff(request)
+                let result = try await self.performHandoff(request, origin: origin)
                 let omitted = result.bundle.omittedSecretFiles
                 let note = omitted > 0 ? " (\(omitted) secret file(s) omitted)" : ""
                 sm.view(for: result.targetPane)?.showToast("Handed off to \(request.targetPreset)\(note)", duration: 4)
+            } catch is CancellationError {
+                sm.view(for: sourcePane)?.showToast("Handoff cancelled")
             } catch {
                 sm.view(for: sourcePane)?.showToast("Handoff failed: \(error.localizedDescription)", duration: 6)
             }
@@ -464,7 +577,7 @@ final class CrossAgentHandoffCoordinator {
     func showHandOffSheet(_ model: HandOffSheetModel, over parentWindow: NSWindow? = nil) {
         dismissHandOffSheet()
         let sm = SessionManager.shared
-        let window = parentWindow ?? sm.controller(for: model.sourcePane)?.window ?? sm.currentController?.window
+        let window = parentWindow ?? sm.controller(for: model.sourcePane)?.window
         let theme = SettingsTheme.from(theme: sm.config.theme, displayP3: sm.config.displayP3)
         let rootView = HandOffSheetView(
             model: model,
@@ -473,15 +586,18 @@ final class CrossAgentHandoffCoordinator {
             },
             onSubmit: { [weak self] request in
                 guard let self else { return }
+                let origin = self.activeSheetWindow
                 model.isSubmitting = true
                 model.errorMessage = nil
                 Task { @MainActor [weak self] in
                     do {
-                        let result = try await self?.performHandoff(request)
-                        self?.dismissHandOffSheet()
+                        let result = try await self?.performHandoff(request, origin: origin)
+                        if self?.activeSheetWindow === origin { self?.dismissHandOffSheet() }
                         if let result {
                             sm.view(for: result.targetPane)?.showToast("Handed off to \(request.targetPreset)", duration: 4)
                         }
+                    } catch is CancellationError {
+                        model.isSubmitting = false
                     } catch {
                         model.isSubmitting = false
                         model.errorMessage = error.localizedDescription
@@ -506,6 +622,7 @@ final class CrossAgentHandoffCoordinator {
         if let window {
             window.beginSheet(sheetWindow) { [weak self] _ in
                 MainActor.assumeIsolated {
+                    guard self?.activeSheetWindow === sheetWindow else { return }
                     self?.activeSheetWindow = nil
                     self?.sheetHostWindow = nil
                 }
