@@ -15792,8 +15792,23 @@ fn managed_chat_is_opt_in_and_rechecks_authorization() {
     assert!(list().is_err());
     assert!(!hello(Some("managed-chat-v1")));
     assert!(list().is_err());
-    assert!(hello(Some(thurm_proto::CAP_MANAGED_CHAT)));
+    // Exercise the mobile Hello on a transport-authenticated peer. A
+    // capability declaration without the principal above is insufficient.
+    let Response::Hello { capabilities, .. } = daemon.dispatch(&client, Request::Hello {
+        client: "mobile".into(), version: PROTOCOL_VERSION, ui: false,
+        capabilities: vec![thurm_proto::CAP_MOBILE.into(), "managed-chat-v2".into()],
+    }).unwrap() else { panic!("expected mobile hello") };
+    assert!(capabilities.iter().any(|cap| cap == "managed-chat-v2"));
+    assert!(client.mobile.load(Ordering::Acquire));
     assert!(hello(None), "a version probe must preserve negotiated access");
+    for (size, expected) in [(32, Lane::High), (128 * 1024, Lane::Bulk)] {
+        let reply = ServerMessage::Response {
+            id: 10,
+            result: Ok(Response::ManagedChat { payload: "x".repeat(size) }),
+        };
+        let (output, weight) = message_weights(&reply);
+        assert_eq!(classify_outbound(&client, &reply, output, weight), expected);
+    }
     let start = serde_json::json!({"op":"start","pane":98765,"provider":"codex",
         "text":"hello","operation_id":"11111111-1111-4111-8111-111111111111",
         "issued_at_ms":std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()});
@@ -15829,6 +15844,9 @@ fn managed_chat_is_opt_in_and_rechecks_authorization() {
     };
     let data: serde_json::Value = serde_json::from_str(&payload).unwrap();
     assert_eq!(data["persistent"], false);
+    for feature in ["queue", "library", "catalog", "changes"] {
+        assert!(data["features"].as_array().unwrap().contains(&serde_json::json!(feature)));
+    }
     assert_eq!(data["threads"], serde_json::json!([]));
     daemon.config.write().agents.managed_remote = false;
     assert!(list().is_err());

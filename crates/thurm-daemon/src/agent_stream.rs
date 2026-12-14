@@ -512,9 +512,17 @@ pub struct AgentStream {
     pub(crate) media_store: AgentMediaStore,
 }
 
+// An in-place upgrade can retain the PID and reopen the same transcript.
+// Randomize the initial cursor for each daemon image, then allocate locally.
+fn generation_seed() -> u64 {
+    use std::hash::{BuildHasher, RandomState};
+    RandomState::new().hash_one(std::process::id())
+}
+
 fn next_generation() -> u64 {
+    use std::sync::LazyLock;
     use std::sync::atomic::{AtomicU64, Ordering};
-    static NEXT: AtomicU64 = AtomicU64::new(1);
+    static NEXT: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(generation_seed()));
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
@@ -4924,6 +4932,12 @@ mod tests {
         assert!(matches!(&mid.items[0].kind, AgentItemKind::User { text } if text == "m-46"));
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn fresh_generation_sequences_do_not_repeat_with_the_same_pid() {
+        assert_ne!(generation_seed(), generation_seed());
+        assert_ne!(AgentStream::new().generation, AgentStream::new().generation);
     }
 
     #[test]

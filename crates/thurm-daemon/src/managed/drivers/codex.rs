@@ -85,19 +85,6 @@ fn request(p: &mut Process, id: u64, method: &str, params: Value) -> Outcome {
     p.send(json!({"id":id,"method":method,"params":params}))
 }
 
-#[derive(Default)]
-pub(super) struct Steering(VecDeque<Value>);
-
-impl Steering {
-    fn queue(&mut self, control: Value) -> Outcome {
-        if self.0.len() >= 64 || field(&control, "text")?.len() > 32 * 1024 {
-            return Err("too much pending Codex steering".into());
-        }
-        self.0.push_back(control);
-        Ok(())
-    }
-}
-
 fn response(p: &mut Process, id: u64, early: &mut Steering) -> Result<Value, String> {
     loop {
         let v = match p.next()? {
@@ -123,7 +110,7 @@ fn response(p: &mut Process, id: u64, early: &mut Steering) -> Result<Value, Str
     }
 }
 
-pub(super) fn open(
+fn initialize(
     p: &mut Process,
     input: &Value,
     write: bool,
@@ -170,6 +157,35 @@ pub(super) fn open(
             _ => {}
         }
     }
+    Ok(config)
+}
+
+pub(super) fn discover(
+    p: &mut Process,
+    input: &Value,
+    write: bool,
+) -> Result<(Value, Value), String> {
+    let mut early = Steering::default();
+    initialize(p, input, write, &mut early)?;
+    request(
+        p,
+        3,
+        "model/list",
+        json!({"limit":100,"includeHidden":false}),
+    )?;
+    let models = response(p, 3, &mut early).unwrap_or_default();
+    request(p, 4, "skills/list", json!({"cwds":[input["cwd"]]}))?;
+    let skills = response(p, 4, &mut early).unwrap_or_default();
+    Ok((models, skills))
+}
+
+pub(super) fn open(
+    p: &mut Process,
+    input: &Value,
+    write: bool,
+    early: &mut Steering,
+) -> Result<Value, String> {
+    let config = initialize(p, input, write, early)?;
     let ephemeral = input["persistent"] != true;
     let policy = if write { "on-request" } else { "untrusted" };
     let mut params = json!({"cwd":input["cwd"],"approvalPolicy":policy,"approvalsReviewer":"user","sandbox":if write{"workspace-write"}else{"read-only"}});
@@ -596,4 +612,33 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>, write: bool) -
             return Ok(());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn catalog_uses_only_read_methods_and_tolerates_missing_skills() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.env_clear().args([
+        "-ec",
+        r#"
+read -r init
+echo '{"id":1,"result":{}}'
+read -r initialized
+read -r config
+case "$config" in *config/read*) ;; *) exit 1;; esac
+echo '{"id":2,"result":{"layers":[]}}'
+read -r models
+case "$models" in *model/list*) ;; *) exit 1;; esac
+echo '{"id":3,"result":{"data":[{"model":"demo"}]}}'
+read -r skills
+case "$skills" in *skills/list*'"cwds":["/work"]'*) ;; *) exit 1;; esac
+echo '{"id":4,"error":{"message":"private error"}}'
+"#,
+    ]);
+    let (_tx, rx) = std::sync::mpsc::channel();
+    let mut process = Process::start(&mut cmd, rx).unwrap();
+    process.limit_discovery();
+    let (models, skills) = discover(&mut process, &json!({"cwd":"/work"}), false).unwrap();
+    assert_eq!(models, json!({"data":[{"model":"demo"}]}));
+    assert!(skills.is_null());
 }

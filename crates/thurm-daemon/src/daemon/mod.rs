@@ -2493,6 +2493,7 @@ fn classify_outbound(
                     resp,
                     Response::GitDiff(_)
                         | Response::GitCommits(_)
+                        | Response::ManagedChat { .. }
                         | Response::AgentHistory { .. }
                         | Response::AgentStream(_)
                         | Response::AgentStreamV2(_)

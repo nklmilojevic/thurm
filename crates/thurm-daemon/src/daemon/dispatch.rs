@@ -3206,7 +3206,7 @@ impl Daemon {
             .and_then(|op| op.as_str())
             .ok_or("missing chat operation")?;
         let mut source_error = None;
-        let pane = if op == "start" {
+        let pane = if op == "start" || (op == "catalog" && request.get("pane").is_some()) {
             let id = request["pane"].as_u64().ok_or("missing source pane")?;
             // The actor can return a saved receipt even after the pane has gone.
             // A fresh start with no verified directory fails during preparation.
