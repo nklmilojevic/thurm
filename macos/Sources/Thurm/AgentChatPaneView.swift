@@ -678,8 +678,9 @@ final class AgentChatPaneController: NSViewController, @preconcurrency QLPreview
         let cwd = SessionManager.shared.panes[pane]?.cwd
         let request = FilePreviewRequest(reference: .path(path), cwd: cwd, isRemote: pane.isRemote)
         if request.isRemote, Core.shared.canTransfer(pane.host) {
+            let draftGeneration = viewModel.composerDraft.generation
             _ = RemoteFileCache.shared.fetch(.path(path), pane: pane, cwd: cwd, progress: { _ in }) { [weak self] result in
-                guard let self, !self.isTornDown else { return }
+                guard let self, !self.isTornDown, self.viewModel.composerDraft.generation == draftGeneration else { return }
                 if case .success(let url) = result {
                     self.presentQuickLookURL(url, isTemporary: false)
                 }
@@ -691,33 +692,44 @@ final class AgentChatPaneController: NSViewController, @preconcurrency QLPreview
         }
     }
 
-    func presentQuickLook(for media: AgentMediaRef) {
+    @discardableResult
+    func presentQuickLook(
+        for media: AgentMediaRef,
+        loadOriginalData: (@Sendable () async throws -> AgentMediaLoader.LoadedMedia)? = nil,
+        presentURL: ((URL, Bool) -> Void)? = nil
+    ) -> Task<Void, Never>? {
+        let present: (URL, Bool) -> Void = presentURL ?? { [weak self] url, isTemporary in
+            self?.presentQuickLookURL(url, isTemporary: isTemporary)
+        }
         if !pane.isRemote, let rawPath = media.filePath {
             let cwd = media.cwdPath ?? SessionManager.shared.panes[pane]?.cwd
             if let local = try? TerminalFileReference.path(rawPath).localFile(cwd: cwd, isRemote: false) {
-                presentQuickLookURL(local, isTemporary: false)
-                return
+                present(local, false)
+                return nil
             }
         }
         let scope = AgentStreamStore.shared.mediaScope(for: pane, media: media)
         let fetcher = AgentStreamStore.shared.mediaFetcher(for: pane)
+        let loader: @Sendable () async throws -> AgentMediaLoader.LoadedMedia = loadOriginalData ?? {
+            try await AgentMediaLoader.shared.loadOriginalData(scope: scope, fetcher: fetcher)
+        }
         let paneKey = pane
         let draftGeneration = viewModel.composerDraft.generation
-        Task { @MainActor [weak self] in
-            guard let self, !self.isTornDown else { return }
+        return Task { @MainActor [weak self] in
+            guard let self, !self.isTornDown, self.viewModel.composerDraft.generation == draftGeneration else { return }
             do {
-                let loaded = try await AgentMediaLoader.shared.loadOriginalData(scope: scope, fetcher: fetcher)
-                guard !self.isTornDown else { return }
+                let loaded = try await loader()
+                guard !self.isTornDown, self.viewModel.composerDraft.generation == draftGeneration else { return }
                 if let tempURL = AgentStreamStore.shared.materializeQLTempFile(
                     for: paneKey,
                     data: loaded.data,
                     mimeType: loaded.mimeType,
                     preferredName: media.displayTitle
                 ) {
-                    self.presentQuickLookURL(tempURL, isTemporary: true)
+                    present(tempURL, true)
                 }
             } catch {
-                guard self.viewModel.composerDraft.generation == draftGeneration else { return }
+                guard !self.isTornDown, self.viewModel.composerDraft.generation == draftGeneration else { return }
                 self.viewModel.composerDraft.composerBannerError = "Quick Look could not load \(media.displayTitle)."
             }
         }

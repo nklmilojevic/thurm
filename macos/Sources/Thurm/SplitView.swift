@@ -898,16 +898,11 @@ final class TabContentView: NSView {
 
     /// Runs a zoom change as a move: the surfaces glide from where they were to the new layout.
     private func transitionZoom(_ change: () -> Void) {
-        let previouslyVisible = Set(visiblePaneIds)
         transitionLayout {
             change()
             if let z = zoomedSurface, let view = surfaceView(for: z) {
                 addSubview(view, positioned: .below, relativeTo: chrome)
             }
-        }
-        let newlyVisible = visiblePaneIds.filter { !previouslyVisible.contains($0) }
-        if !newlyVisible.isEmpty {
-            reconcileVisibleAgentChatModes(for: newlyVisible)
         }
     }
 
@@ -915,13 +910,20 @@ final class TabContentView: NSView {
     /// new surfaces grow out of their split edge and fade in, and closed ones shrink into theirs
     /// and fade out. Terminals hold their grid until it settles, so the text does not reflow
     /// per frame; a new pane sizes its grid for its place first, so it opens at its final size.
-    func transitionLayout(_ change: () -> Void) {
+    func transitionLayout(previouslyVisible: Set<PaneKey>? = nil, _ change: () -> Void) {
+        let previouslyVisible = previouslyVisible ?? Set(visiblePaneIds)
         let duration = Motion.duration(Motion.paneSettle)
         let from = Dictionary(frames(at: CACurrentMediaTime()), uniquingKeysWith: { first, _ in first })
         let oldRoot = root
         let oldCards = Set(floating.map(\.surfaceKey))
         let before = Set(surfaceIds)
         finishLayoutMove()
+        defer {
+            let newlyVisible = visiblePaneIds.filter { !previouslyVisible.contains($0) }
+            if !newlyVisible.isEmpty {
+                reconcileVisibleAgentChatModes(for: newlyVisible)
+            }
+        }
         guard duration > 0 else {
             change()
             syncViews()
@@ -1334,6 +1336,7 @@ final class TabContentView: NSView {
             }
             return false
         }
+        let previouslyVisible = Set(visiblePaneIds)
         if zoomedSurface == surface { zoomedSurface = nil }
         // The splits' last surface closing: the frontmost card takes its place.
         let promoted: SplitNode? = (root.surfaces == [surface]) ? floating.last.map { card in
@@ -1373,7 +1376,7 @@ final class TabContentView: NSView {
                 ?? newRoot.surfaces.first
                 ?? surface
         }
-        transitionLayout {
+        transitionLayout(previouslyVisible: previouslyVisible) {
             root = newRoot
             if promoted != nil { floating.removeLast() }
             if floating.isEmpty { floatingHidden = false }

@@ -699,6 +699,212 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertEqual(subscribedPanes.filter { $0 == zoomedPane }.count, 1)
     }
 
+    func testImplicitUnzoomOnCloseAndSplitReconcilesDeferredAgentChatMode() throws {
+        try requireMetal()
+        let zoomedPane = PaneKey.local(9010)
+        let hiddenAgentPane = PaneKey.local(9011)
+        let splitNewPane = PaneKey.local(9012)
+        let manager = SessionManager.shared
+        let store = AgentStreamStore.shared
+
+        let cfg = AppConfig()
+        cfg.agentDefaultView = .chat
+        manager.config = cfg
+        manager.agentStreamCapabilityChecker = { _ in true }
+        store.hasCapability = { _, cap in cap == "agent-stream" }
+        store.isConnected = { _ in true }
+
+        var subscribedPanes: [PaneKey] = []
+        store.requestAsync = { obj, host, _, reply in
+            if let dict = obj as? [String: Any],
+               let payload = (dict["SubscribeAgent"] ?? dict["SubscribeAgentV2"]) as? [String: Any],
+               let id = payload["pane"] as? UInt64 {
+                subscribedPanes.append(PaneKey(host, id))
+            }
+            reply(nil)
+        }
+        store.sendOneWay = { _, _ in }
+
+        let closeTab = TabItem(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(zoomedPane), second: .leaf(hiddenAgentPane)),
+            focused: zoomedPane,
+            zoomed: zoomedPane
+        )
+        let wc = manager.makeController(tabs: [closeTab], selectedIndex: 0, frame: nil)
+        wc.window?.orderFront(nil)
+        defer {
+            wc.closingWithoutConfirmation = true
+            wc.keySequenceController.teardown()
+            closeTab.content.detachAll()
+            wc.close()
+            for key in [zoomedPane, hiddenAgentPane, splitNewPane] {
+                store.clearPane(key)
+                manager.panes.removeValue(forKey: key)
+            }
+        }
+
+        let visibleShell = try makePaneInfo(id: zoomedPane.id, agentKind: nil)
+        let hiddenAgent = try makePaneInfo(id: hiddenAgentPane.id, agentKind: "codex", status: "NeedsInput", sessionId: "implicit-1")
+        subscribedPanes.removeAll()
+
+        // Reconnect while zoomedPane hides hiddenAgentPane: hiddenAgentPane stays deferred.
+        XCTAssertTrue(manager.applyLocalResyncPanes([visibleShell, hiddenAgent], resubscribeTerminalViews: false))
+        XCTAssertFalse(closeTab.content.isChatActive(hiddenAgentPane))
+        XCTAssertEqual(subscribedPanes.filter { $0 == hiddenAgentPane }.count, 0)
+
+        // Implicit unzoom via splitting the zoomed pane reveals hiddenAgentPane and activates Chat.
+        closeTab.content.split(target: zoomedPane, newPane: splitNewPane, direction: .right)
+        XCTAssertNil(closeTab.content.zoomedSurface)
+        XCTAssertTrue(closeTab.content.isChatActive(hiddenAgentPane))
+        XCTAssertEqual(subscribedPanes.filter { $0 == hiddenAgentPane }.count, 1)
+
+        // Reset hiddenAgentPane to Terminal mode, zoom zoomedPane again, reconnect while hidden,
+        // and reveal hiddenAgentPane by closing the zoomed sibling (implicit unzoom in removeSurface).
+        closeTab.content.setChatActive(false, for: hiddenAgentPane, userInitiated: false)
+        closeTab.content.zoom(zoomedPane, true)
+        XCTAssertFalse(closeTab.content.visiblePaneIds.contains(hiddenAgentPane))
+        subscribedPanes.removeAll()
+
+        let splitShell = try makePaneInfo(id: splitNewPane.id, agentKind: nil)
+        let refreshedAgent = try makePaneInfo(id: hiddenAgentPane.id, agentKind: "codex", status: "NeedsInput", sessionId: "implicit-2")
+        XCTAssertTrue(manager.applyLocalResyncPanes([visibleShell, splitShell, refreshedAgent], resubscribeTerminalViews: false))
+        XCTAssertFalse(closeTab.content.isChatActive(hiddenAgentPane))
+        XCTAssertEqual(subscribedPanes.filter { $0 == hiddenAgentPane }.count, 0)
+
+        closeTab.content.remove(pane: zoomedPane)
+        XCTAssertNil(closeTab.content.zoomedSurface)
+        XCTAssertTrue(closeTab.content.visiblePaneIds.contains(hiddenAgentPane))
+        XCTAssertTrue(closeTab.content.isChatActive(hiddenAgentPane))
+        XCTAssertEqual(subscribedPanes.filter { $0 == hiddenAgentPane }.count, 1)
+    }
+
+    func testStaleQuickLookMediaFetchIsDiscardedAfterSessionReset() async throws {
+        let pane = PaneKey.local(9013)
+        let manager = SessionManager.shared
+        let store = AgentStreamStore.shared
+        defer {
+            store.cleanupQLTempFiles(for: pane)
+            store.clearPane(pane)
+            manager.panes.removeValue(forKey: pane)
+        }
+
+        let s1 = try makePaneInfo(id: pane.id, agentKind: "claude", sessionId: "ql-s1")
+        manager.panes[pane] = s1
+        store.notePaneInfoUpdated(s1)
+
+        let controller = AgentChatPaneController(
+            pane: pane,
+            composerDraft: store.terminalComposerDraft(for: pane),
+            onSwitchToTerminal: {},
+            onFocusPane: {}
+        )
+        defer { controller.teardown() }
+
+        let media = AgentMediaRef.inline(
+            id: "ql-img-1",
+            mime: "image/png",
+            width: 4,
+            height: 4,
+            byteLen: 16,
+            alt: "diagram.png"
+        )
+        let validPNG = Data([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A])
+
+        actor FetchGate {
+            private var startedContinuation: CheckedContinuation<Void, Never>?
+            private var releaseContinuation: CheckedContinuation<Void, Never>?
+            private var started = false
+            private var released = false
+
+            func waitForRelease() async {
+                started = true
+                startedContinuation?.resume()
+                startedContinuation = nil
+                if !released {
+                    await withCheckedContinuation { cont in
+                        releaseContinuation = cont
+                    }
+                }
+            }
+
+            func waitUntilStarted() async {
+                if started { return }
+                await withCheckedContinuation { cont in
+                    startedContinuation = cont
+                }
+            }
+
+            func release() {
+                released = true
+                releaseContinuation?.resume()
+                releaseContinuation = nil
+            }
+        }
+
+        let successGate = FetchGate()
+        let errorGate = FetchGate()
+        var presented: [(URL, Bool)] = []
+
+        let staleSuccessTask = controller.presentQuickLook(
+            for: media,
+            loadOriginalData: {
+                await successGate.waitForRelease()
+                return AgentMediaLoader.LoadedMedia(data: validPNG, mimeType: "image/png", diskURL: nil)
+            },
+            presentURL: { url, isTemp in
+                presented.append((url, isTemp))
+            }
+        )
+        let staleErrorTask = controller.presentQuickLook(
+            for: media,
+            loadOriginalData: {
+                await errorGate.waitForRelease()
+                throw URLError(.cannotLoadFromNetwork)
+            },
+            presentURL: { url, isTemp in
+                presented.append((url, isTemp))
+            }
+        )
+
+        await successGate.waitUntilStarted()
+        await errorGate.waitUntilStarted()
+
+        // Advance to a new agent session while both fetches are in flight.
+        let s2 = try makePaneInfo(id: pane.id, agentKind: "claude", sessionId: "ql-s2")
+        manager.panes[pane] = s2
+        store.notePaneInfoUpdated(s2)
+
+        await successGate.release()
+        await errorGate.release()
+        await staleSuccessTask?.value
+        await staleErrorTask?.value
+
+        // Neither the stale success nor the stale error from session 1 may present Quick Look or
+        // surface an error banner in session 2.
+        XCTAssertTrue(presented.isEmpty)
+        XCTAssertNil(controller.viewModel.composerDraft.composerBannerError)
+
+        // A current-generation fetch in session 2 still materializes and presents normally.
+        let freshTask = controller.presentQuickLook(
+            for: media,
+            loadOriginalData: {
+                AgentMediaLoader.LoadedMedia(data: validPNG, mimeType: "image/png", diskURL: nil)
+            },
+            presentURL: { url, isTemp in
+                presented.append((url, isTemp))
+            }
+        )
+        await freshTask?.value
+
+        XCTAssertEqual(presented.count, 1)
+        XCTAssertEqual(presented.first?.1, true)
+        if let tempURL = presented.first?.0 {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: tempURL.path))
+            store.cleanupQLTempFiles(for: pane)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: tempURL.path))
+        }
+    }
+
     func testSnapshotBeforePruningVanishedTabAvoidsDoubleSubscribingPromotedTab() throws {
         try requireMetal()
         let vanishedPane = PaneKey.local(9008)
