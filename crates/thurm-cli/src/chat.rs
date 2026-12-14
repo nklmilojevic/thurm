@@ -211,12 +211,22 @@ fn decode(reply: Response) -> Result<Value, String> {
         .ok_or_else(|| "invalid managed chat reply".into())
 }
 
-pub(crate) fn send_prepared(client: &Client, payload: &Value) -> Result<Value, String> {
-    let req = wire_request(client, payload)?;
-    let reply = client
-        .request_timeout(req, Some(Duration::from_secs(30)))
-        .map_err(|e| crate::escape_resume_display(&e.to_string()))?;
-    decode(reply)
+pub(crate) enum SendError {
+    Rejected(String),
+    Uncertain(String),
+}
+
+pub(crate) fn send_prepared(client: &Client, payload: &Value) -> Result<Value, SendError> {
+    let req = wire_request(client, payload).map_err(SendError::Uncertain)?;
+    match client.request_timeout(req, Some(Duration::from_secs(30))) {
+        Ok(reply) => decode(reply).map_err(SendError::Uncertain),
+        Err(ClientError::Daemon(e)) if e.starts_with("Delegation rejected: ") => {
+            Err(SendError::Rejected(crate::escape_resume_display(&e)))
+        }
+        Err(e) => Err(SendError::Uncertain(crate::escape_resume_display(
+            &e.to_string(),
+        ))),
+    }
 }
 
 fn input(text: String) -> Result<String, String> {

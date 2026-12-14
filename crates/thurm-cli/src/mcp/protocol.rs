@@ -529,6 +529,7 @@ mod tests {
         let handle = std::thread::spawn(move || {
             let mut pending = None;
             let mut recovered = false;
+            let mut stalled = false;
             let mut cancelled = false;
             while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut server_sock) {
                 let result = match env.request {
@@ -551,13 +552,24 @@ mod tests {
                         .ok_or_else(|| format!("no pane {pane}")),
                     Request::FocusHistory => Ok(Response::FocusHistory(Vec::new())),
                     Request::GetLayout => Ok(Response::Layout(Some(layout_json.clone()))),
+                    Request::ManagedChat { payload }
+                        if serde_json::from_str::<Value>(&payload).unwrap()["text"] == "reject" =>
+                    {
+                        Err("Delegation rejected: delete a thread to make room".into())
+                    }
+                    Request::ManagedChat { payload }
+                        if !stalled && serde_json::from_str::<Value>(&payload).unwrap()["receipt_only"] == true =>
+                    {
+                        stalled = true;
+                        Err("chat unavailable. Retry with the same operation ID.".into())
+                    }
                     Request::ManagedChat { payload } => {
                         let v: Value = serde_json::from_str(&payload).unwrap();
                         let child = json!({"parent_id":"parent","task_id":"task","id":"child",
                             "provider":"pi","pane":1,"turn_id":if cancelled {"replacement"} else {"turn"},"status":"running","cwd":"private"});
                         let body = match v["op"].as_str().unwrap() {
                             "list" => {
-                                json!({"providers":[{"id":"pi","available":true,"capabilities":["scoped_delegate"]}],
+                                json!({"providers":[{"id":"pi","available":pending.is_none(),"capabilities":["scoped_delegate"]}],
                                 "threads":[{"id":"parent","pane":1,"seq":if pending.is_some() {6} else {5}},
                                 {"id":"other","pane":2,"seq":6}]})
                             }
@@ -701,6 +713,16 @@ mod tests {
                 INVALID_PARAMS
             );
         }
+        for i in 0..65 {
+            let rejected = call(
+                scope,
+                &session,
+                "task_delegate",
+                json!({"text":"reject","request_id":i.to_string()}),
+            );
+            assert!(rejected.to_string().contains("Delegation rejected: "));
+            assert!(!rejected.to_string().contains("Retry with"));
+        }
         let lost = call(scope, &session, "task_delegate", input.clone());
         assert_eq!(lost["result"]["isError"], true);
         assert!(!lost.to_string().contains("--retry"));
@@ -711,8 +733,17 @@ mod tests {
             json!({"text":"different input","request_id":"r"}),
         );
         assert_eq!(changed["error"]["code"], INVALID_PARAMS);
+        let unavailable = call(
+            scope,
+            &session,
+            "task_delegate",
+            json!({"text":"review","request_id":"new"}),
+        );
+        assert_eq!(unavailable["result"]["isError"], true);
         let sibling = McpSessionState::default();
         let http_clone = session.clone();
+        let uncertain = call(scope, &http_clone, "task_delegate", input.clone());
+        assert!(uncertain.to_string().contains("Retry with the same request_id"));
         let created = call(scope, &http_clone, "task_delegate", input.clone());
         assert_eq!(
             created["result"]["structuredContent"],

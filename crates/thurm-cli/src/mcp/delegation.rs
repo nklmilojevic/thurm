@@ -14,6 +14,11 @@ pub(super) struct Grant {
 
 impl Grant {
     pub(super) fn check(&self, list: &Value, pane: PaneId) -> Result<u64, &'static str> {
+        self.check_provider(list)?;
+        self.parent_seq(list, pane)
+    }
+
+    fn check_provider(&self, list: &Value) -> Result<(), &'static str> {
         if self.provider != "pi"
             || !list["providers"].as_array().is_some_and(|providers| {
                 providers.iter().any(|p| {
@@ -27,6 +32,10 @@ impl Grant {
         {
             return Err("scoped delegation requires available Pi with scoped_delegate");
         }
+        Ok(())
+    }
+
+    fn parent_seq(&self, list: &Value, pane: PaneId) -> Result<u64, &'static str> {
         list["threads"]
             .as_array()
             .and_then(|ts| {
@@ -125,7 +134,11 @@ impl SessionTasks {
         let pane = scope.anchor_pane.ok_or_else(denied)?;
         let send = |mut payload| {
             chat::envelope(&mut payload, None).map_err(daemon_error)?;
-            chat::send_prepared(client, &payload).map_err(daemon_error)
+            chat::send_prepared(client, &payload).map_err(|e| match e {
+                chat::SendError::Rejected(msg) | chat::SendError::Uncertain(msg) => {
+                    daemon_error(msg)
+                }
+            })
         };
         let parent = &grant.parent;
         let tasks = || self.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -138,15 +151,20 @@ impl SessionTasks {
                     Error::InvalidParams("expected text (1..=32768 UTF-8 bytes)".into())
                 })?;
             scope.authorize_pane(client, pane)?;
-            let seq = grant
-                .check(&send(json!({"op":"list"}))?, pane)
-                .map_err(|_| denied())?;
+            let list = send(json!({"op":"list"}))?;
+            let seq = grant.parent_seq(&list, pane).map_err(|_| denied())?;
             let mut payload = json!({"op":"delegate","thread_id":parent,"pane":pane,"seq":seq,"provider":grant.provider,"text":text});
             chat::envelope(&mut payload, None).map_err(daemon_error)?;
             // Freeze the original cursor and mutation identity before any ambiguous failure.
             {
                 let mut registry = tasks();
                 if let Some(op) = registry.get_mut(key) {
+                    if op.payload["pane"] != pane
+                        || op.payload["thread_id"] != *parent
+                        || op.payload["provider"] != grant.provider
+                    {
+                        return Err(denied());
+                    }
                     if op.payload["text"] != text {
                         return Err(Error::InvalidParams(
                             "request_id already used for different input".into(),
@@ -164,6 +182,7 @@ impl SessionTasks {
                     payload = op.payload.clone();
                     payload["receipt_only"] = json!(true);
                 } else {
+                    grant.check_provider(&list).map_err(|_| denied())?;
                     if registry.len() >= 64 {
                         return Err(Error::Runtime {
                             code: "TASK_LIMIT",
@@ -184,9 +203,18 @@ impl SessionTasks {
             let mut registry = tasks();
             let op = registry.get_mut(key).ok_or_else(denied)?;
             op.sending = false;
-            let reply = reply.map_err(|e| {
-                daemon_error(format!("{e}. Retry with the same request_id and text."))
-            })?;
+            let reply = match reply {
+                Ok(reply) => reply,
+                Err(chat::SendError::Rejected(message)) => {
+                    registry.remove(key);
+                    return Err(daemon_error(message));
+                }
+                Err(chat::SendError::Uncertain(e)) => {
+                    return Err(daemon_error(format!(
+                        "{e}. Retry with the same request_id and text."
+                    )));
+                }
+            };
             let child = &reply["thread"];
             if child["parent_id"] != *parent
                 || child["pane"] != pane

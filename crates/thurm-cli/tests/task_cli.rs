@@ -525,8 +525,54 @@ fn task_compare_creates_parallel_worktrees_with_open_split_equalize_and_no_agent
 }
 
 #[test]
+fn legacy_history_uses_one_page_and_fails_closed_without_a_terminal() {
+    use std::os::unix::process::CommandExt;
+    let f = TempFixture::new("legacy-history");
+    let mut caps = all_caps();
+    caps.retain(|cap| cap != thurm_proto::CAP_AGENT_HISTORY);
+    let server = spawn_single_conn_daemon(&f.socket, caps, |req, _| match req {
+        Request::PaneInfo { .. } => Ok(Response::PaneInfo(PaneInfo::default())),
+        Request::AgentStreamPage { pane: 5, before_seq: None, .. } => {
+            Ok(Response::AgentStream(AgentStreamSnapshot {
+                pane: 5,
+                supported: true,
+                session_id: Some("legacy".into()),
+                items: vec![AgentItem {
+                    seq: 2,
+                    timestamp_ms: None,
+                    kind: AgentItemKind::User { text: "private credential".into() },
+                }],
+                has_more: true,
+                total_items: 2,
+                ..Default::default()
+            }))
+        }
+        other => panic!("unexpected request: {other:?}"),
+    });
+    let mut cmd = f.thurm();
+    unsafe {
+        cmd.pre_exec(|| {
+            if libc::setsid() < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let out = cmd
+        .args(["task", "handoff", "--to", "codex", "--from-pane", "5", "--review-history"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("controlling terminal"));
+    for captured in [&out.stdout, &out.stderr] {
+        assert!(!String::from_utf8_lossy(captured).contains("private credential"));
+    }
+    assert_eq!(server.join().unwrap().len(), 2);
+}
+
+#[test]
 fn task_handoff_respects_capabilities_falls_back_gracefully_and_omits_secrets() {
-    // 1. Full capabilities: AgentStreamPage + TodoGet + GitDiffScoped + GitCommits + new worktree.
+    // 1. Full capabilities: AgentHistory + TodoGet + GitDiffScoped + GitCommits + new worktree.
     let f = TempFixture::new("handoff-full");
     let repo_str = f.repo.display().to_string();
     let repo_str_diff = repo_str.clone();
@@ -552,62 +598,68 @@ fn task_handoff_respects_capabilities_falls_back_gracefully_and_omits_secrets() 
             }),
             ..Default::default()
         })),
-        Request::AgentStreamPage {
+        Request::AgentHistory {
             pane: 5,
             before_seq: None,
             ..
-        } => Ok(Response::AgentStream(AgentStreamSnapshot {
-            pane: 5,
-            supported: true,
-            agent_kind: Some("claude".into()),
-            session_id: Some("same".into()),
-            items: (3..=42)
-                .map(|seq| AgentItem {
-                    seq,
-                    timestamp_ms: None,
-                    kind: AgentItemKind::Assistant {
-                        text: format!("update {seq}"),
-                    },
-                })
-                .collect(),
-            has_more: true,
-            total_items: 42,
-        })),
-        Request::AgentStreamPage {
+        } => Ok(Response::AgentHistory {
+            generation: 7,
+            snapshot: AgentStreamSnapshot {
+                pane: 5,
+                supported: true,
+                agent_kind: Some("claude".into()),
+                session_id: Some("same".into()),
+                items: (3..=42)
+                    .map(|seq| AgentItem {
+                        seq,
+                        timestamp_ms: None,
+                        kind: AgentItemKind::Assistant {
+                            text: format!("update {seq}"),
+                        },
+                    })
+                    .collect(),
+                has_more: true,
+                total_items: 42,
+            },
+        }),
+        Request::AgentHistory {
             pane: 5,
             before_seq: Some(4),
             ..
-        } => Ok(Response::AgentStream(AgentStreamSnapshot {
-            pane: 5,
-            supported: true,
-            agent_kind: Some("claude".into()),
-            session_id: Some("same".into()),
-            items: vec![
-                AgentItem {
-                    seq: 1,
-                    timestamp_ms: None,
-                    kind: AgentItemKind::User {
-                        text: "Implement auth".into(),
+        } => Ok(Response::AgentHistory {
+            generation: 7,
+            snapshot: AgentStreamSnapshot {
+                pane: 5,
+                supported: true,
+                agent_kind: Some("claude".into()),
+                session_id: Some("same".into()),
+                items: vec![
+                    AgentItem {
+                        seq: 1,
+                        timestamp_ms: None,
+                        kind: AgentItemKind::User {
+                            text: "Implement auth".into(),
+                        },
                     },
-                },
-                AgentItem {
-                    seq: 2,
-                    timestamp_ms: None,
-                    kind: AgentItemKind::Thinking {
-                        text: "PRIVATE_THINKING_SHOULD_NOT_APPEAR".into(),
+                    AgentItem {
+                        seq: 2,
+                        timestamp_ms: None,
+                        kind: AgentItemKind::Thinking {
+                            text: "PRIVATE_THINKING_SHOULD_NOT_APPEAR".into(),
+                        },
                     },
-                },
-                AgentItem {
-                    seq: 3,
-                    timestamp_ms: None,
-                    kind: AgentItemKind::Assistant {
-                        text: "update 3".into(),
+                    AgentItem {
+                        seq: 3,
+                        timestamp_ms: None,
+                        kind: AgentItemKind::Assistant {
+                            text: "update 3".into(),
+                        },
                     },
-                },
-            ],
-            has_more: false,
-            total_items: 42,
-        })),
+                ],
+                has_more: false,
+                total_items: 42,
+            },
+        }),
         Request::TodoGet {
             list: TodoListKey::Pane(5),
         } => Ok(Response::TodoList(Some(TodoList {
@@ -668,8 +720,37 @@ fn task_handoff_respects_capabilities_falls_back_gracefully_and_omits_secrets() 
         other => panic!("unexpected request: {other:?}"),
     });
 
-    let mut handoff = f
-        .thurm()
+    use std::io::{Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+    let mut master = -1;
+    let mut slave = -1;
+    unsafe {
+        assert_eq!(
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut()
+            ),
+            0
+        );
+    }
+    let mut terminal = unsafe { std::fs::File::from_raw_fd(master) };
+    let slave_file = unsafe { std::fs::File::from_raw_fd(slave) };
+    let mut cmd = f.thurm();
+    unsafe {
+        cmd.pre_exec(move || {
+            if libc::setsid() < 0 || libc::ioctl(slave, libc::TIOCSCTTY as _, 0) < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::close(master);
+            libc::close(slave);
+            Ok(())
+        });
+    }
+    let handoff = cmd
         .args([
             "--json",
             "task",
@@ -691,14 +772,40 @@ fn task_handoff_respects_capabilities_falls_back_gracefully_and_omits_secrets() 
             "--split",
             "right",
         ])
-        .stdin(std::process::Stdio::piped())
+        .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    std::io::Write::write_all(&mut handoff.stdin.take().unwrap(), b"send\n").unwrap();
+    // Drain the echoed answer as well. macOS waits for pending terminal
+    // output when the session leader exits.
+    let mut preview = Vec::new();
+    let mut sent = false;
+    loop {
+        let mut poll = libc::pollfd {
+            fd: terminal.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        assert!(unsafe { libc::poll(&mut poll, 1, 5000) } > 0);
+        let mut buf = [0; 4096];
+        let n = terminal.read(&mut buf).unwrap();
+        assert!(n > 0 && preview.len() < 65536);
+        preview.extend_from_slice(&buf[..n]);
+        if sent && preview.ends_with(b"\n") {
+            break;
+        }
+        if !sent && preview.ends_with(b"press Enter to cancel: ") {
+            assert!(String::from_utf8_lossy(&preview).contains("Implement auth"));
+            terminal.write_all(b"send\n").unwrap();
+            sent = true;
+        }
+    }
+    drop(slave_file);
     let out = handoff.wait_with_output().unwrap();
-    assert!(String::from_utf8_lossy(&out.stderr).contains("Implement auth"));
+    for captured in [&out.stdout, &out.stderr] {
+        assert!(!String::from_utf8_lossy(captured).contains("Implement auth"));
+    }
     assert!(
         out.status.success(),
         "stderr: {}",

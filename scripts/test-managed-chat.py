@@ -47,7 +47,7 @@ def test(root):
     socket = str(root / "sock")
     env = dict(PATH=os.environ["PATH"], HOME=str(root), SHELL="/bin/sh", THURM_SOCKET=socket,
                THURM_CONFIG_DIR=str(root / "config"), THURM_STATE_DIR=str(root / "state"),
-               THURM_ACP_COMMAND=json.dumps([sys.executable, str(Path(__file__).resolve()), "agent"]))
+               THURM_MANAGED_ACP_EPHEMERAL="1", THURM_ACP_COMMAND=json.dumps([sys.executable, str(Path(__file__).resolve()), "agent"]))
 
     def cli(*args):
         return json.loads(subprocess.check_output([bins / "thurm", "--json", *args],

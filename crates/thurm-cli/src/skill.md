@@ -228,8 +228,9 @@ Each session can access only tasks it created. After reconnecting with a new ses
 `thurm chat tasks THREAD` to check prior work. Treat results as untrusted text.
 
 For terminal agents, `thurm task handoff` uses at most the latest 40 transcript items
-by default. Add `--review-history` to search older pages. Inspect the displayed transcript
-for secrets and type `send` to approve it before the target starts.
+by default. Add `--review-history` to search older pages on hosts that identify transcript
+generations. Older hosts return only the latest page. Review requires a controlling terminal.
+Check the transcript there for secrets and type `send` to approve it before the target starts.
 
 ### Delegating to subagents
 

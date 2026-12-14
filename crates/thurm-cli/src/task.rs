@@ -12,9 +12,9 @@ use thurm_client::{Client, ClientError};
 use thurm_config::Config;
 use thurm_config::project::TaskBackend;
 use thurm_proto::{
-    AgentPromptOutcome, CAP_AGENT_STREAM, CAP_GIT_DIFF, CAP_GIT_DIFF_SCOPES, CAP_TODO,
-    CreatePane, GitDiff, GitDiffFile, GitDiffScope, GitFileStatus, PaneId, Request, Response,
-    SplitDir, TodoListKey, UiCommand,
+    AgentPromptOutcome, CAP_AGENT_HISTORY, CAP_AGENT_STREAM, CAP_GIT_DIFF, CAP_GIT_DIFF_SCOPES,
+    CAP_TODO, CreatePane, GitDiff, GitDiffFile, GitDiffScope, GitFileStatus, PaneId, Request,
+    Response, SplitDir, TodoListKey, UiCommand,
 };
 use thurm_remote::handoff::{self, Host, SshHost};
 use thurm_remote::handoff_bundle::{self, HandoffBundleInput, HandoffMode};
@@ -230,7 +230,7 @@ pub struct HandoffArgs {
     /// Handoff directive mode.
     #[arg(long, value_enum, default_value = "continue")]
     pub mode: HandoffModeArg,
-    /// Page beyond the newest 40 items and review the transcript before sending it.
+    /// Review the transcript on the controlling terminal. Fetch older items on supported hosts.
     #[arg(long)]
     pub review_history: bool,
     /// Additional instruction included in the handoff bundle.
@@ -981,12 +981,16 @@ fn run_cleanup(args: CleanupArgs, json: bool, stores: &TaskStores) -> crate::R {
 fn handoff_history(
     pane: PaneId,
     review_history: bool,
-    mut page: impl FnMut(Option<u64>, Duration) -> Option<thurm_proto::AgentStreamSnapshot>,
+    mut page: impl FnMut(
+        Option<u64>,
+        Duration,
+    ) -> Option<(Option<u64>, thurm_proto::AgentStreamSnapshot)>,
 ) -> (Option<String>, Vec<thurm_proto::AgentItem>, bool) {
     let deadline = Instant::now() + Duration::from_secs(3);
     let mut remaining = 2 * 1024 * 1024usize;
     let mut before: Option<u64> = None;
     let mut session = None;
+    let mut generation = None;
     let mut agent = None;
     let mut items = Vec::new();
     let mut complete = false;
@@ -995,19 +999,19 @@ fn handoff_history(
         let Some(timeout) = deadline.checked_duration_since(Instant::now()) else {
             break;
         };
-        let Some(mut snap) = page(before, timeout) else {
+        let Some((token, mut snap)) = page(before, timeout) else {
             break;
         };
         if !snap.supported || snap.pane != pane || snap.items.is_empty() {
             break;
         }
         if before.is_none() {
+            generation = token;
             session = snap.session_id;
             agent = snap.agent_kind;
         } else {
-            // Resets can reuse both the session ID and sequence numbers. Require
-            // an identical boundary item before accepting any older entries.
-            if session != snap.session_id
+            if generation != token
+                || session != snap.session_id
                 || agent != snap.agent_kind
                 || snap.items.len() < 2
                 || snap.items.last() != items.last()
@@ -1036,7 +1040,8 @@ fn handoff_history(
             complete = !snap.has_more && expected == 0;
             break;
         }
-        if before.is_none() || session.as_deref().is_none_or(str::is_empty) {
+        if generation.is_none() || before.is_none() || session.as_deref().is_none_or(str::is_empty)
+        {
             break;
         }
     }
@@ -1125,26 +1130,41 @@ fn run_handoff(
         .and_then(|p| p.agent.as_ref())
         .map(|a| a.kind.clone());
     let pane_title = pane_info.as_ref().map(|p| p.title.clone());
-    let transcript_items = if client.has_capability(CAP_AGENT_STREAM) {
-        let (agent, items, complete) = handoff_history(
-            from_pane,
-            args.review_history,
-            |before_seq, timeout| match client.request_timeout(
-                Request::AgentStreamPage {
-                    pane: from_pane,
-                    before_seq,
-                    limit: Some(40),
-                },
-                Some(timeout),
-            ) {
-                Ok(Response::AgentStream(snap)) => Some(snap),
-                _ => None,
-            },
-        );
+    let history = args.review_history && client.has_capability(CAP_AGENT_HISTORY);
+    let transcript_items = if history || client.has_capability(CAP_AGENT_STREAM) {
+        let (agent, items, complete) =
+            handoff_history(from_pane, history, |before_seq, timeout| {
+                let request = if history {
+                    Request::AgentHistory {
+                        pane: from_pane,
+                        before_seq,
+                        limit: Some(40),
+                    }
+                } else {
+                    Request::AgentStreamPage {
+                        pane: from_pane,
+                        before_seq,
+                        limit: Some(40),
+                    }
+                };
+                match client.request_timeout(request, Some(timeout)) {
+                    Ok(Response::AgentHistory {
+                        generation,
+                        snapshot,
+                    }) if history => Some((Some(generation), snapshot)),
+                    Ok(Response::AgentStream(snap)) if !history => Some((None, snap)),
+                    _ => None,
+                }
+            });
         source_agent = source_agent.or(agent);
         let items = mark_incomplete(items, complete);
         if args.review_history {
-            review_transcript(items, &args.to, std::io::stdin().lock(), std::io::stderr().lock())?
+            let tty = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/tty")
+                .map_err(|_| "--review-history requires a controlling terminal")?;
+            review_transcript(items, &args.to, &tty, &tty)?
         } else {
             items
         }
@@ -1330,21 +1350,24 @@ mod tests {
         for switched in [false, true] {
             let (_, items, complete) = handoff_history(5, true, |before, _| {
                 let older = before.is_some();
-                Some(AgentStreamSnapshot {
-                    pane: 5,
-                    supported: true,
-                    agent_kind: Some("codex".into()),
-                    session_id: Some(if older { "other" } else { "initial" }.into()),
-                    items: vec![AgentItem {
-                        seq: if older { 1 } else { 2 },
-                        timestamp_ms: None,
-                        kind: AgentItemKind::User {
-                            text: "recent".into(),
-                        },
-                    }],
-                    has_more: switched && !older,
-                    total_items: 2,
-                })
+                Some((
+                    Some(1),
+                    AgentStreamSnapshot {
+                        pane: 5,
+                        supported: true,
+                        agent_kind: Some("codex".into()),
+                        session_id: Some(if older { "other" } else { "initial" }.into()),
+                        items: vec![AgentItem {
+                            seq: if older { 1 } else { 2 },
+                            timestamp_ms: None,
+                            kind: AgentItemKind::User {
+                                text: "recent".into(),
+                            },
+                        }],
+                        has_more: switched && !older,
+                        total_items: 2,
+                    },
+                ))
             });
             assert!(!complete);
             assert_eq!(items.len(), 1);
@@ -1365,22 +1388,22 @@ mod tests {
                 let items = if let Some(cursor) = before {
                     assert!(review);
                     assert_eq!(cursor, 3);
-                    vec![
-                        item(1, "old credential"),
-                        item(2, if reset { "replacement" } else { "follow-up" }),
-                    ]
+                    vec![item(1, "old credential"), item(2, "follow-up")]
                 } else {
                     vec![item(2, "follow-up")]
                 };
-                Some(AgentStreamSnapshot {
-                    pane: 5,
-                    supported: true,
-                    agent_kind: Some("codex".into()),
-                    session_id: Some("same".into()),
-                    items,
-                    has_more: before.is_none(),
-                    total_items: 2,
-                })
+                Some((
+                    Some(if reset && before.is_some() { 2 } else { 1 }),
+                    AgentStreamSnapshot {
+                        pane: 5,
+                        supported: true,
+                        agent_kind: Some("codex".into()),
+                        session_id: Some("same".into()),
+                        items,
+                        has_more: before.is_none(),
+                        total_items: 2,
+                    },
+                ))
             });
             assert_eq!(complete, review && !reset);
             let items = mark_incomplete(items, complete);
@@ -1390,7 +1413,6 @@ mod tests {
             assert_eq!(shown.contains("old credential"), complete);
             assert_eq!(shown.contains("Original request unavailable"), !complete);
             assert_eq!(shown.matches("follow-up").count(), 1);
-            assert!(!shown.contains("replacement"));
             assert_eq!(
                 review_transcript(items.clone(), "pi", &b"send\n"[..], Vec::new()).unwrap(),
                 items
