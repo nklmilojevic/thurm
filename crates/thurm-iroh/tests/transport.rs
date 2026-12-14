@@ -1000,3 +1000,165 @@ fn post_quantum_x25519_mlkem768_preferred_and_interop_with_classical_x25519() {
     assert_server_handshakes_with_kx(Arc::clone(&classical_only), rustls::NamedGroup::X25519);
     assert_client_handshakes_with_kx(classical_only, rustls::NamedGroup::X25519);
 }
+
+#[test]
+fn open_stream_detailed_tokens_detach_and_exclude_preserve_replacements_and_siblings() {
+    let client_key = generate_secret_key();
+    let client_id = PeerId::from_inner(client_key.public());
+    let (server, accept) = loopback_server(vec![PeerMeta {
+        id: client_id,
+        name: Some("reuse-test".into()),
+        source: PeerSource::Paired,
+    }]);
+    let client = loopback_client(client_key);
+    let target = loopback_target(&server);
+    let server_id = server.endpoint_id();
+
+    assert!(!client.is_closed());
+
+    let srv_thread = thread::spawn(move || {
+        // Streams 1..=6 are short ping/pong; stream 3 stays open across stream 4 to prove
+        // `detach_connection` does not close live sibling streams.
+        let echo_once = |s: &mut thurm_iroh::IrohStream| {
+            let mut b = [0u8; 4];
+            s.read_exact(&mut b).expect("read ping");
+            s.write_all(b"pong").expect("write pong");
+            s.flush().expect("flush pong");
+        };
+
+        let mut s1 = accept.accept_timeout(Duration::from_secs(5)).expect("accept s1");
+        echo_once(&mut s1);
+        drop(s1);
+
+        let mut s2 = accept.accept_timeout(Duration::from_secs(5)).expect("accept s2");
+        echo_once(&mut s2);
+        drop(s2);
+
+        // s3 stays alive while s4 is opened on a fresh QUIC connection after detach_connection.
+        let mut s3 = accept.accept_timeout(Duration::from_secs(5)).expect("accept s3");
+        echo_once(&mut s3);
+
+        let mut s4 = accept.accept_timeout(Duration::from_secs(5)).expect("accept s4");
+        assert_ne!(s4.connection_id(), s3.connection_id());
+        echo_once(&mut s4);
+        drop(s4);
+
+        // Second exchange on s3 proves sibling stream survived detach_connection.
+        echo_once(&mut s3);
+        drop(s3);
+
+        // s5 excludes s4's connection token under the slot lock -> fresh connection.
+        let mut s5 = accept.accept_timeout(Duration::from_secs(5)).expect("accept s5");
+        let s5_conn = s5.connection_id();
+        echo_once(&mut s5);
+        drop(s5);
+
+        // s6 excludes an obsolete token -> preserves and reuses s5's connection.
+        let mut s6 = accept.accept_timeout(Duration::from_secs(5)).expect("accept s6");
+        assert_eq!(s6.connection_id(), s5_conn);
+        echo_once(&mut s6);
+        drop(s6);
+    });
+
+    let mut reply = [0u8; 4];
+
+    // 1. First dial creates a fresh QUIC connection.
+    let mut first = client
+        .open_stream_detailed_with_cancel(&target, Duration::from_secs(5), std::future::pending())
+        .expect("open first stream");
+    assert!(!first.reused_connection);
+    first.stream.write_all(b"one1").unwrap();
+    first.stream.flush().unwrap();
+    first.stream.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"pong");
+    drop(first.stream);
+
+    // 2. Second dial reuses the pooled QUIC connection with the same token.
+    let mut second = client
+        .open_stream_detailed_with_cancel(&target, Duration::from_secs(5), std::future::pending())
+        .expect("open second stream");
+    assert!(second.reused_connection);
+    assert_eq!(second.connection_token, first.connection_token);
+    second.stream.write_all(b"two2").unwrap();
+    second.stream.flush().unwrap();
+    second.stream.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"pong");
+    drop(second.stream);
+
+    // 3. Evicting the matching token forces the next dial to open a fresh connection with a
+    // distinct monotonic token.
+    assert!(client.disconnect_connection(&server_id, first.connection_token));
+    let mut third = client
+        .open_stream_detailed_with_cancel(&target, Duration::from_secs(5), std::future::pending())
+        .expect("open third stream after eviction");
+    assert!(!third.reused_connection);
+    assert_ne!(third.connection_token, first.connection_token);
+    third.stream.write_all(b"thr3").unwrap();
+    third.stream.flush().unwrap();
+    third.stream.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"pong");
+
+    // 4. An obsolete token can never evict or detach the replacement connection.
+    assert!(!client.disconnect_connection(&server_id, first.connection_token));
+    assert!(!client.detach_connection(&server_id, first.connection_token));
+
+    // 5. Detaching third's token forces a fresh connection for fourth WITHOUT closing third's
+    // active sibling stream.
+    assert!(client.detach_connection(&server_id, third.connection_token));
+    let mut fourth = client
+        .open_stream_detailed_with_cancel(&target, Duration::from_secs(5), std::future::pending())
+        .expect("open fourth stream after detach");
+    assert!(!fourth.reused_connection);
+    assert_ne!(fourth.connection_token, third.connection_token);
+    fourth.stream.write_all(b"fou4").unwrap();
+    fourth.stream.flush().unwrap();
+    fourth.stream.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"pong");
+    drop(fourth.stream);
+
+    // Sibling stream `third` still works after detach_connection.
+    third.stream.write_all(b"sib3").unwrap();
+    third.stream.flush().unwrap();
+    third.stream.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"pong");
+    drop(third.stream);
+
+    // 6. Excluding fourth's token under the slot lock forces a fresh connection (fifth).
+    let mut fifth = client
+        .open_stream_detailed_excluding_with_cancel(
+            &target,
+            Duration::from_secs(5),
+            Some(fourth.connection_token),
+            std::future::pending(),
+        )
+        .expect("open fifth stream excluding fourth");
+    assert!(!fifth.reused_connection);
+    assert_ne!(fifth.connection_token, fourth.connection_token);
+    fifth.stream.write_all(b"fiv5").unwrap();
+    fifth.stream.flush().unwrap();
+    fifth.stream.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"pong");
+    drop(fifth.stream);
+
+    // 7. Excluding an obsolete token preserves and reuses the newer replacement (fifth).
+    let mut sixth = client
+        .open_stream_detailed_excluding_with_cancel(
+            &target,
+            Duration::from_secs(5),
+            Some(first.connection_token),
+            std::future::pending(),
+        )
+        .expect("open sixth stream with stale exclude");
+    assert!(sixth.reused_connection);
+    assert_eq!(sixth.connection_token, fifth.connection_token);
+    sixth.stream.write_all(b"six6").unwrap();
+    sixth.stream.flush().unwrap();
+    sixth.stream.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"pong");
+    drop(sixth.stream);
+
+    srv_thread.join().expect("server thread");
+    client.shutdown();
+    assert!(client.is_closed());
+    server.shutdown();
+}

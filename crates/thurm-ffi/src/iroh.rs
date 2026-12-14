@@ -48,6 +48,7 @@ fn init_with_key(sk: SecretKey, disable_relay: bool) -> Result<PeerId, String> {
     let _init_guard = init_lock().lock();
     if let Some(existing) = client_slot().lock().as_ref()
         && existing.endpoint_id() == expected
+        && !existing.is_closed()
     {
         return Ok(expected);
     }
@@ -143,6 +144,21 @@ pub unsafe extern "C" fn thurm_iroh_init(
             set_err(err, e);
             false
         }
+    }
+}
+
+/// Explicitly shuts down and removes the seed-initialized FFI Iroh client endpoint so the next
+/// [`thurm_iroh_init`] binds fresh UDP sockets, relay connections, and DNS state (e.g., across
+/// mobile app background suspension or recovery from wedged sockets). This closes all streams on
+/// that endpoint, including active sessions, port forwards, and file transfers; existing handles
+/// do not switch endpoints and callers must reinitialize and reconnect to resume. Does not affect
+/// `thurm-remote`'s separate desktop workspace pool. Idempotent; call off the UI main thread.
+#[unsafe(no_mangle)]
+pub extern "C" fn thurm_iroh_shutdown() {
+    let _init_guard = init_lock().lock();
+    let previous = client_slot().lock().take();
+    if let Some(old) = previous {
+        old.shutdown();
     }
 }
 
@@ -480,6 +496,54 @@ mod tests {
         drop(s1);
         server_thread.join().expect("server thread finished");
         server.shutdown();
+        reset_for_test();
+    }
+
+    #[test]
+    fn shutdown_is_idempotent_and_reinit_replaces_closed_client() {
+        let _guard = test_serial_lock().lock();
+        reset_for_test();
+
+        // Safe before initialization.
+        thurm_iroh_shutdown();
+
+        let mut seed = [0u8; 32];
+        assert!(unsafe { thurm_iroh_generate_seed(seed.as_mut_ptr()) });
+        let mut id1: *mut c_char = std::ptr::null_mut();
+        let mut err: *mut c_char = std::ptr::null_mut();
+        assert!(unsafe { thurm_iroh_init(seed.as_ptr(), 32, &mut id1, &mut err) });
+        assert!(err.is_null());
+        let first_id = take_c_string(id1);
+
+        let first_client = client_slot().lock().clone().expect("initialized client");
+        assert!(!first_client.is_closed());
+
+        // Shutting down marks the old client closed and clears the global slot.
+        thurm_iroh_shutdown();
+        assert!(first_client.is_closed());
+        assert!(client_slot().lock().is_none());
+        // Calling shutdown a second time is an idempotent no-op.
+        thurm_iroh_shutdown();
+
+        // Re-initializing with the same seed creates a brand-new live client.
+        let mut id2: *mut c_char = std::ptr::null_mut();
+        assert!(unsafe { thurm_iroh_init(seed.as_ptr(), 32, &mut id2, &mut err) });
+        assert!(err.is_null());
+        assert_eq!(take_c_string(id2), first_id);
+        let second_client = client_slot().lock().clone().expect("reinitialized client");
+        assert!(!second_client.is_closed());
+
+        // If the active client closes externally, `thurm_iroh_init` replaces it instead of
+        // reusing the closed endpoint.
+        second_client.shutdown();
+        assert!(second_client.is_closed());
+        let mut id3: *mut c_char = std::ptr::null_mut();
+        assert!(unsafe { thurm_iroh_init(seed.as_ptr(), 32, &mut id3, &mut err) });
+        assert!(err.is_null());
+        assert_eq!(take_c_string(id3), first_id);
+        let third_client = client_slot().lock().clone().expect("replaced closed client");
+        assert!(!third_client.is_closed());
+
         reset_for_test();
     }
 }
