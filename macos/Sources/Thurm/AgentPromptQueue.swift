@@ -45,6 +45,7 @@ final class AgentPromptQueue: ObservableObject {
     struct PaneQueueState: Equatable, Sendable {
         var queued: [QueuedReviewPrompt] = []
         var isSending: Bool = false
+        var isPaused: Bool = false
         var failedPrompt: FailedReviewPrompt? = nil
         var lastSuccessAt: Date? = nil
         var lastAgentName: String? = nil
@@ -165,11 +166,12 @@ final class AgentPromptQueue: ObservableObject {
     func dispatchNextIfReady(for pane: PaneKey) {
         var current = queues[pane] ?? PaneQueueState()
         guard !current.isSending,
+              !current.isPaused,
               current.failedPrompt == nil,
               !current.queued.isEmpty else { return }
         guard let agent = agentForPane(pane),
               agent.permission == nil,
-              agent.status == .idle || agent.status == .done || agent.status == .error else {
+              agent.status == .idle || agent.status == .done else {
             return
         }
         let next = current.queued.removeFirst()
@@ -183,6 +185,19 @@ final class AgentPromptQueue: ObservableObject {
             useSingleLine: false,
             completion: nil
         )
+    }
+
+    func pauseQueue(for pane: PaneKey) {
+        guard var current = queues[pane], !current.queued.isEmpty else { return }
+        current.isPaused = true
+        queues[pane] = current
+    }
+
+    func resumeQueue(for pane: PaneKey) {
+        guard var current = queues[pane], !current.queued.isEmpty else { return }
+        current.isPaused = false
+        queues[pane] = current
+        dispatchNextIfReady(for: pane)
     }
 
     func sendNextNow(for pane: PaneKey, completion: (@MainActor @Sendable (EnqueueResult) -> Void)? = nil) {
@@ -238,12 +253,16 @@ final class AgentPromptQueue: ObservableObject {
     func removeQueuedItem(id: UUID, for pane: PaneKey) {
         guard var current = queues[pane] else { return }
         current.queued.removeAll { $0.id == id }
+        if current.queued.isEmpty {
+            current.isPaused = false
+        }
         storeOrPrune(current, for: pane)
     }
 
     func clearQueue(for pane: PaneKey) {
         guard var current = queues[pane] else { return }
         current.queued.removeAll()
+        current.isPaused = false
         storeOrPrune(current, for: pane)
     }
 
@@ -262,11 +281,16 @@ final class AgentPromptQueue: ObservableObject {
             queues[key] = current
         }
 
+        if newStatus == .error {
+            pauseQueue(for: key)
+            return
+        }
+
         guard let newStatus, newPermission == nil else { return }
         let becameReadyFromBusy = (oldStatus == .working || oldStatus == .needsInput)
-            && (newStatus == .idle || newStatus == .done || newStatus == .error)
+            && (newStatus == .idle || newStatus == .done)
         let clearedPermission = oldPermission != nil
-            && (newStatus == .idle || newStatus == .done || newStatus == .error)
+            && (newStatus == .idle || newStatus == .done)
         if becameReadyFromBusy || clearedPermission {
             dispatchNextIfReady(for: key)
         }
@@ -283,6 +307,11 @@ final class AgentPromptQueue: ObservableObject {
         for pane in affectedPanes {
             let inFlight = inFlightDispatches.removeValue(forKey: pane)
             var state = queues[pane] ?? PaneQueueState()
+            var changed = false
+            if !state.queued.isEmpty {
+                state.isPaused = true
+                changed = true
+            }
             if state.isSending || inFlight != nil {
                 state.isSending = false
                 if let item = inFlight?.item {
@@ -292,10 +321,13 @@ final class AgentPromptQueue: ObservableObject {
                         kind: .other
                     )
                 }
-                queues[pane] = state
+                changed = true
                 if let completion = inFlight?.completion {
                     disconnectedCompletions.append { completion(.rejected("Disconnected")) }
                 }
+            }
+            if changed {
+                queues[pane] = state
             }
         }
         lastObservedStatus = lastObservedStatus.filter { $0.key.host != host }

@@ -293,6 +293,8 @@ final class ComposerDraftState {
     var draftText = ""
     var attachments: [AgentPendingAttachment] = []
     var composerBannerError: String? = nil
+    /// Monotonic generation bumped on send, clear, or replace so late async attachment decodes
+    /// never bleed into a newer draft.
     @ObservationIgnored private(set) var generation: UInt64 = 0
 
     func clear() {
@@ -300,6 +302,19 @@ final class ComposerDraftState {
         draftText = ""
         attachments = []
         composerBannerError = nil
+    }
+
+    func clearDraft() {
+        draftText = ""
+        attachments = []
+        generation &+= 1
+    }
+
+    func replaceDraft(text: String, attachments: [AgentPendingAttachment] = []) {
+        draftText = text
+        self.attachments = attachments
+        composerBannerError = nil
+        generation &+= 1
     }
 
     func restoreFailedSend(
@@ -468,6 +483,7 @@ extension View {
 final class AgentChatPaneViewModel: ObservableObject {
     let pane: PaneKey
     let composerDraft: ComposerDraftState
+    let launcherState = AgentLauncherState()
     let permissionState: AgentPanePermissionState
     @Published private(set) var stream: PaneAgentStream
     @Published private(set) var paneState: AgentPaneLiveState
@@ -515,6 +531,11 @@ final class AgentChatPaneViewModel: ObservableObject {
         permissionState.refresh(info: SessionManager.shared.panes[pane])
     }
 
+    func beginEditAndResend(text: String) {
+        composerDraft.replaceDraft(text: text)
+        composerFocusToken &+= 1
+    }
+
     @discardableResult
     func submitDraftIfAllowed(
         store: AgentStreamStore = .shared,
@@ -528,15 +549,17 @@ final class AgentChatPaneViewModel: ObservableObject {
 
         composerDraft.composerBannerError = nil
         if paneState.isWorking {
-            store.queuePrompt(pane: pane, text: text, attachments: attachments)
-            composerDraft.draftText = ""
-            composerDraft.attachments = []
+            let queued = store.queuePrompt(pane: pane, text: text, attachments: attachments)
+            if !queued {
+                composerDraft.composerBannerError = "Queue is full (max \(AgentPanePromptQueue.maxItems) items)."
+                return false
+            }
+            composerDraft.clearDraft()
             onScrollToBottom()
             return true
         }
 
-        composerDraft.draftText = ""
-        composerDraft.attachments = []
+        composerDraft.clearDraft()
         onScrollToBottom()
         let draftState = composerDraft
         let generation = draftState.generation
@@ -551,6 +574,46 @@ final class AgentChatPaneViewModel: ObservableObject {
             }
         }
         return true
+    }
+
+    func launchAgentFromDraft(service: AgentLauncherService = .shared) {
+        guard !paneState.hasAgent, !launcherState.isLaunching else { return }
+        guard let option = launcherState.selectedOption else {
+            let msg = AgentLauncherError.noOptionSelected.localizedDescription
+            launcherState.errorMessage = msg
+            composerDraft.composerBannerError = msg
+            return
+        }
+        let prompt = composerDraft.draftText
+        let model = launcherState.selectedModel
+        let mode = launcherState.selectedMode
+        let workspace = launcherState.workspaceMode
+
+        launcherState.isLaunching = true
+        launcherState.errorMessage = nil
+        composerDraft.composerBannerError = nil
+
+        let paneKey = pane
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await service.launch(
+                    sourcePane: paneKey,
+                    option: option,
+                    model: model,
+                    mode: mode,
+                    workspace: workspace,
+                    initialPrompt: prompt
+                )
+                self.launcherState.isLaunching = false
+                self.composerDraft.clearDraft()
+            } catch {
+                self.launcherState.isLaunching = false
+                let message = error.localizedDescription
+                self.launcherState.errorMessage = message
+                self.composerDraft.composerBannerError = message
+            }
+        }
     }
 
     var activeFindMatchID: String? {
@@ -974,14 +1037,14 @@ struct AgentChatPaneView: View {
                     stream: stream,
                     themeState: themeState,
                     paneState: paneState,
+                    launcherState: viewModel.launcherState,
                     horizontalPad: horizontalPad,
                     topScrollPadding: topScrollPadding,
                     activeFindMatchID: viewModel.activeFindMatchID,
                     scrollToBottomToken: viewModel.scrollToBottomToken,
                     scrollToItemRequest: viewModel.scrollToItemRequest,
                     onResend: { text in
-                        viewModel.composerDraft.draftText = text
-                        viewModel.composerFocusToken &+= 1
+                        viewModel.beginEditAndResend(text: text)
                     },
                     onForkSession: forkAgentSession,
                     onOpenLightbox: { items, index in
@@ -997,6 +1060,11 @@ struct AgentChatPaneView: View {
                     onStreamItemsCountChanged: {
                         if viewModel.isFindVisible && !viewModel.findQuery.isEmpty {
                             viewModel.updateFindMatches(in: stream.displayItems)
+                        }
+                    },
+                    onRefreshLauncherOptions: {
+                        Task { @MainActor in
+                            await viewModel.launcherState.loadOptions(for: pane.host)
                         }
                     }
                 )
@@ -1125,6 +1193,7 @@ struct AgentChatPaneView: View {
     }
 
     private func handleDropProviders(_ providers: [NSItemProvider]) -> Bool {
+        guard viewModel.paneState.hasAgent else { return false }
         let draft = viewModel.composerDraft
         return ComposerDraftState.handleDropProviders(
             providers,
@@ -1142,6 +1211,7 @@ private struct AgentChatTimelineView: View {
     @ObservedObject var stream: PaneAgentStream
     let themeState: AgentChatThemeState
     let paneState: AgentPaneLiveState
+    let launcherState: AgentLauncherState
     let horizontalPad: CGFloat
     let topScrollPadding: CGFloat
     let activeFindMatchID: String?
@@ -1156,6 +1226,7 @@ private struct AgentChatTimelineView: View {
     let onOpenFileDiff: ((String) -> Void)?
     let onScrollToBottom: () -> Void
     let onStreamItemsCountChanged: () -> Void
+    let onRefreshLauncherOptions: () -> Void
 
     @State private var expandedActivityGroups: Set<String> = []
     @State private var expandedThinking: Set<UInt64> = []
@@ -1287,6 +1358,15 @@ private struct AgentChatTimelineView: View {
                             }
                         }
 
+                        if paneState.hasAgent {
+                            AgentMacInlinePlanSection(
+                                pane: pane,
+                                streamItems: stream.items,
+                                chrome: currentChrome,
+                                typography: currentTypography
+                            )
+                        }
+
                         if liveToolState.isLiveWorking {
                             AgentMacLiveWorkingRow(
                                 activeToolLabel: liveToolState.activeToolLabel,
@@ -1335,6 +1415,11 @@ private struct AgentChatTimelineView: View {
                         proxy.scrollTo("bottom-anchor", anchor: .bottom)
                     }
                 }
+                .task(id: "\(pane.host)/\(paneState.hasAgent)") {
+                    if !paneState.hasAgent && !launcherState.hasLoadedOnce {
+                        await launcherState.loadOptions(for: pane.host)
+                    }
+                }
 
                 if !scrollPin.isPinnedToBottom && !stream.displayItems.isEmpty {
                     Button {
@@ -1375,36 +1460,15 @@ private struct AgentChatTimelineView: View {
     private func emptyTranscriptState(chrome: ChromePalette, typography: AgentChatTypography) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if !paneState.hasAgent {
-                VStack(alignment: .leading, spacing: 10) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "terminal")
-                            .font(.system(size: typography.emptyTitle, weight: .medium))
-                            .foregroundStyle(Color(nsColor: chrome.accent))
-                        Text("Shell Pane")
-                            .font(.system(size: typography.emptyTitle, weight: .semibold))
-                            .foregroundStyle(Color(nsColor: chrome.contentPrimary))
-                    }
-                    if let cwd = paneState.cwd, !cwd.isEmpty {
-                        Text(cwd)
-                            .font(.system(size: typography.caption, design: .monospaced))
-                            .foregroundStyle(Color(nsColor: chrome.contentTertiary))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    Text("No agent is running in this pane yet. Press ⌘J to open the terminal drawer below, or ⇧⌘M to return to Terminal.")
-                        .font(.system(size: typography.emptySubtitle))
-                        .foregroundStyle(Color(nsColor: chrome.contentSecondary))
-                }
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .fill(Color(nsColor: chrome.surface))
+                AgentMacNewChatLauncherView(
+                    pane: pane,
+                    cwd: paneState.cwd,
+                    gitRoot: paneState.gitRoot,
+                    launcherState: launcherState,
+                    chrome: chrome,
+                    typography: typography,
+                    onRefreshOptions: onRefreshLauncherOptions
                 )
-                .overlay {
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
-                }
             } else if let err = stream.error {
                 Text(err)
                     .font(.system(size: typography.notice))
@@ -1493,7 +1557,7 @@ private struct AgentMacTimelineRowView: View {
                     typography: typography,
                     store: store,
                     isSearchMatch: isSearchActiveMatch,
-                    onResend: { onResend(text) },
+                    onResend: onResend,
                     onForkSession: onForkSession,
                     onOpenLightbox: onOpenLightbox,
                     onQuickLookMedia: onQuickLookMedia
@@ -1680,70 +1744,84 @@ private struct AgentChatBottomStackView: View {
                 )
             }
 
-            if let queued = paneState.queuedPrompt {
-                AgentMacQueuedPromptPill(
-                    queued: queued,
-                    chrome: currentChrome,
-                    typography: currentTypography,
-                    onSendNow: {
-                        let generation = draftState.generation
-                        store.sendQueuedPromptNow(pane: pane) { result in
-                            guard draftState.generation == generation else { return }
-                            if case .failure(let err) = result {
-                                draftState.composerBannerError = err.message
-                            }
-                        }
-                    },
-                    onEdit: {
-                        if let restored = store.takeQueuedPromptForEditing(for: pane) {
-                            draftState.draftText = restored.text
-                            draftState.attachments = restored.attachments
-                            onRequestComposerFocus()
-                        }
-                    },
-                    onCancel: {
-                        store.cancelQueuedPrompt(for: pane)
-                    }
-                )
-            }
-
             AgentMacComposerBannerErrorView(
                 draftState: draftState,
                 chrome: currentChrome,
                 typography: currentTypography
             )
 
-            AgentMacComposerView(
-                pane: pane,
-                agentName: paneState.agentName,
-                isAgentAvailable: paneState.hasAgent,
-                isWorking: paneState.isWorking,
-                isSending: paneState.isSending,
-                chrome: currentChrome,
-                typography: currentTypography,
-                store: store,
-                draftState: draftState,
-                focusToken: composerFocusToken,
-                onRegisterTextView: onRegisterComposerTextView,
-                onFocusPane: onFocusPane,
-                onError: ComposerDraftState.makeErrorReporter(for: draftState),
-                onSend: handleSendOrQueue,
-                onInterrupt: {
-                    let generation = draftState.generation
-                    store.interruptAgent(pane: pane) { err in
-                        guard draftState.generation == generation else { return }
-                        if let err { draftState.composerBannerError = err }
-                    }
-                },
-                onQuickLookAttachment: { att in
-                    if let url = att.localURL {
-                        onQuickLookPath(url.path)
-                    } else if let data = att.imageData,
-                              let temp = store.materializeQLTempFile(for: pane, data: data, mimeType: att.mimeType, preferredName: att.filename) {
-                        onQuickLookPath(temp.path)
-                    }
+            VStack(spacing: 0) {
+                if !paneState.promptQueue.isEmpty {
+                    AgentMacQueueTrayView(
+                        queue: paneState.promptQueue,
+                        isSending: paneState.isSending,
+                        chrome: currentChrome,
+                        typography: currentTypography,
+                        onPause: {
+                            store.pauseQueue(for: pane, reason: .user)
+                        },
+                        onResume: {
+                            store.resumeQueue(for: pane)
+                        },
+                        onClear: {
+                            store.clearQueuedPrompts(for: pane)
+                        },
+                        onSendNow: { id in
+                            let generation = draftState.generation
+                            store.sendQueuedPromptNow(pane: pane, id: id) { result in
+                                guard draftState.generation == generation else { return }
+                                if case .failure(let err) = result {
+                                    draftState.composerBannerError = err.message
+                                }
+                            }
+                        },
+                        onSaveEdit: { id, newText in
+                            if !store.updateQueuedPrompt(id: id, text: newText, for: pane) {
+                                draftState.composerBannerError = "Queued prompt cannot be empty."
+                            }
+                        },
+                        onRemove: { id in
+                            store.removeQueuedPrompt(id: id, for: pane)
+                        }
+                    )
                 }
-            )
+
+                AgentMacComposerView(
+                    pane: pane,
+                    agentName: paneState.agentName,
+                    isAgentAvailable: paneState.hasAgent,
+                    isWorking: paneState.isWorking,
+                    isSending: paneState.isSending,
+                    hasQueuedTrayDocked: !paneState.promptQueue.isEmpty,
+                    launcherState: viewModel.launcherState,
+                    chrome: currentChrome,
+                    typography: currentTypography,
+                    store: store,
+                    draftState: draftState,
+                    focusToken: composerFocusToken,
+                    onRegisterTextView: onRegisterComposerTextView,
+                    onFocusPane: onFocusPane,
+                    onError: ComposerDraftState.makeErrorReporter(for: draftState),
+                    onSend: handleSendOrQueue,
+                    onInterrupt: {
+                        store.interruptAgent(pane: pane) { err in
+                            if let err { draftState.composerBannerError = err }
+                        }
+                    },
+                    onQuickSlashCommand: { cmd in
+                        draftState.replaceDraft(text: cmd + " ")
+                        onRequestComposerFocus()
+                    },
+                    onQuickLookAttachment: { att in
+                        if let url = att.localURL {
+                            onQuickLookPath(url.path)
+                        } else if let data = att.imageData,
+                                  let temp = store.materializeQLTempFile(for: pane, data: data, mimeType: att.mimeType, preferredName: att.filename) {
+                            onQuickLookPath(temp.path)
+                        }
+                    }
+                )
+            }
         }
         .frame(maxWidth: 740)
         .padding(.horizontal, horizontalPad)
@@ -1774,7 +1852,11 @@ private struct AgentChatBottomStackView: View {
     }
 
     private func handleSendOrQueue() {
-        viewModel.submitDraftIfAllowed(store: store, onScrollToBottom: onScrollToBottom)
+        if paneState.hasAgent {
+            viewModel.submitDraftIfAllowed(store: store, onScrollToBottom: onScrollToBottom)
+        } else {
+            viewModel.launchAgentFromDraft()
+        }
     }
 }
 
@@ -1899,7 +1981,7 @@ private struct AgentMacUserTurnView: View {
     let typography: AgentChatTypography
     let store: AgentStreamStore
     let isSearchMatch: Bool
-    let onResend: () -> Void
+    let onResend: (String) -> Void
     let onForkSession: () -> Void
     let onOpenLightbox: ([AgentMediaRef], Int) -> Void
     let onQuickLookMedia: (AgentMediaRef) -> Void
@@ -1996,11 +2078,14 @@ private struct AgentMacUserTurnView: View {
             }
 
             if isHovered {
+                let resendPayload = cleanedText.isEmpty ? text : cleanedText
                 HStack(spacing: 2) {
                     hoverActionButton(symbol: "doc.on.doc", help: "Copy Prompt") {
                         PasteboardCache.shared.writeString(text)
                     }
-                    hoverActionButton(symbol: "arrow.uturn.up", help: "Resend to Composer", action: onResend)
+                    hoverActionButton(symbol: "arrow.uturn.up", help: "Edit & Resend") {
+                        onResend(resendPayload)
+                    }
                     hoverActionButton(symbol: "arrow.triangle.branch", help: "Fork Session From Here", action: onForkSession)
                 }
                 .padding(.horizontal, 4)
@@ -2019,6 +2104,7 @@ private struct AgentMacUserTurnView: View {
         }
         .onHover { isHovered = $0 }
         .contextMenu {
+            let resendPayload = cleanedText.isEmpty ? text : cleanedText
             Button("Copy Prompt") {
                 PasteboardCache.shared.writeString(text)
             }
@@ -2027,7 +2113,9 @@ private struct AgentMacUserTurnView: View {
                     PasteboardCache.shared.writeString(firstPath)
                 }
             }
-            Button("Resend", action: onResend)
+            Button("Edit & Resend") {
+                onResend(resendPayload)
+            }
             Button("Fork Session From Here", action: onForkSession)
         }
     }
@@ -2221,6 +2309,11 @@ private struct AgentMacAssistantTurnView: View {
                     }
                     .padding(10)
                     .frame(minWidth: 260, maxWidth: 360)
+                }
+                if let tokenSummary = summary.tokenSummary, !tokenSummary.isEmpty {
+                    Text("· \(tokenSummary)")
+                        .font(.system(size: typography.metadata))
+                        .foregroundStyle(Color(nsColor: chrome.contentTertiary))
                 }
             }
         }
@@ -3215,6 +3308,39 @@ private struct AgentMacActivityRailView: View {
                         .padding(.vertical, 4)
                 }
                 .padding(.top, 2)
+            } else if let failedRun = group.toolRuns.last(where: { $0.completed && $0.isError }) {
+                Button(action: onToggleExpand) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: typography.metadata))
+                            .foregroundStyle(Color(nsColor: chrome.danger))
+                        Text(AgentChatActivityGroup.actionLabel(for: failedRun, active: false, gitRoot: gitRoot, cwd: cwd))
+                            .font(.system(size: typography.caption, weight: .medium))
+                            .foregroundStyle(Color(nsColor: chrome.danger))
+                            .lineLimit(1)
+                        if let output = failedRun.output?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           let firstLine = output.split(separator: "\n", maxSplits: 1).first,
+                           !firstLine.isEmpty {
+                            Text("— \(firstLine)")
+                                .font(.system(size: typography.caption, design: .monospaced))
+                                .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 5)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color(nsColor: chrome.danger).opacity(chrome.isDark ? 0.12 : 0.08))
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .strokeBorder(Color(nsColor: chrome.danger).opacity(0.3), lineWidth: 0.5)
+                    }
+                }
+                .buttonStyle(.plain)
             }
         }
         .padding(.vertical, 2)
@@ -4031,58 +4157,207 @@ private struct AgentMacNeedsInputCard: View {
     }
 }
 
-private struct AgentMacQueuedPromptPill: View {
-    let queued: AgentQueuedPrompt
+/// Docked T3-style multi-item follow-up queue tray (`QueuedRunsControl` cadence) placed flush
+/// above the unified composer card.
+private struct AgentMacQueueTrayView: View {
+    let queue: AgentPanePromptQueue
+    let isSending: Bool
     let chrome: ChromePalette
     let typography: AgentChatTypography
-    let onSendNow: () -> Void
-    let onEdit: () -> Void
-    let onCancel: () -> Void
+    let onPause: () -> Void
+    let onResume: () -> Void
+    let onClear: () -> Void
+    let onSendNow: (UUID) -> Void
+    let onSaveEdit: (UUID, String) -> Void
+    let onRemove: (UUID) -> Void
+
+    @State private var editingID: UUID? = nil
+    @State private var editingText: String = ""
 
     var body: some View {
-        HStack(spacing: 10) {
-            Image(systemName: "clock")
-                .font(.system(size: typography.caption))
-                .foregroundStyle(Color(nsColor: chrome.accent))
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Queued follow-up")
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Image(systemName: queue.isPaused ? "pause.circle.fill" : "clock")
+                    .font(.system(size: typography.caption, weight: .semibold))
+                    .foregroundStyle(Color(nsColor: queue.isPaused ? chrome.warning : chrome.accent))
+
+                Text(queue.isPaused
+                     ? (queue.pauseReason?.label ?? "Queue paused")
+                     : "\(queue.items.count) queued follow-up\(queue.items.count == 1 ? "" : "s")")
                     .font(.system(size: typography.metadata, weight: .semibold))
-                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
-                Text(queued.text.isEmpty ? "\(queued.attachments.count) image(s)" : queued.text)
+                    .foregroundStyle(Color(nsColor: queue.isPaused ? chrome.warning : chrome.contentSecondary))
+                    .lineLimit(1)
+
+                Text("\(queue.items.count)/\(AgentPanePromptQueue.maxItems)")
+                    .font(.system(size: typography.scaled(10), weight: .medium).monospacedDigit())
+                    .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(
+                        Capsule().fill(Color(nsColor: chrome.control))
+                    )
+
+                Spacer()
+
+                Button(queue.isPaused ? "Resume" : "Pause", action: queue.isPaused ? onResume : onPause)
+                    .font(.system(size: typography.caption, weight: .semibold))
+                    .foregroundStyle(Color(nsColor: queue.isPaused ? chrome.accent : chrome.contentSecondary))
+                    .buttonStyle(.plain)
+
+                Button("Clear", action: onClear)
+                    .font(.system(size: typography.caption, weight: .medium))
+                    .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                    .buttonStyle(.plain)
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(queue.items.enumerated()), id: \.element.id) { idx, item in
+                    queuedRow(index: idx, item: item)
+                }
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+        .background(
+            UnevenRoundedRectangle(
+                topLeadingRadius: 12,
+                bottomLeadingRadius: 0,
+                bottomTrailingRadius: 0,
+                topTrailingRadius: 12,
+                style: .continuous
+            )
+            .fill(Color(nsColor: chrome.surfaceRaised))
+        )
+        .overlay {
+            UnevenRoundedRectangle(
+                topLeadingRadius: 12,
+                bottomLeadingRadius: 0,
+                bottomTrailingRadius: 0,
+                topTrailingRadius: 12,
+                style: .continuous
+            )
+            .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
+        }
+        .onChange(of: queue.items) { _, items in
+            if let currentEditing = editingID, !items.contains(where: { $0.id == currentEditing }) {
+                editingID = nil
+                editingText = ""
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func queuedRow(index: Int, item: AgentQueuedPrompt) -> some View {
+        let isEditing = editingID == item.id
+        HStack(spacing: 8) {
+            Text("\(index + 1)")
+                .font(.system(size: typography.scaled(10), weight: .semibold).monospacedDigit())
+                .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                .frame(width: 16, height: 16)
+                .background(
+                    Circle().fill(Color(nsColor: chrome.control))
+                )
+
+            if isEditing {
+                TextField("Edit queued prompt…", text: $editingText)
+                    .textFieldStyle(.plain)
                     .font(.system(size: typography.activity))
                     .foregroundStyle(Color(nsColor: chrome.contentPrimary))
-                    .lineLimit(1)
-            }
-            Spacer()
-            Button("Send now", action: onSendNow)
-                .font(.system(size: typography.caption, weight: .medium))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color(nsColor: chrome.surface))
+                    )
+                    .overlay {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .strokeBorder(Color(nsColor: chrome.accent), lineWidth: 0.75)
+                    }
+                    .onSubmit {
+                        commitInlineEdit(for: item.id)
+                    }
+
+                Button("Save") {
+                    commitInlineEdit(for: item.id)
+                }
+                .font(.system(size: typography.caption, weight: .semibold))
                 .foregroundStyle(Color(nsColor: chrome.accent))
                 .buttonStyle(.plain)
-            Button("Edit", action: onEdit)
+
+                Button("Cancel") {
+                    editingID = nil
+                    editingText = ""
+                }
+                .font(.system(size: typography.caption, weight: .medium))
+                .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                .buttonStyle(.plain)
+            } else {
+                HStack(spacing: 6) {
+                    Text(item.text.isEmpty ? "\(item.attachments.count) image(s)" : item.text)
+                        .font(.system(size: typography.activity))
+                        .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    if !item.attachments.isEmpty && !item.text.isEmpty {
+                        Label("\(item.attachments.count)", systemImage: "photo")
+                            .font(.system(size: typography.scaled(10), weight: .medium))
+                            .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                Button("Send now") {
+                    onSendNow(item.id)
+                }
+                .font(.system(size: typography.caption, weight: .medium))
+                .foregroundStyle(Color(nsColor: isSending ? chrome.contentDisabled : chrome.accent))
+                .buttonStyle(.plain)
+                .disabled(isSending)
+
+                Button("Edit") {
+                    editingID = item.id
+                    editingText = item.text
+                }
                 .font(.system(size: typography.caption, weight: .medium))
                 .foregroundStyle(Color(nsColor: chrome.contentSecondary))
                 .buttonStyle(.plain)
-            Button(action: onCancel) {
-                Image(systemName: "xmark")
-                    .font(.system(size: 10.5, weight: .medium))
-                    .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+
+                Button {
+                    onRemove(item.id)
+                } label: {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                        .frame(width: 18, height: 18)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help("Remove queued follow-up")
             }
-            .buttonStyle(.plain)
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 6)
+        .padding(.vertical, 4)
         .background(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color(nsColor: chrome.surfaceRaised))
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Color(nsColor: chrome.surface).opacity(0.6))
         )
-        .overlay {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
-        }
+    }
+
+    private func commitInlineEdit(for id: UUID) {
+        let updated = editingText
+        editingID = nil
+        editingText = ""
+        onSaveEdit(id, updated)
     }
 }
 
-// MARK: - Native Composer (`NSTextView` with Enter / Shift+Enter / IME / @file / /slash / Paste)
+// MARK: - Native Composer (`NSTextView` with Enter / Shift+Enter / IME / @file / /slash / $skill / Paste)
+
+struct AgentSkillHint: Identifiable, Equatable, Sendable {
+    let skill: String
+    let summary: String
+    var id: String { skill }
+}
 
 struct AgentChatHandoffMenu: View {
     let pane: PaneKey
@@ -4108,20 +4383,38 @@ struct AgentChatHandoffMenu: View {
         return HandOffSheetModel(sourcePane: pane, mode: mode)
     }
 
+    func worktreeSheetModel() -> HandOffSheetModel? {
+        guard let model = sheetModel(for: .continue) else { return nil }
+        model.createNewWorktree = true
+        return model
+    }
+
     var body: some View {
-        Menu("Hand Off") {
+        Menu {
             ForEach([WireHandoffMode.continue, .review], id: \.rawValue) { mode in
                 Button("\(mode.label)…") {
                     guard let model = sheetModel(for: mode) else { return }
                     CrossAgentHandoffCoordinator.shared.showHandOffSheet(model)
                 }
             }
+            Divider()
+            Button("Fork in Worktree…") {
+                guard let model = worktreeSheetModel() else { return }
+                CrossAgentHandoffCoordinator.shared.showHandOffSheet(model)
+            }
+        } label: {
+            HStack(spacing: 4) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: 11, weight: .medium))
+                Text("Hand off")
+                    .font(.system(size: 11.5, weight: .medium))
+            }
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
         .disabled(!enabled)
         .onReceive(availability()) { enabled = $0 }
-        .help("Continue or review this chat with another agent")
+        .help("Continue, review, or fork this chat in a new worktree")
     }
 }
 
@@ -4131,6 +4424,8 @@ private struct AgentMacComposerView: View {
     let isAgentAvailable: Bool
     let isWorking: Bool
     let isSending: Bool
+    let hasQueuedTrayDocked: Bool
+    @Bindable var launcherState: AgentLauncherState
     let chrome: ChromePalette
     let typography: AgentChatTypography
     let store: AgentStreamStore
@@ -4141,6 +4436,7 @@ private struct AgentMacComposerView: View {
     let onError: @MainActor (String) -> Void
     let onSend: @MainActor () -> Void
     let onInterrupt: @MainActor () -> Void
+    let onQuickSlashCommand: @MainActor (String) -> Void
     let onQuickLookAttachment: @MainActor (AgentPendingAttachment) -> Void
 
     @State private var composerHeight: CGFloat = 24
@@ -4152,15 +4448,26 @@ private struct AgentMacComposerView: View {
     private enum AutocompleteMode: Equatable {
         case file(range: NSRange, query: String)
         case slash(query: String)
+        case skill(range: NSRange, query: String)
     }
 
     private static let slashCommands: [AgentSlashHint] = [
-        AgentSlashHint(command: "/clear", summary: "Clear conversation context"),
-        AgentSlashHint(command: "/compact", summary: "Compact transcript summary"),
         AgentSlashHint(command: "/model", summary: "Switch or inspect active model"),
+        AgentSlashHint(command: "/plan", summary: "Toggle or request planning mode"),
+        AgentSlashHint(command: "/compact", summary: "Compact transcript summary"),
+        AgentSlashHint(command: "/clear", summary: "Clear conversation context"),
         AgentSlashHint(command: "/status", summary: "Show session status"),
         AgentSlashHint(command: "/review", summary: "Review recent changes"),
         AgentSlashHint(command: "/help", summary: "Show agent help"),
+    ]
+
+    private static let skillHints: [AgentSkillHint] = [
+        AgentSkillHint(skill: "$plan", summary: "Design a step-by-step plan before editing"),
+        AgentSkillHint(skill: "$review", summary: "Audit diff for bugs and regressions"),
+        AgentSkillHint(skill: "$test", summary: "Write and run targeted tests"),
+        AgentSkillHint(skill: "$debug", summary: "Trace root cause and verify fix"),
+        AgentSkillHint(skill: "$refactor", summary: "Simplify structure without behavior change"),
+        AgentSkillHint(skill: "$docs", summary: "Update documentation and examples"),
     ]
 
     private var filteredSlashHints: [AgentSlashHint] {
@@ -4170,10 +4477,18 @@ private struct AgentMacComposerView: View {
         return Self.slashCommands.filter { $0.command.hasPrefix(q) }
     }
 
+    private var filteredSkillHints: [AgentSkillHint] {
+        guard case .skill(_, let query) = autocompleteMode else { return [] }
+        if query.isEmpty { return Self.skillHints }
+        let q = "$" + query.lowercased()
+        return Self.skillHints.filter { $0.skill.hasPrefix(q) }
+    }
+
     private var activeSuggestionCount: Int {
         switch autocompleteMode {
         case .file: pathSuggestions.count
         case .slash: filteredSlashHints.count
+        case .skill: filteredSkillHints.count
         case nil: 0
         }
     }
@@ -4182,15 +4497,35 @@ private struct AgentMacComposerView: View {
         activeSuggestionCount > 0
     }
 
+    private var hasDraftContent: Bool {
+        !draftState.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draftState.attachments.isEmpty
+    }
+
     private var canSend: Bool {
-        isAgentAvailable && !isSending && (!draftState.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draftState.attachments.isEmpty)
+        if isAgentAvailable {
+            return !isSending && hasDraftContent
+        }
+        return !launcherState.isLaunching && launcherState.selectedOption?.available == true
     }
 
     private var placeholderText: String {
         if !isAgentAvailable {
-            return "Start an agent in Terminal to send prompts…"
+            if let opt = launcherState.selectedOption {
+                return "Start a chat with \(opt.name)…"
+            }
+            return "Select an agent above and type your first prompt…"
         }
-        return isWorking ? "Queue a follow-up for \(agentName)…" : "Message \(agentName)…"
+        return isWorking ? "Queue a follow-up for \(agentName)…" : "Message \(agentName)… (@file, /command, $skill)"
+    }
+
+    private var cardShape: UnevenRoundedRectangle {
+        UnevenRoundedRectangle(
+            topLeadingRadius: hasQueuedTrayDocked ? 0 : 14,
+            bottomLeadingRadius: 14,
+            bottomTrailingRadius: 14,
+            topTrailingRadius: hasQueuedTrayDocked ? 0 : 14,
+            style: .continuous
+        )
     }
 
     var body: some View {
@@ -4212,83 +4547,254 @@ private struct AgentMacComposerView: View {
                     .scrollIndicators(.hidden)
                 }
 
-                HStack(alignment: .bottom, spacing: 8) {
-                    Button {
-                        pickImageFiles()
-                    } label: {
-                        Image(systemName: "paperclip")
-                            .font(.system(size: 13.5, weight: .medium))
-                            .foregroundStyle(Color(nsColor: isAgentAvailable ? chrome.contentSecondary : chrome.contentDisabled))
-                            .frame(width: 26, height: 26)
-                            .contentShape(Rectangle())
+                ZStack(alignment: .topLeading) {
+                    if draftState.draftText.isEmpty {
+                        Text(placeholderText)
+                            .font(.system(size: typography.composer))
+                            .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                            .padding(.top, 2)
+                            .allowsHitTesting(false)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(!isAgentAvailable)
-                    .help(isAgentAvailable ? "Attach image" : "Start an agent to attach images")
-
-                    AgentChatHandoffMenu(pane: pane)
-
-                    ZStack(alignment: .topLeading) {
-                        if draftState.draftText.isEmpty {
-                            Text(placeholderText)
-                                .font(.system(size: typography.composer))
-                                .foregroundStyle(Color(nsColor: chrome.contentTertiary))
-                                .padding(.top, 2)
-                                .allowsHitTesting(false)
+                    AgentMacComposerTextView(
+                        text: $draftState.draftText,
+                        measuredHeight: $composerHeight,
+                        focusToken: focusToken,
+                        isAutocompleteOpen: isAutocompleteOpen,
+                        chrome: chrome,
+                        typography: typography,
+                        onRegisterTextView: onRegisterTextView,
+                        onFocusPane: onFocusPane,
+                        onSend: onSend,
+                        onPasteImages: { dataList, urls in
+                            attachPasted(dataList: dataList, urls: urls)
+                        },
+                        onAutocompleteCommand: { action in
+                            handleAutocompleteAction(action)
+                        },
+                        onTextOrSelectionChanged: { text, selection in
+                            updateAutocompleteTrigger(text: text, cursorLocation: selection.location)
                         }
-                        AgentMacComposerTextView(
-                            text: $draftState.draftText,
-                            measuredHeight: $composerHeight,
-                            focusToken: focusToken,
-                            isAutocompleteOpen: isAutocompleteOpen,
-                            chrome: chrome,
-                            typography: typography,
-                            onRegisterTextView: onRegisterTextView,
-                            onFocusPane: onFocusPane,
-                            onSend: onSend,
-                            onPasteImages: { dataList, urls in
-                                attachPasted(dataList: dataList, urls: urls)
-                            },
-                            onAutocompleteCommand: { action in
-                                handleAutocompleteAction(action)
-                            },
-                            onTextOrSelectionChanged: { text, selection in
-                                updateAutocompleteTrigger(text: text, cursorLocation: selection.location)
-                            }
-                        )
-                        .frame(height: min(max(composerHeight, typography.scaled(22)), typography.scaled(140)))
-                    }
-
-                    if isWorking {
-                        Button(action: onInterrupt) {
-                            Image(systemName: "stop.circle.fill")
-                                .font(.system(size: 20))
-                                .foregroundStyle(Color(nsColor: chrome.danger))
-                        }
-                        .buttonStyle(.plain)
-                        .help("Stop agent")
-                    }
-
-                    Button(action: onSend) {
-                        Image(systemName: isWorking ? "text.append" : "arrow.up.circle.fill")
-                            .font(.system(size: isWorking ? 15 : 21, weight: .semibold))
-                            .foregroundStyle(Color(nsColor: canSend ? chrome.accent : chrome.contentDisabled))
-                    }
-                    .buttonStyle(.plain)
-                    .disabled(!canSend)
-                    .help(isWorking ? "Queue prompt (Enter)" : "Send prompt (Enter)")
+                    )
+                    .frame(height: min(max(composerHeight, typography.scaled(24)), typography.scaled(140)))
                 }
+
+                Rectangle()
+                    .fill(Color(nsColor: chrome.stroke).opacity(0.65))
+                    .frame(height: 0.5)
+
+                composerFooterRow
             }
             .padding(.horizontal, 12)
-            .padding(.vertical, 9)
+            .padding(.top, 10)
+            .padding(.bottom, 8)
             .background(
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .fill(Color(nsColor: chrome.surface))
+                cardShape.fill(Color(nsColor: chrome.surface))
             )
             .overlay {
-                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                    .strokeBorder(Color(nsColor: chrome.strokeStrong), lineWidth: 0.5)
+                cardShape.strokeBorder(Color(nsColor: chrome.strokeStrong), lineWidth: 0.5)
             }
+        }
+    }
+
+    private var composerFooterRow: some View {
+        HStack(spacing: 8) {
+            Button {
+                pickImageFiles()
+            } label: {
+                Image(systemName: "plus")
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Color(nsColor: isAgentAvailable ? chrome.contentSecondary : chrome.contentDisabled))
+                    .frame(width: 24, height: 24)
+                    .background(
+                        Circle().fill(Color(nsColor: chrome.surfaceRaised))
+                    )
+                    .overlay {
+                        Circle().strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
+                    }
+            }
+            .buttonStyle(.plain)
+            .disabled(!isAgentAvailable)
+            .help(isAgentAvailable ? "Attach image" : "Launch an agent to attach images")
+
+            agentAndModelPill
+
+            if isAgentAvailable {
+                AgentChatHandoffMenu(pane: pane)
+                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+            }
+
+            Spacer(minLength: 4)
+
+            if isWorking {
+                Button(action: onInterrupt) {
+                    HStack(spacing: 4) {
+                        Image(systemName: "stop.fill")
+                            .font(.system(size: 9.5, weight: .bold))
+                        Text("Stop")
+                            .font(.system(size: typography.caption, weight: .semibold))
+                    }
+                    .foregroundStyle(Color(nsColor: chrome.danger))
+                    .padding(.horizontal, 9)
+                    .padding(.vertical, 4)
+                    .background(
+                        Capsule().fill(Color(nsColor: chrome.danger).opacity(chrome.isDark ? 0.16 : 0.11))
+                    )
+                    .overlay {
+                        Capsule().strokeBorder(Color(nsColor: chrome.danger).opacity(0.35), lineWidth: 0.5)
+                    }
+                }
+                .buttonStyle(.plain)
+                .help("Stop active agent turn")
+            }
+
+            Button(action: onSend) {
+                HStack(spacing: 4) {
+                    if !isAgentAvailable && launcherState.isLaunching {
+                        ProgressView().controlSize(.mini)
+                    } else {
+                        Image(systemName: sendButtonSymbol)
+                            .font(.system(size: 11.5, weight: .semibold))
+                    }
+                    Text(sendButtonTitle)
+                        .font(.system(size: typography.caption, weight: .semibold))
+                }
+                .foregroundStyle(canSend ? Color.white : Color(nsColor: chrome.contentDisabled))
+                .padding(.horizontal, 11)
+                .padding(.vertical, 5)
+                .background(
+                    Capsule().fill(Color(nsColor: canSend ? chrome.accent : chrome.control))
+                )
+            }
+            .buttonStyle(.plain)
+            .disabled(!canSend)
+            .help(sendButtonHelp)
+        }
+    }
+
+    private var sendButtonSymbol: String {
+        if !isAgentAvailable { return "play.fill" }
+        return isWorking ? "text.append" : "arrow.up"
+    }
+
+    private var sendButtonTitle: String {
+        if !isAgentAvailable {
+            return launcherState.isLaunching ? "Starting…" : "Start"
+        }
+        return isWorking ? "Queue" : "Send"
+    }
+
+    private var sendButtonHelp: String {
+        if !isAgentAvailable {
+            return "Launch agent and send prompt (Enter)"
+        }
+        return isWorking ? "Queue follow-up prompt (Enter)" : "Send prompt (Enter)"
+    }
+
+    @ViewBuilder
+    private var agentAndModelPill: some View {
+        if isAgentAvailable {
+            Menu {
+                Button("/model — Switch model") { onQuickSlashCommand("/model") }
+                Button("/plan — Plan mode") { onQuickSlashCommand("/plan") }
+                Button("/compact — Compact transcript") { onQuickSlashCommand("/compact") }
+                Divider()
+                Button("/clear — Clear context") { onQuickSlashCommand("/clear") }
+            } label: {
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(Color(nsColor: isWorking ? chrome.accent : chrome.success))
+                        .frame(width: 6, height: 6)
+                    Text(agentName)
+                        .font(.system(size: typography.caption, weight: .medium))
+                        .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule().fill(Color(nsColor: chrome.surfaceRaised))
+                )
+                .overlay {
+                    Capsule().strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
+                }
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .help("Quick agent commands (/model, /plan, /compact)")
+        } else {
+            let labelText: String = {
+                guard let opt = launcherState.selectedOption else { return "Select Agent" }
+                var parts = [opt.name]
+                if let model = launcherState.selectedModel, !model.isEmpty {
+                    parts.append(model)
+                }
+                if launcherState.selectedMode != .standard {
+                    parts.append(launcherState.selectedMode.displayLabel)
+                }
+                return parts.joined(separator: " · ")
+            }()
+
+            Menu {
+                if !launcherState.options.isEmpty {
+                    Section("Agent") {
+                        ForEach(launcherState.options) { opt in
+                            Button {
+                                launcherState.selectPreset(opt.preset, host: pane.host)
+                            } label: {
+                                if launcherState.selectedOption?.preset == opt.preset {
+                                    Label(opt.name, systemImage: "checkmark")
+                                } else {
+                                    Text(opt.available ? opt.name : "\(opt.name) (Unavailable)")
+                                }
+                            }
+                            .disabled(!opt.available)
+                        }
+                    }
+                }
+                if !launcherState.availableModels.isEmpty {
+                    Section("Model") {
+                        Button("Default") { launcherState.selectModel(nil) }
+                        ForEach(launcherState.availableModels, id: \.self) { model in
+                            Button(model) { launcherState.selectModel(model) }
+                        }
+                    }
+                }
+                if launcherState.availableModes.count > 1 {
+                    Section("Mode") {
+                        ForEach(launcherState.availableModes) { mode in
+                            Button(mode.displayLabel) { launcherState.selectMode(mode) }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(Color(nsColor: chrome.accent))
+                    Text(labelText)
+                        .font(.system(size: typography.caption, weight: .medium))
+                        .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                        .lineLimit(1)
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 8.5, weight: .semibold))
+                        .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 4)
+                .background(
+                    Capsule().fill(Color(nsColor: chrome.surfaceRaised))
+                )
+                .overlay {
+                    Capsule().strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
+                }
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+            .disabled(launcherState.options.isEmpty || launcherState.isLaunching)
+            .help("Choose agent, model, and mode")
         }
     }
 
@@ -4331,6 +4837,31 @@ private struct AgentMacComposerView: View {
                             Text(hint.command)
                                 .font(.system(size: 12, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(Color(nsColor: chrome.accent))
+                            Text(hint.summary)
+                                .font(.system(size: 12))
+                                .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                                .lineLimit(1)
+                            Spacer()
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(idx == selectedSuggestionIndex ? Color(nsColor: chrome.controlSelected) : Color.clear)
+                        )
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                }
+            case .skill:
+                ForEach(Array(filteredSkillHints.prefix(8).enumerated()), id: \.element.id) { idx, hint in
+                    Button {
+                        acceptSuggestion(at: idx)
+                    } label: {
+                        HStack(spacing: 10) {
+                            Text(hint.skill)
+                                .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(Color(nsColor: chrome.info))
                             Text(hint.summary)
                                 .font(.system(size: 12))
                                 .foregroundStyle(Color(nsColor: chrome.contentSecondary))
@@ -4441,6 +4972,15 @@ private struct AgentMacComposerView: View {
             guard visible.indices.contains(idx) else { return }
             draftState.draftText = visible[idx].command + " "
             autocompleteMode = nil
+        case .skill(let range, _):
+            let visible = Array(filteredSkillHints.prefix(8))
+            guard visible.indices.contains(idx) else { return }
+            let chosen = visible[idx].skill
+            let ns = draftState.draftText as NSString
+            if range.location != NSNotFound, range.location + range.length <= ns.length {
+                draftState.draftText = ns.replacingCharacters(in: range, with: "\(chosen) ")
+            }
+            autocompleteMode = nil
         case nil:
             break
         }
@@ -4460,6 +5000,21 @@ private struct AgentMacComposerView: View {
             pathSuggestions = []
             selectedSuggestionIndex = 0
             return
+        }
+
+        // `$skill` trigger before cursor
+        if let dollarRange = prefix.range(of: "$", options: .backwards) {
+            let afterDollar = String(prefix[dollarRange.upperBound...])
+            let validBoundary = dollarRange.lowerBound == prefix.startIndex
+                || prefix[prefix.index(before: dollarRange.lowerBound)].isWhitespace
+            if validBoundary, !afterDollar.contains(where: \.isWhitespace) {
+                let utf16Start = prefix[..<dollarRange.lowerBound].utf16.count
+                let replaceRange = NSRange(location: utf16Start, length: clampedCursor - utf16Start)
+                autocompleteMode = .skill(range: replaceRange, query: afterDollar)
+                pathSuggestions = []
+                selectedSuggestionIndex = 0
+                return
+            }
         }
 
         // `@file` mention before cursor
@@ -4497,6 +5052,7 @@ private struct AgentMacComposerView: View {
     }
 
     private func attachPasted(dataList: [Data], urls: [URL]) {
+        guard isAgentAvailable else { return }
         ComposerDraftState.attach(dataList: dataList, urls: urls, to: draftState, onError: onError)
     }
 }

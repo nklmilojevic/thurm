@@ -1312,14 +1312,27 @@ struct AgentChatActivityGroup: Identifiable, Equatable, Sendable {
     }
 }
 
-/// Summary metadata for a completed turn shown on the assistant footer (`N steps · Xs · M files`).
+/// Summary metadata for a completed turn shown on the assistant footer (`N steps · Xs · M files · tokens`).
 struct AgentTurnSummary: Equatable, Sendable {
     let stepCount: Int
     let elapsedSeconds: TimeInterval?
     let editedFiles: [String]
+    let tokenSummary: String?
+
+    init(
+        stepCount: Int,
+        elapsedSeconds: TimeInterval?,
+        editedFiles: [String],
+        tokenSummary: String? = nil
+    ) {
+        self.stepCount = stepCount
+        self.elapsedSeconds = elapsedSeconds
+        self.editedFiles = editedFiles
+        self.tokenSummary = tokenSummary
+    }
 
     var hasContent: Bool {
-        stepCount > 0 || !editedFiles.isEmpty
+        stepCount > 0 || !editedFiles.isEmpty || (tokenSummary?.isEmpty == false)
     }
 
     var formattedLabel: String {
@@ -1332,6 +1345,9 @@ struct AgentTurnSummary: Equatable, Sendable {
         }
         if !editedFiles.isEmpty {
             parts.append(editedFiles.count == 1 ? "1 file" : "\(editedFiles.count) files")
+        }
+        if let tokenSummary, !tokenSummary.isEmpty {
+            parts.append(tokenSummary)
         }
         return parts.joined(separator: " · ")
     }
@@ -1413,6 +1429,7 @@ enum AgentChatDisplayItem: Identifiable, Equatable, Sendable {
         var seenFiles: Set<String> = []
         var lastGroupStartMs: UInt64?
         var lastGroupEndMs: UInt64?
+        var turnTokenSummary: String?
 
         func resetTurn(startMs: UInt64?) {
             turnStartMs = startMs
@@ -1421,6 +1438,7 @@ enum AgentChatDisplayItem: Identifiable, Equatable, Sendable {
             seenFiles.removeAll(keepingCapacity: true)
             lastGroupStartMs = nil
             lastGroupEndMs = nil
+            turnTokenSummary = nil
         }
 
         for item in displayItems {
@@ -1436,8 +1454,14 @@ enum AgentChatDisplayItem: Identifiable, Equatable, Sendable {
                         turnFiles.append(file)
                     }
                 }
+            case .other(_, let label, let text):
+                let lowerLabel = label.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                if (lowerLabel == "tokens" || lowerLabel == "usage"), !trimmedText.isEmpty {
+                    turnTokenSummary = trimmedText
+                }
             case .assistant(_, _, let assistantTs):
-                guard turnSteps > 0 || !turnFiles.isEmpty else { continue }
+                guard turnSteps > 0 || !turnFiles.isEmpty || turnTokenSummary != nil else { continue }
                 let start = turnStartMs ?? lastGroupStartMs
                 let end = assistantTs ?? lastGroupEndMs
                 let elapsed: TimeInterval? = {
@@ -1447,10 +1471,11 @@ enum AgentChatDisplayItem: Identifiable, Equatable, Sendable {
                 summaries[item.id] = AgentTurnSummary(
                     stepCount: turnSteps,
                     elapsedSeconds: elapsed,
-                    editedFiles: turnFiles
+                    editedFiles: turnFiles,
+                    tokenSummary: turnTokenSummary
                 )
                 resetTurn(startMs: assistantTs)
-            case .notice, .other:
+            case .notice:
                 break
             }
         }

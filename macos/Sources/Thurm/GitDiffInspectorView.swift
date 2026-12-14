@@ -1107,14 +1107,25 @@ private struct DiffBannersSection: View {
                     Text("Sending review to \(queueState.lastAgentName ?? "agent")…")
                         .font(.system(size: 11, weight: .medium))
                 } else {
-                    Image(systemName: "clock")
+                    Image(systemName: queueState.isPaused ? "pause.circle.fill" : "clock")
                         .font(.system(size: 10.5))
-                        .foregroundStyle(Color(nsColor: chrome.info))
-                    Text("\(queueState.queued.count) queued review\(queueState.queued.count == 1 ? "" : "s")")
+                        .foregroundStyle(Color(nsColor: queueState.isPaused ? chrome.warning : chrome.info))
+                    Text("\(queueState.queued.count) queued review\(queueState.queued.count == 1 ? "" : "s")\(queueState.isPaused ? " · Paused" : "")")
                         .font(.system(size: 11, weight: .semibold))
                 }
                 Spacer()
                 if !queueState.queued.isEmpty {
+                    Button(queueState.isPaused ? "Resume" : "Pause") {
+                        if queueState.isPaused {
+                            AgentPromptQueue.shared.resumeQueue(for: pane)
+                        } else {
+                            AgentPromptQueue.shared.pauseQueue(for: pane)
+                        }
+                    }
+                    .font(.system(size: 10.5, weight: .medium))
+                    .buttonStyle(.plain)
+                    .foregroundStyle(Color(nsColor: queueState.isPaused ? chrome.accent : chrome.contentSecondary))
+
                     Button("Send Now") {
                         AgentPromptQueue.shared.sendNextNow(for: pane)
                     }
