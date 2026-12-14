@@ -3929,4 +3929,429 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertFalse(bar.isHidden)
         XCTAssertEqual(content.findBarOwnerPane, p2)
     }
+
+    func testVerifiedContinuityIgnoresChangedCwdOnSameAbsoluteMediaPathButDetectsPathAndInlineChanges() {
+        let absPathA = AgentMediaRef.path(
+            id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            path: "/tmp/screens/shot.png",
+            cwd: "/workspace/old-cwd",
+            mime: "image/png",
+            alt: "screen"
+        )
+        let absPathB = AgentMediaRef.path(
+            id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            path: "/tmp/screens/shot.png",
+            cwd: "/workspace/new-cwd",
+            mime: "image/png",
+            alt: "screen"
+        )
+        let absPathDifferent = AgentMediaRef.path(
+            id: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            path: "/tmp/screens/other.png",
+            cwd: "/workspace/new-cwd",
+            mime: "image/png",
+            alt: "screen"
+        )
+        let relPathA = AgentMediaRef.path(
+            id: "1111111111111111111111111111111111111111111111111111111111111111",
+            path: "shot.png",
+            cwd: "/workspace/a",
+            mime: "image/png",
+            alt: "screen"
+        )
+        let relPathB = AgentMediaRef.path(
+            id: "2222222222222222222222222222222222222222222222222222222222222222",
+            path: "shot.png",
+            cwd: "/workspace/b",
+            mime: "image/png",
+            alt: "screen"
+        )
+        let inlineA = AgentMediaRef.inline(
+            id: "3333333333333333333333333333333333333333333333333333333333333333",
+            mime: "image/png",
+            width: 10,
+            height: 10,
+            byteLen: 42,
+            alt: nil
+        )
+        let inlineB = AgentMediaRef.inline(
+            id: "4444444444444444444444444444444444444444444444444444444444444444",
+            mime: "image/png",
+            width: 10,
+            height: 10,
+            byteLen: 42,
+            alt: nil
+        )
+
+        let itemA = AgentItem(seq: 10, timestampMs: 1010, kind: .assistant(text: "see image"), attachments: [absPathA])
+        let itemB = AgentItem(seq: 10, timestampMs: 1010, kind: .assistant(text: "see image"), attachments: [absPathB])
+        let itemDiffPath = AgentItem(seq: 10, timestampMs: 1010, kind: .assistant(text: "see image"), attachments: [absPathDifferent])
+        let itemRelA = AgentItem(seq: 10, timestampMs: 1010, kind: .assistant(text: "see image"), attachments: [relPathA])
+        let itemRelB = AgentItem(seq: 10, timestampMs: 1010, kind: .assistant(text: "see image"), attachments: [relPathB])
+        let itemInlineA = AgentItem(seq: 10, timestampMs: 1010, kind: .assistant(text: "see image"), attachments: [inlineA])
+        let itemInlineB = AgentItem(seq: 10, timestampMs: 1010, kind: .assistant(text: "see image"), attachments: [inlineB])
+
+        XCTAssertEqual(PaneAgentStream.verifiedContinuity(cached: [itemA], incoming: [itemB]), true)
+        XCTAssertEqual(PaneAgentStream.verifiedContinuity(cached: [itemA], incoming: [itemDiffPath]), false)
+        XCTAssertEqual(PaneAgentStream.verifiedContinuity(cached: [itemRelA], incoming: [itemRelB]), false)
+        XCTAssertEqual(PaneAgentStream.verifiedContinuity(cached: [itemInlineA], incoming: [itemInlineB]), false)
+
+        // End-to-end backfill check: reparsed page with changed cwd + derived media ID on the same
+        // absolute image path must still verify and retain the older prefix.
+        let p1 = PaneKey.local(9001)
+        let store = AgentStreamStore.shared
+        store.clearPane(p1)
+        store.hasCapability = { _, cap in cap == "agent-stream" || cap == "agent-media" }
+        store.isConnected = { _ in true }
+
+        func makePayload(range: ClosedRange<UInt64>, cwd: String, mediaID: String, hasMore: Bool, totalItems: UInt64) -> [String: Any] {
+            [
+                "AgentStreamV2": [
+                    "pane": p1.id,
+                    "supported": true,
+                    "agent_kind": "claude",
+                    "session_id": "sess-cwd-media",
+                    "has_more": hasMore,
+                    "total_items": totalItems,
+                    "items": range.map { seq -> [String: Any] in
+                        var dict: [String: Any] = [
+                            "seq": seq,
+                            "timestamp_ms": 1000 + seq,
+                            "kind": ["Assistant": ["text": "turn-\(seq)"]],
+                        ]
+                        if seq == 10 {
+                            dict["attachments"] = [[
+                                "Path": [
+                                    "id": mediaID,
+                                    "path": "/tmp/screens/shot.png",
+                                    "cwd": cwd,
+                                    "mime": "image/png",
+                                    "alt": "screen",
+                                ]
+                            ]]
+                        }
+                        return dict
+                    },
+                ]
+            ]
+        }
+
+        var subscribes = 0
+        store.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                subscribes += 1
+                if subscribes == 1 {
+                    completion(makePayload(
+                        range: 1...50,
+                        cwd: "/workspace/old-cwd",
+                        mediaID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        hasMore: false,
+                        totalItems: 50
+                    ))
+                } else {
+                    completion(makePayload(
+                        range: 101...300,
+                        cwd: "/workspace/new-cwd",
+                        mediaID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        hasMore: true,
+                        totalItems: 300
+                    ))
+                }
+                return
+            }
+            if let dict = obj as? [String: Any], dict["AgentStreamPageV2"] != nil {
+                completion(makePayload(
+                    range: 1...100,
+                    cwd: "/workspace/new-cwd",
+                    mediaID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    hasMore: false,
+                    totalItems: 300
+                ))
+                return
+            }
+            completion(nil)
+        }
+
+        store.subscribe(p1, preserveHistory: false)
+        let stream = store.stream(for: p1)
+        XCTAssertEqual(stream.items.count, 50)
+
+        store.unsubscribe(p1)
+        store.subscribe(p1, preserveHistory: true)
+        XCTAssertEqual(stream.items.map(\.seq), Array(UInt64(1)...300))
+        XCTAssertFalse(stream.hasMore)
+    }
+
+    func testInterruptedHistoryBackfillResumesOnNextChatSwitchWithSameTailAndClearsOnCompletionOrReset() {
+        let p1 = PaneKey.local(9001)
+        let store = AgentStreamStore.shared
+        store.clearPane(p1)
+        store.hasCapability = { _, cap in cap == "agent-stream" || cap == "agent-media" }
+        store.isConnected = { _ in true }
+
+        func makePayload(range: ClosedRange<UInt64>, hasMore: Bool, totalItems: UInt64, prefix: String = "turn") -> [String: Any] {
+            [
+                "AgentStreamV2": [
+                    "pane": p1.id,
+                    "supported": true,
+                    "agent_kind": "claude",
+                    "session_id": "sess-interrupted",
+                    "has_more": hasMore,
+                    "total_items": totalItems,
+                    "items": range.map { seq in
+                        [
+                            "seq": seq,
+                            "timestamp_ms": 1000 + seq,
+                            "kind": ["Assistant": ["text": "\(prefix)-\(seq)"]],
+                        ] as [String: Any]
+                    },
+                ]
+            ]
+        }
+
+        var subscribes = 0
+        var heldPages: [@MainActor @Sendable (Any?) -> Void] = []
+        store.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                subscribes += 1
+                if subscribes == 1 {
+                    completion(makePayload(range: 1...50, hasMore: false, totalItems: 50))
+                } else {
+                    // Both resume switches return the exact same tail [101...300].
+                    completion(makePayload(range: 101...300, hasMore: true, totalItems: 300))
+                }
+                return
+            }
+            if let dict = obj as? [String: Any], dict["AgentStreamPageV2"] != nil {
+                heldPages.append(completion)
+                return
+            }
+            completion(nil)
+        }
+
+        // Initial load: [1...50].
+        store.subscribe(p1, preserveHistory: false)
+        let stream = store.stream(for: p1)
+        XCTAssertEqual(stream.items.map(\.seq), Array(UInt64(1)...50))
+
+        // Switch to Terminal and back: tail [101...300] replaces displayed items and starts page #1.
+        store.unsubscribe(p1)
+        store.subscribe(p1, preserveHistory: true)
+        XCTAssertEqual(heldPages.count, 1)
+        XCTAssertEqual(stream.items.map(\.seq), Array(UInt64(101)...300))
+
+        // Interrupt by switching back to Terminal while page #1 is still in flight, then return to Chat
+        // with the exact same tail [101...300]. Must restart backfill (page #2).
+        store.unsubscribe(p1)
+        store.subscribe(p1, preserveHistory: true)
+        XCTAssertEqual(heldPages.count, 2, "Next preserved Chat switch must resume interrupted backfill even with identical tail")
+
+        // Stale page #1 completing late (even with mismatched text) must be ignored by generation guard.
+        heldPages[0](makePayload(range: 1...100, hasMore: false, totalItems: 300, prefix: "stale"))
+        XCTAssertEqual(stream.items.map(\.seq), Array(UInt64(101)...300))
+
+        // Active page #2 completes: full history [1...300] is restored and saved context clears.
+        heldPages[1](makePayload(range: 1...100, hasMore: false, totalItems: 300))
+        XCTAssertEqual(stream.items.map(\.seq), Array(UInt64(1)...300))
+        XCTAssertFalse(stream.hasMore)
+
+        // Verify a live transcript reset clears any interrupted backfill context so it does not fire later.
+        store.unsubscribe(p1)
+        heldPages.removeAll()
+        var resetSubscribes = 0
+        store.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                resetSubscribes += 1
+                if resetSubscribes == 1 {
+                    completion(makePayload(range: 401...600, hasMore: true, totalItems: 600))
+                } else {
+                    completion([
+                        "AgentStreamV2": [
+                            "pane": p1.id,
+                            "supported": true,
+                            "agent_kind": "claude",
+                            "session_id": "sess-after-reset",
+                            "has_more": true,
+                            "total_items": 205,
+                            "items": (UInt64(6)...205).map { seq in
+                                [
+                                    "seq": seq,
+                                    "timestamp_ms": 2000 + seq,
+                                    "kind": ["Assistant": ["text": "new-\(seq)"]],
+                                ] as [String: Any]
+                            },
+                        ]
+                    ])
+                }
+                return
+            }
+            if let dict = obj as? [String: Any], dict["AgentStreamPageV2"] != nil {
+                heldPages.append(completion)
+                return
+            }
+            completion(nil)
+        }
+        store.subscribe(p1, preserveHistory: true)
+        XCTAssertEqual(heldPages.count, 1)
+
+        // Live reset arrives while page is held -> clears saved backfill context.
+        store.deltaCoalesceInterval = 0
+        store.applyEvent(
+            name: "AgentStreamV2",
+            payload: [
+                "pane": p1.id,
+                "supported": true,
+                "agent_kind": "claude",
+                "session_id": "sess-after-reset",
+                "reset": true,
+                "has_more": true,
+                "total_items": 205,
+                "items": (UInt64(6)...205).map { seq in
+                    [
+                        "seq": seq,
+                        "timestamp_ms": 2000 + seq,
+                        "kind": ["Assistant": ["text": "new-\(seq)"]],
+                    ] as [String: Any]
+                },
+            ],
+            host: p1.host
+        )
+        store.unsubscribe(p1)
+        store.subscribe(p1, preserveHistory: true)
+        XCTAssertEqual(heldPages.count, 1, "Transcript reset must discard prior saved backfill context")
+    }
+
+    func testLiveUpdatesExceedingMaxItemsDuringHeldBackfillKeepTranscriptContiguous() {
+        let p1 = PaneKey.local(9001)
+        let store = AgentStreamStore.shared
+        store.clearPane(p1)
+        store.deltaCoalesceInterval = 0
+        store.hasCapability = { _, cap in cap == "agent-stream" || cap == "agent-media" }
+        store.isConnected = { _ in true }
+
+        func makeItems(_ range: ClosedRange<UInt64>) -> [[String: Any]] {
+            range.map { seq in
+                [
+                    "seq": seq,
+                    "timestamp_ms": 1000 + seq,
+                    "kind": ["Assistant": ["text": "turn-\(seq)"]],
+                ] as [String: Any]
+            }
+        }
+        func makeSnapshot(range: ClosedRange<UInt64>, hasMore: Bool, totalItems: UInt64, sessionId: String) -> [String: Any] {
+            [
+                "AgentStreamV2": [
+                    "pane": p1.id,
+                    "supported": true,
+                    "agent_kind": "claude",
+                    "session_id": sessionId,
+                    "has_more": hasMore,
+                    "total_items": totalItems,
+                    "items": makeItems(range),
+                ]
+            ]
+        }
+
+        // Part A: 1,301 live appends cross maxItems (1,500) while the backfill page is held.
+        // Backfill ceiling protection retains seq 101 so the merged transcript is contiguous 1...1601.
+        var subscribes = 0
+        var heldPage: (@MainActor @Sendable (Any?) -> Void)?
+        store.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                subscribes += 1
+                if subscribes == 1 {
+                    completion(makeSnapshot(range: 1...50, hasMore: false, totalItems: 50, sessionId: "sess-live-trim"))
+                } else {
+                    completion(makeSnapshot(range: 101...300, hasMore: true, totalItems: 300, sessionId: "sess-live-trim"))
+                }
+                return
+            }
+            if let dict = obj as? [String: Any], dict["AgentStreamPageV2"] != nil {
+                heldPage = completion
+                return
+            }
+            completion(nil)
+        }
+
+        store.subscribe(p1, preserveHistory: false)
+        let stream = store.stream(for: p1)
+        store.unsubscribe(p1)
+        store.subscribe(p1, preserveHistory: true)
+        XCTAssertNotNil(heldPage)
+        XCTAssertEqual(stream.items.first?.seq, 101)
+        XCTAssertEqual(stream.items.last?.seq, 300)
+
+        // Append 1,301 live items (301...1601), crossing maxItems = 1,500.
+        store.applyEvent(
+            name: "AgentStreamV2",
+            payload: [
+                "pane": p1.id,
+                "supported": true,
+                "agent_kind": "claude",
+                "session_id": "sess-live-trim",
+                "reset": false,
+                "has_more": false,
+                "total_items": 1601,
+                "items": makeItems(301...1601),
+            ],
+            host: p1.host
+        )
+        XCTAssertEqual(stream.items.first?.seq, 101, "Live appends within history ceiling during backfill must not prune the join seq")
+        XCTAssertEqual(stream.items.last?.seq, 1601)
+
+        heldPage?(makeSnapshot(range: 1...100, hasMore: false, totalItems: 300, sessionId: "sess-live-trim"))
+        XCTAssertEqual(stream.items.map(\.seq), Array(UInt64(1)...1601), "Merged transcript must remain strictly contiguous with zero gaps")
+        XCTAssertFalse(stream.hasMore)
+
+        // Part B: Extreme live burst exceeding even maxItems * 3 (4,500) prunes past seq 101.
+        // Backfill must NOT merge a disjoint prefix or clear hasMore.
+        store.clearPane(p1)
+        subscribes = 0
+        heldPage = nil
+        store.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                subscribes += 1
+                if subscribes == 1 {
+                    completion(makeSnapshot(range: 1...50, hasMore: false, totalItems: 50, sessionId: "sess-live-extreme"))
+                } else {
+                    completion(makeSnapshot(range: 101...300, hasMore: true, totalItems: 300, sessionId: "sess-live-extreme"))
+                }
+                return
+            }
+            if let dict = obj as? [String: Any], dict["AgentStreamPageV2"] != nil {
+                heldPage = completion
+                return
+            }
+            completion(nil)
+        }
+
+        store.subscribe(p1, preserveHistory: false)
+        let extremeStream = store.stream(for: p1)
+        store.unsubscribe(p1)
+        store.subscribe(p1, preserveHistory: true)
+        XCTAssertNotNil(heldPage)
+
+        // 4,400 live items (301...4700) push total to 4,600 > 4,500 ceiling -> trims head to [201...4700].
+        store.applyEvent(
+            name: "AgentStreamV2",
+            payload: [
+                "pane": p1.id,
+                "supported": true,
+                "agent_kind": "claude",
+                "session_id": "sess-live-extreme",
+                "reset": false,
+                "has_more": false,
+                "total_items": 4700,
+                "items": makeItems(301...4700),
+            ],
+            host: p1.host
+        )
+        XCTAssertEqual(extremeStream.items.first?.seq, 201)
+        XCTAssertEqual(extremeStream.items.last?.seq, 4700)
+        XCTAssertTrue(extremeStream.hasMore)
+
+        heldPage?(makeSnapshot(range: 1...100, hasMore: false, totalItems: 300, sessionId: "sess-live-extreme"))
+        XCTAssertEqual(extremeStream.items.map(\.seq), Array(UInt64(201)...4700), "Disjoint backfill page must not create a hole")
+        XCTAssertTrue(extremeStream.hasMore, "Pagination must stay available when a disjoint backfill page is skipped")
+    }
 }

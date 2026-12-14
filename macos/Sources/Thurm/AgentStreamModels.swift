@@ -392,6 +392,39 @@ enum AgentMediaRef: Equatable, Hashable, Sendable, Identifiable {
         }
     }
 
+    /// Resolves a `.path` media reference to a standardized absolute path when possible,
+    /// so transcript continuity checks do not mistake a changed `cwd` on the same absolute path
+    /// for a rewritten transcript.
+    nonisolated var resolvedAbsolutePathForContinuity: String? {
+        guard case .path(_, let path, let cwd, _, _) = self else { return nil }
+        if path.hasPrefix("/") {
+            return (path as NSString).standardizingPath
+        }
+        if let cwd, cwd.hasPrefix("/") {
+            return ((cwd as NSString).appendingPathComponent(path) as NSString).standardizingPath
+        }
+        return nil
+    }
+
+    /// Compares stable attachment content for transcript continuity checks.
+    /// For `.path` references resolving to the same absolute path, ignores `cwd` and the
+    /// `cwd`-derived media `id` while still checking the resolved path, `mime`, and `alt`.
+    nonisolated func isContinuityEquivalent(to other: AgentMediaRef) -> Bool {
+        switch (self, other) {
+        case let (.inline(idA, mimeA, wA, hA, lenA, altA), .inline(idB, mimeB, wB, hB, lenB, altB)):
+            return idA == idB && mimeA == mimeB && wA == wB && hA == hB && lenA == lenB && altA == altB
+        case let (.path(idA, pathA, cwdA, mimeA, altA), .path(idB, pathB, cwdB, mimeB, altB)):
+            guard mimeA == mimeB && altA == altB else { return false }
+            if let absA = resolvedAbsolutePathForContinuity,
+               let absB = other.resolvedAbsolutePathForContinuity {
+                return absA == absB
+            }
+            return idA == idB && pathA == pathB && cwdA == cwdB
+        default:
+            return false
+        }
+    }
+
     /// Deterministic version fingerprint for disk/thumbnail cache invalidation when media metadata changes.
     var versionKey: String {
         switch self {
@@ -716,6 +749,23 @@ struct AgentItem: Identifiable, Equatable, Sendable {
     var attachments: [AgentMediaRef]
 
     var id: UInt64 { seq }
+
+    /// Compares stable item content for transcript continuity verification, ignoring `cwd`-derived
+    /// media ID churn for `.path` attachments that resolve to the same absolute path.
+    nonisolated func isContinuityEquivalent(to other: AgentItem) -> Bool {
+        guard seq == other.seq,
+              timestampMs == other.timestampMs,
+              kind == other.kind,
+              attachments.count == other.attachments.count else {
+            return false
+        }
+        for (a, b) in zip(attachments, other.attachments) {
+            if !a.isContinuityEquivalent(to: b) {
+                return false
+            }
+        }
+        return true
+    }
 
     init(
         seq: UInt64,
@@ -2255,6 +2305,9 @@ final class PaneAgentStream: ObservableObject {
     }
 
     let maxItems: Int
+    /// Temporarily raises `applyDelta`'s pruning ceiling from `maxItems` to `maxItems * 3` while
+    /// a resume history backfill is in flight so live bursts do not prune past the backfill join point.
+    var retainHistoryCeilingDuringBackfill: Bool = false
 
     @Published private(set) var supportState: SupportState = .unknown
     @Published private(set) var supported: Bool? = nil
@@ -2347,8 +2400,8 @@ final class PaneAgentStream: ObservableObject {
 
     /// Checks whether `incoming` is continuous with `cached` at shared sequence numbers.
     /// Returns `true` if at least one sequence overlaps and every shared sequence has identical
-    /// content (`timestampMs`, `kind`, `attachments`), `false` if any shared sequence disagrees
-    /// (rewritten transcript), or `nil` if there is no overlap yet.
+    /// stable content (`timestampMs`, `kind`, and continuity-equivalent `attachments`), `false`
+    /// if any shared sequence disagrees (rewritten transcript), or `nil` if there is no overlap yet.
     nonisolated static func verifiedContinuity(
         cached: [AgentItem],
         incoming: [AgentItem]
@@ -2359,7 +2412,7 @@ final class PaneAgentStream: ObservableObject {
         for item in incoming {
             if let existing = cachedBySeq[item.seq] {
                 overlapCount += 1
-                if existing != item {
+                if !existing.isContinuityEquivalent(to: item) {
                     return false
                 }
             }
@@ -2499,8 +2552,9 @@ final class PaneAgentStream: ObservableObject {
             if !fresh.isEmpty {
                 var next = items
                 next.append(contentsOf: fresh)
-                if next.count > maxItems {
-                    next.removeFirst(next.count - maxItems)
+                let deltaCeiling = retainHistoryCeilingDuringBackfill ? (maxItems * 3) : maxItems
+                if next.count > deltaCeiling {
+                    next.removeFirst(next.count - deltaCeiling)
                     nextHasMore = true
                 }
                 items = next
