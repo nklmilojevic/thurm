@@ -145,6 +145,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_REPLAY,
     CAP_SHARE,
     CAP_PRESENCE,
+    CAP_MANAGED_CHAT,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -249,6 +250,11 @@ pub fn validate_idempotency_key(key: &str) -> Result<(), &'static str> {
 /// The daemon answers [`Request::SubscribeAgent`], [`Request::UnsubscribeAgent`] and
 /// [`Request::AgentStreamPage`], and pushes [`Event::AgentStream`] deltas for subscribed panes.
 pub const CAP_AGENT_STREAM: &str = "agent-stream";
+
+/// Hosts advertise this only when the peer may use managed chat. Clients
+/// must check it before sending a [`Request::ManagedChat`] to an older daemon.
+pub const CAP_MANAGED_CHAT: &str = "managed-chat-v1";
+pub const MANAGED_CHAT_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// The daemon answers [`Request::SubscribeAgentV2`], [`Request::AgentStreamPageV2`], and
 /// [`Request::ReadAgentMedia`], and pushes [`Event::AgentStreamV2`] deltas carrying safe raster
@@ -1521,6 +1527,8 @@ pub enum Request {
     /// Revoke paired Iroh peer(s) matching `name` on this daemon. Local-only.
     /// Answers [`Response::IrohRevokeOutcome`].
     IrohRevokePeer { name: String },
+    /// Versioned JSON operation encoded as a string for postcard compatibility.
+    ManagedChat { payload: String },
 }
 
 /// Extended action for [`Request::AnswerPermissionWith`].
@@ -1843,6 +1851,8 @@ pub enum Response {
     IrohStatus(IrohStatus),
     /// Result of revoking paired Iroh peer(s) ([`Request::IrohRevokePeer`]).
     IrohRevokeOutcome(IrohRevokeOutcome),
+    /// Result of a [`Request::ManagedChat`] operation.
+    ManagedChat { payload: String },
 }
 
 /// Redacted asciicast v2 (`.cast`) session recording returned by [`Request::ExportReplay`]

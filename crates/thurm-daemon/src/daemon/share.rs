@@ -754,6 +754,7 @@ impl Client {
         self.pane_owner.store(false, Ordering::Relaxed);
         self.state_events.store(false, Ordering::Relaxed);
         self.agent_policy.store(false, Ordering::Relaxed);
+        self.managed_chat.store(false, Ordering::Release);
         self.ui_layout.store(false, Ordering::Relaxed);
         self.agent_wall.store(false, Ordering::Relaxed);
         self.floating.store(false, Ordering::Relaxed);
@@ -984,6 +985,7 @@ impl Daemon {
             | Request::IrohStatus
             | Request::IrohAuthorizePeer { .. }
             | Request::IrohRevokePeer { .. }
+            | Request::ManagedChat { .. }
             | Request::TailnetDiscover(_)
             | Request::HostBookGet
             | Request::HostBookSyncPush(_)

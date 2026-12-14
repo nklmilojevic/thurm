@@ -488,6 +488,7 @@ impl Daemon {
             | Request::GitDiff { .. }
             | Request::GitDiffScoped { .. }
             | Request::GitCommits { .. }
+            | Request::ManagedChat { .. }
             | Request::AgentStreamPage { .. }
             | Request::AgentStreamPageV2 { .. }
             | Request::ReadAgentMedia { .. }
@@ -537,6 +538,7 @@ impl Daemon {
         self.authorize_share_request(client, &req)?;
         self.require_local_peer(client, &req)?;
         match req {
+            Request::ManagedChat { payload } => self.managed_request(client, &payload),
             Request::AttachTerminal { pane, size } => self.attach_terminal(client, pane, size),
             Request::DetachTerminal { pane } => self.detach_terminal(client, pane),
             Request::Hello {
@@ -594,6 +596,7 @@ impl Daemon {
                         capabilities: thurm_proto::CAPABILITIES
                             .iter()
                             .copied()
+                            .filter(|cap| *cap != thurm_proto::CAP_MANAGED_CHAT)
                             .chain([
                                 thurm_proto::CAP_PENDING_PROMPT,
                                 thurm_proto::CAP_MOBILE_CLIPBOARD,
@@ -830,6 +833,10 @@ impl Daemon {
                     },
                 );
                 *client.name.lock() = name;
+                let managed = self.managed_access(client).is_some();
+                if managed && has(thurm_proto::CAP_MANAGED_CHAT) {
+                    client.managed_chat.store(true, Ordering::Release);
+                }
                 Ok(Response::Hello {
                     version: PROTOCOL_VERSION,
                     daemon_pid: std::process::id(),
@@ -838,6 +845,7 @@ impl Daemon {
                     capabilities: thurm_proto::CAPABILITIES
                         .iter()
                         .copied()
+                        .filter(|cap| managed || *cap != thurm_proto::CAP_MANAGED_CHAT)
                         .chain([
                             thurm_proto::CAP_PENDING_PROMPT,
                             thurm_proto::CAP_MOBILE_CLIPBOARD,
@@ -3123,6 +3131,72 @@ impl Daemon {
             }
             Ok(Response::ResumeRecords(list))
         }
+    }
+
+    fn managed_access(&self, client: &Client) -> Option<(bool, idempotency::IdempotencyScope)> {
+        use idempotency::IdempotencyScope as Scope;
+        if client.is_share_or_pending()
+            || client.gone.load(Ordering::Acquire)
+            || self.shutdown.load(Ordering::Acquire)
+            || self.config.read().agents.managed_roots.is_empty()
+        {
+            return None;
+        }
+        let scope = Scope::from_client(client);
+        let local = match &scope {
+            Scope::LocalUid(_) if client.is_verified_local_peer() => {
+                if client.is_local_desktop_app() || client.is_local_cli() {
+                    true
+                } else if self.is_trusted_ssh_peer(client) {
+                    false
+                } else {
+                    return None;
+                }
+            }
+            Scope::WireGuardPeer { .. } | Scope::IrohPeer { .. } => false,
+            Scope::TailscaleUser { .. } | Scope::TailscaleServeLogin { .. }
+                if self.is_host_book_authorized(client) =>
+            {
+                false
+            }
+            _ => return None,
+        };
+        self.managed_chat
+            .enabled(&self.config.read().agents, local)
+            .then_some((local, scope))
+    }
+
+    fn managed_request(&self, client: &Client, payload: &str) -> Result<Response, String> {
+        if !client.managed_chat.load(Ordering::Acquire) {
+            return Err("managed chat was not negotiated".into());
+        }
+        let (local, scope) = self
+            .managed_access(client)
+            .ok_or("managed chat is unavailable")?;
+        if payload.len() > thurm_proto::MANAGED_CHAT_MAX_BYTES {
+            return Err("managed chat request too large".into());
+        }
+        let mut request: serde_json::Value =
+            serde_json::from_str(payload).map_err(|_| "invalid managed chat JSON")?;
+        let op = request
+            .get("op")
+            .and_then(|op| op.as_str())
+            .ok_or("missing chat operation")?;
+        let pane = if op == "start" {
+            let id = request["pane"].as_u64().ok_or("missing source pane")?;
+            Some((id, PathBuf::from(self.pane_git_cwd(id)?)))
+        } else {
+            None
+        };
+        // Bind replay receipts to a verified peer even across reconnects.
+        request["_caller"] = serde_json::to_value(scope).map_err(|e| e.to_string())?;
+        let result = self
+            .managed_chat
+            .request(&self.state_dir, request, pane, client.id, local);
+        if client.gone.load(Ordering::Acquire) {
+            self.managed_chat.disconnect(client.id);
+        }
+        result.map(|payload| Response::ManagedChat { payload })
     }
 
     fn pane_git_cwd(&self, pane: PaneId) -> Result<String, String> {

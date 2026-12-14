@@ -3678,6 +3678,7 @@ fn sync_from_async(launch: impl FnOnce(thurm_response_cb, *mut c_void)) -> *mut 
 
 #[derive(Clone, Copy, Default)]
 struct RequestCaps {
+    managed_chat: bool,
     idempotency: bool,
     undo_close: bool,
     pending_prompt: bool,
@@ -3699,6 +3700,7 @@ struct RequestCaps {
 impl RequestCaps {
     fn from_client(client: &Client) -> Self {
         Self {
+            managed_chat: client.has_capability(thurm_proto::CAP_MANAGED_CHAT),
             idempotency: client.has_capability(thurm_proto::CAP_IDEMPOTENCY),
             undo_close: client.has_capability(thurm_proto::CAP_UNDO_CLOSE),
             pending_prompt: client.has_capability(thurm_proto::CAP_PENDING_PROMPT),
@@ -3722,6 +3724,15 @@ impl RequestCaps {
 fn parse_request_str(json: &str, caps: RequestCaps) -> Result<Request, String> {
     let req: Request = serde_json::from_str(json).map_err(|e| format!("bad request: {e}"))?;
     match req {
+        Request::ManagedChat { ref payload } => {
+            if !caps.managed_chat {
+                return Err("managed chat is unavailable on this host".into());
+            }
+            if payload.len() > thurm_proto::MANAGED_CHAT_MAX_BYTES {
+                return Err("managed chat request is too large".into());
+            }
+            Ok(req)
+        }
         Request::CreatePane(pane) => {
             if let Ok(serde_json::Value::Object(mut root)) =
                 serde_json::from_str::<serde_json::Value>(json)
@@ -7094,6 +7105,17 @@ mod tests {
     }
 
     #[test]
+    fn managed_chat_requires_negotiation_and_limits_payloads() {
+        let wire = |payload: &str| serde_json::json!({"ManagedChat":{"payload":payload}}).to_string();
+        let list = wire(r#"{"op":"list"}"#);
+        assert!(parse_request_str(&list, RequestCaps::default()).is_err());
+        let caps = RequestCaps { managed_chat: true, ..RequestCaps::default() };
+        assert!(matches!(parse_request_str(&list, caps), Ok(Request::ManagedChat { .. })));
+        let oversized = "x".repeat(thurm_proto::MANAGED_CHAT_MAX_BYTES + 1);
+        assert!(parse_request_str(&wire(&oversized), caps).is_err());
+    }
+
+    #[test]
     fn request_json_shapes() {
         // Shapes documented in the header must parse.
         for s in [
@@ -7118,6 +7140,7 @@ mod tests {
             serde_json::from_str::<Request>(s).unwrap_or_else(|e| panic!("{s}: {e}"));
         }
         let caps_all = RequestCaps {
+            managed_chat: true,
             idempotency: true,
             undo_close: true,
             pending_prompt: true,
@@ -12793,6 +12816,7 @@ mod tests {
     #[test]
     fn permission_and_interrupt_parse_request_gating_and_sanitization() {
         let caps_all = RequestCaps {
+            managed_chat: true,
             idempotency: true,
             undo_close: true,
             pending_prompt: true,
@@ -13218,6 +13242,7 @@ mod tests {
     #[test]
     fn git_diff_and_commits_parse_request_gating_and_commit_ref_validation() {
         let caps_all = RequestCaps {
+            managed_chat: true,
             idempotency: true,
             undo_close: true,
             pending_prompt: true,
@@ -14014,6 +14039,7 @@ command_glob = "sudo *"
     #[test]
     fn program_resume_v2_parse_request_gating() {
         let caps_all = RequestCaps {
+            managed_chat: true,
             idempotency: true,
             undo_close: true,
             pending_prompt: true,

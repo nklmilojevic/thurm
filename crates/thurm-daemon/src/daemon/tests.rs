@@ -15738,3 +15738,74 @@ mod ai_and_replay_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+#[test]
+fn managed_chat_is_opt_in_and_rechecks_authorization() {
+    let root = test_dir("managed-access").canonicalize().unwrap();
+    let mut config = Config::default();
+    config.agents.managed_roots.push(root.clone());
+    config.agents.managed_remote = true;
+    let daemon = Daemon::new(
+        config,
+        root.join("d.sock"),
+        root.join("state"),
+        Arc::new(AtomicBool::new(false)),
+    );
+    let (client, _rx) = daemon.add_client();
+    let hello = || {
+        let Response::Hello { capabilities, .. } = daemon
+            .dispatch(
+                &client,
+                Request::Hello {
+                    client: "chat-test".into(),
+                    version: PROTOCOL_VERSION,
+                    ui: false,
+                    capabilities: vec![thurm_proto::CAP_MANAGED_CHAT.into()],
+                },
+            )
+            .unwrap()
+        else {
+            panic!("expected hello")
+        };
+        capabilities
+            .iter()
+            .any(|s| s == thurm_proto::CAP_MANAGED_CHAT)
+    };
+    let list = || {
+        daemon.dispatch(
+            &client,
+            Request::ManagedChat {
+                payload: r#"{"op":"list"}"#.into(),
+            },
+        )
+    };
+    assert!(!hello());
+    assert!(list().is_err());
+    *client.principal.lock() = Some(thurm_proto::Principal {
+        kind: thurm_proto::PrincipalKind::WireGuard,
+        ..Default::default()
+    });
+    assert!(!hello());
+    client.principal.lock().as_mut().unwrap().node = Some("paired-key".into());
+    assert!(list().is_err());
+    assert!(hello());
+    let Response::ManagedChat { payload } = list().unwrap() else {
+        panic!("expected chat list")
+    };
+    let data: serde_json::Value = serde_json::from_str(&payload).unwrap();
+    assert_eq!(data["persistent"], false);
+    assert_eq!(data["threads"], serde_json::json!([]));
+    daemon.config.write().agents.managed_remote = false;
+    assert!(list().is_err());
+    assert!(!hello());
+    daemon.config.write().agents.managed_remote = true;
+    client.share_pending.store(true, Ordering::Release);
+    assert!(!hello());
+    assert!(list().is_err());
+    client.share_pending.store(false, Ordering::Release);
+    client.share_authenticated.store(true, Ordering::Release);
+    assert!(!hello());
+    assert!(list().is_err());
+    daemon.notify_shutdown();
+    let _ = std::fs::remove_dir_all(root);
+}

@@ -1246,6 +1246,7 @@ pub struct Client {
     /// Accepts [`Event::AgentStream`] deltas for panes subscribed via `SubscribeAgent`
     /// ([`thurm_proto::CAP_AGENT_STREAM`]).
     pub agent_stream: AtomicBool,
+    managed_chat: AtomicBool,
     /// Accepts sequence-numbered delta attach replays ([`thurm_proto::CAP_DELTA_ATTACH`]).
     pub delta_attach: AtomicBool,
     /// A UI that carries out the newer UI commands ([`thurm_proto::CAP_UI_LAYOUT`]).
@@ -1399,6 +1400,7 @@ impl Client {
             pending_prompt: AtomicBool::new(false),
             agent_policy: AtomicBool::new(false),
             agent_stream: AtomicBool::new(false),
+            managed_chat: AtomicBool::new(false),
             delta_attach: AtomicBool::new(false),
             ui_layout: AtomicBool::new(false),
             agent_wall: AtomicBool::new(false),
@@ -2921,6 +2923,7 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                 Response::ShareSession(s) => 96usize
                     .saturating_add(s.share_id.as_ref().map_or(0, String::len))
                     .max(256),
+                Response::ManagedChat { payload } => payload.len().saturating_add(128),
                 Response::IrohStatus(s) => iroh_status_weight(s),
                 Response::IrohRevokeOutcome(o) => {
                     let ids: usize = o
@@ -4080,6 +4083,7 @@ pub struct Daemon {
     pub(super) readers: ReaderGate,
     pub socket: PathBuf,
     pub(super) state_dir: PathBuf,
+    managed_chat: crate::managed::ManagedChat,
     pub(super) integration_dir: Option<PathBuf>,
     pub(super) session_dirty: AtomicBool,
     /// An OSC 7577 record was set or removed, or a pane closed: the monitor saves on its next
@@ -4480,6 +4484,7 @@ impl Daemon {
             dark: AtomicBool::new(true),
             agent_defs: RwLock::new(config.agent_defs()),
             program_defs: RwLock::new(config.program_defs()),
+            managed_chat: crate::managed::ManagedChat::new(&config.agents),
             config: RwLock::new(config),
             panes: Mutex::new(HashMap::new()),
             clients: Mutex::new(HashMap::new()),
@@ -4606,6 +4611,7 @@ impl Daemon {
     pub fn notify_shutdown(&self) {
         self.shutdown.store(true, Ordering::Release);
         self.shutting_down.store(true, Ordering::Release);
+        self.managed_chat.shutdown();
         self.wireguard.stop();
         self.iroh.stop();
         self.drain_undo_quarantine();
@@ -5392,6 +5398,7 @@ impl Daemon {
         self.focus.lock().client_gone(id);
         self.cancel_pending_layouts_for(id);
         self.cancel_pending_clips_for(id);
+        self.managed_chat.disconnect(id);
         self.transfers.client_gone(id);
         self.ext_client_gone(id);
         self.plugins_owner_gone(id);
