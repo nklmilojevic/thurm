@@ -192,7 +192,7 @@ pub(crate) fn request(
 
 fn wire_request(client: &Client, payload: &Value) -> Result<Request, String> {
     if !client.has_capability(thurm_proto::CAP_MANAGED_CHAT) {
-        return Err("managed chat is unavailable on this daemon (requires managed-chat-v1)".into());
+        return Err("managed chat is unavailable on this daemon (requires managed-chat-v2)".into());
     }
     let wire = payload.to_string();
     if wire.len() > thurm_proto::MANAGED_CHAT_MAX_BYTES {

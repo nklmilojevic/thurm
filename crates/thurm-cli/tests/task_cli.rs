@@ -884,7 +884,7 @@ fn managed_chat_gates_legacy_daemons_and_preserves_retry_identity() {
     });
     let out = legacy.thurm().args(["chat", "list"]).output().unwrap();
     assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("managed-chat-v1"), "{out:?}");
+    assert!(String::from_utf8_lossy(&out.stderr).contains("managed-chat-v2"), "{out:?}");
     assert!(server.join().unwrap().is_empty());
 
     let f = TempFixture::new("chat-start");
