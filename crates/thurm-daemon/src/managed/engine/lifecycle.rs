@@ -111,13 +111,33 @@ fn shutdown_waits_for_reap_and_drains_blocked_sender() {
 
 #[test]
 fn revoked_setup_cannot_pass_readiness_even_after_restore() {
+    check_revoked_setup(false);
+    check_revoked_setup(true);
+}
+
+fn check_revoked_setup(full_access: bool) {
     let (mut actor, rx, id, commands) = fixture();
     let config = AgentsConfig {
         managed_roots: actor.roots.clone(),
+        managed_codex_full_access: full_access,
         ..Default::default()
     };
     let chat = ManagedChat::new(&config);
-    chat.apply_config(&AgentsConfig::default());
+    if full_access {
+        let session = &mut actor.journal.chats.get_mut(&id).unwrap().session;
+        session.provider = "codex".into();
+        session.codex_full_access = true;
+        actor.journal.admission = Some(queue::Admission {
+            policy: chat.policy.clone(),
+            marker: PathBuf::new(),
+        });
+        chat.apply_config(&AgentsConfig {
+            managed_roots: actor.roots.clone(),
+            ..Default::default()
+        });
+    } else {
+        chat.apply_config(&AgentsConfig::default());
+    }
     chat.apply_config(&config);
     let (ack, result) = bounded(1);
     actor.tx.send(Message::Ready(id.clone(), ack)).unwrap();

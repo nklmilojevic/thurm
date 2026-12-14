@@ -744,6 +744,8 @@ pub struct AgentsConfig {
     pub managed_roots: Vec<PathBuf>,
     /// Allow authenticated remote clients to control managed threads.
     pub managed_remote: bool,
+    /// Allow unsandboxed Codex sessions without approvals on authorized managed clients.
+    pub managed_codex_full_access: bool,
     /// Keep encrypted managed history across daemon restarts.
     pub managed_persist: bool,
     /// Additional / overriding agent definitions.
@@ -767,6 +769,7 @@ impl Default for AgentsConfig {
             default_view: AgentDefaultView::Terminal,
             managed_roots: Vec::new(),
             managed_remote: false,
+            managed_codex_full_access: false,
             managed_persist: false,
             define: Vec::new(),
             presets: Vec::new(),

@@ -535,6 +535,7 @@ const OPTIONS: &[(&str, &str, Kind)] = &[
         Kind::Enum(AGENT_DEFAULT_VIEW),
     ),
     ("agents.managed_roots", "Trusted managed chat roots", Kind::List),
+    ("agents.managed_codex_full_access", "Allow Codex Full Access without approval", Kind::Bool),
     ("agents.managed_remote", "Remote managed chat", Kind::Bool),
     ("agents.managed_persist", "Encrypted managed chat history", Kind::Bool),
     ("agents.define", "Custom agents", Kind::Table),

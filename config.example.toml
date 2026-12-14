@@ -270,6 +270,9 @@ default_view = "terminal"
 managed_roots = []
 # Let authenticated remote peers use managed chat on this host.
 managed_remote = false
+# Allow Full Access by default in new Codex chats on supporting clients.
+# All authorized managed devices can run commands outside the project without approval.
+managed_codex_full_access = false
 # Store encrypted history across restarts. A snapshot expires on load after 30 days without a save.
 # Native resume can also create provider histories outside the sealed journal, possibly in plaintext.
 managed_persist = false

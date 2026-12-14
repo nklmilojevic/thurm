@@ -190,6 +190,7 @@ impl Config {
         if managed_lost {
             cfg.agents.managed_roots.clear();
             cfg.agents.managed_remote = false;
+            cfg.agents.managed_codex_full_access = false;
             cfg.agents.managed_persist = false;
         }
         // It may have been the overlay that turned program resume off: the base config (or the

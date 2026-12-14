@@ -41,6 +41,9 @@ enum Command {
     List,
     /// Start a thread in the pane's working directory.
     Start {
+        /// Run Codex without a sandbox or approval prompts on an opted-in host.
+        #[arg(long)]
+        full_access: bool,
         #[arg(long)]
         pane: Option<PaneId>,
         #[arg(long)]
@@ -299,6 +302,7 @@ impl Command {
             Self::Attach { .. } => return Err("attach requires an interactive session".into()),
             Self::List => json!({"op":"list"}),
             Self::Start {
+                full_access,
                 pane,
                 provider,
                 model,
@@ -306,6 +310,12 @@ impl Command {
                 text,
             } => {
                 let mut v = json!({"op":"start","pane":crate::current_pane(pane)?,"provider":provider,"model":model,"text":input(text)?});
+                if full_access {
+                    if provider != "codex" {
+                        return Err("--full-access requires --provider codex".into());
+                    }
+                    v["codex_full_access"] = json!(true);
+                }
                 options.apply(&mut v)?;
                 v
             }
@@ -386,6 +396,16 @@ pub fn run(client: &Client, args: Args, compact: bool) -> crate::R {
     }
     let follow = matches!(args.command, Command::Page { follow: true, .. });
     let mut payload = args.command.payload()?;
+    if payload["codex_full_access"] == true {
+        let catalog = request(client, json!({"op":"list"}), None)?;
+        if !catalog["features"].as_array().is_some_and(|features| {
+            features
+                .iter()
+                .any(|feature| feature == "codex_full_access")
+        }) {
+            return Err("Codex Full Access is unavailable on this host".into());
+        }
+    }
     if !follow {
         print_reply(&request(client, payload, args.retry.as_deref())?, compact)?;
         return Ok(std::process::ExitCode::SUCCESS);
@@ -466,6 +486,26 @@ mod tests {
         let mut body = chat.command.payload()?;
         envelope(&mut body, chat.retry.as_deref())?;
         Ok(body)
+    }
+
+    #[test]
+    fn full_access_is_explicit_and_codex_only() {
+        let start = |provider| {
+            parse(&[
+                "start",
+                "--pane",
+                "4",
+                "--provider",
+                provider,
+                "--full-access",
+                "test",
+            ])
+        };
+        assert_eq!(start("codex").unwrap()["codex_full_access"], true);
+        assert!(start("pi").is_err());
+        let standard = parse(&["start", "--pane", "4", "--provider", "codex", "test"]).unwrap();
+        assert!(standard.get("codex_full_access").is_none());
+        assert!(parse(&["submit", "t", "--full-access", "test"]).is_err());
     }
 
     #[test]
