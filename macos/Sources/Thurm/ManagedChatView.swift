@@ -5,6 +5,7 @@ struct ManagedDestination: View {
     let providers: [ManagedProvider]
     @Binding var provider: String
     @Binding var model: String
+    var metadata: ManagedDiscovery?
 
     var body: some View {
         Picker("Provider", selection: $provider) {
@@ -14,12 +15,14 @@ struct ManagedDestination: View {
             }
         }.onChange(of: provider) { model = "" }
         if let entry = providers.first(where: { $0.id == provider }) {
-            if entry.models.isEmpty {
+            let models = metadata?.models.map(\.id) ?? entry.models
+            if models.isEmpty {
                 TextField("Default model", text: $model)
             } else {
                 Picker("Model", selection: $model) {
                     Text("Default").tag("")
-                    ForEach(entry.models, id: \.self) { Text($0).tag($0) }
+                    if !model.isEmpty && !models.contains(model) { Text(model).tag(model) }
+                    ForEach(models, id: \.self) { Text($0).tag($0) }
                 }
             }
         }
@@ -32,10 +35,12 @@ struct ManagedChatView: View {
     @ObservedObject var viewModel: AgentChatPaneViewModel
     let terminal: () -> Void
     var onFocusPane: @MainActor () -> Void = {}
+    @State private var choosingModel = false
     @State private var deleting = false
     @State private var handoff: ManagedTransfer?
     @State private var taskTree = false
     @State private var importing = false
+    @State private var importingText = false
     @State private var paths: (query: String, items: [AgentPathSuggestion])?
     @State private var follow = true
     @State private var shown = 60
@@ -65,7 +70,7 @@ struct ManagedChatView: View {
             if chat.thread == nil, !chat.recoveredDrafts.isEmpty {
                 Menu("Recover draft") {
                     ForEach(chat.recoveredDrafts) { entry in
-                        Button("\(entry.title) · \(entry.draft.text.prefix(40)) \(entry.draft.filename ?? "")") {
+                        Button("\(entry.title) · \(entry.draft.text.prefix(40)) \(entry.draft.images.map(\.name).joined(separator: ", "))") {
                             chat.recover(entry.id)
                         }
                     }
@@ -89,19 +94,14 @@ struct ManagedChatView: View {
             chat.restoreQueued()
             chat.refresh = UUID()
         }
-        .onChange(of: chat.providerId) {
-            chat.cancelImageImport()
-            chat.draft.plan = false
-            chat.draft.effort = ""
-            chat.draft.image = nil
-            chat.draft.filename = nil
-        }
+        .task(id: chat.currentScope) { await chat.refreshDiscovery(chat.currentScope) }
         .onChange(of: chat.thread?.id) {
             shown = 60
             follow = true
             viewModel.findQuery = ""
             handoff = nil
             taskTree = false
+            choosingModel = false
         }
         .onChange(of: viewModel.composerFocusToken) { composing = true }
         .onChange(of: viewModel.findFocusToken) { searching = true }
@@ -113,8 +113,9 @@ struct ManagedChatView: View {
             Button("Delete history", role: .destructive) { chat.control("delete") }
             Button("Cancel", role: .cancel) {}
         } message: { Text("This removes the history from the host for all devices.") }
-        .fileImporter(isPresented: $importing, allowedContentTypes: [.png, .jpeg]) { selection in
-            if case .success(let url) = selection { attach(url) }
+        .fileImporter(isPresented: $importing, allowedContentTypes: importingText ? [.plainText] : [.png, .jpeg],
+                      allowsMultipleSelection: !importingText) { selection in
+            if case .success(let urls) = selection { attach(urls, asText: importingText) }
         }
     }
 
@@ -123,7 +124,7 @@ struct ManagedChatView: View {
             Menu {
                 Button("New managed chat") { chat.select(nil) }
                 Divider()
-                ForEach(chat.catalog?.threads ?? []) { item in
+                ForEach((chat.catalog?.threads ?? []).filter { $0.archived != true }) { item in
                     Button("\(item.title) · \(item.status)") { chat.select(item) }
                 }
             } label: {
@@ -131,12 +132,25 @@ struct ManagedChatView: View {
                     .lineLimit(1)
             }.menuStyle(.borderlessButton).disabled(chat.busy || chat.canRetry || chat.queued != nil)
             if let thread = chat.thread {
-                Text(thread.status.capitalized).font(.caption).foregroundStyle(.secondary)
+                Text(thread.status.capitalized).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 Button("Search", systemImage: "magnifyingglass") {
                     viewModel.isFindVisible.toggle()
                     searching = viewModel.isFindVisible
                 }.labelStyle(.iconOnly)
+                let unread = chat.tasks.filter { $0.unread == true }.count
+                if chat.supports("library") && !chat.tasks.isEmpty {
+                    Button {
+                        taskTree = true
+                    } label: {
+                        Image(systemName: unread > 0 ? "tray.full.fill" : "tray")
+                        Text("\(unread)").monospacedDigit()
+                    }
+                        .accessibilityLabel("Task inbox · \(unread) unread")
+                        .help("Task inbox · \(unread) unread")
+                        .disabled(chat.busy || chat.canRetry || chat.queued != nil)
+                }
                 Menu {
+                    if chat.supports("library") { ManagedOrganization(chat: chat, thread: thread) }
                     Button("Tasks (\(chat.tasks.count))…") { taskTree = true }
                     ForEach(ManagedTransfer.modes, id: \.self) { mode in
                         Button("\(mode.capitalized)…") { openTransfer(mode, thread.seq) }
@@ -162,22 +176,8 @@ struct ManagedChatView: View {
                 Text("New conversation").font(.title2.bold())
                 Text(SessionManager.shared.panes[chat.pane]?.cwd ?? "Current pane directory")
                     .font(.caption).foregroundStyle(.secondary).textSelection(.enabled)
-                ManagedDestination(providers: chat.catalog?.providers ?? [], provider: $chat.providerId, model: $chat.model)
-                if let threads = chat.catalog?.threads, !threads.isEmpty {
-                    Divider()
-                    Text("Conversations on this host").font(.headline)
-                    ForEach(threads) { item in
-                        Button {
-                            chat.select(item)
-                        } label: {
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(item.title).lineLimit(1)
-                                Text("\(item.provider) · \(item.status) · \(item.cwd)")
-                                    .foregroundStyle(.secondary).font(.caption).lineLimit(1).truncationMode(.middle)
-                            }.frame(maxWidth: .infinity, alignment: .leading).contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                    }
-                }
+                ManagedDestination(providers: chat.catalog?.providers ?? [], provider: $chat.providerId, model: $chat.model, metadata: chat.metadata)
+                ManagedLibrary(chat: chat)
             }.padding(6).disabled(chat.busy || chat.canRetry || chat.queued != nil)
         }
     }
@@ -210,15 +210,16 @@ struct ManagedChatView: View {
                         } else if chat.history.trimmed {
                             Text("Earlier history unavailable").font(.caption)
                         }
-                        ForEach(rows) { event in
-                            ManagedMessage(event: event, edit: {
-                                guard chat.queued == nil && chat.draft.text.isEmpty && chat.draft.image == nil else {
+                        ForEach(ManagedRow.timeline(rows, searching: !query.isEmpty)) { row in
+                            let event = row.event
+                            ManagedMessage(event: event, activity: row.activity, edit: {
+                                guard chat.queued == nil && chat.draft.text.isEmpty && chat.draft.images.isEmpty else {
                                     chat.failure = "Clear the current draft before editing another prompt."
                                     return
                                 }
                                 chat.draft.text = event.text
                                 composing = true
-                            }, fork: { openTransfer("fork", event.end) })
+                            }, fork: { openTransfer("fork", row.activity.last?.end ?? event.end) })
                             .background(!query.isEmpty && viewModel.activeFindMatchID == String(event.id) ? Color.accentColor.opacity(0.15) : Color.clear)
                         }
                         Color.clear.frame(height: 1).id("latest")
@@ -256,8 +257,11 @@ struct ManagedChatView: View {
                 Text([chat.draft.plan ? "Plan mode" : "", chat.draft.effort].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.caption).foregroundStyle(.secondary)
             }
+            if chat.unsupportedPlan {
+                Button("Turn off unsupported plan mode") { chat.draft.plan = false }
+            }
             if chat.needsHandoff {
-                Text("Use Hand off → Continue to start a new session.").font(.callout)
+                Text("Use Hand off → Continue for a new session. Continue accepts text only.").font(.callout)
             }
             if let queued = chat.queued {
                 HStack {
@@ -265,8 +269,29 @@ struct ManagedChatView: View {
                     Button("Edit queued prompt") { chat.restoreQueued() }
                 }
             }
-            if let name = chat.draft.filename {
-                Button("Remove \(name)", systemImage: "xmark.circle") { chat.draft.image = nil; chat.draft.filename = nil }
+            if chat.supports("catalog") {
+                HStack {
+                    Text(chat.metadata.map { "Host permissions · " + $0.permission } ?? "Host details unavailable")
+                        .font(.caption).foregroundStyle(.secondary)
+                    Button("Refresh host details", systemImage: "arrow.clockwise") {
+                        chat.refresh = UUID()
+                    }.labelStyle(.iconOnly).help("Refresh host details")
+                }
+            }
+            if let queue = chat.serverQueue, !queue.entries.isEmpty {
+                ManagedQueueControls(chat: chat, queue: queue).id(queue.threadId)
+            }
+            if !chat.draft.images.isEmpty {
+                ManagedAttachments(images: $chat.draft.images)
+                if !chat.canAttachImages {
+                    Text("This action cannot send images. Remove them or wait for a supported turn.").font(.caption)
+                }
+            }
+            ManagedSuggestions(chat: chat) { shortcut in
+                handoff = chat.activate(shortcut)
+                choosingModel = shortcut == .model
+            } resumeEditing: {
+                composing = true
             }
             if let paths, !paths.items.isEmpty, paths.query == mention {
                 ScrollView(.horizontal) {
@@ -283,6 +308,13 @@ struct ManagedChatView: View {
             }
             TextField("Message agent…", text: $chat.draft.text, axis: .vertical)
                 .lineLimit(2...7).textFieldStyle(.plain).focused($composing).disabled(chat.queued != nil)
+                .popover(isPresented: $choosingModel) {
+                    VStack {
+                        ManagedDestination(providers: chat.catalog?.providers ?? [], provider: $chat.providerId,
+                                           model: $chat.model, metadata: chat.metadata)
+                        Button("Done") { choosingModel = false }
+                    }.padding().frame(width: 320)
+                }
                 .task(id: mention) {
                     paths = nil
                     guard let query = mention else { return }
@@ -294,22 +326,27 @@ struct ManagedChatView: View {
                 }
             HStack {
                 Menu {
+                    Button("Insert text file into draft…") {
+                        importingText = true
+                        importing = true
+                    }.disabled(chat.imageImport != nil)
                     Button("Mention file (@)") { insert("@") }
-                    if chat.provider?.supports("skills") == true {
+                    if chat.metadata?.skills.isEmpty == false {
                         Button("Use skill ($)") { insert("$") }
                     }
-                    if chat.provider?.supports("commands") == true {
-                        Button("Slash command (/)") { insert("/") }
+                    if chat.draft.text.isEmpty || chat.metadata?.commands.isEmpty == false ||
+                        (!chat.supports("catalog") && chat.provider?.supports("commands") == true) {
+                        Button("Shortcuts and commands (/)") { insert("/") }
                     }
-                    if chat.provider?.supports("images") == true {
-                        Button("Attach image…") { importing = true }
+                    if chat.canAttachImages {
+                        Button("Attach images…") { importingText = false; importing = true }.disabled(chat.draft.images.count >= 4 || chat.imageImport != nil)
                     }
                     Divider()
                     if chat.provider?.supports("plan") == true { Toggle("Plan mode", isOn: $chat.draft.plan) }
-                    if chat.provider?.supports("effort") == true {
+                    if chat.provider?.supports("effort") == true && (!chat.efforts.isEmpty || !chat.draft.effort.isEmpty) {
                         Picker("Effort", selection: $chat.draft.effort) {
                             Text("Default").tag("")
-                            ForEach(["low", "medium", "high"], id: \.self) { Text($0.capitalized).tag($0) }
+                            ForEach(chat.efforts, id: \.self) { Text($0.capitalized).tag($0) }
                         }
                     }
                 } label: {
@@ -321,7 +358,7 @@ struct ManagedChatView: View {
                         Button("Stop") { chat.control("interrupt", fields: ["turn_id": turn]) }.disabled(chat.offline != nil)
                     }
                     if chat.provider?.supports("steer") == true {
-                        Button("Steer") { chat.send(steer: true, observedTurn: turn) }.disabled(!ready || chat.draft.image != nil)
+                        Button("Steer") { chat.send(steer: true, observedTurn: turn) }.disabled(!ready || !chat.draft.images.isEmpty)
                     }
                 }
                 let queueing = chat.thread?.active == true
@@ -351,20 +388,37 @@ struct ManagedChatView: View {
     }
 
     private var ready: Bool {
-        chat.imageImport == nil && chat.offline == nil && chat.queued == nil && chat.provider?.available == true && !chat.draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            && (chat.draft.image == nil || chat.provider?.supports("images") == true)
+        !chat.unsupportedPlan && chat.imageImport == nil && chat.offline == nil && chat.queued == nil && chat.provider?.available == true && !chat.draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && (chat.draft.images.isEmpty || chat.provider?.supports("images") == true)
     }
 
-    private func attach(_ url: URL) {
+    private func attach(_ urls: [URL], asText: Bool) {
+        guard let first = urls.first else { return }
+        guard asText || chat.canAttachImages else { return }
+        guard asText || chat.draft.images.count + urls.count <= 4 else {
+            chat.failure = "Choose up to four images per message."
+            return
+        }
         let token = chat.beginImageImport()
         Task {
-            let dataURL = await Task.detached { () -> String? in
-                guard let bytes = AgentStreamStore.readRegularFileNoFollow(at: url), bytes.count <= 2 * 1024 * 1024,
-                      let mime = AgentMediaPolicy.mimeType(forPathOrURL: url.path),
-                      let valid = try? AgentMediaLoader.validateRasterPayload(bytes, declaredMime: mime) else { return nil }
-                return "data:\(valid);base64," + bytes.base64EncodedString()
+            if asText {
+                let text = await Task.detached { () -> String? in
+                    guard let data = AgentStreamStore.readRegularFileNoFollow(at: first),
+                          data.count <= 32768, !data.contains(0) else { return nil }
+                    return String(data: data, encoding: .utf8)
+                }.value
+                chat.finishTextImport(token, text: text)
+                return
+            }
+            let images = await Task.detached {
+                urls.compactMap { url -> ManagedImage? in
+                    guard let bytes = AgentStreamStore.readRegularFileNoFollow(at: url), bytes.count <= 2 * 1024 * 1024,
+                          let mime = AgentMediaPolicy.mimeType(forPathOrURL: url.path),
+                          let valid = try? AgentMediaLoader.validateRasterPayload(bytes, declaredMime: mime) else { return nil }
+                    return ManagedImage(name: url.lastPathComponent, data: "data:\(valid);base64," + bytes.base64EncodedString())
+                }
             }.value
-            chat.finishImageImport(token, data: dataURL, name: url.lastPathComponent)
+            chat.finishImageImport(token, images: images.count == urls.count ? images : [])
         }
     }
 }
@@ -416,17 +470,18 @@ private struct ManagedDecision: View {
 
 private struct ManagedMessage: View {
     let event: ManagedEvent
+    let activity: [ManagedEvent]
     let edit, fork: () -> Void
     @State private var expanded = false
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             HStack {
-                Text(event.kind == "user" ? "You" : event.kind.capitalized).font(.caption.bold())
+                Text(!activity.isEmpty ? "Activity" : event.kind == "user" ? "You" : event.kind.capitalized).font(.caption.bold())
                 Spacer()
                 Menu {
                     Button("Copy") {
                         NSPasteboard.general.clearContents()
-                        NSPasteboard.general.setString(event.text, forType: .string)
+                        NSPasteboard.general.setString(activity.isEmpty ? event.text : activity.map(\.text).joined(separator: "\n"), forType: .string)
                     }
                     if event.kind == "user" { Button("Edit as draft", action: edit) }
                     Button("Fork here…", action: fork)
@@ -435,10 +490,28 @@ private struct ManagedMessage: View {
             }.foregroundStyle(.secondary)
             switch event.kind {
             case "tool", "diff", "command":
-                DisclosureGroup(isExpanded: $expanded) {
-                    Text(verbatim: event.text).font(.system(.callout, design: .monospaced))
-                } label: { Text(verbatim: event.text).lineLimit(1) }
-            case "assistant", "plan":
+                ManagedWorkView(work: ManagedActivity(activity))
+            case "usage":
+                Text(ManagedActivity.usage(event.text)).font(.callout.monospacedDigit())
+            case "plan":
+                if let steps = ManagedActivity.plan(event.text) {
+                    DisclosureGroup(isExpanded: $expanded) {
+                        ForEach(steps.indices, id: \.self) { index in
+                            let step = steps[index]
+                            Label(step.step, systemImage: step.status == "completed" ? "checkmark.circle.fill" :
+                                  step.status == "pending" ? "circle" : "clock")
+                                .accessibilityLabel(step.step + " · " + step.status)
+                        }
+                    } label: {
+                        Text("\(steps.filter { $0.status == "completed" }.count) of \(steps.count) complete")
+                        if let current = steps.first(where: { $0.status == "inProgress" || $0.status == "in_progress" }) {
+                            Text(current.step)
+                        }
+                    }
+                } else {
+                    DisclosureGroup("Proposed plan") { Text(verbatim: event.text) }
+                }
+            case "assistant":
                 let pieces = event.text.components(separatedBy: "```")
                 ForEach(pieces.indices, id: \.self) { i in
                     if i.isMultiple(of: 2) {

@@ -17,8 +17,8 @@ The reference is [T3 Code at 1713345](https://github.com/pingdotgg/t3code/tree/1
 | Foundations | Typed identities and capabilities, terminal Continue and Review, prompt editing and bounded transcript history. Older terminal context requires review. |
 | Shared conversations | The host serializes requests and streams ordered pages to independent viewers. A sealed snapshot uses the existing host keyring. Initialization fails closed and can be retried. |
 | Providers | Native Codex, Claude, Pi and OpenCode integrations plus ACP. Tool access varies by adapter. Trials used fixtures, local handshakes and a loopback model. Authenticated production turns across every provider remain unverified. |
-| Clients | Native Mac and companion mobile chat, drafts, one queued follow-up, approval, search and task views. The host sets permissions. Skill references depend on provider support. A full assistive technology pass remains open. |
-| Transfers | Review exact outgoing text. Continue switches sessions, Fork and Review create children. A detached checkout uses the current commit. Automatic uncommitted changes transfer and sending selected diffs are outside this implementation. |
+| Clients | Native Mac and companion mobile chat, drafts, a shared text queue on supporting hosts, approval, search and task views. The host sets permissions. Skill references depend on provider support. A full assistive technology pass remains open. |
+| Transfers | Review exact outgoing text. Continue switches sessions, Fork and Review create children. A detached checkout uses the current commit. You can send selected tracked file patches in the prompt. The client does not apply those changes automatically. |
 | Delegation | Local and remote users can explicitly approve a task. Scoped MCP grants require tool-free Pi and a fresh local worktree. Task results and cancellation are bound to a turn. |
 | Rollout | Off by default. Native resume for the four native adapters requires provider storage opt-in. Pane guests cannot use managed chat. There is no new relay payload. |
 

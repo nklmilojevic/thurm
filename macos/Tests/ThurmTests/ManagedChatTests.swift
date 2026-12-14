@@ -73,11 +73,11 @@ final class ManagedChatTests: XCTestCase {
 
     func testRecoverMultipleDeletedDraftsWithoutOverwritingLibrary() async throws {
         let chat = ManagedChat(pane: .local(7)) { _ in "{}" }
-        let library = ManagedDraft(text: "new", image: "original")
+        let library = ManagedDraft(text: "new", images: [.init(name: "", data: "original")])
         chat.draft = library
         for id in ["first", "second"] {
             chat.select(thread(id, status: "completed"))
-            chat.draft = ManagedDraft(text: id, image: id)
+            chat.draft = ManagedDraft(text: id, images: [.init(name: "", data: id)])
             chat.control("delete")
             try await waitForMutation(chat)
         }
@@ -87,8 +87,8 @@ final class ManagedChatTests: XCTestCase {
             chat.recover(entry.id)
             XCTAssertEqual(chat.draft, entry.draft)
         }
-        XCTAssertEqual(chat.draft.image, "second")
-        XCTAssertEqual(chat.recoveredDrafts.map(\.draft), [library, ManagedDraft(text: "first", image: "first")])
+        XCTAssertEqual(chat.draft.images.first?.data, "second")
+        XCTAssertEqual(chat.recoveredDrafts.map(\.draft), [library, ManagedDraft(text: "first", images: [.init(name: "", data: "first")])])
     }
 
     func testFullRecoveryListPreservesOldestDraft() async throws {
@@ -193,7 +193,7 @@ final class ManagedChatTests: XCTestCase {
         XCTAssertNotNil(body["issued_at_ms"])
         XCTAssertEqual(body["seq"] as? Int, 2)
         XCTAssertNil(body["model"])
-        let draft = ManagedDraft(text: "go", plan: true, effort: "high", image: "img")
+        let draft = ManagedDraft(text: "go", plan: true, effort: "high", images: [.init(name: "", data: "img")])
         let provider = ManagedProvider(id: "other", name: "Other", models: [], capabilities: ["future", "plan"], available: true)
         XCTAssertEqual(draft.options(for: provider).keys.sorted(), ["plan"])
         XCTAssertThrowsError(try ManagedRequest.unwrap(["error": "denied"])) { XCTAssertTrue($0 is ManagedFailure) }
@@ -628,7 +628,7 @@ final class ManagedChatTests: XCTestCase {
         for _ in 0..<100 where chat.catalog == nil { try await Task.sleep(for: .milliseconds(5)) }
         loader.cancel()
         await loader.value
-        let draft = ManagedDraft(text: "Keep this", image: "data:image/png;base64,YQ==", filename: "a.png")
+        let draft = ManagedDraft(text: "Keep this", images: [.init(name: "a.png", data: "data:image/png;base64,YQ==")])
         chat.draft = draft
         chat.send()
         try await waitForMutation(chat)
@@ -662,7 +662,7 @@ final class ManagedChatTests: XCTestCase {
             return "{}"
         }
         chat.select(thread())
-        let draft = ManagedDraft(text: "unsent", image: "data", filename: "a.png")
+        let draft = ManagedDraft(text: "unsent", images: [.init(name: "a.png", data: "data")])
         chat.draft = draft
         chat.send()
         chat.control("interrupt")
@@ -684,8 +684,8 @@ final class ManagedChatTests: XCTestCase {
         chat.send()
         XCTAssertNil(chat.queued)
         chat.select(thread("other"))
-        chat.finishImageImport(token, data: "image", name: "a.png")
-        XCTAssertNil(chat.draft.image)
+        chat.finishImageImport(token, images: [.init(name: "a.png", data: "image")])
+        XCTAssertNil(chat.draft.images.first?.data)
         chat.select(thread())
         XCTAssertEqual(chat.draft.text, "attach")
     }
@@ -740,5 +740,361 @@ final class ManagedChatTests: XCTestCase {
         XCTAssertEqual(draft.text, "See @new")
         draft.completeMention("new", path: "new.swift")
         XCTAssertEqual(draft.text, "See @new.swift ")
+    }
+}
+
+extension ManagedChatTests {
+    private func parityChat(_ handle: @escaping (ManagedRequest, [String: Any]) throws -> String) async throws -> ManagedChat {
+        let chat = ManagedChat(pane: .local(7)) { request in
+            let body = try XCTUnwrap(JSON.decode(request.payload) as? [String: Any])
+            let root = #"{"id":"root","title":"Example","pane":7,"provider":"codex","model":"m","status":"running","turn_id":"one","cwd":"/tmp","seq":0,"pin":true,"archived":false,"queue_count":1}"#
+            switch body["op"] as? String {
+            case "list":
+                return #"{"threads":[\#(root)],"providers":[{"id":"codex","name":"Codex","models":[],"capabilities":["plan","images","handoff","effort","resume_session"],"available":true},{"id":"other","name":"Other","models":[],"capabilities":[],"available":true}],"persistent":true,"features":["queue","catalog","changes","library"]}"#
+            case "tasks": return #"{"tasks":[]}"#
+            case "page":
+                return #"{"thread":\#(root),"queue_revision":5,"queue_paused":true,"queue":[{"id":"a","text":"first"}],"events":[],"more":false,"reset":false}"#
+            case "unsubscribe": return "{}"
+            default: return try handle(request, body)
+            }
+        }
+        chat.select(thread(seq: 0))
+        let loader = Task { await chat.poll() }
+        for _ in 0..<100 where chat.serverQueue == nil { try await Task.sleep(for: .milliseconds(5)) }
+        loader.cancel()
+        await loader.value
+        XCTAssertNotNil(chat.serverQueue)
+        return chat
+    }
+
+    func testHostQueueUsesRevisionAndReceiptWithoutLocalDispatch() async throws {
+        var attempts: [String] = []
+        let chat = try await parityChat { request, body in
+            attempts.append(request.payload)
+            XCTAssertEqual(body["op"] as? String, "queue")
+            XCTAssertEqual(body["action"] as? String, "add")
+            XCTAssertEqual(body["queue_revision"] as? Int, 5)
+            XCTAssertEqual(body["expected_turn_id"] as? String, "one")
+            XCTAssertNil(body["options"])
+            if attempts.count == 1 { throw DeliveryUnknown() }
+            if attempts.count == 2 { throw ManagedFailure("managed chat busy or unavailable") }
+            return #"{"thread":{"id":"root","title":"Example","pane":7,"provider":"codex","status":"running","cwd":"/tmp","seq":0}}"#
+        }
+        let snapshot = try XCTUnwrap(chat.serverQueue)
+        XCTAssertTrue(snapshot.paused)
+        XCTAssertEqual(snapshot.entries.first?.text, "first")
+        chat.draft = ManagedDraft(text: "second", plan: true)
+        chat.send()
+        XCTAssertTrue(attempts.isEmpty)
+        chat.draft.plan = false
+        chat.send()
+        try await waitForMutation(chat)
+        XCTAssertNil(chat.queued)
+        XCTAssertEqual(chat.draft.text, "second")
+        chat.retry()
+        try await waitForMutation(chat)
+        XCTAssertTrue(chat.canRetry)
+        chat.send()
+        XCTAssertFalse(chat.busy)
+        XCTAssertEqual(chat.draft.text, "second")
+        chat.retry()
+        try await waitForMutation(chat)
+        try assertReceiptLookups(attempts)
+        XCTAssertTrue(chat.draft.text.isEmpty)
+        chat.updateQueue(snapshot, .remove("a"))
+        XCTAssertFalse(chat.busy)
+        chat.select(nil)
+        XCTAssertNil(chat.thread)
+        for action in [ManagedQueue.Action.edit("a", "replacement"), .remove("a"), .pause, .resume] {
+            let body = try XCTUnwrap(JSON.decode(snapshot.request(action).payload) as? [String: Any])
+            XCTAssertEqual(body["queue_revision"] as? Int, 5)
+            XCTAssertEqual(body["thread_id"] as? String, "root")
+            XCTAssertNotNil(body["operation_id"])
+            if case .resume = action { XCTAssertEqual(body["expected_turn_id"] as? String, "one") }
+            if case .edit = action { XCTAssertEqual(body["text"] as? String, "replacement") }
+        }
+    }
+
+    func testScopedCatalogAndSupportedEfforts() async throws {
+        var lookups = 0
+        let chat = try await parityChat { request, body in
+            XCTAssertFalse(request.isMutation)
+            XCTAssertEqual(body["op"] as? String, "catalog")
+            lookups += 1
+            if lookups == 1 {
+                XCTAssertEqual(body["thread_id"] as? String, "root")
+                XCTAssertNil(body["pane"])
+            } else {
+                XCTAssertNil(body["thread_id"])
+                XCTAssertEqual(body["pane"] as? Int, 7)
+            }
+            return #"{"models":[{"id":"m","efforts":["max"]},{"id":"other","efforts":[]}],"permission":"Read only","skills":[{"name":"build","description":"Compile"}],"commands":[]}"#
+        }
+        await chat.refreshDiscovery(chat.currentScope)
+        XCTAssertEqual(chat.efforts, ["max"])
+        XCTAssertEqual(chat.metadata?.permission, "Read only")
+        XCTAssertEqual(chat.metadata?.suggestions("use $bu").first?.name, "$build")
+        XCTAssertEqual(chat.metadata?.suggestions("/").count, 0)
+        chat.select(nil)
+        XCTAssertNil(chat.metadata)
+        await chat.refreshDiscovery(chat.currentScope)
+        chat.model = "m"
+        chat.draft.effort = "max"
+        chat.model = "other"
+        XCTAssertTrue(chat.efforts.isEmpty)
+        XCTAssertTrue(chat.draft.effort.isEmpty)
+        chat.providerId = "other"
+        XCTAssertNil(chat.metadata)
+        XCTAssertTrue(chat.model.isEmpty)
+        XCTAssertEqual(lookups, 2)
+    }
+
+    func testMacShortcutsRequireSelectionAndNeverSend() async throws {
+        let chat = try await parityChat { _, _ in XCTFail("Unexpected transport"); return "{}" }
+        chat.draft.text = "/unknown"
+        XCTAssertTrue(chat.shortcuts.isEmpty)
+        XCTAssertNil(chat.activate(.review))
+        XCTAssertEqual(chat.draft.text, "/unknown")
+        chat.draft.text = "/pl"
+        XCTAssertEqual(chat.shortcuts, [.plan])
+        XCTAssertNil(chat.activate(.plan))
+        XCTAssertTrue(chat.draft.plan)
+        XCTAssertTrue(chat.draft.text.isEmpty)
+        for action in [ManagedShortcut.review, .delegate, .fork] {
+            chat.draft.text = "/" + action.rawValue
+            let transfer = try XCTUnwrap(chat.activate(action))
+            XCTAssertEqual(transfer.mode, action.rawValue)
+            XCTAssertEqual(transfer.source.id, "root")
+            XCTAssertNil(chat.preview)
+            XCTAssertFalse(chat.busy)
+        }
+        chat.select(nil)
+        chat.providerId = "other"
+        chat.draft.text = "/"
+        XCTAssertEqual(chat.shortcuts, [.model])
+        XCTAssertNil(chat.activate(.model))
+        XCTAssertTrue(chat.draft.text.isEmpty)
+    }
+
+    func testImagesRetainOrderAndRejectUnsupportedOrOversizedMessages() async throws {
+        let chat = try await parityChat { _, body in
+            let options = try XCTUnwrap(body["options"] as? [String: Any])
+            XCTAssertEqual(options["images"] as? [String], ["2", "3", "4"])
+            return #"{"thread":{"id":"new","title":"Example","pane":7,"provider":"codex","status":"running","cwd":"/tmp","seq":0}}"#
+        }
+        chat.select(nil)
+        chat.draft.text = "look"
+        chat.finishTextImport(chat.beginImageImport(), text: "file contents")
+        XCTAssertEqual(chat.draft.text, "look\nfile contents")
+        for index in 1...5 {
+            chat.finishImageImport(chat.beginImageImport(), images: [.init(name: "\(index).png", data: String(index))])
+        }
+        XCTAssertEqual(chat.draft.images.count, 4)
+        chat.draft.images.removeFirst()
+        chat.select(thread())
+        chat.select(nil)
+        XCTAssertEqual(chat.draft.images.map(\.name), ["2.png", "3.png", "4.png"])
+        chat.providerId = "other"
+        chat.send()
+        XCTAssertFalse(chat.busy)
+        chat.providerId = "codex"
+        chat.finishImageImport(chat.beginImageImport(), images: [.init(name: "big.png", data: String(repeating: "x", count: 4 * 1024 * 1024))])
+        XCTAssertEqual(chat.draft.images.count, 3)
+        chat.send()
+        try await waitForMutation(chat)
+        XCTAssertEqual(chat.thread?.id, "new")
+    }
+
+    func testExplicitSelectionAndTrackedReviewWire() async throws {
+        let chat = try await parityChat { request, body in
+            XCTAssertFalse(request.isMutation)
+            XCTAssertEqual(body["op"] as? String, "changes")
+            XCTAssertEqual(body["thread_id"] as? String, "root")
+            return #"{"revision":"r","files":[{"path":"a","patch":"one"},{"path":"b","patch":"two"}],"truncated":true}"#
+        }
+        var selection = ManagedSelection()
+        XCTAssertTrue(selection.fields(mode: "review").isEmpty)
+        selection.explicit = true
+        selection.replace(try await chat.changes(for: "root"))
+        selection.files.insert(1)
+        let transfer = ManagedTransfer(source: thread(), mode: "review", seq: 3)
+        let fields = transfer.fields(provider: "codex", model: "", instruction: "review", isolation: "worktree", selection: selection)
+        XCTAssertEqual(fields["selected_seqs"] as? [UInt64], [])
+        XCTAssertEqual(fields["change_paths"] as? [String], ["b"])
+        XCTAssertEqual(fields["change_revision"] as? String, "r")
+        selection.messages.insert(2)
+        XCTAssertTrue(selection.fields(mode: "delegate").isEmpty)
+        selection.replace(nil)
+        XCTAssertEqual(selection.fields(mode: "fork")["selected_seqs"] as? [UInt64], [2])
+        XCTAssertNil(selection.fields(mode: "fork")["change_paths"])
+    }
+
+    func testLibraryMutationsAreExplicitAndReceipted() async throws {
+        var keys = ["pin", "archived", "unread"]
+        let chat = try await parityChat { request, body in
+            XCTAssertTrue(request.isMutation)
+            XCTAssertEqual(body["op"] as? String, "organize")
+            XCTAssertEqual(body[keys.removeFirst()] as? Bool, false)
+            return #"{"thread":{"id":"root","title":"Example","pane":7,"provider":"codex","status":"completed","cwd":"/tmp","seq":0,"unread":false,"pin":false,"archived":false}}"#
+        }
+        XCTAssertEqual(chat.thread?.pin, true)
+        for key in [ManagedChat.Organization.pin, .archived, .unread] {
+            chat.organize(try XCTUnwrap(chat.thread), key, false)
+            try await waitForMutation(chat)
+        }
+        XCTAssertTrue(keys.isEmpty)
+        XCTAssertEqual(chat.thread?.unread, false)
+    }
+
+    func testActivityLatestPatchesPlanAndUsage() throws {
+        var events = (1...10).map { event(UInt64($0), kind: "tool") }
+        events[2].text = "command failed"
+        var changes = event(11, kind: "diff")
+        changes.text = #"[{"path":"/tmp/a","diff":"old"},{"path":"b","diff":"other"}]"#
+        var patch = event(12, kind: "diff")
+        patch.text = "diff --git a/a b/a\n--- a/a\n+++ b/a\n+new"
+        events += [changes, patch, event(13, kind: "plan"), event(14, kind: "plan")]
+        let rows = ManagedRow.timeline(events, searching: false)
+        XCTAssertEqual(rows.map(\.id), [1, 14])
+        let work = ManagedActivity(rows[0].activity)
+        XCTAssertTrue(work.failed)
+        XCTAssertEqual(work.tools.count, 10)
+        XCTAssertEqual(work.files, [Data("a".utf8): patch.text, Data("b".utf8): "other"])
+        changes.text = #"[{"path":"é","diff":"first"},{"path":"e\u0301","diff":"second"}]"#
+        let files = ManagedActivity([changes]).files
+        XCTAssertEqual(files[Data("é".utf8)], "first")
+        XCTAssertEqual(files[Data("e\u{301}".utf8)], "second")
+        XCTAssertEqual(ManagedRow.timeline(events, searching: true).count, events.count)
+        XCTAssertEqual(ManagedActivity.plan(#"[{"step":"Build","status":"inProgress"}]"#)?.first?.step, "Build")
+        XCTAssertEqual(ManagedActivity.usage(#"{"totalTokens":34,"inputTokens":12}"#), "Tokens · Total 34 · Input 12")
+        XCTAssertEqual(ManagedActivity.usage("unknown"), "unknown")
+    }
+
+    func testSelectionKeepsStreamItemBoundaries() throws {
+        var history = ManagedHistory()
+        let events = try ManagedRequest.decode(#"""
+        [{"seq":1,"session_id":"s","turn_id":"t","kind":"delta","text":"a","data":{"item_id":"a"}},
+         {"seq":2,"session_id":"s","turn_id":"t","kind":"delta","text":"b","data":{"item_id":"a"}},
+         {"seq":3,"session_id":"s","turn_id":"t","kind":"delta","text":"c","data":{"item_id":"b"}}]
+        """#, as: [ManagedEvent].self)
+        try history.apply(ManagedPage(thread: thread(), events: Array(events.prefix(2)), more: true, reset: false))
+        try history.apply(ManagedPage(thread: thread(), events: Array(events.suffix(1)), more: false, reset: false))
+        XCTAssertEqual(history.rows.map(\.text), ["ab", "c"])
+        XCTAssertEqual(history.rows.map(\.seq), [1, 3])
+    }
+}
+
+extension ManagedChatTests {
+    func testNarrowHostedQueueAndMacShortcutsPreserveDraft() async throws {
+        let chat = try await parityChat { _, _ in XCTFail("Unexpected request"); return "{}" }
+        chat.visible = false
+        chat.draft.text = "/"
+        let model = AgentChatPaneViewModel(pane: chat.pane)
+        let host = NSHostingView(rootView: ManagedChatView(chat: chat, viewModel: model, terminal: {}))
+        host.frame = NSRect(x: 0, y: 0, width: 380, height: 540)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(host.frame.width, 380)
+        XCTAssertGreaterThan(host.fittingSize.height, 0)
+        XCTAssertEqual(chat.serverQueue?.entries.count, 1)
+        XCTAssertEqual(chat.draft.text, "/")
+        XCTAssertEqual(chat.shortcuts, [.plan, .review, .fork, .delegate])
+    }
+}
+
+extension ManagedChatTests {
+    func testDeletedInactiveThreadRecoversImagesWhileAnotherThreadIsOpen() async throws {
+        let chat = ManagedChat(pane: .local(7)) { request in
+            switch (JSON.decode(request.payload) as? [String: Any])?["op"] as? String {
+            case "list": return #"{"threads":[{"id":"b","title":"B","pane":7,"provider":"codex","status":"completed","cwd":"/tmp","seq":0}],"providers":[],"persistent":true}"#
+            case "tasks": return #"{"tasks":[]}"#
+            case "page": return #"{"thread":{"id":"b","title":"B","pane":7,"provider":"codex","status":"completed","cwd":"/tmp","seq":0},"events":[],"more":false,"reset":false}"#
+            default: return "{}"
+            }
+        }
+        chat.select(thread("a"))
+        let saved = ManagedDraft(text: "keep", images: [.init(name: "a.png", data: "data")])
+        chat.draft = saved
+        chat.select(thread("b"))
+        chat.draft.text = "other"
+        let loader = Task { await chat.poll() }
+        for _ in 0..<100 where chat.catalog == nil { try await Task.sleep(for: .milliseconds(5)) }
+        loader.cancel()
+        await loader.value
+        XCTAssertEqual(chat.thread?.id, "b")
+        XCTAssertEqual(chat.draft.text, "other")
+        XCTAssertEqual(chat.recoveredDrafts.map(\.draft), [saved])
+        chat.select(nil)
+        chat.recover(try XCTUnwrap(chat.recoveredDrafts.first?.id))
+        XCTAssertEqual(chat.draft, saved)
+    }
+
+    func testContinueClearsOnlyConfirmedMatchingDraftAndBlocksUnsupportedPlan() async throws {
+        for edited in [false, true] {
+            var commits = 0
+            let chat = try await parityChat { request, body in
+                XCTAssertEqual(body["op"] as? String, "commit")
+                commits += 1
+                if commits == 1 { throw DeliveryUnknown() }
+                XCTAssertTrue(request.isReceiptLookup)
+                return #"{"thread":{"id":"root","title":"Example","pane":7,"provider":"other","status":"completed","turn_id":"two","cwd":"/tmp","seq":1}}"#
+            }
+            let source = ManagedDraft(text: "continue", plan: true)
+            chat.draft = source
+            let preview = try ManagedRequest.decode(#"{"preview_id":"p","content":"continue","cwd":"/tmp","omissions":[]}"#, as: ManagedPreview.self)
+            chat.commit(preview, continuing: source)
+            try await waitForMutation(chat)
+            XCTAssertEqual(chat.draft, source)
+            if edited { chat.draft.text = "another instruction" }
+            chat.retry()
+            try await waitForMutation(chat)
+            XCTAssertEqual(chat.thread?.provider, "other")
+            if edited {
+                XCTAssertEqual(chat.draft.text, "another instruction")
+                XCTAssertTrue(chat.unsupportedPlan)
+                chat.send()
+                XCTAssertFalse(chat.busy)
+                XCTAssertTrue(chat.failure?.contains("plan mode") == true)
+                chat.select(nil)
+                chat.select(try ManagedRequest.decode(#"{"id":"root","title":"Example","pane":7,"provider":"other","status":"completed","turn_id":"two","cwd":"/tmp","seq":1}"#, as: ManagedThread.self))
+                XCTAssertTrue(chat.unsupportedPlan)
+            } else {
+                XCTAssertEqual(chat.draft, ManagedDraft())
+            }
+        }
+    }
+
+    func testMissingObservedTurnCannotSubmitAndHostQueueDoesNotAcceptImages() async throws {
+        let chat = try await parityChat { _, _ in XCTFail("Unexpected send"); return "{}" }
+        XCTAssertFalse(chat.canAttachImages)
+        let missing = try ManagedRequest.decode(#"{"id":"root","title":"Example","pane":7,"provider":"codex","status":"completed","cwd":"/tmp","seq":1}"#, as: ManagedThread.self)
+        chat.select(missing)
+        chat.draft.text = "send"
+        chat.send()
+        XCTAssertFalse(chat.busy)
+        XCTAssertTrue(chat.failure?.contains("last turn") == true)
+        XCTAssertFalse(chat.canAttachImages)
+        chat.select(thread(status: "completed"))
+        XCTAssertTrue(chat.canAttachImages)
+    }
+
+    func testMemoryOnlyImagesAndCompletedTruncatedResult() async throws {
+        let chat = ManagedChat(pane: .local(7)) { request in
+            switch (JSON.decode(request.payload) as? [String: Any])?["op"] as? String {
+            case "list": return #"{"threads":[],"providers":[{"id":"codex","name":"Codex","models":[],"capabilities":["images"],"available":true}],"persistent":false}"#
+            case "result": return #"{"thread_id":"child","status":"completed","text":"last part","truncated":true}"#
+            default: XCTFail("Unexpected request"); return "{}"
+            }
+        }
+        let loader = Task { await chat.poll() }
+        for _ in 0..<100 where chat.catalog == nil { try await Task.sleep(for: .milliseconds(5)) }
+        loader.cancel()
+        await loader.value
+        XCTAssertTrue(chat.canAttachImages)
+        chat.select(thread(status: "completed"))
+        XCTAssertFalse(chat.canAttachImages)
+        let child = try ManagedRequest.decode(#"{"id":"child","title":"Task","pane":7,"provider":"codex","status":"completed","cwd":"/tmp","seq":1,"task_id":"task"}"#, as: ManagedThread.self)
+        chat.showResult(child)
+        try await waitForMutation(chat)
+        XCTAssertEqual(chat.result, "Task · completed\nEarlier output unavailable.\nlast part")
     }
 }

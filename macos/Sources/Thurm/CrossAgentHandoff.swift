@@ -89,7 +89,7 @@ final class CrossAgentHandoffCoordinator {
             _ inheritCwd: Bool,
             _ splitDirection: SplitDirName?
         ) async throws -> PaneKey
-        var dispatchPrompt: @MainActor @Sendable (_ pane: PaneKey, _ prompt: String) async throws -> Void
+        var submitPrompt: TaskPromptDispatcher.SubmitHandler
 
         init(
             paneInfo: @escaping @MainActor @Sendable (PaneKey) -> PaneInfo?,
@@ -113,7 +113,7 @@ final class CrossAgentHandoffCoordinator {
                 _ inheritCwd: Bool,
                 _ splitDirection: SplitDirName?
             ) async throws -> PaneKey,
-            dispatchPrompt: @escaping @MainActor @Sendable (_ pane: PaneKey, _ prompt: String) async throws -> Void
+            submitPrompt: @escaping TaskPromptDispatcher.SubmitHandler
         ) {
             self.paneInfo = paneInfo
             self.hasCapability = hasCapability
@@ -128,7 +128,7 @@ final class CrossAgentHandoffCoordinator {
             self.cleanupTask = cleanupTask
             self.setTaskPane = setTaskPane
             self.openTargetPane = openTargetPane
-            self.dispatchPrompt = dispatchPrompt
+            self.submitPrompt = submitPrompt
         }
 
         static let live = Transport(
@@ -270,8 +270,8 @@ final class CrossAgentHandoffCoordinator {
                 }
                 return newPane
             },
-            dispatchPrompt: { pane, prompt in
-                try await TaskPromptDispatcher.sendWhenReady(pane: pane, text: prompt)
+            submitPrompt: { pane, prompt, timeout, done in
+                Core.shared.submitAgentPromptAsync(pane, text: prompt, timeoutMs: timeout, completion: done)
             }
         )
     }
@@ -395,17 +395,18 @@ final class CrossAgentHandoffCoordinator {
         }
 
         var transcriptItems: [WireAgentItem] = []
-        var paneTitle = info?.title
+        let paneTitle = info?.title
         if transport.hasCapability(pane.host, "agent-history-v1") || transport.hasCapability(pane.host, "agent-stream") {
             let history = await transport.fetchAgentStreamPage(pane, 40)
             if history?.hasMore != false {
-                paneTitle = "[Original request unavailable, transcript incomplete] " + (paneTitle ?? "")
+                // The formatter reserves its first user slot for the original request.
+                transcriptItems.append(WireAgentItem(seq: 0, kind: .user(text: "[Original request unavailable, transcript incomplete]")))
             }
             if let snapshot = history {
                 if (sourceAgent == nil || sourceAgent?.isEmpty == true), let kind = snapshot.agentKind {
                     sourceAgent = kind
                 }
-                transcriptItems = snapshot.items.map(WireAgentItem.init(from:))
+                transcriptItems.append(contentsOf: snapshot.items.map(WireAgentItem.init(from:)))
             }
         }
 
@@ -497,7 +498,13 @@ final class CrossAgentHandoffCoordinator {
         }
 
         try checkConnection()
-        try await transport.dispatchPrompt(targetPane, bundle.prompt)
+        try await TaskPromptDispatcher.sendWhenReady(pane: targetPane, text: bundle.prompt) { [transport] target, text, timeout, done in
+            guard target.host == pane.host, transport.epoch(target.host) == epoch else {
+                done(.failure(CancellationError()))
+                return
+            }
+            transport.submitPrompt(target, text, timeout, done)
+        }
 
         return CrossAgentHandoffResult(
             sourcePane: pane,
