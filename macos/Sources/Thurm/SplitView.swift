@@ -1635,7 +1635,11 @@ final class TabContentView: NSView {
         if active {
             if userInitiated {
                 explicitTerminalPanes.remove(pane)
-                explicitChatPanes.insert(pane)
+                if SessionManager.shared.panes[pane]?.agent == nil {
+                    explicitChatPanes.insert(pane)
+                } else {
+                    explicitChatPanes.remove(pane)
+                }
             }
             let alreadyActive = chatPanes.contains(pane)
             chatPanes.insert(pane)
@@ -1724,6 +1728,7 @@ final class TabContentView: NSView {
             }
             return
         }
+        explicitChatPanes.remove(pane)
         if allowAutoActivate,
            SessionManager.shared.config.agentDefaultView == .chat,
            SessionManager.shared.supportsAgentChat(for: pane),
