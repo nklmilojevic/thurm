@@ -2,13 +2,25 @@
 
 A user starts a task on desktop, approves a command on iPhone, continues with a different agent and asks a third agent to review the changes. Each device shows the same history, pending decisions and task status. The original session remains available if the new agent fails.
 
-See the [managed chat guide](managed-chat.md) for host setup, supported controls and current limits. Checkboxes track released work.
+See the [managed chat guide](managed-chat.md) for host setup, supported controls and current limits. The delivery table records the implementation. Checkboxes below track verified acceptance criteria.
 
 ## Starting point
 
 Thurm already reads provider transcripts in `thurm-daemon/src/agent_stream.rs`, renders chat on Mac and iOS and sends prompts to terminal agents. The Mac and CLI use the Rust handoff builder in `thurm-remote/src/handoff_bundle.rs`. The Mac coordinates target panes and optional worktrees in `CrossAgentHandoff.swift`.
 
 The reference is [T3 Code at 1713345](https://github.com/pingdotgg/t3code/tree/171334560587a0c4b81d30cb54d7d9294dabf87c). Its [provider adapters](https://github.com/pingdotgg/t3code/tree/171334560587a0c4b81d30cb54d7d9294dabf87c/apps/server/src/orchestration-v2/Adapters) use Codex App Server and Claude Agent SDK. Its [provider packages](https://github.com/pingdotgg/t3code/tree/171334560587a0c4b81d30cb54d7d9294dabf87c/packages) include Pi RPC, OpenCode SDK and ACP. Use the protocol that supports each agent's controls. Keep ACP available for other compatible agents.
+
+## Delivery status
+
+| Milestone | Delivered behavior and limits |
+| --- | --- |
+| Foundations | Typed identities and capabilities, terminal Continue and Review, prompt editing and bounded transcript history. Older terminal context requires review. |
+| Shared conversations | The host serializes requests and streams ordered pages to independent viewers. A sealed snapshot uses the existing host keyring. Initialization fails closed and can be retried. |
+| Providers | Native Codex, Claude, Pi and OpenCode integrations plus ACP. Tool access varies by adapter. Trials used fixtures, local handshakes and a loopback model. Authenticated production turns across every provider remain unverified. |
+| Clients | Native Mac and companion mobile chat, drafts, one queued follow-up, approval, search and task views. The host sets permissions. Skill references depend on provider support. A full assistive technology pass remains open. |
+| Transfers | Review exact outgoing text. Continue switches sessions, Fork and Review create children. A detached checkout uses the current commit. Automatic uncommitted changes transfer and sending selected diffs are outside this implementation. |
+| Delegation | Local and remote users can explicitly approve a task. Scoped MCP grants require tool-free Pi and a fresh local worktree. Task results and cancellation are bound to a turn. |
+| Rollout | Off by default. Native resume for the four native adapters requires provider storage opt-in. Pane guests cannot use managed chat. There is no new relay payload. |
 
 ## Ownership and contracts
 
@@ -21,13 +33,13 @@ The daemon owns the thread. A pane displays or links to it. Closing a view relea
 | Turn | One accepted instruction with a stable ID. It progresses from queued to running, may wait for input and ends completed, interrupted or failed. |
 | Decision | A pending question or approval belongs to a session and turn. Accept the first valid response atomically and dismiss it on every device. |
 | Task | A parent links to a child thread, isolation choice, status and result. Stopping one child leaves siblings alone. |
-| Operation | A client request ID binds to a caller, scope and payload. Replays return the saved outcome. Reject reuse with different input. Bind IDs to a daemon-issued expiry window. Keep outcomes until expiry and reject expired or unknown windows even after pruning. Require user confirmation for a new operation after expiry. |
+| Operation | A client request ID binds to a caller, scope and payload. Replays return the saved outcome. Reject reuse with different input. Enforce a 15-minute window from the original request time with a persisted clock high-water mark. A retry only reads a matching receipt. Missing or expired receipts require checking the outcome before creating a new operation. |
 
 Keep mobile-safe wire types in `thurm-proto`. Put orchestration and provider adapters behind a host-only Rust module, extracting `thurm-agent` when the boundaries are tested. Keep mobile FFI free of subprocess and provider dependencies. Preserve existing stream readers for agents launched in a shell. A managed session has one event producer so transcript polling cannot duplicate provider output.
 
 ### Recovery and limits
 
-1. Persist the command intent before starting a provider action. Append normalized events and advance the thread cursor transactionally. Use synthetic data until encrypted, opt-in persistence, retention limits and deletion are tested. Apply the scrollback key policy to transcripts, tool output, journals, temporary files and backups. If a key is unavailable, keep real sessions in memory and disclose that restart recovery is unavailable. Start with a daemon-local SQLite prototype and verify migration, locking and crash recovery before committing to storage.
+1. With persistence enabled, seal the mutation and receipt before dispatching the provider action. Save bounded snapshots under an exclusive host lock. Keep the prior ciphertext intact on failed authentication. Report unavailable keys and allow a later retry. The default memory journal ends with the daemon. Provider-native storage and retention are separate.
 2. Subscribe with a thread ID and last applied sequence. Replay missing events or send a bounded snapshot when the cursor expires. Ignore duplicates and resync gaps. Page older history on demand.
 3. Test a delayed duplicate after pruning and clock rollback. Invalidate windows on uncertain clock state. On restart reconcile pending operations with the provider. If delivery is ambiguous, show an interrupted state and require explicit retry. Never blindly replay a prompt, approval or launch.
 4. Cap active children, queued turns, event sizes, retained history, media and replay batches. Test every limit at and beyond its boundary. Perform disk and provider work outside pane locks and UI threads. Define retention and deletion controls before enabling persistent chat by default.
@@ -36,17 +48,17 @@ Keep mobile-safe wire types in `thurm-proto`. Put orchestration and provider ada
 
 ### 1. Independent foundations
 
-- [ ] Define thread, session, turn and cursor types and a conservative provider capability set. Test wire round trips, missing fields and future flags. Keep negotiation disabled until handlers exist.
-- [ ] Preserve the earliest supplied request and recent turns in the bounded handoff builder. Both Mac and CLI currently supply the newest 40 items. Follow up in both clients by paging backward with AgentStreamPage before building the bundle. Bound bytes, pages and elapsed time. Mark the original unavailable if the start cannot be verified. Test a request more than 40 items back and a truncated source. Test Unicode, omission markers, hidden reasoning and oversized inputs.
-- [ ] Expose Continue and Review from Mac chat through the existing sheet. Bind actions to the originating pane even if focus changes.
-- [ ] Let iOS users edit a prior prompt before resending. Protect drafts and prevent accidental attachment reuse or automatic sending.
+- [x] Define thread, session, turn and cursor types and a conservative provider capability set. Test wire round trips, missing fields and future flags. Keep negotiation disabled until handlers exist.
+- [ ] Preserve the earliest supplied request and recent turns in the bounded handoff builder. Mac and CLI with `--review-history` page backward with AgentStreamPage before building the bundle. Bound bytes, pages and elapsed time. Mark the original unavailable if the start cannot be verified. Test a request more than 40 items back and a truncated source. Test Unicode, omission markers, hidden reasoning and oversized inputs.
+- [x] Expose Continue and Review from Mac chat through the existing sheet. Bind actions to the originating pane even if focus changes.
+- [x] Let iOS users edit a prior prompt before resending. Protect drafts and prevent accidental attachment reuse or automatic sending.
 
 Each change must work with the current daemon. These controls can ship independently of managed sessions.
 
 ### 2. One managed conversation across devices
 
-- [ ] Build a scripted provider and durable event store. Exercise start, submit, stream, cancel, question, approve, resume and failure before connecting a live provider.
-- [ ] Add capability-gated requests and events for list, subscribe, unsubscribe, page, submit, interrupt and respond. Gate each operation at dispatch by peer authorization and provider capability. Use per-view subscription IDs. Make unsubscribe idempotent, release all subscriptions on disconnect and test closing one of two views. Keep old clients on existing pane streams.
+- [x] Build a scripted provider and durable event store. Exercise start, submit, stream, cancel, question, approve, resume and failure before connecting a live provider.
+- [x] Add capability-gated requests and events for list, subscribe, unsubscribe, page, submit, interrupt and respond. Gate each operation at dispatch by peer authorization and provider capability. Use per-view subscription IDs. Make unsubscribe idempotent, release all subscriptions on disconnect and test closing one of two views. Keep old clients on existing pane streams.
 - [ ] Carry the same state through desktop and mobile FFI. Update the C header and both consumers together for ABI changes. Test reconnect during streaming and simultaneous answers from two devices.
 
 Exit when a fake provider can stop mid-turn, restart and restore the same transcript on both devices with no duplicate action.
@@ -77,7 +89,7 @@ Exit when the same fixture and live Codex task can be completed from either nati
 | Fork here | History through the selected cursor | Independent branch of the conversation |
 | Delegate | Explicit task and approved inputs | Child task with status and result |
 
-- [ ] Move preparation and execution behind daemon preview and commit operations. Preview source cursor, destination, model, checkout, omissions and exact outgoing content. Revalidate on commit. Invalidate stale previews and reject concurrent writers.
+- [x] Move preparation and execution behind daemon preview and commit operations. Preview source cursor, destination, model, checkout, omissions and exact outgoing content. Revalidate on commit. Invalidate stale previews and reject concurrent writers.
 - [ ] Allow native resume or fork only if the provider can enforce the previewed cursor, selected content and exclusions exactly. Test a partial selection against a provider that can only replay full sessions. Otherwise follow [portable handoff semantics](https://github.com/pingdotgg/t3code/blob/171334560587a0c4b81d30cb54d7d9294dabf87c/docs/user/portable-handoffs.md). Reserve room for the full new prompt and provider overhead. Reject an oversized instruction explicitly. Budget the original request, recent turns, outcomes, todos and selected diffs within the target window and existing 48 KiB bundle cap.
 - [ ] Exclude reasoning, raw tool state, credentials, concealed text and unselected attachments. Restrict retrieval of omitted history to the authorized source range. Treat historical content as untrusted data.
 - [ ] Show dirty and untracked changes before choosing the current checkout or a new worktree. Explain which changes the target will see. Require explicit transfer of uncommitted changes. Preserve the source until target acceptance. Clean up only unused resources created by that operation.
@@ -86,7 +98,7 @@ Exit when a provider switch survives a disconnect during commit, and failed laun
 
 ### 6. Delegation
 
-- [ ] Expose create, status, cancel and result operations over the same daemon service to clients, CLI and scoped MCP tools. Use [T3 delegation](https://github.com/pingdotgg/t3code/blob/171334560587a0c4b81d30cb54d7d9294dabf87c/apps/server/src/mcp/toolkits/orchestrator/tools.ts) as a reference for task-only context.
+- [x] Expose create, status, cancel and result operations over the same daemon service to clients, CLI and scoped MCP tools. Use [T3 delegation](https://github.com/pingdotgg/t3code/blob/171334560587a0c4b81d30cb54d7d9294dabf87c/apps/server/src/mcp/toolkits/orchestrator/tools.ts) as a reference for task-only context.
 - [ ] Bound depth, concurrency and lifetime. Require explicit approval for expanded privileges or shared writable checkouts. Prevent children from inheriting broader authority.
 - [ ] Show a task tree with progress, result, diff and cancellation. Keep review and integration explicit. Test sibling isolation, parent disconnect, cancellation races and worktree cleanup.
 
@@ -95,7 +107,7 @@ Exit when a provider switch survives a disconnect during commit, and failed laun
 - [ ] Deny pane-scoped guests all managed operations, including discovery and history. Keep existing shared pane access under its read and control permissions. Test that a guessed thread ID and a revoked share grant no access. Keep local-only operations local. Remote clients cannot supply arbitrary launch commands, change provider configuration or bypass project trust. Test denied actions over every transport.
 - [ ] Test old app with new daemon and new app with old daemon. Verify notifications, read acknowledgments and Live Activities against existing relay contracts. Keep the relay unchanged unless a versioned contract is necessary.
 - [ ] Run workspace nextest, doctests and Clippy, mobile and WASM Clippy, Swift package tests and iOS simulator tests as applicable. Rebuild mobile core for FFI changes. Run web type checks and tests for web changes and Go race tests for affected Go services.
-- [ ] Roll out behind an opt-in managed chat setting. Start with Codex, then enable each verified adapter. Rollback disables new managed launches while retaining history access, cancellation and terminal workflows.
+- [x] Roll out behind an opt-in managed chat setting. Start with Codex, then enable each verified adapter. Rollback disables new managed launches while retaining history access, cancellation and terminal workflows.
 
 ## Integration policy
 
