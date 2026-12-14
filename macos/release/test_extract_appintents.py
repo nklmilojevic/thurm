@@ -100,6 +100,16 @@ class ExtractAppIntentsTest(unittest.TestCase):
                 constvals = [line.strip() for line in f if line.strip()]
         return proc, constvals
 
+    def test_install_fallback_ignores_stale_package_metadata(self):
+        self.touch(".build/Release/Thurm-p.build/stale.swiftconstvalues")
+        expected = self.touch("install scratch/Release/Thurm.build/current.swiftconstvalues")
+        proc, constvals = self.run_extract(
+            "install scratch/out/Products/Release",
+            extra_env={"SWIFT_SCRATCH": os.path.join(self.macos_dir, "install scratch")},
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(constvals, [expected])
+
     def test_swift_6_4_thurm_p_build_layout(self):
         expected = self.touch(".build/out/Intermediates.noindex/Thurm.build/Release/Thurm-p.build/Objects-normal/arm64/Thurm-primary.swiftconstvalues")
         # Decoys that must be ignored
