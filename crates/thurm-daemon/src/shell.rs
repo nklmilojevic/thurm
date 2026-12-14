@@ -1,6 +1,7 @@
 //! Building the command line and environment for a new pane, including automatic shell
 //! integration injection (zsh via ZDOTDIR, bash via --rcfile, fish via XDG_DATA_DIRS).
 
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use thurm_config::{Config, Osc52Mode};
@@ -479,13 +480,122 @@ pub fn spawn_options(l: PaneLaunch<'_>) -> SpawnOptions {
     spawn_options_with(l, shims, |k| std::env::var(k).ok())
 }
 
-/// [`spawn_options`], with the clipboard tools' directory (if installed) and the daemon's own
-/// environment (`inherited`) given.
-fn spawn_options_with(
+/// Builds [`SpawnOptions`] that directly executes `program` with `args` without running a login
+/// shell or evaluating shell startup files. Used by the safe server-side agent launcher.
+///
+/// - Rejects an explicitly supplied `cwd` that does not exist or is not a directory instead of
+///   falling back to `HOME`.
+/// - Keeps `PATH` independent of `cwd` by retaining only absolute entries from `[terminal.env]`
+///   overrides (falling back to trusted `host_tool_dirs()` or `/usr/bin:/bin`).
+/// - Preserves native non-UTF-8 `PATH` bytes through `SpawnOptions::native_path`, including when
+///   prepending clipboard shims.
+pub fn direct_spawn_options(
     l: PaneLaunch<'_>,
+    program: String,
+    args: Vec<String>,
+) -> Result<SpawnOptions, String> {
+    let shims = clip_shims(
+        std::env::var_os("HOME").map(PathBuf::from).as_deref(),
+        cfg!(any(target_os = "linux", target_os = "macos")),
+    );
+    let host_dirs = thurm_config::host_tool_dirs();
+    direct_spawn_options_with(
+        l,
+        program,
+        args,
+        shims,
+        &host_dirs,
+        |k| std::env::var(k).ok(),
+    )
+}
+
+fn direct_launch_native_path(
+    env: &mut Vec<(String, String)>,
+    host_dirs: &[PathBuf],
     shims: Option<PathBuf>,
+    inherited: &impl Fn(&str) -> Option<String>,
+) -> OsString {
+    // Capture any `[terminal.env]` / `extra_env` PATH override and remove string PATH entries so
+    // `SpawnOptions::native_path` is the single authoritative PATH for the child.
+    let override_path = env
+        .iter()
+        .rev()
+        .find(|(k, _)| k == "PATH")
+        .map(|(_, v)| v.clone());
+    let has_display = ["DISPLAY", "WAYLAND_DISPLAY"].iter().any(|v| {
+        env.iter()
+            .rev()
+            .find(|(k, _)| k == v)
+            .map(|(_, val)| val.clone())
+            .or_else(|| inherited(v))
+            .is_some_and(|d| !d.is_empty())
+    });
+    env.retain(|(k, _)| k != "PATH");
+
+    let mut dirs: Vec<PathBuf> = override_path
+        .as_deref()
+        .map(|raw| {
+            std::env::split_paths(raw)
+                .filter(|p| p.is_absolute())
+                .collect()
+        })
+        .unwrap_or_default();
+    if dirs.is_empty() {
+        dirs = host_dirs
+            .iter()
+            .filter(|p| p.is_absolute() && std::env::join_paths([p]).is_ok())
+            .cloned()
+            .collect();
+    }
+    if dirs.is_empty() {
+        dirs.push(PathBuf::from("/usr/bin"));
+        dirs.push(PathBuf::from("/bin"));
+    }
+    if !has_display
+        && let Some(shim_dir) = shims
+        && shim_dir.is_absolute()
+        && std::env::join_paths([&shim_dir]).is_ok()
+    {
+        env.push((ENV_CLIP_SHIMS.into(), shim_dir.display().to_string()));
+        dirs.insert(0, shim_dir);
+    }
+    std::env::join_paths(&dirs).unwrap_or_else(|_| OsString::from("/usr/bin:/bin"))
+}
+
+fn direct_spawn_options_with(
+    l: PaneLaunch<'_>,
+    program: String,
+    args: Vec<String>,
+    shims: Option<PathBuf>,
+    host_dirs: &[PathBuf],
     inherited: impl Fn(&str) -> Option<String>,
-) -> SpawnOptions {
+) -> Result<SpawnOptions, String> {
+    let cwd = match l.cwd.as_deref() {
+        Some(raw) => {
+            let expanded = thurm_config::expand_home(raw);
+            if !expanded.is_dir() {
+                return Err(format!("working directory is not available: {raw}"));
+            }
+            Some(expanded)
+        }
+        None => std::env::var_os("HOME").map(PathBuf::from),
+    };
+    let mut env = build_pane_env(&l);
+    let native_path = direct_launch_native_path(&mut env, host_dirs, shims, &inherited);
+    Ok(SpawnOptions {
+        program,
+        args,
+        argv0: None,
+        cwd,
+        env,
+        native_path: Some(native_path),
+        strict_cwd: true,
+        strict_direct_exec: true,
+        size: l.size,
+    })
+}
+
+fn build_pane_env(l: &PaneLaunch<'_>) -> Vec<(String, String)> {
     let cfg = l.config;
     let mut env: Vec<(String, String)> = vec![
         ("TERM".into(), cfg.terminal.term.clone()),
@@ -515,7 +625,7 @@ fn spawn_options_with(
     for (k, v) in &cfg.terminal.env {
         env.push((k.clone(), v.clone()));
     }
-    env.extend(l.extra_env);
+    env.extend(l.extra_env.iter().cloned());
     // OSC 7577 token is set after `[terminal.env]` and client `extra_env` so config/clients
     // can never override or share a pane's per-terminal secret token.
     env.retain(|(k, _)| k != ENV_OSC7577_TOKEN);
@@ -545,13 +655,30 @@ fn spawn_options_with(
     env.push((ENV_RESUME_EXEC.into(), resume_exec));
     env.push((ENV_RESUME_TICKET.into(), resume_ticket));
     env.push((ENV_RESUME_INIT.into(), String::new()));
+    env
+}
+
+/// [`spawn_options`], with the clipboard tools' directory (if installed) and the daemon's own
+/// environment (`inherited`) given.
+fn spawn_options_with(
+    l: PaneLaunch<'_>,
+    shims: Option<PathBuf>,
+    inherited: impl Fn(&str) -> Option<String>,
+) -> SpawnOptions {
+    let cfg = l.config;
+    let resume_hook = l
+        .resume_hook
+        .filter(|_| cfg.terminal.shell_integration && l.integration_dir.is_some())
+        .filter(|(_, ticket)| is_resume_ticket(ticket));
+    let fish_hook = resume_hook.is_some() && interactive_shell_name(cfg) == "fish";
+    let mut env = build_pane_env(&l);
     // Last: on the PATH and display the pane ends up with, `[terminal.env]` and the client's
     // variables included.
     let shims = add_clip_shims(&mut env, shims, inherited);
-
     let cwd = l
         .cwd
-        .map(|c| thurm_config::expand_home(&c))
+        .as_deref()
+        .map(thurm_config::expand_home)
         .filter(|p| p.is_dir())
         .or_else(|| std::env::var_os("HOME").map(PathBuf::from));
 
@@ -566,6 +693,9 @@ fn spawn_options_with(
             argv0: None,
             cwd,
             env,
+            native_path: None,
+            strict_cwd: false,
+            strict_direct_exec: false,
             size: l.size,
         };
     }
@@ -685,6 +815,9 @@ fn spawn_options_with(
             argv0: None,
             cwd,
             env,
+            native_path: None,
+            strict_cwd: false,
+            strict_direct_exec: false,
             size: l.size,
         };
     }
@@ -696,6 +829,9 @@ fn spawn_options_with(
         args,
         cwd,
         env,
+        native_path: None,
+        strict_cwd: false,
+        strict_direct_exec: false,
         size: l.size,
     }
 }
@@ -2101,5 +2237,169 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn direct_spawn_options_preserves_native_path_filters_relative_and_rejects_missing_cwd() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let dir = std::env::temp_dir().join(format!("thurm-shell-direct-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let non_utf8_dir = PathBuf::from(OsStr::from_bytes(b"/opt/tools-\xff/bin"));
+        let host_dirs = vec![non_utf8_dir.clone(), PathBuf::from("/usr/bin")];
+        let shim_dir = PathBuf::from("/opt/thurm-shims");
+
+        // 1. Mixed UTF-8 + non-UTF-8 host dirs preserved verbatim with shims prepended when no DISPLAY.
+        let cfg = Config::default();
+        let opts = direct_spawn_options_with(
+            PaneLaunch {
+                id: 1,
+                command: None,
+                cwd: Some(dir.display().to_string()),
+                extra_env: Vec::new(),
+                size: PaneSize::default(),
+                config: &cfg,
+                socket: Path::new("/tmp/s.sock"),
+                integration_dir: None,
+                token: "tok",
+                resume_token: None,
+                resume_hook: None,
+            },
+            "/usr/bin/true".into(),
+            Vec::new(),
+            Some(shim_dir.clone()),
+            &host_dirs,
+            |_| None,
+        )
+        .unwrap();
+        assert!(opts.strict_cwd);
+        assert!(opts.strict_direct_exec);
+        assert!(!opts.env.iter().any(|(k, _)| k == "PATH"));
+        assert_eq!(
+            opts.native_path.as_deref().unwrap().as_bytes(),
+            b"/opt/thurm-shims:/opt/tools-\xff/bin:/usr/bin"
+        );
+
+        // 2. DISPLAY set suppresses clipboard shims while preserving native PATH.
+        let opts_disp = direct_spawn_options_with(
+            PaneLaunch {
+                id: 1,
+                command: None,
+                cwd: Some(dir.display().to_string()),
+                extra_env: Vec::new(),
+                size: PaneSize::default(),
+                config: &cfg,
+                socket: Path::new("/tmp/s.sock"),
+                integration_dir: None,
+                token: "tok",
+                resume_token: None,
+                resume_hook: None,
+            },
+            "/usr/bin/true".into(),
+            Vec::new(),
+            Some(shim_dir.clone()),
+            &host_dirs,
+            |k| (k == "DISPLAY").then(|| ":0".into()),
+        )
+        .unwrap();
+        assert_eq!(
+            opts_disp.native_path.as_deref().unwrap().as_bytes(),
+            b"/opt/tools-\xff/bin:/usr/bin"
+        );
+
+        // 3. `[terminal.env]` PATH override strips relative and empty components; all-relative falls back to host_dirs.
+        let mut cfg_rel = Config::default();
+        cfg_rel
+            .terminal
+            .env
+            .insert("PATH".into(), ".:./bin::relative:/opt/custom/bin".into());
+        let opts_rel = direct_spawn_options_with(
+            PaneLaunch {
+                id: 1,
+                command: None,
+                cwd: Some(dir.display().to_string()),
+                extra_env: Vec::new(),
+                size: PaneSize::default(),
+                config: &cfg_rel,
+                socket: Path::new("/tmp/s.sock"),
+                integration_dir: None,
+                token: "tok",
+                resume_token: None,
+                resume_hook: None,
+            },
+            "/usr/bin/true".into(),
+            Vec::new(),
+            None,
+            &host_dirs,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(
+            opts_rel.native_path.as_deref().unwrap().as_bytes(),
+            b"/opt/custom/bin"
+        );
+
+        let mut cfg_only_rel = Config::default();
+        cfg_only_rel
+            .terminal
+            .env
+            .insert("PATH".into(), ".:relative:".into());
+        let opts_fb = direct_spawn_options_with(
+            PaneLaunch {
+                id: 1,
+                command: None,
+                cwd: Some(dir.display().to_string()),
+                extra_env: Vec::new(),
+                size: PaneSize::default(),
+                config: &cfg_only_rel,
+                socket: Path::new("/tmp/s.sock"),
+                integration_dir: None,
+                token: "tok",
+                resume_token: None,
+                resume_hook: None,
+            },
+            "/usr/bin/true".into(),
+            Vec::new(),
+            None,
+            &host_dirs,
+            |_| None,
+        )
+        .unwrap();
+        assert_eq!(
+            opts_fb.native_path.as_deref().unwrap().as_bytes(),
+            b"/opt/tools-\xff/bin:/usr/bin"
+        );
+
+        // 4. Explicit missing cwd returns an error instead of falling back to HOME.
+        let missing = dir.join("missing");
+        let err = direct_spawn_options_with(
+            PaneLaunch {
+                id: 1,
+                command: None,
+                cwd: Some(missing.display().to_string()),
+                extra_env: Vec::new(),
+                size: PaneSize::default(),
+                config: &cfg,
+                socket: Path::new("/tmp/s.sock"),
+                integration_dir: None,
+                token: "tok",
+                resume_token: None,
+                resume_hook: None,
+            },
+            "/usr/bin/true".into(),
+            Vec::new(),
+            None,
+            &host_dirs,
+            |_| None,
+        )
+        .err()
+        .expect("missing explicit cwd must fail");
+        assert!(err.contains("working directory is not available"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

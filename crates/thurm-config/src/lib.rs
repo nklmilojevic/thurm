@@ -61,9 +61,9 @@ pub use migrate::{DEFAULT_CONFIG_TOML, ensure_default_config};
 pub use notifications::{NoticeState, NotificationConfig, StateNotice};
 pub use paths::{
     command_with_user_path, config_dir, config_path, configure_command_path, daemon_id,
-    expand_home, mark_remote_added, plugins_dir, remote_added, remote_added_path, remote_dir,
-    remote_socket_path, remote_state_path, resolved_git, resolved_path_env, resume_key_dir,
-    state_dir, take_remote_added, themes_dir, which,
+    expand_home, host_tool_dirs, mark_remote_added, plugins_dir, remote_added, remote_added_path,
+    remote_dir, remote_socket_path, remote_state_path, resolved_git, resolved_path_env,
+    resume_key_dir, state_dir, take_remote_added, themes_dir, which,
 };
 pub use overlay::save_agent_policy;
 pub use policy::{
@@ -99,6 +99,24 @@ pub use schema::{
     WindowMaterial,
 };
 pub use socket::TAILNET_DIAL_SOCKET;
+
+/// Process-wide gate held across non-atomic close-on-exec descriptor creation (`openpty`,
+/// fallback `pipe` + `fcntl(FD_CLOEXEC)`) and `Command::spawn` / `fork` calls so concurrent
+/// subprocesses (including login-shell PATH probes) never inherit another caller's descriptor.
+pub struct SpawnLock(std::sync::Mutex<()>);
+
+impl SpawnLock {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(()))
+    }
+
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Shared process-spawn gate used by `thurm-config` and `thurm-daemon`.
+pub static SPAWN_LOCK: SpawnLock = SpawnLock::new();
 #[cfg(unix)]
 pub use socket::{
     default_socket_dir, ensure_private_dir, peer_is_same_user, peer_may_use_daemon, peer_pid,

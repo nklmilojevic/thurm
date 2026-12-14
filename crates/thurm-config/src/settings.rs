@@ -1415,6 +1415,13 @@ mod tests {
         let mut options = BTreeSet::new();
         leaf_keys(&defaults, "", &mut options);
         options.remove("config_version");
+        for host_only in [
+            "agents.launcher_allow_full_access",
+            "agents.launcher_allow_remote_full_access",
+            "agents.launcher_models",
+        ] {
+            options.remove(host_only);
+        }
         let keys: Vec<String> = schema().into_iter().map(|s| s.key).collect();
         let unique: BTreeSet<&String> = keys.iter().collect();
         assert_eq!(unique.len(), keys.len(), "a key has two entries");
@@ -1432,7 +1439,15 @@ mod tests {
             .filter(|s| s.kind == Kind::Table)
             .map(|s| s.key)
             .collect();
-        for key in text.options.iter().filter(|k| *k != "config_version") {
+        for key in text.options.iter().filter(|k| {
+            !matches!(
+                k.as_str(),
+                "config_version"
+                    | "agents.launcher_allow_full_access"
+                    | "agents.launcher_allow_remote_full_access"
+                    | "agents.launcher_models"
+            ) && !k.starts_with("agents.launcher_models.")
+        }) {
             let documented = keys.contains(key)
                 || keys.iter().any(|k| k.starts_with(&format!("{key}.")))
                 || tables.iter().any(|t| key.starts_with(&format!("{t}.")));

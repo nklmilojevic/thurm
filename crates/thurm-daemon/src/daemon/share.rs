@@ -762,6 +762,7 @@ impl Client {
         self.floating_minimize.store(false, Ordering::Relaxed);
         self.ext.store(false, Ordering::Relaxed);
         self.ext_ui.store(false, Ordering::Relaxed);
+        self.verified_local_app.store(false, Ordering::Relaxed);
         self.ext_forwards.store(false, Ordering::Relaxed);
         self.remote_ext_ui.store(false, Ordering::Relaxed);
         self.widget_actions.store(false, Ordering::Relaxed);
@@ -986,6 +987,8 @@ impl Daemon {
             | Request::IrohRevokePeer { .. }
             | Request::RetiredManagedChat { .. }
             | Request::RetiredAgentHistory { .. }
+            | Request::ListAgentLaunchOptions
+            | Request::LaunchAgentPane { .. }
             | Request::TailnetDiscover(_)
             | Request::HostBookGet
             | Request::HostBookSyncPush(_)

@@ -3694,6 +3694,7 @@ struct RequestCaps {
     replay: bool,
     share: bool,
     presence: bool,
+    agent_launcher: bool,
 }
 
 impl RequestCaps {
@@ -3715,6 +3716,7 @@ impl RequestCaps {
             replay: client.has_capability(thurm_proto::CAP_REPLAY),
             share: client.has_capability(thurm_proto::CAP_SHARE),
             presence: client.has_capability(thurm_proto::CAP_PRESENCE),
+            agent_launcher: client.has_capability(thurm_proto::CAP_AGENT_LAUNCHER),
         }
     }
 }
@@ -3982,6 +3984,50 @@ fn parse_request_str(json: &str, caps: RequestCaps) -> Result<Request, String> {
         }
         Request::RetiredManagedChat { .. } | Request::RetiredAgentHistory { .. } => {
             Err("bad request: retired request".into())
+        }
+        Request::ListAgentLaunchOptions => {
+            if caps.agent_launcher {
+                Ok(Request::ListAgentLaunchOptions)
+            } else {
+                Err("this daemon does not support agent-launcher".into())
+            }
+        }
+        Request::LaunchAgentPane {
+            preset,
+            cwd,
+            inherit_cwd_from,
+            size,
+            model,
+            mode,
+            initial_prompt,
+            idempotency_key,
+        } => {
+            if !caps.agent_launcher {
+                return Err("this daemon does not support agent-launcher".into());
+            }
+            if let Some(ref m) = model {
+                thurm_proto::validate_agent_launch_model(m)
+                    .map_err(|e| format!("bad request: {e}"))?;
+            }
+            let initial_prompt = match initial_prompt.as_deref() {
+                Some(p) => thurm_proto::sanitize_agent_initial_prompt(p)
+                    .map_err(|e| format!("bad request: {e}"))?,
+                None => None,
+            };
+            if let Some(ref key) = idempotency_key {
+                thurm_proto::validate_idempotency_key(key)
+                    .map_err(|e| format!("bad request: {e}"))?;
+            }
+            Ok(Request::LaunchAgentPane {
+                preset,
+                cwd,
+                inherit_cwd_from,
+                size,
+                model,
+                mode,
+                initial_prompt,
+                idempotency_key,
+            })
         }
         Request::CreateShare {
             scope,
@@ -7137,6 +7183,7 @@ mod tests {
             replay: true,
             share: true,
             presence: true,
+            agent_launcher: true,
         };
         let caps_none = RequestCaps::default();
         assert!(matches!(
@@ -12825,6 +12872,7 @@ mod tests {
             replay: true,
             share: true,
             presence: true,
+            agent_launcher: true,
         };
         let caps_none = RequestCaps::default();
 
@@ -13250,6 +13298,7 @@ mod tests {
             replay: true,
             share: true,
             presence: true,
+            agent_launcher: true,
         };
         let caps_legacy_diff = RequestCaps {
             git_diff_scopes: false,
@@ -14046,6 +14095,7 @@ command_glob = "sudo *"
             replay: true,
             share: true,
             presence: true,
+            agent_launcher: true,
         };
         let caps_none = RequestCaps::default();
 
@@ -14985,5 +15035,252 @@ command_glob = "sudo *"
             sa.sa_sigaction, handler_addr,
             "thurm_connect_socket must preserve a preinstalled custom SIGPIPE handler"
         );
+    }
+
+    #[test]
+    fn agent_launcher_capability_gating_json_roundtrip_and_desktop_hello() {
+        let caps_all = RequestCaps {
+            agent_launcher: true,
+            ..RequestCaps::default()
+        };
+        let caps_none = RequestCaps::default();
+
+        // Capability gating when daemon does not advertise CAP_AGENT_LAUNCHER.
+        assert!(parse_request_str(r#""ListAgentLaunchOptions""#, caps_none).is_err());
+        assert!(
+            parse_request_str(
+                r#"{"LaunchAgentPane":{"preset":"claude","mode":"standard"}}"#,
+                caps_none,
+            )
+            .is_err()
+        );
+
+        // JSON parsing & validation when CAP_AGENT_LAUNCHER is present.
+        assert!(matches!(
+            parse_request_str(r#""ListAgentLaunchOptions""#, caps_all),
+            Ok(Request::ListAgentLaunchOptions)
+        ));
+        let parsed = parse_request_str(
+            r#"{"LaunchAgentPane":{"preset":"claude","cwd":"/tmp/work","inherit_cwd_from":7,"size":{"cols":100,"rows":30,"cell_width":8,"cell_height":16},"model":"sonnet","mode":"plan","initial_prompt":"Hello\r\nworld","idempotency_key":"k-launch-1"}}"#,
+            caps_all,
+        )
+        .unwrap();
+        assert!(matches!(
+            parsed,
+            Request::LaunchAgentPane {
+                ref preset,
+                ref cwd,
+                inherit_cwd_from: Some(7),
+                ref model,
+                mode: thurm_proto::AgentLaunchMode::Plan,
+                ref initial_prompt,
+                ref idempotency_key,
+                ..
+            } if preset == "claude"
+                && cwd.as_deref() == Some("/tmp/work")
+                && model.as_deref() == Some("sonnet")
+                && initial_prompt.as_deref() == Some("Hello\nworld")
+                && idempotency_key.as_deref() == Some("k-launch-1")
+        ));
+
+        // Invalid model / control bytes in prompt / bad idempotency key rejected at FFI boundary.
+        assert!(
+            parse_request_str(
+                r#"{"LaunchAgentPane":{"preset":"claude","model":"--exec=sh","mode":"standard"}}"#,
+                caps_all,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_request_str(
+                r#"{"LaunchAgentPane":{"preset":"claude","initial_prompt":"hi\u0000there","mode":"standard"}}"#,
+                caps_all,
+            )
+            .is_err()
+        );
+        assert!(
+            parse_request_str(
+                r#"{"LaunchAgentPane":{"preset":"claude","idempotency_key":"   ","mode":"standard"}}"#,
+                caps_all,
+            )
+            .is_err()
+        );
+
+        // Whitespace-only initial_prompt normalizes to None.
+        assert!(matches!(
+            parse_request_str(
+                r#"{"LaunchAgentPane":{"preset":"codex","initial_prompt":"  \r\n\t ","mode":"standard"}}"#,
+                caps_all,
+            ),
+            Ok(Request::LaunchAgentPane {
+                initial_prompt: None,
+                ..
+            })
+        ));
+
+        // Response::AgentLaunchOptions JSON roundtrip.
+        let resp = thurm_proto::Response::AgentLaunchOptions(vec![
+            thurm_proto::AgentLaunchOption {
+                kind: "claude".into(),
+                name: "Claude Code".into(),
+                preset: "claude".into(),
+                available: true,
+                default_model: None,
+                models: vec!["sonnet".into(), "opus".into()],
+                modes: vec![
+                    thurm_proto::AgentLaunchMode::Standard,
+                    thurm_proto::AgentLaunchMode::Plan,
+                ],
+            },
+        ]);
+        let resp_json = serde_json::to_string(&resp).unwrap();
+        let decoded: thurm_proto::Response = serde_json::from_str(&resp_json).unwrap();
+        assert_eq!(serde_json::to_string(&decoded).unwrap(), resp_json);
+
+        // Desktop Hello advertises CAP_AGENT_LAUNCHER exactly once and populates RequestCaps.
+        #[cfg(unix)]
+        {
+            use std::os::unix::net::UnixStream;
+            use thurm_proto::{Envelope, Response, ServerMessage, codec};
+
+            let (c_stream, mut s_stream) = UnixStream::pair().unwrap();
+            let (caps_tx, caps_rx) = std::sync::mpsc::channel();
+            let server = std::thread::spawn(move || {
+                let hello: Envelope = codec::read_message(&mut s_stream).unwrap().unwrap();
+                if let Request::Hello { capabilities, .. } = hello.request {
+                    let _ = caps_tx.send(capabilities);
+                }
+                codec::write_message(
+                    &mut s_stream,
+                    &ServerMessage::Response {
+                        id: hello.id,
+                        result: Ok(Response::Hello {
+                            version: thurm_proto::PROTOCOL_VERSION,
+                            daemon_pid: 1,
+                            restored: false,
+                            build: String::new(),
+                            capabilities: thurm_proto::CAPABILITIES
+                                .iter()
+                                .copied()
+                                .map(str::to_owned)
+                                .collect(),
+                        }),
+                    },
+                )
+                .unwrap();
+                let _ = codec::read_message::<_, Envelope>(&mut s_stream);
+            });
+
+            let client = ::thurm_client::Client::from_stream(
+                c_stream,
+                "desktop-launcher-cap-test",
+                true,
+                remote_capabilities(),
+                |_| {},
+                || {},
+            )
+            .unwrap();
+            let sent = caps_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            assert_eq!(
+                sent.iter()
+                    .filter(|c| c.as_str() == thurm_proto::CAP_AGENT_LAUNCHER)
+                    .count(),
+                1
+            );
+            assert!(RequestCaps::from_client(&client).agent_launcher);
+            drop(client);
+            server.join().unwrap();
+
+            // Old protocol-18 daemon without CAP_AGENT_LAUNCHER: exported `thurm_request` must
+            // fail locally with an unsupported error and keep both launcher requests off the wire,
+            // so the first request the peer sees after Hello is Ping.
+            let (c_old, mut s_old) = UnixStream::pair().unwrap();
+            let (seen_tx, seen_rx) = std::sync::mpsc::channel::<Request>();
+            let old_server = std::thread::spawn(move || {
+                while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s_old) {
+                    match env.request {
+                        Request::Hello { .. } => {
+                            let _ = codec::write_message(
+                                &mut s_old,
+                                &ServerMessage::Response {
+                                    id: env.id,
+                                    result: Ok(Response::Hello {
+                                        version: thurm_proto::PROTOCOL_VERSION,
+                                        daemon_pid: 1,
+                                        restored: false,
+                                        build: "old".into(),
+                                        capabilities: vec![thurm_proto::CAP_ACTIVE_SIZE.to_owned()],
+                                    }),
+                                },
+                            );
+                        }
+                        Request::Ping => {
+                            let _ = seen_tx.send(Request::Ping);
+                            let _ = codec::write_message(
+                                &mut s_old,
+                                &ServerMessage::Response {
+                                    id: env.id,
+                                    result: Ok(Response::Ok),
+                                },
+                            );
+                            break;
+                        }
+                        other => {
+                            let _ = seen_tx.send(other);
+                            break;
+                        }
+                    }
+                }
+            });
+
+            let old_client = new_connection(None, None, std::ptr::null_mut(), |on_ev, on_disc| {
+                let cl = Client::from_stream(
+                    c_old,
+                    "ffi-launcher-old-daemon",
+                    false,
+                    &[],
+                    on_ev,
+                    on_disc,
+                )
+                .map_err(|e| e.to_string())?;
+                Ok((cl, None))
+            })
+            .unwrap();
+            assert!(!unsafe { thurm_has_capability(old_client, c"agent-launcher".as_ptr()) });
+
+            let valid_list = CString::new(r#""ListAgentLaunchOptions""#).unwrap();
+            let valid_launch = CString::new(
+                r#"{"LaunchAgentPane":{"preset":"claude","cwd":"/tmp/work","inherit_cwd_from":7,"size":{"cols":100,"rows":30,"cell_width":8,"cell_height":16},"model":"sonnet","mode":"plan","initial_prompt":"Hello\r\nworld","idempotency_key":"k-launch-1"}}"#,
+            )
+            .unwrap();
+            for req_c in [&valid_list, &valid_launch] {
+                let ptr = unsafe { thurm_request(old_client, req_c.as_ptr()) };
+                assert!(!ptr.is_null());
+                let resp_str = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+                unsafe { thurm_string_free(ptr) };
+                let v: serde_json::Value = serde_json::from_str(&resp_str).unwrap();
+                let err_msg = v["error"].as_str().unwrap_or("");
+                assert!(
+                    err_msg.contains("agent-launcher"),
+                    "expected unsupported error, got {resp_str}"
+                );
+            }
+
+            let ping_c = CString::new(r#""Ping""#).unwrap();
+            let ptr = unsafe { thurm_request(old_client, ping_c.as_ptr()) };
+            assert!(!ptr.is_null());
+            let resp_str = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            unsafe { thurm_string_free(ptr) };
+            assert_eq!(resp_str, r#""Ok""#);
+
+            let first_after_hello = seen_rx.recv_timeout(std::time::Duration::from_secs(2)).unwrap();
+            assert!(
+                matches!(first_after_hello, Request::Ping),
+                "expected Ping as first request after Hello, got {first_after_hello:?}"
+            );
+
+            unsafe { thurm_disconnect(old_client) };
+            old_server.join().unwrap();
+        }
     }
 }

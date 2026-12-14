@@ -13,6 +13,9 @@ pub(super) fn is_protected_agent_setting_key(key: &str) -> bool {
                     | "managed_remote"
                     | "managed_persist"
                     | "managed_codex_full_access"
+                    | "launcher_allow_full_access"
+                    | "launcher_allow_remote_full_access"
+                    | "launcher_models"
             )
         })
 }
@@ -598,6 +601,7 @@ impl Daemon {
                         capabilities: thurm_proto::CAPABILITIES
                             .iter()
                             .copied()
+                            .filter(|&c| c != thurm_proto::CAP_AGENT_LAUNCHER)
                             .chain([
                                 thurm_proto::CAP_PENDING_PROMPT,
                                 thurm_proto::CAP_MOBILE_CLIPBOARD,
@@ -753,14 +757,19 @@ impl Daemon {
                     let desktop = ui
                         && !client.mobile.load(Ordering::Relaxed)
                         && !client.passive_ui.load(Ordering::Relaxed);
-                    let app = client
-                        .socket
-                        .lock()
-                        .as_ref()
-                        .is_some_and(ext::peer_is_our_app);
+                    let (app, verified_app) =
+                        client.socket.lock().as_ref().map_or((false, false), |s| {
+                            let verified = ext::peer_is_verified_bundle_app(s);
+                            let allowed = verified
+                                || (!ext::verifies_its_app() && ext::unverified_ui_allowed());
+                            (allowed, verified)
+                        });
                     client
                         .ext_ui
                         .store(local && desktop && app, Ordering::Relaxed);
+                    client
+                        .verified_local_app
+                        .store(local && desktop && verified_app, Ordering::Relaxed);
                 }
                 if has(thurm_proto::CAP_EXT_FORWARDS) {
                     let trusted = client.ext_ui.load(Ordering::Relaxed);
@@ -1050,15 +1059,15 @@ impl Daemon {
                         self.acknowledge_programs(pane, st);
                         if !data.is_empty() {
                             self.pane_read(pane);
+                            p.write_user_input(data);
                         }
-                        p.write(data);
                     })?;
                     return Ok(Response::Ok);
                 }
                 let meta = PendingInputMeta::from_bytes(client.id, active_size, &data);
                 if meta.non_empty {
                     p.typed_flag.store(true, Ordering::Release);
-                    p.write(data);
+                    p.write_user_input(data);
                     self.pane_read(pane);
                     self.state_notify.notify();
                 }
@@ -1133,7 +1142,7 @@ impl Daemon {
                         st.agent.user_answer(&bytes);
                         self.acknowledge_programs(pane, st);
                         self.pane_read(pane);
-                        p.write(bytes);
+                        p.write_user_input(bytes);
                         self.state_notify.notify();
                     }
                 })?;
@@ -1620,6 +1629,33 @@ impl Daemon {
             Request::RetiredAgentHistory { .. } => {
                 Err("agent history has been removed; use AgentStreamPage instead".into())
             }
+            Request::ListAgentLaunchOptions => {
+                Ok(Response::AgentLaunchOptions(self.list_agent_launch_options(client)))
+            }
+            Request::LaunchAgentPane {
+                preset,
+                cwd,
+                inherit_cwd_from,
+                size,
+                model,
+                mode,
+                initial_prompt,
+                idempotency_key,
+            } => self
+                .launch_agent_pane(
+                    client,
+                    launcher::LaunchAgentPaneParams {
+                        preset,
+                        cwd,
+                        inherit_cwd_from,
+                        size,
+                        model,
+                        mode,
+                        initial_prompt,
+                        idempotency_key,
+                    },
+                )
+                .map(|pane| Response::PaneCreated { pane }),
             Request::Whoami => Ok(Response::Whoami(
                 client.principal.lock().clone().unwrap_or_default(),
             )),

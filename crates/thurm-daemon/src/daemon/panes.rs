@@ -170,9 +170,18 @@ impl Daemon {
         let resume_token = (!program_resume::is_root())
             .then(program_resume::generate_token)
             .transpose()?;
-        let (spawn_command, resume_hook, title_override) = match resume_launch {
-            RestoreLaunch::Normal => (command.clone(), None, None),
-            RestoreLaunch::Hook { exec, ticket } => (None, Some((exec, ticket)), None),
+        let (
+            spawn_command,
+            resume_hook,
+            title_override,
+            direct_exec,
+            direct_launcher_agent,
+            direct_launcher_full_access,
+        ) = match resume_launch {
+            RestoreLaunch::Normal => (command.clone(), None, None, false, None, false),
+            RestoreLaunch::Hook { exec, ticket } => {
+                (None, Some((exec, ticket)), None, false, None, false)
+            }
             RestoreLaunch::FirstProcess {
                 exec,
                 ticket,
@@ -192,21 +201,62 @@ impl Daemon {
                 ),
                 None,
                 Some(title),
+                false,
+                None,
+                false,
+            ),
+            RestoreLaunch::DirectCommand {
+                title,
+                provider_kind,
+                full_access,
+            } => (
+                command.clone(),
+                None,
+                Some(title),
+                true,
+                Some(provider_kind),
+                full_access,
             ),
         };
-        let opts = shell::spawn_options(shell::PaneLaunch {
-            id,
-            command: spawn_command,
-            cwd: cwd.clone(),
-            extra_env: req.env.clone(),
-            size,
-            config: &cfg,
-            socket: &self.socket,
-            integration_dir: self.integration_dir.as_deref(),
-            token: &token,
-            resume_token: resume_token.as_deref(),
-            resume_hook,
-        });
+        let opts = if direct_exec {
+            let cmd = spawn_command
+                .filter(|c| !c.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("direct command launch requires a program"))?;
+            let mut parts = cmd.into_iter();
+            let program = parts
+                .next()
+                .ok_or_else(|| anyhow::anyhow!("direct command launch requires a program"))?;
+            let args: Vec<String> = parts.collect();
+            let pane_launch = shell::PaneLaunch {
+                id,
+                command: None,
+                cwd: cwd.clone(),
+                extra_env: req.env.clone(),
+                size,
+                config: &cfg,
+                socket: &self.socket,
+                integration_dir: self.integration_dir.as_deref(),
+                token: &token,
+                resume_token: resume_token.as_deref(),
+                resume_hook,
+            };
+            shell::direct_spawn_options(pane_launch, program, args)
+                .map_err(|e| anyhow::anyhow!(e))?
+        } else {
+            shell::spawn_options(shell::PaneLaunch {
+                id,
+                command: spawn_command,
+                cwd: cwd.clone(),
+                extra_env: req.env.clone(),
+                size,
+                config: &cfg,
+                socket: &self.socket,
+                integration_dir: self.integration_dir.as_deref(),
+                token: &token,
+                resume_token: resume_token.as_deref(),
+                resume_hook,
+            })
+        };
         let mut term = Terminal::new(size, self.engine.read().clone());
         term.set_shell_token(Some(token));
         let restored = restore.is_some();
@@ -240,6 +290,9 @@ impl Daemon {
                 pty,
                 info,
                 command,
+                direct_launcher: direct_exec,
+                direct_launcher_agent,
+                direct_launcher_full_access,
                 shell: resolved_shell,
                 hold: req.hold,
                 osc_cwd: None,
@@ -273,7 +326,13 @@ impl Daemon {
         let writer = p.pty.writer()?;
         pty::set_nonblocking(&writer)?;
         let pty_writer = writer.try_clone()?;
-        let pty_outbox = Arc::new(PtyOutbox::default());
+        let pty_outbox = Arc::new(PtyOutbox {
+            mu: Mutex::new(PtyOutboxInner {
+                user_typed: p.typed,
+                ..PtyOutboxInner::default()
+            }),
+            cv: Condvar::new(),
+        });
         let attachment_owner = Arc::new(AtomicU64::new(0));
         let size_owner = Arc::new(AtomicU64::new(0));
         let suspended_flag = Arc::new(AtomicBool::new(false));
@@ -307,6 +366,9 @@ impl Daemon {
                 pty: p.pty,
                 info: p.info,
                 command: p.command,
+                direct_launcher: p.direct_launcher,
+                direct_launcher_agent: p.direct_launcher_agent,
+                direct_launcher_full_access: p.direct_launcher_full_access,
                 shell: p.shell,
                 pending_osc52_read: None,
                 hold: p.hold,
@@ -1484,8 +1546,8 @@ impl Daemon {
         self.acknowledge_programs(pane, st);
         if !text.is_empty() {
             self.pane_read(pane);
+            p.write_user_input(st.term.paste(text));
         }
-        p.write(st.term.paste(text));
     }
 }
 

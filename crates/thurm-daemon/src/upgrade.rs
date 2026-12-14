@@ -31,13 +31,20 @@ use crate::pty;
 /// the scrollback in a plain file. Plain files from older images are still read.
 /// 3: carries optional isolated Iroh helper sockets (`Handoff::iroh`). Targets reporting version 2
 /// still receive sealed pane + Tailscale handoffs without inheriting Iroh helper descriptors.
-pub const HANDOFF_VERSION: u32 = 3;
+/// 4: preserves `direct_launcher` provenance so launcher panes never replay argv or guess
+/// last-conversation resumes after upgrade/rollback. In-place handoffs carrying live
+/// `direct_launcher` panes are refused for targets below version 4.
+pub const HANDOFF_VERSION: u32 = 4;
 
 /// The first version that is sealed, the oldest a target must read.
 const SEALED_VERSION: u32 = 2;
 
 /// The first version whose target knows how to adopt (and close) inherited Iroh helper FDs.
 const IROH_HANDOFF_VERSION: u32 = 3;
+
+/// The first version whose target preserves `direct_launcher` provenance (never guessing
+/// last-conversation resumes on save after adopting a launcher pane).
+const LAUNCHER_HANDOFF_VERSION: u32 = 4;
 
 /// What a sealed hand-off file starts with, followed by the nonce and the ciphertext.
 const SEALED_MAGIC: &[u8] = b"THURMSEAL1";
@@ -138,6 +145,19 @@ pub struct PaneHandoff {
     /// `StreamFilter::osc_7577_discard`): its start is not in `pending`, the rest still comes.
     #[serde(default)]
     pub osc_7577_discard: u8,
+    /// Started by `Request::LaunchAgentPane` direct exec; never saved as `PaneSnapshot.command`
+    /// and never sent in the legacy `command` field so older daemons cannot adopt or replay argv.
+    #[serde(default)]
+    pub direct_launcher: bool,
+    /// Provider kind resolved at `Request::LaunchAgentPane` creation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_launcher_agent: Option<String>,
+    /// True when started in `AgentLaunchMode::FullAccess`.
+    #[serde(default)]
+    pub direct_launcher_full_access: bool,
+    /// Direct-launcher argv preserved only for newer adopters (ignored by older daemons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_command: Option<Vec<String>>,
 }
 
 impl PaneHandoff {
@@ -289,6 +309,38 @@ fn check(exe: &Path) -> Result<u32, String> {
     }
 }
 
+/// Validates that a target daemon reporting `target_version` can safely adopt this daemon's
+/// panes. Refuses rollback to targets below [`LAUNCHER_HANDOFF_VERSION`] while any live
+/// `direct_launcher` pane exists so older daemons cannot drop launcher provenance and guess a
+/// last-conversation resume on their next save.
+pub(crate) fn validate_handoff_target(
+    exe: &Path,
+    target_version: u32,
+    has_direct_launcher_panes: bool,
+) -> Result<u32, String> {
+    let negotiated = target_version.min(HANDOFF_VERSION);
+    if has_direct_launcher_panes && negotiated < LAUNCHER_HANDOFF_VERSION {
+        return Err(format!(
+            "{} reads hand-off version {target_version}, which does not preserve direct-launcher \
+             provenance (requires >= {LAUNCHER_HANDOFF_VERSION}); close launcher panes or restart \
+             the daemon to switch to it",
+            exe.display()
+        ));
+    }
+    Ok(negotiated)
+}
+
+/// Validates that a target daemon reporting `target_version` can safely adopt the actual captured
+/// `handoff` snapshot (catching any launcher pane registered right before `daemon.handoff()`).
+pub(crate) fn validate_handoff_for_target(
+    exe: &Path,
+    target_version: u32,
+    handoff: &Handoff,
+) -> Result<u32, String> {
+    let has_launcher = handoff.panes.iter().any(|pane| pane.direct_launcher);
+    validate_handoff_target(exe, target_version, has_launcher)
+}
+
 /// Replaces this process with the new daemon. Returns only when that was not possible, with
 /// everything restored as it was.
 pub fn perform(
@@ -306,8 +358,19 @@ pub fn perform(
             return;
         }
     };
-    let version = match check(&exe) {
-        Ok(v) => v.min(HANDOFF_VERSION),
+    let target_version = match check(&exe) {
+        Ok(v) => v,
+        Err(e) => {
+            log::warn!("upgrade refused: {e}");
+            return;
+        }
+    };
+    let version = match validate_handoff_target(
+        &exe,
+        target_version,
+        daemon.has_direct_launcher_panes(),
+    ) {
+        Ok(v) => v,
         Err(e) => {
             log::warn!("upgrade refused: {e}");
             return;
@@ -321,6 +384,14 @@ pub fn perform(
     if !daemon.quiesce_readers(QUIESCE_STALL, QUIESCE_LIMIT) {
         // Going on would drop what they read; the next upgrade request can try again.
         log::warn!("upgrade aborted: pane readers did not stop in time");
+        return;
+    }
+    // Re-check after quiescing in case a direct-launcher pane was created between `check(&exe)`
+    // and quiesce; abort before saving/mutating handoff state if the target cannot preserve it.
+    if let Err(e) =
+        validate_handoff_target(&exe, target_version, daemon.has_direct_launcher_panes())
+    {
+        log::warn!("upgrade aborted: {e}");
         return;
     }
     // If the new image dies before adopting the panes, their shells are gone, but the session
@@ -340,6 +411,12 @@ pub fn perform(
     let _restore_iroh = RestoreIrohOnAbort(daemon);
     let iroh_wire = owned_iroh_handoff.as_ref().map(|h| h.wire());
     let mut handoff = daemon.handoff(listener_fd, log_to_file, iroh_wire);
+    // Final authoritative check against the captured handoff panes (a launcher pane could still
+    // have been registered after `quiesce_readers()` and before `daemon.handoff()`).
+    if let Err(e) = validate_handoff_for_target(&exe, target_version, &handoff) {
+        log::warn!("upgrade aborted: {e}");
+        return;
+    }
     handoff.version = version;
     handoff.lock_fd = lock_fd;
     let path = handoff_path(state_dir);

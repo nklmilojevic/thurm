@@ -319,6 +319,18 @@ default_view = "terminal"
 # Add Thurm's status hooks to Claude Code's / Codex's settings when one is launched without
 # them (what `thurm hooks install` does).
 install_hooks = true
+# Allow launching agents in `full_access` mode (bypassing approval prompts or sandboxes) from
+# the in-chat agent launcher. Host-only (`config.toml` only, ignored in `settings.toml`).
+launcher_allow_full_access = false
+# Allow remote callers (Tailscale, WireGuard, Iroh, SSH, mobile) to use `full_access` mode.
+# Also requires `launcher_allow_full_access = true`. Host-only (`config.toml` only).
+launcher_allow_remote_full_access = false
+
+# Optional per-provider model ID suggestions for launcher discovery (host-only, `config.toml`
+# only; does not restrict model IDs accepted on launch):
+# [agents.launcher_models]
+# claude = ["sonnet", "opus", "haiku"]
+# codex = ["gpt-5.4", "gpt-5.3-codex"]
 
 # Teach Thurm about another agent:
 # [[agents.define]]

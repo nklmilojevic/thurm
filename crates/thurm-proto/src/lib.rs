@@ -144,6 +144,7 @@ pub const CAPABILITIES: &[&str] = &[
     CAP_REPLAY,
     CAP_SHARE,
     CAP_PRESENCE,
+    CAP_AGENT_LAUNCHER,
 ];
 
 /// The daemon accepts `SearchPaths` and returns `PathMatches` only for that request.
@@ -253,6 +254,64 @@ pub const CAP_AGENT_STREAM: &str = "agent-stream";
 /// [`Request::ReadAgentMedia`], and pushes [`Event::AgentStreamV2`] deltas carrying safe raster
 /// [`AgentMediaRef`] attachments for subscribed panes.
 pub const CAP_AGENT_MEDIA: &str = "agent-media";
+
+/// The daemon answers [`Request::ListAgentLaunchOptions`] and [`Request::LaunchAgentPane`] for
+/// safe, server-resolved in-chat agent launching.
+pub const CAP_AGENT_LAUNCHER: &str = "agent-launcher";
+
+/// Maximum ASCII byte length accepted for [`Request::LaunchAgentPane::model`].
+pub const AGENT_LAUNCH_MODEL_MAX_BYTES: usize = 128;
+
+/// Maximum UTF-8 byte length accepted for [`Request::LaunchAgentPane::initial_prompt`] after
+/// newline normalization.
+pub const AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES: usize = 64 * 1024;
+
+/// Validates a caller-supplied agent model identifier for [`Request::LaunchAgentPane`].
+///
+/// Requires a non-empty ASCII string of at most [`AGENT_LAUNCH_MODEL_MAX_BYTES`] bytes using only
+/// `[A-Za-z0-9._:/@-]` and never starting with `'-'`.
+pub fn validate_agent_launch_model(model: &str) -> Result<&str, &'static str> {
+    if model.is_empty() {
+        return Err("model must not be empty");
+    }
+    if model.len() > AGENT_LAUNCH_MODEL_MAX_BYTES {
+        return Err("model must not exceed 128 bytes");
+    }
+    if model.starts_with('-') {
+        return Err("model must not start with '-'");
+    }
+    if !model.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'/' | b'@' | b'-')
+    }) {
+        return Err("model contains invalid characters");
+    }
+    Ok(model)
+}
+
+/// Validates and normalizes an optional initial prompt for [`Request::LaunchAgentPane`].
+///
+/// Normalizes `\r\n` and `\r` to `\n`, rejects NUL and other control characters except `\n` and
+/// `\t`, enforces [`AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES`], and maps empty/whitespace-only
+/// prompts to `Ok(None)`.
+pub fn sanitize_agent_initial_prompt(prompt: &str) -> Result<Option<String>, &'static str> {
+    if prompt.len() > AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES * 2 {
+        return Err("initial_prompt exceeds 64 KiB limit");
+    }
+    let normalized = prompt.replace("\r\n", "\n").replace('\r', "\n");
+    if normalized
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\n' | '\t'))
+    {
+        return Err("initial_prompt must not contain control characters other than newline or tab");
+    }
+    if normalized.len() > AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES {
+        return Err("initial_prompt exceeds 64 KiB limit");
+    }
+    if normalized.trim().is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(normalized))
+}
 
 /// Maximum byte size accepted for a single agent media raster image (`24 MiB`).
 pub const AGENT_MEDIA_MAX_BYTES: usize = 24 * 1024 * 1024;
@@ -1532,6 +1591,63 @@ pub enum Request {
         before_seq: Option<u64>,
         limit: Option<u32>,
     },
+    /// List safe, server-resolved agent launch options available on this host.
+    /// Answers [`Response::AgentLaunchOptions`]. Requires [`CAP_AGENT_LAUNCHER`].
+    ListAgentLaunchOptions,
+    /// Launch a coding agent in a new PTY pane using server-resolved presets, allowlisted flags,
+    /// and optional best-effort background dispatch of `initial_prompt`.
+    /// Answers [`Response::PaneCreated`]; the pane creation response does not confirm that the
+    /// prompt was delivered. Requires [`CAP_AGENT_LAUNCHER`].
+    LaunchAgentPane {
+        preset: String,
+        #[serde(default)]
+        cwd: Option<String>,
+        #[serde(default)]
+        inherit_cwd_from: Option<PaneId>,
+        #[serde(default)]
+        size: PaneSize,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        mode: AgentLaunchMode,
+        #[serde(default)]
+        initial_prompt: Option<String>,
+        #[serde(default)]
+        idempotency_key: Option<String>,
+    },
+}
+
+/// Allowlisted execution mode for [`Request::LaunchAgentPane`], mapped strictly server-side to
+/// fixed CLI flags per provider kind.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentLaunchMode {
+    #[default]
+    Standard,
+    Plan,
+    FullAccess,
+}
+
+/// One safe agent launch option advertised by [`Request::ListAgentLaunchOptions`].
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct AgentLaunchOption {
+    /// Stable provider kind (`"claude"`, `"codex"`, `"agy"`, `"opencode"`, `"pi"`).
+    pub kind: String,
+    /// Display name (e.g. `"Claude Code"`).
+    pub name: String,
+    /// Preset identifier accepted by [`Request::LaunchAgentPane::preset`].
+    pub preset: String,
+    /// Whether the executable was discovered in trusted host tool directories.
+    pub available: bool,
+    /// Model ID reported by discovery, if known; `None` does not imply the CLI's default.
+    #[serde(default)]
+    pub default_model: Option<String>,
+    /// Curated or host-configured safe model IDs for this provider.
+    #[serde(default)]
+    pub models: Vec<String>,
+    /// Allowlisted launch modes available for this caller and host.
+    #[serde(default)]
+    pub modes: Vec<AgentLaunchMode>,
 }
 
 /// Extended action for [`Request::AnswerPermissionWith`].
@@ -1865,6 +1981,9 @@ pub enum Response {
         generation: u64,
         snapshot: AgentStreamSnapshot,
     },
+    /// Safe, server-resolved agent launch options for the caller
+    /// ([`Request::ListAgentLaunchOptions`]).
+    AgentLaunchOptions(Vec<AgentLaunchOption>),
 }
 
 /// Redacted asciicast v2 (`.cast`) session recording returned by [`Request::ExportReplay`]
@@ -5834,5 +5953,142 @@ mod tests {
                 serde_json::to_string(&resp).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn agent_launcher_postcard_tags_json_roundtrip_and_validators() {
+        assert_eq!(CAP_AGENT_LAUNCHER, "agent-launcher");
+        assert!(CAPABILITIES.contains(&CAP_AGENT_LAUNCHER));
+
+        for (mode, expected_json) in [
+            (AgentLaunchMode::Standard, "\"standard\""),
+            (AgentLaunchMode::Plan, "\"plan\""),
+            (AgentLaunchMode::FullAccess, "\"full_access\""),
+        ] {
+            let j = serde_json::to_string(&mode).unwrap();
+            assert_eq!(j, expected_json);
+            let parsed: AgentLaunchMode = serde_json::from_str(&j).unwrap();
+            assert_eq!(parsed, mode);
+        }
+
+        let launch_reqs = [
+            (139u32, Request::ListAgentLaunchOptions),
+            (
+                140u32,
+                Request::LaunchAgentPane {
+                    preset: "claude".into(),
+                    cwd: Some("/tmp/repo".into()),
+                    inherit_cwd_from: Some(4),
+                    size: PaneSize {
+                        cols: 100,
+                        rows: 32,
+                        cell_width: 8,
+                        cell_height: 16,
+                    },
+                    model: Some("sonnet".into()),
+                    mode: AgentLaunchMode::Plan,
+                    initial_prompt: Some("Review this patch".into()),
+                    idempotency_key: Some("launch-key-1".into()),
+                },
+            ),
+        ];
+        for (expected_tag, req) in launch_reqs {
+            let expected_tag_bytes = postcard::to_allocvec(&expected_tag).unwrap();
+            let req_bytes = postcard::to_allocvec(&req).unwrap();
+            assert_eq!(
+                &req_bytes[..expected_tag_bytes.len()],
+                expected_tag_bytes.as_slice(),
+                "Request Postcard tag changed for index {expected_tag}"
+            );
+            let env_bytes = postcard::to_allocvec(&Envelope {
+                id: 11,
+                request: req.clone(),
+            })
+            .unwrap();
+            assert_eq!(
+                &env_bytes[1..1 + expected_tag_bytes.len()],
+                expected_tag_bytes.as_slice()
+            );
+            let back: Envelope = postcard::from_bytes(&env_bytes).unwrap();
+            assert_eq!(
+                serde_json::to_string(&back.request).unwrap(),
+                serde_json::to_string(&req).unwrap()
+            );
+            let json = serde_json::to_string(&req).unwrap();
+            let parsed: Request = serde_json::from_str(&json).unwrap();
+            assert_eq!(serde_json::to_string(&parsed).unwrap(), json);
+        }
+
+        let resp = Response::AgentLaunchOptions(vec![AgentLaunchOption {
+            kind: "claude".into(),
+            name: "Claude Code".into(),
+            preset: "claude".into(),
+            available: true,
+            default_model: None,
+            models: vec!["sonnet".into(), "opus".into()],
+            modes: vec![AgentLaunchMode::Standard, AgentLaunchMode::Plan],
+        }]);
+        let resp_bytes = postcard::to_allocvec(&resp).unwrap();
+        assert_eq!(resp_bytes[0], 58u8);
+        let resp_back: Response = postcard::from_bytes(&resp_bytes).unwrap();
+        assert_eq!(
+            serde_json::to_string(&resp_back).unwrap(),
+            serde_json::to_string(&resp).unwrap()
+        );
+        let resp_json = serde_json::to_string(&resp).unwrap();
+        let resp_parsed: Response = serde_json::from_str(&resp_json).unwrap();
+        assert_eq!(serde_json::to_string(&resp_parsed).unwrap(), resp_json);
+
+        // Model validator: accepts valid model IDs, rejects flag injection, whitespace, control, non-ASCII, >128 bytes.
+        for ok in [
+            "sonnet",
+            "gpt-5.4",
+            "openai/gpt-4o",
+            "anthropic/claude-3.7:high",
+            "model_v2@2026-01",
+        ] {
+            assert_eq!(validate_agent_launch_model(ok), Ok(ok));
+        }
+        let too_long = "a".repeat(AGENT_LAUNCH_MODEL_MAX_BYTES + 1);
+        for bad in [
+            "",
+            "-m",
+            "--exec=sh",
+            "sonnet opus",
+            "sonnet\n--evil",
+            "sonnet\x00",
+            "sonnet;sh",
+            "sonnet$(id)",
+            "modél",
+            too_long.as_str(),
+        ] {
+            assert!(validate_agent_launch_model(bad).is_err(), "expected err for {bad:?}");
+        }
+
+        // Initial prompt sanitizer.
+        assert_eq!(sanitize_agent_initial_prompt("   \t\r\n  "), Ok(None));
+        assert_eq!(
+            sanitize_agent_initial_prompt("line 1\r\nline 2\r\tindented"),
+            Ok(Some("line 1\nline 2\n\tindented".into()))
+        );
+        assert!(sanitize_agent_initial_prompt("hi\x00there").is_err());
+        assert!(sanitize_agent_initial_prompt("hi\x1b[31mred").is_err());
+        let oversized = "x".repeat(AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES + 1);
+        assert!(sanitize_agent_initial_prompt(&oversized).is_err());
+        let oversized_blank = " ".repeat(AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES + 1);
+        assert!(sanitize_agent_initial_prompt(&oversized_blank).is_err());
+        let exact_crlf_blank = "\r\n".repeat(AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES);
+        assert_eq!(sanitize_agent_initial_prompt(&exact_crlf_blank), Ok(None));
+        let exact_crlf_text = format!(
+            "{}\r\n",
+            "a".repeat(AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES - 1)
+        );
+        assert_eq!(
+            sanitize_agent_initial_prompt(&exact_crlf_text)
+                .unwrap()
+                .unwrap()
+                .len(),
+            AGENT_LAUNCH_INITIAL_PROMPT_MAX_BYTES
+        );
     }
 }

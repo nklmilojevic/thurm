@@ -85,6 +85,7 @@ mod dispatch;
 pub mod ext;
 mod focus;
 mod idempotency;
+mod launcher;
 mod layouts;
 mod monitor;
 mod panes;
@@ -1264,6 +1265,9 @@ pub struct Client {
     pub ext: AtomicBool,
     /// Shows what plugins ask the user ([`thurm_proto::CAP_EXT_UI`]).
     pub ext_ui: AtomicBool,
+    /// True only when the peer executable was positively verified against this daemon's app
+    /// bundle (`ext::peer_is_verified_bundle_app`), never via `THURM_TRUST_UI_CLIENTS=1`.
+    pub verified_local_app: AtomicBool,
     /// Opens forwards for plugins and reports its own ([`thurm_proto::CAP_EXT_FORWARDS`]).
     pub ext_forwards: AtomicBool,
     /// Trusted remote desktop UI opted into remote extension actions and UI prompts
@@ -1408,6 +1412,7 @@ impl Client {
             floating_minimize: AtomicBool::new(false),
             ext: AtomicBool::new(false),
             ext_ui: AtomicBool::new(false),
+            verified_local_app: AtomicBool::new(false),
             ext_forwards: AtomicBool::new(false),
             remote_ext_ui: AtomicBool::new(false),
             widget_actions: AtomicBool::new(false),
@@ -1880,6 +1885,14 @@ impl Client {
             && !self.mobile.load(Ordering::Relaxed)
             && !self.passive_ui.load(Ordering::Relaxed)
             && self.ext_ui.load(Ordering::Relaxed)
+    }
+
+    /// Like [`Client::is_local_desktop_app`], additionally requiring actual bundle-executable
+    /// verification (`verified_local_app`, never `THURM_TRUST_UI_CLIENTS=1`).
+    pub fn is_verified_local_desktop_app(&self) -> bool {
+        !self.is_share_or_pending()
+            && self.is_local_desktop_app()
+            && self.verified_local_app.load(Ordering::Relaxed)
     }
 
     /// Strict fail-closed authorization for reading or syncing the shared Host Book:
@@ -2933,6 +2946,20 @@ pub(super) fn message_weights(msg: &ServerMessage) -> (bool, usize) {
                 }
                 Response::RetiredManagedChat { payload } => payload.len().saturating_add(128),
                 Response::RetiredAgentHistory { .. } => 256,
+                Response::AgentLaunchOptions(options) => options
+                    .iter()
+                    .map(|o| {
+                        let models: usize = o.models.iter().map(|m| 16usize.saturating_add(m.len())).sum();
+                        96usize
+                            .saturating_add(o.kind.len())
+                            .saturating_add(o.name.len())
+                            .saturating_add(o.preset.len())
+                            .saturating_add(o.default_model.as_ref().map_or(0, String::len))
+                            .saturating_add(models)
+                            .saturating_add(o.modes.len().saturating_mul(16))
+                    })
+                    .sum::<usize>()
+                    .max(256),
             };
             (false, w)
         }
@@ -3205,12 +3232,27 @@ pub(super) struct CachedAgentStream {
     pub(super) last_used: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GuardedWriteOutcome {
+    Admitted,
+    Closed,
+    UserTyped,
+    Expired,
+}
+
 #[derive(Default)]
 pub(super) struct PtyOutboxInner {
     pub(super) queue: VecDeque<(Vec<u8>, usize)>,
     pub(super) queued_bytes: usize,
     pub(super) writer_busy: bool,
     pub(super) closed: bool,
+    /// Latched under `mu` whenever a client successfully admits user input (including explicit
+    /// `Request::AgentPrompt`), serializing user writes with guarded launcher initial-prompt
+    /// admission (`Pane::try_write_launcher_prompt`).
+    pub(super) user_typed: bool,
+    /// True while a user-input direct write is in flight so a concurrent launcher prompt cannot
+    /// slip in before `user_typed` is committed on write completion.
+    pub(super) active_user_writer: bool,
 }
 
 #[derive(Default)]
@@ -3313,6 +3355,35 @@ impl Pane {
         let _ = self.try_write(data);
     }
 
+    /// Marks user input atomically under `pty_outbox.mu` upon successful write/enqueue of `data`
+    /// so background launcher prompt admission (`try_write_launcher_prompt`) cannot slip past user
+    /// input.
+    pub(super) fn write_user_input(&self, data: Vec<u8>) {
+        let _ = self.try_write_user_input(data);
+    }
+
+    /// Like [`Pane::try_write`], latching user input under `pty_outbox.mu` only when admission
+    /// succeeds (never on closed channel, full outbox, or direct-write error).
+    pub(super) fn try_write_user_input(&self, data: Vec<u8>) -> bool {
+        if data.is_empty() {
+            return true;
+        }
+        matches!(
+            self.try_write_inner_guarded(data, true, None, |_| {}, |_, _| {}),
+            GuardedWriteOutcome::Admitted
+        )
+    }
+
+    /// Atomically checks under `pty_outbox.mu` that no user input has occurred and `deadline` has
+    /// not elapsed before admitting `data`.
+    pub(super) fn try_write_launcher_prompt(
+        &self,
+        data: Vec<u8>,
+        deadline: Instant,
+    ) -> GuardedWriteOutcome {
+        self.try_write_inner_guarded(data, false, Some(deadline), |_| {}, |_, _| {})
+    }
+
     pub(super) fn try_write(&self, data: Vec<u8>) -> bool {
         self.try_write_inner(data, |_| {}, |_, _| {})
     }
@@ -3323,26 +3394,58 @@ impl Pane {
         before_requeue: impl FnOnce(usize),
         after_requeue: impl FnOnce(&PtyOutboxInner, usize),
     ) -> bool {
+        matches!(
+            self.try_write_inner_guarded(data, false, None, before_requeue, after_requeue),
+            GuardedWriteOutcome::Admitted
+        )
+    }
+
+    fn try_write_inner_guarded(
+        &self,
+        data: Vec<u8>,
+        mark_user_typed: bool,
+        launcher_deadline: Option<Instant>,
+        before_requeue: impl FnOnce(usize),
+        after_requeue: impl FnOnce(&PtyOutboxInner, usize),
+    ) -> GuardedWriteOutcome {
         if data.is_empty() {
-            return true;
+            return GuardedWriteOutcome::Admitted;
         }
         {
             let mut ob = self.pty_outbox.mu.lock();
+            if let Some(deadline) = launcher_deadline {
+                if ob.user_typed
+                    || ob.active_user_writer
+                    || self.typed_flag.load(Ordering::Acquire)
+                {
+                    return GuardedWriteOutcome::UserTyped;
+                }
+                if Instant::now() >= deadline {
+                    return GuardedWriteOutcome::Expired;
+                }
+            }
             if ob.closed {
-                return false;
+                return GuardedWriteOutcome::Closed;
             }
             if self.pty_nonblocking && !ob.writer_busy && ob.queue.is_empty() {
                 ob.writer_busy = true;
+                if mark_user_typed {
+                    ob.active_user_writer = true;
+                }
             } else {
                 if !ob.queue.is_empty()
                     && ob.queued_bytes.saturating_add(data.len()) > MAX_PTY_OUTBOX_BYTES
                 {
-                    return false;
+                    return GuardedWriteOutcome::Closed;
+                }
+                if mark_user_typed {
+                    ob.user_typed = true;
+                    self.typed_flag.store(true, Ordering::Release);
                 }
                 ob.queued_bytes = ob.queued_bytes.saturating_add(data.len());
                 ob.queue.push_back((data, 0));
                 self.pty_outbox.cv.notify_one();
-                return true;
+                return GuardedWriteOutcome::Admitted;
             }
         }
 
@@ -3368,26 +3471,37 @@ impl Pane {
         if offset == data.len() {
             let mut ob = self.pty_outbox.mu.lock();
             ob.writer_busy = false;
+            if mark_user_typed {
+                ob.active_user_writer = false;
+                ob.user_typed = true;
+                self.typed_flag.store(true, Ordering::Release);
+            }
             if !ob.queue.is_empty() {
                 self.pty_outbox.cv.notify_one();
             }
-            return true;
+            return GuardedWriteOutcome::Admitted;
         }
         if err {
             let mut ob = self.pty_outbox.mu.lock();
             ob.writer_busy = false;
+            if mark_user_typed {
+                ob.active_user_writer = false;
+            }
             ob.closed = true;
             ob.queue.clear();
             ob.queued_bytes = 0;
             self.pty_outbox.cv.notify_all();
-            return false;
+            return GuardedWriteOutcome::Closed;
         }
         before_requeue(offset);
         let mut ob = self.pty_outbox.mu.lock();
         if ob.closed {
             ob.writer_busy = false;
+            if mark_user_typed {
+                ob.active_user_writer = false;
+            }
             self.pty_outbox.cv.notify_all();
-            return false;
+            return GuardedWriteOutcome::Closed;
         }
         let rem = data.len() - offset;
         if offset == 0
@@ -3395,17 +3509,25 @@ impl Pane {
             && ob.queued_bytes.saturating_add(rem) > MAX_PTY_OUTBOX_BYTES
         {
             ob.writer_busy = false;
+            if mark_user_typed {
+                ob.active_user_writer = false;
+            }
             if !ob.queue.is_empty() {
                 self.pty_outbox.cv.notify_one();
             }
-            return false;
+            return GuardedWriteOutcome::Closed;
+        }
+        if mark_user_typed {
+            ob.active_user_writer = false;
+            ob.user_typed = true;
+            self.typed_flag.store(true, Ordering::Release);
         }
         ob.queued_bytes = ob.queued_bytes.saturating_add(rem);
         ob.queue.push_front((data, offset));
         after_requeue(&ob, offset);
         ob.writer_busy = false;
         self.pty_outbox.cv.notify_one();
-        true
+        GuardedWriteOutcome::Admitted
     }
 
     pub(super) fn merge_pending_meta(&self, meta: PendingInputMeta) {
@@ -3706,6 +3828,14 @@ pub struct PaneState {
     /// Last `shell_title` broadcast to `CAP_PANE_TITLES` clients (for spinner coalescing).
     pub(super) last_broadcast_shell_title: Option<String>,
     pub command: Option<Vec<String>>,
+    /// Started via `Request::LaunchAgentPane` direct exec: never persisted as `PaneSnapshot.command`.
+    pub(super) direct_launcher: bool,
+    /// Provider kind resolved at `Request::LaunchAgentPane` creation (e.g. `"claude"`, `"codex"`),
+    /// available even before foreground agent detection completes.
+    pub(super) direct_launcher_agent: Option<String>,
+    /// True when started in `AgentLaunchMode::FullAccess`: never persists report-supplied
+    /// `agent_resume` argv that could retain bypass flags after Full Access is revoked.
+    pub(super) direct_launcher_full_access: bool,
     pub(super) shell: Option<String>,
     pub(super) pending_osc52_read: Option<u64>,
     pub hold: bool,
@@ -3905,6 +4035,13 @@ pub(super) enum RestoreLaunch<'a> {
         /// configured shell's program and arguments.
         shell: &'a [String],
     },
+    /// Safe server-side agent launch: executes `req.command` directly via `exec` without running a
+    /// login shell, using `title` as the initial pane title.
+    DirectCommand {
+        title: String,
+        provider_kind: String,
+        full_access: bool,
+    },
 }
 
 /// How many seconds a pending resume line waits, past its due time, for a slow shell to come
@@ -3929,6 +4066,9 @@ pub(super) struct InstallPane {
     pub(super) pty: Pty,
     pub(super) info: PaneInfo,
     pub(super) command: Option<Vec<String>>,
+    pub(super) direct_launcher: bool,
+    pub(super) direct_launcher_agent: Option<String>,
+    pub(super) direct_launcher_full_access: bool,
     pub(super) shell: Option<String>,
     pub(super) hold: bool,
     pub(super) osc_cwd: Option<String>,
@@ -4082,6 +4222,7 @@ pub struct Daemon {
     pub(super) save_pool: WorkerPool,
     pub(super) suspend_pool: WorkerPool,
     pub(super) push_pool: WorkerPool,
+    pub(super) launcher_prompt_pool: WorkerPool,
     /// Ephemeral AES-256-GCM store for parked pane scrollback (`<state_dir>/suspend`).
     pub(super) seal_store: Option<Arc<crate::sealfile::SealStore>>,
     /// Opt-in cross-reboot AES-256-GCM store for persisted scrollback (`<state_dir>/scrollback-sealed`).
@@ -4098,6 +4239,8 @@ pub struct Daemon {
     pub tailnet: Arc<crate::tailnet::Tailnet>,
     #[cfg(test)]
     test_ssh_peer_pids: Mutex<HashSet<u32>>,
+    #[cfg(test)]
+    pub(super) fail_next_launcher_prompt_submit: AtomicBool,
     /// Shared count of connected Unix, WireGuard, and Iroh clients against `MAX_ACTIVE_CLIENTS`.
     pub active_clients: Arc<AtomicUsize>,
     /// Serving directly over userspace WireGuard (`[wireguard.listen]`).
@@ -4199,6 +4342,7 @@ impl Drop for Daemon {
         self.save_pool.shutdown();
         self.suspend_pool.shutdown();
         self.push_pool.shutdown();
+        self.launcher_prompt_pool.shutdown();
         if let Some(store) = &self.seal_store {
             let _ = store.sweep_stale_files();
         }
@@ -4600,6 +4744,12 @@ impl Daemon {
             save_pool: WorkerPool::new("session-save", 1, 2),
             suspend_pool: WorkerPool::new("idle-suspend", 1, 64),
             push_pool: WorkerPool::new("push-dispatch", 1, 256),
+            launcher_prompt_pool: WorkerPool::with_idle_timeout(
+                "agent-launch-prompt",
+                16,
+                16,
+                Some(Duration::from_secs(5)),
+            ),
             seal_store,
             persistent_seal: Mutex::new(persistent_seal),
             persist_scrollback_epoch: AtomicU64::new(0),
@@ -4609,6 +4759,8 @@ impl Daemon {
             tailnet,
             #[cfg(test)]
             test_ssh_peer_pids: Mutex::new(HashSet::new()),
+            #[cfg(test)]
+            fail_next_launcher_prompt_submit: AtomicBool::new(false),
             active_clients,
             wireguard,
             iroh,

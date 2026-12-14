@@ -486,7 +486,13 @@ mod desktop_login_shell {
             .stderr(Stdio::null())
             .process_group(0);
 
-        let Ok(mut child) = cmd.spawn() else {
+        // Hold the shared process-spawn gate ONLY around `spawn()`, never while waiting for the
+        // login shell to finish.
+        let spawned = {
+            let _spawning = crate::SPAWN_LOCK.lock();
+            cmd.spawn()
+        };
+        let Ok(mut child) = spawned else {
             return Vec::new();
         };
         let pid = child.id();
@@ -625,6 +631,29 @@ fn inherited_path_dirs(path_var: Option<&OsStr>) -> Vec<PathBuf> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+/// Host tools under launchd need common installation directories, without
+/// evaluating login shell startup files on behalf of remote clients.
+pub fn host_tool_dirs() -> Vec<PathBuf> {
+    host_tool_dirs_from(
+        &std::env::var_os("PATH").unwrap_or_default(),
+        extra_path_dirs,
+    )
+}
+
+fn host_tool_dirs_from(path: &OsStr, extras: impl FnOnce() -> Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut dirs: Vec<_> = std::env::split_paths(path)
+        .filter(|p| p.is_absolute())
+        .collect();
+    if is_minimal_gui_path(&dirs) {
+        dirs.extend(
+            extras()
+                .into_iter()
+                .filter(|p| std::env::join_paths([p]).is_ok()),
+        );
+    }
+    dirs
 }
 
 fn resolved_path_dirs() -> Vec<PathBuf> {
@@ -834,6 +863,42 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn host_tools_keep_native_paths_and_skip_unrepresentable_fallbacks() {
+        use std::os::unix::ffi::OsStrExt;
+        let native = OsStr::from_bytes(b"/opt/tools-\xff/bin:/usr/bin");
+        let paths = host_tool_dirs_from(native, || panic!("explicit path should win"));
+        assert_eq!(std::env::join_paths(paths).unwrap(), native);
+
+        let dirs = host_tool_dirs_from(OsStr::new(".:/bin"), || {
+            vec![PathBuf::from("/home/a:b/bin"), PathBuf::from("/opt/bin")]
+        });
+        assert_eq!(std::env::join_paths(dirs).unwrap(), "/bin:/opt/bin");
+    }
+
+    #[test]
+    fn host_tools_appends_fallbacks_for_minimal_launchd_path() {
+        let minimal = OsStr::new("/usr/bin:/bin:/usr/sbin:/sbin");
+        let dirs = host_tool_dirs_from(minimal, || {
+            vec![
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/Users/me/.nix-profile/bin"),
+            ]
+        });
+        assert_eq!(
+            dirs,
+            vec![
+                PathBuf::from("/usr/bin"),
+                PathBuf::from("/bin"),
+                PathBuf::from("/usr/sbin"),
+                PathBuf::from("/sbin"),
+                PathBuf::from("/opt/homebrew/bin"),
+                PathBuf::from("/Users/me/.nix-profile/bin"),
+            ]
+        );
+    }
+
     #[test]
     fn minimal_gui_path_ordering_vs_terminal_path_ordering() {
         let login = vec![
@@ -1025,6 +1090,43 @@ exit 1
         let elapsed = start.elapsed();
         assert!(stalled_res.is_empty());
         assert!(elapsed < Duration::from_secs(1), "stalled probe took {elapsed:?}");
+
+        // `probe_login_shell_path_with` must acquire `SPAWN_LOCK` around `spawn()` and release it
+        // immediately so it does not hold the lock while waiting for a slow login shell.
+        let slow_sh = dir.join("slow-sh");
+        let started_marker = dir.join("slow-started");
+        std::fs::write(
+            &slow_sh,
+            format!(
+                "#!/bin/sh\n: > '{}'\nsleep 0.25\nprintf '__THURM_PATH_START__/slow/bin__THURM_PATH_END__\\n'\n",
+                started_marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&slow_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let held = crate::SPAWN_LOCK.lock();
+        let slow_sh_bg = slow_sh.clone();
+        let probe_thread = std::thread::spawn(move || {
+            desktop_login_shell::probe_login_shell_path_with(&slow_sh_bg, Duration::from_secs(2))
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            !started_marker.exists(),
+            "login-shell probe must wait for SPAWN_LOCK before spawning"
+        );
+        drop(held);
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !started_marker.exists() && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started_marker.exists(), "slow shell should have started");
+        // While the slow login shell is still sleeping, `SPAWN_LOCK` must be free.
+        let reacquired = crate::SPAWN_LOCK.lock();
+        drop(reacquired);
+        assert_eq!(
+            probe_thread.join().unwrap(),
+            vec![PathBuf::from("/slow/bin")]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -1,16 +1,17 @@
 //! PTY creation and child process management.
 
-use std::ffi::CString;
+use std::ffi::{CString, OsString};
 use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
+use parking_lot::{Mutex};
 use thurm_proto::PaneSize;
 
 pub struct SpawnOptions {
@@ -20,6 +21,14 @@ pub struct SpawnOptions {
     pub argv0: Option<String>,
     pub cwd: Option<PathBuf>,
     pub env: Vec<(String, String)>,
+    /// Optional native `OsString` `PATH` override (preserves non-UTF-8 entries on direct launches).
+    pub native_path: Option<OsString>,
+    /// When `true`, `chdir` failures in the child abort launch and return an error instead of
+    /// falling back to the daemon's working directory.
+    pub strict_cwd: bool,
+    /// When `true`, launch via `execve` directly so `ENOEXEC` returns an error instead of falling
+    /// back to `/bin/sh` as glibc `execvp` does.
+    pub strict_direct_exec: bool,
     pub size: PaneSize,
 }
 
@@ -56,9 +65,10 @@ fn winsize(size: PaneSize) -> libc::winsize {
 }
 
 /// Held while a PTY's descriptors are not close-on-exec yet (between `openpty` and `fcntl`),
-/// and by every other place that starts a process: a process started in that window would
-/// inherit another pane's slave, and that pane would never see EOF.
-pub static SPAWN_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+/// and by every other place that starts a process (including `thurm-config`'s login-shell PATH
+/// probe): a process started in that window would inherit another caller's descriptor and block
+/// EOF detection.
+pub use thurm_config::SPAWN_LOCK;
 
 /// Starts `cmd` under [`SPAWN_LOCK`] (held only for the start, not while it runs).
 pub fn spawn_locked(cmd: &mut Command) -> io::Result<std::process::Child> {
@@ -150,6 +160,49 @@ pub(crate) fn open_pty_pair(mut ws: Option<&mut libc::winsize>) -> io::Result<(O
     }
 }
 
+/// Creates a close-on-exec pipe `(read, write)` atomically via `pipe2(O_CLOEXEC)` where
+/// supported, or via `pipe()` + checked `fcntl(F_SETFD, FD_CLOEXEC)` (caller must hold
+/// [`SPAWN_LOCK`] on fallback targets).
+fn make_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1 as RawFd; 2];
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        Ok((r, w))
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    )))]
+    {
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        if unsafe { libc::fcntl(r.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(w.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((r, w))
+    }
+}
+
 impl Pty {
     pub fn spawn(opts: SpawnOptions) -> io::Result<Pty> {
         let mut ws = winsize(opts.size);
@@ -162,6 +215,10 @@ impl Pty {
                 t.c_iflag |= libc::IUTF8;
                 libc::tcsetattr(master.as_raw_fd(), libc::TCSANOW, &t);
             }
+        }
+
+        if opts.strict_direct_exec {
+            return Self::spawn_strict_direct_exec(opts, master, slave);
         }
 
         let mut cmd = Command::new(&opts.program);
@@ -183,10 +240,23 @@ impl Pty {
         for (k, v) in &opts.env {
             cmd.env(k, v);
         }
-        let cwd = opts
-            .cwd
-            .as_ref()
-            .and_then(|p| CString::new(p.as_os_str().as_encoded_bytes()).ok());
+        if let Some(ref path) = opts.native_path {
+            cmd.env("PATH", path);
+        }
+        let strict_cwd = opts.strict_cwd;
+        let cwd = match opts.cwd.as_ref() {
+            Some(p) => match CString::new(p.as_os_str().as_encoded_bytes()) {
+                Ok(c) => Some(c),
+                Err(_) if strict_cwd => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "working directory contains NUL byte",
+                    ));
+                }
+                Err(_) => None,
+            },
+            None => None,
+        };
         let slave_fd = slave.as_raw_fd();
         let master_fd = master.as_raw_fd();
         unsafe {
@@ -194,8 +264,11 @@ impl Pty {
                 if libc::setsid() == -1 {
                     return Err(io::Error::last_os_error());
                 }
-                if let Some(dir) = cwd.as_ref() {
-                    libc::chdir(dir.as_ptr());
+                if let Some(dir) = cwd.as_ref()
+                    && libc::chdir(dir.as_ptr()) != 0
+                    && strict_cwd
+                {
+                    return Err(io::Error::last_os_error());
                 }
                 #[allow(clippy::useless_conversion)]
                 if libc::ioctl(slave_fd, libc::TIOCSCTTY.into(), 0) == -1 {
@@ -235,6 +308,264 @@ impl Pty {
         Ok(Pty {
             master: File::from(master),
             pid: if valid { raw_pid as libc::pid_t } else { 0 },
+            child: Arc::new(Mutex::new(ChildState {
+                reaped: false,
+                exited: None,
+                escalating: false,
+                birth,
+            })),
+            slave_rdev,
+        })
+    }
+
+    /// Strict direct execution via `fork` + `execve` (no `execvp` / glibc `ENOEXEC` `/bin/sh`
+    /// fallback), preserving native `OsString` environment bytes and surfacing `chdir` / `execve`
+    /// errors over a close-on-exec pipe.
+    fn spawn_strict_direct_exec(
+        opts: SpawnOptions,
+        master: OwnedFd,
+        slave: OwnedFd,
+    ) -> io::Result<Pty> {
+        if !Path::new(&opts.program).is_absolute() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "direct exec requires an absolute executable path",
+            ));
+        }
+        let prog_cstr = CString::new(opts.program.as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "program contains NUL byte")
+        })?;
+        let mut argv_cstrs = Vec::with_capacity(1 + opts.args.len());
+        let arg0 = opts.argv0.as_deref().unwrap_or(&opts.program);
+        argv_cstrs.push(CString::new(arg0.as_bytes()).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidInput, "argv[0] contains NUL byte")
+        })?);
+        for a in &opts.args {
+            argv_cstrs.push(CString::new(a.as_bytes()).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidInput, "argument contains NUL byte")
+            })?);
+        }
+        let mut argv_ptrs: Vec<*const libc::c_char> =
+            argv_cstrs.iter().map(|c| c.as_ptr()).collect();
+        argv_ptrs.push(std::ptr::null());
+
+        let cwd_cstr = match opts.cwd.as_ref() {
+            Some(p) => Some(CString::new(p.as_os_str().as_bytes()).map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "working directory contains NUL byte",
+                )
+            })?),
+            None => None,
+        };
+
+        // Snapshot inherited environment safely via std::env::vars_os() before fork.
+        let mut env_map: std::collections::BTreeMap<OsString, OsString> =
+            std::env::vars_os().collect();
+        for var in STRIPPED_SSH_ENV {
+            env_map.remove(std::ffi::OsStr::new(var));
+        }
+        env_map.remove(std::ffi::OsStr::new(thurm_proto::ENV_OSC7577_TOKEN));
+        env_map.remove(std::ffi::OsStr::new("PI_CLIPBOARD_OSC52"));
+        for (k, v) in &opts.env {
+            env_map.insert(OsString::from(k), OsString::from(v));
+        }
+        if let Some(ref path) = opts.native_path {
+            env_map.insert(OsString::from("PATH"), path.clone());
+        }
+        let mut env_cstrs = Vec::with_capacity(env_map.len());
+        for (k, v) in env_map {
+            let kb = k.as_bytes();
+            let vb = v.as_bytes();
+            if kb.is_empty() || kb.contains(&b'=') || kb.contains(&0) || vb.contains(&0) {
+                continue;
+            }
+            let mut entry = Vec::with_capacity(kb.len() + 1 + vb.len());
+            entry.extend_from_slice(kb);
+            entry.push(b'=');
+            entry.extend_from_slice(vb);
+            if let Ok(cs) = CString::new(entry) {
+                env_cstrs.push(cs);
+            }
+        }
+        let mut envp_ptrs: Vec<*const libc::c_char> =
+            env_cstrs.iter().map(|c| c.as_ptr()).collect();
+        envp_ptrs.push(std::ptr::null());
+
+        let slave_rdev = fd_rdev(slave.as_raw_fd());
+        let slave_fd = slave.as_raw_fd();
+        let master_fd = master.as_raw_fd();
+        let strict_cwd = opts.strict_cwd;
+
+        let (err_r, err_w, pid) = {
+            let _guard = SPAWN_LOCK.lock();
+            let (err_r, err_w) = make_cloexec_pipe()?;
+            let err_w_fd = err_w.as_raw_fd();
+            let err_r_fd = err_r.as_raw_fd();
+
+            let pid = unsafe { libc::fork() };
+            if pid < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            if pid == 0 {
+                // Async-signal-safe child path only: zero heap allocations, zero locks.
+                unsafe fn child_fail(err_w_fd: RawFd, code: i32) -> ! {
+                    let bytes = code.to_ne_bytes();
+                    let mut written = 0usize;
+                    while written < bytes.len() {
+                        let rc = unsafe {
+                            libc::write(
+                                err_w_fd,
+                                bytes[written..].as_ptr().cast::<libc::c_void>(),
+                                bytes.len() - written,
+                            )
+                        };
+                        if rc > 0 {
+                            written += rc as usize;
+                        } else if rc < 0
+                            && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        } else {
+                            break;
+                        }
+                    }
+                    unsafe { libc::_exit(127) };
+                }
+
+                unsafe {
+                    libc::close(err_r_fd);
+                    libc::close(master_fd);
+                    let mut err_w_fd = err_w_fd;
+                    if err_w_fd <= 2 {
+                        let moved = libc::fcntl(err_w_fd, libc::F_DUPFD_CLOEXEC, 3);
+                        if moved == -1 {
+                            child_fail(
+                                err_w_fd,
+                                io::Error::last_os_error()
+                                    .raw_os_error()
+                                    .unwrap_or(libc::EIO),
+                            );
+                        }
+                        libc::close(err_w_fd);
+                        err_w_fd = moved;
+                    }
+                    if libc::setsid() == -1 {
+                        child_fail(
+                            err_w_fd,
+                            io::Error::last_os_error()
+                                .raw_os_error()
+                                .unwrap_or(libc::EIO),
+                        );
+                    }
+                    if let Some(dir) = cwd_cstr.as_ref()
+                        && libc::chdir(dir.as_ptr()) != 0
+                        && strict_cwd
+                    {
+                        child_fail(
+                            err_w_fd,
+                            io::Error::last_os_error()
+                                .raw_os_error()
+                                .unwrap_or(libc::ENOENT),
+                        );
+                    }
+                    #[allow(clippy::useless_conversion)]
+                    if libc::ioctl(slave_fd, libc::TIOCSCTTY.into(), 0) == -1 {
+                        child_fail(
+                            err_w_fd,
+                            io::Error::last_os_error()
+                                .raw_os_error()
+                                .unwrap_or(libc::EIO),
+                        );
+                    }
+                    for target in [0, 1, 2] {
+                        if slave_fd == target {
+                            if libc::fcntl(target, libc::F_SETFD, 0) == -1 {
+                                child_fail(
+                                    err_w_fd,
+                                    io::Error::last_os_error()
+                                        .raw_os_error()
+                                        .unwrap_or(libc::EIO),
+                                );
+                            }
+                        } else if libc::dup2(slave_fd, target) == -1 {
+                            child_fail(
+                                err_w_fd,
+                                io::Error::last_os_error()
+                                    .raw_os_error()
+                                    .unwrap_or(libc::EIO),
+                            );
+                        }
+                    }
+                    if slave_fd > 2 {
+                        libc::close(slave_fd);
+                    }
+                    for sig in [
+                        libc::SIGCHLD,
+                        libc::SIGHUP,
+                        libc::SIGINT,
+                        libc::SIGQUIT,
+                        libc::SIGTERM,
+                        libc::SIGALRM,
+                        libc::SIGPIPE,
+                    ] {
+                        libc::signal(sig, libc::SIG_DFL);
+                    }
+                    let mut set: libc::sigset_t = std::mem::zeroed();
+                    libc::sigemptyset(&mut set);
+                    libc::sigprocmask(libc::SIG_SETMASK, &set, std::ptr::null_mut());
+                    libc::execve(prog_cstr.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+                    child_fail(
+                        err_w_fd,
+                        io::Error::last_os_error()
+                            .raw_os_error()
+                            .unwrap_or(libc::ENOEXEC),
+                    );
+                }
+            }
+            (err_r, err_w, pid)
+        };
+
+        drop(err_w);
+        drop(slave);
+
+        let mut err_file = File::from(err_r);
+        let mut buf = [0u8; 4];
+        let mut read_n = 0usize;
+        while read_n < buf.len() {
+            match err_file.read(&mut buf[read_n..]) {
+                Ok(0) => break,
+                Ok(n) => read_n += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        if read_n > 0 {
+            let mut status: libc::c_int = 0;
+            loop {
+                let rc = unsafe { libc::waitpid(pid, &mut status, 0) };
+                if rc < 0 && io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            let code = if read_n == 4 {
+                i32::from_ne_bytes(buf)
+            } else {
+                libc::EIO
+            };
+            let os_err = io::Error::from_raw_os_error(code);
+            return Err(io::Error::new(
+                os_err.kind(),
+                format!("failed to spawn {:?}: {os_err}", opts.program),
+            ));
+        }
+
+        let raw_pid = pid as u32;
+        let birth = crate::procinfo::process_birth(raw_pid);
+        Ok(Pty {
+            master: File::from(master),
+            pid,
             child: Arc::new(Mutex::new(ChildState {
                 reaped: false,
                 exited: None,
@@ -920,6 +1251,9 @@ mod tests {
             argv0: None,
             cwd: None,
             env,
+            native_path: None,
+            strict_cwd: false,
+            strict_direct_exec: false,
             size: PaneSize::default(),
         })
         .expect("spawn pty");
@@ -1045,6 +1379,9 @@ mod tests {
             argv0: None,
             cwd: None,
             env: Vec::new(),
+            native_path: None,
+            strict_cwd: false,
+            strict_direct_exec: false,
             size: PaneSize::default(),
         })
         .expect("spawn pty");
@@ -1339,5 +1676,98 @@ mod tests {
         for h in handles {
             h.join().expect("worker panicked");
         }
+    }
+
+    #[test]
+    fn strict_direct_exec_rejects_missing_cwd_and_no_shebang_and_preserves_native_path() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "thurm-pty-direct-exec-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Executable text file WITHOUT a shebang fails with ENOEXEC rather than running via /bin/sh.
+        let no_shebang = dir.join("no-shebang");
+        let marker = dir.join("sh-ran");
+        std::fs::write(&no_shebang, format!("touch '{}'\n", marker.display())).unwrap();
+        std::fs::set_permissions(&no_shebang, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = Pty::spawn(SpawnOptions {
+            program: no_shebang.display().to_string(),
+            args: Vec::new(),
+            argv0: None,
+            cwd: Some(dir.clone()),
+            env: Vec::new(),
+            native_path: None,
+            strict_cwd: true,
+            strict_direct_exec: true,
+            size: PaneSize::default(),
+        })
+        .err()
+        .expect("executable text without shebang must fail direct exec");
+        assert!(!marker.exists(), "must not fall back to /bin/sh: {err}");
+
+        // 2. Valid shebang script succeeds and receives non-UTF-8 native PATH bytes verbatim.
+        let valid_script = dir.join("valid-script");
+        let path_dump = dir.join("path.bin");
+        std::fs::write(
+            &valid_script,
+            format!("#!/bin/sh\nprintf '%s' \"$PATH\" > '{}'\n", path_dump.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&valid_script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let native_path = OsString::from(std::ffi::OsStr::from_bytes(b"/opt/tools-\xff/bin:/usr/bin:/bin"));
+        let mut pty = Pty::spawn(SpawnOptions {
+            program: valid_script.display().to_string(),
+            args: Vec::new(),
+            argv0: None,
+            cwd: Some(dir.clone()),
+            env: Vec::new(),
+            native_path: Some(native_path.clone()),
+            strict_cwd: true,
+            strict_direct_exec: true,
+            size: PaneSize::default(),
+        })
+        .expect("valid shebang script should spawn");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while pty.try_wait().is_none() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let recorded = std::fs::read(&path_dump).expect("child should write PATH");
+        assert_eq!(recorded.as_slice(), native_path.as_bytes());
+
+        // 3. Strict chdir fails when cwd does not exist.
+        let missing_dir = dir.join("does-not-exist");
+        let err = Pty::spawn(SpawnOptions {
+            program: valid_script.display().to_string(),
+            args: Vec::new(),
+            argv0: None,
+            cwd: Some(missing_dir),
+            env: Vec::new(),
+            native_path: None,
+            strict_cwd: true,
+            strict_direct_exec: true,
+            size: PaneSize::default(),
+        })
+        .err()
+        .expect("missing cwd must fail strict_cwd spawn");
+        assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        // 4. `make_cloexec_pipe` sets `FD_CLOEXEC` on both ends.
+        let (r, w) = make_cloexec_pipe().expect("make_cloexec_pipe");
+        let r_flags = unsafe { libc::fcntl(r.as_raw_fd(), libc::F_GETFD) };
+        let w_flags = unsafe { libc::fcntl(w.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(r_flags & libc::FD_CLOEXEC, 0, "read end must be CLOEXEC");
+        assert_ne!(w_flags & libc::FD_CLOEXEC, 0, "write end must be CLOEXEC");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

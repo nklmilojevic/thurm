@@ -186,6 +186,7 @@ impl Daemon {
         } else {
             None
         };
+        let agent_defs = self.agent_defs.read().clone();
         let now_secs = persist::now_secs();
         let mut superseded_files: Vec<String> = Vec::new();
 
@@ -213,24 +214,84 @@ impl Daemon {
                 continue;
             }
             let foreground = st.pty.foreground_pgrp();
-            let program_resume = st.resume.chosen_for_save(
-                foreground,
-                resume_mode,
-                &resume_rules,
-                detect_foreground,
-            );
+            let program_resume = if st.direct_launcher_full_access {
+                // Never persist OSC 7577 or foreground-detected program_resume records for Full
+                // Access direct-launcher panes: `resume_programs = "all"` or `detect = true` rules
+                // could persist and replay Full Access bypass flags after host revocation.
+                None
+            } else {
+                let chosen = st.resume.chosen_for_save(
+                    foreground,
+                    resume_mode,
+                    &resume_rules,
+                    detect_foreground,
+                );
+                if st.direct_launcher {
+                    // Discard foreground-detected records (`detect = true`) on direct-launcher
+                    // panes so detection rules cannot synthesize `--continue` / `resume --last`
+                    // guesses.
+                    chosen.filter(|r| !r.detected)
+                } else {
+                    chosen
+                }
+            };
+            let agent_kind = st.agent.state().map(|a| a.kind.clone());
+            let agent_session = st
+                .agent
+                .state()
+                .and(st.agent.session_id())
+                .map(str::to_owned);
+            // Never persist report-supplied `agent_resume` argv for direct-launcher panes started
+            // in Full Access mode: reported arguments can retain bypass flags that would replay
+            // after Full Access is revoked on the host.
+            let agent_resume = if st.direct_launcher_full_access {
+                None
+            } else {
+                st.agent.resume_argv().map(<[String]>::to_vec)
+            };
+            let has_reported_resume = !st.direct_launcher_full_access
+                && agent_session.is_some()
+                && agent_resume
+                    .as_deref()
+                    .is_some_and(|argv| crate::agents::reporting::validate_resume(argv).is_ok());
+            let has_template_resume = agent_kind.as_deref().is_some_and(|kind| {
+                agent_session.is_some()
+                    && agent_defs
+                        .iter()
+                        .find(|d| d.kind == kind)
+                        .is_some_and(|d| d.resume_session.is_some())
+            });
+            // For direct-launcher panes:
+            // - Always record the provider kind in `launcher_agent` (falling back to the launch
+            //   request's provider kind before foreground agent detection completes) so
+            //   shared-directory ambiguity checks count this pane alongside ordinary panes.
+            // - Only expose legacy `agent` when a safe daemon-built `resume_session` template
+            //   exists, so an older daemon (e.g. v0.40.0 ignoring `direct_launcher`) cannot fall
+            //   back to guessing `d.resume` ("last conversation in directory") on cold restore.
+            // - Preserve `agent_session` whenever EITHER a safe `resume_session` template OR
+            //   (for non-FullAccess launches) a valid reported `agent_resume` argv is available.
+            let (snap_agent, snap_agent_session, snap_launcher_agent) = if st.direct_launcher {
+                let snap_agent = has_template_resume
+                    .then(|| agent_kind.clone())
+                    .flatten();
+                let snap_session = (has_template_resume || has_reported_resume)
+                    .then_some(agent_session)
+                    .flatten();
+                let snap_launcher_agent = agent_kind.or_else(|| st.direct_launcher_agent.clone());
+                (snap_agent, snap_session, snap_launcher_agent)
+            } else {
+                (agent_kind, agent_session, None)
+            };
             panes.push(PaneSnapshot {
                 id: pane.id,
                 cwd: st.info.cwd.clone(),
                 title: st.info.title.clone(),
-                command: st.command.clone(),
-                agent: st.agent.state().map(|a| a.kind.clone()),
-                agent_session: st
-                    .agent
-                    .state()
-                    .and(st.agent.session_id())
-                    .map(str::to_owned),
-                agent_resume: st.agent.resume_argv().map(<[String]>::to_vec),
+                command: (!st.direct_launcher).then(|| st.command.clone()).flatten(),
+                direct_launcher: st.direct_launcher,
+                launcher_agent: snap_launcher_agent,
+                agent: snap_agent,
+                agent_session: snap_agent_session,
+                agent_resume,
                 program_resume,
                 sealed_scrollback,
                 size: st.info.size.into(),
@@ -615,6 +676,14 @@ impl Daemon {
         }
     }
 
+    /// Whether any non-hidden pane was started via `Request::LaunchAgentPane` direct exec.
+    pub fn has_direct_launcher_panes(&self) -> bool {
+        self.all_panes().into_iter().any(|pane| {
+            let st = pane.state.lock();
+            !st.is_hidden() && st.direct_launcher
+        })
+    }
+
     /// What the next image takes over. Resumes still pending are left out, and stay pending
     /// here in case the upgrade gives up: input that should cancel one could end with this
     /// image, unseen (keystrokes get no reply), while the next resumed the program anyway. The
@@ -648,7 +717,7 @@ impl Daemon {
                 size: st.info.size.into(),
                 title: st.info.title.clone(),
                 cwd: st.info.cwd.clone(),
-                command: st.command.clone(),
+                command: (!st.direct_launcher).then(|| st.command.clone()).flatten(),
                 hold: st.hold,
                 restored: st.info.restored,
                 exited: exited.or((!st.info.alive).then_some(st.info.exit_code)),
@@ -669,6 +738,10 @@ impl Daemon {
                 resume_state: Some(st.resume.handoff()),
                 typed: st.typed,
                 osc_7577_discard: st.term.osc_7577_discard(),
+                direct_launcher: st.direct_launcher,
+                direct_launcher_agent: st.direct_launcher_agent.clone(),
+                direct_launcher_full_access: st.direct_launcher_full_access,
+                launcher_command: st.direct_launcher.then(|| st.command.clone()).flatten(),
             });
         }
         let (layout, layout_rev) = {
@@ -766,7 +839,14 @@ impl Daemon {
                     term,
                     pty,
                     info,
-                    command: p.command,
+                    command: if p.direct_launcher {
+                        p.launcher_command
+                    } else {
+                        p.command
+                    },
+                    direct_launcher: p.direct_launcher,
+                    direct_launcher_agent: p.direct_launcher_agent,
+                    direct_launcher_full_access: p.direct_launcher_full_access,
                     shell: None,
                     hold: p.hold,
                     osc_cwd: p.osc_cwd,
@@ -1406,12 +1486,14 @@ impl Daemon {
                                 .agent
                                 .as_ref()
                                 .and_then(|k| defs.iter().find(|d| &d.kind == k));
-                            // "The last one here" is only this pane's while no other pane ran
-                            // the same agent in the same directory.
+                            // "The last one here" is only this pane's while no other pane (ordinary
+                            // or direct-launcher) ran the same agent in the same directory.
                             let shared = snap
                                 .panes
                                 .iter()
-                                .filter(|o| o.agent == p.agent && o.cwd == p.cwd)
+                                .filter(|o| {
+                                    o.effective_agent() == p.effective_agent() && o.cwd == p.cwd
+                                })
                                 .count()
                                 > 1;
                             // The exact session when hooks reported one, else "the last one here".
@@ -1420,6 +1502,7 @@ impl Daemon {
                                     (Some(cmd), Some(id)) => {
                                         Some(cmd.iter().map(|a| a.replace("{session}", id)).collect())
                                     }
+                                    _ if p.direct_launcher => None,
                                     _ if shared => {
                                         if d.resume.is_some()
                                             && let Some(pane) = self.pane(id)

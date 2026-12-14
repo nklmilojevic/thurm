@@ -261,10 +261,22 @@ session_titles = true
 default_view = "terminal"
 # Install the agent hooks (see `thurm hooks install`) when an agent launches without them.
 install_hooks = true
+# Allow launching agents in `full_access` mode (bypassing approval prompts or sandboxes) from
+# the in-chat agent launcher. Host-only (`config.toml` only; ignored in `settings.toml`).
+launcher_allow_full_access = false
+# Allow remote callers (Tailscale, WireGuard, Iroh, SSH, mobile) to request `full_access` mode.
+# Also requires `launcher_allow_full_access = true`. Host-only (`config.toml` only).
+launcher_allow_remote_full_access = false
 # Empty presets use the installed built-in agents.
 # Replace [] with entries that each contain a name and command, for example:
 # [{ name = "My Bot", command = ["mybot"] }]
 presets = []
+
+# Optional per-provider model ID suggestions for launcher discovery (host-only, `config.toml`
+# only; does not restrict model IDs accepted on launch):
+# [agents.launcher_models]
+# claude = ["sonnet", "opus", "haiku"]
+# codex = ["gpt-5.4", "gpt-5.3-codex"]
 
 # Add an agent definition, or use an existing kind to override it.
 # Remove the comment prefix from the full block to enable this example.
