@@ -563,6 +563,7 @@ struct Shared {
     active_watches: AtomicUsize,
     watched_panes: AtomicUsize,
     running: AtomicBool,
+    has_pending_reconcile: AtomicBool,
     max_watches: usize,
     on_event: EventCallback,
     #[cfg(test)]
@@ -690,6 +691,7 @@ impl TranscriptWatcher {
                 active_watches: AtomicUsize::new(0),
                 watched_panes: AtomicUsize::new(0),
                 running: AtomicBool::new(false),
+                has_pending_reconcile: AtomicBool::new(false),
                 max_watches,
                 on_event,
                 #[cfg(test)]
@@ -853,6 +855,9 @@ impl TranscriptWatcher {
             inner.wake_w = None;
             self.shared.active_watches.store(0, Ordering::Release);
             self.shared.watched_panes.store(0, Ordering::Release);
+            self.shared
+                .has_pending_reconcile
+                .store(false, Ordering::Release);
         }
     }
 
@@ -874,14 +879,12 @@ impl TranscriptWatcher {
         self.shared.running.load(Ordering::Acquire)
     }
 
-    /// Wait until all pending watch/unwatch operations AND any OS events queued prior to this
-    /// call have finished reconciling and firing their callbacks on the watcher thread.
+    /// Wait until all pending watch/unwatch operations, queued OS events, reconciliations, and
+    /// their `on_event` callbacks submitted prior to this call have completed on the watcher thread.
     #[cfg(test)]
     pub fn flush(&self) {
-        // Two wake round-trips guarantee that any OS event queued before `flush()` is read in
-        // round 1, its reconciliation and `on_event` callbacks complete before round 2's wake
-        // can be dequeued, and all pending commands submitted before `flush()` have been applied.
-        for _ in 0..2 {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
             let seq = {
                 let mut inner = self.shared.inner.lock();
                 if inner.shutdown || inner.wake_w.is_none() {
@@ -893,6 +896,12 @@ impl TranscriptWatcher {
                 seq
             };
             self.wait_for_seq(seq);
+            if !self.shared.has_pending_reconcile.load(Ordering::Acquire)
+                || Instant::now() >= deadline
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 
@@ -996,6 +1005,7 @@ impl TranscriptWatcher {
                         self.0.running.store(false, Ordering::Release);
                         self.0.active_watches.store(0, Ordering::Release);
                         self.0.watched_panes.store(0, Ordering::Release);
+                        self.0.has_pending_reconcile.store(false, Ordering::Release);
                         let mut inner = self.0.inner.lock();
                         if !inner.shutdown {
                             inner.wake_w = None;
@@ -1098,6 +1108,7 @@ mod backend {
         kq: OwnedFd,
         panes: HashMap<PaneId, WatchedPane>,
         fd_index: HashMap<RawFd, (PaneId, WatchRole)>,
+        pending_discovery_reconcile: HashSet<PaneId>,
         next_order: u64,
         max_watches: usize,
     }
@@ -1137,6 +1148,7 @@ mod backend {
                 kq,
                 panes: HashMap::new(),
                 fd_index: HashMap::new(),
+                pending_discovery_reconcile: HashSet::new(),
                 next_order: 0,
                 max_watches,
             })
@@ -1178,6 +1190,7 @@ mod backend {
         }
 
         fn remove_pane(&mut self, pane: PaneId) -> Option<(u64, WatchSpec)> {
+            self.pending_discovery_reconcile.remove(&pane);
             let entry = self.panes.remove(&pane)?;
             if let Some(fd) = entry.dir_fd {
                 self.fd_index.remove(&fd.as_raw_fd());
@@ -1448,6 +1461,7 @@ mod backend {
             root: &Path,
             allow_evict: bool,
         ) -> bool {
+            self.pending_discovery_reconcile.remove(&pane);
             let mut changed = false;
             for _ in 0..MAX_DISCOVERY_ATTACH_RETRIES {
                 if let Some(entry) = self.panes.get_mut(&pane) {
@@ -1486,6 +1500,10 @@ mod backend {
                 }
                 changed = true;
             }
+            // Still mismatched after the bounded per-iteration budget: schedule a follow-up
+            // backend reconciliation pass so the watcher converges onto the final chain without
+            // relying on daemon refresh or polling.
+            self.pending_discovery_reconcile.insert(pane);
             true
         }
 
@@ -1632,10 +1650,12 @@ mod backend {
             should_trigger
         }
 
-        fn apply_ops(&mut self, shared: &Shared, triggered: &mut HashSet<PaneId>) -> bool {
+        /// Apply pending commands. Returns `None` on shutdown, or `Some(seq)` to acknowledge
+        /// once reconciliations and callbacks for this event-loop iteration have finished.
+        fn apply_ops(&mut self, shared: &Shared, triggered: &mut HashSet<PaneId>) -> Option<u64> {
             let (shutdown, ops, seq) = shared.drain_pending();
             if shutdown {
-                return true;
+                return None;
             }
             let mut freed_any = false;
             for (pane, op) in ops {
@@ -1676,8 +1696,7 @@ mod backend {
             if freed_any {
                 shared.clear_evicted_on_capacity_freed();
             }
-            shared.mark_processed(seq, self.total_fds(), self.panes.len());
-            false
+            Some(seq)
         }
     }
 
@@ -1693,9 +1712,19 @@ mod backend {
 
         drain_wake(wake_r_fd);
         let mut init_triggered = HashSet::new();
-        if state.apply_ops(&shared, &mut init_triggered) {
+        let Some(init_seq) = state.apply_ops(&shared, &mut init_triggered) else {
             return;
-        }
+        };
+        shared
+            .active_watches
+            .store(state.total_fds(), Ordering::Release);
+        shared
+            .watched_panes
+            .store(state.panes.len(), Ordering::Release);
+        shared.has_pending_reconcile.store(
+            !state.pending_discovery_reconcile.is_empty(),
+            Ordering::Release,
+        );
         for pane_id in init_triggered {
             if state
                 .panes
@@ -1705,9 +1734,19 @@ mod backend {
                 (shared.on_event)(pane_id);
             }
         }
+        shared.mark_processed(init_seq, state.total_fds(), state.panes.len());
 
         let mut events = [unsafe { std::mem::zeroed::<libc::kevent>() }; 64];
         loop {
+            let retry_timeout = libc::timespec {
+                tv_sec: 0,
+                tv_nsec: 1_000_000,
+            };
+            let timeout_ptr = if state.pending_discovery_reconcile.is_empty() {
+                std::ptr::null()
+            } else {
+                &retry_timeout
+            };
             let n = unsafe {
                 libc::kevent(
                     state.kq.as_raw_fd(),
@@ -1715,7 +1754,7 @@ mod backend {
                     0,
                     events.as_mut_ptr(),
                     events.len() as libc::c_int,
-                    std::ptr::null(),
+                    timeout_ptr,
                 )
             };
             if n < 0 {
@@ -1806,11 +1845,18 @@ mod backend {
 
             // Apply pending commands (including shutdown/unwatch) before reconciling or firing
             // callbacks so removed panes never trigger or reopen watches.
+            let mut processed_seq = None;
             if saw_wake {
                 drain_wake(wake_r_fd);
-                if state.apply_ops(&shared, &mut triggered_panes) {
+                let Some(seq) = state.apply_ops(&shared, &mut triggered_panes) else {
                     break;
-                }
+                };
+                processed_seq = Some(seq);
+            }
+
+            for pane_id in state.pending_discovery_reconcile.drain() {
+                reconcile_panes.entry(pane_id).or_insert(false);
+                triggered_panes.insert(pane_id);
             }
 
             for (pane_id, force_reopen_dir) in reconcile_panes {
@@ -1825,6 +1871,10 @@ mod backend {
             shared
                 .watched_panes
                 .store(state.panes.len(), Ordering::Release);
+            shared.has_pending_reconcile.store(
+                !state.pending_discovery_reconcile.is_empty(),
+                Ordering::Release,
+            );
 
             for pane_id in triggered_panes {
                 if state
@@ -1834,6 +1884,12 @@ mod backend {
                 {
                     (shared.on_event)(pane_id);
                 }
+            }
+
+            // Acknowledge `processed_seq` AFTER all reconciliations and `on_event` callbacks from
+            // this batch have executed so `flush()` / `watch_sync()` strictly happen-after them.
+            if let Some(seq) = processed_seq {
+                shared.mark_processed(seq, state.total_fds(), state.panes.len());
             }
         }
     }
@@ -1892,6 +1948,7 @@ mod backend {
         panes: HashMap<PaneId, WatchedPane>,
         wds: HashMap<i32, WdEntry>,
         id_to_wd: HashMap<(FileId, bool), i32>,
+        pending_discovery_reconcile: HashSet<PaneId>,
         next_order: u64,
         max_watches: usize,
     }
@@ -1907,6 +1964,7 @@ mod backend {
                 panes: HashMap::new(),
                 wds: HashMap::new(),
                 id_to_wd: HashMap::new(),
+                pending_discovery_reconcile: HashSet::new(),
                 next_order: 0,
                 max_watches,
             })
@@ -1935,6 +1993,7 @@ mod backend {
         }
 
         fn remove_pane(&mut self, pane: PaneId) -> Option<(u64, WatchSpec)> {
+            self.pending_discovery_reconcile.remove(&pane);
             let entry = self.panes.remove(&pane)?;
             if let Some(wd) = entry.dir_wd {
                 self.detach_wd(wd, pane);
@@ -2216,6 +2275,7 @@ mod backend {
             root: &Path,
             allow_evict: bool,
         ) -> bool {
+            self.pending_discovery_reconcile.remove(&pane);
             let mut changed = false;
             for _ in 0..MAX_DISCOVERY_ATTACH_RETRIES {
                 let old_wds: Vec<i32> = self
@@ -2256,6 +2316,7 @@ mod backend {
                 }
                 changed = true;
             }
+            self.pending_discovery_reconcile.insert(pane);
             true
         }
 
@@ -2393,10 +2454,12 @@ mod backend {
             should_trigger
         }
 
-        fn apply_ops(&mut self, shared: &Shared, triggered: &mut HashSet<PaneId>) -> bool {
+        /// Apply pending commands. Returns `None` on shutdown, or `Some(seq)` to acknowledge
+        /// once reconciliations and callbacks for this event-loop iteration have finished.
+        fn apply_ops(&mut self, shared: &Shared, triggered: &mut HashSet<PaneId>) -> Option<u64> {
             let (shutdown, ops, seq) = shared.drain_pending();
             if shutdown {
-                return true;
+                return None;
             }
             let mut freed_any = false;
             for (pane, op) in ops {
@@ -2437,8 +2500,7 @@ mod backend {
             if freed_any {
                 shared.clear_evicted_on_capacity_freed();
             }
-            shared.mark_processed(seq, self.total_wds(), self.panes.len());
-            false
+            Some(seq)
         }
     }
 
@@ -2454,9 +2516,19 @@ mod backend {
 
         drain_wake(wake_r_fd);
         let mut init_triggered = HashSet::new();
-        if state.apply_ops(&shared, &mut init_triggered) {
+        let Some(init_seq) = state.apply_ops(&shared, &mut init_triggered) else {
             return;
-        }
+        };
+        shared
+            .active_watches
+            .store(state.total_wds(), Ordering::Release);
+        shared
+            .watched_panes
+            .store(state.panes.len(), Ordering::Release);
+        shared.has_pending_reconcile.store(
+            !state.pending_discovery_reconcile.is_empty(),
+            Ordering::Release,
+        );
         for pid in init_triggered {
             if state
                 .panes
@@ -2466,6 +2538,7 @@ mod backend {
                 (shared.on_event)(pid);
             }
         }
+        shared.mark_processed(init_seq, state.total_wds(), state.panes.len());
 
         let mut buf = [0u64; 512];
         loop {
@@ -2481,7 +2554,18 @@ mod backend {
                     revents: 0,
                 },
             ];
-            let rc = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+            let poll_timeout_ms: libc::c_int = if state.pending_discovery_reconcile.is_empty() {
+                -1
+            } else {
+                1
+            };
+            let rc = unsafe {
+                libc::poll(
+                    pfds.as_mut_ptr(),
+                    pfds.len() as libc::nfds_t,
+                    poll_timeout_ms,
+                )
+            };
             if rc < 0 {
                 let err = std::io::Error::last_os_error();
                 if err.kind() == ErrorKind::Interrupted {
@@ -2493,13 +2577,15 @@ mod backend {
 
             let mut triggered_panes: HashSet<PaneId> = HashSet::new();
             let mut reconcile_panes: HashMap<PaneId, bool> = HashMap::new();
+            let mut processed_seq: Option<u64> = None;
 
             // Service wake/shutdown commands with priority before reading inotify events.
             if pfds[1].revents & libc::POLLIN != 0 || shared.has_pending_or_shutdown() {
                 drain_wake(wake_r_fd);
-                if state.apply_ops(&shared, &mut triggered_panes) {
+                let Some(seq) = state.apply_ops(&shared, &mut triggered_panes) else {
                     break;
-                }
+                };
+                processed_seq = Some(processed_seq.map_or(seq, |prev| prev.max(seq)));
             }
 
             if pfds[0].revents & libc::POLLIN != 0 {
@@ -2668,9 +2754,15 @@ mod backend {
 
             if shared.has_pending_or_shutdown() {
                 drain_wake(wake_r_fd);
-                if state.apply_ops(&shared, &mut triggered_panes) {
+                let Some(seq) = state.apply_ops(&shared, &mut triggered_panes) else {
                     break;
-                }
+                };
+                processed_seq = Some(processed_seq.map_or(seq, |prev| prev.max(seq)));
+            }
+
+            for pid in state.pending_discovery_reconcile.drain() {
+                reconcile_panes.entry(pid).or_insert(false);
+                triggered_panes.insert(pid);
             }
 
             for (pid, force_reopen_dir) in reconcile_panes {
@@ -2685,6 +2777,10 @@ mod backend {
             shared
                 .watched_panes
                 .store(state.panes.len(), Ordering::Release);
+            shared.has_pending_reconcile.store(
+                !state.pending_discovery_reconcile.is_empty(),
+                Ordering::Release,
+            );
 
             for pid in triggered_panes {
                 if state
@@ -2694,6 +2790,12 @@ mod backend {
                 {
                     (shared.on_event)(pid);
                 }
+            }
+
+            // Acknowledge `processed_seq` AFTER all reconciliations and `on_event` callbacks from
+            // this batch have executed so `flush()` / `watch_sync()` strictly happen-after them.
+            if let Some(seq) = processed_seq {
+                shared.mark_processed(seq, state.total_wds(), state.panes.len());
             }
         }
     }
@@ -2977,6 +3079,55 @@ mod tests {
         // Without calling `watch_refresh` or touching the watcher, create a rollout file inside
         // the already-existing `2026/04/10` directory: native watch must fire immediately.
         let rollout = today.join("rollout-late.jsonl");
+        std::fs::write(&rollout, "{\"ok\":true}\n").unwrap();
+        assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
+
+        watcher.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retries_discovery_chain_across_iterations_after_final_mismatch() {
+        let dir = temp_dir("discovery-final-mismatch");
+        let sessions = dir.join("sessions");
+        let month = sessions.join("2026").join("04");
+        std::fs::create_dir_all(month.join("09")).unwrap();
+
+        let (tx, rx) = crossbeam_channel::unbounded();
+        let watcher = TranscriptWatcher::new(
+            16,
+            Arc::new(move |pane_id| {
+                let _ = tx.send(pane_id);
+            }),
+        );
+
+        // Create a newer day directory on EACH of the first `MAX_DISCOVERY_ATTACH_RETRIES + 1`
+        // scans (10, 11, 12, 13) so the final inline retry STILL observes a mismatch and must
+        // schedule a follow-up backend reconciliation iteration to converge onto day 13.
+        let month_for_hook = month.clone();
+        let step = Arc::new(AtomicUsize::new(0));
+        watcher.set_after_discovery_scan_hook(Some(Arc::new(move |_| {
+            let n = step.fetch_add(1, Ordering::AcqRel);
+            if n <= MAX_DISCOVERY_ATTACH_RETRIES {
+                let day = format!("{:02}", 10 + n);
+                std::fs::create_dir_all(month_for_hook.join(day)).unwrap();
+            }
+        })));
+
+        let lc = Arc::new(WatchLifecycle::new());
+        let tok = lc.activate();
+        watcher.watch_sync(1, WatchSpec::DiscoveryDir(sessions.clone()), &tok);
+        // Wait for the follow-up backend reconciliation iteration to converge onto day 13 and
+        // complete all setup callbacks.
+        watcher.flush();
+        watcher.set_after_discovery_scan_hook(None);
+        assert_eq!(rx.try_recv().unwrap(), 1);
+        while rx.try_recv().is_ok() {}
+
+        // Without calling `watch_refresh`, write a rollout inside the final day directory (13):
+        // the converged native watch must fire immediately.
+        let final_day = month.join(format!("{:02}", 10 + MAX_DISCOVERY_ATTACH_RETRIES));
+        let rollout = final_day.join("rollout-converged.jsonl");
         std::fs::write(&rollout, "{\"ok\":true}\n").unwrap();
         assert_eq!(rx.recv_timeout(Duration::from_secs(2)).unwrap(), 1);
 
