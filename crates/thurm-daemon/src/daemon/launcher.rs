@@ -2783,4 +2783,342 @@ mod tests {
         let _ = daemon.close_pane(pane_id);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn launcher_reported_resume_argv_survives_save_and_restore_without_template() {
+        use thurm_proto::{AgentReport, AgentStatus};
+
+        let dir = temp_bin_dir("reported-resume");
+        let bin_dir = dir.join("bin");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_opencode = bin_dir.join("opencode");
+        std::fs::write(&fake_opencode, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&fake_opencode, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        // Configure `opencode` with NO `resume_session` template (only a `resume` fallback) so
+        // exact resume depends solely on the agent's reported `session_id` + `resume_argv`.
+        let mut cfg = Config::default();
+        cfg.agents.install_hooks = false;
+        cfg.agents.define.push(thurm_config::AgentDef {
+            kind: "opencode".into(),
+            name: "OpenCode".into(),
+            processes: vec!["opencode".into()],
+            launch: Some(vec!["opencode".into()]),
+            resume: Some(vec!["opencode".into(), "--continue".into()]),
+            resume_session: None,
+            ..Default::default()
+        });
+        cfg.session.persist = true;
+        cfg.session.resume_programs = thurm_config::ResumeProgramsMode::Off;
+        cfg.session.resume_agents = true;
+
+        let daemon = Daemon::new(
+            cfg.clone(),
+            dir.join("s.sock"),
+            state_dir.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let local = add_local_client(&daemon);
+        let tool_dirs = vec![bin_dir.clone()];
+
+        let pane_id = daemon
+            .launch_agent_pane_with_dirs(
+                &local,
+                LaunchAgentPaneParams {
+                    preset: "opencode".into(),
+                    cwd: Some(dir.display().to_string()),
+                    inherit_cwd_from: None,
+                    size: PaneSize::default(),
+                    model: None,
+                    mode: AgentLaunchMode::Standard,
+                    initial_prompt: None,
+                    idempotency_key: None,
+                },
+                &tool_dirs,
+            )
+            .unwrap();
+
+        {
+            let pane = daemon.pane(pane_id).unwrap();
+            let mut st = pane.state.lock();
+            let fg_pgrp = st.pty.foreground_pgrp().expect("foreground pgrp");
+            let birth = crate::procinfo::process_birth(fg_pgrp).unwrap_or(1);
+            st.agent.saw_foreground(Some(fg_pgrp));
+            st.agent
+                .apply_report(
+                    &AgentReport {
+                        agent: "opencode".into(),
+                        owner_pid: fg_pgrp,
+                        instance: "inst-1".into(),
+                        sequence: 1,
+                        status: AgentStatus::Idle,
+                        session_id: Some("rep-sess-77".into()),
+                        message: None,
+                        resume_argv: Some(vec![
+                            "opencode".into(),
+                            "--session".into(),
+                            "rep-sess-77".into(),
+                        ]),
+                    },
+                    birth,
+                    fg_pgrp,
+                    "opencode",
+                )
+                .expect("valid report accepted");
+            let _ = st.agent.refresh();
+            assert_eq!(st.agent.state().map(|a| a.kind.as_str()), Some("opencode"));
+            assert_eq!(st.agent.session_id(), Some("rep-sess-77"));
+            assert!(st.agent.resume_argv().is_some());
+        }
+
+        daemon.save_session().unwrap();
+        let store = crate::persist::Store::new(state_dir.clone());
+        let snap = store.load().expect("snapshot saved");
+        assert_eq!(snap.panes.len(), 1);
+        assert!(snap.panes[0].direct_launcher);
+        assert_eq!(snap.panes[0].launcher_agent.as_deref(), Some("opencode"));
+        assert!(
+            snap.panes[0].agent.is_none(),
+            "legacy agent omitted without resume_session template"
+        );
+        assert_eq!(snap.panes[0].agent_session.as_deref(), Some("rep-sess-77"));
+        assert_eq!(
+            snap.panes[0].agent_resume,
+            Some(vec![
+                "opencode".into(),
+                "--session".into(),
+                "rep-sess-77".into(),
+            ])
+        );
+
+        let _ = daemon.close_pane(pane_id);
+        drop(daemon);
+
+        let daemon2 = Daemon::new(
+            cfg,
+            dir.join("s2.sock"),
+            state_dir,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        daemon2.restore_session();
+        let restored = daemon2.all_panes();
+        assert_eq!(restored.len(), 1);
+        let pending = restored[0]
+            .state
+            .lock()
+            .pending_input
+            .as_ref()
+            .map(|(_, b)| String::from_utf8_lossy(b).into_owned());
+        assert!(
+            pending.as_deref().is_some_and(|s| s.contains("rep-sess-77")),
+            "reported resume argv must be preserved and scheduled on restore: {pending:?}"
+        );
+        for p in restored {
+            let _ = daemon2.close_pane(p.id);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ordinary_pane_skips_ambiguous_resume_when_launcher_pane_shares_provider_and_cwd() {
+        use thurm_proto::{Request, Response};
+
+        let dir = temp_bin_dir("shared-ambiguous");
+        let bin_dir = dir.join("bin");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_codex = bin_dir.join("codex");
+        std::fs::write(&fake_codex, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.agents.install_hooks = false;
+        cfg.session.persist = true;
+        cfg.session.resume_programs = thurm_config::ResumeProgramsMode::Off;
+        cfg.session.resume_agents = true;
+
+        let daemon = Daemon::new(
+            cfg.clone(),
+            dir.join("s.sock"),
+            state_dir.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let local = add_local_client(&daemon);
+        let tool_dirs = vec![bin_dir.clone()];
+
+        // 1. Ordinary shell pane in `dir` running `codex` with NO session_id.
+        let ordinary_id = match daemon
+            .dispatch(
+                &local,
+                Request::CreatePane(thurm_proto::CreatePane {
+                    cwd: Some(dir.display().to_string()),
+                    command: None,
+                    size: PaneSize::default(),
+                    ..Default::default()
+                }),
+            )
+            .unwrap()
+        {
+            Response::PaneCreated { pane } => pane,
+            other => panic!("expected PaneCreated, got {other:?}"),
+        };
+        // 2. Direct-launcher `codex` pane in the SAME `dir` with NO session_id.
+        let launcher_id = daemon
+            .launch_agent_pane_with_dirs(
+                &local,
+                LaunchAgentPaneParams {
+                    preset: "codex".into(),
+                    cwd: Some(dir.display().to_string()),
+                    inherit_cwd_from: None,
+                    size: PaneSize::default(),
+                    model: None,
+                    mode: AgentLaunchMode::Standard,
+                    initial_prompt: None,
+                    idempotency_key: None,
+                },
+                &tool_dirs,
+            )
+            .unwrap();
+
+        let defs = daemon.agent_defs.read().clone();
+        for pid_pane in [ordinary_id, launcher_id] {
+            let pane = daemon.pane(pid_pane).unwrap();
+            let mut st = pane.state.lock();
+            st.info.cwd = Some(dir.display().to_string());
+            let fg_pid = st.pty.foreground_pgrp().unwrap_or(1);
+            let proc_info = thurm_proto::ProcessInfo {
+                pid: fg_pid,
+                name: "codex".into(),
+                argv: vec!["codex".into()],
+            };
+            st.agent.update_without_transcript_io(
+                &defs,
+                Some(&proc_info),
+                "",
+                Duration::from_secs(10),
+                Duration::from_secs(1),
+            );
+            assert_eq!(st.agent.state().map(|a| a.kind.as_str()), Some("codex"));
+            assert!(st.agent.session_id().is_none());
+        }
+
+        daemon.save_session().unwrap();
+        let store = crate::persist::Store::new(state_dir.clone());
+        let snap = store.load().expect("snapshot saved");
+        assert_eq!(snap.panes.len(), 2);
+        let ord_snap = snap.panes.iter().find(|p| p.id == ordinary_id).unwrap();
+        let lnch_snap = snap.panes.iter().find(|p| p.id == launcher_id).unwrap();
+        assert!(!ord_snap.direct_launcher);
+        assert_eq!(ord_snap.agent.as_deref(), Some("codex"));
+        assert!(lnch_snap.direct_launcher);
+        assert!(lnch_snap.agent.is_none());
+        assert_eq!(lnch_snap.launcher_agent.as_deref(), Some("codex"));
+
+        let _ = daemon.close_pane(ordinary_id);
+        let _ = daemon.close_pane(launcher_id);
+        drop(daemon);
+
+        // On restore, the ordinary pane MUST see that the launcher pane also ran `codex` in the
+        // same directory (`shared == true`) and skip guessing `d.resume`.
+        let daemon2 = Daemon::new(
+            cfg,
+            dir.join("s2.sock"),
+            state_dir,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        daemon2.restore_session();
+        let restored = daemon2.all_panes();
+        assert_eq!(restored.len(), 2);
+        for p in &restored {
+            assert!(
+                p.state.lock().pending_input.is_none(),
+                "ambiguous pane {} must not guess d.resume when launcher shares provider+cwd: {:?}",
+                p.id,
+                p.state
+                    .lock()
+                    .pending_input
+                    .as_ref()
+                    .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+            );
+        }
+        for p in restored {
+            let _ = daemon2.close_pane(p.id);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handoff_validation_rejects_rollback_when_launcher_pane_appears_in_captured_handoff() {
+        let dir = temp_bin_dir("handoff-actual");
+        let bin_dir = dir.join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_claude = bin_dir.join("claude");
+        std::fs::write(&fake_claude, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.agents.install_hooks = false;
+        let daemon = Daemon::new(
+            cfg,
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let local = add_local_client(&daemon);
+        let tool_dirs = vec![bin_dir.clone()];
+
+        // Preliminary check before any launcher pane exists allows a v3 rollback target.
+        assert!(!daemon.has_direct_launcher_panes());
+        assert_eq!(
+            crate::upgrade::validate_handoff_target(
+                Path::new("/old/thurmd"),
+                3,
+                daemon.has_direct_launcher_panes(),
+            )
+            .unwrap(),
+            3
+        );
+
+        // Simulate a direct-launcher pane registering after the preliminary check and before
+        // `daemon.handoff()` captures the panes snapshot.
+        let pane_id = daemon
+            .launch_agent_pane_with_dirs(
+                &local,
+                LaunchAgentPaneParams {
+                    preset: "claude".into(),
+                    cwd: Some(dir.display().to_string()),
+                    inherit_cwd_from: None,
+                    size: PaneSize::default(),
+                    model: None,
+                    mode: AgentLaunchMode::Standard,
+                    initial_prompt: None,
+                    idempotency_key: None,
+                },
+                &tool_dirs,
+            )
+            .unwrap();
+        let handoff = daemon.handoff(-1, false, None);
+        assert!(handoff.panes.iter().any(|p| p.direct_launcher));
+
+        // Authoritative validation against the captured `handoff.panes` refuses v3 rollback
+        // while accepting v4 targets.
+        assert!(
+            crate::upgrade::validate_handoff_for_target(Path::new("/old/thurmd"), 3, &handoff)
+                .is_err(),
+            "captured handoff with direct_launcher pane must reject v3 rollback target"
+        );
+        assert_eq!(
+            crate::upgrade::validate_handoff_for_target(
+                Path::new("/new/thurmd"),
+                crate::upgrade::HANDOFF_VERSION,
+                &handoff,
+            )
+            .unwrap(),
+            crate::upgrade::HANDOFF_VERSION
+        );
+
+        let _ = daemon.close_pane(pane_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

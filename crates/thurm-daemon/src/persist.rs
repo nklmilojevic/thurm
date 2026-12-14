@@ -35,6 +35,11 @@ pub struct PaneSnapshot {
     /// and never falls back to guessing "last conversation in directory" (`d.resume`) on restore.
     #[serde(default, skip_serializing_if = "is_false")]
     pub direct_launcher: bool,
+    /// Provider kind of a `direct_launcher` pane, persisted separately from `agent` so
+    /// shared-directory ambiguity detection still counts launcher panes without exposing them to
+    /// older daemons' legacy `d.resume` fallback.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_agent: Option<String>,
     /// Kind of the agent that was in the foreground when saved.
     pub agent: Option<String>,
     /// Its session id (from hooks), for an exact resume.
@@ -56,6 +61,14 @@ pub struct PaneSnapshot {
 
 fn is_false(b: &bool) -> bool {
     !*b
+}
+
+impl PaneSnapshot {
+    /// Agent kind for shared-directory ambiguity checks, counting both ordinary panes (`agent`)
+    /// and direct-launcher panes whose legacy `agent` field was omitted (`launcher_agent`).
+    pub fn effective_agent(&self) -> Option<&str> {
+        self.agent.as_deref().or(self.launcher_agent.as_deref())
+    }
 }
 
 /// Metadata handle for a persistent v2 encrypted scrollback `.seal` file.
@@ -776,6 +789,7 @@ mod tests {
                 title: "zsh".into(),
                 command: None,
                 direct_launcher: false,
+                launcher_agent: None,
                 agent: Some("claude".into()),
                 agent_session: Some("abc-123".into()),
                 agent_resume: Some(vec!["claude".into(), "--resume".into(), "abc-123".into()]),
@@ -923,6 +937,7 @@ mod tests {
                                 title: String::new(),
                                 command: None,
                                 direct_launcher: false,
+                                launcher_agent: None,
                                 agent: None,
                                 agent_session: None,
                                 agent_resume: None,

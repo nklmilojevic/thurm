@@ -324,6 +324,17 @@ pub(crate) fn validate_handoff_target(
     Ok(negotiated)
 }
 
+/// Validates that a target daemon reporting `target_version` can safely adopt the actual captured
+/// `handoff` snapshot (catching any launcher pane registered right before `daemon.handoff()`).
+pub(crate) fn validate_handoff_for_target(
+    exe: &Path,
+    target_version: u32,
+    handoff: &Handoff,
+) -> Result<u32, String> {
+    let has_launcher = handoff.panes.iter().any(|pane| pane.direct_launcher);
+    validate_handoff_target(exe, target_version, has_launcher)
+}
+
 /// Replaces this process with the new daemon. Returns only when that was not possible, with
 /// everything restored as it was.
 pub fn perform(
@@ -394,6 +405,12 @@ pub fn perform(
     let _restore_iroh = RestoreIrohOnAbort(daemon);
     let iroh_wire = owned_iroh_handoff.as_ref().map(|h| h.wire());
     let mut handoff = daemon.handoff(listener_fd, log_to_file, iroh_wire);
+    // Final authoritative check against the captured handoff panes (a launcher pane could still
+    // have been registered after `quiesce_readers()` and before `daemon.handoff()`).
+    if let Err(e) = validate_handoff_for_target(&exe, target_version, &handoff) {
+        log::warn!("upgrade aborted: {e}");
+        return;
+    }
     handoff.version = version;
     handoff.lock_fd = lock_fd;
     let path = handoff_path(state_dir);

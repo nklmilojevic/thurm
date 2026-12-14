@@ -226,31 +226,47 @@ impl Daemon {
                 .state()
                 .and(st.agent.session_id())
                 .map(str::to_owned);
-            let has_exact_session_resume = agent_kind.as_deref().is_some_and(|kind| {
+            let agent_resume = st.agent.resume_argv().map(<[String]>::to_vec);
+            let has_reported_resume = agent_session.is_some()
+                && agent_resume
+                    .as_deref()
+                    .is_some_and(|argv| crate::agents::reporting::validate_resume(argv).is_ok());
+            let has_template_resume = agent_kind.as_deref().is_some_and(|kind| {
                 agent_session.is_some()
                     && agent_defs
                         .iter()
                         .find(|d| d.kind == kind)
                         .is_some_and(|d| d.resume_session.is_some())
             });
-            // For direct-launcher panes without an exact session resume, omit legacy `agent` /
-            // `agent_session` so an older daemon (e.g. v0.40.0 ignoring `direct_launcher`) cannot
-            // fall back to guessing `d.resume` ("last conversation in directory") on cold restore.
-            let (snap_agent, snap_agent_session) =
-                if st.direct_launcher && !has_exact_session_resume {
-                    (None, None)
-                } else {
-                    (agent_kind, agent_session)
-                };
+            // For direct-launcher panes:
+            // - Always record the provider kind in `launcher_agent` so shared-directory ambiguity
+            //   checks count this pane alongside ordinary panes.
+            // - Only expose legacy `agent` when an exact `resume_session` template exists, so an
+            //   older daemon (e.g. v0.40.0 ignoring `direct_launcher`) cannot fall back to
+            //   guessing `d.resume` ("last conversation in directory") on cold restore.
+            // - Preserve `agent_session` whenever EITHER a `resume_session` template OR a valid
+            //   reported `agent_resume` argv is available, so exact reported resumes keep working.
+            let (snap_agent, snap_agent_session, snap_launcher_agent) = if st.direct_launcher {
+                let snap_agent = has_template_resume
+                    .then(|| agent_kind.clone())
+                    .flatten();
+                let snap_session = (has_template_resume || has_reported_resume)
+                    .then_some(agent_session)
+                    .flatten();
+                (snap_agent, snap_session, agent_kind)
+            } else {
+                (agent_kind, agent_session, None)
+            };
             panes.push(PaneSnapshot {
                 id: pane.id,
                 cwd: st.info.cwd.clone(),
                 title: st.info.title.clone(),
                 command: (!st.direct_launcher).then(|| st.command.clone()).flatten(),
                 direct_launcher: st.direct_launcher,
+                launcher_agent: snap_launcher_agent,
                 agent: snap_agent,
                 agent_session: snap_agent_session,
-                agent_resume: st.agent.resume_argv().map(<[String]>::to_vec),
+                agent_resume,
                 program_resume,
                 sealed_scrollback,
                 size: st.info.size.into(),
@@ -1441,12 +1457,14 @@ impl Daemon {
                                 .agent
                                 .as_ref()
                                 .and_then(|k| defs.iter().find(|d| &d.kind == k));
-                            // "The last one here" is only this pane's while no other pane ran
-                            // the same agent in the same directory.
+                            // "The last one here" is only this pane's while no other pane (ordinary
+                            // or direct-launcher) ran the same agent in the same directory.
                             let shared = snap
                                 .panes
                                 .iter()
-                                .filter(|o| o.agent == p.agent && o.cwd == p.cwd)
+                                .filter(|o| {
+                                    o.effective_agent() == p.effective_agent() && o.cwd == p.cwd
+                                })
                                 .count()
                                 > 1;
                             // The exact session when hooks reported one, else "the last one here".
