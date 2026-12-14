@@ -199,7 +199,7 @@ impl View {
         if !self.pending.is_null() {
             return Err("Use /answer TEXT for the pending decision.".into());
         }
-        Ok(json!({"op":"submit","text":line}))
+        Ok(json!({"op":"submit","text":line,"expected_turn_id":self.turn}))
     }
 }
 
@@ -351,11 +351,20 @@ fn session(client: &Client, id: &str, subscription: &str, stop: &AtomicBool) -> 
                     body["thread_id"] = json!(id);
                     super::envelope(&mut body, None)?;
                     let req = super::wire_request(client, &body)?;
+                    next = Instant::now();
                     match client.request_timeout(req, Some(Duration::from_secs(30))) {
                         Ok(reply) => {
                             super::decode(reply)?;
                         }
-                        Err(ClientError::Daemon(e)) => writeln!(out, "{}", safe(&e))?,
+                        Err(ClientError::Daemon(e)) => {
+                            writeln!(out, "{}", safe(&e))?;
+                            if body["op"] == "submit" {
+                                input.bytes = line.into_bytes();
+                                // Require a fresh Enter before retrying the restored draft.
+                                unsafe { libc::tcflush(0, libc::TCIFLUSH) };
+                                break;
+                            }
+                        }
                         Err(e) => {
                             return Err(format!(
                                 "{e}. Delivery uncertain. Check the conversation before resending."
@@ -363,7 +372,6 @@ fn session(client: &Client, id: &str, subscription: &str, stop: &AtomicBool) -> 
                             .into());
                         }
                     }
-                    next = Instant::now();
                 }
                 Err(message) => {
                     writeln!(out, "{message}")?;
