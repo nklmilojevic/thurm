@@ -1927,7 +1927,9 @@ private struct AgentChatBottomStackView: View {
                     onError: ComposerDraftState.makeErrorReporter(for: draftState),
                     onSend: handleSendOrQueue,
                     onInterrupt: {
+                        let generation = draftState.generation
                         store.interruptAgent(pane: pane) { err in
+                            guard draftState.generation == generation else { return }
                             if let err { draftState.composerBannerError = err }
                         }
                     },

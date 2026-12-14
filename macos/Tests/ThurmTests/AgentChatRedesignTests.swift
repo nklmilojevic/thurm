@@ -1493,27 +1493,27 @@ final class AgentChatRedesignTests: XCTestCase {
         let pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
         let pngData = try XCTUnwrap(Data(base64Encoded: pngBase64))
 
-        // 1. Start async attach, then clear draft immediately; await task deterministically.
-        let staleTask = ComposerDraftState.attach(dataList: [pngData], urls: [], to: draft) { _ in }
+        // 1. Start async attach, then clear draft immediately; await tasks deterministically.
+        let staleTasks = ComposerDraftState.attach(dataList: [pngData], urls: [], to: draft) { _ in }
         draft.clearDraft()
-        await staleTask.value
+        for task in staleTasks { await task.value }
         XCTAssertTrue(draft.attachments.isEmpty, "Late async attachment decode must not bleed across draft.generation")
 
         // 2. Explicit drop-captured generation that became stale before callback runs is also dropped.
         let dropGen = draft.generation
         draft.replaceDraft(text: "Next draft")
-        let dropTask = ComposerDraftState.attach(
+        let dropTasks = ComposerDraftState.attach(
             dataList: [pngData],
             urls: [],
             to: draft,
             expectedGeneration: dropGen
         ) { _ in }
-        await dropTask.value
+        for task in dropTasks { await task.value }
         XCTAssertTrue(draft.attachments.isEmpty)
 
         // 3. Positive control: matching generation lands cleanly.
-        let okTask = ComposerDraftState.attach(dataList: [pngData], urls: [], to: draft) { _ in }
-        await okTask.value
+        let okTasks = ComposerDraftState.attach(dataList: [pngData], urls: [], to: draft) { _ in }
+        for task in okTasks { await task.value }
         XCTAssertEqual(draft.attachments.count, 1)
     }
 
