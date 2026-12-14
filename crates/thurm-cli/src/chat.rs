@@ -1,4 +1,6 @@
 //! Managed chat requests share a single capability check and mutation envelope with MCP.
+mod attach;
+
 use std::io::{Read, Write};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -49,6 +51,10 @@ enum Command {
         options: Options,
         text: String,
     },
+    /// Open or reuse a terminal pane for an existing conversation.
+    Terminal { thread_id: String },
+    /// Join a conversation in this terminal. Use /stop, /answer TEXT, /confirm or /quit.
+    Attach { thread_id: String },
     /// Read events after a sequence number.
     Page {
         thread_id: String,
@@ -133,7 +139,7 @@ fn uuid() -> Result<String, String> {
 pub(crate) fn envelope(payload: &mut Value, retry: Option<&str>) -> Result<(), String> {
     if matches!(
         payload["op"].as_str(),
-        Some("list" | "page" | "tasks" | "result" | "unsubscribe")
+        Some("terminal" | "list" | "page" | "tasks" | "result" | "unsubscribe")
     ) {
         if retry.is_some() {
             return Err("--retry requires a mutation".into());
@@ -289,6 +295,8 @@ impl Options {
 impl Command {
     fn payload(self) -> Result<Value, String> {
         let mut v = match self {
+            Self::Terminal { thread_id } => json!({"op":"terminal","thread_id":thread_id}),
+            Self::Attach { .. } => return Err("attach requires an interactive session".into()),
             Self::List => json!({"op":"list"}),
             Self::Start {
                 pane,
@@ -370,6 +378,12 @@ fn print_reply(reply: &Value, compact: bool) -> std::io::Result<()> {
 }
 
 pub fn run(client: &Client, args: Args, compact: bool) -> crate::R {
+    if let Command::Attach { thread_id } = args.command {
+        if compact || args.retry.is_some() {
+            return Err("chat attach does not support --json or --retry".into());
+        }
+        return attach::run(client, &thread_id);
+    }
     let follow = matches!(args.command, Command::Page { follow: true, .. });
     let mut payload = args.command.payload()?;
     if !follow {
@@ -492,6 +506,11 @@ mod tests {
             assert_ne!(body["operation_id"], parse(args).unwrap()["operation_id"]);
             assert!(!body.as_object().unwrap().values().any(Value::is_null));
         }
+        assert_eq!(
+            parse(&["terminal", "t"]).unwrap(),
+            json!({"op":"terminal","thread_id":"t"})
+        );
+        assert!(parse(&["terminal", "t", "--retry", "invalid"]).is_err());
         assert_eq!(parse(&["list"]).unwrap(), json!({"op":"list"}));
         assert_eq!(
             parse(&["page", "t", "--after", "8"]).unwrap(),

@@ -292,3 +292,142 @@ fn disconnect_restores_terminal() {
 fn suspension_releases_pane_and_resume_restores_attachment() {
     exercise(3);
 }
+
+#[test]
+fn chat_terminal_and_interactive_attachment() {
+    use serde_json::{Value, json};
+
+    let dir = std::env::temp_dir().join(format!("thurm-chat-pty-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let socket = dir.join("d.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let (tx, rx) = mpsc::channel();
+    let (publish, updates) = mpsc::channel();
+    let server = std::thread::spawn(move || {
+        let mut subscription = Value::Null;
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().unwrap();
+            while let Ok(Some(frame)) = codec::read_frame(&mut stream) {
+                let env: Envelope = codec::decode(&frame).unwrap();
+                let response = match env.request {
+                    Request::Hello { .. } => Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: 1,
+                        restored: false,
+                        build: "test".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    },
+                    Request::ManagedChat { payload } => {
+                        let req: Value = serde_json::from_str(&payload).unwrap();
+                        let reply = match req["op"].as_str().unwrap() {
+                            "terminal" => {
+                                assert_eq!(req, json!({"op":"terminal","thread_id":"t"}));
+                                json!({"pane":42})
+                            }
+                            "page" => {
+                                assert_eq!(req["thread_id"], "t");
+                                if subscription.is_null() {
+                                    subscription = req["subscription_id"].clone();
+                                    assert!(subscription.is_string());
+                                }
+                                assert_eq!(req["subscription_id"], subscription);
+                                let events = match req["after"].as_u64().unwrap() {
+                                    0 => json!([{"seq":1,"kind":"user","text":"backscroll"}]),
+                                    1 => {
+                                        updates.recv_timeout(Duration::from_secs(5)).unwrap();
+                                        json!([{"seq":2,"kind":"user","text":"other client"},
+                                            {"seq":3,"kind":"tool","text":"tool output\u{1b}[2J"}])
+                                    }
+                                    3 => json!([]),
+                                    _ => panic!("bad cursor"),
+                                };
+                                json!({"thread":{"id":"t","turn_id":"a","status":"completed"},"events":events})
+                            }
+                            "submit" => {
+                                assert!(req["operation_id"].is_string());
+                                assert_eq!(req["thread_id"], "t");
+                                tx.send(req["text"].clone()).unwrap();
+                                json!({})
+                            }
+                            "unsubscribe" => {
+                                assert_eq!(req["subscription_id"], subscription);
+                                json!({})
+                            }
+                            _ => panic!("unexpected chat request {req}"),
+                        };
+                        Response::ManagedChat {
+                            payload: reply.to_string(),
+                        }
+                    }
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                stream
+                    .write_all(
+                        &codec::encode(&ServerMessage::Response {
+                            id: env.id,
+                            result: Ok(response),
+                        })
+                        .unwrap(),
+                    )
+                    .unwrap();
+            }
+        }
+    });
+
+    let mut cli = Command::new(env!("CARGO_BIN_EXE_thurm"));
+    let output = cli
+        .env("THURM_SOCKET", &socket)
+        .args(["--json", "chat", "terminal", "t"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(output.stdout, b"{\"pane\":42}\n");
+    let (mut master, slave) = open_pty_with_retry(&mut libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    });
+    let before = terminal_flags(&slave);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_thurm"))
+        .args(["chat", "attach", "t"])
+        .env("THURM_SOCKET", &socket)
+        .stdin(slave.try_clone().unwrap())
+        .stdout(slave.try_clone().unwrap())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let first = read_until(&mut master, deadline, |bytes| bytes.ends_with(b"> "));
+    assert!(String::from_utf8_lossy(&first).contains("backscroll"));
+    master.write_all(b"plain").unwrap();
+    publish.send(()).unwrap();
+    let update = read_until(&mut master, deadline, |bytes| {
+        String::from_utf8_lossy(bytes).contains("tool output") && bytes.ends_with(b"> plain")
+    });
+    assert!(String::from_utf8_lossy(&update).contains("other client"));
+    assert!(!String::from_utf8_lossy(&update).contains("\x1b[2J"));
+    master.write_all(b" message\r").unwrap();
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(3)).unwrap(),
+        "plain message"
+    );
+    master.write_all(b"/quit\rignored\r").unwrap();
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(Instant::now() < deadline);
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(
+        terminal_flags(&slave) & !libc::PENDIN,
+        before & !libc::PENDIN
+    );
+    server.join().unwrap();
+    assert!(rx.try_recv().is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}
