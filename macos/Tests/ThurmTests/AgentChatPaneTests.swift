@@ -385,7 +385,7 @@ final class AgentChatPaneTests: XCTestCase {
         manager.managedChatCapabilityChecker = { _ in true }
         defer { manager.managedChatCapabilityChecker = original }
         manager.agentStreamCapabilityChecker = { _ in true }
-        manager.panes[pane] = try makePaneInfo(id: 9001, agentKind: "codex")
+        manager.panes[pane] = try makePaneInfo(id: 9001, agentKind: "codex", permission: 77)
         manager.panes[other] = try makePaneInfo(id: 9002, agentKind: nil)
         let tab = TabItem(root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(pane), second: .leaf(other)),
                           focused: other, zoomed: nil)
@@ -410,6 +410,7 @@ final class AgentChatPaneTests: XCTestCase {
             await Task.yield()
             let picker = try XCTUnwrap(renderedControls().compactMap { $0 as? NSSegmentedControl }
                 .first { $0.segmentCount == 2 && $0.label(forSegment: 0) == "Chat" })
+            XCTAssertEqual(picker.label(forSegment: 1), model.showManaged ? "Review terminal request" : "Terminal agent")
             picker.selectedSegment = index
             XCTAssertTrue(picker.sendAction(picker.action, to: picker.target))
             await Task.yield()

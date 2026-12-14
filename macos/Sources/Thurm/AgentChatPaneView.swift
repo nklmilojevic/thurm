@@ -831,7 +831,8 @@ struct AgentChatPaneView: View {
             if terminalAvailable && (managedAvailable || viewModel.showManaged) {
                 Picker("Chat source", selection: $viewModel.showManaged) {
                     Text("Chat").tag(true)
-                    Text("Terminal agent").tag(false)
+                    Text(viewModel.showManaged && viewModel.permissionState.prompt != nil
+                         ? "Review terminal request" : "Terminal agent").tag(false)
                 }
                 .labelsHidden().pickerStyle(.segmented).padding(8)
             }
@@ -846,6 +847,11 @@ struct AgentChatPaneView: View {
             .merge(with: Core.shared.connectionDidChange.filter { $0 == pane.host }.map { _ in () })) { _ in
             terminalAvailable = SessionManager.shared.supportsAgentChat(for: pane)
             managedAvailable = SessionManager.shared.supportsManagedChat(for: pane)
+        }
+        .onChange(of: paneState.paneInfoRevision) { _, _ in
+            if viewModel.showManaged {
+                viewModel.permissionState.refresh(info: SessionManager.shared.panes[pane])
+            }
         }
         .onChange(of: viewModel.showManaged) { _, managed in
             if managed { store.unsubscribe(pane) }
