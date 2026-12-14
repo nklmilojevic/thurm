@@ -309,10 +309,14 @@ enum AgentChatLauncherEligibility: Sendable {
         selectedOptionAvailable: Bool,
         hasAttachments: Bool,
         workspaceMode: AgentLaunchWorkspaceMode,
-        canUseWorktree: Bool
+        canUseWorktree: Bool,
+        hasCurrentEpochOptions: Bool = true,
+        modeSupported: Bool = true
     ) -> Bool {
         !isLaunching
             && selectedOptionAvailable
+            && hasCurrentEpochOptions
+            && modeSupported
             && !hasAttachments
             && (workspaceMode == .currentDirectory || canUseWorktree)
     }
@@ -655,6 +659,13 @@ final class AgentChatPaneViewModel: ObservableObject {
             composerDraft.composerBannerError = msg
             return nil
         }
+        if let loadedEpoch = launcherState.loadedConnectionEpoch {
+            guard service.transport.isConnected(pane.host),
+                  service.transport.connectionEpoch(pane.host) == loadedEpoch,
+                  !launcherState.isLoadingOptions else {
+                return nil
+            }
+        }
         guard let option = launcherState.selectedOption, option.available else {
             let msg = launcherState.selectedOption.map { AgentLauncherError.unavailablePreset($0.name).localizedDescription }
                 ?? AgentLauncherError.noOptionSelected.localizedDescription
@@ -662,20 +673,37 @@ final class AgentChatPaneViewModel: ObservableObject {
             composerDraft.composerBannerError = msg
             return nil
         }
+        let mode = launcherState.selectedMode
+        if mode == .plan && !option.allowedModes.contains(.plan) {
+            let msg = AgentLauncherError.unsupportedMode(mode, option.name).localizedDescription
+            launcherState.errorMessage = msg
+            composerDraft.composerBannerError = msg
+            return nil
+        }
         let workspace = launcherState.workspaceMode
+        let explicitLocalRepoPath = launcherState.explicitLocalRepositoryPath
         if workspace == .newWorktree {
-            let resolvedGitRoot = paneState.gitRoot ?? service.transport.paneInfo(pane)?.git?.root
-            guard let root = resolvedGitRoot,
-                  !root.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                let msg = AgentLauncherError.missingRepositoryPath.localizedDescription
-                launcherState.errorMessage = msg
-                composerDraft.composerBannerError = msg
-                return nil
+            if pane.isRemote {
+                guard let chosen = explicitLocalRepoPath,
+                      !chosen.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    let msg = AgentLauncherError.unverifiedRemoteRepositoryRoot.localizedDescription
+                    launcherState.errorMessage = msg
+                    composerDraft.composerBannerError = msg
+                    return nil
+                }
+            } else {
+                let resolvedGitRoot = paneState.gitRoot ?? service.transport.paneInfo(pane)?.git?.root
+                guard let root = resolvedGitRoot,
+                      !root.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                    let msg = AgentLauncherError.missingRepositoryPath.localizedDescription
+                    launcherState.errorMessage = msg
+                    composerDraft.composerBannerError = msg
+                    return nil
+                }
             }
         }
         let prompt = composerDraft.draftText
         let model = launcherState.selectedModel
-        let mode = launcherState.selectedMode
         let skipProjectHooks = launcherState.skipProjectHooks
 
         // Consume the submitted snapshot before awaiting so text typed during launch is never cleared.
@@ -697,7 +725,8 @@ final class AgentChatPaneViewModel: ObservableObject {
                     mode: mode,
                     workspace: workspace,
                     initialPrompt: prompt,
-                    skipProjectHooks: skipProjectHooks
+                    skipProjectHooks: skipProjectHooks,
+                    explicitLocalRepoPath: explicitLocalRepoPath
                 )
                 self.launcherState.isLaunching = false
                 guard self.composerDraft.clearGeneration == launchClearGeneration else {
@@ -1587,6 +1616,9 @@ private struct AgentChatTimelineView: View {
                         }
                         return
                     }
+                    if currentEpoch == nil, launcherState.hasLoadedOnce {
+                        return
+                    }
                     if !launcherState.hasLoadedOnce || launcherState.loadedConnectionEpoch != currentEpoch {
                         await launcherState.loadOptions(for: pane.host)
                     }
@@ -1847,6 +1879,7 @@ private struct AgentChatBottomStackView: View {
     @State private var loadingTail = false
     @State private var submittingOptionKey: String? = nil
     @State private var isHostConnected: Bool = true
+    @State private var hostConnectionEpoch: Int? = nil
 
     private var chrome: ChromePalette {
         _ = themeState.revision
@@ -1930,7 +1963,8 @@ private struct AgentChatBottomStackView: View {
                     && permissionState.prompt == nil
                     && store.canSendQueuedPromptNow(for: pane)
                 let canResume = isHostConnected && store.canResumeQueue(for: pane)
-                let canUseWorktree = !(paneState.gitRoot?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ?? true)
+                let canUseWorktree = viewModel.launcherState.canUseWorktree(for: pane, gitRoot: paneState.gitRoot)
+                let hasCurrentEpochOptions = viewModel.launcherState.hasOptionsForCurrentEpoch(hostConnectionEpoch)
 
                 if hasTray {
                     AgentMacQueueTrayView(
@@ -1987,6 +2021,7 @@ private struct AgentChatBottomStackView: View {
                     isSending: paneState.isSending,
                     hasQueuedTrayDocked: hasTray,
                     canUseWorktree: canUseWorktree,
+                    hasCurrentEpochOptions: hasCurrentEpochOptions,
                     launcherState: viewModel.launcherState,
                     chrome: currentChrome,
                     chromeColors: chatChromeColors,
@@ -2040,17 +2075,24 @@ private struct AgentChatBottomStackView: View {
         .frame(maxWidth: .infinity)
         .onAppear {
             isHostConnected = store.isConnected(pane.host)
+            hostConnectionEpoch = isHostConnected ? store.connectionEpoch(pane.host) : nil
         }
-        .onChange(of: pane) { _, nextPane in
+        .onChange(of: pane) { prevPane, nextPane in
             isHostConnected = store.isConnected(nextPane.host)
+            hostConnectionEpoch = isHostConnected ? store.connectionEpoch(nextPane.host) : nil
+            if prevPane != nextPane {
+                viewModel.launcherState.explicitLocalRepositoryPath = nil
+            }
         }
         .onReceive(Core.shared.connectionDidChange) { changedHost in
             if changedHost == pane.host {
                 isHostConnected = store.isConnected(pane.host)
+                hostConnectionEpoch = isHostConnected ? store.connectionEpoch(pane.host) : nil
             }
         }
         .onChange(of: paneState.paneInfoRevision) { _, _ in
             isHostConnected = store.isConnected(pane.host)
+            hostConnectionEpoch = isHostConnected ? store.connectionEpoch(pane.host) : nil
             permissionState.refresh(info: SessionManager.shared.panes[pane])
         }
         .task(id: needsInputTaskKey) {
@@ -4916,6 +4958,7 @@ private struct AgentMacComposerView: View {
     let isSending: Bool
     let hasQueuedTrayDocked: Bool
     let canUseWorktree: Bool
+    let hasCurrentEpochOptions: Bool
     @Bindable var launcherState: AgentLauncherState
     let chrome: ChromePalette
     let chromeColors: ChromeColors
@@ -5002,7 +5045,9 @@ private struct AgentMacComposerView: View {
             selectedOptionAvailable: launcherState.selectedOption?.available == true,
             hasAttachments: !draftState.attachments.isEmpty,
             workspaceMode: launcherState.workspaceMode,
-            canUseWorktree: canUseWorktree
+            canUseWorktree: canUseWorktree,
+            hasCurrentEpochOptions: hasCurrentEpochOptions,
+            modeSupported: launcherState.isSelectedModeSupported
         )
     }
 

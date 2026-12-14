@@ -386,6 +386,7 @@ enum AgentLauncherError: LocalizedError, Equatable, Sendable {
     case connectionSuperseded(HostId, rollbackError: String? = nil)
     case noOptionSelected
     case unavailablePreset(String)
+    case unsupportedMode(AgentLaunchMode, String)
     case missingRepositoryPath
     case unverifiedRemoteRepositoryRoot
     case promptTooLarge
@@ -406,10 +407,12 @@ enum AgentLauncherError: LocalizedError, Equatable, Sendable {
             return "Select an agent to start."
         case .unavailablePreset(let name):
             return "\(name) is not installed on this host."
+        case .unsupportedMode(let mode, let name):
+            return "\(name) does not support \(mode.displayLabel) mode on this host."
         case .missingRepositoryPath:
             return "New git worktree requires a Git repository."
         case .unverifiedRemoteRepositoryRoot:
-            return "Could not verify the remote repository root against a local checkout. Open New Task or Fork in Worktree to choose the local repository explicitly."
+            return "Choose a local Git checkout before launching a remote worktree so uncommitted local changes are only snapshotted from the repository you intend."
         case .promptTooLarge:
             return "Initial prompt exceeds the 64 KiB launch limit."
         case .daemon(let message):
@@ -733,35 +736,37 @@ final class AgentLauncherService {
         case ambiguous(String)
     }
 
-    /// Resolves the directory passed to `TasksStore.prepare` for `.newWorktree` launches:
+    /// Resolves the local Mac directory passed to `TasksStore.prepare` for `.newWorktree` launches:
     /// - On the local host, passes the exact unmodified `PaneInfo.cwd` (falling back to `git.root`
     ///   when `cwd` is absent) so `thurm-remote` resolves the repo root directly without losing
     ///   trailing whitespace.
-    /// - On remote SSH hosts, legacy daemons without `"exact-git-root"` fail closed so trimmed
-    ///   roots or stale cached `GitInfo` can never match the wrong local checkout. Updated daemons
-    ///   advertising `"exact-git-root"` atomically clear `PaneInfo.git` on `cwd` changes and
-    ///   discard stale `git_worker` probes, so `git.root` is already cwd-bound and works even when
-    ///   the remote shell entered the repo through a logical symlink outside the physical root.
+    /// - On remote SSH hosts, `TasksStore.prepare` snapshots and pushes a **local Mac** checkout
+    ///   (including uncommitted tracked changes) to the remote host. A remote daemon's `git.root`
+    ///   string only proves the remote path text — never that an unrelated Mac checkout at the same
+    ///   absolute path is the same repository — so remote `.newWorktree` fails closed unless the
+    ///   user explicitly chose `explicitLocalRepoPath`.
     nonisolated static func resolveWorktreeSourceDirectory(
         host: HostId,
         info: PaneInfo?,
-        hasExactGitRoot: Bool
+        hasExactGitRoot: Bool,
+        explicitLocalRepoPath: String? = nil
     ) throws -> String {
-        guard let rawGitRoot = info?.git?.root,
-              !rawGitRoot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw AgentLauncherError.missingRepositoryPath
-        }
         if host == localHost {
+            guard let rawGitRoot = info?.git?.root,
+                  !rawGitRoot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw AgentLauncherError.missingRepositoryPath
+            }
             if let rawCwd = info?.cwd,
                !rawCwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 return rawCwd
             }
             return rawGitRoot
         }
-        guard hasExactGitRoot else {
+        guard let explicit = explicitLocalRepoPath,
+              !explicit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             throw AgentLauncherError.unverifiedRemoteRepositoryRoot
         }
-        return rawGitRoot
+        return explicit
     }
 
     @discardableResult
@@ -773,6 +778,7 @@ final class AgentLauncherService {
         workspace: AgentLaunchWorkspaceMode,
         initialPrompt: String?,
         skipProjectHooks: Bool = false,
+        explicitLocalRepoPath: String? = nil,
         idempotencyKey: String = UUID().uuidString
     ) async throws -> AgentLaunchOutcome {
         let host = sourcePane.host
@@ -781,6 +787,9 @@ final class AgentLauncherService {
         }
         guard option.available else {
             throw AgentLauncherError.unavailablePreset(option.name)
+        }
+        if mode == .plan && !option.allowedModes.contains(.plan) {
+            throw AgentLauncherError.unsupportedMode(mode, option.name)
         }
         let sanitizedPrompt = try AgentLaunchRequest.validateInitialPrompt(initialPrompt).get()
 
@@ -800,7 +809,8 @@ final class AgentLauncherService {
             let sourceDirectory = try Self.resolveWorktreeSourceDirectory(
                 host: host,
                 info: info,
-                hasExactGitRoot: transport.hasCapability(host, "exact-git-root")
+                hasExactGitRoot: transport.hasCapability(host, "exact-git-root"),
+                explicitLocalRepoPath: explicitLocalRepoPath
             )
             let record = try await transport.prepareWorktree(host, sourceDirectory, option.preset, skipProjectHooks)
             guard transport.isConnected(host), transport.connectionEpoch(host) == launchEpoch else {
@@ -940,14 +950,38 @@ final class AgentLauncherState {
     private(set) var isLoadingOptions = false
     private(set) var hasLoadedOnce = false
     private(set) var loadedConnectionEpoch: Int? = nil
+    private(set) var loadedHost: HostId? = nil
     private var optionsLoadToken: UInt64 = 0
     var selectedPreset: String? = nil
     var selectedModel: String? = nil
     var selectedMode: AgentLaunchMode = .standard
     var workspaceMode: AgentLaunchWorkspaceMode = .currentDirectory
+    var explicitLocalRepositoryPath: String? = nil
     var skipProjectHooks: Bool = false
     var isLaunching = false
     var errorMessage: String? = nil
+
+    func hasOptionsForCurrentEpoch(_ currentEpoch: Int?) -> Bool {
+        guard let currentEpoch else { return false }
+        return hasLoadedOnce && loadedConnectionEpoch == currentEpoch && !isLoadingOptions
+    }
+
+    var isSelectedModeSupported: Bool {
+        guard let opt = selectedOption else { return false }
+        if selectedMode == .plan && !opt.allowedModes.contains(.plan) {
+            return false
+        }
+        return true
+    }
+
+    func canUseWorktree(for pane: PaneKey, gitRoot: String?) -> Bool {
+        if pane.isRemote {
+            guard let explicit = explicitLocalRepositoryPath else { return false }
+            return !explicit.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        guard let root = gitRoot?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        return !root.isEmpty
+    }
 
     var selectedOption: AgentLaunchOption? {
         if let preset = selectedPreset, let found = options.first(where: { $0.preset == preset }) {
@@ -972,6 +1006,10 @@ final class AgentLauncherState {
     func applyOptions(_ loaded: [AgentLaunchOption], host: HostId, preferences: AgentLauncherPreferences = .shared) {
         let wasLoaded = hasLoadedOnce
         let previousPreset = selectedPreset
+        if let prevHost = loadedHost, prevHost != host {
+            explicitLocalRepositoryPath = nil
+        }
+        loadedHost = host
         options = loaded
         hasLoadedOnce = true
         isLoadingOptions = false
@@ -991,6 +1029,9 @@ final class AgentLauncherState {
             let presetChanged = desiredPreset != previousPreset
             if presetChanged {
                 selectedMode = AgentLaunchRequest.clampMode(.standard, allowed: opt.allowedModes)
+            } else if selectedMode == .plan {
+                // Never silently escalate read-only Plan mode to Standard if a refreshed option list omits Plan.
+                selectedMode = .plan
             } else {
                 selectedMode = AgentLaunchRequest.clampMode(selectedMode, allowed: opt.allowedModes)
             }
@@ -1001,7 +1042,9 @@ final class AgentLauncherState {
                 selectedModel = opt.defaultModel
             }
         } else {
-            selectedMode = .standard
+            if selectedMode != .plan {
+                selectedMode = .standard
+            }
             selectedModel = nil
         }
     }
@@ -1033,11 +1076,15 @@ final class AgentLauncherState {
     }
 
     func loadOptions(for host: HostId, service: AgentLauncherService = .shared) async {
-        optionsLoadToken &+= 1
-        let token = optionsLoadToken
         let targetEpoch: Int? = service.transport.isConnected(host)
             ? service.transport.connectionEpoch(host)
             : nil
+        if targetEpoch == nil, hasLoadedOnce {
+            // Preserve the last connected options, preset, model, and read-only mode across disconnect.
+            return
+        }
+        optionsLoadToken &+= 1
+        let token = optionsLoadToken
         isLoadingOptions = true
         let loaded = await service.fetchOptions(for: host)
         guard optionsLoadToken == token else { return }
@@ -1068,9 +1115,25 @@ struct AgentMacNewChatLauncherView: View {
         return pane.isRemote ? cwd : abbreviatePath(cwd)
     }
 
-    private var canUseWorktree: Bool {
+    private var canUseLocalWorktree: Bool {
         guard let root = gitRoot?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
         return !root.isEmpty
+    }
+
+    private func chooseExplicitLocalRepository() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Choose Checkout"
+        panel.message = "Choose the local Mac Git repository checkout to snapshot for the remote worktree."
+        if let existing = launcherState.explicitLocalRepositoryPath, !existing.isEmpty {
+            panel.directoryURL = URL(fileURLWithPath: existing)
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            launcherState.explicitLocalRepositoryPath = url.path
+            launcherState.errorMessage = nil
+        }
     }
 
     var body: some View {
@@ -1245,14 +1308,20 @@ struct AgentMacNewChatLauncherView: View {
                         }
                     }
 
-                    VStack(alignment: .leading, spacing: 5) {
+                        if !launcherState.isSelectedModeSupported, let opt = launcherState.selectedOption {
+                            Text(AgentLauncherError.unsupportedMode(launcherState.selectedMode, opt.name).localizedDescription)
+                                .font(.system(size: typography.scaled(10.5)))
+                                .foregroundStyle(Color(nsColor: chrome.warning))
+                        }
+
+                        VStack(alignment: .leading, spacing: 5) {
                         Text("Workspace")
                             .font(.system(size: typography.metadata, weight: .semibold))
                             .foregroundStyle(Color(nsColor: chrome.contentSecondary))
                         HStack(spacing: 6) {
                             ForEach(AgentLaunchWorkspaceMode.allCases) { ws in
                                 let active = launcherState.workspaceMode == ws
-                                let disabled = launcherState.isLaunching || (ws == .newWorktree && !canUseWorktree)
+                                let disabled = launcherState.isLaunching || (ws == .newWorktree && !pane.isRemote && !canUseLocalWorktree)
                                 Button {
                                     launcherState.workspaceMode = ws
                                 } label: {
@@ -1280,7 +1349,7 @@ struct AgentMacNewChatLauncherView: View {
                                 .disabled(disabled)
                             }
                         }
-                        if !canUseWorktree {
+                        if !pane.isRemote && !canUseLocalWorktree {
                             let blocked = launcherState.workspaceMode == .newWorktree
                             Text(blocked
                                 ? "New git worktree requires a Git repository. Switch to Current directory or move into a Git repository to start."
@@ -1288,6 +1357,55 @@ struct AgentMacNewChatLauncherView: View {
                                 .font(.system(size: typography.scaled(10.5)))
                                 .foregroundStyle(Color(nsColor: blocked ? chrome.warning : chrome.contentTertiary))
                         } else if launcherState.workspaceMode == .newWorktree {
+                            if pane.isRemote {
+                                HStack(spacing: 8) {
+                                    Button(action: chooseExplicitLocalRepository) {
+                                        HStack(spacing: 5) {
+                                            Image(systemName: "folder.badge.plus")
+                                                .font(.system(size: typography.scaled(10.5)))
+                                            Text(launcherState.explicitLocalRepositoryPath == nil ? "Choose local checkout…" : "Change local checkout…")
+                                                .font(.system(size: typography.caption, weight: .medium))
+                                        }
+                                        .foregroundStyle(Color(nsColor: chrome.accent))
+                                        .padding(.horizontal, 9)
+                                        .padding(.vertical, 4)
+                                        .background(
+                                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                .fill(Color(nsColor: chrome.surfaceRaised))
+                                        )
+                                        .overlay {
+                                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                                .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
+                                        }
+                                    }
+                                    .buttonStyle(.plain)
+                                    .disabled(launcherState.isLaunching)
+
+                                    if let chosen = launcherState.explicitLocalRepositoryPath {
+                                        Text(abbreviatePath(chosen))
+                                            .font(.system(size: typography.caption, design: .monospaced))
+                                            .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+                                            .help(chosen)
+                                        Button {
+                                            launcherState.explicitLocalRepositoryPath = nil
+                                        } label: {
+                                            Image(systemName: "xmark.circle.fill")
+                                                .font(.system(size: typography.scaled(11)))
+                                                .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                                        }
+                                        .buttonStyle(.plain)
+                                        .disabled(launcherState.isLaunching)
+                                        .help("Clear chosen local checkout")
+                                    }
+                                }
+                                if launcherState.explicitLocalRepositoryPath == nil {
+                                    Text("Choose a local Mac Git checkout to snapshot and push to this host.")
+                                        .font(.system(size: typography.scaled(10.5)))
+                                        .foregroundStyle(Color(nsColor: chrome.warning))
+                                }
+                            }
                             Toggle(isOn: $launcherState.skipProjectHooks) {
                                 Text("Skip project hooks (.thurm.toml setup)")
                                     .font(.system(size: typography.caption))

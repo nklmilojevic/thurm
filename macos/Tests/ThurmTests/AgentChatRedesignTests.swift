@@ -1184,80 +1184,94 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertEqual(state.capturedRepoPaths, ["/tmp/my-repo /subdir"])
         XCTAssertEqual(state.capturedNoSetupFlags, [true])
 
-        // 1b. Remote SSH host on an updated daemon ("exact-git-root") preserves exact spaced root even when unspaced sibling exists.
-        state.capturedRepoPaths.removeAll()
-        state.cwdForPane = "/Users/dev/my-repo /remote-only-subdir"
-        state.gitRootForPane = "/Users/dev/my-repo "
-        let exactRemoteRoot = try AgentLauncherService.resolveWorktreeSourceDirectory(
-            host: testHost,
-            info: try makePaneInfo(host: testHost, id: 10, agentKind: nil, cwd: "/Users/dev/my-repo /remote-only-subdir", gitRoot: "/Users/dev/my-repo "),
-            hasExactGitRoot: true
-        )
-        XCTAssertEqual(exactRemoteRoot, "/Users/dev/my-repo ")
+        // 1b. Remote SSH host WITHOUT an explicit user-chosen local checkout ALWAYS fails closed
+        //     (.unverifiedRemoteRepositoryRoot), even when the remote daemon advertises "exact-git-root"
+        //     and even if an identically named local directory exists on the Mac.
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("thurm-remote-collision-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
 
-        // 1c. Remote SSH host on a legacy daemon without "exact-git-root" fails closed UNCONDITIONALLY
-        // (even when cwd shares a prefix, since legacy daemons trim trailing spaces and may cache stale git.root).
-        for (cwd, root) in [
-            ("/Users/dev/my-repo /remote-only-subdir", "/Users/dev/my-repo"),
-            ("/symlink/subdir", "/Users/dev/my-repo"),
-            ("/Users/dev/my-repo/remote-only-subdir", "/Users/dev/my-repo"),
-        ] {
-            XCTAssertThrowsError(try AgentLauncherService.resolveWorktreeSourceDirectory(
-                host: testHost,
-                info: try makePaneInfo(host: testHost, id: 10, agentKind: nil, cwd: cwd, gitRoot: root),
-                hasExactGitRoot: false
-            )) { err in
-                XCTAssertEqual(err as? AgentLauncherError, .unverifiedRemoteRepositoryRoot)
+        for hasExact in [false, true] {
+            for (cwd, root) in [
+                ("/Users/dev/my-repo /remote-only-subdir", "/Users/dev/my-repo "),
+                ("/Users/dev/my-repo /remote-only-subdir", "/Users/dev/my-repo"),
+                ("/symlink/subdir", "/Users/dev/my-repo"),
+                ("\(tempRoot.path)/subdir", tempRoot.path),
+            ] {
+                XCTAssertThrowsError(try AgentLauncherService.resolveWorktreeSourceDirectory(
+                    host: testHost,
+                    info: try makePaneInfo(host: testHost, id: 10, agentKind: nil, cwd: cwd, gitRoot: root),
+                    hasExactGitRoot: hasExact,
+                    explicitLocalRepoPath: nil
+                )) { err in
+                    XCTAssertEqual(err as? AgentLauncherError, .unverifiedRemoteRepositoryRoot)
+                }
             }
         }
-
-        // 1d. Remote SSH host on an updated daemon ("exact-git-root") allows a logical symlink cwd outside
-        // the physical Git root because the daemon atomically clears stale GitInfo on cwd change, while
-        // legacy daemons without "exact-git-root" still fail closed on the same symlinked cwd.
-        state.capturedRepoPaths.removeAll()
-        state.hasExactGitRoot = true
-        state.cwdForPane = "/home/user/link-to-repo/sub"
-        state.gitRootForPane = "/srv/repos/actual-repo"
+        // Whitespace-only explicit local path also fails closed on remote hosts.
         XCTAssertThrowsError(try AgentLauncherService.resolveWorktreeSourceDirectory(
             host: testHost,
-            info: try makePaneInfo(host: testHost, id: 10, agentKind: nil, cwd: "/home/user/link-to-repo/sub", gitRoot: "/srv/repos/actual-repo"),
-            hasExactGitRoot: false
+            info: try makePaneInfo(host: testHost, id: 10, agentKind: nil, cwd: "/srv/repo", gitRoot: "/srv/repo"),
+            hasExactGitRoot: true,
+            explicitLocalRepoPath: "   "
         )) { err in
             XCTAssertEqual(err as? AgentLauncherError, .unverifiedRemoteRepositoryRoot)
         }
-        let symlinkOutcome = try await service.launch(
+
+        // 1c. Remote SSH host WITH an explicit user-chosen local checkout succeeds, preserves trailing spaces
+        //     verbatim, and works regardless of remote logical symlink cwd or legacy daemon capabilities.
+        state.capturedRepoPaths.removeAll()
+        state.hasExactGitRoot = false
+        state.cwdForPane = "/home/user/link-to-repo/sub"
+        state.gitRootForPane = "/srv/repos/actual-repo"
+        let explicitSpacedLocal = "/Users/dev/my-local-repo "
+        let resolvedExplicit = try AgentLauncherService.resolveWorktreeSourceDirectory(
+            host: testHost,
+            info: try makePaneInfo(host: testHost, id: 10, agentKind: nil, cwd: "/home/user/link-to-repo/sub", gitRoot: "/srv/repos/actual-repo"),
+            hasExactGitRoot: false,
+            explicitLocalRepoPath: explicitSpacedLocal
+        )
+        XCTAssertEqual(resolvedExplicit, explicitSpacedLocal)
+
+        let remoteExplicitOutcome = try await service.launch(
             sourcePane: PaneKey(testHost, 10),
             option: opt,
             model: "sonnet",
             mode: .standard,
             workspace: .newWorktree,
-            initialPrompt: "Symlink check"
+            initialPrompt: "Remote explicit checkout",
+            explicitLocalRepoPath: explicitSpacedLocal
         )
-        XCTAssertEqual(symlinkOutcome.pane, PaneKey(testHost, 88))
+        XCTAssertEqual(remoteExplicitOutcome.pane, PaneKey(testHost, 88))
         XCTAssertEqual(
             state.capturedRepoPaths,
-            ["/srv/repos/actual-repo"],
-            "Updated exact-git-root daemon must allow logical symlink cwd outside physical git.root"
+            [explicitSpacedLocal],
+            "Remote SSH worktree launch must pass the explicit user-chosen local checkout path verbatim"
         )
 
-        // 1e. Remote SSH host on an updated daemon ("exact-git-root") with matching cwd passes git.root, not subdir.
+        // Remote launch without explicitLocalRepoPath fails closed via service.launch even with exact-git-root.
         state.capturedRepoPaths.removeAll()
-        state.cwdForPane = "/Users/dev/my-repo/remote-only-subdir"
-        state.gitRootForPane = "/Users/dev/my-repo"
-        let remoteOutcome = try await service.launch(
-            sourcePane: PaneKey(testHost, 10),
-            option: opt,
-            model: "sonnet",
-            mode: .standard,
-            workspace: .newWorktree,
-            initialPrompt: "Remote task"
-        )
-        XCTAssertEqual(remoteOutcome.pane, PaneKey(testHost, 88))
-        XCTAssertEqual(
-            state.capturedRepoPaths,
-            ["/Users/dev/my-repo"],
-            "Remote SSH worktree launch must pass git.root, not a remote-only subdirectory cwd"
-        )
+        state.hasExactGitRoot = true
+        state.cwdForPane = "\(tempRoot.path)/subdir"
+        state.gitRootForPane = tempRoot.path
+        do {
+            _ = try await service.launch(
+                sourcePane: PaneKey(testHost, 10),
+                option: opt,
+                model: "sonnet",
+                mode: .standard,
+                workspace: .newWorktree,
+                initialPrompt: "Must fail closed",
+                explicitLocalRepoPath: nil
+            )
+            XCTFail("Expected unverifiedRemoteRepositoryRoot when remote .newWorktree omits explicitLocalRepoPath")
+        } catch let err as AgentLauncherError {
+            XCTAssertEqual(err, .unverifiedRemoteRepositoryRoot)
+        }
+        XCTAssertTrue(state.capturedRepoPaths.isEmpty, "Failed remote worktree launch must never call prepareWorktree")
+
+        let explicitRemoteLocalRepo = "/Users/dev/my-repo"
 
         // 2. Ambiguous RPC timeouts & transport failures (including live FFI envelopes) NEVER delete prepared worktree.
         for mode in ["ambiguousTimeout", "liveDaemonTimeout", "liveDirectHostTimeout", "liveConnectionLost", "liveUnreadable"] {
@@ -1269,7 +1283,8 @@ final class AgentChatRedesignTests: XCTestCase {
                     model: nil,
                     mode: .standard,
                     workspace: .newWorktree,
-                    initialPrompt: nil
+                    initialPrompt: nil,
+                    explicitLocalRepoPath: explicitRemoteLocalRepo
                 )
                 XCTFail("Expected ambiguousCreateOutcome for \(mode)")
             } catch let err as AgentLauncherError {
@@ -1287,7 +1302,8 @@ final class AgentChatRedesignTests: XCTestCase {
                 model: nil,
                 mode: .standard,
                 workspace: .newWorktree,
-                initialPrompt: nil
+                initialPrompt: nil,
+                explicitLocalRepoPath: explicitRemoteLocalRepo
             )
             XCTFail("Expected daemon rejection")
         } catch let err as AgentLauncherError {
@@ -1325,7 +1341,8 @@ final class AgentChatRedesignTests: XCTestCase {
                 model: nil,
                 mode: .standard,
                 workspace: .newWorktree,
-                initialPrompt: "Never send across epoch"
+                initialPrompt: "Never send across epoch",
+                explicitLocalRepoPath: explicitRemoteLocalRepo
             )
             XCTFail("Expected connectionSuperseded after setTaskPane")
         } catch let err as AgentLauncherError {
@@ -1348,7 +1365,8 @@ final class AgentChatRedesignTests: XCTestCase {
                 mode: .standard,
                 workspace: .newWorktree,
                 initialPrompt: nil,
-                skipProjectHooks: true
+                skipProjectHooks: true,
+                explicitLocalRepoPath: explicitRemoteLocalRepo
             )
             XCTFail("Expected connectionSuperseded after prepareWorktree")
         } catch let err as AgentLauncherError {
@@ -1370,7 +1388,8 @@ final class AgentChatRedesignTests: XCTestCase {
                 mode: .standard,
                 workspace: .newWorktree,
                 initialPrompt: nil,
-                skipProjectHooks: true
+                skipProjectHooks: true,
+                explicitLocalRepoPath: explicitRemoteLocalRepo
             )
             XCTFail("Expected connectionSuperseded on superseded definite rejection")
         } catch let err as AgentLauncherError {
@@ -1391,7 +1410,8 @@ final class AgentChatRedesignTests: XCTestCase {
                 model: nil,
                 mode: .standard,
                 workspace: .newWorktree,
-                initialPrompt: nil
+                initialPrompt: nil,
+                explicitLocalRepoPath: explicitRemoteLocalRepo
             )
             XCTFail("Expected daemon rejection with rollback error")
         } catch let err as AgentLauncherError {
@@ -1408,7 +1428,8 @@ final class AgentChatRedesignTests: XCTestCase {
                 model: nil,
                 mode: .standard,
                 workspace: .newWorktree,
-                initialPrompt: nil
+                initialPrompt: nil,
+                explicitLocalRepoPath: explicitRemoteLocalRepo
             )
             XCTFail("Expected connectionSuperseded with rollback error")
         } catch let err as AgentLauncherError {
@@ -1418,19 +1439,19 @@ final class AgentChatRedesignTests: XCTestCase {
         state.supersedeDuringPrepareWorktree = false
         state.cleanupErrorToReturn = nil
 
-        // 5. Non-repository shell directory (gitRoot == nil) rejects .newWorktree.
+        // 5. Local non-repository shell directory (gitRoot == nil) rejects .newWorktree with .missingRepositoryPath.
         state.gitRootForPane = nil
         state.replyMode = "ok"
         do {
             _ = try await service.launch(
-                sourcePane: PaneKey(testHost, 10),
+                sourcePane: PaneKey(localHost, 10),
                 option: opt,
                 model: nil,
                 mode: .standard,
                 workspace: .newWorktree,
                 initialPrompt: nil
             )
-            XCTFail("Expected missingRepositoryPath for non-git directory")
+            XCTFail("Expected missingRepositoryPath for non-git local directory")
         } catch let err as AgentLauncherError {
             XCTAssertEqual(err, .missingRepositoryPath)
         }
@@ -1822,7 +1843,8 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertEqual(vm.composerDraft.attachments.count, 1)
         XCTAssertNotNil(vm.composerDraft.composerBannerError)
 
-        // 2. Explicit .newWorktree selection outside a Git repo is NOT silently reset and blocks Start/Return.
+        // 2. Explicit .newWorktree selection on a remote pane without an explicit local checkout
+        //    is NOT silently reset and blocks Start/Return with .unverifiedRemoteRepositoryRoot.
         vm.composerDraft.attachments = []
         vm.launcherState.workspaceMode = .newWorktree
         XCTAssertFalse(AgentChatLauncherEligibility.canStart(
@@ -1836,7 +1858,22 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertEqual(spy.requestCount, 0)
         XCTAssertEqual(vm.launcherState.workspaceMode, .newWorktree, "Must not silently fall back to Current directory")
         XCTAssertEqual(vm.composerDraft.draftText, "Look at this screenshot")
-        XCTAssertEqual(vm.launcherState.errorMessage, AgentLauncherError.missingRepositoryPath.localizedDescription)
+        XCTAssertEqual(vm.launcherState.errorMessage, AgentLauncherError.unverifiedRemoteRepositoryRoot.localizedDescription)
+
+        // 3. Explicit .newWorktree selection on a local pane outside a Git repo is NOT silently reset
+        //    and blocks Start/Return with .missingRepositoryPath.
+        let localPane = PaneKey.local(9402)
+        defer { store.clearPane(localPane) }
+        store.notePaneInfoUpdated(try makePaneInfo(host: localPane.host, id: 9402, agentKind: nil, cwd: "/tmp/plain-dir", gitRoot: nil))
+        let localVM = AgentChatPaneViewModel(pane: localPane, store: store)
+        localVM.launcherState.applyOptions([opt], host: localPane.host, preferences: AgentLauncherPreferences(defaults: defaults))
+        localVM.composerDraft.draftText = "Local draft"
+        localVM.launcherState.workspaceMode = .newWorktree
+        XCTAssertNil(localVM.launchAgentFromDraft(service: service))
+        XCTAssertEqual(spy.requestCount, 0)
+        XCTAssertEqual(localVM.launcherState.workspaceMode, .newWorktree)
+        XCTAssertEqual(localVM.composerDraft.draftText, "Local draft")
+        XCTAssertEqual(localVM.launcherState.errorMessage, AgentLauncherError.missingRepositoryPath.localizedDescription)
     }
 
     func testInitialPromptDispatchChecksEpochBeforeRetryAndSeparatesUnconfirmedDeliveryFromRejection() async throws {
@@ -2819,5 +2856,256 @@ final class AgentChatRedesignTests: XCTestCase {
             store.promptQueue(for: paneC).isPaused,
             "resumeQueue must seed lastKnownPaneInfo so repeated .error tick after resync does not re-pause remaining items"
         )
+    }
+
+    func testLauncherPreservesPlanModeAcrossDisconnectRequiresCurrentEpochAndNeverEscalatesPlan() async throws {
+        let suiteName = "thurm.test.launcher.mode-disconnect.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let host: HostId = "mode-reconnect-host"
+        let pane = PaneKey(host, 9601)
+        let store = AgentStreamStore.shared
+        defer { store.discardTerminalDrafts(for: host) }
+        store.notePaneInfoUpdated(try makePaneInfo(host: host, id: 9601, agentKind: nil, cwd: "/srv/repo", gitRoot: "/srv/repo"))
+
+        @MainActor final class ModeReconnectState {
+            var connected = true
+            var epoch = 1
+            var advertisePlanMode = true
+            var listPresetsCalls = 0
+            var createPaneCalls = 0
+        }
+        let state = ModeReconnectState()
+
+        let transport = AgentLauncherService.Transport(
+            hasCapability: { _, cap in cap == "agent-launcher" },
+            isConnected: { _ in state.connected },
+            connectionEpoch: { _ in state.epoch },
+            requestAsync: { req, _, _, completion in
+                if (req as? String) == "ListAgentLaunchOptions" {
+                    state.listPresetsCalls += 1
+                    let modes = state.advertisePlanMode ? ["standard", "plan"] : ["standard"]
+                    completion([
+                        "AgentLaunchOptions": [
+                            [
+                                "kind": "claude",
+                                "name": "Claude",
+                                "preset": "claude",
+                                "available": true,
+                                "default_model": "sonnet",
+                                "models": ["sonnet"],
+                                "modes": modes,
+                            ],
+                        ],
+                    ])
+                } else if (req as? [String: Any])?["CreatePane"] != nil {
+                    state.createPaneCalls += 1
+                    completion(["PaneCreated": ["pane": NSNumber(value: UInt64(9699))]])
+                } else {
+                    completion(nil)
+                }
+            },
+            cachedPresets: { _ in
+                [AgentPreset(name: "Claude", command: ["claude"])]
+            },
+            paneInfo: { _ in try? self.makePaneInfo(host: host, id: 9601, agentKind: nil, cwd: "/srv/repo", gitRoot: "/srv/repo") },
+            gridMetrics: { _ in (120, 36, 8, 16) },
+            prepareWorktree: { _, _, _, _ in self.sampleTaskRecord() },
+            cleanupWorktreeTask: { _, _ in nil },
+            setTaskPane: { _, _ in },
+            openLaunchedPaneInChat: { _, _ in },
+            surfacePromptOutcomeInDestination: { _, _, _ in true },
+            dispatchInitialPrompt: { _, _, _ in .delivered }
+        )
+        let prefs = AgentLauncherPreferences(defaults: defaults)
+        let service = AgentLauncherService(transport: transport, preferences: prefs)
+        let vm = AgentChatPaneViewModel(pane: pane, store: store)
+
+        // 1. Connected at epoch 1: load options and select Plan mode.
+        await vm.launcherState.loadOptions(for: host, service: service)
+        XCTAssertEqual(vm.launcherState.loadedConnectionEpoch, 1)
+        XCTAssertTrue(vm.launcherState.hasOptionsForCurrentEpoch(1))
+        vm.launcherState.selectMode(.plan)
+        XCTAssertEqual(vm.launcherState.selectedMode, .plan)
+        XCTAssertTrue(vm.launcherState.isSelectedModeSupported)
+
+        // 2. Host disconnects: loadOptions must NOT overwrite connected options with cached
+        //    mode-less fallback presets (which would reset .plan to .standard), and Start is blocked.
+        state.connected = false
+        let listCallsBeforeDisconnect = state.listPresetsCalls
+        await vm.launcherState.loadOptions(for: host, service: service)
+        XCTAssertEqual(state.listPresetsCalls, listCallsBeforeDisconnect)
+        XCTAssertEqual(vm.launcherState.selectedMode, .plan, "Disconnect must preserve selected Plan mode")
+        XCTAssertEqual(vm.launcherState.loadedConnectionEpoch, 1)
+        XCTAssertFalse(vm.launcherState.hasOptionsForCurrentEpoch(nil))
+        XCTAssertFalse(AgentChatLauncherEligibility.canStart(
+            isLaunching: false,
+            selectedOptionAvailable: true,
+            hasAttachments: false,
+            workspaceMode: .currentDirectory,
+            canUseWorktree: true,
+            hasCurrentEpochOptions: vm.launcherState.hasOptionsForCurrentEpoch(nil),
+            modeSupported: vm.launcherState.isSelectedModeSupported
+        ))
+        XCTAssertNil(vm.launchAgentFromDraft(service: service), "Must not launch while disconnected")
+
+        // 3. Reconnect at epoch 2 BEFORE epoch-2 options reload: launch must stay gated on epoch-2 options.
+        state.connected = true
+        state.epoch = 2
+        XCTAssertFalse(vm.launcherState.hasOptionsForCurrentEpoch(2))
+        XCTAssertNil(vm.launchAgentFromDraft(service: service), "Must wait for epoch-2 options before launching")
+        XCTAssertEqual(state.createPaneCalls, 0)
+
+        // 4. Epoch-2 options reload with Plan still supported -> .plan remains selected and Start unblocks.
+        await vm.launcherState.loadOptions(for: host, service: service)
+        XCTAssertEqual(vm.launcherState.loadedConnectionEpoch, 2)
+        XCTAssertTrue(vm.launcherState.hasOptionsForCurrentEpoch(2))
+        XCTAssertEqual(vm.launcherState.selectedMode, .plan, "Reconnect must keep user's Plan mode")
+        XCTAssertTrue(vm.launcherState.isSelectedModeSupported)
+
+        // 5. Reconnect at epoch 3 where host NO LONGER advertises Plan mode -> NEVER silently escalate
+        //    .plan to .standard; keep .plan selected, flag unsupported, and fail closed in UI & service.
+        state.epoch = 3
+        state.advertisePlanMode = false
+        await vm.launcherState.loadOptions(for: host, service: service)
+        XCTAssertEqual(vm.launcherState.loadedConnectionEpoch, 3)
+        XCTAssertEqual(vm.launcherState.selectedMode, .plan, "Must never silently escalate .plan to .standard")
+        XCTAssertFalse(vm.launcherState.isSelectedModeSupported)
+        XCTAssertFalse(AgentChatLauncherEligibility.canStart(
+            isLaunching: false,
+            selectedOptionAvailable: true,
+            hasAttachments: false,
+            workspaceMode: .currentDirectory,
+            canUseWorktree: true,
+            hasCurrentEpochOptions: vm.launcherState.hasOptionsForCurrentEpoch(3),
+            modeSupported: vm.launcherState.isSelectedModeSupported
+        ))
+        XCTAssertNil(vm.launchAgentFromDraft(service: service), "Unsupported Plan mode must fail closed in view model")
+        XCTAssertEqual(state.createPaneCalls, 0)
+        XCTAssertEqual(
+            vm.launcherState.errorMessage,
+            AgentLauncherError.unsupportedMode(.plan, "Claude").localizedDescription
+        )
+
+        let optWithoutPlan = try XCTUnwrap(vm.launcherState.selectedOption)
+        do {
+            _ = try await service.launch(
+                sourcePane: pane,
+                option: optWithoutPlan,
+                model: "sonnet",
+                mode: .plan,
+                workspace: .currentDirectory,
+                initialPrompt: nil
+            )
+            XCTFail("Expected unsupportedMode when launching .plan on option without .plan")
+        } catch let err as AgentLauncherError {
+            XCTAssertEqual(err, .unsupportedMode(.plan, "Claude"))
+        }
+    }
+
+    func testRemoteWorktreeLauncherStateRequiresExplicitLocalCheckoutAndResetsOnHostSwitch() throws {
+        let suiteName = "thurm.test.launcher.remote-wt-state.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let prefs = AgentLauncherPreferences(defaults: defaults)
+        let state = AgentLauncherState()
+        let opt = AgentLaunchOption(kind: "claude", name: "Claude", preset: "claude", available: true, modes: [.standard])
+        let remoteA = PaneKey("ssh-a", 101)
+        let remoteB = PaneKey("ssh-b", 102)
+        let localPane = PaneKey.local(103)
+
+        state.applyOptions([opt], host: remoteA.host, preferences: prefs)
+        XCTAssertFalse(
+            state.canUseWorktree(for: remoteA, gitRoot: "/srv/remote-repo"),
+            "Remote pane must not allow worktree creation until user picks an explicit local checkout"
+        )
+        XCTAssertTrue(
+            state.canUseWorktree(for: localPane, gitRoot: "/Users/dev/local-repo"),
+            "Local pane with gitRoot allows worktree creation"
+        )
+        XCTAssertFalse(
+            state.canUseWorktree(for: localPane, gitRoot: nil),
+            "Local pane without gitRoot disallows worktree creation"
+        )
+
+        state.explicitLocalRepositoryPath = "/Users/dev/chosen-local-repo "
+        XCTAssertTrue(state.canUseWorktree(for: remoteA, gitRoot: nil))
+
+        // Switching hosts clears explicitLocalRepositoryPath so a checkout picked for ssh-a never leaks to ssh-b.
+        state.applyOptions([opt], host: remoteB.host, preferences: prefs)
+        XCTAssertNil(state.explicitLocalRepositoryPath)
+        XCTAssertFalse(state.canUseWorktree(for: remoteB, gitRoot: "/srv/other-repo"))
+    }
+
+    func testDiscardTerminalDraftsOnHostRemovalClearsQueuesAndKeepsMetadataGateClosedUntilResync() throws {
+        let host: HostId = "removed-and-readded-host"
+        let pane = PaneKey(host, 9701)
+        let store = AgentStreamStore.shared
+
+        var connected = true
+        var epoch = 1
+        var submitted: [String] = []
+        let prevRequest = store.requestAsync
+        let prevConnected = store.isConnected
+        let prevEpoch = store.connectionEpoch
+        store.isConnected = { $0 == host ? connected : false }
+        store.connectionEpoch = { $0 == host ? epoch : 0 }
+        store.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any],
+               let payload = dict["AgentPrompt"] as? [String: Any],
+               let text = payload["text"] as? String {
+                submitted.append(text)
+                completion(["AgentPrompt": "Submitted"])
+                return
+            }
+            completion(nil)
+        }
+        defer {
+            store.requestAsync = prevRequest
+            store.isConnected = prevConnected
+            store.connectionEpoch = prevEpoch
+            store.discardTerminalDrafts(for: host)
+            store.noteHostResynced(host)
+            SessionManager.shared.panes.removeValue(forKey: pane)
+        }
+
+        // 1. Seed a busy pane and queue two prompts on the original host.
+        store.notePaneInfoUpdated(try makePaneInfo(host: host, id: 9701, status: "Working", sessionId: "orig-s1"))
+        store.queuePrompt(pane: pane, text: "Old host prompt 1", attachments: [])
+        store.queuePrompt(pane: pane, text: "Old host prompt 2", attachments: [])
+        XCTAssertEqual(store.promptQueue(for: pane).items.count, 2)
+        XCTAssertEqual(store.paneState(for: pane).promptQueue.items.count, 2)
+
+        // 2. Permanent host removal (clearHost + discardTerminalDrafts) must clear all queued prompts
+        //    and keep the fresh-metadata gate closed for this HostId.
+        connected = false
+        store.clearHost(host)
+        store.discardTerminalDrafts(for: host)
+        XCTAssertTrue(store.promptQueue(for: pane).isEmpty, "Permanent host removal must discard queued prompts")
+        XCTAssertNil(store.queuedPrompts[pane])
+        XCTAssertTrue(store.paneState(for: pane).promptQueue.isEmpty)
+
+        // 3. Re-add a replacement host under the same HostId: SessionManager.shared.panes has Idle
+        //    metadata, but noteHostResynced has NOT fired yet -> queue dispatch MUST stay gated!
+        connected = true
+        epoch = 2
+        SessionManager.shared.panes[pane] = try makePaneInfo(host: host, id: 9701, status: "Idle", sessionId: "new-s1")
+        store.queuePrompt(pane: pane, text: "Replacement host prompt", attachments: [])
+        store.pauseQueue(for: pane, reason: .user)
+        XCTAssertFalse(
+            store.canResumeQueue(for: pane),
+            "Replacement host reusing same HostId must remain gated until noteHostResynced"
+        )
+        XCTAssertFalse(store.canSendQueuedPromptNow(for: pane))
+        XCTAssertTrue(submitted.isEmpty)
+
+        // 4. Once noteHostResynced fires for the replacement host, the gate opens cleanly.
+        store.noteHostResynced(host)
+        XCTAssertTrue(store.canResumeQueue(for: pane))
+        XCTAssertTrue(store.canSendQueuedPromptNow(for: pane))
+        store.resumeQueue(for: pane)
+        XCTAssertEqual(submitted, ["Replacement host prompt"])
     }
 }

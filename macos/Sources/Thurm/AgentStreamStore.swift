@@ -2652,9 +2652,9 @@ final class AgentStreamStore: ObservableObject {
     }
 
     func discardTerminalDrafts(for host: HostId) {
-        hostsRequiringFreshPaneInfo.remove(host)
-        let keys = terminalDrafts.keys.filter { $0.host == host }
-        for key in keys {
+        hostsRequiringFreshPaneInfo.insert(host)
+        let draftKeys = terminalDrafts.keys.filter { $0.host == host }
+        for key in draftKeys {
             if hasMountedDraftOwner(for: key), var entry = terminalDrafts[key] {
                 // Keep mounted/cached composers registered so re-adding the host name and
                 // reconciling this pane still tracks and invalidates future session changes.
@@ -2665,6 +2665,35 @@ final class AgentStreamStore: ObservableObject {
             } else {
                 terminalDrafts.removeValue(forKey: key)?.draft.clear()
                 mountedDraftOwners.removeValue(forKey: key)
+            }
+        }
+        let hostKeys = Set(promptQueues.keys)
+            .union(queuedPrompts.keys)
+            .union(inFlightQueuedSends.keys)
+            .union(editingQueuePanes)
+            .union(pendingErrorResumePanes)
+            .union(lastKnownPaneInfo.keys)
+            .union(paneInfoEpoch.keys)
+            .union(activeSendTokens.keys)
+            .union(sendingPanes)
+            .union(drainInFlight)
+            .union(paneStates.keys)
+        for key in hostKeys where key.host == host {
+            queueDrainGeneration[key, default: 0] &+= 1
+            inFlightQueuedSends.removeValue(forKey: key)
+            editingQueuePanes.remove(key)
+            pendingErrorResumePanes.remove(key)
+            lastKnownPaneInfo.removeValue(forKey: key)
+            paneInfoEpoch.removeValue(forKey: key)
+            promptQueues.removeValue(forKey: key)
+            queuedPrompts.removeValue(forKey: key)
+            activeSendTokens.removeValue(forKey: key)
+            sendingPanes.remove(key)
+            drainInFlight.remove(key)
+            if let state = paneStates[key] {
+                state.setPromptQueue(.empty)
+                state.setIsSending(false)
+                state.setIsEditingQueuedPrompt(false)
             }
         }
     }
