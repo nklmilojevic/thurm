@@ -612,6 +612,7 @@ impl Daemon {
                                 thurm_proto::CAP_PANE_TITLES,
                                 thurm_proto::CAP_BROWSER,
                                 thurm_proto::CAP_EXT_OPEN_APP,
+                                thurm_proto::CAP_EXACT_GIT_ROOT,
                             ])
                             .map(str::to_owned)
                             .collect(),
@@ -861,6 +862,7 @@ impl Daemon {
                             thurm_proto::CAP_PANE_TITLES,
                             thurm_proto::CAP_BROWSER,
                             thurm_proto::CAP_EXT_OPEN_APP,
+                            thurm_proto::CAP_EXACT_GIT_ROOT,
                         ])
                         .map(str::to_owned)
                         .collect(),

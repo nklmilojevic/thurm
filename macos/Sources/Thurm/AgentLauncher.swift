@@ -378,6 +378,7 @@ enum AgentLauncherError: LocalizedError, Equatable, Sendable {
     case noOptionSelected
     case unavailablePreset(String)
     case missingRepositoryPath
+    case unverifiedRemoteRepositoryRoot
     case promptTooLarge
     case daemon(String)
     case ambiguousCreateOutcome(String)
@@ -395,6 +396,8 @@ enum AgentLauncherError: LocalizedError, Equatable, Sendable {
             return "\(name) is not installed on this host."
         case .missingRepositoryPath:
             return "New git worktree requires a Git repository."
+        case .unverifiedRemoteRepositoryRoot:
+            return "Could not verify the remote repository root against a local checkout. Open New Task or Fork in Worktree to choose the local repository explicitly."
         case .promptTooLarge:
             return "Initial prompt exceeds the 64 KiB launch limit."
         case .daemon(let message):
@@ -692,6 +695,42 @@ final class AgentLauncherService {
         case ambiguous(String)
     }
 
+    /// Resolves the source directory passed to `TasksStore.prepare` for a `.newWorktree` launch.
+    /// - Local panes pass unmodified `PaneInfo.cwd` (falling back to `git.root`).
+    /// - Remote panes on daemons advertising `"exact-git-root"` pass the exact lossless `git.root`.
+    /// - Remote panes on legacy daemons (whose `git::probe` trims `git.root`) require `PaneInfo.cwd`
+    ///   to verify the exact root boundary (`cwd == root` or `cwd` inside `root + "/"`), failing
+    ///   closed when the mapping cannot be verified so an unspaced sibling checkout is never chosen.
+    nonisolated static func resolveWorktreeSourceDirectory(
+        host: HostId,
+        info: PaneInfo?,
+        hasExactGitRoot: Bool
+    ) throws -> String {
+        guard let rawGitRoot = info?.git?.root,
+              !rawGitRoot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw AgentLauncherError.missingRepositoryPath
+        }
+        if host == localHost {
+            if let rawCwd = info?.cwd,
+               !rawCwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                return rawCwd
+            }
+            return rawGitRoot
+        }
+        if hasExactGitRoot {
+            return rawGitRoot
+        }
+        guard let rawCwd = info?.cwd,
+              !rawCwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            throw AgentLauncherError.unverifiedRemoteRepositoryRoot
+        }
+        let prefixWithSlash = rawGitRoot.hasSuffix("/") ? rawGitRoot : rawGitRoot + "/"
+        guard rawCwd == rawGitRoot || rawCwd.hasPrefix(prefixWithSlash) else {
+            throw AgentLauncherError.unverifiedRemoteRepositoryRoot
+        }
+        return rawGitRoot
+    }
+
     @discardableResult
     func launch(
         sourcePane: PaneKey,
@@ -729,23 +768,11 @@ final class AgentLauncherService {
             explicitCwd = nil
             inheritCwdFrom = sourcePane.id
         case .newWorktree:
-            guard let rawGitRoot = info?.git?.root,
-                  !rawGitRoot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-                throw AgentLauncherError.missingRepositoryPath
-            }
-            // For local panes, pass the unmodified pane `cwd` so TasksStore resolves the exact
-            // repository directory (even if `PaneInfo.git.root` had trailing whitespace trimmed).
-            // For remote panes, `TasksStore.prepare` canonicalizes the path on the Mac before
-            // branching to RemoteHandoff, so pass `git.root` as the local checkout candidate
-            // rather than a remote-only subdirectory.
-            let sourceDirectory: String
-            if host == localHost,
-               let rawCwd = info?.cwd,
-               !rawCwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                sourceDirectory = rawCwd
-            } else {
-                sourceDirectory = rawGitRoot
-            }
+            let sourceDirectory = try Self.resolveWorktreeSourceDirectory(
+                host: host,
+                info: info,
+                hasExactGitRoot: transport.hasCapability(host, "exact-git-root")
+            )
             let record = try await transport.prepareWorktree(host, sourceDirectory, option.preset, skipProjectHooks)
             guard transport.isConnected(host), transport.connectionEpoch(host) == launchEpoch else {
                 throw AgentLauncherError.connectionSuperseded(host)

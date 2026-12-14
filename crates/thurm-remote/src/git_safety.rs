@@ -387,8 +387,8 @@ pub fn run_git_checked(repo: &Path, args: &[&str]) -> Result<String, String> {
 }
 
 /// Runs a hardened git command whose stdout is a single filesystem path (such as
-/// `rev-parse --show-toplevel`), stripping only the trailing line terminator(s) so
-/// leading/trailing spaces in directory names are preserved verbatim.
+/// `rev-parse --show-toplevel`), stripping only Git's single trailing `\n` output delimiter so
+/// trailing spaces or control characters in directory names are preserved verbatim.
 pub fn run_git_path_checked(repo: &Path, args: &[&str]) -> Result<String, String> {
     let mut cmd = hardened_git(repo);
     cmd.args(args);
@@ -400,7 +400,8 @@ pub fn run_git_path_checked(repo: &Path, args: &[&str]) -> Result<String, String
         return Err("git command output exceeded size limit".into());
     }
     if out.code == Some(0) {
-        Ok(out.stdout_lossy().trim_end_matches(['\r', '\n']).to_owned())
+        let stdout = out.stdout_lossy();
+        Ok(stdout.strip_suffix('\n').unwrap_or(&stdout).to_owned())
     } else {
         let err = out.stderr_lossy();
         let trimmed = err.trim();

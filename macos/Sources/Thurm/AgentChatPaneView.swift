@@ -2013,49 +2013,37 @@ private struct AgentMacComposerBannerErrorView: View {
     let chrome: ChromePalette
     let typography: AgentChatTypography
 
+    @State private var showsRecoveryPopover = false
+
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            ForEach(draftState.unconfirmedPromptRecoveries) { recovery in
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 8) {
-                        Image(systemName: "questionmark.circle.fill")
-                            .font(.system(size: typography.metadata))
-                            .foregroundStyle(Color(nsColor: chrome.warning))
-                        Text("Delivery of \"\(recovery.prompt.prefix(48))\" was not confirmed (\(recovery.reason)). Check the transcript before resending.")
-                            .font(.system(size: typography.caption))
-                            .foregroundStyle(Color(nsColor: chrome.contentPrimary))
-                            .lineLimit(3)
-                        Spacer()
-                        Button {
-                            draftState.removeUnconfirmedPromptRecovery(id: recovery.id)
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: typography.scaled(10), weight: .medium))
-                                .foregroundStyle(Color(nsColor: chrome.contentTertiary))
-                        }
-                        .buttonStyle(.plain)
-                        .accessibilityLabel("Dismiss unconfirmed prompt notice")
+            if !draftState.unconfirmedPromptRecoveries.isEmpty {
+                let count = draftState.unconfirmedPromptRecoveries.count
+                let latest = draftState.unconfirmedPromptRecoveries.last
+                HStack(spacing: 8) {
+                    Image(systemName: "questionmark.circle.fill")
+                        .font(.system(size: typography.metadata))
+                        .foregroundStyle(Color(nsColor: chrome.warning))
+                    Text(count == 1
+                        ? "Delivery of \"\(latest?.prompt.prefix(40) ?? "")\" was not confirmed."
+                        : "\(count) unconfirmed initial prompts — check transcript before resending.")
+                        .font(.system(size: typography.caption))
+                        .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer()
+                    Button(count == 1 ? "Recover" : "Review (\(count))") {
+                        showsRecoveryPopover = true
                     }
-                    HStack(spacing: 12) {
-                        Button("Copy prompt") {
-                            let pb = NSPasteboard.general
-                            pb.clearContents()
-                            pb.setString(recovery.prompt, forType: .string)
-                        }
-                        .font(.system(size: typography.caption, weight: .semibold))
-                        .foregroundStyle(Color(nsColor: chrome.accent))
-                        .buttonStyle(.plain)
-
-                        Button("Load into composer") {
-                            draftState.loadUnconfirmedPromptRecovery(id: recovery.id)
-                        }
-                        .font(.system(size: typography.caption, weight: .medium))
-                        .foregroundStyle(Color(nsColor: chrome.contentSecondary))
-                        .buttonStyle(.plain)
+                    .font(.system(size: typography.caption, weight: .semibold))
+                    .foregroundStyle(Color(nsColor: chrome.accent))
+                    .buttonStyle(.plain)
+                    .popover(isPresented: $showsRecoveryPopover, arrowEdge: .top) {
+                        recoveryPopoverContent
                     }
                 }
                 .padding(.horizontal, 10)
-                .padding(.vertical, 7)
+                .padding(.vertical, 6)
                 .background(
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .fill(Color(nsColor: chrome.surfaceRaised))
@@ -2063,6 +2051,11 @@ private struct AgentMacComposerBannerErrorView: View {
                 .overlay {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
                         .strokeBorder(Color(nsColor: chrome.warning).opacity(0.45), lineWidth: 0.75)
+                }
+                .onChange(of: draftState.unconfirmedPromptRecoveries.isEmpty) { _, isEmpty in
+                    if isEmpty {
+                        showsRecoveryPopover = false
+                    }
                 }
             }
 
@@ -2097,6 +2090,81 @@ private struct AgentMacComposerBannerErrorView: View {
                 }
             }
         }
+    }
+
+    private var recoveryPopoverContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Unconfirmed Initial Prompts")
+                    .font(.system(size: typography.metadata, weight: .semibold))
+                    .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                Spacer()
+                Text("\(draftState.unconfirmedPromptRecoveries.count)")
+                    .font(.system(size: typography.scaled(10.5), weight: .medium).monospacedDigit())
+                    .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+            }
+            Text("Check the transcript before resending to avoid running the same turn twice.")
+                .font(.system(size: typography.scaled(11)))
+                .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(draftState.unconfirmedPromptRecoveries) { recovery in
+                        VStack(alignment: .leading, spacing: 6) {
+                            HStack(alignment: .top, spacing: 8) {
+                                Text(recovery.prompt)
+                                    .font(.system(size: typography.caption))
+                                    .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                                    .lineLimit(3)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                Button {
+                                    draftState.removeUnconfirmedPromptRecovery(id: recovery.id)
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: typography.scaled(10), weight: .medium))
+                                        .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                                }
+                                .buttonStyle(.plain)
+                                .accessibilityLabel("Dismiss unconfirmed prompt notice")
+                            }
+                            Text(recovery.reason)
+                                .font(.system(size: typography.scaled(10.5)))
+                                .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                                .lineLimit(2)
+                            HStack(spacing: 12) {
+                                Button("Copy prompt") {
+                                    let pb = NSPasteboard.general
+                                    pb.clearContents()
+                                    pb.setString(recovery.prompt, forType: .string)
+                                }
+                                .font(.system(size: typography.caption, weight: .semibold))
+                                .foregroundStyle(Color(nsColor: chrome.accent))
+                                .buttonStyle(.plain)
+
+                                Button("Load into composer") {
+                                    draftState.loadUnconfirmedPromptRecovery(id: recovery.id)
+                                }
+                                .font(.system(size: typography.caption, weight: .medium))
+                                .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        .padding(8)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .fill(Color(nsColor: chrome.surfaceRaised))
+                        )
+                        .overlay {
+                            RoundedRectangle(cornerRadius: 8, style: .continuous)
+                                .strokeBorder(Color(nsColor: chrome.stroke), lineWidth: 0.5)
+                        }
+                    }
+                }
+            }
+            .frame(maxHeight: 240)
+        }
+        .padding(12)
+        .frame(width: 360)
     }
 }
 

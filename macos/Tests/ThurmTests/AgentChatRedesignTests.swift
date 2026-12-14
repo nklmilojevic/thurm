@@ -1131,8 +1131,36 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertEqual(state.capturedRepoPaths, ["/tmp/my-repo /subdir"])
         XCTAssertEqual(state.capturedNoSetupFlags, [true])
 
-        // 1b. Remote SSH host passes git.root as local checkout candidate rather than a remote-only subdirectory cwd.
+        // 1b. Remote SSH host on an updated daemon ("exact-git-root") preserves exact spaced root even when unspaced sibling exists.
         state.capturedRepoPaths.removeAll()
+        state.cwdForPane = "/Users/dev/my-repo /remote-only-subdir"
+        state.gitRootForPane = "/Users/dev/my-repo "
+        let exactRemoteRoot = try AgentLauncherService.resolveWorktreeSourceDirectory(
+            host: testHost,
+            info: try makePaneInfo(host: testHost, id: 10, agentKind: nil, cwd: "/Users/dev/my-repo /remote-only-subdir", gitRoot: "/Users/dev/my-repo "),
+            hasExactGitRoot: true
+        )
+        XCTAssertEqual(exactRemoteRoot, "/Users/dev/my-repo ")
+
+        // 1c. Remote SSH host on a legacy daemon whose git.root trimmed the trailing space rejects the unverified root
+        // so an unspaced sibling checkout on the Mac is never silently snapshotted.
+        XCTAssertThrowsError(try AgentLauncherService.resolveWorktreeSourceDirectory(
+            host: testHost,
+            info: try makePaneInfo(host: testHost, id: 10, agentKind: nil, cwd: "/Users/dev/my-repo /remote-only-subdir", gitRoot: "/Users/dev/my-repo"),
+            hasExactGitRoot: false
+        )) { err in
+            XCTAssertEqual(err as? AgentLauncherError, .unverifiedRemoteRepositoryRoot)
+        }
+        // Symlinked/unmatched cwd on a legacy daemon also requires explicit local checkout selection.
+        XCTAssertThrowsError(try AgentLauncherService.resolveWorktreeSourceDirectory(
+            host: testHost,
+            info: try makePaneInfo(host: testHost, id: 10, agentKind: nil, cwd: "/symlink/subdir", gitRoot: "/Users/dev/my-repo"),
+            hasExactGitRoot: false
+        )) { err in
+            XCTAssertEqual(err as? AgentLauncherError, .unverifiedRemoteRepositoryRoot)
+        }
+
+        // 1d. Remote SSH host with verified matching prefix (no trimmed whitespace) passes git.root, not remote-only subdir.
         state.cwdForPane = "/Users/dev/my-repo/remote-only-subdir"
         state.gitRootForPane = "/Users/dev/my-repo"
         let remoteOutcome = try await service.launch(

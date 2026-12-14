@@ -1539,3 +1539,72 @@ fn handoff_snapshot_preserves_trailing_space_in_separate_git_dir() {
     assert!(files.contains("new.txt"));
     assert!(!unspaced.exists(), "must not touch unspaced sibling path");
 }
+
+#[test]
+fn resolve_worktree_preserves_trailing_newline_with_undelimited_sibling_repo() {
+    let f = TaskFixture::new("trailing-newline-sibling");
+    // Fixture already created sibling `f.dir/repo` containing README.md ("hello\n").
+    // Now create sibling `f.dir/repo\n` whose directory name literally ends in a line feed.
+    let lf_repo = f.dir.join("repo\n");
+    let lf_subdir = lf_repo.join("nested");
+    std::fs::create_dir_all(&lf_subdir).unwrap();
+    git(&lf_repo, &["init", "-q", "-b", "main"]);
+    git(&lf_repo, &["config", "user.name", "Tester"]);
+    git(&lf_repo, &["config", "user.email", "tester@example.org"]);
+    std::fs::write(lf_repo.join("NEWLINE_ONLY.txt"), "from lf repo\n").unwrap();
+    git(&lf_repo, &["add", "."]);
+    git(&lf_repo, &["commit", "-q", "-m", "lf commit"]);
+
+    let canon_lf = std::fs::canonicalize(&lf_repo).unwrap();
+    let canon_plain = std::fs::canonicalize(&f.repo).unwrap();
+    assert_ne!(canon_lf, canon_plain);
+
+    assert_eq!(
+        handoff::toplevel(&lf_subdir).unwrap(),
+        canon_lf,
+        "handoff::toplevel must strip only Git's single trailing newline"
+    );
+
+    let record = create_task(
+        &CreateTaskOptions {
+            path: lf_subdir.clone(),
+            host: None,
+            branch: Some("agent/lf-repo".into()),
+            base: None,
+            backend: TaskBackend::GitWorktree,
+            preset: Some("claude".into()),
+            prompt: None,
+            compare_group: None,
+            trust: false,
+            no_setup: true,
+        },
+        None,
+        &f.stores,
+    )
+    .expect("create_task for trailing-newline repo");
+
+    assert_eq!(
+        PathBuf::from(&record.repo),
+        canon_lf,
+        "create_task must resolve repo to the trailing-newline directory, not its sibling"
+    );
+    assert!(
+        Path::new(&record.worktree).join("NEWLINE_ONLY.txt").is_file(),
+        "prepared worktree must check out the trailing-newline repo"
+    );
+    assert!(
+        !Path::new(&record.worktree).join("README.md").exists(),
+        "prepared worktree must not check out files from the sibling repo"
+    );
+
+    let _ = cleanup_task(
+        &record.id,
+        &CleanupTaskOptions {
+            force: true,
+            run_teardown: false,
+            defer_on_offline: false,
+        },
+        None,
+        &f.stores,
+    );
+}

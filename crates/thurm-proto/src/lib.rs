@@ -620,6 +620,10 @@ pub const CAP_BROWSER: &str = "browser";
 /// Desktop-only: intentionally omitted from [`CAPABILITIES`].
 pub const CAP_EXT_OPEN_APP: &str = "ext-open-app";
 
+/// The daemon's Git probe queries `rev-parse --show-toplevel` separately and strips only Git's
+/// single trailing `\n` output delimiter so `GitInfo.root` preserves path whitespace verbatim.
+pub const CAP_EXACT_GIT_ROOT: &str = "exact-git-root";
+
 /// Maximum UTF-8 byte length accepted for a browser preview URL.
 pub const MAX_BROWSER_URL_BYTES: usize = 8192;
 

@@ -34,13 +34,14 @@ pub fn probe(cwd: &str) -> Option<GitInfo> {
     if !Path::new(cwd).is_dir() {
         return None;
     }
-    let head = git(
-        cwd,
-        &["rev-parse", "--show-toplevel", "--abbrev-ref", "HEAD"],
-    )?;
-    let mut lines = head.lines();
-    let root = lines.next()?.trim().to_owned();
-    let mut branch = lines.next().unwrap_or("").trim().to_owned();
+    let raw_root = git(cwd, &["rev-parse", "--show-toplevel"])?;
+    let root = raw_root.strip_suffix('\n').unwrap_or(&raw_root).to_owned();
+    if root.is_empty() {
+        return None;
+    }
+    let mut branch = git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"])
+        .map(|s| s.trim().to_owned())
+        .unwrap_or_default();
     if branch == "HEAD" {
         // Detached: show the short commit instead.
         branch = git(cwd, &["rev-parse", "--short", "HEAD"])
@@ -88,7 +89,7 @@ fn resolve_repo_and_branch(cwd: &str) -> Result<(String, String, bool), String> 
         return Err("The pane's working directory does not exist.".into());
     }
     let root = git(cwd, &["rev-parse", "--show-toplevel"])
-        .map(|s| s.trim().to_owned())
+        .map(|s| s.strip_suffix('\n').unwrap_or(&s).to_owned())
         .filter(|s| !s.is_empty())
         .ok_or_else(|| "Not inside a git repository.".to_owned())?;
 
@@ -1860,5 +1861,49 @@ mod tests {
         let git_bin = thurm_config::resolved_git();
         assert!(git_bin.file_name().is_some_and(|n| n == "git"));
         assert!(thurm_config::resolved_path_env().is_some());
+    }
+
+    #[test]
+    fn probe_preserves_trailing_space_and_newline_with_unspaced_sibling() {
+        let base = std::env::temp_dir().join(format!(
+            "thurm-git-probe-space-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let plain = base.join("repo");
+        let spaced = base.join("repo ");
+        let lf = base.join("repo\n");
+        for dir in [&plain, &spaced, &lf] {
+            std::fs::create_dir_all(dir.join("sub")).unwrap();
+            run(dir, &["init", "-q", "-b", "main"]);
+            run(dir, &["config", "user.name", "Tester"]);
+            run(dir, &["config", "user.email", "tester@example.org"]);
+            std::fs::write(dir.join("f.txt"), "ok\n").unwrap();
+            run(dir, &["add", "."]);
+            run(dir, &["commit", "-q", "-m", "init"]);
+        }
+
+        let canon_spaced = std::fs::canonicalize(&spaced).unwrap();
+        let canon_lf = std::fs::canonicalize(&lf).unwrap();
+
+        let probed_spaced = probe(spaced.join("sub").to_str().unwrap()).expect("probe spaced");
+        assert_eq!(
+            Path::new(&probed_spaced.root),
+            canon_spaced.as_path(),
+            "probe must preserve trailing spaces in GitInfo.root"
+        );
+        assert_eq!(probed_spaced.branch, "main");
+
+        let probed_lf = probe(lf.join("sub").to_str().unwrap()).expect("probe lf");
+        assert_eq!(
+            Path::new(&probed_lf.root),
+            canon_lf.as_path(),
+            "probe must strip only Git's single trailing newline from GitInfo.root"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
