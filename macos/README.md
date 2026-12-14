@@ -40,6 +40,12 @@ open macos/build/Thurm.app
    set. Without an Apple Developer certificate, you can create a self-signed Code Signing
    certificate in Keychain Access and put its name in `macos/.sign-identity`.
 
+For a local install, run `./macos/build.sh --install`. The script uses Xcode’s
+macOS SDK and linker even inside `nix develop`. It builds Swift in a temporary
+directory so cleaning `macos/.build` during installation leaves the build intact.
+The directory is removed on exit. Ordinary and distribution builds keep using
+`macos/.build`.
+
 To work on the Swift code, build once with the script, then open `macos/Package.swift` in
 Xcode or run `swift build` in `macos/` (set `THURM_LIB_DIR` if the Rust library lives somewhere
 other than `../target/aarch64-apple-darwin/release`). A bare `swift run` works for rendering and

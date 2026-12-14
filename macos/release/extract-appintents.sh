@@ -11,6 +11,7 @@ die() { printf '\033[1;31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 MACOS_DIR="$1"
 BIN_DIR="$2"
 OUT_DIR="$3"
+SWIFT_SCRATCH="${SWIFT_SCRATCH:-$MACOS_DIR/.build}"
 
 [[ -d "$MACOS_DIR/Sources/Thurm" ]] || die "missing $MACOS_DIR/Sources/Thurm"
 
@@ -35,9 +36,9 @@ for target_dir in Thurm-p.build Thurm-product.build Thurm.build; do
     fi
 done
 
-if [[ ! -s "$WORK/constvals.list" && -d "$MACOS_DIR/.build" ]]; then
+if [[ ! -s "$WORK/constvals.list" && -d "$SWIFT_SCRATCH" ]]; then
     for target_dir in Thurm-p.build Thurm-product.build Thurm.build; do
-        find "$MACOS_DIR/.build" -path "*/Release/$target_dir/*.swiftconstvalues" -type f \
+        find "$SWIFT_SCRATCH" -path "*/Release/$target_dir/*.swiftconstvalues" -type f \
             | sort > "$WORK/constvals.list"
         [[ -s "$WORK/constvals.list" ]] && break
     done
@@ -50,10 +51,10 @@ if [[ ! -s "$WORK/constvals.list" && -d "$INTERMEDIATES_RELEASE" ]]; then
 fi
 
 if [[ ! -s "$WORK/constvals.list" ]]; then
-    if [[ -d "$MACOS_DIR/.build" ]]; then
-        found="$(find "$MACOS_DIR/.build" -name '*.swiftconstvalues' -type f 2>/dev/null | sort | head -n 20 || true)"
+    if [[ -d "$SWIFT_SCRATCH" ]]; then
+        found="$(find "$SWIFT_SCRATCH" -name '*.swiftconstvalues' -type f 2>/dev/null | sort | head -n 20 || true)"
         if [[ -n "$found" ]]; then
-            printf 'Available .swiftconstvalues under %s/.build:\n%s\n' "$MACOS_DIR" "$found" >&2
+            printf 'Available .swiftconstvalues under %s:\n%s\n' "$SWIFT_SCRATCH" "$found" >&2
         fi
     fi
     die "no .swiftconstvalues found for App Intents metadata"
