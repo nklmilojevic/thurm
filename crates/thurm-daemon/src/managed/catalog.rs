@@ -14,6 +14,7 @@ pub(super) fn lookup(scope: &Value, roots: &[PathBuf]) -> Result<Value, String> 
         "pi" => "Tools disabled",
         "claude" => "Read, edit and write with approval",
         "opencode" => "Tools denied",
+        "agy" => "Sandbox · agent policy",
         "acp" => "Host agent policy · one-time approvals",
         _ => return Err("unknown catalog provider".into()),
     };
@@ -70,12 +71,15 @@ fn model_options(provider: &str, response: &Value) -> Vec<Value> {
             let Some(name) = model["model"].as_str().filter(|s| s.len() <= 256) else {
                 continue;
             };
-            for entry in items(&model["supportedReasoningEfforts"]) {
-                if let Some(effort) = entry["reasoningEffort"].as_str()
-                    && engine::valid_effort(provider, effort)
-                    && !efforts.contains(&effort)
-                {
-                    efforts.push(effort);
+            // Antigravity encodes effort in the model ID.
+            if provider != "agy" {
+                for entry in items(&model["supportedReasoningEfforts"]) {
+                    if let Some(effort) = entry["reasoningEffort"].as_str()
+                        && engine::valid_effort(provider, effort)
+                        && !efforts.contains(&effort)
+                    {
+                        efforts.push(effort);
+                    }
                 }
             }
             name.to_owned()
@@ -165,6 +169,22 @@ mod tests {
             .map(|i| json!({"model":format!("m{i}")}))
             .collect();
         assert_eq!(model_options("codex", &json!({"data":many})).len(), LIMIT);
+    }
+
+    #[test]
+    fn agy_effort_stays_in_the_model_id() {
+        let response = json!({"data":[
+            {"model":"gemini-4-neon-high","supportedReasoningEfforts":[{"reasoningEffort":"low"}]},
+            {"model":"gemini-4-neon-high"},
+            {"model":"gemini-4-neon-low"}
+        ]});
+        assert_eq!(
+            model_options("agy", &response),
+            vec![
+                json!({"id":"gemini-4-neon-high","efforts":[]}),
+                json!({"id":"gemini-4-neon-low","efforts":[]})
+            ]
+        );
     }
 
     #[test]

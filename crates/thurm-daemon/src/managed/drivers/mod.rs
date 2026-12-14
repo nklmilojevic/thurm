@@ -9,6 +9,7 @@ use std::{
     sync::mpsc::Receiver,
 };
 mod acp;
+mod agy;
 mod codex;
 mod pi;
 mod sdk;
@@ -51,7 +52,7 @@ fn program(name: &str) -> Result<PathBuf, String> {
 }
 
 fn command(id: &str) -> Result<Command, String> {
-    let mut cmd = match id {
+    let cmd = match id {
         "codex" => {
             let mut cmd = Command::new(program("codex")?);
             cmd.args([
@@ -83,6 +84,16 @@ fn command(id: &str) -> Result<Command, String> {
             pi::restrict_tools(&mut cmd);
             cmd
         }
+        "agy" => {
+            let mut cmd = Command::new(program("agy")?);
+            cmd.args([
+                "acp",
+                "--sandbox",
+                "--include-default-customizations=false",
+                "--disable-telemetry",
+            ]);
+            cmd
+        }
         "acp" => {
             let args: Vec<String> =
                 serde_json::from_str(&env::var("THURM_ACP_COMMAND").unwrap_or_default())
@@ -98,6 +109,10 @@ fn command(id: &str) -> Result<Command, String> {
         "claude" | "opencode" => sdk::command(id)?,
         _ => return Err("unknown managed provider".into()),
     };
+    prepare(cmd)
+}
+
+fn prepare(mut cmd: Command) -> Result<Command, String> {
     // Avoid relative PATH entries even for interpreters used by host shims.
     let path = env::join_paths(thurm_config::host_tool_dirs()).map_err(|_| "invalid host PATH")?;
     cmd.current_dir("/")
@@ -126,6 +141,8 @@ const PROVIDERS: &[(&str, &str, &[&str])] = &[
     // Only Pi disables all tools, including extensions and MCP.
     ("pi", "Pi", &["steer", "effort", "usage", "scoped_delegate"]),
     ("opencode", "OpenCode", &["usage"]),
+    // Clients select the first available provider for an empty draft.
+    ("agy", "Antigravity", &["approval", "tools"]),
 ];
 
 struct StoragePolicy {
@@ -155,7 +172,7 @@ impl StoragePolicy {
         for provider in &mut providers {
             let id = provider["id"].as_str().unwrap_or_default();
             if !self.native(id) {
-                if id == "acp" {
+                if matches!(id, "acp" | "agy") {
                     provider["available"] = json!(false);
                 }
                 if let Some(caps) = provider["capabilities"].as_array_mut() {
@@ -168,6 +185,9 @@ impl StoragePolicy {
 
     fn apply(&self, id: &str, input: &mut Value) -> Outcome {
         if !self.native(id) {
+            if id == "agy" {
+                return Err("Antigravity requires persistent chat history".into());
+            }
             if id == "acp" {
                 return Err("memory-only ACP requires THURM_MANAGED_ACP_EPHEMERAL=1".into());
             }
@@ -333,20 +353,24 @@ fn restrict_paths(cmd: &mut Command, cwd: &Path, roots: &[PathBuf]) -> Outcome {
 fn native_directory(cmd: &mut Command, id: &str, cwd: &Path) {
     // App Server and SDKs select the directory in their native session API.
     // Start those runtimes outside the project to avoid implicit config loading.
-    if matches!(id, "acp" | "pi") {
+    if matches!(id, "acp" | "agy" | "pi") {
         cmd.current_dir(cwd).env("PWD", cwd);
     }
 }
 
 pub(super) fn discover(input: &Value, roots: &[PathBuf]) -> Result<(Value, Value), String> {
     let id = field(input, "provider")?;
-    if !matches!(id, "codex" | "pi") {
-        return Err("provider discovery unavailable".into());
-    }
     let cwd = Path::new(field(input, "cwd")?);
-    let mut cmd = command(id)?;
+    let mut cmd = match id {
+        "codex" | "pi" => command(id)?,
+        "agy" => prepare(Command::new(program("agy")?))?,
+        _ => return Err("provider discovery unavailable".into()),
+    };
     // A nested pane must not make a project-local executable look external.
     restrict_paths(&mut cmd, cwd, roots)?;
+    if id == "agy" {
+        return agy::discover(&mut cmd);
+    }
     let write = codex::write_enabled();
     if id == "codex" {
         codex::configure(&mut cmd, cwd, write.then(codex::managed_home).transpose()?)?;
@@ -404,7 +428,7 @@ pub(crate) fn run_in_roots(
     }
     if !input["native_id"].is_null() {
         let native = field(&input, "native_id")?;
-        let valid = if id == "acp" {
+        let valid = if matches!(id, "acp" | "agy") {
             acp::valid_session_id(native)
         } else {
             identifier(native)
@@ -450,7 +474,7 @@ pub(crate) fn run_in_roots(
     let mut process = Process::start(&mut cmd, controls)?;
     match id {
         "codex" => codex::run(&mut process, &input, &mut emit, write),
-        "acp" => acp::run(&mut process, &input, &mut emit),
+        "acp" | "agy" => acp::run(&mut process, &input, &mut emit),
         "pi" => pi::run(&mut process, &input, &mut emit),
         _ => sdk::run(&mut process, &input, &mut emit),
     }

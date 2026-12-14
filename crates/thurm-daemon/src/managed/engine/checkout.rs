@@ -1,8 +1,9 @@
+use super::super::run_command;
 use super::*;
 use std::fs::File;
 use std::os::fd::{AsRawFd, FromRawFd};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::os::unix::{fs::DirBuilderExt, process::CommandExt};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -589,60 +590,7 @@ fn command(cwd: &str, args: &[&str]) -> Result<(i32, Vec<u8>), String> {
     } else {
         64 * 1024
     };
-    run_command(&mut cmd, Duration::from_secs(5), limit)
-}
-
-fn run_command(
-    cmd: &mut Command,
-    timeout: Duration,
-    limit: usize,
-) -> Result<(i32, Vec<u8>), String> {
-    cmd.stdout(Stdio::piped()).process_group(0);
-    let mut child = crate::pty::spawn_locked(cmd).map_err(|_| "cannot launch Git")?;
-    let start = Instant::now();
-    let mut bytes = Vec::new();
-    let mut pipe = child.stdout.take().unwrap();
-    let result = (|| {
-        if unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, libc::O_NONBLOCK) } < 0 {
-            return Err("Git pipe error");
-        }
-        let mut buf = [0; 8192];
-        loop {
-            if start.elapsed() > timeout {
-                return Err("Git operation timed out");
-            }
-            match pipe.read(&mut buf) {
-                Ok(0) => {
-                    if let Ok(Some(status)) = child.try_wait() {
-                        return Ok(status);
-                    }
-                }
-                Ok(n) => {
-                    if bytes.len() + n > limit {
-                        return Err("Git output too large");
-                    }
-                    bytes.extend_from_slice(&buf[..n]);
-                    continue;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                Err(_) => return Err("Git read failed"),
-            }
-            thread::sleep(Duration::from_millis(5));
-        }
-    })();
-    match result {
-        // try_wait reaped the leader. Never signal its ID again, even if
-        // the exit was due to a signal.
-        Ok(status) => Ok((status.code().ok_or("Git terminated")?, bytes)),
-        Err(err) => {
-            // The unreaped leader still owns this process group ID.
-            unsafe {
-                libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
-            }
-            let _ = child.wait();
-            Err(err.into())
-        }
-    }
+    run_command(&mut cmd, Duration::from_secs(5), limit, "Git")
 }
 
 #[cfg(test)]
@@ -1319,7 +1267,7 @@ mod tests {
         cmd.current_dir(&repo.0)
             .args(["-c", "(touch ready; sleep 1; touch escaped) & wait"]);
         assert_eq!(
-            run_command(&mut cmd, Duration::from_millis(400), 64 * 1024).unwrap_err(),
+            run_command(&mut cmd, Duration::from_millis(400), 64 * 1024, "Git").unwrap_err(),
             "Git operation timed out"
         );
         assert!(repo.0.join("ready").exists());
