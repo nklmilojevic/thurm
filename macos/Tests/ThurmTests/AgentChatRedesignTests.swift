@@ -1185,35 +1185,30 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertEqual(state.capturedNoSetupFlags, [true])
 
         // 1b. Remote SSH host WITHOUT an explicit user-chosen local checkout ALWAYS fails closed
-        //     (.unverifiedRemoteRepositoryRoot), even when the remote daemon advertises "exact-git-root"
-        //     and even if an identically named local directory exists on the Mac.
+        //     (.unverifiedRemoteRepositoryRoot), even if an identically named local directory exists on the Mac.
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("thurm-remote-collision-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: tempRoot) }
 
-        for hasExact in [false, true] {
-            for (cwd, root) in [
-                ("/Users/dev/my-repo /remote-only-subdir", "/Users/dev/my-repo "),
-                ("/Users/dev/my-repo /remote-only-subdir", "/Users/dev/my-repo"),
-                ("/symlink/subdir", "/Users/dev/my-repo"),
-                ("\(tempRoot.path)/subdir", tempRoot.path),
-            ] {
-                XCTAssertThrowsError(try AgentLauncherService.resolveWorktreeSourceDirectory(
-                    host: testHost,
-                    info: try makePaneInfo(host: testHost, id: 10, agentKind: nil, cwd: cwd, gitRoot: root),
-                    hasExactGitRoot: hasExact,
-                    explicitLocalRepoPath: nil
-                )) { err in
-                    XCTAssertEqual(err as? AgentLauncherError, .unverifiedRemoteRepositoryRoot)
-                }
+        for (cwd, root) in [
+            ("/Users/dev/my-repo /remote-only-subdir", "/Users/dev/my-repo "),
+            ("/Users/dev/my-repo /remote-only-subdir", "/Users/dev/my-repo"),
+            ("/symlink/subdir", "/Users/dev/my-repo"),
+            ("\(tempRoot.path)/subdir", tempRoot.path),
+        ] {
+            XCTAssertThrowsError(try AgentLauncherService.resolveWorktreeSourceDirectory(
+                host: testHost,
+                info: try makePaneInfo(host: testHost, id: 10, agentKind: nil, cwd: cwd, gitRoot: root),
+                explicitLocalRepoPath: nil
+            )) { err in
+                XCTAssertEqual(err as? AgentLauncherError, .unverifiedRemoteRepositoryRoot)
             }
         }
         // Whitespace-only explicit local path also fails closed on remote hosts.
         XCTAssertThrowsError(try AgentLauncherService.resolveWorktreeSourceDirectory(
             host: testHost,
             info: try makePaneInfo(host: testHost, id: 10, agentKind: nil, cwd: "/srv/repo", gitRoot: "/srv/repo"),
-            hasExactGitRoot: true,
             explicitLocalRepoPath: "   "
         )) { err in
             XCTAssertEqual(err as? AgentLauncherError, .unverifiedRemoteRepositoryRoot)
@@ -1229,7 +1224,6 @@ final class AgentChatRedesignTests: XCTestCase {
         let resolvedExplicit = try AgentLauncherService.resolveWorktreeSourceDirectory(
             host: testHost,
             info: try makePaneInfo(host: testHost, id: 10, agentKind: nil, cwd: "/home/user/link-to-repo/sub", gitRoot: "/srv/repos/actual-repo"),
-            hasExactGitRoot: false,
             explicitLocalRepoPath: explicitSpacedLocal
         )
         XCTAssertEqual(resolvedExplicit, explicitSpacedLocal)
@@ -2644,21 +2638,56 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertFalse(state.isLoadingOptions)
         XCTAssertEqual(state.loadedConnectionEpoch, 2, "Stale epoch-3 load after disconnect must not stamp loadedConnectionEpoch")
         XCTAssertEqual(state.options.map(\.preset), ["codex"], "Stale epoch-3 load after disconnect must not overwrite options")
+
+        // Connected epoch bump while an epoch-4 load is in flight (transport stays connected, epoch advances to 5):
+        // failed ListAgentLaunchOptions must ALSO bail before ListAgentPresets fallback and never overwrite options.
+        gate.connected = true
+        gate.epoch = 4
+        gate.requestedMethods.removeAll()
+        var task4: Task<Void, Never>?
+        await withCheckedContinuation { cont in
+            gate.startedCont = cont
+            task4 = Task { @MainActor in
+                defer {
+                    gate.startedCont?.resume()
+                    gate.startedCont = nil
+                }
+                await state.loadOptions(for: testHost, service: service)
+            }
+        }
+        guard gate.heldCompletions.count == 1 else {
+            XCTFail("Expected in-flight epoch-4 request")
+            await task4?.value
+            return
+        }
+        gate.epoch = 5
+        let complete4 = gate.heldCompletions.removeFirst()
+        complete4(nil)
+        await task4?.value
+        XCTAssertEqual(gate.requestedMethods, ["ListAgentLaunchOptions"], "Connected epoch-bumped fetchOptions must bail before ListAgentPresets fallback")
+        XCTAssertFalse(state.isLoadingOptions)
+        XCTAssertEqual(state.loadedConnectionEpoch, 2, "Epoch-bumped load must not stamp stale epoch")
+        XCTAssertEqual(state.options.map(\.preset), ["codex"], "Epoch-bumped load must not overwrite options")
     }
 
     func testAgentPromptQueuePostDisconnectResumeSeedsStatusAndSendNextNowClearsPauseImmediately() throws {
         let queue = AgentPromptQueue.shared
         let pane = PaneKey(testHost, 9410)
         var status: AgentStatus = .working
+        var permission: UInt64? = nil
         var connected = true
         var sent: [String] = []
+        var refreshCalls = 0
         var heldCompletion: (@MainActor @Sendable (Result<Void, Error>) -> Void)?
         var holdSubmit = false
+        let prevRefresh = queue.refreshPaneInfo
+        defer { queue.refreshPaneInfo = prevRefresh }
 
         queue.isConnected = { _ in connected }
         queue.agentForPane = { _ in
-            AgentState(name: "Claude", kind: "claude", status: status)
+            AgentState(name: "Claude", kind: "claude", status: status, permission: permission)
         }
+        queue.refreshPaneInfo = { _ in refreshCalls += 1 }
         queue.submitPrompt = { _, text, _, completion in
             if holdSubmit {
                 heldCompletion = { res in
@@ -2741,11 +2770,68 @@ final class AgentChatRedesignTests: XCTestCase {
         holdSubmit = false
         sent.removeAll()
         status = .working
+        permission = nil
         queue.enqueueOrSend(pane: pane, locationLabel: "c.swift:L1", promptText: "Seeded on enqueue", singleLineFallback: "Seeded on enqueue")
         XCTAssertEqual(queue.state(for: pane).queued.map(\.promptText), ["Seeded on enqueue"])
         status = .idle
         queue.handlePaneInfoUpdated(try makePaneInfo(id: 9410, status: "Idle"))
         XCTAssertEqual(sent, ["Seeded on enqueue"], "enqueueOrSend must seed lastObservedStatus when unseeded so .working -> .idle drains")
+
+        // 7. dispatch() busy-race failure with unseeded lastObservedStatus seeds busy status/permission without scheduling refreshPaneInfo.
+        queue.clearPane(pane)
+        sent.removeAll()
+        refreshCalls = 0
+        status = .idle
+        permission = nil
+        holdSubmit = true
+        queue.enqueueOrSend(pane: pane, locationLabel: "d.swift:L1", promptText: "Busy race unseeded", singleLineFallback: "Busy race unseeded")
+        status = .working
+        heldCompletion?(.failure(NSError(domain: "test", code: 2, userInfo: [NSLocalizedDescriptionKey: "the agent is working"])))
+        heldCompletion = nil
+        XCTAssertEqual(refreshCalls, 0, "Known busy agent on dispatch() busy failure must seed baseline instead of refreshing")
+        XCTAssertEqual(queue.state(for: pane).queued.map(\.promptText), ["Busy race unseeded"])
+        holdSubmit = false
+        status = .idle
+        queue.handlePaneInfoUpdated(try makePaneInfo(id: 9410, status: "Idle"))
+        XCTAssertEqual(sent, ["Busy race unseeded"], "Seeded .working from dispatch() busy failure must allow subsequent .idle to drain")
+
+        // 8. Stale non-busy baseline (.idle) in lastObservedStatus while agentForPane already reports .needsInput + permission:
+        //    both enqueueOrSend and dispatch() busy failure must sync the busy baseline so subsequent .idle drains without refreshPaneInfo.
+        queue.clearPane(pane)
+        sent.removeAll()
+        refreshCalls = 0
+        status = .idle
+        permission = nil
+        queue.handlePaneInfoUpdated(try makePaneInfo(id: 9410, status: "Idle"))
+        // Simulate SessionManager updating panes[pane] directly to .needsInput + permission without notifying queue.
+        status = .needsInput
+        permission = 42
+        queue.enqueueOrSend(pane: pane, locationLabel: "e.swift:L1", promptText: "Stale idle enqueue", singleLineFallback: "Stale idle enqueue")
+        XCTAssertEqual(queue.state(for: pane).queued.map(\.promptText), ["Stale idle enqueue"])
+        status = .idle
+        permission = nil
+        queue.handlePaneInfoUpdated(try makePaneInfo(id: 9410, status: "Idle"))
+        XCTAssertEqual(sent, ["Stale idle enqueue"], "enqueueOrSend must overwrite stale .idle baseline when agentForPane is busy")
+
+        // Same stale .idle baseline scenario on dispatch() busy-race recovery with permission.
+        queue.clearPane(pane)
+        sent.removeAll()
+        refreshCalls = 0
+        status = .idle
+        permission = nil
+        queue.handlePaneInfoUpdated(try makePaneInfo(id: 9410, status: "Idle"))
+        holdSubmit = true
+        queue.enqueueOrSend(pane: pane, locationLabel: "f.swift:L1", promptText: "Stale idle dispatch busy", singleLineFallback: "Stale idle dispatch busy")
+        status = .needsInput
+        permission = 77
+        heldCompletion?(.failure(NSError(domain: "test", code: 2, userInfo: [NSLocalizedDescriptionKey: "the agent is working"])))
+        heldCompletion = nil
+        XCTAssertEqual(refreshCalls, 0)
+        holdSubmit = false
+        status = .idle
+        permission = nil
+        queue.handlePaneInfoUpdated(try makePaneInfo(id: 9410, status: "Idle"))
+        XCTAssertEqual(sent, ["Stale idle dispatch busy"], "dispatch() busy failure must overwrite stale .idle baseline when agentForPane is busy")
     }
 
     func testAgentStreamStoreHostResyncDeferredErrorResumeAndOverlappingSendTokens() throws {
@@ -2865,9 +2951,16 @@ final class AgentChatRedesignTests: XCTestCase {
 
         let host: HostId = "mode-reconnect-host"
         let pane = PaneKey(host, 9601)
+        let coldPane = PaneKey(host, 9602)
         let store = AgentStreamStore.shared
-        defer { store.discardTerminalDrafts(for: host) }
+        defer {
+            store.clearPane(pane)
+            store.clearPane(coldPane)
+            store.discardTerminalDrafts(for: host)
+            store.noteHostResynced(host)
+        }
         store.notePaneInfoUpdated(try makePaneInfo(host: host, id: 9601, agentKind: nil, cwd: "/srv/repo", gitRoot: "/srv/repo"))
+        store.notePaneInfoUpdated(try makePaneInfo(host: host, id: 9602, agentKind: nil, cwd: "/srv/repo", gitRoot: "/srv/repo"))
 
         @MainActor final class ModeReconnectState {
             var connected = true
@@ -2909,7 +3002,7 @@ final class AgentChatRedesignTests: XCTestCase {
             cachedPresets: { _ in
                 [AgentPreset(name: "Claude", command: ["claude"])]
             },
-            paneInfo: { _ in try? self.makePaneInfo(host: host, id: 9601, agentKind: nil, cwd: "/srv/repo", gitRoot: "/srv/repo") },
+            paneInfo: { p in try? self.makePaneInfo(host: host, id: p.id, agentKind: nil, cwd: "/srv/repo", gitRoot: "/srv/repo") },
             gridMetrics: { _ in (120, 36, 8, 16) },
             prepareWorktree: { _, _, _, _ in self.sampleTaskRecord() },
             cleanupWorktreeTask: { _, _ in nil },
@@ -2920,6 +3013,28 @@ final class AgentChatRedesignTests: XCTestCase {
         )
         let prefs = AgentLauncherPreferences(defaults: defaults)
         let service = AgentLauncherService(transport: transport, preferences: prefs)
+
+        // 0. Cold offline start: loadOptions while disconnected caches offline fallback presets
+        //    (loadedConnectionEpoch == nil, loadedViaOfflineFallback == true). launchAgentFromDraft
+        //    must stay gated while offline AND after connecting at epoch 1 until epoch-1 options load.
+        state.connected = false
+        let coldVM = AgentChatPaneViewModel(pane: coldPane, store: store)
+        await coldVM.launcherState.loadOptions(for: host, service: service)
+        XCTAssertNil(coldVM.launcherState.loadedConnectionEpoch)
+        XCTAssertTrue(coldVM.launcherState.loadedViaOfflineFallback)
+        XCTAssertNil(coldVM.launchAgentFromDraft(service: service), "Cold offline start must block launch while disconnected")
+
+        state.connected = true
+        state.epoch = 1
+        XCTAssertFalse(coldVM.launcherState.hasOptionsForCurrentEpoch(1))
+        XCTAssertNil(coldVM.launchAgentFromDraft(service: service), "Cold offline start must block launch until epoch-1 options load")
+        XCTAssertEqual(state.createPaneCalls, 0)
+
+        await coldVM.launcherState.loadOptions(for: host, service: service)
+        XCTAssertFalse(coldVM.launcherState.loadedViaOfflineFallback)
+        XCTAssertEqual(coldVM.launcherState.loadedConnectionEpoch, 1)
+        XCTAssertTrue(coldVM.launcherState.hasOptionsForCurrentEpoch(1))
+
         let vm = AgentChatPaneViewModel(pane: pane, store: store)
 
         // 1. Connected at epoch 1: load options and select Plan mode.
@@ -3002,6 +3117,48 @@ final class AgentChatRedesignTests: XCTestCase {
         } catch let err as AgentLauncherError {
             XCTAssertEqual(err, .unsupportedMode(.plan, "Claude"))
         }
+
+        // 6. Explicitly choosing Standard mode recovers cleanly and clears errorMessage.
+        vm.launcherState.selectMode(.standard)
+        XCTAssertEqual(vm.launcherState.selectedMode, .standard)
+        XCTAssertTrue(vm.launcherState.isSelectedModeSupported)
+        XCTAssertNil(vm.launcherState.errorMessage, "Selecting a supported recovery mode must clear stale errorMessage")
+
+        // 7. Empty reload ([claude(.plan)] -> [] -> [claude([.standard])]) and automatic preset fallback
+        //    (claude unavailable -> codex([.standard])) must NEVER silently escalate read-only .plan to .standard,
+        //    while .fullAccess DOES reset to .standard on preset fallback.
+        let claudeWithPlan = AgentLaunchOption(kind: "claude", name: "Claude", preset: "claude", available: true, modes: [.standard, .plan, .fullAccess])
+        let claudeStandardOnly = AgentLaunchOption(kind: "claude", name: "Claude", preset: "claude", available: true, modes: [.standard])
+        let claudeUnavailable = AgentLaunchOption(kind: "claude", name: "Claude", preset: "claude", available: false, modes: [.standard, .plan])
+        let codexStandardOnly = AgentLaunchOption(kind: "codex", name: "Codex", preset: "codex", available: true, modes: [.standard])
+
+        let reloadState = AgentLauncherState()
+        reloadState.applyOptions([claudeWithPlan], host: host, preferences: prefs)
+        reloadState.selectMode(.plan)
+        XCTAssertEqual(reloadState.selectedMode, .plan)
+
+        // Empty reload -> non-empty single-mode reload must preserve .plan and flag unsupported.
+        reloadState.applyOptions([], host: host, preferences: prefs)
+        XCTAssertEqual(reloadState.selectedMode, .plan)
+        reloadState.applyOptions([claudeStandardOnly], host: host, preferences: prefs)
+        XCTAssertEqual(reloadState.selectedMode, .plan, "Empty reload followed by single-mode reload must never silently escalate .plan to .standard")
+        XCTAssertFalse(reloadState.isSelectedModeSupported)
+
+        // Automatic fallback from unavailable claude to codex must also preserve .plan.
+        reloadState.applyOptions([claudeWithPlan], host: host, preferences: prefs)
+        reloadState.selectMode(.plan)
+        reloadState.applyOptions([claudeUnavailable, codexStandardOnly], host: host, preferences: prefs)
+        XCTAssertEqual(reloadState.selectedPreset, "codex")
+        XCTAssertEqual(reloadState.selectedMode, .plan, "Automatic preset fallback must never silently escalate .plan to .standard")
+        XCTAssertFalse(reloadState.isSelectedModeSupported)
+
+        // By contrast, .fullAccess DOES still reset to .standard when preset falls back.
+        reloadState.applyOptions([claudeWithPlan], host: host, preferences: prefs)
+        reloadState.selectMode(.fullAccess)
+        XCTAssertEqual(reloadState.selectedMode, .fullAccess)
+        reloadState.applyOptions([claudeUnavailable, codexStandardOnly], host: host, preferences: prefs)
+        XCTAssertEqual(reloadState.selectedPreset, "codex")
+        XCTAssertEqual(reloadState.selectedMode, .standard, "Automatic preset fallback must reset .fullAccess to .standard")
     }
 
     func testRemoteWorktreeLauncherStateRequiresExplicitLocalCheckoutAndResetsOnHostSwitch() throws {
@@ -3041,8 +3198,12 @@ final class AgentChatRedesignTests: XCTestCase {
 
     func testDiscardTerminalDraftsOnHostRemovalClearsQueuesAndKeepsMetadataGateClosedUntilResync() throws {
         let host: HostId = "removed-and-readded-host"
+        let otherHost: HostId = "unrelated-surviving-host"
         let pane = PaneKey(host, 9701)
+        let paneDirect = PaneKey(host, 9702)
+        let otherPane = PaneKey(otherHost, 9703)
         let store = AgentStreamStore.shared
+        let promptQueue = AgentPromptQueue.shared
 
         var connected = true
         var epoch = 1
@@ -3066,26 +3227,79 @@ final class AgentChatRedesignTests: XCTestCase {
             store.requestAsync = prevRequest
             store.isConnected = prevConnected
             store.connectionEpoch = prevEpoch
+            store.clearPane(pane)
+            store.clearPane(paneDirect)
             store.discardTerminalDrafts(for: host)
             store.noteHostResynced(host)
+            promptQueue.clearHost(host)
+            promptQueue.clearHost(otherHost)
             SessionManager.shared.panes.removeValue(forKey: pane)
+            SessionManager.shared.panes.removeValue(forKey: paneDirect)
         }
 
-        // 1. Seed a busy pane and queue two prompts on the original host.
+        // 1. Mount a registered AgentChatPaneViewModel BEFORE clearHost + discardTerminalDrafts,
+        //    seed a busy pane, and queue two prompts on the original host.
+        let mountedVM = AgentChatPaneViewModel(pane: pane, store: store)
+        store.registerStreamObserver(mountedVM, for: pane)
+        defer { store.unregisterStreamObserver(mountedVM, for: pane) }
         store.notePaneInfoUpdated(try makePaneInfo(host: host, id: 9701, status: "Working", sessionId: "orig-s1"))
         store.queuePrompt(pane: pane, text: "Old host prompt 1", attachments: [])
         store.queuePrompt(pane: pane, text: "Old host prompt 2", attachments: [])
         XCTAssertEqual(store.promptQueue(for: pane).items.count, 2)
-        XCTAssertEqual(store.paneState(for: pane).promptQueue.items.count, 2)
+        XCTAssertEqual(mountedVM.paneState.promptQueue.items.count, 2)
 
-        // 2. Permanent host removal (clearHost + discardTerminalDrafts) must clear all queued prompts
-        //    and keep the fresh-metadata gate closed for this HostId.
+        // 2. Permanent host removal (clearHost followed by discardTerminalDrafts) must clear all queued
+        //    prompts AND rebind the mounted viewModel's paneState via livePaneState so no ghost queue remains.
         connected = false
         store.clearHost(host)
+        XCTAssertEqual(mountedVM.paneState.promptQueue.items.count, 2, "Transient disconnect preserves paused queue")
         store.discardTerminalDrafts(for: host)
         XCTAssertTrue(store.promptQueue(for: pane).isEmpty, "Permanent host removal must discard queued prompts")
         XCTAssertNil(store.queuedPrompts[pane])
-        XCTAssertTrue(store.paneState(for: pane).promptQueue.isEmpty)
+        XCTAssertTrue(
+            mountedVM.paneState.promptQueue.isEmpty,
+            "discardTerminalDrafts after clearHost must rebind mounted AgentChatPaneViewModel observers to an empty queue"
+        )
+
+        // 2b. Direct discardTerminalDrafts WITHOUT a prior clearHost must also clear mounted observer state.
+        let directVM = AgentChatPaneViewModel(pane: paneDirect, store: store)
+        store.registerStreamObserver(directVM, for: paneDirect)
+        defer { store.unregisterStreamObserver(directVM, for: paneDirect) }
+        connected = true
+        store.noteHostResynced(host)
+        store.notePaneInfoUpdated(try makePaneInfo(host: host, id: 9702, status: "Working", sessionId: "orig-s2"))
+        store.queuePrompt(pane: paneDirect, text: "Direct discard prompt", attachments: [])
+        XCTAssertEqual(directVM.paneState.promptQueue.items.count, 1)
+        store.discardTerminalDrafts(for: host)
+        XCTAssertTrue(directVM.paneState.promptQueue.isEmpty, "Direct discardTerminalDrafts must clear mounted paneState queue")
+
+        // 2c. Sibling AgentPromptQueue.clearHost(host) purges diff review queues, fails in-flight dispatches
+        //     with "Host removed", and leaves unrelated hosts untouched.
+        var inFlightResult: AgentPromptQueue.EnqueueResult?
+        var queueBusy = false
+        promptQueue.isConnected = { _ in true }
+        promptQueue.agentForPane = { p in
+            AgentState(name: "Claude", kind: "claude", status: (p == otherPane || queueBusy) ? .working : .idle)
+        }
+        promptQueue.submitPrompt = { _, _, _, _ in
+            // Hold in-flight to verify clearHost rejects it with "Host removed".
+        }
+        promptQueue.enqueueOrSend(pane: pane, locationLabel: "a.swift:L1", promptText: "In-flight review", singleLineFallback: "In-flight review") { result in
+            inFlightResult = result
+        }
+        queueBusy = true
+        promptQueue.enqueueOrSend(pane: pane, locationLabel: "a.swift:L2", promptText: "Queued review", singleLineFallback: "Queued review")
+        promptQueue.enqueueOrSend(pane: otherPane, locationLabel: "b.swift:L1", promptText: "Surviving host review", singleLineFallback: "Surviving host review")
+        XCTAssertTrue(promptQueue.state(for: pane).isSending)
+        XCTAssertEqual(promptQueue.state(for: pane).queued.count, 1)
+        XCTAssertEqual(promptQueue.state(for: otherPane).queued.count, 1)
+
+        promptQueue.clearHost(host)
+        XCTAssertEqual(inFlightResult, .rejected("Host removed"))
+        XCTAssertTrue(promptQueue.state(for: pane).queued.isEmpty)
+        XCTAssertFalse(promptQueue.state(for: pane).isSending)
+        XCTAssertNil(promptQueue.state(for: pane).failedPrompt)
+        XCTAssertEqual(promptQueue.state(for: otherPane).queued.map(\.promptText), ["Surviving host review"])
 
         // 3. Re-add a replacement host under the same HostId: SessionManager.shared.panes has Idle
         //    metadata, but noteHostResynced has NOT fired yet -> queue dispatch MUST stay gated!

@@ -2678,6 +2678,7 @@ final class AgentStreamStore: ObservableObject {
             .union(sendingPanes)
             .union(drainInFlight)
             .union(paneStates.keys)
+            .union(streamObservers.keys)
         for key in hostKeys where key.host == host {
             queueDrainGeneration[key, default: 0] &+= 1
             inFlightQueuedSends.removeValue(forKey: key)
@@ -2690,7 +2691,7 @@ final class AgentStreamStore: ObservableObject {
             activeSendTokens.removeValue(forKey: key)
             sendingPanes.remove(key)
             drainInFlight.remove(key)
-            if let state = paneStates[key] {
+            if let state = livePaneState(for: key) {
                 state.setPromptQueue(.empty)
                 state.setIsSending(false)
                 state.setIsEditingQueuedPrompt(false)

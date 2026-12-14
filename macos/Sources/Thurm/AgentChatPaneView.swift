@@ -659,12 +659,15 @@ final class AgentChatPaneViewModel: ObservableObject {
             composerDraft.composerBannerError = msg
             return nil
         }
-        if let loadedEpoch = launcherState.loadedConnectionEpoch {
-            guard service.transport.isConnected(pane.host),
-                  service.transport.connectionEpoch(pane.host) == loadedEpoch,
-                  !launcherState.isLoadingOptions else {
-                return nil
-            }
+        guard !launcherState.isLoadingOptions, service.transport.isConnected(pane.host) else {
+            return nil
+        }
+        if launcherState.loadedViaOfflineFallback {
+            return nil
+        }
+        if let loadedEpoch = launcherState.loadedConnectionEpoch,
+           service.transport.connectionEpoch(pane.host) != loadedEpoch {
+            return nil
         }
         guard let option = launcherState.selectedOption, option.available else {
             let msg = launcherState.selectedOption.map { AgentLauncherError.unavailablePreset($0.name).localizedDescription }
@@ -5320,7 +5323,7 @@ private struct AgentMacComposerView: View {
                         }
                     }
                 }
-                if launcherState.availableModes.count > 1 {
+                if launcherState.availableModes.count > 1 || !launcherState.isSelectedModeSupported {
                     Section("Mode") {
                         ForEach(launcherState.availableModes) { mode in
                             Button(mode.displayLabel) { launcherState.selectMode(mode) }

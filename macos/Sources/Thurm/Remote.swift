@@ -2839,6 +2839,7 @@ final class RemoteHosts: ObservableObject {
             if error == nil {
                 AgentMediaLoader.shared.purgeHost(host)
                 AgentStreamStore.shared.discardTerminalDrafts(for: host)
+                AgentPromptQueue.shared.clearHost(host)
                 self.reports[host] = nil
                 self.busy[host] = nil
                 if self.sheet == .details(host) { self.sheet = nil }

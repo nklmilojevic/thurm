@@ -74,8 +74,8 @@
 //!   `ready`/`room` condvars) are leaf I/O synchronization locks; `quiesce_readers` checks
 //!   `pane.state` and `pane.pipe.state` sequentially (never nested).
 //! - `StateNotify::epoch` (`Daemon::state_notify`), `Daemon::shutdown_wake`,
-//!   `WorkerPool::state` (`crate::worker_pool`), and `Pane::clip_spool` are **strictly leaf locks**:
-//!   no other lock may ever be acquired while holding any of them.
+//!   `Daemon::git_shutdown_tx`, `WorkerPool::state` (`crate::worker_pool`), and `Pane::clip_spool`
+//!   are **strictly leaf locks**: no other lock may ever be acquired while holding any of them.
 
 mod active_size;
 mod agent_prompt;
@@ -4964,10 +4964,13 @@ impl Daemon {
     }
 
     pub(super) fn wake_shutdown_waiters(&self) {
-        let mut stop = self.shutdown_wake.0.lock();
-        *stop = true;
-        self.shutdown_wake.1.notify_all();
-        self.git_shutdown_tx.lock().take();
+        {
+            let mut stop = self.shutdown_wake.0.lock();
+            *stop = true;
+            self.shutdown_wake.1.notify_all();
+        }
+        let git_shutdown = self.git_shutdown_tx.lock().take();
+        drop(git_shutdown);
     }
 
     /// Sends `event` to every client (`ui_only`: the apps; the iOS app too, except for UI

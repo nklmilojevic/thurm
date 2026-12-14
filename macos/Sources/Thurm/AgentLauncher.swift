@@ -748,7 +748,6 @@ final class AgentLauncherService {
     nonisolated static func resolveWorktreeSourceDirectory(
         host: HostId,
         info: PaneInfo?,
-        hasExactGitRoot: Bool,
         explicitLocalRepoPath: String? = nil
     ) throws -> String {
         if host == localHost {
@@ -809,7 +808,6 @@ final class AgentLauncherService {
             let sourceDirectory = try Self.resolveWorktreeSourceDirectory(
                 host: host,
                 info: info,
-                hasExactGitRoot: transport.hasCapability(host, "exact-git-root"),
                 explicitLocalRepoPath: explicitLocalRepoPath
             )
             let record = try await transport.prepareWorktree(host, sourceDirectory, option.preset, skipProjectHooks)
@@ -950,6 +948,7 @@ final class AgentLauncherState {
     private(set) var isLoadingOptions = false
     private(set) var hasLoadedOnce = false
     private(set) var loadedConnectionEpoch: Int? = nil
+    private(set) var loadedViaOfflineFallback = false
     private(set) var loadedHost: HostId? = nil
     private var optionsLoadToken: UInt64 = 0
     var selectedPreset: String? = nil
@@ -1013,6 +1012,7 @@ final class AgentLauncherState {
         options = loaded
         hasLoadedOnce = true
         isLoadingOptions = false
+        loadedViaOfflineFallback = false
 
         let desiredPreset: String?
         if let current = selectedPreset, loaded.contains(where: { $0.preset == current && $0.available }) {
@@ -1027,11 +1027,12 @@ final class AgentLauncherState {
 
         if let opt = selectedOption {
             let presetChanged = desiredPreset != previousPreset
-            if presetChanged {
-                selectedMode = AgentLaunchRequest.clampMode(.standard, allowed: opt.allowedModes)
-            } else if selectedMode == .plan {
-                // Never silently escalate read-only Plan mode to Standard if a refreshed option list omits Plan.
+            if selectedMode == .plan {
+                // Never silently escalate read-only Plan mode to Standard on empty reloads,
+                // automatic preset fallback, or refreshed option lists that omit Plan.
                 selectedMode = .plan
+            } else if presetChanged {
+                selectedMode = AgentLaunchRequest.clampMode(.standard, allowed: opt.allowedModes)
             } else {
                 selectedMode = AgentLaunchRequest.clampMode(selectedMode, allowed: opt.allowedModes)
             }
@@ -1065,6 +1066,9 @@ final class AgentLauncherState {
 
     func selectMode(_ mode: AgentLaunchMode) {
         selectedMode = AgentLaunchRequest.clampMode(mode, allowed: availableModes)
+        if isSelectedModeSupported {
+            errorMessage = nil
+        }
     }
 
     func selectModel(_ model: String?) {
@@ -1097,6 +1101,7 @@ final class AgentLauncherState {
         }
         loadedConnectionEpoch = targetEpoch
         applyOptions(loaded, host: host, preferences: service.preferences)
+        loadedViaOfflineFallback = (targetEpoch == nil)
     }
 }
 
@@ -1120,19 +1125,31 @@ struct AgentMacNewChatLauncherView: View {
         return !root.isEmpty
     }
 
-    private func chooseExplicitLocalRepository() {
-        let panel = NSOpenPanel()
-        panel.canChooseDirectories = true
-        panel.canChooseFiles = false
-        panel.allowsMultipleSelection = false
-        panel.prompt = "Choose Checkout"
-        panel.message = "Choose the local Mac Git repository checkout to snapshot for the remote worktree."
-        if let existing = launcherState.explicitLocalRepositoryPath, !existing.isEmpty {
-            panel.directoryURL = URL(fileURLWithPath: existing)
-        }
-        if panel.runModal() == .OK, let url = panel.url {
-            launcherState.explicitLocalRepositoryPath = url.path
-            launcherState.errorMessage = nil
+    static func explicitLocalRepositoryOpenOptions(currentPath: String?) -> FilePanelService.OpenOptions {
+        let existing = currentPath ?? ""
+        return FilePanelService.OpenOptions(
+            message: "Choose the local Mac Git repository checkout to snapshot for the remote worktree.",
+            prompt: "Choose Checkout",
+            directoryURL: existing.isEmpty ? nil : URL(fileURLWithPath: existing),
+            allowsMultipleSelection: false,
+            canChooseFiles: false,
+            canChooseDirectories: true
+        )
+    }
+
+    func chooseExplicitLocalRepository(using filePanelService: FilePanelService = .shared) {
+        let state = launcherState
+        let targetHost = pane.host
+        let options = Self.explicitLocalRepositoryOpenOptions(currentPath: state.explicitLocalRepositoryPath)
+        filePanelService.open(options: options) { [weak state] urls in
+            guard let state,
+                  !state.isLaunching,
+                  state.loadedHost == nil || state.loadedHost == targetHost,
+                  let url = urls?.first else {
+                return
+            }
+            state.explicitLocalRepositoryPath = url.path
+            state.errorMessage = nil
         }
     }
 
@@ -1227,7 +1244,7 @@ struct AgentMacNewChatLauncherView: View {
                     }
 
                     HStack(spacing: 12) {
-                        if launcherState.availableModes.count > 1 {
+                        if launcherState.availableModes.count > 1 || !launcherState.isSelectedModeSupported {
                             VStack(alignment: .leading, spacing: 5) {
                                 Text("Mode")
                                     .font(.system(size: typography.metadata, weight: .semibold))
@@ -1309,9 +1326,17 @@ struct AgentMacNewChatLauncherView: View {
                     }
 
                         if !launcherState.isSelectedModeSupported, let opt = launcherState.selectedOption {
-                            Text(AgentLauncherError.unsupportedMode(launcherState.selectedMode, opt.name).localizedDescription)
-                                .font(.system(size: typography.scaled(10.5)))
-                                .foregroundStyle(Color(nsColor: chrome.warning))
+                            VStack(alignment: .leading, spacing: 6) {
+                                Text(AgentLauncherError.unsupportedMode(launcherState.selectedMode, opt.name).localizedDescription)
+                                    .font(.system(size: typography.scaled(10.5)))
+                                    .foregroundStyle(Color(nsColor: chrome.warning))
+                                Button("Switch to Standard mode") {
+                                    launcherState.selectMode(.standard)
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                                .disabled(launcherState.isLaunching)
+                            }
                         }
 
                         VStack(alignment: .leading, spacing: 5) {
@@ -1359,7 +1384,9 @@ struct AgentMacNewChatLauncherView: View {
                         } else if launcherState.workspaceMode == .newWorktree {
                             if pane.isRemote {
                                 HStack(spacing: 8) {
-                                    Button(action: chooseExplicitLocalRepository) {
+                                    Button {
+                                        chooseExplicitLocalRepository()
+                                    } label: {
                                         HStack(spacing: 5) {
                                             Image(systemName: "folder.badge.plus")
                                                 .font(.system(size: typography.scaled(10.5)))

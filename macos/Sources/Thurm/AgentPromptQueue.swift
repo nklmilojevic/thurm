@@ -151,9 +151,8 @@ final class AgentPromptQueue: ObservableObject {
                 completion?(.rejected("Review queue is full (max \(Self.maxQueuedPerPane) items)."))
                 return
             }
-            if isAgentBusy, lastObservedStatus[pane] == nil {
-                lastObservedStatus[pane] = agent.status
-                lastObservedPermission[pane] = agent.permission
+            if isAgentBusy {
+                syncBusyBaselineIfNeeded(for: pane, agent: agent)
             }
             current.queued.append(item)
             queues[pane] = current
@@ -363,6 +362,26 @@ final class AgentPromptQueue: ObservableObject {
         }
     }
 
+    func clearHost(_ host: HostId) {
+        let affectedPanes = Set(queues.keys.filter { $0.host == host })
+            .union(dispatchGenerations.keys.filter { $0.host == host })
+            .union(inFlightDispatches.keys.filter { $0.host == host })
+        var removedCompletions: [@MainActor () -> Void] = []
+        for pane in affectedPanes {
+            dispatchGenerations[pane] = (dispatchGenerations[pane] ?? 0) &+ 1
+            if let completion = inFlightDispatches.removeValue(forKey: pane)?.completion {
+                removedCompletions.append { completion(.rejected("Host removed")) }
+            }
+            queues.removeValue(forKey: pane)
+        }
+        lastObservedStatus = lastObservedStatus.filter { $0.key.host != host }
+        lastObservedPermission = lastObservedPermission.filter { $0.key.host != host }
+        lastRefreshRequestAt = lastRefreshRequestAt.filter { $0.key.host != host }
+        for notify in removedCompletions {
+            notify()
+        }
+    }
+
     func clearPane(_ pane: PaneKey) {
         dispatchGenerations[pane] = (dispatchGenerations[pane] ?? 0) &+ 1
         let inFlight = inFlightDispatches.removeValue(forKey: pane)
@@ -383,6 +402,17 @@ final class AgentPromptQueue: ObservableObject {
     }
 
     // MARK: Internals
+
+    private func syncBusyBaselineIfNeeded(for pane: PaneKey, agent: AgentState) {
+        let recordedStatus = lastObservedStatus[pane]
+        let recordedIsBusy = recordedStatus == .working || recordedStatus == .needsInput
+        if !recordedIsBusy {
+            lastObservedStatus[pane] = agent.status
+        }
+        if agent.permission != nil, lastObservedPermission[pane] != agent.permission {
+            lastObservedPermission[pane] = agent.permission
+        }
+    }
 
     private func dispatch(
         item: QueuedReviewPrompt,
@@ -443,12 +473,11 @@ final class AgentPromptQueue: ObservableObject {
                     }
                     self.queues[pane] = state
                     let knownAgent = self.agentForPane(pane)
-                    let knownStatus = knownAgent?.status
-                    if knownStatus == .working || knownStatus == .needsInput {
-                        if let knownAgent, self.lastObservedStatus[pane] == nil {
-                            self.lastObservedStatus[pane] = knownAgent.status
-                            self.lastObservedPermission[pane] = knownAgent.permission
-                        }
+                    let knownIsBusy = knownAgent.map {
+                        $0.status == .working || $0.status == .needsInput || $0.permission != nil
+                    } ?? false
+                    if let knownAgent, knownIsBusy {
+                        self.syncBusyBaselineIfNeeded(for: pane, agent: knownAgent)
                     } else {
                         self.schedulePaneInfoRefresh(for: pane)
                     }
