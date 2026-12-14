@@ -383,7 +383,7 @@ struct AgentLaunchOutcome: Equatable, Sendable {
 
 enum AgentLauncherError: LocalizedError, Equatable, Sendable {
     case notConnected(HostId)
-    case connectionSuperseded(HostId)
+    case connectionSuperseded(HostId, rollbackError: String? = nil)
     case noOptionSelected
     case unavailablePreset(String)
     case missingRepositoryPath
@@ -397,7 +397,10 @@ enum AgentLauncherError: LocalizedError, Equatable, Sendable {
         switch self {
         case .notConnected(let host):
             return "\(host) is not connected."
-        case .connectionSuperseded(let host):
+        case .connectionSuperseded(let host, let rollbackError):
+            if let rollbackError, !rollbackError.isEmpty {
+                return "Connection to \(host) changed while launching the agent (worktree rollback cleanup failed: \(rollbackError))."
+            }
             return "Connection to \(host) changed while launching the agent."
         case .noOptionSelected:
             return "Select an agent to start."
@@ -444,7 +447,7 @@ final class AgentLauncherService {
             _ preset: String,
             _ noSetup: Bool
         ) async throws -> TaskRecord
-        var cleanupWorktreeTask: @MainActor @Sendable (_ taskId: String, _ runTeardown: Bool) async -> Void
+        var cleanupWorktreeTask: @MainActor @Sendable (_ taskId: String, _ runTeardown: Bool) async -> String?
         var setTaskPane: @MainActor @Sendable (_ taskId: String, _ paneId: UInt64?) async throws -> Void
         var openLaunchedPaneInChat: @MainActor @Sendable (_ sourcePane: PaneKey, _ newPane: PaneKey) -> Void
         /// Surfaces an undelivered/unconfirmed initial prompt into the destination tab (live or parked).
@@ -503,12 +506,17 @@ final class AgentLauncherService {
                 )
             },
             cleanupWorktreeTask: { id, runTeardown in
-                _ = try? await TasksStore.shared.cleanup(
-                    id: id,
-                    force: false,
-                    runTeardown: runTeardown,
-                    deferOnOffline: true
-                )
+                do {
+                    _ = try await TasksStore.shared.cleanup(
+                        id: id,
+                        force: false,
+                        runTeardown: runTeardown,
+                        deferOnOffline: true
+                    )
+                    return nil
+                } catch {
+                    return error.localizedDescription
+                }
             },
             setTaskPane: { taskId, paneId in
                 _ = try await TasksStore.shared.setPane(id: taskId, pane: paneId)
@@ -721,13 +729,15 @@ final class AgentLauncherService {
         case ambiguous(String)
     }
 
-    /// Resolves the source directory passed to `TasksStore.prepare` for a `.newWorktree` launch.
-    /// - Local panes pass unmodified `PaneInfo.cwd` (falling back to `git.root`).
-    /// - Remote panes on legacy daemons without `"exact-git-root"` fail closed unconditionally
-    ///   (never validating a trimmed root against a logical `cwd` that could traverse a symlink).
-    /// - Remote panes on modern `"exact-git-root"` daemons verify that `git.root` is consistent
-    ///   with `PaneInfo.cwd` so a stale cached root from repo A is never snapshotted when `cwd`
-    ///   has already moved to repo B.
+    /// Resolves the directory passed to `TasksStore.prepare` for `.newWorktree` launches:
+    /// - On the local host, passes the exact unmodified `PaneInfo.cwd` (falling back to `git.root`
+    ///   when `cwd` is absent) so `thurm-remote` resolves the repo root directly without losing
+    ///   trailing whitespace.
+    /// - On remote SSH hosts, legacy daemons without `"exact-git-root"` fail closed so trimmed
+    ///   roots or stale cached `GitInfo` can never match the wrong local checkout. Updated daemons
+    ///   advertising `"exact-git-root"` atomically clear `PaneInfo.git` on `cwd` changes and
+    ///   discard stale `git_worker` probes, so `git.root` is already cwd-bound and works even when
+    ///   the remote shell entered the repo through a logical symlink outside the physical root.
     nonisolated static func resolveWorktreeSourceDirectory(
         host: HostId,
         info: PaneInfo?,
@@ -745,14 +755,6 @@ final class AgentLauncherService {
             return rawGitRoot
         }
         guard hasExactGitRoot else {
-            throw AgentLauncherError.unverifiedRemoteRepositoryRoot
-        }
-        guard let rawCwd = info?.cwd,
-              !rawCwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            throw AgentLauncherError.unverifiedRemoteRepositoryRoot
-        }
-        let prefixWithSlash = rawGitRoot.hasSuffix("/") ? rawGitRoot : rawGitRoot + "/"
-        guard rawCwd == rawGitRoot || rawCwd.hasPrefix(prefixWithSlash) else {
             throw AgentLauncherError.unverifiedRemoteRepositoryRoot
         }
         return rawGitRoot
@@ -798,8 +800,8 @@ final class AgentLauncherService {
             )
             let record = try await transport.prepareWorktree(host, sourceDirectory, option.preset, skipProjectHooks)
             guard transport.isConnected(host), transport.connectionEpoch(host) == launchEpoch else {
-                await transport.cleanupWorktreeTask(record.id, !skipProjectHooks)
-                throw AgentLauncherError.connectionSuperseded(host)
+                let rollbackError = await transport.cleanupWorktreeTask(record.id, !skipProjectHooks)
+                throw AgentLauncherError.connectionSuperseded(host, rollbackError: rollbackError)
             }
             createdTask = record
             explicitCwd = record.worktree
@@ -850,12 +852,13 @@ final class AgentLauncherService {
             }
         }
 
+        var rollbackError: String? = nil
         if case .definiteRejection = createResult, let taskId = createdTask?.id {
-            await transport.cleanupWorktreeTask(taskId, !skipProjectHooks)
+            rollbackError = await transport.cleanupWorktreeTask(taskId, !skipProjectHooks)
         }
 
         guard transport.isConnected(host), transport.connectionEpoch(host) == launchEpoch else {
-            throw AgentLauncherError.connectionSuperseded(host)
+            throw AgentLauncherError.connectionSuperseded(host, rollbackError: rollbackError)
         }
 
         let paneId: UInt64
@@ -863,6 +866,9 @@ final class AgentLauncherService {
         case .created(let id):
             paneId = id
         case .definiteRejection(let message):
+            if let rollbackError, !rollbackError.isEmpty {
+                throw AgentLauncherError.daemon("\(message) (worktree rollback cleanup failed: \(rollbackError))")
+            }
             throw AgentLauncherError.daemon(message)
         case .ambiguous(let detail):
             // Never delete a prepared worktree on an ambiguous RPC outcome: the daemon may have

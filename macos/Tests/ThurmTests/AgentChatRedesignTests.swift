@@ -1024,7 +1024,7 @@ final class AgentChatRedesignTests: XCTestCase {
                 XCTFail("Current directory launch must not prepare a worktree")
                 throw AgentLauncherError.invalidResponse
             },
-            cleanupWorktreeTask: { _, _ in },
+            cleanupWorktreeTask: { _, _ in nil },
             setTaskPane: { _, _ in },
             openLaunchedPaneInChat: { src, dst in state.openedInChat.append((src, dst)) },
             surfacePromptOutcomeInDestination: { pane, prompt, outcome in
@@ -1091,6 +1091,7 @@ final class AgentChatRedesignTests: XCTestCase {
             var capturedRepoPaths: [String] = []
             var capturedNoSetupFlags: [Bool] = []
             var cleanedUpTasks: [(id: String, runTeardown: Bool)] = []
+            var cleanupErrorToReturn: String? = nil
             var openedTabs = 0
             var dispatchedPrompts = 0
             var epoch = 1
@@ -1149,7 +1150,10 @@ final class AgentChatRedesignTests: XCTestCase {
                 }
                 return self.sampleTaskRecord()
             },
-            cleanupWorktreeTask: { id, runTeardown in state.cleanedUpTasks.append((id: id, runTeardown: runTeardown)) },
+            cleanupWorktreeTask: { id, runTeardown in
+                state.cleanedUpTasks.append((id: id, runTeardown: runTeardown))
+                return state.cleanupErrorToReturn
+            },
             setTaskPane: { _, _ in
                 if state.supersedeDuringSetTaskPane {
                     state.epoch += 1
@@ -1207,28 +1211,37 @@ final class AgentChatRedesignTests: XCTestCase {
             }
         }
 
-        // 1d. Remote SSH host on an updated daemon ("exact-git-root") rejects stale cross-repo git.root
-        // (e.g. pane cd'd into repo B while git.root still reports repo A) without preparing a worktree for A.
+        // 1d. Remote SSH host on an updated daemon ("exact-git-root") allows a logical symlink cwd outside
+        // the physical Git root because the daemon atomically clears stale GitInfo on cwd change, while
+        // legacy daemons without "exact-git-root" still fail closed on the same symlinked cwd.
         state.capturedRepoPaths.removeAll()
         state.hasExactGitRoot = true
-        state.cwdForPane = "/Users/dev/repo-b/subdir"
-        state.gitRootForPane = "/Users/dev/repo-a"
-        do {
-            _ = try await service.launch(
-                sourcePane: PaneKey(testHost, 10),
-                option: opt,
-                model: "sonnet",
-                mode: .standard,
-                workspace: .newWorktree,
-                initialPrompt: "Cross-repo check"
-            )
-            XCTFail("Expected unverifiedRemoteRepositoryRoot when cwd moved to another repository")
-        } catch let err as AgentLauncherError {
-            XCTAssertEqual(err, .unverifiedRemoteRepositoryRoot)
+        state.cwdForPane = "/home/user/link-to-repo/sub"
+        state.gitRootForPane = "/srv/repos/actual-repo"
+        XCTAssertThrowsError(try AgentLauncherService.resolveWorktreeSourceDirectory(
+            host: testHost,
+            info: try makePaneInfo(host: testHost, id: 10, agentKind: nil, cwd: "/home/user/link-to-repo/sub", gitRoot: "/srv/repos/actual-repo"),
+            hasExactGitRoot: false
+        )) { err in
+            XCTAssertEqual(err as? AgentLauncherError, .unverifiedRemoteRepositoryRoot)
         }
-        XCTAssertTrue(state.capturedRepoPaths.isEmpty, "Must never prepare worktree from stale cross-repo git.root")
+        let symlinkOutcome = try await service.launch(
+            sourcePane: PaneKey(testHost, 10),
+            option: opt,
+            model: "sonnet",
+            mode: .standard,
+            workspace: .newWorktree,
+            initialPrompt: "Symlink check"
+        )
+        XCTAssertEqual(symlinkOutcome.pane, PaneKey(testHost, 88))
+        XCTAssertEqual(
+            state.capturedRepoPaths,
+            ["/srv/repos/actual-repo"],
+            "Updated exact-git-root daemon must allow logical symlink cwd outside physical git.root"
+        )
 
         // 1e. Remote SSH host on an updated daemon ("exact-git-root") with matching cwd passes git.root, not subdir.
+        state.capturedRepoPaths.removeAll()
         state.cwdForPane = "/Users/dev/my-repo/remote-only-subdir"
         state.gitRootForPane = "/Users/dev/my-repo"
         let remoteOutcome = try await service.launch(
@@ -1367,6 +1380,44 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertEqual(state.cleanedUpTasks.map(\.id), ["task-wt-1"], "Definite rejection on superseded epoch must still clean up worktree")
         XCTAssertEqual(state.cleanedUpTasks.map(\.runTeardown), [false], "Definite rejection rollback must respect skipProjectHooks")
 
+        // 4e. Non-deferred rollback cleanup failures are surfaced in the thrown AgentLauncherError rather than silently swallowed.
+        state.cleanedUpTasks.removeAll()
+        state.replyMode = "explicitError"
+        state.cleanupErrorToReturn = "teardown blocked"
+        do {
+            _ = try await service.launch(
+                sourcePane: PaneKey(testHost, 10),
+                option: opt,
+                model: nil,
+                mode: .standard,
+                workspace: .newWorktree,
+                initialPrompt: nil
+            )
+            XCTFail("Expected daemon rejection with rollback error")
+        } catch let err as AgentLauncherError {
+            XCTAssertEqual(err, .daemon("spawn failed (worktree rollback cleanup failed: teardown blocked)"))
+        }
+
+        state.replyMode = "ok"
+        state.supersedeDuringPrepareWorktree = true
+        state.cleanupErrorToReturn = "worktree busy"
+        do {
+            _ = try await service.launch(
+                sourcePane: PaneKey(testHost, 10),
+                option: opt,
+                model: nil,
+                mode: .standard,
+                workspace: .newWorktree,
+                initialPrompt: nil
+            )
+            XCTFail("Expected connectionSuperseded with rollback error")
+        } catch let err as AgentLauncherError {
+            XCTAssertEqual(err, .connectionSuperseded(testHost, rollbackError: "worktree busy"))
+            XCTAssertTrue(err.localizedDescription.contains("worktree rollback cleanup failed: worktree busy"))
+        }
+        state.supersedeDuringPrepareWorktree = false
+        state.cleanupErrorToReturn = nil
+
         // 5. Non-repository shell directory (gitRoot == nil) rejects .newWorktree.
         state.gitRootForPane = nil
         state.replyMode = "ok"
@@ -1421,7 +1472,7 @@ final class AgentChatRedesignTests: XCTestCase {
             paneInfo: { _ in nil },
             gridMetrics: { _ in (120, 36, 8, 16) },
             prepareWorktree: { _, _, _, _ in self.sampleTaskRecord() },
-            cleanupWorktreeTask: { _, _ in },
+            cleanupWorktreeTask: { _, _ in nil },
             setTaskPane: { _, _ in },
             openLaunchedPaneInChat: { _, _ in },
             surfacePromptOutcomeInDestination: { _, _, _ in true },
@@ -1743,7 +1794,7 @@ final class AgentChatRedesignTests: XCTestCase {
             paneInfo: { _ in try? self.makePaneInfo(id: 9401, agentKind: nil, cwd: "/tmp/plain-dir", gitRoot: nil) },
             gridMetrics: { _ in (120, 36, 8, 16) },
             prepareWorktree: { _, _, _, _ in self.sampleTaskRecord() },
-            cleanupWorktreeTask: { _, _ in },
+            cleanupWorktreeTask: { _, _ in nil },
             setTaskPane: { _, _ in },
             openLaunchedPaneInChat: { _, _ in },
             surfacePromptOutcomeInDestination: { _, _, _ in true },
@@ -1884,7 +1935,7 @@ final class AgentChatRedesignTests: XCTestCase {
             paneInfo: { _ in nil },
             gridMetrics: { _ in (120, 36, 8, 16) },
             prepareWorktree: { _, _, _, _ in self.sampleTaskRecord() },
-            cleanupWorktreeTask: { _, _ in },
+            cleanupWorktreeTask: { _, _ in nil },
             setTaskPane: { _, _ in },
             openLaunchedPaneInChat: { _, _ in },
             surfacePromptOutcomeInDestination: { _, _, _ in false },
@@ -2032,7 +2083,7 @@ final class AgentChatRedesignTests: XCTestCase {
             paneInfo: { _ in nil },
             gridMetrics: { _ in (120, 36, 8, 16) },
             prepareWorktree: { _, _, _, _ in self.sampleTaskRecord() },
-            cleanupWorktreeTask: { _, _ in },
+            cleanupWorktreeTask: { _, _ in nil },
             setTaskPane: { _, _ in },
             openLaunchedPaneInChat: { _, _ in },
             surfacePromptOutcomeInDestination: { _, _, _ in false },
@@ -2055,50 +2106,65 @@ final class AgentChatRedesignTests: XCTestCase {
             return try XCTUnwrap(task)
         }
 
-        // 2a. Catch branch: generation changes ONLY (paneState.hasAgent remains false).
+        // 2a. Catch branch: explicit clear() (pane close / session wipe) suppresses all mutations and recoveries.
         store.notePaneInfoUpdated(try makePaneInfo(id: 9409, agentKind: nil))
         XCTAssertFalse(vm.paneState.hasAgent)
         gate.replyPayload = ["error": "stale failure"]
-        let catchGenTask = try await startLaunch("Catch gen prompt")
+        let catchClearTask = try await startLaunch("Catch clear prompt")
         vm.composerDraft.clear()
         XCTAssertFalse(vm.paneState.hasAgent)
         try XCTUnwrap(gate.release)()
-        await catchGenTask.value
+        await catchClearTask.value
         XCTAssertFalse(vm.launcherState.isLaunching)
         XCTAssertEqual(vm.composerDraft.draftText, "")
         XCTAssertNil(vm.composerDraft.composerBannerError)
         XCTAssertNil(vm.launcherState.errorMessage)
         XCTAssertTrue(vm.composerDraft.unconfirmedPromptRecoveries.isEmpty)
 
-        // 2b. Catch branch: paneState.hasAgent becomes true ONLY (generation unchanged).
+        // 2b. Catch branch: paneState.hasAgent becomes true while launch is in flight -> leaves draftText and
+        //     composerBannerError untouched while preserving the failed prompt as a copy-only recovery.
         let catchAgentTask = try await startLaunch("Catch agent prompt")
         let genDuringCatchAgent = vm.composerDraft.generation
+        vm.composerDraft.draftText = "Active agent draft"
         store.notePaneInfoUpdated(try makePaneInfo(id: 9409, agentKind: "claude", status: "Idle", sessionId: "sess-live-1"))
         XCTAssertTrue(vm.paneState.hasAgent)
         XCTAssertEqual(vm.composerDraft.generation, genDuringCatchAgent)
         try XCTUnwrap(gate.release)()
         await catchAgentTask.value
         XCTAssertFalse(vm.launcherState.isLaunching)
-        XCTAssertEqual(vm.composerDraft.draftText, "")
+        XCTAssertEqual(vm.composerDraft.draftText, "Active agent draft")
         XCTAssertNil(vm.composerDraft.composerBannerError)
         XCTAssertNil(vm.launcherState.errorMessage)
-        XCTAssertTrue(vm.composerDraft.unconfirmedPromptRecoveries.isEmpty)
+        XCTAssertEqual(vm.composerDraft.unconfirmedPromptRecoveries.count, 1)
+        let catchRecovery = try XCTUnwrap(vm.composerDraft.unconfirmedPromptRecoveries.first)
+        XCTAssertEqual(catchRecovery.prompt, "Catch agent prompt")
+        XCTAssertFalse(catchRecovery.allowLoadIntoDraft, "Superseded launch recovery must be copy-only")
+        // Attempting to load a copy-only recovery into the live agent draft must be a no-op.
+        vm.composerDraft.loadUnconfirmedPromptRecovery(id: catchRecovery.id)
+        XCTAssertEqual(vm.composerDraft.draftText, "Active agent draft")
+        XCTAssertEqual(vm.composerDraft.unconfirmedPromptRecoveries.count, 1)
+        vm.composerDraft.clear()
 
-        // 2c. Do branch (.unconfirmedDelivery, !preservedInDestination): generation changes ONLY.
+        // 2c. Do branch (.unconfirmedDelivery, !preservedInDestination): draft superseded by replaceDraft (without clear)
+        //     leaves draftText/composerBannerError untouched and preserves copy-only recovery.
         store.notePaneInfoUpdated(try makePaneInfo(id: 9409, agentKind: nil))
         gate.replyPayload = ["PaneCreated": ["pane": NSNumber(value: UInt64(99))]]
         gate.promptOutcome = .unconfirmedDelivery("thurmd did not answer in time")
         let doGenTask = try await startLaunch("Do gen unconfirmed prompt")
-        vm.composerDraft.clear()
+        vm.composerDraft.replaceDraft(text: "Fresh user draft")
         XCTAssertFalse(vm.paneState.hasAgent)
         try XCTUnwrap(gate.release)()
         await doGenTask.value
         XCTAssertFalse(vm.launcherState.isLaunching)
-        XCTAssertEqual(vm.composerDraft.draftText, "")
+        XCTAssertEqual(vm.composerDraft.draftText, "Fresh user draft")
         XCTAssertNil(vm.composerDraft.composerBannerError)
-        XCTAssertTrue(vm.composerDraft.unconfirmedPromptRecoveries.isEmpty)
+        XCTAssertEqual(vm.composerDraft.unconfirmedPromptRecoveries.count, 1)
+        XCTAssertEqual(vm.composerDraft.unconfirmedPromptRecoveries[0].prompt, "Do gen unconfirmed prompt")
+        XCTAssertFalse(vm.composerDraft.unconfirmedPromptRecoveries[0].allowLoadIntoDraft)
+        vm.composerDraft.clear()
 
-        // 2d. Do branch (.definiteRejection, !preservedInDestination): hasAgent becomes true ONLY.
+        // 2d. Do branch (.definiteRejection, !preservedInDestination): hasAgent becomes true -> leaves draftText and
+        //     composerBannerError untouched while preserving the rejected prompt as a copy-only recovery.
         gate.promptOutcome = .definiteRejection("agent exited")
         let doAgentTask = try await startLaunch("Do agent rejected prompt")
         let genDuringDoAgent = vm.composerDraft.generation
@@ -2107,6 +2173,21 @@ final class AgentChatRedesignTests: XCTestCase {
         XCTAssertEqual(vm.composerDraft.generation, genDuringDoAgent)
         try XCTUnwrap(gate.release)()
         await doAgentTask.value
+        XCTAssertFalse(vm.launcherState.isLaunching)
+        XCTAssertEqual(vm.composerDraft.draftText, "")
+        XCTAssertNil(vm.composerDraft.composerBannerError)
+        XCTAssertEqual(vm.composerDraft.unconfirmedPromptRecoveries.count, 1)
+        XCTAssertEqual(vm.composerDraft.unconfirmedPromptRecoveries[0].prompt, "Do agent rejected prompt")
+        XCTAssertFalse(vm.composerDraft.unconfirmedPromptRecoveries[0].allowLoadIntoDraft)
+        vm.composerDraft.clear()
+
+        // 2e. Do branch (.unconfirmedDelivery, !preservedInDestination): explicit clear() drops stale recovery cleanly.
+        store.notePaneInfoUpdated(try makePaneInfo(id: 9409, agentKind: nil))
+        gate.promptOutcome = .unconfirmedDelivery("thurmd did not answer in time")
+        let doClearTask = try await startLaunch("Do clear unconfirmed prompt")
+        vm.composerDraft.clear()
+        try XCTUnwrap(gate.release)()
+        await doClearTask.value
         XCTAssertFalse(vm.launcherState.isLaunching)
         XCTAssertEqual(vm.composerDraft.draftText, "")
         XCTAssertNil(vm.composerDraft.composerBannerError)
@@ -2381,7 +2462,7 @@ final class AgentChatRedesignTests: XCTestCase {
             paneInfo: { _ in nil },
             gridMetrics: { _ in (120, 36, 8, 16) },
             prepareWorktree: { _, _, _, _ in self.sampleTaskRecord() },
-            cleanupWorktreeTask: { _, _ in },
+            cleanupWorktreeTask: { _, _ in nil },
             setTaskPane: { _, _ in },
             openLaunchedPaneInChat: { _, _ in },
             surfacePromptOutcomeInDestination: { _, _, _ in true },

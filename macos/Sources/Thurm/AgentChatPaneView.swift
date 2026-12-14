@@ -285,17 +285,19 @@ struct AgentLightboxGallery: Identifiable, Equatable, Sendable {
     let index: Int
 }
 
-/// Non-send-ready recovery state for an initial prompt whose RPC reply timed out or dropped,
-/// so the user can check the transcript before deciding whether to copy or resend it.
+/// Non-send-ready recovery state for an initial prompt whose RPC reply timed out, dropped,
+/// or failed after the source draft/pane moved on, so the user can copy (or optionally reload) it.
 struct UnconfirmedPromptRecovery: Identifiable, Equatable, Sendable {
     let id: UUID
     let prompt: String
     let reason: String
+    let allowLoadIntoDraft: Bool
 
-    init(id: UUID = UUID(), prompt: String, reason: String) {
+    init(id: UUID = UUID(), prompt: String, reason: String, allowLoadIntoDraft: Bool = true) {
         self.id = id
         self.prompt = prompt
         self.reason = reason
+        self.allowLoadIntoDraft = allowLoadIntoDraft
     }
 }
 
@@ -328,17 +330,32 @@ final class ComposerDraftState {
     /// Monotonic generation bumped on send, clear, or replace so late async attachment decodes
     /// never bleed into a newer draft.
     @ObservationIgnored private(set) var generation: UInt64 = 0
+    /// Incremented only on full `clear()` (pane close / host discard / session wipe) so a
+    /// superseded in-flight launch can distinguish explicit draft clears from in-place edits
+    /// or an agent appearing in the pane.
+    @ObservationIgnored private(set) var clearGeneration: UInt64 = 0
 
     func clear() {
         generation &+= 1
+        clearGeneration &+= 1
         draftText = ""
         attachments = []
         composerBannerError = nil
         unconfirmedPromptRecoveries = []
     }
 
-    func appendUnconfirmedPromptRecovery(prompt: String, reason: String) {
-        unconfirmedPromptRecoveries.append(UnconfirmedPromptRecovery(prompt: prompt, reason: reason))
+    func appendUnconfirmedPromptRecovery(
+        prompt: String,
+        reason: String,
+        allowLoadIntoDraft: Bool = true
+    ) {
+        unconfirmedPromptRecoveries.append(
+            UnconfirmedPromptRecovery(
+                prompt: prompt,
+                reason: reason,
+                allowLoadIntoDraft: allowLoadIntoDraft
+            )
+        )
     }
 
     func removeUnconfirmedPromptRecovery(id: UUID) {
@@ -346,7 +363,8 @@ final class ComposerDraftState {
     }
 
     func loadUnconfirmedPromptRecovery(id: UUID) {
-        guard let idx = unconfirmedPromptRecoveries.firstIndex(where: { $0.id == id }) else { return }
+        guard let idx = unconfirmedPromptRecoveries.firstIndex(where: { $0.id == id }),
+              unconfirmedPromptRecoveries[idx].allowLoadIntoDraft else { return }
         let recovery = unconfirmedPromptRecoveries.remove(at: idx)
         AgentChatDraftRestorePolicy.restore(
             failedText: recovery.prompt,
@@ -663,6 +681,7 @@ final class AgentChatPaneViewModel: ObservableObject {
         // Consume the submitted snapshot before awaiting so text typed during launch is never cleared.
         composerDraft.clearDraft()
         let launchGeneration = composerDraft.generation
+        let launchClearGeneration = composerDraft.clearGeneration
         launcherState.isLaunching = true
         launcherState.errorMessage = nil
         composerDraft.composerBannerError = nil
@@ -681,44 +700,67 @@ final class AgentChatPaneViewModel: ObservableObject {
                     skipProjectHooks: skipProjectHooks
                 )
                 self.launcherState.isLaunching = false
-                guard self.composerDraft.generation == launchGeneration, !self.paneState.hasAgent else {
+                guard self.composerDraft.clearGeneration == launchClearGeneration else {
                     return
                 }
+                let isSuperseded = self.composerDraft.generation != launchGeneration || self.paneState.hasAgent
                 if !outcome.preservedInDestination, let undeliveredPrompt = outcome.initialPrompt {
                     switch outcome.initialPromptOutcome {
                     case .notRequested, .delivered:
                         break
                     case .definiteRejection(let msg), .connectionSuperseded(let msg):
                         let banner = "Agent pane opened, but initial prompt was not delivered: \(msg)"
-                        self.launcherState.errorMessage = banner
-                        self.composerDraft.composerBannerError = banner
-                        AgentChatDraftRestorePolicy.restore(
-                            failedText: undeliveredPrompt,
-                            failedAttachments: [],
-                            intoDraft: &self.composerDraft.draftText,
-                            attachments: &self.composerDraft.attachments
-                        )
+                        if isSuperseded {
+                            if !undeliveredPrompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                self.composerDraft.appendUnconfirmedPromptRecovery(
+                                    prompt: undeliveredPrompt,
+                                    reason: banner,
+                                    allowLoadIntoDraft: false
+                                )
+                            }
+                        } else {
+                            self.launcherState.errorMessage = banner
+                            self.composerDraft.composerBannerError = banner
+                            AgentChatDraftRestorePolicy.restore(
+                                failedText: undeliveredPrompt,
+                                failedAttachments: [],
+                                intoDraft: &self.composerDraft.draftText,
+                                attachments: &self.composerDraft.attachments
+                            )
+                        }
                     case .unconfirmedDelivery(let msg):
                         self.composerDraft.appendUnconfirmedPromptRecovery(
                             prompt: undeliveredPrompt,
-                            reason: msg
+                            reason: msg,
+                            allowLoadIntoDraft: !isSuperseded
                         )
                     }
                 }
             } catch {
                 self.launcherState.isLaunching = false
-                guard self.composerDraft.generation == launchGeneration, !self.paneState.hasAgent else {
+                guard self.composerDraft.clearGeneration == launchClearGeneration else {
                     return
                 }
                 let message = error.localizedDescription
-                self.launcherState.errorMessage = message
-                self.composerDraft.composerBannerError = message
-                AgentChatDraftRestorePolicy.restore(
-                    failedText: prompt,
-                    failedAttachments: [],
-                    intoDraft: &self.composerDraft.draftText,
-                    attachments: &self.composerDraft.attachments
-                )
+                let isSuperseded = self.composerDraft.generation != launchGeneration || self.paneState.hasAgent
+                if isSuperseded {
+                    if !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        self.composerDraft.appendUnconfirmedPromptRecovery(
+                            prompt: prompt,
+                            reason: message,
+                            allowLoadIntoDraft: false
+                        )
+                    }
+                } else {
+                    self.launcherState.errorMessage = message
+                    self.composerDraft.composerBannerError = message
+                    AgentChatDraftRestorePolicy.restore(
+                        failedText: prompt,
+                        failedAttachments: [],
+                        intoDraft: &self.composerDraft.draftText,
+                        attachments: &self.composerDraft.attachments
+                    )
+                }
             }
         }
     }
@@ -2172,15 +2214,17 @@ private struct AgentMacComposerBannerErrorView: View {
                                 .foregroundStyle(Color(nsColor: chrome.accent))
                                 .buttonStyle(.plain)
 
-                                Button("Load into composer") {
-                                    draftState.loadUnconfirmedPromptRecovery(id: recovery.id)
-                                    if draftState.unconfirmedPromptRecoveries.isEmpty {
-                                        showsRecoveryPopover = false
+                                if recovery.allowLoadIntoDraft {
+                                    Button("Load into composer") {
+                                        draftState.loadUnconfirmedPromptRecovery(id: recovery.id)
+                                        if draftState.unconfirmedPromptRecoveries.isEmpty {
+                                            showsRecoveryPopover = false
+                                        }
                                     }
+                                    .font(.system(size: typography.caption, weight: .medium))
+                                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                                    .buttonStyle(.plain)
                                 }
-                                .font(.system(size: typography.caption, weight: .medium))
-                                .foregroundStyle(Color(nsColor: chrome.contentSecondary))
-                                .buttonStyle(.plain)
                             }
                         }
                         .padding(8)
