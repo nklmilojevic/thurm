@@ -43,7 +43,7 @@ pub(super) fn start(p: &mut Process, input: &Value) -> Outcome {
     p.send(json!({"persistent":input["persistent"] == true,"cwd":input["cwd"],"provider":input["provider"],"model":model(input),"effort":input["options"]["effort"],"native_id":input["native_id"]}))?;
     match p.next()? {
         Message::Provider(v) if v["kind"] == "ready" => Ok(()),
-        _ => Err("SDK startup failed. Check host SDK and CLI versions, login and session".into()),
+        _ => Err("SDK startup failed. Check host SDK and CLI versions, provider API credentials and session".into()),
     }
 }
 
@@ -92,11 +92,50 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>) -> Outcome {
                     json!({"kind":"approval","text":text,"data":{"decision_id":key,"choices":["deny","allow_once"]}}),
                 );
             }
-            kind @ ("delta" | "assistant" | "usage" | "tool") if session => {
-                event(emit, kind, field(&v, "text")?)
+            kind @ ("delta" | "assistant") if session => {
+                let id = v["data"]
+                    .get("item_id")
+                    .map(|_| item_id(&v["data"], "item_id"))
+                    .transpose()?;
+                output(emit, kind, field(&v, "text")?, id)
             }
+            kind @ ("usage" | "tool") if session => event(emit, kind, field(&v, "text")?),
             "completed" if session && pending.is_none() => return Ok(()),
             _ => return Err("SDK turn failed. Check authentication and model access".into()),
         }
+    }
+}
+
+// The bridge cannot run a finally block when Process drops and kills its group.
+pub(super) struct Profile(PathBuf);
+
+impl Profile {
+    pub(super) fn create(cmd: &mut Command) -> Result<Self, String> {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut bytes = [0; 16];
+        std::fs::File::open("/dev/urandom")
+            .and_then(|mut f| f.read_exact(&mut bytes))
+            .map_err(|_| "cannot allocate OpenCode profile")?;
+        let base = if cfg!(target_os = "macos") {
+            "/private/tmp"
+        } else {
+            "/tmp"
+        };
+        let path = Path::new(base).join(format!(
+            "thurm-opencode-{:032x}",
+            u128::from_be_bytes(bytes)
+        ));
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(|_| "cannot create private OpenCode profile")?;
+        cmd.env("THURM_MANAGED_OPENCODE_HOME", &path);
+        Ok(Self(path))
+    }
+}
+
+impl Drop for Profile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
     }
 }

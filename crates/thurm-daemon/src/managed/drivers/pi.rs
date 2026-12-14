@@ -12,6 +12,12 @@ pub(super) fn restrict_tools(cmd: &mut Command) {
         "--no-prompt-templates",
         "--no-context-files",
         "--no-themes",
+        // Pi discovers both agent prompts even with --no-context-files.
+        // Literal overrides can be interpreted as paths in the checkout.
+        "--system-prompt",
+        "/dev/null",
+        "--append-system-prompt",
+        "/dev/null",
     ]);
 }
 
@@ -60,6 +66,7 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>) -> Outcome {
     }
     p.send(json!({"id":"turn","type":"prompt","message":input["text"]}))?;
     p.ready();
+    let mut item = 0u64;
     let mut streamed = false;
     let mut completed = false;
     loop {
@@ -80,10 +87,11 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>) -> Outcome {
             }
             "message_update" if v["assistantMessageEvent"]["type"] == "text_delta" => {
                 let delta = &v["assistantMessageEvent"];
-                event(
+                output(
                     emit,
                     "delta",
                     delta["delta"].as_str().ok_or("invalid Pi delta")?,
+                    Some(&item.to_string()),
                 );
                 streamed = true;
             }
@@ -97,9 +105,15 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>) -> Outcome {
                         .flatten()
                         .filter(|v| v["type"] == "text")
                     {
-                        event(emit, "assistant", field(part, "text")?);
+                        output(
+                            emit,
+                            "assistant",
+                            field(part, "text")?,
+                            Some(&item.to_string()),
+                        );
                     }
                 }
+                item += 1;
                 streamed = false;
                 if message["usage"].is_object() {
                     event(emit, "usage", &message["usage"].to_string())

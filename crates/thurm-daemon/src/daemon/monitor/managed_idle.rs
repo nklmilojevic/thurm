@@ -41,13 +41,27 @@ fn managed_turn_survives_pane_close_and_last_disconnect() {
     *daemon.last_activity.lock() = Instant::now() - Duration::from_secs(2);
     assert!(!daemon.idle_exit_due());
     assert!(daemon.managed_chat_for_upgrade().is_none());
+    let original = cfg.clone();
     cfg.agents.managed_roots.clear();
     daemon.apply_config(cfg);
+    // A revocation interrupts the worker. Restoring the same root policy
+    // must expose the terminal state even after the idle deadline.
+    daemon.apply_config(original);
     let start = Instant::now();
-    while !daemon.idle_exit_due() {
+    loop {
+        let reply = daemon.managed_chat.request(
+            &root, serde_json::json!({"op":"list"}), None, client.id, true,
+        ).unwrap();
+        let index: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        if index["threads"][0]["status"] == "interrupted" {
+            break;
+        }
         assert!(start.elapsed() < Duration::from_secs(2));
         std::thread::sleep(Duration::from_millis(10));
     }
+    *daemon.last_activity.lock() = Instant::now() - Duration::from_secs(2);
+    assert!(!daemon.idle_exit_due());
+    assert!(daemon.managed_chat_for_upgrade().is_none());
     daemon.notify_shutdown();
     std::fs::remove_dir_all(root).unwrap();
 }

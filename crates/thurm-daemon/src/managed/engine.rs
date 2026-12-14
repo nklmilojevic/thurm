@@ -62,6 +62,13 @@ fn field<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
         .ok_or_else(|| format!("missing or invalid {key}"))
 }
 
+fn answer(value: &Value) -> Result<&str, String> {
+    value
+        .as_str()
+        .filter(|s| s.len() <= 4096 && !s.trim().is_empty() && !s.contains('\0'))
+        .ok_or_else(|| "invalid answer".into())
+}
+
 fn uuid<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
     let s = field(v, key)?;
     if s.len() != 36
@@ -108,6 +115,7 @@ struct Chat {
     truncated: bool,
     parent_id: Option<String>,
     task_id: Option<String>,
+    task_result: Option<Value>,
     source_seq: Option<u64>,
 }
 
@@ -146,12 +154,46 @@ impl Chat {
 
     fn finish(&mut self, status: &str) {
         self.status(status);
+        if self.task_id.is_some() && self.task_result.is_none() {
+            self.task_result = Some(self.turn_result());
+        }
         if let Some(old) = self.fallback.take()
             && status != "completed"
         {
             self.session = old;
             self.event("notice", "Previous session restored.", Value::Null);
         }
+    }
+
+    fn turn_result(&self) -> Value {
+        let text: String = self
+            .events
+            .iter()
+            .filter(|e| {
+                e["turn_id"] == self.turn
+                    && matches!(e["kind"].as_str(), Some("assistant" | "delta"))
+            })
+            .filter_map(|e| e["text"].as_str())
+            .collect();
+        let mut result = json!({"thread_id":self.id,"turn_id":self.turn,"status":self.status,"text":text,"truncated":self.truncated});
+        if let Some(event) = self
+            .events
+            .iter()
+            .rev()
+            .find(|e| e["turn_id"] == self.turn && e["kind"] == "error")
+        {
+            result["error"] = event["text"].clone();
+        }
+        result
+    }
+
+    fn task_summary(&self) -> Value {
+        let mut summary = self.summary();
+        if let Some(result) = &self.task_result {
+            summary["turn_id"] = result["turn_id"].clone();
+            summary["status"] = result["status"].clone();
+        }
+        summary
     }
 
     fn page(&self, req: &Value) -> Reply {
@@ -226,6 +268,12 @@ impl Journal {
         changed
     }
 
+    fn prune(&mut self, time: u64) {
+        self.clock = self.clock.max(time);
+        self.receipts
+            .retain(|_, r| r.issued.saturating_add(WINDOW) > self.clock);
+    }
+
     fn replay(&mut self, req: &Value, local: bool, time: u64) -> Result<Attempt, String> {
         let key = uuid(req, "operation_id")?.to_ascii_lowercase();
         let issued = req["issued_at_ms"].as_u64().ok_or("missing issued_at_ms")?;
@@ -235,9 +283,7 @@ impl Journal {
         {
             return Err("Chat request expired or clock changed. Confirm before retrying with a new operation ID.".into());
         }
-        self.clock = self.clock.max(time);
-        self.receipts
-            .retain(|_, r| r.issued.saturating_add(WINDOW) > self.clock);
+        self.prune(time);
         let mut body = req.clone();
         // A retry can only read a matching receipt. If the daemon restarted
         // without durable state, never turn an uncertain send into a new action.
@@ -297,9 +343,8 @@ enum Attempt {
 }
 
 struct Pending {
-    public_id: String,
+    event: Value,
     driver_id: String,
-    choices: Vec<Value>,
 }
 
 struct Live {
@@ -351,7 +396,15 @@ impl Engine {
     }
     #[cfg(test)]
     pub(super) fn new_with_roots(storage: Storage, roots: Vec<PathBuf>) -> Self {
-        Self::open(storage, roots, Arc::default()).unwrap()
+        Self::open(
+            storage,
+            roots,
+            Arc::new(super::Policy {
+                remote: AtomicBool::new(true),
+                ..Default::default()
+            }),
+        )
+        .unwrap()
     }
 
     pub(super) fn open(
@@ -482,6 +535,19 @@ impl Actor {
         active.store(false, Ordering::Release);
     }
 
+    fn memory_in_use(&mut self) -> bool {
+        if self.storage.persistent() {
+            return false;
+        }
+        if !self.journal.chats.is_empty() {
+            return true;
+        }
+        if !self.journal.receipts.is_empty() {
+            self.journal.prune(now());
+        }
+        !self.journal.receipts.is_empty()
+    }
+
     fn serve(
         &mut self,
         rx: &Receiver<Message>,
@@ -492,7 +558,10 @@ impl Actor {
         let mut dirty = false;
         let mut last = Instant::now();
         loop {
-            active.store(!self.live.is_empty(), Ordering::Release);
+            active.store(
+                !self.live.is_empty() || self.memory_in_use(),
+                Ordering::Release,
+            );
             let message = crossbeam_channel::select_biased! {
                 recv(control) -> msg=>msg.map_err(|_|crossbeam_channel::RecvTimeoutError::Disconnected),
                 recv(rx) -> msg=>msg.map_err(|_|crossbeam_channel::RecvTimeoutError::Disconnected),
@@ -535,7 +604,9 @@ impl Actor {
             }
             match message {
                 Ok(Message::Request(r)) => {
-                    if policy.blocked.load(Ordering::Acquire) {
+                    if policy.blocked.load(Ordering::Acquire)
+                        || (!r.local && !policy.remote.load(Ordering::Acquire))
+                    {
                         let _ = r.reply.send(Err("managed chat policy changed".into()));
                         continue;
                     }
@@ -558,7 +629,7 @@ impl Actor {
                         && if self.storage.persistent() {
                             self.save().is_ok()
                         } else {
-                            self.journal.chats.is_empty() && self.journal.receipts.is_empty()
+                            !self.memory_in_use()
                         };
                     let _ = ack.send(safe);
                 }
@@ -664,25 +735,42 @@ impl Actor {
             if self.journal.receipts.len() >= MAX_RECEIPTS {
                 return Some(Err(err));
             }
-            receipt.reply = Err(err);
+            receipt.reply = Err(if op == "delegate" {
+                format!("Delegation rejected: {err}")
+            } else {
+                err
+            });
         }
         let reply = receipt.reply.clone();
-        self.journal.receipts.insert(key, receipt);
+        self.journal.receipts.insert(key.clone(), receipt);
         self.save().ok()?;
         match effect {
             Effect::None => {}
-            Effect::Run(job) => self.launch(*job),
+            Effect::Run(job) => {
+                let id = job.id.clone();
+                if !self.launch(*job) {
+                    self.done(&id, Err("cannot start worker".into()));
+                    let failed = Ok(json!({"thread":self.journal.chats[&id].summary()}));
+                    self.journal.receipts.get_mut(&key)?.reply = failed.clone();
+                    self.save().ok()?;
+                    return Some(failed);
+                }
+            }
             Effect::Control(id, msg) => {
                 let live = self.live.get_mut(&id).unwrap();
                 live.sent += 1;
                 if live.control.send(msg).is_err() {
-                    live.cancelled = true;
-                    self.journal.chats.get_mut(&id)?.event(
-                        "error",
-                        "Turn ended before delivery.",
-                        Value::Null,
-                    );
+                    let error = "Turn ended before delivery.";
+                    self.journal
+                        .chats
+                        .get_mut(&id)?
+                        .event("notice", error, Value::Null);
+                    let failed = Err(error.to_owned());
+                    self.journal.receipts.get_mut(&key)?.reply = failed.clone();
+                    self.save().ok()?;
+                    return Some(failed);
                 }
+                live.cancelled = matches!(op, "interrupt" | "cancel");
             }
         }
         Some(reply)
@@ -697,35 +785,26 @@ impl Actor {
             }
             "result" => {
                 let chat = self.journal.task(req)?;
-                let text: String = chat
-                    .events
-                    .iter()
-                    .filter(|e| {
-                        e["turn_id"] == chat.turn
-                            && matches!(e["kind"].as_str(), Some("assistant" | "delta"))
-                    })
-                    .filter_map(|e| e["text"].as_str())
-                    .collect();
-                let mut result = json!({"thread_id":chat.id,"status":chat.status,"text":text,"truncated":chat.truncated});
-                if let Some(event) = chat
-                    .events
-                    .iter()
-                    .rev()
-                    .find(|e| e["turn_id"] == chat.turn && e["kind"] == "error")
-                {
-                    result["error"] = event["text"].clone();
-                }
-                Ok(result)
+                Ok(chat
+                    .task_result
+                    .clone()
+                    .unwrap_or_else(|| chat.turn_result()))
             }
             "tasks" => {
                 let parent = self.journal.chat(field(req, "thread_id")?)?;
                 Ok(json!({"tasks":self.journal.chats.values()
                     .filter(|c|c.task_id.is_some() && c.parent_id.as_ref()==Some(&parent.id))
-                    .map(Chat::summary).collect::<Vec<_>>()}))
+                    .map(Chat::task_summary).collect::<Vec<_>>()}))
             }
             _ => {
                 let chat = self.journal.chat(field(req, "thread_id")?)?;
-                let page = chat.page(req)?;
+                let mut page = chat.page(req)?;
+                page["pending"] = self
+                    .live
+                    .get(&chat.id)
+                    .and_then(|live| live.pending.as_ref())
+                    .map(|pending| pending.event.clone())
+                    .unwrap_or_default();
                 if req.get("subscription_id").is_some() {
                     let key = (client, uuid(req, "subscription_id")?.to_owned());
                     self.views
@@ -794,7 +873,7 @@ impl Actor {
             }
             return Ok(());
         }
-        if field(req, "turn_id")? != chat.turn {
+        if field(req, "turn_id")? != chat.turn || (op == "cancel" && chat.task_result.is_some()) {
             return Err("stale turn".into());
         }
         let live = self.live.get_mut(&id).ok_or("no running turn")?;
@@ -808,7 +887,6 @@ impl Actor {
         let chat = self.journal.chats.get_mut(&id).unwrap();
         let msg = match op {
             "interrupt" | "cancel" => {
-                live.cancelled = true;
                 chat.event("notice", "Stop requested", Value::Null);
                 json!({"op":"interrupt"})
             }
@@ -826,16 +904,18 @@ impl Actor {
             }
             "respond" => {
                 let decision = field(req, "decision_id")?;
-                let answer = field(req, "answer")?;
-                if answer.len() > 4096 {
-                    return Err("invalid answer".into());
-                }
+                let answer = answer(&req["answer"])?;
                 let pending = live
                     .pending
                     .as_ref()
-                    .filter(|p| p.public_id == decision)
+                    .filter(|p| p.event["data"]["decision_id"] == decision)
                     .ok_or("decision no longer pending")?;
-                if !pending.choices.is_empty() && !pending.choices.iter().any(|c| c == answer) {
+                let data = &pending.event["data"];
+                let choices = data["choices"].as_array().unwrap();
+                if data["free_text"] != true
+                    && !choices.is_empty()
+                    && !choices.iter().any(|c| c == answer)
+                {
                     return Err("invalid decision choice".into());
                 }
                 let driver_id = pending.driver_id.clone();
@@ -881,6 +961,18 @@ impl Actor {
         Ok((preview, text.into()))
     }
 
+    fn launch_provider(&self, name: &str) -> Reply {
+        let p = provider(name)?;
+        #[cfg(test)]
+        if name == "fake" {
+            return Ok(p);
+        }
+        super::drivers::for_storage(vec![p], self.storage.persistent())
+            .into_iter()
+            .find(|p| p["available"] == true)
+            .ok_or_else(|| "Provider disabled by storage policy.".into())
+    }
+
     fn begin(&mut self, r: &Request, op: &str) -> Result<Job, String> {
         let req = &r.req;
         let mut checkout = None;
@@ -899,6 +991,11 @@ impl Actor {
             }
             "submit" => {
                 let chat = self.journal.chat(field(req, "thread_id")?)?;
+                if req.get("expected_turn_id").is_some()
+                    && field(req, "expected_turn_id")? != chat.turn
+                {
+                    return Err("stale turn".into());
+                }
                 if req.get("after_turn_id").is_some()
                     && (field(req, "after_turn_id")? != chat.turn || chat.status != "completed")
                 {
@@ -906,12 +1003,6 @@ impl Actor {
                 }
                 if self.live.contains_key(&chat.id) {
                     return Err("turn already running".into());
-                }
-                let p = provider(&chat.session.provider)?;
-                if chat.session.native_id.is_none() || capability(&p, "resume_session").is_err() {
-                    return Err(
-                        "No resumable session. Use Continue to preview a new session.".into(),
-                    );
                 }
                 reuse = Some(chat.id.clone());
                 let text = prompt(req)?;
@@ -935,7 +1026,12 @@ impl Actor {
         if checkout.is_none() {
             checkout::verify(&session.cwd, &self.roots)?;
         }
-        let p = provider(&session.provider)?;
+        let p = self.launch_provider(&session.provider)?;
+        if op == "submit"
+            && (session.native_id.is_none() || capability(&p, "resume_session").is_err())
+        {
+            return Err("No resumable session. Use Continue to preview a new session.".into());
+        }
         let options = if matches!(op, "commit" | "delegate") {
             json!({})
         } else {
@@ -948,6 +1044,10 @@ impl Actor {
         }
         let chat = if let Some(key) = reuse {
             let chat = self.journal.chats.get_mut(&key).unwrap();
+            // Older snapshots predate terminal task results.
+            if chat.task_id.is_some() && chat.task_result.is_none() {
+                chat.task_result = Some(chat.turn_result());
+            }
             if op == "commit" {
                 chat.fallback = Some(std::mem::replace(&mut chat.session, session));
             }
@@ -997,6 +1097,7 @@ impl Actor {
                 truncated: false,
                 parent_id: source.as_ref().map(|s| s.0.clone()),
                 task_id,
+                task_result: None,
                 source_seq: source.as_ref().map(|s| s.1),
             })
         };
@@ -1009,7 +1110,7 @@ impl Actor {
         })
     }
 
-    fn launch(&mut self, job: Job) {
+    fn launch(&mut self, job: Job) -> bool {
         let id = job.id.clone();
         let tx = self.tx.clone();
         let (control, rx) = mpsc::channel();
@@ -1025,6 +1126,10 @@ impl Actor {
             },
         );
         let roots = self.roots.clone();
+        #[cfg(test)]
+        if tests::FAIL_SPAWN.get() {
+            return false;
+        }
         let spawn = thread::Builder::new()
             .name("managed-turn".into())
             .spawn(move || {
@@ -1057,10 +1162,11 @@ impl Actor {
                 .unwrap_or_else(|_| Err("managed worker stopped unexpectedly".into()));
                 let _ = tx.send(Message::Done(job.id, result));
             });
-        match spawn {
-            Ok(worker) => self.live.get_mut(&id).unwrap().worker = Some(worker),
-            Err(_) => self.done(&id, Err("cannot start worker".into())),
-        }
+        let Ok(worker) = spawn else {
+            return false;
+        };
+        self.live.get_mut(&id).unwrap().worker = Some(worker);
+        true
     }
 
     fn output(&mut self, id: &str, event: Value) {
@@ -1111,7 +1217,7 @@ impl Actor {
                 && data["choices"].as_array().is_some_and(|a| {
                     a.len() <= 64
                         && (kind != "approval" || !a.is_empty())
-                        && a.iter().all(Value::is_string)
+                        && a.iter().all(|choice| answer(choice).is_ok())
                 });
             if live.sent >= MAX_CONTROLS
                 || !valid
@@ -1134,26 +1240,33 @@ impl Actor {
             // Driver IDs can repeat within a turn. Bind answers to the event
             // actually shown on every device, then translate for the driver.
             let public_id = format!("{}-{}", chat.turn, chat.seq + 1);
+            let mut public = json!({"decision_id":public_id,"choices":data["choices"]});
+            if kind == "question"
+                && chat.session.provider == "codex"
+                && let Some(free_text) = data["free_text"].as_bool()
+            {
+                public["free_text"] = json!(free_text);
+            }
+            chat.event(kind, text, public);
             live.pending = Some(Pending {
-                public_id: public_id.clone(),
+                event: chat.events.back().unwrap().clone(),
                 driver_id: data["decision_id"].as_str().unwrap().into(),
-                choices: data["choices"].as_array().unwrap().clone(),
             });
-            chat.event(
-                kind,
-                text,
-                json!({"decision_id":public_id,"choices":data["choices"]}),
-            );
             chat.status("waiting");
         } else if size(&event) <= MAX_EVENT {
             chat.event(kind, text, event["data"].clone());
         } else if matches!(kind, "delta" | "assistant") {
+            let data = event["data"]["item_id"]
+                .as_str()
+                .map(|id| json!({"item_id":id}))
+                .filter(|d| size(d) <= MAX_EVENT / 2)
+                .unwrap_or_default();
             let mut rest = text;
             let mut chunk_kind = kind;
             while !rest.is_empty() {
                 let (chunk, next) =
-                    rest.split_at(rest.floor_char_boundary((MAX_EVENT / 6).min(rest.len())));
-                chat.event(chunk_kind, chunk, Value::Null);
+                    rest.split_at(rest.floor_char_boundary((MAX_EVENT / 12).min(rest.len())));
+                chat.event(chunk_kind, chunk, data.clone());
                 chunk_kind = "delta";
                 rest = next;
             }
@@ -1226,7 +1339,9 @@ impl Session {
             .map_or(Some(""), Value::as_str)
             .ok_or("invalid model")?;
         if model.len() > 256
-            || (!model.is_empty()
+            || model.chars().any(char::is_control)
+            || (name != "acp"
+                && !model.is_empty()
                 && !model.split('/').all(|s| {
                     s.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
                         && s.bytes()

@@ -39,8 +39,17 @@ fn smoke(id: &str, write: bool) {
         pi::configure(&mut cmd, &json!({}));
     }
     if id == "codex" {
-        codex::configure(&mut cmd, &cwd, write).unwrap()
+        let profile = write.then(|| {
+            let managed = home.join("managed");
+            std::fs::create_dir_all(&managed).unwrap();
+            codex::checked_home(&managed, &home.join("codex")).unwrap()
+        });
+        codex::configure(&mut cmd, &cwd, profile).unwrap()
     }
+    let _profile = (id == "opencode")
+        .then(|| sdk::Profile::create(&mut cmd))
+        .transpose()
+        .unwrap();
     let (_tx, rx) = mpsc::channel();
     let mut p = Process::start(&mut cmd, rx).unwrap();
     let input = json!({"provider":id,"cwd":cwd});
@@ -181,6 +190,7 @@ echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","stat
         ]
     );
     assert_eq!(events[1]["text"], "ok");
+    assert_eq!(events[1]["data"]["item_id"], "x");
 }
 
 #[test]
@@ -245,7 +255,7 @@ case "$load" in *'"cwd":"/work"'*) ;; *) exit 1;; esac
 case "$load" in *session/load*) ;; *) exit 1;; esac
 echo '{"jsonrpc":"2.0","id":2,"result":{}}'
 read -r turn
-echo '{"jsonrpc":"2.0","method":"session/request_permission","id":23,"params":{"sessionId":"s","toolCall":{"title":"test"},"options":[{"kind":"allow_always","optionId":"bad"},{"kind":"allow_once","optionId":"ok"}]}}'
+echo '{"jsonrpc":"2.0","method":"session/request_permission","id":23,"params":{"sessionId":"s","toolCall":{"toolCallId":"tool","title":"test","kind":"execute","rawInput":{"command":"echo test"}},"options":[{"kind":"allow_always","optionId":"bad"},{"kind":"allow_once","optionId":"ok"}]}}'
 read -r answer
 case "$answer" in *'"optionId":"ok"'*) ;; *) exit 1;; esac
 echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"reply"}}}}'
@@ -280,27 +290,37 @@ echo '{"type":"agent_settled","aborted":false}'
     pi::run(&mut p, &input(), &mut |v| events.push(v)).unwrap();
     assert_eq!(events.len(), 2);
     assert_eq!(events[1]["text"], "reply");
+    assert_eq!(events[1]["data"]["item_id"], "0");
 }
 
 #[test]
 fn sdk_checks_identity_and_completion() {
     for id in ["claude", "opencode"] {
-        for native in ["s", "other"] {
+        for (native, complete) in [("s", true), ("other", true), ("s", false)] {
+            let finish = if complete {
+                r#"echo '{"kind":"completed"}'"#
+            } else {
+                ""
+            };
             let (_tx, mut p) = fixture(&format!(
                 r#"
 read -r start
 echo '{{"kind":"ready"}}'
 read -r prompt
 echo '{{"kind":"native_id","text":"{native}"}}'
-echo '{{"kind":"assistant","text":"reply"}}'
-echo '{{"kind":"completed"}}'
+echo '{{"kind":"assistant","text":"reply","data":{{"item_id":"sdk-1"}}}}'
+{finish}
 "#
             ));
             let mut events = vec![];
             let mut request = input();
             request["provider"] = json!(id);
             let result = sdk::run(&mut p, &request, &mut |v| events.push(v));
-            assert_eq!(result.is_ok(), native == "s");
+            assert_eq!(result.is_ok(), native == "s" && complete);
+            if !complete {
+                assert!(result.unwrap_err().contains("exited before completing"));
+                assert_eq!(events[1]["data"]["item_id"], "sdk-1");
+            }
             assert_eq!(events.len(), if native == "s" { 2 } else { 0 });
         }
     }
@@ -572,14 +592,16 @@ fn interactive_allow_rules_are_isolated_and_active_rules_block_writes() {
     .unwrap();
     let cwd = dir.0.join("project");
     let mut cmd = Command::new("codex");
-    codex::isolated_home(&mut cmd, &cwd, &managed, &ordinary).unwrap();
+    let profile = codex::checked_home(&managed, &ordinary).unwrap();
+    assert!(codex::configure(&mut cmd, &managed, Some(profile.clone())).is_err());
+    codex::configure(&mut cmd, &cwd, Some(profile)).unwrap();
     assert!(
         cmd.get_envs()
             .any(|(k, v)| k == "CODEX_HOME" && v == Some(managed.as_os_str()))
     );
-    assert!(codex::isolated_home(&mut cmd, &cwd, &ordinary, &ordinary).is_err());
+    assert!(codex::checked_home(&ordinary, &ordinary).is_err());
     std::fs::rename(ordinary.join("rules"), managed.join("rules")).unwrap();
-    assert!(codex::isolated_home(&mut cmd, &cwd, &managed, &ordinary).is_err());
+    assert!(codex::checked_home(&managed, &ordinary).is_err());
     let layers = json!([{"name":{"type":"system","file":managed.join("config.toml")}}]);
     let (_tx, mut p) = fixture(&OPEN.replace("\"layers\":[]", &format!("\"layers\":{layers}")));
     assert!(
@@ -597,28 +619,38 @@ fn codex_memory_turn_requires_ephemeral_confirmation() {
             r#""thread":{"id":"s""#,
             r#""thread":{"ephemeral":true,"id":"s""#,
         );
-    let request = json!({"cwd":"/work","text":"synthetic"});
-    let (_tx, mut p) = fixture(&format!(
-        "{script}{}",
-        r#"
+    for persistent in [false, true] {
+        let mut request = json!({"persistent":persistent,"cwd":"/work","text":"synthetic"});
+        StoragePolicy {
+            persistent,
+            provider_history: false,
+            acp_ephemeral: false,
+        }
+        .apply("codex", &mut request)
+        .unwrap();
+        let (_tx, mut p) = fixture(&format!(
+            "{script}{}",
+            r#"
 echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed"}}}'
 "#
-    ));
-    codex::run(&mut p, &request, &mut |_| panic!("no durable id"), true).unwrap();
-    let (_tx, mut p) =
-        fixture(&script.replace("\"ephemeral\":true,\"id\"", "\"ephemeral\":false,\"id\""));
-    assert!(
-        codex::run(&mut p, &request, &mut |_| {}, true)
-            .unwrap_err()
-            .contains("restrictions")
-    );
+        ));
+        codex::run(&mut p, &request, &mut |_| panic!("no durable id"), true).unwrap();
+        let (_tx, mut p) =
+            fixture(&script.replace("\"ephemeral\":true,\"id\"", "\"ephemeral\":false,\"id\""));
+        assert!(
+            codex::run(&mut p, &request, &mut |_| {}, true)
+                .unwrap_err()
+                .contains("restrictions")
+        );
+    }
 }
 
 #[test]
 fn pi_memory_turn_disables_session_files() {
-    let dir = Scratch::new();
-    let mut cmd = Command::new("/bin/sh");
-    cmd.current_dir(&dir.0).args(["-ec",r#"
+    for persistent in [false, true] {
+        let dir = Scratch::new();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.current_dir(&dir.0).args(["-ec",r#"
 read -r state
 echo '{"type":"response","id":"state","success":true,"data":{"sessionId":"s"}}'
 read -r turn
@@ -626,15 +658,23 @@ if [ "$1" != "--no-session" ]; then echo "$turn" > session.jsonl; fi
 echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"reply"}],"stopReason":"stop"}}'
 echo '{"type":"agent_settled","aborted":false}'
 "#,"pi"]);
-    let request = json!({"text":"synthetic"});
-    pi::configure(&mut cmd, &request);
-    let (_tx, rx) = mpsc::channel();
-    let mut p = Process::start(&mut cmd, rx).unwrap();
-    pi::run(&mut p, &request, &mut |v| {
-        assert_eq!(v["kind"], "assistant")
-    })
-    .unwrap();
-    assert!(!dir.0.join("session.jsonl").exists());
+        let mut request = json!({"persistent":persistent,"text":"synthetic"});
+        StoragePolicy {
+            persistent,
+            provider_history: false,
+            acp_ephemeral: false,
+        }
+        .apply("pi", &mut request)
+        .unwrap();
+        pi::configure(&mut cmd, &request);
+        let (_tx, rx) = mpsc::channel();
+        let mut p = Process::start(&mut cmd, rx).unwrap();
+        pi::run(&mut p, &request, &mut |v| {
+            assert_eq!(v["kind"], "assistant")
+        })
+        .unwrap();
+        assert!(!dir.0.join("session.jsonl").exists());
+    }
 }
 
 #[test]
@@ -680,23 +720,35 @@ echo '{"type":"tool_execution_start"}'
 #[test]
 fn storage_policy_controls_resume_and_sdk_session_ids() {
     for persistent in [false, true] {
-        for provider in for_storage(providers(), persistent) {
-            if provider["id"] != "acp" {
-                assert_eq!(
-                    provider["capabilities"]
-                        .as_array()
-                        .unwrap()
-                        .contains(&json!("resume_session")),
-                    persistent
-                );
-                if !persistent {
-                    let (_tx, rx) = mpsc::channel();
-                    let request =
-                        json!({"provider":provider["id"],"native_id":"s","persistent":false});
+        for provider_history in [false, true] {
+            for acp_ephemeral in [false, true] {
+                let policy = StoragePolicy {
+                    persistent,
+                    provider_history,
+                    acp_ephemeral,
+                };
+                let mut list = catalog(false);
+                for p in &mut list {
+                    p["available"] = json!(true);
+                }
+                for provider in policy.catalog(list) {
+                    let id = provider["id"].as_str().unwrap();
+                    let native = match id {
+                        "acp" => persistent || acp_ephemeral,
+                        "pi" | "codex" => persistent && provider_history,
+                        _ => persistent,
+                    };
                     assert_eq!(
-                        run(request, rx, |_| {}).unwrap_err(),
-                        "native session storage is disabled"
+                        provider["capabilities"]
+                            .as_array()
+                            .unwrap()
+                            .contains(&json!("resume_session")),
+                        native
                     );
+                    assert_eq!(provider["available"], id != "acp" || native);
+                    assert_eq!(policy.apply(id, &mut input()).is_ok(), native);
+                    let mut start = json!({});
+                    assert_eq!(policy.apply(id, &mut start).is_ok(), id != "acp" || native);
                 }
             }
         }
@@ -718,4 +770,221 @@ echo '{{"kind":"completed"}}'
             assert_eq!(events.len(), usize::from(persistent));
         }
     }
+}
+
+#[test]
+fn opencode_profile_lasts_until_forced_exit() {
+    let path = {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.env_clear().args([
+            "-ec",
+            r#"
+cd "$THURM_MANAGED_OPENCODE_HOME"
+echo '{}' > marker
+echo '{"ready":true}'
+read -r wait
+"#,
+        ]);
+        let _profile = sdk::Profile::create(&mut cmd).unwrap();
+        let path = PathBuf::from(
+            cmd.get_envs()
+                .find(|(k, _)| *k == "THURM_MANAGED_OPENCODE_HOME")
+                .unwrap()
+                .1
+                .unwrap(),
+        );
+        assert!(path.is_absolute());
+        assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o700);
+        let (_tx, rx) = mpsc::channel();
+        let mut process = Process::start(&mut cmd, rx).unwrap();
+        assert!(matches!(process.next(),Ok(Message::Provider(v)) if v["ready"]==true));
+        assert!(path.join("marker").exists());
+        path
+    };
+    assert!(!path.exists());
+}
+
+#[test]
+fn pi_scoped_prompt_excludes_host_and_checkout_prompts() {
+    let dir = Scratch::new();
+    for path in [dir.0.join("host"), dir.0.join(".pi")] {
+        std::fs::create_dir(&path).unwrap();
+        for name in ["SYSTEM.md", "APPEND_SYSTEM.md"] {
+            std::fs::write(path.join(name), "private").unwrap();
+        }
+    }
+    let mut cmd = Command::new("/bin/sh");
+    cmd.env_clear().current_dir(&dir.0).env("PI_CODING_AGENT_DIR",dir.0.join("host"))
+        .args(["-ec",r#"
+system="$PI_CODING_AGENT_DIR/SYSTEM.md"
+append="$PI_CODING_AGENT_DIR/APPEND_SYSTEM.md"
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --system-prompt) shift; system="$1";;
+    --append-system-prompt) shift; append="$1";;
+  esac
+  shift
+done
+[ "$system" = /dev/null ] && [ "$append" = /dev/null ] || exit 1
+read -r state
+echo '{"type":"response","id":"state","success":true,"data":{"sessionId":"s"}}'
+read -r turn
+case "$turn" in *'"message":"task"'*) ;; *) exit 1;; esac
+echo '{"type":"message_end","message":{"role":"assistant","content":[{"type":"text","text":"reply"}],"stopReason":"stop"}}'
+echo '{"type":"agent_settled","aborted":false}'
+"#,"pi"]);
+    pi::restrict_tools(&mut cmd);
+    let input = json!({"text":"task"});
+    pi::configure(&mut cmd, &input);
+    let (_tx, rx) = mpsc::channel();
+    let mut process = Process::start(&mut cmd, rx).unwrap();
+    pi::run(&mut process, &input, &mut |v| {
+        assert_eq!(v["text"], "reply")
+    })
+    .unwrap();
+}
+
+#[test]
+fn codex_custom_answer_requires_is_other_and_all_descriptions_must_fit() {
+    for (other, oversized) in [(true, false), (false, false), (true, true)] {
+        let q = json!({"id":"q","question":"Choose","isOther":other,"options":[
+            {"label":"a","description":"First"},
+            {"label":"b","description":if oversized {"\"".repeat(MAX_EVENT/2)}else{"Second".to_string()}}
+        ]});
+        let (tx, mut p) = fixture(&format!(
+            r#"{OPEN}
+echo '{{"method":"item/tool/requestUserInput","id":18,"params":{{"threadId":"s","turnId":"t","questions":[{q}]}}}}'
+read -r answer
+case "$answer" in *'"q":{{"answers":["custom"]}}'*) ;; *) exit 1;; esac
+echo '{{"method":"turn/completed","params":{{"threadId":"s","turn":{{"id":"t","status":"completed"}}}}}}'
+"#
+        ));
+        let mut shown = false;
+        let result = codex::run(
+            &mut p,
+            &input(),
+            &mut |v| {
+                if v["kind"] == "question" {
+                    shown = true;
+                    assert_eq!(v["data"]["choices"], json!(["a", "b"]));
+                    assert_eq!(v["data"]["free_text"], other);
+                    assert!(v["text"].as_str().unwrap().contains("b — Second"));
+                    tx.send(json!({"op":"respond","decision_id":v["data"]["decision_id"],"answer":"custom"})).unwrap();
+                }
+            },
+            true,
+        );
+        assert_eq!(shown, !oversized);
+        if oversized {
+            assert_eq!(result.unwrap_err(), "Codex question too large");
+        } else if other {
+            result.unwrap();
+        } else {
+            assert_eq!(result.unwrap_err(), "invalid Codex choice");
+        }
+    }
+}
+
+#[test]
+fn rejected_steer_preserves_turn_result_but_start_errors_fail() {
+    let (tx, mut p) = fixture(&format!(
+        "{OPEN}{}",
+        r#"
+read -r steer
+case "$steer" in *turn/steer*) ;; *) exit 1;; esac
+echo '{"id":5,"error":{"message":"no active turn to steer"}}'
+echo '{"method":"turn/completed","params":{"threadId":"s","turn":{"id":"t","status":"completed"}}}'
+"#
+    ));
+    tx.send(json!({"op":"steer","text":"next"})).unwrap();
+    let mut events = vec![];
+    codex::run(&mut p, &input(), &mut |v| events.push(v), true).unwrap();
+    assert_eq!(events[1]["kind"], "notice");
+    assert!(
+        events[1]["text"]
+            .as_str()
+            .unwrap()
+            .contains("not delivered")
+    );
+    let (_tx, mut p) = fixture(&OPEN.replace(r#""result":{"turn":{"id":"t"}}"#, r#""error":{}"#));
+    assert!(
+        codex::run(&mut p, &input(), &mut |_| {}, true)
+            .unwrap_err()
+            .contains("rejected request")
+    );
+}
+
+#[test]
+fn split_output_preserves_item_identity() {
+    let mut events = vec![];
+    output(
+        &mut |v| events.push(v),
+        "assistant",
+        &"\"".repeat(MAX_EVENT),
+        Some("sdk-1"),
+    );
+    assert!(events.len() > 1);
+    for v in events {
+        assert!(v.to_string().len() <= MAX_EVENT);
+        assert_eq!(v["data"]["item_id"], "sdk-1");
+    }
+}
+
+// Exercise the actual environment boundary without mutating the test runner.
+#[test]
+fn host_catalog_and_launch_obey_storage_and_write_prerequisites() {
+    if let Some(root) = env::var_os("THURM_DRIVER_FIXTURE") {
+        let root = PathBuf::from(root);
+        let profile = root.join("managed");
+        let available = || {
+            providers()
+                .into_iter()
+                .find(|p| p["id"] == "codex")
+                .unwrap()["available"]
+                == true
+        };
+        assert!(!available());
+        std::fs::create_dir_all(profile.join("rules")).unwrap();
+        assert!(available());
+        std::fs::write(profile.join("rules/default.rules"), "allow").unwrap();
+        assert!(!available());
+        let (_tx, rx) = mpsc::channel();
+        let result = run(
+            json!({"provider":"acp","cwd":root.join("project"),"text":"secret","persistent":false}),
+            rx,
+            |_| panic!(),
+        );
+        assert!(result.unwrap_err().contains("THURM_MANAGED_ACP_EPHEMERAL"));
+        assert!(!root.join("received").exists());
+        for id in ["pi", "codex"] {
+            assert!(!StoragePolicy::host(true).native(id));
+        }
+        return;
+    }
+    let root = Scratch::new();
+    std::fs::create_dir(root.0.join("project")).unwrap();
+    std::os::unix::fs::symlink("/bin/sh", root.0.join("codex")).unwrap();
+    let mut cmd = Command::new(env::current_exe().unwrap());
+    cmd.env_clear()
+        .env("THURM_DRIVER_FIXTURE", &root.0)
+        .env("HOME", &root.0)
+        .env("PATH", &root.0)
+        .env(
+            "THURM_ACP_COMMAND",
+            json!(["/bin/sh", "-c", "read -r line; echo received > ../received"]).to_string(),
+        )
+        .env("THURM_MANAGED_CODEX_WRITE", "1")
+        .env("THURM_MANAGED_CODEX_HOME", root.0.join("managed"))
+        .args([
+            "--exact",
+            "managed::drivers::tests::host_catalog_and_launch_obey_storage_and_write_prerequisites",
+        ]);
+    assert!(
+        crate::pty::spawn_locked(&mut cmd)
+            .unwrap()
+            .wait()
+            .unwrap()
+            .success()
+    );
+    assert!(root.0.join("managed/rules/default.rules").exists());
 }

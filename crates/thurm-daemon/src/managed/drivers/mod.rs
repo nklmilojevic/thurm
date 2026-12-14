@@ -117,21 +117,61 @@ const PROVIDERS: &[(&str, &str, &[&str])] = &[
     ("opencode", "OpenCode", &["usage"]),
 ];
 
-// The engine needs the static capabilities for validation. Only offer a
-// resume action in the list when a native ID can actually be retained.
-pub(super) fn for_storage(mut providers: Vec<Value>, persistent: bool) -> Vec<Value> {
-    if !persistent {
-        for provider in &mut providers {
-            if matches!(
-                provider["id"].as_str(),
-                Some("codex" | "pi" | "claude" | "opencode")
-            ) && let Some(caps) = provider["capabilities"].as_array_mut()
-            {
-                caps.retain(|c| c != "resume_session");
-            }
+struct StoragePolicy {
+    persistent: bool,
+    provider_history: bool,
+    acp_ephemeral: bool,
+}
+
+impl StoragePolicy {
+    fn host(persistent: bool) -> Self {
+        Self {
+            persistent,
+            provider_history: env::var("THURM_MANAGED_PROVIDER_HISTORY").as_deref() == Ok("1"),
+            acp_ephemeral: env::var("THURM_MANAGED_ACP_EPHEMERAL").as_deref() == Ok("1"),
         }
     }
-    providers
+
+    fn native(&self, id: &str) -> bool {
+        match id {
+            "codex" | "pi" => self.persistent && self.provider_history,
+            "acp" => self.persistent || self.acp_ephemeral,
+            _ => self.persistent,
+        }
+    }
+
+    fn catalog(&self, mut providers: Vec<Value>) -> Vec<Value> {
+        for provider in &mut providers {
+            let id = provider["id"].as_str().unwrap_or_default();
+            if !self.native(id) {
+                if id == "acp" {
+                    provider["available"] = json!(false);
+                }
+                if let Some(caps) = provider["capabilities"].as_array_mut() {
+                    caps.retain(|c| c != "resume_session");
+                }
+            }
+        }
+        providers
+    }
+
+    fn apply(&self, id: &str, input: &mut Value) -> Outcome {
+        if !self.native(id) {
+            if id == "acp" {
+                return Err("memory-only ACP requires THURM_MANAGED_ACP_EPHEMERAL=1".into());
+            }
+            if !input["native_id"].is_null() {
+                return Err("native session storage is disabled".into());
+            }
+        }
+        // Adapters only see permission to use their own native history.
+        input["persistent"] = json!(self.persistent && self.native(id));
+        Ok(())
+    }
+}
+
+pub(super) fn for_storage(providers: Vec<Value>, persistent: bool) -> Vec<Value> {
+    StoragePolicy::host(persistent).catalog(providers)
 }
 
 pub(crate) fn providers() -> Vec<Value> {
@@ -149,7 +189,7 @@ fn catalog(write: bool) -> Vec<Value> {
             }
             json!({
                 "id":id, "name":name, "models":[], "capabilities":capabilities,
-                "available":command(id).is_ok()
+                "available":command(id).is_ok() && (*id != "codex" || !write || codex::managed_home().is_ok())
             })
         })
         .collect()
@@ -180,11 +220,28 @@ fn prefix(text: &str, budget: usize) -> &str {
     text
 }
 
-fn event(emit: Emit<'_>, mut kind: &str, mut text: &str) {
+fn event(emit: Emit<'_>, kind: &str, text: &str) {
+    output(emit, kind, text, None);
+}
+
+fn item_id<'a>(v: &'a Value, key: &str) -> Result<&'a str, String> {
+    let id = field(v, key)?;
+    if id.len() > 256 || id.chars().any(char::is_control) {
+        return Err("invalid provider item ID".into());
+    }
+    Ok(id)
+}
+
+fn output(emit: Emit<'_>, mut kind: &str, mut text: &str, item: Option<&str>) {
     while !text.is_empty() {
-        let wrapper = json!({"kind":kind,"text":""}).to_string().len();
+        let mut frame = json!({"kind":kind,"text":""});
+        if let Some(id) = item {
+            frame["data"] = json!({"item_id":id});
+        }
+        let wrapper = frame.to_string().len();
         let chunk = prefix(text, MAX_EVENT - wrapper);
-        emit(json!({"kind":kind,"text":chunk}));
+        frame["text"] = json!(chunk);
+        emit(frame);
         text = &text[chunk.len()..];
         if !matches!(kind, "assistant" | "delta") {
             if !text.is_empty() {
@@ -200,6 +257,16 @@ fn model(v: &Value) -> Option<&str> {
     v["model"]
         .as_str()
         .filter(|s| !s.is_empty() && *s != "default")
+}
+
+fn valid_model(id: &str, m: &str) -> bool {
+    !m.is_empty()
+        && m.len() <= 256
+        && if id == "acp" {
+            !m.chars().any(char::is_control)
+        } else {
+            m.split('/').all(identifier)
+        }
 }
 
 fn identifier(s: &str) -> bool {
@@ -250,25 +317,22 @@ fn native_directory(cmd: &mut Command, id: &str, cwd: &Path) {
 }
 
 pub(crate) fn run(
-    input: Value,
+    mut input: Value,
     controls: Receiver<Value>,
     mut emit: impl FnMut(Value) + Send,
 ) -> Outcome {
-    let id = field(&input, "provider")?;
-    if id != "acp" && input["persistent"] != true && !input["native_id"].is_null() {
-        return Err("native session storage is disabled".into());
-    }
-    let (_, _, features) = PROVIDERS
+    let &(id, _, features) = PROVIDERS
         .iter()
-        .find(|p| p.0 == id)
+        .find(|p| input["provider"] == p.0)
         .ok_or("unsupported provider")?;
+    StoragePolicy::host(input["persistent"] == true).apply(id, &mut input)?;
     let cwd = Path::new(field(&input, "cwd")?);
     if !cwd.is_absolute() || !cwd.is_dir() {
         return Err("invalid provider directory".into());
     }
     field(&input, "text")?;
     if let Some(m) = model(&input)
-        && !m.split('/').all(identifier)
+        && !valid_model(id, m)
     {
         return Err("invalid model".into());
     }
@@ -310,10 +374,13 @@ pub(crate) fn run(
     native_directory(&mut cmd, id, cwd);
     let write = codex::write_enabled();
     if id == "codex" {
-        codex::configure(&mut cmd, cwd, write)?;
+        codex::configure(&mut cmd, cwd, write.then(codex::managed_home).transpose()?)?;
     } else if id == "pi" {
         pi::configure(&mut cmd, &input);
     }
+    let _profile = (id == "opencode")
+        .then(|| sdk::Profile::create(&mut cmd))
+        .transpose()?;
     let mut process = Process::start(&mut cmd, controls)?;
     match id {
         "codex" => codex::run(&mut process, &input, &mut emit, write),

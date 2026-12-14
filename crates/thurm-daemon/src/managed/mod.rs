@@ -37,6 +37,7 @@ pub(crate) struct ManagedChat {
 #[derive(Default)]
 struct Policy {
     blocked: AtomicBool,
+    remote: AtomicBool,
     retained: Mutex<Option<Vec<PathBuf>>>,
 }
 
@@ -56,7 +57,10 @@ impl ManagedChat {
             closed: AtomicBool::new(false),
             admission: RwLock::new(()),
             initializing: Mutex::new(()),
-            policy: Arc::default(),
+            policy: Arc::new(Policy {
+                remote: AtomicBool::new(config.managed_remote),
+                ..Policy::default()
+            }),
             engine: OnceLock::new(),
         }
     }
@@ -74,6 +78,9 @@ impl ManagedChat {
     // Called under the config publication lock. Never wait on storage or
     // provider I/O here. The actor checks revocations before granting Ready.
     pub(crate) fn apply_config(&self, config: &AgentsConfig) {
+        self.policy
+            .remote
+            .store(self.remote && config.managed_remote, Ordering::Release);
         let current = roots(config);
         let changed = self.roots != current;
         self.policy.blocked.store(

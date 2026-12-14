@@ -1,4 +1,7 @@
 use super::*;
+thread_local! {
+    pub(super) static FAIL_SPAWN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 pub(super) mod drivers {
     use super::*;
     pub(super) static DELIVERIES: std::sync::atomic::AtomicUsize =
@@ -7,6 +10,8 @@ pub(super) mod drivers {
     pub fn providers() -> Vec<Value> {
         vec![
             json!({"id":"fake","available":true,"models":[],"capabilities":["approval","questions","interrupt_turn","steer","handoff","resume_session","images","scoped_delegate"]}),
+            json!({"id":"codex","available":true,"models":[],"capabilities":["questions","approval","resume_session"]}),
+            json!({"id":"acp","available":true,"models":[],"capabilities":["resume_session"]}),
             json!({"id":"claude","available":true,"models":[],"capabilities":["effort"]}),
         ]
     }
@@ -76,9 +81,9 @@ fn mutation(mut req: Value) -> Value {
     req
 }
 
-struct Project(PathBuf);
+pub(super) struct Project(pub(super) PathBuf);
 impl Project {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         use std::os::unix::fs::DirBuilderExt;
         let root = std::env::temp_dir()
             .canonicalize()
@@ -101,6 +106,8 @@ impl Project {
         let mut command = std::process::Command::new(thurm_config::resolved_git());
         command
             .current_dir(&self.0)
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .args([
@@ -227,6 +234,13 @@ fn clock_rollback_and_pruned_duplicate() {
         serde_json::from_slice(&serde_json::to_vec(&journal).unwrap()).unwrap();
     assert!(journal.replay(&req, true, time + WINDOW).is_err());
     assert!(journal.replay(&req, true, time).is_err());
+    let mut fresh = mutation(json!({"op":"submit"}));
+    fresh["issued_at_ms"] = json!(time + WINDOW - 2000);
+    assert!(journal.replay(&fresh, true, time + WINDOW - 2000).is_err());
+    assert!(matches!(
+        journal.replay(&fresh, true, time + WINDOW),
+        Ok(Attempt::New { .. })
+    ));
 }
 
 fn preview(e: &Engine, id: &Value, mode: &str, text: &str, isolation: &str, local: bool) -> Reply {
@@ -297,7 +311,11 @@ fn sibling_cancellation_and_stale_preview() {
 fn worktree_requires_local_trusted_project_and_safe_config() {
     let dir = Project::new();
     dir.git(&["init", "-q"]);
-    dir.git(&["commit", "-q", "--allow-empty", "-m", "base"]);
+    std::fs::write(dir.0.join("tracked"), "base").unwrap();
+    dir.git(&["add", "tracked"]);
+    dir.git(&["commit", "-q", "-m", "base"]);
+    std::fs::write(dir.0.join("tracked"), "edited").unwrap();
+    std::fs::write(dir.0.join("untracked"), "private").unwrap();
     let e = Engine::new_with_roots(Storage::memory(), vec![dir.0.clone()]);
     let id = dir.start(&e, "hello");
     wait(&e, &id, "completed");
@@ -313,6 +331,10 @@ fn worktree_requires_local_trusted_project_and_safe_config() {
     wait(&e, &child["thread"]["id"], "completed");
     let path = PathBuf::from(p["cwd"].as_str().unwrap());
     assert!(path.starts_with(&dir.0) && path.join(".git").is_file());
+    assert_eq!(std::fs::read(path.join("tracked")).unwrap(), b"base");
+    assert!(!path.join("untracked").try_exists().unwrap());
+    assert_eq!(std::fs::read(dir.0.join("tracked")).unwrap(), b"edited");
+    assert_eq!(std::fs::read(dir.0.join("untracked")).unwrap(), b"private");
     dir.git(&["config", "filter.bad.clean", "false"]);
     assert!(preview(&e, &id, "delegate", "task", "worktree", true).is_err());
 }
@@ -657,7 +679,19 @@ fn task_results_preserve_partial_output_and_report_eviction() {
     )
     .unwrap();
     wait(&e, &long["id"], "completed");
-    assert_eq!(result(&long)["truncated"], false);
+    assert_eq!(result(&long), output);
+    let resumed = e
+        .request(json!({"op":"page","thread_id":long["id"]}), None, 1, true)
+        .unwrap();
+    assert_ne!(resumed["thread"]["turn_id"], long["turn_id"]);
+    let p = preview(&e, &long["id"], "continue", "again", "shared", true).unwrap();
+    commit(&e, &p).unwrap();
+    wait(&e, &long["id"], "completed");
+    assert_eq!(result(&long), output);
+    let tasks = e
+        .request(json!({"op":"tasks","thread_id":parent}), None, 1, true)
+        .unwrap();
+    assert_eq!(tasks["tasks"][0]["turn_id"], long["turn_id"]);
     let failed = result(&delegate("partial reply", "failed"));
     assert_eq!(failed["text"], "partial");
     assert_eq!(failed["error"], "provider failed");
@@ -786,6 +820,12 @@ fn stale_controls_leave_the_next_turn_untouched() {
     let id = first["id"].as_str().unwrap();
     actor.output(id, json!({"kind":"native_id","text":"session"}));
     let live = actor.live.remove(id).unwrap();
+    actor
+        .journal
+        .chats
+        .get_mut(id)
+        .unwrap()
+        .event("assistant", "prior", Value::Null);
     actor.journal.chats.get_mut(id).unwrap().finish("completed");
     actor
         .begin(
@@ -794,6 +834,10 @@ fn stale_controls_leave_the_next_turn_untouched() {
         )
         .unwrap();
     actor.live.insert(id.into(), live);
+    actor.output(id, json!({"kind":"assistant","text":"done"}));
+    let resumed = actor.journal.chats[id].turn_result();
+    assert_eq!(resumed["text"], "done");
+    assert_eq!(resumed["truncated"], false);
     let next = actor.journal.chats[id].summary();
     assert_ne!(next["turn_id"], first["turn_id"]);
     for op in ["steer", "interrupt", "cancel"] {
@@ -806,6 +850,9 @@ fn stale_controls_leave_the_next_turn_untouched() {
         );
     }
     assert_eq!(actor.journal.chats[id].summary(), next);
+    let cancel =
+        local_request(json!({"op":"cancel","task_id":first["task_id"],"turn_id":next["turn_id"]}));
+    assert!(actor.request(&cancel).unwrap().is_err());
     assert!(!actor.live[id].cancelled);
     assert!(rx.try_recv().is_err());
     actor
@@ -854,6 +901,52 @@ fn last_decision_has_an_answer_slot_and_the_next_is_rejected() {
             .iter()
             .any(|e| e["kind"] == "error" && e["text"].as_str().unwrap().contains("control limit"))
     );
+}
+
+#[test]
+fn manual_submit_requires_the_expected_turn_even_after_failure_or_interruption() {
+    let dir = Project::new();
+    let e = Engine::new(Storage::memory());
+    for (text, status) in [
+        ("ask", "interrupted"),
+        ("partial reply", "failed"),
+        ("first", "completed"),
+    ] {
+        let id = dir.start(&e, text);
+        if status == "interrupted" {
+            let page = wait(&e, &id, "waiting");
+            e.request(
+                mutation(
+                    json!({"op":"interrupt","thread_id":id,"turn_id":page["thread"]["turn_id"]}),
+                ),
+                None,
+                1,
+                true,
+            )
+            .unwrap();
+        }
+        let page = wait(&e, &id, status);
+        let turn = &page["thread"]["turn_id"];
+        let submit = |expected: &Value, queued: bool| {
+            let mut req =
+                json!({"op":"submit","thread_id":id,"expected_turn_id":expected,"text":"resume"});
+            if queued {
+                req["after_turn_id"] = turn.clone();
+            }
+            e.request(mutation(req), None, 2, true)
+        };
+        assert!(submit(&Value::Null, false).is_err());
+        assert_eq!(submit(&json!("stale"), false).unwrap_err(), "stale turn");
+        assert!(submit(&json!("stale"), true).is_err());
+        if status != "completed" {
+            assert!(submit(turn, true).is_err());
+        }
+        assert_eq!(wait(&e, &id, status), page);
+        let next = submit(turn, false).unwrap();
+        assert_ne!(next["thread"]["turn_id"], *turn);
+        wait(&e, &id, "completed");
+        assert_eq!(submit(turn, false).unwrap_err(), "stale turn");
+    }
 }
 
 #[test]
@@ -910,7 +1003,14 @@ fn scoped_delegation_retries_recover_the_same_detached_child() {
     assert!(e.request(mutation(req.clone()), None, 1, false).is_err());
     let mut wrong = req.clone();
     wrong["pane"] = json!(2);
-    assert!(e.request(mutation(wrong), None, 1, true).is_err());
+    let mut wrong = mutation(wrong);
+    let rejected = e.request(wrong.clone(), None, 1, true).unwrap_err();
+    assert_eq!(
+        rejected,
+        "Delegation rejected: scoped delegation requires the local parent pane"
+    );
+    wrong["receipt_only"] = json!(true);
+    assert_eq!(e.request(wrong, None, 2, true).unwrap_err(), rejected);
     let grant = mutation(req);
     let child = e.request(grant.clone(), None, 1, true).unwrap();
     assert_eq!(child["thread"]["isolation"], "worktree");
@@ -990,4 +1090,211 @@ fn live_pause_preserves_history_receipts_and_stop() {
     ))
     .unwrap();
     manager.shutdown();
+}
+
+#[test]
+fn pending_survives_eviction_and_clears_on_answer_and_completion() {
+    let dir = Project::new();
+    let mut actor = test_actor(&dir);
+    let (task, rx) = live_task(&mut actor);
+    let id = task["id"].as_str().unwrap();
+    let approval = json!({"kind":"approval","text":"Allowed?","data":{"decision_id":"private","choices":["yes","no"],"free_text":true}});
+    actor.output(id, approval.clone());
+    for _ in 0..16 {
+        actor.output(id, json!({"kind":"tool","text":"a".repeat(10000)}));
+    }
+    let page = json!({"thread_id":id,"after":1});
+    let result = actor.read(&page, 2, "page").unwrap();
+    assert_eq!(result["reset"], true);
+    assert!(
+        result["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|e| e["kind"] == "tool")
+    );
+    let pending = &result["pending"];
+    assert_eq!(pending["text"], "Allowed?");
+    assert_eq!(pending["data"]["choices"], json!(["yes", "no"]));
+    assert_ne!(pending["data"]["decision_id"], "private");
+    let respond = |answer: &str| {
+        local_request(
+            json!({"op":"respond","thread_id":id,"turn_id":pending["turn_id"],"decision_id":pending["data"]["decision_id"],"answer":answer}),
+        )
+    };
+    assert!(actor.request(&respond("maybe")).unwrap().is_err());
+    actor.request(&respond("yes")).unwrap().unwrap();
+    assert_eq!(rx.try_recv().unwrap()["decision_id"], "private");
+    assert!(actor.read(&page, 3, "page").unwrap()["pending"].is_null());
+    actor.output(id, approval);
+    actor.done(id, Ok(()));
+    assert!(actor.read(&page, 3, "page").unwrap()["pending"].is_null());
+}
+
+#[test]
+fn codex_custom_answers_and_offered_choices_share_limits() {
+    for choice in [
+        " ".into(),
+        "a\0b".into(),
+        "x".repeat(4097),
+        "x".repeat(4096),
+    ] {
+        let dir = Project::new();
+        let mut actor = test_actor(&dir);
+        let (task, rx) = live_task(&mut actor);
+        let id = task["id"].as_str().unwrap();
+        actor.journal.chats.get_mut(id).unwrap().session.provider = "codex".into();
+        let event = json!({"kind":"question","text":"Which?","data":{"decision_id":"d","choices":[choice],"free_text":true}});
+        assert!(size(&event) < MAX_EVENT);
+        actor.output(id, event);
+        if choice.len() != 4096 {
+            assert!(actor.live[id].pending.is_none());
+            assert_eq!(rx.try_recv().unwrap()["op"], "interrupt");
+            continue;
+        }
+        let page = actor.read(&json!({"thread_id":id}), 2, "page").unwrap();
+        let data = &page["pending"]["data"];
+        assert_eq!(data["free_text"], true);
+        let respond = |text: &str| {
+            local_request(
+                json!({"op":"respond","thread_id":id,"turn_id":task["turn_id"],"decision_id":data["decision_id"],"answer":text}),
+            )
+        };
+        assert!(actor.request(&respond(&"x".repeat(4097))).unwrap().is_err());
+        actor.request(&respond("custom")).unwrap().unwrap();
+        assert_eq!(rx.try_recv().unwrap()["answer"], "custom");
+    }
+}
+
+#[test]
+fn closed_controls_fail_durably_without_overriding_done() {
+    for op in ["steer", "respond", "interrupt"] {
+        let dir = Project::new();
+        let ring = crate::sealfile::InMemoryKeyring::new();
+        let mut actor = test_actor(&dir);
+        let (task, rx) = live_task(&mut actor);
+        drop(rx);
+        actor.storage = Storage::with_keyring(&dir.0, &ring).unwrap();
+        actor.storage.load().unwrap();
+        let id = task["id"].as_str().unwrap();
+        let mut req =
+            local_request(json!({"op":op,"thread_id":id,"turn_id":task["turn_id"],"text":"late"}));
+        if op == "respond" {
+            actor.output(id,json!({"kind":"approval","text":"Allow?","data":{"decision_id":"d","choices":["yes"]}}));
+            req.req["decision_id"] =
+                actor.live[id].pending.as_ref().unwrap().event["data"]["decision_id"].clone();
+            req.req["answer"] = json!("yes");
+        }
+        let failure = actor.request(&req).unwrap().unwrap_err();
+        assert_eq!(failure, "Turn ended before delivery.");
+        assert_eq!(actor.request(&req).unwrap().unwrap_err(), failure);
+        let mut saved = Journal::open(actor.storage.load().unwrap(), &[]).unwrap();
+        assert!(
+            matches!(saved.replay(&req.req,true,now()),Ok(Attempt::Replay(Err(e))) if e==failure)
+        );
+        actor.done(id, Ok(()));
+        assert_eq!(actor.journal.chats[id].status, "completed");
+    }
+}
+
+#[test]
+fn worker_spawn_failure_reopens_as_failed() {
+    let dir = Project::new();
+    let ring = crate::sealfile::InMemoryKeyring::new();
+    let mut actor = test_actor(&dir);
+    actor.storage = Storage::with_keyring(&dir.0, &ring).unwrap();
+    actor.storage.load().unwrap();
+    let mut req = local_request(json!({"op":"start","provider":"fake","pane":1,"text":"hello"}));
+    req.pane = Some((1, dir.0.clone()));
+    FAIL_SPAWN.set(true);
+    let reply = actor.request(&req);
+    FAIL_SPAWN.set(false);
+    let reply = reply.unwrap().unwrap();
+    assert_eq!(reply["thread"]["status"], "failed");
+    drop(actor);
+    let storage = Storage::with_keyring(&dir.0, &ring).unwrap();
+    let mut saved = Journal::open(storage.load().unwrap(), &[]).unwrap();
+    assert!(!saved.recover());
+    let chat = &saved.chats[reply["thread"]["id"].as_str().unwrap()];
+    assert_eq!(chat.status, "failed");
+    assert!(
+        chat.events
+            .iter()
+            .any(|e| e["kind"] == "error" && e["text"] == "cannot start worker")
+    );
+}
+
+#[test]
+fn acp_accepts_opaque_model_and_native_session_ids() {
+    let model = "provider:model (thinking)";
+    let acp = |m: &str| Session::new(&json!({"provider":"acp","model":m}), "/".into());
+    assert_eq!(acp(model).unwrap().model, model);
+    assert!(acp("bad\n").is_err());
+    assert!(acp(&"x".repeat(257)).is_err());
+    assert!(Session::new(&json!({"provider":"fake","model":model}), "/".into()).is_err());
+    let dir = Project::new();
+    let mut actor = test_actor(&dir);
+    let (task, _rx) = live_task(&mut actor);
+    let id = task["id"].as_str().unwrap();
+    let ring = crate::sealfile::InMemoryKeyring::new();
+    actor.storage = Storage::with_keyring(&dir.0, &ring).unwrap();
+    actor.journal.chats.get_mut(id).unwrap().session = Session::new(
+        &json!({"provider":"acp","model":model}),
+        dir.0.to_str().unwrap().into(),
+    )
+    .unwrap();
+    actor.output(id, json!({"kind":"native_id","text":"opaque:session A"}));
+    actor.done(id, Ok(()));
+    let job = actor
+        .begin(
+            &local_request(json!({"op":"submit","thread_id":id,"text":"next"})),
+            "submit",
+        )
+        .unwrap();
+    assert_eq!(job.input["native_id"], "opaque:session A");
+    assert_eq!(job.input["model"], model);
+}
+
+#[test]
+fn adjacent_streamed_items_keep_their_ids_through_chunking() {
+    let dir = Project::new();
+    let mut actor = test_actor(&dir);
+    let (task, _rx) = live_task(&mut actor);
+    let id = task["id"].as_str().unwrap();
+    for item in ["a", "b"] {
+        actor.output(
+            id,
+            json!({"kind":"delta","text":item.repeat(MAX_EVENT+1),"data":{"item_id":item}}),
+        );
+    }
+    let events = &actor.journal.chats[id].events;
+    for item in ["a", "b"] {
+        let body: String = events
+            .iter()
+            .filter(|event| event["data"]["item_id"] == item)
+            .map(|event| event["text"].as_str().unwrap())
+            .collect();
+        assert_eq!(body, item.repeat(MAX_EVENT + 1));
+    }
+}
+
+#[test]
+fn detached_history_and_then_receipts_keep_memory_engine_active() {
+    let dir = Project::new();
+    let e = Engine::new(Storage::memory());
+    let id = dir.start(&e, "hello");
+    e.disconnect(1);
+    wait(&e, &id, "completed");
+    e.disconnect(2);
+    assert!(!e.can_upgrade());
+    assert!(e.active());
+    e.request(
+        mutation(json!({"op":"delete","thread_id":id})),
+        None,
+        3,
+        true,
+    )
+    .unwrap();
+    assert!(!e.can_upgrade());
+    assert!(e.active());
 }

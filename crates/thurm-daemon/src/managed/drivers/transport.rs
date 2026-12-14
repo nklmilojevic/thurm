@@ -70,13 +70,17 @@ impl Process {
         self.deadline = Instant::now() + Duration::from_secs(3600);
     }
 
+    pub(super) fn cancelling(&mut self) {
+        self.deadline = Instant::now() + Duration::from_millis(500);
+    }
+
     pub(super) fn send(&mut self, value: Value) -> Result<(), String> {
         let mut bytes = serde_json::to_vec(&value).map_err(|_| "invalid provider input")?;
         if bytes.len() > FRAME {
             return Err("provider input too large".into());
         }
         bytes.push(b'\n');
-        let deadline = Instant::now() + Duration::from_secs(3);
+        let deadline = self.deadline.min(Instant::now() + Duration::from_secs(3));
         let mut rest = &bytes[..];
         while !rest.is_empty() {
             if Instant::now() >= deadline {

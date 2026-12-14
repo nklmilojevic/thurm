@@ -38,6 +38,10 @@ fn fixture() -> (Actor, Receiver<Message>, String, mpsc::Receiver<Value>) {
 #[test]
 fn shutdown_drains_queued_reply_before_recovery() {
     let (mut actor, rx, id, _commands) = fixture();
+    let dir = tests::Project::new();
+    let ring = crate::sealfile::InMemoryKeyring::new();
+    actor.storage = Storage::with_keyring(&dir.0, &ring).unwrap();
+    actor.storage.load().unwrap();
     actor
         .tx
         .send(Message::Output(
@@ -49,8 +53,9 @@ fn shutdown_drains_queued_reply_before_recovery() {
     let (lifecycle, control) = bounded(1);
     lifecycle.send(Message::Shutdown).unwrap();
     actor.serve(&rx, control, &AtomicBool::new(false), &Policy::default());
-    let bytes = serde_json::to_vec(&actor.journal).unwrap();
-    let mut journal = Journal::open(Some(bytes), &[]).unwrap();
+    drop(actor);
+    let storage = Storage::with_keyring(&dir.0, &ring).unwrap();
+    let mut journal = Journal::open(storage.load().unwrap(), &[]).unwrap();
     assert!(!journal.recover());
     let chat = &journal.chats[&id];
     assert_eq!(chat.status, "completed");
@@ -201,7 +206,7 @@ fn detached_turn_keeps_daemon_active_until_revoked_and_history_defers_upgrade() 
     });
     wait("interrupted");
     assert!(chat.for_upgrade().is_none());
-    assert!(!chat.active());
+    assert!(chat.active());
 }
 
 #[test]
@@ -220,4 +225,92 @@ fn reordered_and_duplicated_roots_keep_live_admission() {
     chat.apply_config(&config);
     assert!(!chat.enabled(&config, true));
     assert!(chat.policy.blocked.load(Ordering::Acquire));
+}
+
+#[test]
+fn queued_remote_request_rechecks_current_policy() {
+    let (mut actor, rx, _, _commands) = fixture();
+    let mut config = AgentsConfig {
+        managed_roots: actor.roots.clone(),
+        managed_remote: true,
+        ..Default::default()
+    };
+    let chat = ManagedChat::new(&config);
+    assert!(chat.policy.remote.load(Ordering::Acquire));
+    let queue = |local| {
+        let (reply, result) = bounded(1);
+        actor
+            .tx
+            .send(Message::Request(Request {
+                req: json!({"op":"list"}),
+                pane: None,
+                client: 1,
+                local,
+                reply,
+            }))
+            .unwrap();
+        result
+    };
+    let remote = queue(false);
+    let local = queue(true);
+    config.managed_remote = false;
+    chat.apply_config(&config);
+    let (lifecycle, control) = bounded(1);
+    let policy = chat.policy.clone();
+    let worker = thread::Builder::new()
+        .spawn(move || actor.serve(&rx, control, &AtomicBool::new(false), &policy))
+        .unwrap();
+    assert_eq!(
+        remote
+            .recv_timeout(Duration::from_secs(2))
+            .unwrap()
+            .unwrap_err(),
+        "managed chat policy changed"
+    );
+    local.recv_timeout(Duration::from_secs(2)).unwrap().unwrap();
+    drop(lifecycle);
+    worker.join().unwrap();
+    let disabled = ManagedChat::new(&config);
+    config.managed_remote = true;
+    disabled.apply_config(&config);
+    assert!(!disabled.policy.remote.load(Ordering::Acquire));
+}
+
+#[test]
+fn idle_receipts_expire_for_upgrade_and_idle_exit_without_a_mutation() {
+    let (mut actor, rx, _, _commands) = fixture();
+    actor.journal.chats.clear();
+    actor.live.clear();
+    let issued = now() - WINDOW + 1000;
+    actor.journal.receipts.insert(
+        "old".into(),
+        Receipt {
+            digest: [0; 32],
+            issued,
+            scope: String::new(),
+            reply: Ok(json!({})),
+            preview: None,
+        },
+    );
+    let (lifecycle, control) = bounded(1);
+    let active = Arc::new(AtomicBool::new(false));
+    let busy = active.clone();
+    let tx = actor.tx.clone();
+    let handle = thread::Builder::new()
+        .spawn(move || actor.run(rx, control, &busy, &Policy::default()))
+        .unwrap();
+    let engine = Engine {
+        tx,
+        lifecycle,
+        active,
+        actor: parking_lot::Mutex::new(Some(handle)),
+    };
+    assert!(!engine.can_upgrade());
+    assert!(engine.active());
+    let start = Instant::now();
+    while engine.active() {
+        assert!(start.elapsed() < Duration::from_secs(3));
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(engine.can_upgrade());
 }

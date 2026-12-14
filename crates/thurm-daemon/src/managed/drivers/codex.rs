@@ -21,36 +21,37 @@ fn reject_rules(dir: &Path) -> Outcome {
     }
 }
 
-pub(super) fn isolated_home(
-    cmd: &mut Command,
-    cwd: &Path,
-    home: &Path,
-    ordinary: &Path,
-) -> Outcome {
+pub(super) fn checked_home(home: &Path, ordinary: &Path) -> Result<PathBuf, String> {
+    if !home.is_absolute() {
+        return Err("managed Codex home must be absolute".into());
+    }
     let home = home
         .canonicalize()
         .map_err(|_| "missing managed Codex home")?;
-    if !home.is_dir() || home.starts_with(cwd) || ordinary.canonicalize().is_ok_and(|p| p == home) {
+    if !home.is_dir() || ordinary.canonicalize().is_ok_and(|p| p == home) {
         return Err("use a separate managed Codex home outside the project".into());
     }
     reject_rules(&home)?;
-    cmd.env("CODEX_HOME", home);
-    Ok(())
+    Ok(home)
 }
 
-pub(super) fn configure(cmd: &mut Command, cwd: &Path, write: bool) -> Outcome {
-    if write {
-        let home = PathBuf::from(
-            env::var_os("THURM_MANAGED_CODEX_HOME").ok_or("configure THURM_MANAGED_CODEX_HOME")?,
-        );
-        let ordinary = env::var_os("CODEX_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
-            .ok_or("missing Codex home")?;
-        if !home.is_absolute() {
-            return Err("managed Codex home must be absolute".into());
+pub(super) fn managed_home() -> Result<PathBuf, String> {
+    let home = PathBuf::from(
+        env::var_os("THURM_MANAGED_CODEX_HOME").ok_or("configure THURM_MANAGED_CODEX_HOME")?,
+    );
+    let ordinary = env::var_os("CODEX_HOME")
+        .map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".codex")))
+        .ok_or("missing Codex home")?;
+    checked_home(&home, &ordinary)
+}
+
+pub(super) fn configure(cmd: &mut Command, cwd: &Path, write_home: Option<PathBuf>) -> Outcome {
+    if let Some(home) = write_home {
+        if home.starts_with(cwd) {
+            return Err("managed Codex home must be outside the project".into());
         }
-        isolated_home(cmd, cwd, &home, &ordinary)?;
+        cmd.env("CODEX_HOME", home);
     } else {
         for feature in [
             "shell_tool",
@@ -268,24 +269,12 @@ impl Pending {
                 text.push_str(&format!("\n{label} — {description}"));
             }
         }
-        let mut question =
-            json!({"kind":"question","text":"","data":{"decision_id":key,"choices":choices}});
-        let budget = MAX_EVENT
-            .checked_sub(question.to_string().len())
-            .ok_or("Codex options too large")?;
-        if choices.len() > 64 || prefix(field(q, "question")?, budget) != field(q, "question")? {
+        let question = json!({"kind":"question","text":text,"data":{
+            "decision_id":key,"choices":choices,"free_text":q["isOther"] == true
+        }});
+        if choices.len() > 64 || question.to_string().len() > MAX_EVENT {
             return Err("Codex question too large".into());
         }
-        let shown = prefix(&text, budget);
-        question["text"] = if shown.len() == text.len() {
-            json!(shown)
-        } else {
-            let shown = prefix(&text, budget.saturating_sub(3));
-            if shown.len() < field(q, "question")?.len() {
-                return Err("Codex question too large".into());
-            }
-            json!(format!("{shown}…"))
-        };
         emit(question);
         Ok(())
     }
@@ -384,6 +373,13 @@ impl Turn {
             .ok_or("expired decision")?;
         let answer = field(c, "answer")?;
         let result = if let Some(q) = pending.questions.pop_front() {
+            if q["isOther"] != true
+                && q["options"].as_array().is_some_and(|opts| {
+                    !opts.is_empty() && !opts.iter().any(|o| o["label"] == answer)
+                })
+            {
+                return Err("invalid Codex choice".into());
+            }
             pending.answers[field(&q, "id")?] = json!({"answers":[answer]});
             if !pending.questions.is_empty() {
                 self.serial += 1;
@@ -408,8 +404,9 @@ impl Turn {
                 if self.streamed.len() >= 4096 {
                     return Err("too many Codex items".into());
                 }
-                self.streamed.insert(field(v, "itemId")?.to_owned());
-                event(emit, "delta", field(v, "delta")?);
+                let id = item_id(v, "itemId")?;
+                self.streamed.insert(id.to_owned());
+                output(emit, "delta", field(v, "delta")?, Some(id));
             }
             "item/started" if v["item"]["type"] == "fileChange" => {
                 let item = &v["item"];
@@ -425,9 +422,12 @@ impl Turn {
             "item/completed" => {
                 let item = &v["item"];
                 match field(item, "type")? {
-                    "agentMessage" if !self.streamed.remove(field(item, "id")?) => {
-                        event(emit, "assistant", field(item, "text")?)
-                    }
+                    "agentMessage" if !self.streamed.remove(field(item, "id")?) => output(
+                        emit,
+                        "assistant",
+                        field(item, "text")?,
+                        Some(item_id(item, "id")?),
+                    ),
                     "plan" => event(emit, "plan", field(item, "text")?),
                     "fileChange" => {
                         self.edits.remove(field(item, "id")?);
@@ -490,6 +490,7 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>, write: bool) -
     let mut state = Turn::default();
     let mut turn = None;
     let mut seq = 4;
+    let mut steering = HashSet::new();
     p.ready();
     loop {
         let next = match turn.as_ref().and_then(|_| early.0.pop_front()) {
@@ -513,7 +514,16 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>, write: bool) -
                         }));
                     }
                     "steer" => {
+                        if steering.len() >= 64 {
+                            event(
+                                emit,
+                                "notice",
+                                "Steering message not delivered. Too many pending requests.",
+                            );
+                            continue;
+                        }
                         seq += 1;
+                        steering.insert(seq);
                         request(
                             p,
                             seq,
@@ -531,6 +541,16 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>, write: bool) -
             Message::Provider(v) => v,
         };
         if v["method"].is_null() {
+            if v["id"].as_u64().is_some_and(|id| steering.remove(&id)) {
+                if !v["error"].is_null() {
+                    event(
+                        emit,
+                        "notice",
+                        "Steering message not delivered. Codex rejected it.",
+                    );
+                }
+                continue;
+            }
             if !v["error"].is_null() {
                 return Err("Codex rejected request. Check authentication and model access".into());
             }

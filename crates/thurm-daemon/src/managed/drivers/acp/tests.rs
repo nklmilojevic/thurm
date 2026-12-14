@@ -18,6 +18,7 @@ read -r prompt
 case "$prompt" in *session/prompt*) ;; *) exit 1;; esac
 {turn}
 echo '{{"jsonrpc":"2.0","id":4,"result":{{"stopReason":"end_turn"}}}}'
+echo '{{"ack":true}}'
 "#
     );
     let mut cmd = Command::new("/bin/sh");
@@ -60,15 +61,21 @@ case "$start" in *'"sessionId":"host:thread/1"'*) ;; *) exit 1;; esac
 
 #[test]
 fn model_selection_uses_advertised_protocol() {
-    let mut session = json!({"sessionId":"s","models":{"availableModels":[{"modelId":"m"}]}});
+    assert!(valid_model("acp", "claude:opus[1m]"));
+    assert!(!valid_model("codex", "claude:opus[1m]"));
+    for invalid in ["", "abc\n", &"x".repeat(257)] {
+        assert!(!valid_model("acp", invalid));
+    }
+    let mut session =
+        json!({"sessionId":"s","models":{"availableModels":[{"modelId":"claude:opus[1m]"}]}});
     for options in [
         Value::Null,
-        json!([{"value":"m"}]),
-        json!([{"group":"g","options":[{"value":"m"}]}]),
+        json!([{"value":"claude:opus[1m]"}]),
+        json!([{"group":"g","options":[{"value":"claude:opus[1m]"}]}]),
     ] {
         let check = if options.is_null() {
             r#"case "$choice" in *session/set_model*) ;; *) exit 1;; esac
-case "$choice" in *'"modelId":"m"'*) ;; *) exit 1;; esac
+case "$choice" in *'"modelId":"claude:opus[1m]"'*) ;; *) exit 1;; esac
 case "$choice" in *'"sessionId":"s"'*) ;; *) exit 1;; esac"#
         } else {
             session["configOptions"] =
@@ -76,7 +83,7 @@ case "$choice" in *'"sessionId":"s"'*) ;; *) exit 1;; esac"#
             r#"case "$choice" in *session/set_config_option*) ;; *) exit 1;; esac
 case "$choice" in *'"configId":"which"'*) ;; *) exit 1;; esac
 case "$choice" in *'"sessionId":"s"'*) ;; *) exit 1;; esac
-case "$choice" in *'"value":"m"'*) ;; *) exit 1;; esac"#
+case "$choice" in *'"value":"claude:opus[1m]"'*) ;; *) exit 1;; esac"#
         };
         let setup = format!(
             r#"
@@ -88,7 +95,7 @@ echo '{{"jsonrpc":"2.0","id":3,"result":{{}}}}'
         let (_tx, mut p) = fixture(json!({}), session.clone(), &setup, "");
         run(
             &mut p,
-            &json!({"cwd":"/work","model":"m","text":"test"}),
+            &json!({"cwd":"/work","model":"claude:opus[1m]","text":"test"}),
             &mut |_| {},
         )
         .unwrap();
@@ -96,7 +103,12 @@ echo '{{"jsonrpc":"2.0","id":3,"result":{{}}}}'
     session["configOptions"][0]["options"] = json!([{"value":"other"}]);
     let (_tx, mut p) = fixture(json!({}), session, "", "");
     assert_eq!(
-        run(&mut p, &json!({"cwd":"/work","model":"m"}), &mut |_| {}).unwrap_err(),
+        run(
+            &mut p,
+            &json!({"cwd":"/work","model":"claude:opus[1m]"}),
+            &mut |_| {}
+        )
+        .unwrap_err(),
         "ACP model unavailable"
     );
 }
@@ -107,6 +119,7 @@ echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","upda
 "#;
 
 const ASK: &str = r#"
+echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"tool_call_update","toolCallId":"a","rawInput":null}}}'
 echo '{"jsonrpc":"2.0","id":17,"method":"session/request_permission","params":{"sessionId":"s","toolCall":{"toolCallId":"a"},"options":[{"kind":"allow_once","optionId":"yes"},{"kind":"reject_once","optionId":"no"}]}}'
 "#;
 
@@ -124,9 +137,11 @@ echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","upda
 echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"done"}}}}'
 "#].concat();
     let (tx, mut p) = fixture(json!({}), json!({"sessionId":"s"}), "", &turn);
+    let mut approvals = 0;
     let mut deltas = vec![];
     run(&mut p, &json!({"cwd":"/work","text":"hi"}), &mut |v| {
         if v["kind"] == "approval" {
+            approvals += 1;
             let text = v["text"].as_str().unwrap();
             assert!(text.contains("Read file") && text.contains("target.txt"));
             tx.send(json!({"op":"respond","decision_id":v["data"]["decision_id"],"answer":"deny"}))
@@ -136,12 +151,21 @@ echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","upda
         }
     })
     .unwrap();
+    assert_eq!(approvals, 1);
     assert_eq!(deltas, [json!("done")]);
 }
 
 #[test]
 fn bare_tool_id_cannot_borrow_another_actions_details() {
-    for prior in [String::new(), ACTION.replace(r#""a""#, r#""b""#)] {
+    for prior in [
+        String::new(),
+        ACTION.lines().take(2).collect::<Vec<_>>().join("\n"),
+        ACTION.replace(
+            r#""title":"Read file""#,
+            r#""title":"Execute","kind":"execute""#,
+        ),
+        ACTION.replace(r#""a""#, r#""b""#),
+    ] {
         let (_tx, mut p) = fixture(
             json!({}),
             json!({"sessionId":"s"}),
@@ -157,7 +181,7 @@ fn bare_tool_id_cannot_borrow_another_actions_details() {
 
 #[test]
 fn interrupt_or_ambiguous_denial_cancels_prompt_and_permission() {
-    for interrupt in [true, false] {
+    for (interrupt, buffered) in [(true, false), (false, false), (true, true)] {
         let ask = if interrupt {
             ASK.to_owned()
         } else {
@@ -180,7 +204,11 @@ case "$answer" in *'"outcome":"cancelled"'*) ;; *) exit 1;; esac
         .concat();
         let (tx, mut p) = fixture(json!({}), json!({"sessionId":"s"}), "", &turn);
         let result = run(&mut p, &json!({"cwd":"/work","text":"hi"}), &mut |v| {
-            if v["kind"] == "approval" {
+            if buffered && v["kind"] == "tool" && v["text"].as_str().unwrap().contains("target.txt")
+            {
+                tx.send(json!({"op":"interrupt"})).unwrap();
+            } else if v["kind"] == "approval" {
+                assert!(!buffered);
                 let control = if interrupt {
                     json!({"op":"interrupt"})
                 } else {
@@ -191,7 +219,7 @@ case "$answer" in *'"outcome":"cancelled"'*) ;; *) exit 1;; esac
             }
         });
         assert_eq!(result.unwrap_err(), "interrupted");
-        assert!(matches!(p.next(),Ok(Message::Provider(v)) if v["id"] == 4));
+        assert!(matches!(p.next(),Ok(Message::Provider(v)) if v["ack"] == true));
     }
 }
 

@@ -106,11 +106,47 @@ fn permission_response(rpc: &Value, selected: Option<&str>) -> Value {
 
 fn cancel(p: &mut Process, id: &str, rpc: Option<&Value>) -> Outcome {
     let notification = json!({"jsonrpc":"2.0","method":"session/cancel","params":{"sessionId":id}});
+    p.cancelling();
+    p.send(notification)?;
     if let Some(rpc) = rpc {
-        p.send(notification)?;
-        p.interrupt(permission_response(rpc, None))
-    } else {
-        p.interrupt(notification)
+        p.send(permission_response(rpc, None))?;
+    }
+    // Controls can win the poll while a permission is already buffered.
+    while let Ok(message) = p.next() {
+        let Message::Provider(v) = message else {
+            continue;
+        };
+        if v["method"].is_null() && v["id"] == 4 {
+            break;
+        }
+        if v["method"] == "session/request_permission"
+            && v["params"]["sessionId"] == id
+            && !v["id"].is_null()
+        {
+            p.send(permission_response(&v["id"], None))?;
+        }
+    }
+    Err("interrupted".into())
+}
+
+fn identified_action(details: &Value) -> bool {
+    let input = &details["rawInput"];
+    let present = |v: &Value| v.as_str().is_some_and(|s| !s.trim().is_empty());
+    let command = present(&input["command"])
+        || input["command"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty() && a.iter().all(present));
+    let path = present(&input["path"])
+        || present(&input["file_path"])
+        || details["locations"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty() && a.iter().all(|loc| present(&loc["path"])));
+    match details["kind"].as_str() {
+        Some("execute") => command,
+        Some("read" | "edit" | "delete") => path,
+        Some("move") => present(&input["source"]) && present(&input["destination"]),
+        None | Some("other") => command || path,
+        _ => false,
     }
 }
 
@@ -127,7 +163,7 @@ impl Tools {
             details = json!({});
         }
         for (name, value) in update.as_object()? {
-            if name != "sessionUpdate" {
+            if name != "sessionUpdate" && !value.is_null() {
                 details[name] = value.clone();
             }
         }
@@ -135,9 +171,11 @@ impl Tools {
         if text.len() > 4096 {
             return None;
         }
-        let identified = details["title"].as_str().is_some_and(|s| {
-            !s.trim().is_empty() && Some(s.trim()) != key && !s.chars().any(char::is_control)
-        });
+        let identified = key.is_some()
+            && identified_action(&details)
+            && details["title"].as_str().is_some_and(|s| {
+                !s.trim().is_empty() && Some(s.trim()) != key && !s.chars().any(char::is_control)
+            });
         if let Some(key) = key
             && self.0.len() < 64
         {
@@ -193,6 +231,7 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>) -> Outcome {
     let mut tools = Tools::default();
     let mut pending: Option<Permission> = None;
     let mut serial = 0;
+    let mut item = 0u64;
     loop {
         let v = match p.next()? {
             Message::Control(c) => {
@@ -277,14 +316,24 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>) -> Outcome {
         } else if v["method"] == "session/update" {
             let update = &params["update"];
             match field(update, "sessionUpdate")? {
-                "agent_message_chunk" if update["content"]["type"] == "text" => event(
-                    emit,
-                    "delta",
-                    update["content"]["text"]
-                        .as_str()
-                        .ok_or("invalid ACP text chunk")?,
-                ),
+                "agent_message_chunk" if update["content"]["type"] == "text" => {
+                    let fallback = item.to_string();
+                    let id = if update["messageId"].is_null() {
+                        fallback.as_str()
+                    } else {
+                        item_id(update, "messageId")?
+                    };
+                    output(
+                        emit,
+                        "delta",
+                        update["content"]["text"]
+                            .as_str()
+                            .ok_or("invalid ACP text chunk")?,
+                        Some(id),
+                    )
+                }
                 "tool_call" | "tool_call_update" => {
+                    item += 1;
                     tools.merge(update);
                     event(emit, "tool", &update.to_string())
                 }
