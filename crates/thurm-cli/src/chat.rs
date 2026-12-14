@@ -68,9 +68,13 @@ enum Command {
         text: String,
     },
     /// Stop the current turn.
-    Interrupt { thread_id: String },
+    Interrupt { thread_id: String, turn_id: String },
     /// Send guidance during a turn.
-    Steer { thread_id: String, text: String },
+    Steer {
+        thread_id: String,
+        turn_id: String,
+        text: String,
+    },
     /// Answer a pending question or approval using IDs from page.
     Respond {
         thread_id: String,
@@ -103,7 +107,7 @@ enum Command {
     #[command(visible_alias = "status")]
     Tasks { thread_id: String },
     /// Cancel a delegated task.
-    Cancel { task_id: String },
+    Cancel { task_id: String, turn_id: String },
     /// Read the status and result of a delegated task.
     Result { task_id: String },
 }
@@ -126,7 +130,7 @@ fn uuid() -> Result<String, String> {
     ))
 }
 
-fn envelope(payload: &mut Value, retry: Option<&str>) -> Result<(), String> {
+pub(crate) fn envelope(payload: &mut Value, retry: Option<&str>) -> Result<(), String> {
     if matches!(
         payload["op"].as_str(),
         Some("list" | "page" | "tasks" | "result" | "unsubscribe")
@@ -137,6 +141,7 @@ fn envelope(payload: &mut Value, retry: Option<&str>) -> Result<(), String> {
         return Ok(());
     }
     let (id, time) = if let Some(token) = retry {
+        payload["receipt_only"] = json!(true);
         let invalid = "expected --retry UUID@MILLIS";
         let (id, t) = token.split_once('@').ok_or(invalid)?;
         if id.len() != 36
@@ -170,23 +175,10 @@ pub(crate) fn request(
     mut payload: Value,
     retry: Option<&str>,
 ) -> Result<Value, String> {
-    if !client.has_capability(thurm_proto::CAP_MANAGED_CHAT) {
-        return Err("managed chat is unavailable on this daemon (requires managed-chat-v1)".into());
-    }
     envelope(&mut payload, retry)?;
-    let wire = payload.to_string();
-    if wire.len() > thurm_proto::MANAGED_CHAT_MAX_BYTES {
-        return Err("managed chat request exceeds 4 MiB after encoding".into());
-    }
-    match client.request_timeout(
-        Request::ManagedChat { payload: wire },
-        Some(Duration::from_secs(30)),
-    ) {
-        Ok(Response::ManagedChat { payload }) => serde_json::from_str::<Value>(&payload)
-            .ok()
-            .filter(Value::is_object)
-            .ok_or_else(|| "invalid managed chat reply".into()),
-        Ok(_) => Err("unexpected managed chat reply".into()),
+    let req = wire_request(client, &payload)?;
+    match client.request_timeout(req, Some(Duration::from_secs(30))) {
+        Ok(reply) => decode(reply),
         Err(ClientError::Daemon(e)) => Err(crate::escape_resume_display(&e)),
         Err(e) => match payload["operation_id"].as_str() {
             Some(id) => Err(format!(
@@ -196,6 +188,35 @@ pub(crate) fn request(
             None => Err(e.to_string()),
         },
     }
+}
+
+fn wire_request(client: &Client, payload: &Value) -> Result<Request, String> {
+    if !client.has_capability(thurm_proto::CAP_MANAGED_CHAT) {
+        return Err("managed chat is unavailable on this daemon (requires managed-chat-v1)".into());
+    }
+    let wire = payload.to_string();
+    if wire.len() > thurm_proto::MANAGED_CHAT_MAX_BYTES {
+        return Err("managed chat request exceeds 4 MiB after encoding".into());
+    }
+    Ok(Request::ManagedChat { payload: wire })
+}
+
+fn decode(reply: Response) -> Result<Value, String> {
+    let Response::ManagedChat { payload } = reply else {
+        return Err("unexpected managed chat reply".into());
+    };
+    serde_json::from_str::<Value>(&payload)
+        .ok()
+        .filter(Value::is_object)
+        .ok_or_else(|| "invalid managed chat reply".into())
+}
+
+pub(crate) fn send_prepared(client: &Client, payload: &Value) -> Result<Value, String> {
+    let req = wire_request(client, payload)?;
+    let reply = client
+        .request_timeout(req, Some(Duration::from_secs(30)))
+        .map_err(|e| crate::escape_resume_display(&e.to_string()))?;
+    decode(reply)
 }
 
 fn input(text: String) -> Result<String, String> {
@@ -285,10 +306,16 @@ impl Command {
                 limit,
                 ..
             } => json!({"op":"page","thread_id":thread_id,"after":after,"limit":limit}),
-            Self::Steer { thread_id, text } => {
-                json!({"op":"steer","thread_id":thread_id,"text":input(text)?})
+            Self::Steer {
+                turn_id,
+                thread_id,
+                text,
+            } => {
+                json!({"op":"steer","turn_id":turn_id,"thread_id":thread_id,"text":input(text)?})
             }
-            Self::Interrupt { thread_id } => json!({"op":"interrupt","thread_id":thread_id}),
+            Self::Interrupt { turn_id, thread_id } => {
+                json!({"op":"interrupt","turn_id":turn_id,"thread_id":thread_id})
+            }
             Self::Respond {
                 thread_id,
                 turn_id,
@@ -312,7 +339,9 @@ impl Command {
             Self::Commit { preview_id } => json!({"op":"commit","preview_id":preview_id}),
             Self::Tasks { thread_id } => json!({"op":"tasks","thread_id":thread_id}),
             Self::Result { task_id } => json!({"op":"result","task_id":task_id}),
-            Self::Cancel { task_id } => json!({"op":"cancel","task_id":task_id}),
+            Self::Cancel { turn_id, task_id } => {
+                json!({"op":"cancel","turn_id":turn_id,"task_id":task_id})
+            }
         };
         v.as_object_mut().unwrap().retain(|_, v| !v.is_null());
         Ok(v)
@@ -340,10 +369,34 @@ pub fn run(client: &Client, args: Args, compact: bool) -> crate::R {
     let id = uuid()?;
     payload["subscription_id"] = json!(id);
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    envelope(&mut payload, args.retry.as_deref())?;
+    signal_hook::flag::register_conditional_shutdown(libc::SIGINT, 130, stop.clone())?;
     signal_hook::flag::register(libc::SIGINT, stop.clone())?;
     let mut previous = Value::Null;
     while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-        let reply = request(client, payload.clone(), args.retry.as_deref())?;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        client.send_with_reply(wire_request(client, &payload)?, move |reply| {
+            let _ = tx.try_send(reply);
+        })?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        let reply = loop {
+            match rx.recv_timeout(Duration::from_millis(50)) {
+                Ok(result) => {
+                    break Some(decode(
+                        result.map_err(|e| crate::escape_resume_display(&e))?,
+                    )?);
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err("daemon disconnected".into());
+                }
+                Err(_) if stop.load(std::sync::atomic::Ordering::Relaxed) => break None,
+                Err(_) if std::time::Instant::now() >= deadline => {
+                    return Err("page timed out".into());
+                }
+                Err(_) => {}
+            }
+        };
+        let Some(reply) = reply else { break };
         let events = reply["events"].as_array().ok_or("missing events")?;
         if previous != reply["thread"] || !events.is_empty() || reply["reset"] == true {
             print_reply(&reply, compact)?;
@@ -360,14 +413,17 @@ pub fn run(client: &Client, args: Args, compact: bool) -> crate::R {
             payload["after"] = json!(next);
         }
         if reply["more"] != true || events.is_empty() {
-            std::thread::sleep(Duration::from_millis(500))
+            for _ in 0..10 {
+                if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
         }
     }
-    request(
-        client,
-        json!({"op":"unsubscribe","subscription_id":id}),
-        None,
-    )?;
+    // Disconnect also releases the view if the daemon has stopped answering.
+    let unsubscribe = wire_request(client, &json!({"op":"unsubscribe","subscription_id":id}))?;
+    let _ = client.request_timeout(unsubscribe, Some(Duration::from_millis(150)));
     Ok(std::process::ExitCode::SUCCESS)
 }
 
@@ -393,8 +449,8 @@ mod tests {
         for args in [
             &["start", "--pane", "4", "--provider", "codex", "test"][..],
             &["submit", "t", "test"],
-            &["interrupt", "t"],
-            &["steer", "t", "test"],
+            &["interrupt", "t", "turn"],
+            &["steer", "t", "turn", "test"],
             &["respond", "t", "turn", "decision", "approve"],
             &["delete", "t"],
             &[
@@ -411,10 +467,14 @@ mod tests {
                 "test",
             ],
             &["commit", "p"],
-            &["cancel", "task"],
+            &["cancel", "task", "turn"],
         ] {
             let body = parse(args).unwrap();
             assert_eq!(body["op"], args[0]);
+            if matches!(args[0], "interrupt" | "steer" | "cancel") {
+                assert_eq!(body["turn_id"], "turn");
+                assert!(parse(&args[..args.len() - 1]).is_err());
+            }
             assert!(body["issued_at_ms"].is_u64());
             let id = body["operation_id"].as_str().unwrap();
             assert_eq!(id.len(), 36);
@@ -438,5 +498,14 @@ mod tests {
         assert!(parse(&["page", "t", "--limit", "101"]).is_err());
         assert!(parse(&["submit", "t", "test", "--retry", "invalid"]).is_err());
         assert!(parse(&["list", "--retry", "invalid"]).is_err());
+        let retry = parse(&[
+            "submit",
+            "t",
+            "test",
+            "--retry",
+            "00000000-0000-4000-8000-000000000000@1",
+        ])
+        .unwrap();
+        assert_eq!(retry["receipt_only"], true);
     }
 }

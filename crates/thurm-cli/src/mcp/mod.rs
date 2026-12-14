@@ -112,7 +112,10 @@ pub fn run(args: McpArgs, remote: Option<&str>) -> crate::R {
         if !client.has_capability(thurm_proto::CAP_MANAGED_CHAT) {
             return Err("daemon does not support managed chat".into());
         }
-        scope.delegation = Some(delegation::Grant { parent, provider });
+        let grant = delegation::Grant { parent, provider };
+        let list = crate::chat::request(&client, serde_json::json!({"op":"list"}), None)?;
+        grant.check(&list, scope.anchor_pane.ok_or("missing parent pane")?)?;
+        scope.delegation = Some(grant);
     }
     let scope = Arc::new(scope);
 

@@ -552,22 +552,32 @@ fn task_handoff_respects_capabilities_falls_back_gracefully_and_omits_secrets() 
             }),
             ..Default::default()
         })),
-        Request::AgentStreamPage { pane: 5, before_seq: None, .. } => {
-            Ok(Response::AgentStream(AgentStreamSnapshot {
-                pane: 5,
-                supported: true,
-                agent_kind: Some("claude".into()),
-                session_id: Some("same".into()),
-                items: (3..=42).map(|seq| AgentItem {
+        Request::AgentStreamPage {
+            pane: 5,
+            before_seq: None,
+            ..
+        } => Ok(Response::AgentStream(AgentStreamSnapshot {
+            pane: 5,
+            supported: true,
+            agent_kind: Some("claude".into()),
+            session_id: Some("same".into()),
+            items: (3..=42)
+                .map(|seq| AgentItem {
                     seq,
                     timestamp_ms: None,
-                    kind: AgentItemKind::Assistant { text: format!("update {seq}") },
-                }).collect(),
-                has_more: true,
-                total_items: 42,
-            }))
-        }
-        Request::AgentStreamPage { pane: 5, before_seq: Some(3), .. } => Ok(Response::AgentStream(AgentStreamSnapshot {
+                    kind: AgentItemKind::Assistant {
+                        text: format!("update {seq}"),
+                    },
+                })
+                .collect(),
+            has_more: true,
+            total_items: 42,
+        })),
+        Request::AgentStreamPage {
+            pane: 5,
+            before_seq: Some(4),
+            ..
+        } => Ok(Response::AgentStream(AgentStreamSnapshot {
             pane: 5,
             supported: true,
             agent_kind: Some("claude".into()),
@@ -585,6 +595,13 @@ fn task_handoff_respects_capabilities_falls_back_gracefully_and_omits_secrets() 
                     timestamp_ms: None,
                     kind: AgentItemKind::Thinking {
                         text: "PRIVATE_THINKING_SHOULD_NOT_APPEAR".into(),
+                    },
+                },
+                AgentItem {
+                    seq: 3,
+                    timestamp_ms: None,
+                    kind: AgentItemKind::Assistant {
+                        text: "update 3".into(),
                     },
                 },
             ],
@@ -651,7 +668,7 @@ fn task_handoff_respects_capabilities_falls_back_gracefully_and_omits_secrets() 
         other => panic!("unexpected request: {other:?}"),
     });
 
-    let out = f
+    let mut handoff = f
         .thurm()
         .args([
             "--json",
@@ -663,6 +680,7 @@ fn task_handoff_respects_capabilities_falls_back_gracefully_and_omits_secrets() 
             "5",
             "--mode",
             "review",
+            "--review-history",
             "--instruction",
             "Focus on edge cases",
             "--new-worktree",
@@ -673,8 +691,14 @@ fn task_handoff_respects_capabilities_falls_back_gracefully_and_omits_secrets() 
             "--split",
             "right",
         ])
-        .output()
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .unwrap();
+    std::io::Write::write_all(&mut handoff.stdin.take().unwrap(), b"send\n").unwrap();
+    let out = handoff.wait_with_output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("Implement auth"));
     assert!(
         out.status.success(),
         "stderr: {}",
@@ -870,7 +894,7 @@ fn managed_chat_gates_legacy_daemons_and_preserves_retry_identity() {
         assert_eq!(body, serde_json::json!({
             "op":"start","pane":5,"provider":"codex","text":"Review 🦀",
             "options":{"plan":true,"effort":"high"},
-            "operation_id":"01234567-1234-4123-8123-0123456789ab","issued_at_ms":123
+            "operation_id":"01234567-1234-4123-8123-0123456789ab","issued_at_ms":123,"receipt_only":true
         }));
         Ok(Response::ManagedChat { payload: r#"{"thread":{"id":"new"}}"#.into() })
     });
@@ -929,6 +953,47 @@ fn managed_follow_resets_the_cursor_and_unsubscribes_on_interrupt() {
     assert_eq!(String::from_utf8(out.stdout).unwrap().lines().count(), 2);
     let requests = server.join().unwrap();
     assert_eq!(requests.len(), 3);
-    let Request::ManagedChat { payload } = &requests[2] else { unreachable!() };
-    assert_eq!(serde_json::from_str::<Value>(payload).unwrap()["op"], "unsubscribe");
+    let Request::ManagedChat { payload } = &requests[2] else {
+        unreachable!()
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(payload).unwrap()["op"],
+        "unsubscribe"
+    );
+}
+
+#[test]
+fn managed_follow_exits_even_when_page_and_unsubscribe_stall() {
+    let f = TempFixture::new("stall");
+    let (ready, rx) = std::sync::mpsc::channel();
+    let (release, wait) = std::sync::mpsc::channel::<()>();
+    let wait = Mutex::new(wait);
+    let server = spawn_single_conn_daemon(&f.socket, all_caps(), move |req, _| {
+        assert!(matches!(req, Request::ManagedChat { .. }));
+        ready.send(()).unwrap();
+        let _ = wait.lock().unwrap().recv_timeout(Duration::from_secs(5));
+        Err("stalled".into())
+    });
+    let mut child = f
+        .thurm()
+        .args(["chat", "page", "t", "--follow"])
+        .spawn()
+        .unwrap();
+    rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert_eq!(
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGINT) },
+        0
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    while child.try_wait().unwrap().is_none() && std::time::Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let status = child.try_wait().unwrap();
+    drop(release);
+    if status.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+    server.join().unwrap();
+    assert!(status.is_some_and(|s| s.success()));
 }

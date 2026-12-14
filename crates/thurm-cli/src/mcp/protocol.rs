@@ -527,6 +527,9 @@ mod tests {
 
         let (client_sock, mut server_sock) = UnixStream::pair().unwrap();
         let handle = std::thread::spawn(move || {
+            let mut pending = None;
+            let mut recovered = false;
+            let mut cancelled = false;
             while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut server_sock) {
                 let result = match env.request {
                     Request::Hello { .. } => Ok(Response::Hello {
@@ -551,33 +554,51 @@ mod tests {
                     Request::ManagedChat { payload } => {
                         let v: Value = serde_json::from_str(&payload).unwrap();
                         let child = json!({"parent_id":"parent","task_id":"task","id":"child",
-                            "provider":"codex","pane":1,"status":"running","cwd":"private"});
+                            "provider":"pi","pane":1,"turn_id":if cancelled {"replacement"} else {"turn"},"status":"running","cwd":"private"});
                         let body = match v["op"].as_str().unwrap() {
-                            "list" => json!({"threads":[{"id":"parent","pane":1,"seq":5},
-                                {"id":"other","pane":2,"seq":6}]}),
-                            "preview" => {
-                                assert_eq!(v["thread_id"], "parent");
-                                assert_eq!(v["seq"], 5);
-                                assert_eq!(v["provider"], "codex");
-                                assert_eq!(v["mode"], "delegate");
-                                assert_eq!(v["isolation"], "worktree");
-                                assert!(v["operation_id"].is_string());
-                                json!({"preview_id":"p","content":"review","mode":"delegate",
-                                    "provider":"codex","isolation":"worktree","seq":5})
+                            "list" => {
+                                json!({"providers":[{"id":"pi","available":true,"capabilities":["scoped_delegate"]}],
+                                "threads":[{"id":"parent","pane":1,"seq":if pending.is_some() {6} else {5}},
+                                {"id":"other","pane":2,"seq":6}]})
                             }
-                            "commit" => {
-                                assert_eq!(v["preview_id"], "p");
-                                json!({"thread":child})
+                            "delegate" => {
+                                let mut v = v;
+                                let retry = v.as_object_mut().unwrap().remove("receipt_only");
+                                assert_eq!(retry, pending.as_ref().map(|_| json!(true)));
+                                assert_eq!(v.as_object().unwrap().len(), 8);
+                                assert_eq!(v["thread_id"], "parent");
+                                assert_eq!(v["pane"], 1);
+                                assert_eq!(v["seq"], 5);
+                                assert_eq!(v["provider"], "pi");
+                                assert_eq!(v["text"], "review");
+                                assert!(v["operation_id"].is_string());
+                                assert!(v["issued_at_ms"].is_u64());
+                                if let Some(first) = &pending {
+                                    assert_eq!(&v, first);
+                                    assert!(!recovered);
+                                    recovered = true;
+                                    json!({"thread":child})
+                                } else {
+                                    pending = Some(v);
+                                    Value::Null
+                                }
                             }
                             "tasks" => json!({"tasks":[child]}),
-                            "result" => json!({"thread_id":"child","text":"done","status":"completed"}),
+                            "result" => {
+                                json!({"thread_id":"child","turn_id":"turn","text":"done","status":"completed","truncated":true})
+                            }
                             "cancel" => {
                                 assert_eq!(v["task_id"], "task");
+                                assert_eq!(v["turn_id"], "turn");
+                                assert!(!cancelled);
+                                cancelled = true;
                                 json!({})
                             }
                             _ => panic!("{v}"),
                         };
-                        Ok(Response::ManagedChat { payload: body.to_string() })
+                        Ok(Response::ManagedChat {
+                            payload: body.to_string(),
+                        })
                     }
                     other => Err(format!("unexpected request: {other:?}")),
                 };
@@ -624,38 +645,107 @@ mod tests {
             handle_tools_call(json!(1), Some(&params), session, &client, scope)
         };
         let task = json!({"task_id":"task"});
-        let input = json!({"text":"review"});
-        assert_eq!(call(scope, &session, "task_delegate", input.clone())["error"]["code"], INVALID_PARAMS);
+        let input = json!({"text":"review","request_id":"r"});
+        assert_eq!(
+            call(scope, &session, "task_delegate", input.clone())["error"]["code"],
+            INVALID_PARAMS
+        );
         scope.delegation = Some(super::super::delegation::Grant {
             parent: "other".into(),
-            provider: "codex".into(),
+            provider: "pi".into(),
         });
-        assert_eq!(call(scope, &session, "task_delegate", input.clone())["result"]["isError"], true);
+        assert_eq!(
+            call(scope, &session, "task_delegate", input.clone())["result"]["isError"],
+            true
+        );
         scope.delegation.as_mut().unwrap().parent = "parent".into();
         let tools = handle_jsonrpc_message(
             r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#,
-            &mut session, &client, scope,
-        ).unwrap();
+            &mut session,
+            &client,
+            scope,
+        )
+        .unwrap();
         assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 4);
-        assert_eq!(call(scope, &session, "pane_send", json!({}))["error"]["code"], INVALID_PARAMS);
-        for extra in ["pane", "thread_id", "isolation", "provider", "command", "preview_id"] {
-            let args = json!({"text":"review",(extra):"override"});
-            assert_eq!(call(scope, &session, "task_delegate", args)["error"]["code"], INVALID_PARAMS);
+        assert_eq!(
+            call(scope, &session, "pane_send", json!({}))["error"]["code"],
+            INVALID_PARAMS
+        );
+        for extra in [
+            "pane",
+            "thread_id",
+            "isolation",
+            "provider",
+            "command",
+            "preview_id",
+        ] {
+            let args = json!({"text":"review","request_id":"r",(extra):"override"});
+            assert_eq!(
+                call(scope, &session, "task_delegate", args)["error"]["code"],
+                INVALID_PARAMS
+            );
         }
-        let changed = call(scope, &session, "task_delegate", json!({"text":"different input"}));
-        assert_eq!(changed["result"]["isError"], true);
+        let schema = &tools["result"]["tools"][0]["inputSchema"];
+        assert!(
+            schema["properties"]["text"]["description"]
+                .as_str()
+                .unwrap()
+                .contains("32768 UTF-8 bytes")
+        );
+        for invalid in [
+            json!({"text":"review"}),
+            json!({"text":"文".repeat(11000),"request_id":"r"}),
+        ] {
+            assert_eq!(
+                call(scope, &session, "task_delegate", invalid)["error"]["code"],
+                INVALID_PARAMS
+            );
+        }
+        let lost = call(scope, &session, "task_delegate", input.clone());
+        assert_eq!(lost["result"]["isError"], true);
+        assert!(!lost.to_string().contains("--retry"));
+        let changed = call(
+            scope,
+            &session,
+            "task_delegate",
+            json!({"text":"different input","request_id":"r"}),
+        );
+        assert_eq!(changed["error"]["code"], INVALID_PARAMS);
         let sibling = McpSessionState::default();
         let http_clone = session.clone();
-        let created = call(scope, &session, "task_delegate", input);
-        assert_eq!(created["result"]["structuredContent"], json!({"task_id":"task","status":"running"}));
+        let created = call(scope, &http_clone, "task_delegate", input.clone());
+        assert_eq!(
+            created["result"]["structuredContent"],
+            json!({"task_id":"task","status":"running","turn_id":"turn"})
+        );
+        assert_eq!(created, call(scope, &session, "task_delegate", input));
+        let cancel = json!({"task_id":"task","turn_id":"turn"});
         for name in ["task_status", "task_result", "task_cancel"] {
-            assert_eq!(call(scope, &sibling, name, task.clone())["result"]["isError"], true);
-            let reply = call(scope, &http_clone, name, task.clone());
+            let args = if name == "task_cancel" {
+                cancel.clone()
+            } else {
+                task.clone()
+            };
+            assert_eq!(
+                call(scope, &sibling, name, args.clone())["result"]["isError"],
+                true
+            );
+            let reply = call(scope, &http_clone, name, args);
             assert_eq!(reply["result"]["isError"], false);
             assert!(!reply.to_string().contains("private"));
             if name == "task_result" {
                 assert_eq!(reply["result"]["structuredContent"]["text"], "done");
+                assert_eq!(reply["result"]["structuredContent"]["truncated"], true);
             }
+        }
+        for name in ["task_result", "task_status"] {
+            assert_eq!(call(scope, &session, name, task.clone())["result"]["isError"], true);
+        }
+        for args in [cancel, json!({"task_id":"task","turn_id":"replacement"})] {
+            assert_eq!(
+                call(scope, &session, "task_cancel", args)["result"]["isError"],
+                true
+            );
         }
         drop(client);
         server.join().unwrap();

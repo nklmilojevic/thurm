@@ -16,12 +16,19 @@ def agent():
         if method == "initialize":
             result = {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}
         elif method == "session/new":
-            assert msg["params"]["cwd"] == os.environ["HOME"]
+            assert Path(msg["params"]["cwd"]) == Path.cwd()
             result = {"sessionId": "demo"}
         elif method == "session/load":
-            assert msg["params"]["cwd"] == os.environ["HOME"]
+            assert Path(msg["params"]["cwd"]) == Path.cwd()
             assert msg["params"]["sessionId"] == "demo"
         elif method == "session/prompt":
+            delegated = msg["params"]["prompt"][0]["text"] == "isolated delegation"
+            if delegated:
+                assert Path.cwd() != Path(os.environ["HOME"])
+                assert (Path.cwd() / ".git").is_file()
+                assert Path("fixture").read_text() == "committed"
+            else:
+                assert Path.cwd() == Path(os.environ["HOME"])
             print(json.dumps({"jsonrpc": "2.0", "method": "session/update", "params": {
                 "sessionId": "demo", "update": {"sessionUpdate": "agent_message_chunk",
                 "content": {"type": "text", "text": "hello"}}}}), flush=True)
@@ -33,6 +40,8 @@ def agent():
 
 def test(root):
     bins = Path(os.environ.get("CARGO_TARGET_DIR", "target")).resolve() / "debug"
+    subprocess.run(["cargo", "build", "--locked", "-p", "thurm-cli",
+                    "--example", "managed_chat_pane"], check=True)
     (root / "config").mkdir()
     (root / "config/config.toml").write_text(f'[agents]\nmanaged_roots = [{json.dumps(str(root))}]\n')
     socket = str(root / "sock")
@@ -44,6 +53,16 @@ def test(root):
         return json.loads(subprocess.check_output([bins / "thurm", "--json", *args],
                                                   env=env, cwd=root, timeout=10))
 
+    def git(*args):
+        subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+                        "-c", "user.name=Demo", "-c", "user.email=demo@example.org", *args],
+                       cwd=root, env=env, timeout=10, check=True)
+
+    git("init", "-q")
+    (root / "fixture").write_text("committed")
+    git("add", "--", "fixture")
+    git("commit", "-qm", "base")
+    (root / "fixture").write_text("parent only")
     daemon = subprocess.Popen([bins / "thurmd", "--foreground", "--socket", socket], env=env, cwd=root)
     try:
         for _ in range(100):
@@ -52,15 +71,10 @@ def test(root):
             assert daemon.poll() is None
             time.sleep(0.05)
         assert Path(socket).is_socket()
-        opener = subprocess.Popen([bins / "thurm", "new-tab", "--window", "--cwd", str(root), "/bin/sh"], env=env, cwd=root)
-        for _ in range(100):
-            if cli("list"):
-                break
-            time.sleep(0.05)
-        opener.terminate()
-        opener.wait(timeout=5)
+        pane = subprocess.check_output([bins / "examples/managed_chat_pane", root],
+                                       env=env, cwd=root, timeout=10, text=True).strip()
         assert cli("chat", "list")["threads"] == []
-        thread = cli("chat", "start", "--pane", "1", "--provider", "acp", "first")["thread"]["id"]
+        thread = cli("chat", "start", "--pane", pane, "--provider", "acp", "first")["thread"]["id"]
 
         def completed(key):
             for _ in range(100):
@@ -75,13 +89,19 @@ def test(root):
         cli("chat", "submit", thread, "second")
         assert completed(thread) > first
         for mode in ("fork", "review", "delegate", "continue"):
-            preview = cli("chat", "preview", thread, "test instruction", "--mode", mode,
-                          "--provider", "acp", "--seq", str(completed(thread)), "--isolation", "shared")
+            isolated = mode == "delegate"
+            instruction = "isolated delegation" if isolated else "test instruction"
+            preview = cli("chat", "preview", thread, instruction, "--mode", mode,
+                          "--provider", "acp", "--seq", str(completed(thread)), "--isolation",
+                          "worktree" if isolated else "shared")
             assert ("first" in preview["content"]) == (mode != "delegate")
             child = cli("chat", "commit", preview["preview_id"])["thread"]
             assert (child["id"] == thread) == (mode == "continue")
             completed(child["id"])
-            if mode == "delegate":
+            if isolated:
+                assert preview["content"] == instruction
+                assert Path(child["cwd"]) != root
+                assert (root / "fixture").read_text() == "parent only"
                 assert cli("chat", "result", child["task_id"])["text"] == "hello"
         print("Managed chat smoke passed")
     finally:
