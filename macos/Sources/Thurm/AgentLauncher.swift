@@ -334,14 +334,41 @@ final class AgentLauncherPreferences: @unchecked Sendable {
     }
 }
 
+/// Typed initial-prompt delivery outcome, separating definite pre-submit rejections from
+/// ambiguous transport failures where the daemon may already have written the prompt.
+enum AgentInitialPromptOutcome: Equatable, Sendable {
+    case notRequested
+    case delivered
+    case definiteRejection(String)
+    case unconfirmedDelivery(String)
+    case connectionSuperseded(String)
+}
+
 /// Outcome of an in-chat agent launch, separating pane creation from initial-prompt delivery.
 struct AgentLaunchOutcome: Equatable, Sendable {
     let pane: PaneKey
     let initialPrompt: String?
-    let initialPromptError: String?
+    let initialPromptOutcome: AgentInitialPromptOutcome
+    let preservedInDestination: Bool
+
+    var initialPromptError: String? {
+        switch initialPromptOutcome {
+        case .notRequested, .delivered:
+            return nil
+        case .definiteRejection(let msg),
+             .unconfirmedDelivery(let msg),
+             .connectionSuperseded(let msg):
+            return msg
+        }
+    }
 
     var promptDelivered: Bool {
-        initialPrompt == nil || initialPromptError == nil
+        switch initialPromptOutcome {
+        case .notRequested, .delivered:
+            return true
+        case .definiteRejection, .unconfirmedDelivery, .connectionSuperseded:
+            return false
+        }
     }
 }
 
@@ -408,8 +435,19 @@ final class AgentLauncherService {
         var cleanupWorktreeTask: @MainActor @Sendable (_ taskId: String) async -> Void
         var setTaskPane: @MainActor @Sendable (_ taskId: String, _ paneId: UInt64?) async throws -> Void
         var openLaunchedPaneInChat: @MainActor @Sendable (_ sourcePane: PaneKey, _ newPane: PaneKey) -> Void
-        var surfacePromptErrorInDestination: @MainActor @Sendable (_ pane: PaneKey, _ unsentPrompt: String, _ errorMessage: String) -> Void
-        var dispatchInitialPrompt: @MainActor @Sendable (_ pane: PaneKey, _ prompt: String) async throws -> Void
+        /// Surfaces an undelivered/unconfirmed initial prompt into the destination tab (live or parked).
+        /// Returns `true` when the destination controller preserved the prompt/notice, or `false`
+        /// so the source view model can preserve it without launching a second pane.
+        var surfacePromptOutcomeInDestination: @MainActor @Sendable (
+            _ pane: PaneKey,
+            _ prompt: String,
+            _ outcome: AgentInitialPromptOutcome
+        ) -> Bool
+        var dispatchInitialPrompt: @MainActor @Sendable (
+            _ pane: PaneKey,
+            _ prompt: String,
+            _ launchEpoch: Int
+        ) async -> AgentInitialPromptOutcome
 
         static let live = Transport(
             hasCapability: { host, cap in
@@ -474,21 +512,53 @@ final class AgentLauncherService {
                     newTab.content.setChatActive(true, for: newPane, userInitiated: true)
                 }
             },
-            surfacePromptErrorInDestination: { pane, unsentPrompt, errorMessage in
-                guard let tab = SessionManager.shared.tab(for: pane),
-                      let chatCtrl = tab.content.chatController(for: pane) else { return }
+            surfacePromptOutcomeInDestination: { pane, prompt, outcome in
+                let sm = SessionManager.shared
+                var targetController = sm.tab(for: pane)?.content.chatController(for: pane)
+                let isLiveTab = targetController != nil
+                if targetController == nil,
+                   let (ws, idx) = sm.hiddenTabLocation(for: pane),
+                   let cached = ws.cachedTabs,
+                   cached.indices.contains(idx) {
+                    targetController = cached[idx].content.chatController(for: pane)
+                }
+                guard let chatCtrl = targetController else { return false }
                 let draft = chatCtrl.viewModel.composerDraft
-                AgentChatDraftRestorePolicy.restore(
-                    failedText: unsentPrompt,
-                    failedAttachments: [],
-                    intoDraft: &draft.draftText,
-                    attachments: &draft.attachments
-                )
-                draft.composerBannerError = "Agent started, but initial prompt was not delivered: \(errorMessage)"
-                chatCtrl.focusComposer()
+                switch outcome {
+                case .notRequested, .delivered:
+                    return true
+                case .definiteRejection(let errorMessage):
+                    AgentChatDraftRestorePolicy.restore(
+                        failedText: prompt,
+                        failedAttachments: [],
+                        intoDraft: &draft.draftText,
+                        attachments: &draft.attachments
+                    )
+                    draft.composerBannerError = "Agent started, but initial prompt was not delivered: \(errorMessage)"
+                case .unconfirmedDelivery(let errorMessage):
+                    draft.unconfirmedPromptRecovery = UnconfirmedPromptRecovery(
+                        prompt: prompt,
+                        reason: errorMessage
+                    )
+                case .connectionSuperseded:
+                    return false
+                }
+                if isLiveTab {
+                    chatCtrl.focusComposer()
+                }
+                return true
             },
-            dispatchInitialPrompt: { pane, prompt in
-                try await TaskPromptDispatcher.sendWhenReady(pane: pane, text: prompt)
+            dispatchInitialPrompt: { pane, prompt, launchEpoch in
+                await AgentLauncherService.dispatchInitialPromptBoundToEpoch(
+                    pane: pane,
+                    prompt: prompt,
+                    launchEpoch: launchEpoch,
+                    isConnected: { Core.shared.isConnected($0) },
+                    connectionEpoch: { Core.shared.connectionEpoch(for: $0) },
+                    requestAsync: { object, host, timeout, completion in
+                        Core.shared.requestAsync(object: object, host: host, timeout: timeout, completion: completion)
+                    }
+                )
             }
         )
     }
@@ -537,6 +607,85 @@ final class AgentLauncherService {
         return options.first?.preset
     }
 
+    static func dispatchInitialPromptBoundToEpoch(
+        pane: PaneKey,
+        prompt: String,
+        launchEpoch: Int,
+        timeout: TimeInterval = 30,
+        pollInterval: TimeInterval = 0.2,
+        isConnected: @escaping @MainActor @Sendable (HostId) -> Bool,
+        connectionEpoch: @escaping @MainActor @Sendable (HostId) -> Int,
+        requestAsync: @escaping @MainActor @Sendable (
+            _ object: Any,
+            _ host: HostId,
+            _ timeout: TimeInterval,
+            _ completion: @escaping @MainActor @Sendable (Any?) -> Void
+        ) -> Void
+    ) async -> AgentInitialPromptOutcome {
+        @MainActor final class AttemptOutcomeBox {
+            var terminalFailure: AgentInitialPromptOutcome?
+        }
+        let box = AttemptOutcomeBox()
+        let host = pane.host
+
+        do {
+            try await TaskPromptDispatcher.sendWhenReady(
+                pane: pane,
+                text: prompt,
+                timeout: timeout,
+                pollInterval: pollInterval,
+                submit: { p, text, timeoutMs, completion in
+                    guard isConnected(host), connectionEpoch(host) == launchEpoch else {
+                        let msg = AgentLauncherError.connectionSuperseded(host).localizedDescription
+                        box.terminalFailure = .connectionSuperseded(msg)
+                        completion(.failure(AgentLauncherError.connectionSuperseded(host)))
+                        return
+                    }
+                    let effectiveTimeoutMs = max(1, timeoutMs)
+                    let payload = AgentStreamStore.makeAgentPromptPayload(
+                        pane: p.id,
+                        text: text,
+                        timeoutMs: effectiveTimeoutMs
+                    )
+                    let rpcTimeout = max(15.0, TimeInterval(effectiveTimeoutMs) / 1000.0 + 5.0)
+                    requestAsync(payload, host, rpcTimeout) { resp in
+                        guard let resp else {
+                            let msg = "No reply received from \(host) before the request deadline."
+                            box.terminalFailure = .unconfirmedDelivery(msg)
+                            completion(.failure(AgentStoreError(message: msg, disposition: .uncertainDelivery)))
+                            return
+                        }
+                        if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
+                            if AgentStreamStore.isAmbiguousTransportErrorMessage(err) {
+                                box.terminalFailure = .unconfirmedDelivery(err)
+                                completion(.failure(AgentStoreError(message: err, disposition: .uncertainDelivery)))
+                            } else if TaskPromptDispatcher.isTransientStartupError(err) {
+                                completion(.failure(AgentStoreError(message: err, disposition: .definiteRejection)))
+                            } else {
+                                box.terminalFailure = .definiteRejection(err)
+                                completion(.failure(AgentStoreError(message: err, disposition: .definiteRejection)))
+                            }
+                            return
+                        }
+                        if JSON.variant(resp)?.name == "AgentPrompt" {
+                            completion(.success(()))
+                        } else {
+                            let msg = "Received an unexpected reply from \(host) after sending the initial prompt."
+                            box.terminalFailure = .unconfirmedDelivery(msg)
+                            completion(.failure(AgentStoreError(message: msg, disposition: .uncertainDelivery)))
+                        }
+                    }
+                }
+            )
+            return .delivered
+        } catch {
+            if let terminal = box.terminalFailure {
+                return terminal
+            }
+            return .definiteRejection(error.localizedDescription)
+        }
+    }
+
     private enum CreateReplyOutcome: Sendable {
         case created(UInt64)
         case definiteRejection(String)
@@ -580,11 +729,20 @@ final class AgentLauncherService {
             explicitCwd = nil
             inheritCwdFrom = sourcePane.id
         case .newWorktree:
-            guard let rawRepoPath = info?.git?.root,
-                  !rawRepoPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            guard let rawGitRoot = info?.git?.root,
+                  !rawGitRoot.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw AgentLauncherError.missingRepositoryPath
             }
-            let record = try await transport.prepareWorktree(host, rawRepoPath, option.preset, skipProjectHooks)
+            // Prefer the unmodified pane `cwd` over `git.root` (which `git::probe` may have trimmed)
+            // so TasksStore resolves the worktree from the exact source directory.
+            let sourceDirectory: String
+            if let rawCwd = info?.cwd,
+               !rawCwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                sourceDirectory = rawCwd
+            } else {
+                sourceDirectory = rawGitRoot
+            }
+            let record = try await transport.prepareWorktree(host, sourceDirectory, option.preset, skipProjectHooks)
             guard transport.isConnected(host), transport.connectionEpoch(host) == launchEpoch else {
                 throw AgentLauncherError.connectionSuperseded(host)
             }
@@ -624,7 +782,11 @@ final class AgentLauncherService {
                    let paneId = jsonUInt64(payload["pane"]) {
                     cont.resume(returning: .created(paneId))
                 } else if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
-                    cont.resume(returning: .definiteRejection(err))
+                    if AgentStreamStore.isAmbiguousTransportErrorMessage(err) {
+                        cont.resume(returning: .ambiguous("Unconfirmed launch reply from \(host) (\(err)); worktree preserved if created."))
+                    } else {
+                        cont.resume(returning: .definiteRejection(err))
+                    }
                 } else if resp == nil {
                     cont.resume(returning: .ambiguous("Timed out waiting for \(host) to confirm agent launch; worktree preserved if created."))
                 } else {
@@ -655,26 +817,52 @@ final class AgentLauncherService {
         let newPane = PaneKey(host, paneId)
         if let taskId = createdTask?.id {
             try? await transport.setTaskPane(taskId, newPane.id)
+            guard transport.isConnected(host), transport.connectionEpoch(host) == launchEpoch else {
+                throw AgentLauncherError.connectionSuperseded(host)
+            }
         }
 
         transport.openLaunchedPaneInChat(sourcePane, newPane)
 
         if let prompt = sanitizedPrompt {
-            guard transport.isConnected(host), transport.connectionEpoch(host) == launchEpoch else {
-                let errMsg = AgentLauncherError.connectionSuperseded(host).localizedDescription
-                transport.surfacePromptErrorInDestination(newPane, prompt, errMsg)
-                return AgentLaunchOutcome(pane: newPane, initialPrompt: prompt, initialPromptError: errMsg)
+            let promptOutcome: AgentInitialPromptOutcome
+            if !transport.isConnected(host) || transport.connectionEpoch(host) != launchEpoch {
+                promptOutcome = .connectionSuperseded(AgentLauncherError.connectionSuperseded(host).localizedDescription)
+            } else {
+                promptOutcome = await transport.dispatchInitialPrompt(newPane, prompt, launchEpoch)
             }
-            do {
-                try await transport.dispatchInitialPrompt(newPane, prompt)
-            } catch {
-                let errMsg = error.localizedDescription
-                transport.surfacePromptErrorInDestination(newPane, prompt, errMsg)
-                return AgentLaunchOutcome(pane: newPane, initialPrompt: prompt, initialPromptError: errMsg)
+            switch promptOutcome {
+            case .notRequested, .delivered:
+                return AgentLaunchOutcome(
+                    pane: newPane,
+                    initialPrompt: prompt,
+                    initialPromptOutcome: .delivered,
+                    preservedInDestination: true
+                )
+            case .connectionSuperseded:
+                return AgentLaunchOutcome(
+                    pane: newPane,
+                    initialPrompt: prompt,
+                    initialPromptOutcome: promptOutcome,
+                    preservedInDestination: false
+                )
+            case .definiteRejection, .unconfirmedDelivery:
+                let preserved = transport.surfacePromptOutcomeInDestination(newPane, prompt, promptOutcome)
+                return AgentLaunchOutcome(
+                    pane: newPane,
+                    initialPrompt: prompt,
+                    initialPromptOutcome: promptOutcome,
+                    preservedInDestination: preserved
+                )
             }
         }
 
-        return AgentLaunchOutcome(pane: newPane, initialPrompt: sanitizedPrompt, initialPromptError: nil)
+        return AgentLaunchOutcome(
+            pane: newPane,
+            initialPrompt: nil,
+            initialPromptOutcome: .notRequested,
+            preservedInDestination: true
+        )
     }
 }
 
@@ -1010,9 +1198,12 @@ struct AgentMacNewChatLauncherView: View {
                             }
                         }
                         if !canUseWorktree {
-                            Text("New git worktree requires a Git repository.")
+                            let blocked = launcherState.workspaceMode == .newWorktree
+                            Text(blocked
+                                ? "New git worktree requires a Git repository. Switch to Current directory or move into a Git repository to start."
+                                : "New git worktree requires a Git repository.")
                                 .font(.system(size: typography.scaled(10.5)))
-                                .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                                .foregroundStyle(Color(nsColor: blocked ? chrome.warning : chrome.contentTertiary))
                         } else if launcherState.workspaceMode == .newWorktree {
                             Toggle(isOn: $launcherState.skipProjectHooks) {
                                 Text("Skip project hooks (.thurm.toml setup)")
@@ -1052,16 +1243,6 @@ struct AgentMacNewChatLauncherView: View {
             Text("Type your first prompt below and press Enter to launch in a live terminal pane. Press ⌘J for the terminal drawer or ⇧⌘M to return to Terminal.")
                 .font(.system(size: typography.caption))
                 .foregroundStyle(Color(nsColor: chrome.contentTertiary))
-        }
-        .onChange(of: canUseWorktree) { _, available in
-            if !available && launcherState.workspaceMode == .newWorktree {
-                launcherState.workspaceMode = .currentDirectory
-            }
-        }
-        .onAppear {
-            if !canUseWorktree && launcherState.workspaceMode == .newWorktree {
-                launcherState.workspaceMode = .currentDirectory
-            }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
