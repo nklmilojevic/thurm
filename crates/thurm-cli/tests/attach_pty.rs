@@ -303,9 +303,11 @@ fn chat_terminal_and_interactive_attachment() {
     let listener = UnixListener::bind(&socket).unwrap();
     let (tx, rx) = mpsc::channel();
     let (publish, updates) = mpsc::channel();
+    let (decide, decisions) = mpsc::channel();
     let server = std::thread::spawn(move || {
         let mut subscription = Value::Null;
         let mut turn = "a";
+        let mut pending = Value::Null;
         for _ in 0..2 {
             let (mut stream, _) = listener.accept().unwrap();
             while let Ok(Some(frame)) = codec::read_frame(&mut stream) {
@@ -346,7 +348,10 @@ fn chat_terminal_and_interactive_attachment() {
                                     3 => json!([]),
                                     _ => panic!("bad cursor"),
                                 };
-                                json!({"thread":{"id":"t","turn_id":turn,"status":"completed"},"events":events})
+                                if let Ok(value) = decisions.try_recv() {
+                                    pending = value;
+                                }
+                                json!({"thread":{"id":"t","turn_id":turn,"status":"completed"},"events":events,"pending":pending})
                             }
                             "submit" => {
                                 assert!(req["operation_id"].is_string());
@@ -430,7 +435,22 @@ fn chat_terminal_and_interactive_attachment() {
     assert_eq!(retry["text"], "plain message!");
     assert_eq!(retry["expected_turn_id"], "b");
     assert_ne!(retry["operation_id"], rejected["operation_id"]);
-    master.write_all(b"/quit\rignored\r").unwrap();
+    master.write_all(b"parked").unwrap();
+    read_until(&mut master, deadline, |bytes| bytes.ends_with(b"> parked"));
+    decide
+        .send(json!({"turn_id":"b","text":"Proceed?","data":{"decision_id":"b1"}}))
+        .unwrap();
+    read_until(&mut master, deadline, |bytes| {
+        String::from_utf8_lossy(bytes).contains("Decision b1") && bytes.ends_with(b"> parked")
+    });
+    master.write_all(b"\r").unwrap();
+    read_until(&mut master, deadline, |bytes| {
+        String::from_utf8_lossy(bytes).contains("Use /answer") && bytes.ends_with(b"> ")
+    });
+    decide.send(Value::Null).unwrap();
+    read_until(&mut master, deadline, |bytes| bytes.ends_with(b"> parked"));
+    assert!(rx.try_recv().is_err());
+    master.write_all(b"\x15/quit\rignored\r").unwrap();
     loop {
         if let Some(status) = child.try_wait().unwrap() {
             assert!(status.success());

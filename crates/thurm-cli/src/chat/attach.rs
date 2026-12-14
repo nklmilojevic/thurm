@@ -279,6 +279,7 @@ pub(super) fn run(client: &Client, id: &str) -> crate::R {
 fn session(client: &Client, id: &str, subscription: &str, stop: &AtomicBool) -> crate::R {
     let mut view = View::default();
     let mut input = Input::default();
+    let mut parked: Option<Vec<u8>> = None;
     let mut out = io::stdout().lock();
     writeln!(out, "Chat {} · {HELP}", safe(id))?;
     let mut next = Instant::now();
@@ -294,6 +295,17 @@ fn session(client: &Client, id: &str, subscription: &str, stop: &AtomicBool) -> 
                 input.stale = true;
             }
             let more = view.page(id, &page, &mut output)?;
+            if view.pending.is_null()
+                && input.bytes.is_empty()
+                && !input.paste
+                && input.escape.is_empty()
+                && !input.invalid
+                && let Some(draft) = parked.take()
+            {
+                input.bytes = draft;
+                writeln!(output, "Draft restored. Press Enter to submit.")?;
+                unsafe { libc::tcflush(0, libc::TCIFLUSH) };
+            }
             if !output.is_empty() {
                 write!(out, "{CLEAR}")?;
                 out.write_all(&output)?;
@@ -375,6 +387,17 @@ fn session(client: &Client, id: &str, subscription: &str, stop: &AtomicBool) -> 
                 }
                 Err(message) => {
                     writeln!(out, "{message}")?;
+                    if !view.pending.is_null() && !line.starts_with('/') {
+                        if parked.is_none() {
+                            parked = Some(line.into_bytes());
+                            writeln!(out, "Draft saved until the decision clears.")?;
+                        } else {
+                            input.bytes = line.into_bytes();
+                            writeln!(out, "A draft is already saved. Ctrl-U clears this line.")?;
+                        }
+                        unsafe { libc::tcflush(0, libc::TCIFLUSH) };
+                        break;
+                    }
                     if view.confirmation.is_some() {
                         unsafe { libc::tcflush(0, libc::TCIFLUSH) };
                         break;
@@ -440,6 +463,7 @@ mod tests {
     #[test]
     fn pasted_newlines_and_oversize_lines_never_submit_fragments() {
         let mut input = Input::default();
+        let mut parked: Option<Vec<u8>> = None;
         for &b in b"\x1b[200~hello\n/stop\x1b[201~" {
             assert!(input.push(b).is_none());
         }
