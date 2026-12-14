@@ -149,8 +149,10 @@ pub unsafe extern "C" fn thurm_iroh_init(
 
 /// Explicitly shuts down and removes the seed-initialized FFI Iroh client endpoint so the next
 /// [`thurm_iroh_init`] binds fresh UDP sockets, relay connections, and DNS state (e.g., across
-/// mobile app background suspension or recovery from wedged sockets). Idempotent and safe to call
-/// before initialization or multiple times. Call off the UI main thread.
+/// mobile app background suspension or recovery from wedged sockets). This closes all streams on
+/// that endpoint, including active sessions, port forwards, and file transfers; existing handles
+/// do not switch endpoints and callers must reinitialize and reconnect to resume. Does not affect
+/// `thurm-remote`'s separate desktop workspace pool. Idempotent; call off the UI main thread.
 #[unsafe(no_mangle)]
 pub extern "C" fn thurm_iroh_shutdown() {
     let _init_guard = init_lock().lock();

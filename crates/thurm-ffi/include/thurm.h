@@ -1301,7 +1301,10 @@ void thurm_iroh_network_change(void);
 
 /* Explicitly shut down and clear the seed-initialized FFI Iroh client endpoint so the next
  * `thurm_iroh_init` binds fresh sockets and relay connections (e.g., on mobile background
- * suspension or endpoint recovery). Idempotent; call off the main thread. */
+ * suspension or endpoint recovery). This closes all streams on that endpoint, including
+ * active sessions, port forwards, and file transfers. Reinitialize and reconnect to resume;
+ * existing handles do not switch endpoints. The desktop workspace pool is unaffected.
+ * Idempotent; call off the main thread. */
 void thurm_iroh_shutdown(void);
 
 /* Close and evict the seed-initialized FFI client's pooled connection to `endpoint_id`

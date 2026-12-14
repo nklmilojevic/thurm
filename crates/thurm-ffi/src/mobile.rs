@@ -2170,12 +2170,35 @@ pub unsafe extern "C" fn thurm_iroh_connect(
     let retention_key = format!("iroh:{canonical_id}");
     let mut opener_slot: Option<Arc<dyn ::thurm_client::stream::StreamOpener>> = None;
     let connected = new_connection(on_event, on_frame, ctx, |on_ev, on_disc| {
+        const MAX_HELD_HELLO_EVENTS: usize = 256;
+        const MAX_HELD_HELLO_BYTES: usize = 256 * 1024;
+
+        struct CountingWriter(usize);
+        impl std::io::Write for CountingWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0 = self.0.saturating_add(buf.len());
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        fn held_event_bytes(ev: &::thurm_proto::Event) -> usize {
+            let mut w = CountingWriter(0);
+            let payload = serde_json::to_writer(&mut w, ev)
+                .map(|()| w.0)
+                .unwrap_or(0);
+            std::mem::size_of::<::thurm_proto::Event>().saturating_add(payload)
+        }
+
         enum GatePhase {
             Handshaking {
                 held_events: Vec<::thurm_proto::Event>,
+                held_bytes: usize,
                 pending_disconnect: bool,
             },
             Committed,
+            Overflowed,
             Abandoned,
         }
 
@@ -2184,11 +2207,13 @@ pub unsafe extern "C" fn thurm_iroh_connect(
         let deadline = std::time::Instant::now()
             .checked_add(timeout)
             .unwrap_or_else(|| std::time::Instant::now() + DEFAULT_IROH_CONNECT_TIMEOUT);
+        let mut exclude_token: Option<thurm_iroh::PooledConnectionToken> = None;
 
         // If the first stream reuses a pooled QUIC connection whose `Hello` stalls or drops
         // (common after mobile suspend or NAT expiry), cap its `Hello` wait to
-        // `REUSED_IROH_HELLO_TIMEOUT`, evict that specific QUIC connection, and immediately retry
-        // once on a fresh QUIC connection using the remaining connect budget.
+        // `REUSED_IROH_HELLO_TIMEOUT`, detach that specific QUIC connection from the pool without
+        // disturbing healthy sibling streams, and immediately retry once on a fresh QUIC
+        // connection using the remaining connect budget.
         for attempt in 0..2 {
             if cancel_token.as_ref().is_some_and(|c| c.is_cancelled()) {
                 return Err("cancelled".to_owned());
@@ -2200,13 +2225,18 @@ pub unsafe extern "C" fn thurm_iroh_connect(
             let open_started = std::time::Instant::now();
             let open_cancel = cancel_token.clone();
             let opened = iroh_client
-                .open_stream_detailed_with_cancel(&target, open_budget, async move {
-                    if let Some(token) = open_cancel {
-                        token.cancelled().await;
-                    } else {
-                        std::future::pending::<()>().await;
-                    }
-                })
+                .open_stream_detailed_excluding_with_cancel(
+                    &target,
+                    open_budget,
+                    exclude_token,
+                    async move {
+                        if let Some(token) = open_cancel {
+                            token.cancelled().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    },
+                )
                 .map_err(|e| match e {
                     thurm_iroh::IrohError::Cancelled => "cancelled".to_owned(),
                     thurm_iroh::IrohError::Closed => "iroh endpoint closed".to_owned(),
@@ -2220,7 +2250,7 @@ pub unsafe extern "C" fn thurm_iroh_connect(
             let Some(remaining) = remaining_hello_budget(deadline, std::time::Instant::now())
             else {
                 let _ = opened.stream.shutdown(std::net::Shutdown::Both);
-                iroh_client.disconnect_connection(&peer_id, opened.connection_id);
+                // No Hello was attempted, so leave the pooled connection intact.
                 return Err(thurm_iroh::IrohError::Timeout.to_string());
             };
             let hello_timeout = if opened.reused_connection {
@@ -2231,21 +2261,44 @@ pub unsafe extern "C" fn thurm_iroh_connect(
 
             let phase = Arc::new(parking_lot::Mutex::new(GatePhase::Handshaking {
                 held_events: Vec::new(),
+                held_bytes: 0,
                 pending_disconnect: false,
             }));
+            let overflow_closer = opened.stream.try_clone().ok();
             let ev_phase = Arc::clone(&phase);
             let ev_cb = Arc::clone(&shared_ev);
             let gated_ev = move |ev: ::thurm_proto::Event| {
-                let mut guard = ev_phase.lock();
-                match &mut *guard {
-                    GatePhase::Handshaking { held_events, .. } => {
-                        held_events.push(ev);
+                let mut overflowed = false;
+                {
+                    let mut guard = ev_phase.lock();
+                    match &mut *guard {
+                        GatePhase::Handshaking {
+                            held_events,
+                            held_bytes,
+                            ..
+                        } => {
+                            let ev_bytes = held_event_bytes(&ev);
+                            let next_bytes = held_bytes.saturating_add(ev_bytes);
+                            if held_events.len() >= MAX_HELD_HELLO_EVENTS
+                                || next_bytes > MAX_HELD_HELLO_BYTES
+                            {
+                                *guard = GatePhase::Overflowed;
+                                overflowed = true;
+                            } else {
+                                *held_bytes = next_bytes;
+                                held_events.push(ev);
+                            }
+                        }
+                        GatePhase::Committed => {
+                            drop(guard);
+                            (ev_cb.lock())(ev);
+                            return;
+                        }
+                        GatePhase::Overflowed | GatePhase::Abandoned => return,
                     }
-                    GatePhase::Committed => {
-                        drop(guard);
-                        (ev_cb.lock())(ev);
-                    }
-                    GatePhase::Abandoned => {}
+                }
+                if overflowed && let Some(ref stream) = overflow_closer {
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
                 }
             };
             let disc_phase = Arc::clone(&phase);
@@ -2261,7 +2314,7 @@ pub unsafe extern "C" fn thurm_iroh_connect(
                             false
                         }
                         GatePhase::Committed => true,
-                        GatePhase::Abandoned => false,
+                        GatePhase::Overflowed | GatePhase::Abandoned => false,
                     }
                 };
                 if fire_now && let Some(f) = disc_cb.lock().take() {
@@ -2292,6 +2345,12 @@ pub unsafe extern "C" fn thurm_iroh_connect(
                 }
                 return Err("cancelled".to_owned());
             }
+            if matches!(*phase.lock(), GatePhase::Overflowed) {
+                if let Ok(client) = hello_res {
+                    client.force_close();
+                }
+                return Err("hello event backlog exceeded".to_owned());
+            }
             match hello_res {
                 Ok(client) => {
                     // Hold `shared_ev` and `shared_disc` across the `Handshaking -> Committed`
@@ -2299,28 +2358,45 @@ pub unsafe extern "C" fn thurm_iroh_connect(
                     // `thurm-client-reader` cannot overtake held events or fire `on_disc` before
                     // held events finish replaying. Lock order is safe because `gated_ev` and
                     // `gated_disc` always drop `phase` before acquiring `shared_ev`/`shared_disc`.
-                    let pending_disc = {
+                    let commit_result = {
                         let ev_guard = shared_ev.lock();
                         let mut disc_guard = shared_disc.lock();
-                        let (held_events, pending_disconnect) = {
+                        let transition = {
                             let mut guard = phase.lock();
                             let prev = std::mem::replace(&mut *guard, GatePhase::Committed);
                             match prev {
                                 GatePhase::Handshaking {
                                     held_events,
                                     pending_disconnect,
-                                } => (held_events, pending_disconnect),
-                                _ => (Vec::new(), false),
+                                    ..
+                                } => Ok((held_events, pending_disconnect)),
+                                GatePhase::Overflowed => {
+                                    *guard = GatePhase::Overflowed;
+                                    Err(())
+                                }
+                                _ => Ok((Vec::new(), false)),
                             }
                         };
-                        for ev in held_events {
-                            (ev_guard)(ev);
+                        match transition {
+                            Ok((held_events, pending_disconnect)) => {
+                                for ev in held_events {
+                                    (ev_guard)(ev);
+                                }
+                                drop(ev_guard);
+                                Ok(if pending_disconnect {
+                                    disc_guard.take()
+                                } else {
+                                    None
+                                })
+                            }
+                            Err(()) => Err(()),
                         }
-                        drop(ev_guard);
-                        if pending_disconnect {
-                            disc_guard.take()
-                        } else {
-                            None
+                    };
+                    let pending_disc = match commit_result {
+                        Ok(pending) => pending,
+                        Err(()) => {
+                            client.force_close();
+                            return Err("hello event backlog exceeded".to_owned());
                         }
                     };
                     if let Some(f) = pending_disc {
@@ -2336,18 +2412,28 @@ pub unsafe extern "C" fn thurm_iroh_connect(
                     return Ok((client, Some(transport)));
                 }
                 Err(e) => {
-                    *phase.lock() = GatePhase::Abandoned;
+                    {
+                        let mut guard = phase.lock();
+                        if matches!(*guard, GatePhase::Overflowed) {
+                            return Err("hello event backlog exceeded".to_owned());
+                        }
+                        *guard = GatePhase::Abandoned;
+                    }
                     let is_daemon_reply = matches!(e, ::thurm_client::ClientError::Daemon(_));
                     log::debug!(
                         "thurm_iroh_connect: hello failed (reused={}, open_ms={open_ms}, hello_ms={hello_ms}, attempt={attempt}): {e}",
                         opened.reused_connection
                     );
                     if !is_daemon_reply {
-                        iroh_client.disconnect_connection(&peer_id, opened.connection_id);
+                        // Detach the pool slot without closing the underlying QUIC connection so
+                        // any healthy sibling streams stay open (e.g. if the daemon rejected only
+                        // this stream at MAX_ACTIVE_CLIENTS).
+                        iroh_client.detach_connection(&peer_id, opened.connection_token);
                         if opened.reused_connection
                             && attempt == 0
                             && remaining_hello_budget(deadline, std::time::Instant::now()).is_some()
                         {
+                            exclude_token = Some(opened.connection_token);
                             continue;
                         }
                     }
@@ -5248,7 +5334,8 @@ mod tests {
             serve_hello(&mut s1);
             drop(s1);
 
-            // 2. Next stream on the SAME pooled QUIC connection stalls (simulates zombie pool).
+            // 2. Next stream on the SAME pooled QUIC connection emits an observable event then
+            // stalls Hello (simulates zombie pool + ensures abandoned events are never delivered).
             let mut s2 = accept_stream
                 .accept_timeout(Duration::from_secs(5))
                 .expect("accept reused pooled stream");
@@ -5257,14 +5344,51 @@ mod tests {
                 .expect("read stalled hello")
                 .expect("stalled hello envelope");
             assert!(matches!(stalled_env.request, Request::Hello { .. }));
+            let _ = codec::write_message(
+                &mut s2,
+                &ServerMessage::Event(thurm_proto::Event::Bell { pane: 999 }),
+            );
 
-            // 3. After evicting the zombie connection, client must dial a fresh QUIC connection.
+            // 3. After detaching the zombie connection, client must dial a fresh QUIC connection.
+            // Emit ordered Bell markers before and after the Hello response to verify held-event
+            // replay ordering without live events overtaking buffered events.
             if let Ok(mut s3) = accept_stream.accept_timeout(Duration::from_secs(8)) {
                 assert_ne!(
                     s3.connection_id(),
                     Some(first_conn_id),
                     "retry must open a fresh QUIC connection instead of reusing stalled conn"
                 );
+                let env = codec::read_message::<_, Envelope>(&mut s3)
+                    .expect("read retry hello")
+                    .expect("retry hello envelope");
+                assert!(matches!(env.request, Request::Hello { .. }));
+                codec::write_message(
+                    &mut s3,
+                    &ServerMessage::Event(thurm_proto::Event::Bell { pane: 101 }),
+                )
+                .expect("write pre-hello marker");
+                codec::write_message(
+                    &mut s3,
+                    &ServerMessage::Response {
+                        id: env.id,
+                        result: Ok(Response::Hello {
+                            version: thurm_proto::PROTOCOL_VERSION,
+                            daemon_pid: std::process::id(),
+                            restored: false,
+                            build: "test-iroh".into(),
+                            capabilities: thurm_proto::CAPABILITIES
+                                .iter()
+                                .map(|s| (*s).to_owned())
+                                .collect(),
+                        }),
+                    },
+                )
+                .expect("write hello response");
+                codec::write_message(
+                    &mut s3,
+                    &ServerMessage::Event(thurm_proto::Event::Bell { pane: 202 }),
+                )
+                .expect("write post-hello marker");
                 serve_hello(&mut s3);
             }
             let _ = done_rx.recv_timeout(Duration::from_secs(2));
@@ -5297,11 +5421,14 @@ mod tests {
         unsafe { crate::thurm_disconnect(c1) };
 
         let started = std::time::Instant::now();
-        let disconnect_events = Arc::new(AtomicUsize::new(0));
-        unsafe extern "C" fn count_disconnects(ctx: *mut c_void, json: *const c_char) {
-            let counter = unsafe { &*(ctx as *const AtomicUsize) };
-            if !json.is_null() && unsafe { CStr::from_ptr(json) }.to_bytes() == b"\"Disconnected\"" {
-                counter.fetch_add(1, Ordering::SeqCst);
+        let seen_events = Arc::new(parking_lot::Mutex::new(Vec::<String>::new()));
+        unsafe extern "C" fn capture_events(ctx: *mut c_void, json: *const c_char) {
+            let log = unsafe { &*(ctx as *const parking_lot::Mutex<Vec<String>>) };
+            if !json.is_null() {
+                let s = unsafe { CStr::from_ptr(json) }
+                    .to_string_lossy()
+                    .into_owned();
+                log.lock().push(s);
             }
         }
         err = std::ptr::null_mut();
@@ -5310,25 +5437,32 @@ mod tests {
                 target.as_ptr(),
                 c"Thurm iOS".as_ptr(),
                 std::ptr::null(),
-                Some(count_disconnects),
+                Some(capture_events),
                 None,
-                Arc::as_ptr(&disconnect_events) as *mut c_void,
+                Arc::as_ptr(&seen_events) as *mut c_void,
                 &mut err,
             )
         };
         let elapsed = started.elapsed();
 
-        assert_eq!(
-            disconnect_events.load(Ordering::SeqCst),
-            0,
-            "evicted stale attempt must not emit a spurious Disconnected event"
-        );
+        let mut pre_disconnect_events: Vec<String> = Vec::new();
         if !c2.is_null() {
+            // Wait briefly for the post-Hello marker event (pane 202) to be delivered.
+            let wait_until = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < wait_until {
+                if seen_events.lock().iter().any(|e| e.contains("202")) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
             let reply_ptr = unsafe { crate::thurm_request_timeout(c2, c"\"Ping\"".as_ptr(), 3000) };
             assert!(!reply_ptr.is_null());
             let reply = unsafe { CStr::from_ptr(reply_ptr) }
                 .to_string_lossy()
                 .into_owned();
+            // Snapshot delivered events before tearing down `c2` (whose own close may emit
+            // `"Disconnected"`).
+            pre_disconnect_events = seen_events.lock().clone();
             unsafe {
                 crate::thurm_string_free(reply_ptr);
                 crate::thurm_disconnect(c2);
@@ -5350,7 +5484,323 @@ mod tests {
             elapsed < Duration::from_secs(7),
             "fresh retry should complete within 8s budget, took {elapsed:?}"
         );
+        assert!(
+            !pre_disconnect_events.iter().any(|e| e.contains("999")),
+            "abandoned attempt events must never reach callback: {pre_disconnect_events:?}"
+        );
+        assert!(
+            !pre_disconnect_events.iter().any(|e| e == "\"Disconnected\""),
+            "abandoned attempt must not emit a spurious Disconnected event: {pre_disconnect_events:?}"
+        );
+        let idx_101 = pre_disconnect_events.iter().position(|e| e.contains("101"));
+        let idx_202 = pre_disconnect_events.iter().position(|e| e.contains("202"));
+        assert!(
+            matches!((idx_101, idx_202), (Some(a), Some(b)) if a < b),
+            "pre-Hello held marker (101) must be replayed strictly before live marker (202): {pre_disconnect_events:?}"
+        );
 
+        server.shutdown();
+        crate::iroh::reset_for_test();
+    }
+
+    #[test]
+    fn iroh_connect_hello_failure_detaches_without_closing_sibling_stream() {
+        use std::ffi::{CStr, CString};
+        use std::time::Duration;
+        use thurm_proto::{Envelope, Request, Response, ServerMessage, codec};
+
+        let _guard = crate::iroh::test_serial_lock().lock();
+        crate::iroh::reset_for_test();
+
+        let client_sk = thurm_iroh::generate_secret_key();
+        let client_id = thurm_iroh::PeerId::from_inner(client_sk.public());
+        let server_sk = thurm_iroh::generate_secret_key();
+        let (server, accept_stream) = thurm_iroh::IrohServerHandle::start(
+            thurm_iroh::IrohServerConfig {
+                secret_key: server_sk,
+                relay_url: None,
+                discovery: false,
+                initial_peers: vec![thurm_iroh::PeerMeta {
+                    id: client_id,
+                    name: Some("sibling-test".into()),
+                    source: thurm_iroh::PeerSource::Paired,
+                }],
+                disable_relay: true,
+            },
+        )
+        .expect("start loopback iroh server");
+        let _ = crate::iroh::init_offline_for_test(client_sk).expect("init offline iroh client");
+
+        let server_id = server.endpoint_id().to_string();
+        let direct_addrs: Vec<String> = server
+            .addr()
+            .ip_addrs()
+            .map(|a| a.to_string())
+            .collect();
+
+        let serve_loop = |mut stream: thurm_iroh::IrohStream| {
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut stream) {
+                let resp = match env.request {
+                    Request::Hello { .. } => Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: std::process::id(),
+                        restored: false,
+                        build: "test-iroh".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|s| (*s).to_owned())
+                            .collect(),
+                    },
+                    Request::Ping => Response::Ok,
+                    other => panic!("unexpected request: {other:?}"),
+                };
+                if codec::write_message(
+                    &mut stream,
+                    &ServerMessage::Response {
+                        id: env.id,
+                        result: Ok(resp),
+                    },
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+        };
+
+        let server_thread = std::thread::spawn(move || {
+            // 1. Accept first healthy session (s1) on conn 1 and serve it on a background thread.
+            let s1 = accept_stream.accept().expect("accept s1");
+            let conn1_id = s1.connection_id().expect("conn1 id");
+            let t1 = std::thread::spawn(move || serve_loop(s1));
+
+            // 2. Accept second stream (s2) on the SAME pooled conn 1 and immediately refuse/drop
+            // it (simulating daemon MAX_ACTIVE_CLIENTS rejecting only the new stream).
+            let s2 = accept_stream
+                .accept_timeout(Duration::from_secs(5))
+                .expect("accept refused s2");
+            assert_eq!(s2.connection_id(), Some(conn1_id));
+            drop(s2);
+
+            // 3. Retry must dial a fresh QUIC connection (conn 2) and succeed while s1 stays open.
+            let s3 = accept_stream
+                .accept_timeout(Duration::from_secs(5))
+                .expect("accept retry s3");
+            assert_ne!(s3.connection_id(), Some(conn1_id));
+            let t3 = std::thread::spawn(move || serve_loop(s3));
+
+            t1.join().expect("s1 thread");
+            t3.join().expect("s3 thread");
+        });
+
+        let target = CString::new(
+            serde_json::json!({
+                "endpoint_id": server_id,
+                "timeout_ms": 8000,
+                "direct_addrs": direct_addrs,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut err = std::ptr::null_mut();
+        let c1 = unsafe {
+            thurm_iroh_connect(
+                target.as_ptr(),
+                c"Thurm iOS".as_ptr(),
+                std::ptr::null(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(!c1.is_null(), "c1 must connect");
+
+        // Second connect hits stream-level refusal on conn 1, detaches conn 1 without closing it,
+        // and succeeds on fresh conn 2.
+        err = std::ptr::null_mut();
+        let c2 = unsafe {
+            thurm_iroh_connect(
+                target.as_ptr(),
+                c"Thurm iOS".as_ptr(),
+                std::ptr::null(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(!c2.is_null(), "c2 must succeed on retry");
+
+        // Both c1 (existing sibling stream on conn 1) and c2 must still answer Ping.
+        for (label, client) in [("c1", c1), ("c2", c2)] {
+            let reply_ptr =
+                unsafe { crate::thurm_request_timeout(client, c"\"Ping\"".as_ptr(), 3000) };
+            assert!(!reply_ptr.is_null(), "{label} Ping must succeed");
+            let reply = unsafe { CStr::from_ptr(reply_ptr) }
+                .to_string_lossy()
+                .into_owned();
+            unsafe { crate::thurm_string_free(reply_ptr) };
+            assert_eq!(reply, "\"Ok\"", "{label} expected Ok");
+        }
+
+        unsafe {
+            crate::thurm_disconnect(c1);
+            crate::thurm_disconnect(c2);
+        }
+        server_thread.join().expect("server thread");
+        server.shutdown();
+        crate::iroh::reset_for_test();
+    }
+
+    #[test]
+    fn iroh_connect_aborts_when_pre_hello_event_backlog_overflows() {
+        use std::ffi::{CStr, CString};
+        use std::time::Duration;
+        use thurm_proto::{Envelope, Request, Response, ServerMessage, codec};
+
+        let _guard = crate::iroh::test_serial_lock().lock();
+        crate::iroh::reset_for_test();
+
+        let client_sk = thurm_iroh::generate_secret_key();
+        let client_id = thurm_iroh::PeerId::from_inner(client_sk.public());
+        let server_sk = thurm_iroh::generate_secret_key();
+        let (server, accept_stream) = thurm_iroh::IrohServerHandle::start(
+            thurm_iroh::IrohServerConfig {
+                secret_key: server_sk,
+                relay_url: None,
+                discovery: false,
+                initial_peers: vec![thurm_iroh::PeerMeta {
+                    id: client_id,
+                    name: Some("backlog-test".into()),
+                    source: thurm_iroh::PeerSource::Paired,
+                }],
+                disable_relay: true,
+            },
+        )
+        .expect("start loopback iroh server");
+        let _ = crate::iroh::init_offline_for_test(client_sk).expect("init offline iroh client");
+
+        let server_id = server.endpoint_id().to_string();
+        let direct_addrs: Vec<String> = server
+            .addr()
+            .ip_addrs()
+            .map(|a| a.to_string())
+            .collect();
+
+        let server_thread = std::thread::spawn(move || {
+            // 1. Keep healthy sibling stream c1 open on conn 1.
+            let mut s1 = accept_stream.accept().expect("accept s1");
+            let t1 = std::thread::spawn(move || {
+                while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s1) {
+                    let resp = match env.request {
+                        Request::Hello { .. } => Response::Hello {
+                            version: thurm_proto::PROTOCOL_VERSION,
+                            daemon_pid: std::process::id(),
+                            restored: false,
+                            build: "test-iroh".into(),
+                            capabilities: thurm_proto::CAPABILITIES
+                                .iter()
+                                .map(|s| (*s).to_owned())
+                                .collect(),
+                        },
+                        Request::Ping => Response::Ok,
+                        other => panic!("unexpected request: {other:?}"),
+                    };
+                    if codec::write_message(
+                        &mut s1,
+                        &ServerMessage::Response {
+                            id: env.id,
+                            result: Ok(resp),
+                        },
+                    )
+                    .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+
+            // 2. Flood >256 events on stream 2 before ever answering Hello.
+            let mut s2 = accept_stream
+                .accept_timeout(Duration::from_secs(5))
+                .expect("accept flooding s2");
+            let env = codec::read_message::<_, Envelope>(&mut s2)
+                .expect("read s2 hello")
+                .expect("s2 hello envelope");
+            assert!(matches!(env.request, Request::Hello { .. }));
+            for i in 0..300u64 {
+                if codec::write_message(
+                    &mut s2,
+                    &ServerMessage::Event(thurm_proto::Event::Bell { pane: i }),
+                )
+                .is_err()
+                {
+                    break;
+                }
+            }
+            drop(s2);
+            t1.join().expect("s1 thread");
+        });
+
+        let target = CString::new(
+            serde_json::json!({
+                "endpoint_id": server_id,
+                "timeout_ms": 5000,
+                "direct_addrs": direct_addrs,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let mut err = std::ptr::null_mut();
+        let c1 = unsafe {
+            thurm_iroh_connect(
+                target.as_ptr(),
+                c"Thurm iOS".as_ptr(),
+                std::ptr::null(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(!c1.is_null(), "c1 must connect");
+
+        // Second connect overflows pre-Hello event backlog -> aborts with distinct error without
+        // disturbing c1.
+        err = std::ptr::null_mut();
+        let c2 = unsafe {
+            thurm_iroh_connect(
+                target.as_ptr(),
+                c"Thurm iOS".as_ptr(),
+                std::ptr::null(),
+                None,
+                None,
+                std::ptr::null_mut(),
+                &mut err,
+            )
+        };
+        assert!(c2.is_null(), "flooded Hello must abort");
+        assert!(!err.is_null());
+        let msg = unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned();
+        unsafe { crate::thurm_string_free(err) };
+        assert_eq!(msg, "hello event backlog exceeded");
+
+        // Existing sibling stream c1 stays healthy.
+        let reply_ptr = unsafe { crate::thurm_request_timeout(c1, c"\"Ping\"".as_ptr(), 3000) };
+        assert!(!reply_ptr.is_null());
+        let reply = unsafe { CStr::from_ptr(reply_ptr) }
+            .to_string_lossy()
+            .into_owned();
+        unsafe {
+            crate::thurm_string_free(reply_ptr);
+            crate::thurm_disconnect(c1);
+        }
+        assert_eq!(reply, "\"Ok\"");
+
+        server_thread.join().expect("server thread");
         server.shutdown();
         crate::iroh::reset_for_test();
     }
