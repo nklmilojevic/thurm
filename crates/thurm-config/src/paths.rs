@@ -627,6 +627,16 @@ fn inherited_path_dirs(path_var: Option<&OsStr>) -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
+/// Host tools under launchd need common installation directories, without
+/// evaluating login shell startup files on behalf of remote clients.
+pub fn host_tool_dirs() -> Vec<PathBuf> {
+    let mut dirs = inherited_path_dirs(std::env::var_os("PATH").as_deref());
+    if is_minimal_gui_path(&dirs) {
+        dirs.extend(extra_path_dirs());
+    }
+    dirs
+}
+
 fn resolved_path_dirs() -> Vec<PathBuf> {
     let inherited_raw = std::env::var_os("PATH");
     let inherited = inherited_path_dirs(inherited_raw.as_deref());

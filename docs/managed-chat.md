@@ -33,7 +33,11 @@ Set environment variables on the daemon before launch. Use trusted executables o
 
 For Codex writing, point `THURM_MANAGED_CODEX_HOME` to a private, separately authenticated absolute Codex home outside all workspaces. Keep it separate from interactive configuration. Reusable allow rules could bypass individual decisions, so keep the rules directories empty in that home and in system and managed profiles. Keep policy unchanged during turns.
 
-For Claude and OpenCode install the SDK separately and set `THURM_MANAGED_NODE_MODULES` to the absolute host node_modules directory. Model names, skill references and slash commands depend on provider support. A reference in a prompt does not upload a file. Only attach images to a provider offering that control.
+When the daemon starts with only system directories on its search path, it also checks common installation locations including Homebrew, Nix profiles and `~/.local/bin`. It does not run shell startup files to discover providers.
+
+For Claude and OpenCode, install the matching SDK under `managed/node_modules` in the Thurm config directory, outside your project roots. For example, with the default config location, run `npm install --prefix "$HOME/.config/thurm/managed" --ignore-scripts --save-exact @anthropic-ai/claude-agent-sdk@0.3.346`. To use a different installation, set `THURM_MANAGED_NODE_MODULES` to its absolute node_modules directory in the daemon environment.
+
+Model names, skill references and slash commands depend on provider support. A reference in a prompt does not upload a file. Only attach images to a provider offering that control.
 
 ## Work across devices
 

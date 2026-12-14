@@ -43,7 +43,8 @@ fn executable(path: &Path) -> bool {
 }
 
 fn program(name: &str) -> Result<PathBuf, String> {
-    env::split_paths(&env::var_os("PATH").unwrap_or_default())
+    thurm_config::host_tool_dirs()
+        .into_iter()
         .map(|dir| dir.join(name))
         .find(|file| executable(file))
         .ok_or_else(|| format!("missing host executable {name}"))
@@ -98,10 +99,7 @@ fn command(id: &str) -> Result<Command, String> {
         _ => return Err("unknown managed provider".into()),
     };
     // Avoid relative PATH entries even for interpreters used by host shims.
-    let path = env::join_paths(
-        env::split_paths(&env::var_os("PATH").unwrap_or_default()).filter(|p| p.is_absolute()),
-    )
-    .map_err(|_| "invalid host PATH")?;
+    let path = env::join_paths(thurm_config::host_tool_dirs()).map_err(|_| "invalid host PATH")?;
     cmd.current_dir("/")
         .env("PATH", path)
         .env("PWD", "/")
@@ -315,8 +313,9 @@ fn restrict_paths(cmd: &mut Command, cwd: &Path, roots: &[PathBuf]) -> Outcome {
         return Err("managed programs must be installed outside the project".into());
     }
     let path = env::join_paths(
-        env::split_paths(&env::var_os("PATH").unwrap_or_default())
-            .filter(|p| p.is_absolute() && external(p)),
+        thurm_config::host_tool_dirs()
+            .into_iter()
+            .filter(|p| external(p)),
     )
     .map_err(|_| "invalid host PATH")?;
     cmd.env("PATH", path)

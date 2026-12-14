@@ -1114,7 +1114,10 @@ fn minimal_daemon_path_finds_profile_providers_and_their_interpreters() {
         let cwd = home.join("project");
         let bin = home.join(".nix-profile/bin");
         let mut cmd = command("codex").unwrap();
-        assert_eq!(cmd.get_program(), bin.join("codex"));
+        assert_eq!(
+            program("thurm-fixture-tool").unwrap(),
+            bin.join("thurm-fixture-tool")
+        );
         restrict_paths(&mut cmd, &cwd, std::slice::from_ref(&cwd)).unwrap();
         let (_, path) = cmd.get_envs().find(|(k, _)| *k == "PATH").unwrap();
         let dirs: Vec<_> = env::split_paths(path.unwrap()).collect();
@@ -1124,10 +1127,12 @@ fn minimal_daemon_path_finds_profile_providers_and_their_interpreters() {
                 .all(|dir| dir.is_absolute() && !dir.starts_with(&cwd))
         );
         let sdk = command("claude").unwrap();
-        assert_eq!(sdk.get_program(), bin.join("node"));
+        assert!(Path::new(sdk.get_program()).ends_with("node"));
+        let module =
+            home.join(".config/thurm/managed/node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs");
         assert!(
             sdk.get_envs()
-                .any(|(k, v)| k == "THURM_SDK_CLI" && v == Some(bin.join("claude").as_os_str()))
+                .any(|(k, v)| k == "THURM_SDK_MODULE" && v == Some(module.as_os_str()))
         );
         return;
     }
@@ -1139,7 +1144,7 @@ fn minimal_daemon_path_finds_profile_providers_and_their_interpreters() {
     for dir in [&bin, &sdk, &root.0.join("project")] {
         std::fs::create_dir_all(dir).unwrap();
     }
-    for name in ["node", "codex", "claude"] {
+    for name in ["node", "codex", "claude", "thurm-fixture-tool"] {
         std::os::unix::fs::symlink("/bin/sh", bin.join(name)).unwrap();
     }
     std::fs::write(sdk.join("sdk.mjs"), "").unwrap();
