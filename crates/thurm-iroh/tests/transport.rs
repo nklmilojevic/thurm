@@ -1000,3 +1000,76 @@ fn post_quantum_x25519_mlkem768_preferred_and_interop_with_classical_x25519() {
     assert_server_handshakes_with_kx(Arc::clone(&classical_only), rustls::NamedGroup::X25519);
     assert_client_handshakes_with_kx(classical_only, rustls::NamedGroup::X25519);
 }
+
+#[test]
+fn open_stream_detailed_reports_reuse_and_disconnect_connection_evicts_matching_id_only() {
+    let client_key = generate_secret_key();
+    let client_id = PeerId::from_inner(client_key.public());
+    let (server, accept) = loopback_server(vec![PeerMeta {
+        id: client_id,
+        name: Some("reuse-test".into()),
+        source: PeerSource::Paired,
+    }]);
+    let client = loopback_client(client_key);
+    let target = loopback_target(&server);
+    let server_id = server.endpoint_id();
+
+    assert!(!client.is_closed());
+
+    let srv_thread = thread::spawn(move || {
+        for _ in 0..3 {
+            let mut s = accept
+                .accept_timeout(Duration::from_secs(5))
+                .expect("accept stream");
+            let mut b = [0u8; 4];
+            s.read_exact(&mut b).expect("read ping");
+            s.write_all(b"pong").expect("write pong");
+            s.flush().expect("flush pong");
+        }
+    });
+
+    // 1. First dial creates a fresh QUIC connection.
+    let mut first = client
+        .open_stream_detailed_with_cancel(&target, Duration::from_secs(5), std::future::pending())
+        .expect("open first stream");
+    assert!(!first.reused_connection);
+    first.stream.write_all(b"one1").unwrap();
+    first.stream.flush().unwrap();
+    let mut reply = [0u8; 4];
+    first.stream.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"pong");
+    drop(first.stream);
+
+    // 2. Second dial reuses the pooled QUIC connection with the same connection_id.
+    let mut second = client
+        .open_stream_detailed_with_cancel(&target, Duration::from_secs(5), std::future::pending())
+        .expect("open second stream");
+    assert!(second.reused_connection);
+    assert_eq!(second.connection_id, first.connection_id);
+    second.stream.write_all(b"two2").unwrap();
+    second.stream.flush().unwrap();
+    second.stream.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"pong");
+    drop(second.stream);
+
+    // 3. Evicting a non-matching connection_id is a no-op.
+    assert!(!client.disconnect_connection(&server_id, first.connection_id.wrapping_add(999)));
+
+    // 4. Evicting the matching connection_id forces the next dial to open a fresh connection.
+    assert!(client.disconnect_connection(&server_id, first.connection_id));
+    let mut third = client
+        .open_stream_detailed_with_cancel(&target, Duration::from_secs(5), std::future::pending())
+        .expect("open third stream after eviction");
+    assert!(!third.reused_connection);
+    assert_ne!(third.connection_id, first.connection_id);
+    third.stream.write_all(b"thr3").unwrap();
+    third.stream.flush().unwrap();
+    third.stream.read_exact(&mut reply).unwrap();
+    assert_eq!(&reply, b"pong");
+    drop(third.stream);
+
+    srv_thread.join().expect("server thread");
+    client.shutdown();
+    assert!(client.is_closed());
+    server.shutdown();
+}

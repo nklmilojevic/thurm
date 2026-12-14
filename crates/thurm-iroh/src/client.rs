@@ -55,6 +55,15 @@ fn is_too_many_conns_connect_err(err: &ConnectError) -> bool {
     }
 }
 
+/// Bidirectional stream returned by [`IrohClient::open_stream_detailed_with_cancel`], reporting
+/// whether it reused an existing pooled QUIC connection and which connection `stable_id()` it used.
+#[derive(Debug)]
+pub struct OpenedStream {
+    pub stream: UnixStream,
+    pub reused_connection: bool,
+    pub connection_id: usize,
+}
+
 /// Bidirectional stream opened by [`IrohClient::open_probe_stream`].
 ///
 /// When the probe had to open an ephemeral QUIC connection (because the pooled data connection's
@@ -317,6 +326,12 @@ impl IrohClient {
         self.inner.endpoint.addr()
     }
 
+    /// Returns `true` if this client has been shut down or its underlying `iroh::Endpoint` closed
+    /// (for example after fatal socket I/O errors terminated the QUIC endpoint driver).
+    pub fn is_closed(&self) -> bool {
+        self.inner.closed.load(Ordering::Acquire) || self.inner.endpoint.is_closed()
+    }
+
     /// Opens a bidirectional QUIC stream to `target` (reusing a healthy pooled `Connection` when
     /// available, or reconnecting transparently) and bridges it onto a blocking [`UnixStream`].
     pub fn open_stream(
@@ -352,7 +367,23 @@ impl IrohClient {
     where
         F: std::future::Future<Output = ()> + Send,
     {
-        if self.inner.closed.load(Ordering::Acquire) {
+        self.open_stream_detailed_with_cancel(target, timeout, cancel)
+            .map(|opened| opened.stream)
+    }
+
+    /// Like [`Self::open_stream_with_cancel`], also reporting whether an existing pooled QUIC
+    /// connection was reused and its `stable_id()` so callers can detect and evict a stale pooled
+    /// connection if the application-level handshake stalls.
+    pub fn open_stream_detailed_with_cancel<F>(
+        &self,
+        target: &IrohTarget,
+        timeout: Duration,
+        cancel: F,
+    ) -> Result<OpenedStream, IrohError>
+    where
+        F: std::future::Future<Output = ()> + Send,
+    {
+        if self.is_closed() {
             return Err(IrohError::Closed);
         }
 
@@ -378,14 +409,20 @@ impl IrohClient {
                                     // across `open_bi().await`, so stream-credit waits never
                                     // serialize unrelated callers.
                                     let existing = c.clone();
+                                    let connection_id = existing.stable_id();
                                     drop(guard);
                                     if let Ok((send, recv)) = existing.open_bi().await {
-                                        return bridge_bidi_stream(&rt_handle, send, recv)
-                                            .map_err(IrohError::Io);
+                                        let stream = bridge_bidi_stream(&rt_handle, send, recv)
+                                            .map_err(IrohError::Io)?;
+                                        return Ok(OpenedStream {
+                                            stream,
+                                            reused_connection: true,
+                                            connection_id,
+                                        });
                                     }
                                     let mut g = slot.lock().await;
                                     if g.as_ref()
-                                        .is_some_and(|cur| cur.stable_id() == existing.stable_id())
+                                        .is_some_and(|cur| cur.stable_id() == connection_id)
                                     {
                                         *g = None;
                                     }
@@ -401,17 +438,29 @@ impl IrohClient {
 
                             // Slot contains no healthy connection; dial while holding `slot` so
                             // concurrent callers wait and share the single replacement connection.
-                            let conn = endpoint
-                                .connect(addr.clone(), ALPN)
-                                .await
-                                .map_err(|e| IrohError::Connect(e.to_string()))?;
-                            let (send, recv) = conn
-                                .open_bi()
-                                .await
-                                .map_err(|e| IrohError::Stream(e.to_string()))?;
+                            let conn = endpoint.connect(addr.clone(), ALPN).await.map_err(|e| {
+                                if endpoint.is_closed() {
+                                    IrohError::Closed
+                                } else {
+                                    IrohError::Connect(e.to_string())
+                                }
+                            })?;
+                            let (send, recv) = conn.open_bi().await.map_err(|e| {
+                                if endpoint.is_closed() {
+                                    IrohError::Closed
+                                } else {
+                                    IrohError::Stream(e.to_string())
+                                }
+                            })?;
+                            let connection_id = conn.stable_id();
                             *guard = Some(conn);
-                            return bridge_bidi_stream(&rt_handle, send, recv)
-                                .map_err(IrohError::Io);
+                            let stream =
+                                bridge_bidi_stream(&rt_handle, send, recv).map_err(IrohError::Io)?;
+                            return Ok(OpenedStream {
+                                stream,
+                                reused_connection: false,
+                                connection_id,
+                            });
                         }
                     } => dial,
                 }
@@ -439,7 +488,7 @@ impl IrohClient {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<IrohProbeStream, IrohError> {
-        if self.inner.closed.load(Ordering::Acquire) {
+        if self.is_closed() {
             return Err(IrohError::Closed);
         }
         if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
@@ -577,6 +626,65 @@ impl IrohClient {
         self.inner.handle.spawn(async move {
             ep.network_change().await;
         });
+    }
+
+    /// Removes and closes only the pooled connection matching `connection_id` (`stable_id()`) for
+    /// `id`, leaving any newer replacement connection intact.
+    ///
+    /// Evicts synchronously when the slot lock is uncontended so an immediate retry on the same
+    /// thread is guaranteed to dial a fresh QUIC connection.
+    pub fn disconnect_connection(&self, id: &PeerId, connection_id: usize) -> bool {
+        let slots: Vec<PeerSlot> = {
+            let map = self.inner.conns.lock();
+            map.iter()
+                .filter(|(k, _)| &k.peer_id == id)
+                .map(|(_, slot)| Arc::clone(slot))
+                .collect()
+        };
+        let mut evicted = false;
+        let mut contended = Vec::new();
+        for slot in slots {
+            let locked = {
+                match slot.try_lock() {
+                    Ok(mut guard) => {
+                        let taken = if guard
+                            .as_ref()
+                            .is_some_and(|c| c.stable_id() == connection_id)
+                        {
+                            guard.take()
+                        } else {
+                            None
+                        };
+                        drop(guard);
+                        if let Some(conn) = taken {
+                            conn.close(VarInt::from_u32(crate::CLOSE_SHUTDOWN), b"evict-stale");
+                            evicted = true;
+                        }
+                        true
+                    }
+                    Err(_) => false,
+                }
+            };
+            if !locked {
+                contended.push(slot);
+            }
+        }
+        if !contended.is_empty() && !self.inner.closed.load(Ordering::Acquire) {
+            self.inner.handle.spawn(async move {
+                for slot in contended {
+                    let mut guard = slot.lock().await;
+                    if guard
+                        .as_ref()
+                        .is_some_and(|c| c.stable_id() == connection_id)
+                        && let Some(conn) = guard.take()
+                    {
+                        drop(guard);
+                        conn.close(VarInt::from_u32(crate::CLOSE_SHUTDOWN), b"evict-stale");
+                    }
+                }
+            });
+        }
+        evicted
     }
 
     /// Removes and closes all pooled connections to `id` across every route key.

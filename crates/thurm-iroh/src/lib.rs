@@ -17,7 +17,7 @@ mod server;
 mod stream;
 mod types;
 
-pub use client::{IrohClient, IrohClientConfig, IrohProbeStream, IrohStreamOpener};
+pub use client::{IrohClient, IrohClientConfig, IrohProbeStream, IrohStreamOpener, OpenedStream};
 pub use error::IrohError;
 pub use iroh::{EndpointAddr, SecretKey, TransportAddr};
 pub use server::{IrohAcceptStream, IrohServerConfig, IrohServerHandle};

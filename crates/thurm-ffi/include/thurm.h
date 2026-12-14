@@ -1299,6 +1299,11 @@ thurm_client *thurm_iroh_connect(const char *target_json, const char *client_nam
  * client) that the host network path changed (wake from sleep or interface switch). */
 void thurm_iroh_network_change(void);
 
+/* Explicitly shut down and clear the seed-initialized FFI Iroh client endpoint so the next
+ * `thurm_iroh_init` binds fresh sockets and relay connections (e.g., on mobile background
+ * suspension or endpoint recovery). Idempotent; call off the main thread. */
+void thurm_iroh_shutdown(void);
+
 /* Close and evict the seed-initialized FFI client's pooled connection to `endpoint_id`
  * (64-char lowercase hex). Does not affect the desktop workspace pool. Safe to call with NULL
  * or an unrecognized id. */
