@@ -33,6 +33,8 @@ fn smoke(id: &str, write: bool) {
         .env("PI_CODING_AGENT_DIR", home.join("pi"))
         .env("CLAUDE_CONFIG_DIR", home.join("claude"))
         .env("OPENCODE_DISABLE_MODELS_FETCH", "1");
+    restrict_launch(&mut cmd, &cwd).unwrap();
+    native_directory(&mut cmd, id, &cwd);
     if id == "codex" {
         codex::configure(&mut cmd, &cwd, write).unwrap()
     }
@@ -217,6 +219,7 @@ fn acp_negotiates_load_and_only_grants_once() {
 read -r init
 echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{"loadSession":true}}}'
 read -r load
+case "$load" in *'"cwd":"/work"'*) ;; *) exit 1;; esac
 case "$load" in *session/load*) ;; *) exit 1;; esac
 echo '{"jsonrpc":"2.0","id":2,"result":{}}'
 read -r turn
@@ -335,4 +338,59 @@ fn project_binaries_are_rejected_and_long_replies_preserved() {
         &text,
     );
     assert_eq!(text, received);
+}
+
+#[test]
+fn acp_new_session_uses_trusted_directory() {
+    let (_tx, mut p) = fixture(
+        r#"
+read -r init
+echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":1,"agentCapabilities":{}}}'
+read -r start
+case "$start" in *session/new*) ;; *) exit 1;; esac
+case "$start" in *'"cwd":"/project with spaces"'*) ;; *) exit 1;; esac
+echo '{"jsonrpc":"2.0","id":2,"result":{"sessionId":"s"}}'
+read -r turn
+echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
+"#,
+    );
+    acp::run(
+        &mut p,
+        &json!({"text":"synthetic","cwd":"/project with spaces"}),
+        &mut |_| {},
+    )
+    .unwrap();
+}
+
+#[test]
+fn native_process_and_sdk_use_trusted_directory() {
+    let cwd = Path::new("/project with spaces");
+    for id in ["pi", "acp"] {
+        let mut cmd = Command::new("/bin/sh");
+        native_directory(&mut cmd, id, cwd);
+        assert_eq!(cmd.get_current_dir(), Some(cwd));
+    }
+    for id in ["claude", "opencode"] {
+        let (tx, mut p) = fixture(
+            r#"
+read -r start
+case "$start" in *'"cwd":"/project with spaces"'*) ;; *) exit 1;; esac
+echo '{"kind":"ready"}'
+read -r turn
+echo '{"kind":"native_id","text":"s"}'
+echo '{"kind":"approval","decision_id":"sdk-1","text":"read test"}'
+read -r answer
+case "$answer" in *'"answer":"deny"'*) ;; *) exit 1;; esac
+echo '{"kind":"completed"}'
+"#,
+        );
+        let request = json!({"provider":id,"text":"synthetic","cwd":cwd});
+        sdk::run(&mut p, &request, &mut |v| {
+            if v["kind"] == "approval" {
+                tx.send(json!({"op":"respond","decision_id":"sdk-1","answer":"deny"}))
+                    .unwrap();
+            }
+        })
+        .unwrap();
+    }
 }

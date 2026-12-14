@@ -114,10 +114,14 @@ const PROVIDERS: &[(&str, &str, &[&str])] = &[
         "Codex",
         &["steer", "questions", "plan", "effort", "images", "usage"],
     ),
-    ("claude", "Claude", &["effort", "usage"]),
+    (
+        "claude",
+        "Claude",
+        &["effort", "usage", "tools", "approval"],
+    ),
     ("acp", "ACP", &["approval", "tools"]),
     ("pi", "Pi", &["steer", "effort", "usage"]),
-    ("opencode", "OpenCode", &["usage"]),
+    ("opencode", "OpenCode", &["usage", "tools", "approval"]),
 ];
 
 pub(crate) fn providers() -> Vec<Value> {
@@ -196,8 +200,24 @@ fn restrict_launch(cmd: &mut Command, cwd: &Path) -> Outcome {
             .filter(|p| p.is_absolute() && external(p)),
     )
     .map_err(|_| "invalid host PATH")?;
-    cmd.env("PATH", path);
+    cmd.env("PATH", path)
+        .env("GIT_CONFIG_COUNT", "2")
+        .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+        .env("GIT_CONFIG_VALUE_0", "/dev/null")
+        .env("GIT_CONFIG_KEY_1", "core.fsmonitor")
+        .env("GIT_CONFIG_VALUE_1", "false")
+        .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
+        .env("OPENCODE_DISABLE_AUTOUPDATE", "1")
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1");
     Ok(())
+}
+
+fn native_directory(cmd: &mut Command, id: &str, cwd: &Path) {
+    // App Server and SDKs select the directory in their native session API.
+    // Start those runtimes outside the project to avoid implicit config loading.
+    if matches!(id, "acp" | "pi") {
+        cmd.current_dir(cwd).env("PWD", cwd);
+    }
 }
 
 pub(crate) fn run(
@@ -250,6 +270,7 @@ pub(crate) fn run(
     }
     let mut cmd = command(id)?;
     restrict_launch(&mut cmd, cwd)?;
+    native_directory(&mut cmd, id, cwd);
     let write = codex::write_enabled();
     if id == "codex" {
         codex::configure(&mut cmd, cwd, write)?;

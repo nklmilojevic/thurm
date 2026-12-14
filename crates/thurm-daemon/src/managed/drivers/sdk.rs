@@ -40,7 +40,7 @@ pub(super) fn command(id: &str) -> Result<Command, String> {
 }
 
 pub(super) fn start(p: &mut Process, input: &Value) -> Outcome {
-    p.send(json!({"provider":input["provider"],"model":model(input),"effort":input["options"]["effort"],"native_id":input["native_id"]}))?;
+    p.send(json!({"cwd":input["cwd"],"provider":input["provider"],"model":model(input),"effort":input["options"]["effort"],"native_id":input["native_id"]}))?;
     match p.next()? {
         Message::Provider(v) if v["kind"] == "ready" => Ok(()),
         _ => Err("SDK startup failed. Check host SDK and CLI versions, login and session".into()),
@@ -52,10 +52,20 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>) -> Outcome {
     p.send(json!({"text":input["text"]}))?;
     p.ready();
     let mut session = false;
+    let mut pending = None;
     loop {
         let v = match p.next()? {
             Message::Control(c) if c["op"] == "interrupt" => {
                 return p.interrupt(json!({"op":"interrupt"}));
+            }
+            Message::Control(c) if c["op"] == "respond" => {
+                let id = pending.take().ok_or("no pending SDK decision")?;
+                if c["decision_id"] != id || !matches!(field(&c, "answer")?, "deny" | "allow_once")
+                {
+                    return Err("invalid SDK decision".into());
+                }
+                p.send(json!({"op":"respond","decision_id":id,"answer":c["answer"]}))?;
+                continue;
             }
             Message::Control(_) => return Err("unsupported SDK control".into()),
             Message::Provider(v) => v,
@@ -69,10 +79,21 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>) -> Outcome {
                 event(emit, "native_id", id);
                 session = true;
             }
-            kind @ ("delta" | "assistant" | "usage") if session => {
+            "approval" if session && pending.is_none() => {
+                let key = field(&v, "decision_id")?;
+                let text = field(&v, "text")?;
+                if !identifier(key) || text.len() > 4096 {
+                    return Err("invalid SDK approval".into());
+                }
+                pending = Some(key.to_owned());
+                emit(
+                    json!({"kind":"approval","text":text,"data":{"decision_id":key,"choices":["deny","allow_once"]}}),
+                );
+            }
+            kind @ ("delta" | "assistant" | "usage" | "tool") if session => {
                 event(emit, kind, field(&v, "text")?)
             }
-            "completed" if session => return Ok(()),
+            "completed" if session && pending.is_none() => return Ok(()),
             _ => return Err("SDK turn failed. Check authentication and model access".into()),
         }
     }

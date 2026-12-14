@@ -13,12 +13,36 @@ const check = ok => { if (!ok) throw new Error("provider unavailable") }
 let submit
 const prompt = new Promise(resolve => { submit = resolve })
 
+let decision
+let serial = 0
+function approve(tool, details) {
+  const text = JSON.stringify({ tool, details })
+  if (decision || Buffer.byteLength(text) > 4096) return false
+  return new Promise(resolve => {
+    const id = "sdk-" + ++serial
+    decision = { id, resolve }
+    process.stdout.write(JSON.stringify({ kind: "approval", text, decision_id: id }) + "\n")
+  })
+}
+
 async function claude(sdk, input) {
+  const tools = ["Read", "Edit", "Write"]
   const options = {
-    pathToClaudeCodeExecutable: cli, cwd: "/", abortController: controller,
-    settingSources: [], tools: [], strictMcpConfig: true, mcpServers: {},
-    permissionMode: "dontAsk", settings: { disableAllHooks: true },
-    includePartialMessages: true, maxTurns: 1,
+    pathToClaudeCodeExecutable: cli, cwd: input.cwd, abortController: controller,
+    settingSources: [], tools, strictMcpConfig: true, mcpServers: {},
+    permissionMode: "default",
+    settings: { disableAllHooks: true, permissions: {
+      ask: tools, disableBypassPermissionsMode: "disable",
+      blockReadsOutsideWorkingDirectories: true, blockWritesOutsideWorkingDirectories: true,
+    } },
+    canUseTool: async (name, args, context) => {
+      if (tools.includes(name) && await approve(name, args) && !context.signal.aborted) {
+        send("tool", name)
+        return { behavior: "allow", updatedInput: args }
+      }
+      return { behavior: "deny", message: "Permission denied" }
+    },
+    includePartialMessages: true, maxTurns: 16,
     ...(input.native_id && { resume: input.native_id }),
     ...(input.model && { model: input.model }),
     ...(input.effort && { effort: input.effort }),
@@ -33,7 +57,7 @@ async function claude(sdk, input) {
     let streamed = false
     for await (const message of query) {
       if (message.type === "system" && message.subtype === "init") {
-        check(!message.tools.length && !message.mcp_servers.length)
+        check(message.cwd === input.cwd && !message.mcp_servers.length)
         send("native_id", message.session_id)
       } else if (message.type === "stream_event" && message.event.delta?.type === "text_delta") {
         if (message.event.delta.text) {
@@ -70,15 +94,20 @@ async function opencode(sdk, input) {
       headers: { Authorization: "Basic " + Buffer.from("opencode:" + password).toString("base64") },
       fetch: request => fetch(request, { redirect: "error", signal: controller.signal }),
     })
-    const permission = [{ permission: "*", pattern: "*", action: "deny" }]
+    const directory = input.cwd
+    const permission = [
+      { permission: "*", pattern: "*", action: "deny" },
+      { permission: "read", pattern: "*", action: "ask" },
+      { permission: "edit", pattern: "*", action: "ask" },
+    ]
     const { data } = input.native_id
-      ? await client.session.get({ sessionID: input.native_id })
-      : await client.session.create({ permission })
-    const rule = data.permission?.[0]
-    check(data.permission?.length === 1 && rule.permission === "*" && rule.pattern === "*" && rule.action === "deny")
+      ? await client.session.get({ directory, sessionID: input.native_id })
+      : await client.session.create({ directory, permission })
+    check(data.directory === directory && data.permission?.length === permission.length)
+    check(permission.every((rule, i) => Object.keys(rule).every(k => rule[k] === data.permission[i][k])))
     check(!input.native_id || data.id === input.native_id)
     const sessionID = data.id
-    interrupt = () => client.session.abort({ sessionID }).finally(() => controller.abort())
+    interrupt = () => client.session.abort({ directory, sessionID }).finally(() => controller.abort())
     let model
     if (input.model) {
       const [providerID, modelID, extra] = input.model.split("/")
@@ -88,7 +117,26 @@ async function opencode(sdk, input) {
     send("ready")
     const text = await prompt
     send("native_id", sessionID)
-    const result = await client.session.prompt({ sessionID, model, parts: [{ type: "text", text }] })
+    let finished = false
+    const result = await Promise.race([
+      client.session.prompt({ directory, sessionID, model, parts: [{ type: "text", text }] })
+        .finally(() => { finished = true }),
+      (async () => {
+        while (!finished) {
+          await new Promise(resolve => setTimeout(resolve, 300))
+          if (finished) break
+          const { data: requests } = await client.permission.list({ directory })
+          for (const entry of requests) {
+            if (entry.sessionID !== sessionID || finished) continue
+            const allowed = ["read", "edit"].includes(entry.permission) &&
+              await approve(entry.permission, { patterns: entry.patterns, metadata: entry.metadata })
+            await client.permission.reply({ directory, requestID: entry.id, reply: allowed ? "once" : "reject" })
+            if (allowed) send("tool", entry.permission)
+          }
+        }
+        return new Promise(() => {})
+      })(),
+    ])
     check(!result.data.info.error)
     for (const part of result.data.parts) {
       if (part.type === "text" && part.text) send("assistant", part.text)
@@ -114,6 +162,10 @@ lines.on("line", line => {
     started = true
     start(input).catch(() => send("error"))
   } else if (input.op === "interrupt") interrupt()
-  else submit(input.text)
+  else if (input.op === "respond") {
+    check(decision && decision.id === input.decision_id)
+    decision.resolve(input.answer === "allow_once")
+    decision = undefined
+  } else submit(input.text)
 })
 lines.on("close", () => controller.abort())

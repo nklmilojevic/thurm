@@ -43,7 +43,7 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>) -> Outcome {
     if resume.is_some() && capabilities["loadSession"] != true {
         return Err("ACP agent cannot resume sessions".into());
     }
-    let mut params = json!({"cwd":field(input, "cwd")?,"mcpServers":[]});
+    let mut params = json!({"cwd":field(input,"cwd")?,"mcpServers":[]});
     let method = if let Some(id) = resume {
         params["sessionId"] = json!(id);
         "session/load"
