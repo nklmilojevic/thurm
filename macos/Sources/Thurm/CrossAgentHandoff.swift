@@ -458,19 +458,13 @@ final class CrossAgentHandoffCoordinator {
     }
 
     func showHandOffSheet(from pane: PaneKey, over parentWindow: NSWindow? = nil) {
+        showHandOffSheet(HandOffSheetModel(sourcePane: pane, mode: .continue), over: parentWindow)
+    }
+
+    func showHandOffSheet(_ model: HandOffSheetModel, over parentWindow: NSWindow? = nil) {
         dismissHandOffSheet()
         let sm = SessionManager.shared
-        let window = parentWindow ?? sm.controller(for: pane)?.window ?? sm.currentController?.window
-        let presets = sm.presets(for: pane.host)
-        let info = sm.panes[pane]
-        let repoPath = info?.git?.root ?? info?.cwd ?? ""
-
-        let model = HandOffSheetModel(
-            sourcePane: pane,
-            repoPath: repoPath,
-            availablePresets: presets
-        )
-
+        let window = parentWindow ?? sm.controller(for: model.sourcePane)?.window ?? sm.currentController?.window
         let theme = SettingsTheme.from(theme: sm.config.theme, displayP3: sm.config.displayP3)
         let rootView = HandOffSheetView(
             model: model,
@@ -591,6 +585,17 @@ final class HandOffSheetModel {
     @ObservationIgnored private let trustLoader: TrustLoader
     @ObservationIgnored private var trustCheckGeneration: UInt64 = 0
     @ObservationIgnored private var trustLoadTask: Task<Void, Never>?
+
+    convenience init(sourcePane: PaneKey, mode: WireHandoffMode) {
+        let sm = SessionManager.shared
+        let info = sm.panes[sourcePane]
+        self.init(
+            sourcePane: sourcePane,
+            repoPath: info?.git?.root ?? info?.cwd ?? "",
+            availablePresets: sm.presets(for: sourcePane.host)
+        )
+        self.mode = mode
+    }
 
     init(
         sourcePane: PaneKey,

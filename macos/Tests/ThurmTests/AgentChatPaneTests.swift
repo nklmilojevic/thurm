@@ -79,6 +79,53 @@ final class AgentChatPaneTests: XCTestCase {
         return try XCTUnwrap(PaneInfo(json: json))
     }
 
+    // MARK: Chat handoff
+
+    func testHandoffMenuUsesChatHostPaneAndModeForSheet() throws {
+        let pane = PaneKey("chat-test", 9001)
+        let sm = SessionManager.shared
+        sm.panes[.local(pane.id)] = try makePaneInfo(id: pane.id, agentKind: "claude")
+        sm.panes[pane] = try makePaneInfo(id: pane.id, agentKind: "codex")
+        sm.agentStreamCapabilityChecker = { $0 == pane.host }
+        AgentStreamStore.shared.isConnected = { $0 == pane.host }
+        let previous = Remotes.shared.presets[pane.host]
+        defer { Remotes.shared.presets[pane.host] = previous }
+        Remotes.shared.presets[pane.host] = [AgentPreset(name: "remote-agent", command: ["claude"])]
+
+        let menu = AgentChatHandoffMenu(pane: pane)
+        XCTAssertTrue(menu.isAvailable)
+        for mode in [WireHandoffMode.continue, .review] {
+            let model = try XCTUnwrap(menu.sheetModel(for: mode))
+            XCTAssertEqual(model.repoPath, "/tmp")
+            let request = try XCTUnwrap(model.buildRequest())
+            XCTAssertEqual(request.sourcePane, pane)
+            XCTAssertEqual(request.mode, mode)
+            XCTAssertEqual(request.targetPreset, "remote-agent")
+        }
+    }
+
+    func testHandoffMenuRechecksSourceBeforeOpeningSheet() throws {
+        let pane = PaneKey.local(9001)
+        let sm = SessionManager.shared
+        sm.panes[pane] = try makePaneInfo(id: pane.id, agentKind: "claude")
+        sm.agentStreamCapabilityChecker = { _ in true }
+        AgentStreamStore.shared.isConnected = { _ in true }
+        let menu = AgentChatHandoffMenu(pane: pane)
+        XCTAssertTrue(menu.isAvailable)
+
+        AgentStreamStore.shared.isConnected = { _ in false }
+        XCTAssertFalse(menu.isAvailable)
+        XCTAssertNil(menu.sheetModel(for: .review))
+        AgentStreamStore.shared.isConnected = { _ in true }
+        sm.agentStreamCapabilityChecker = { _ in false }
+        XCTAssertNil(menu.sheetModel(for: .continue))
+        sm.agentStreamCapabilityChecker = { _ in true }
+        sm.panes[pane] = try makePaneInfo(id: pane.id, agentKind: nil)
+        XCTAssertNil(menu.sheetModel(for: .review))
+        sm.panes[pane] = nil
+        XCTAssertNil(menu.sheetModel(for: .continue))
+    }
+
     // MARK: 1. Config & Settings
 
     func testConfigDecodesAgentsDefaultViewAndDefaultsToTerminal() {

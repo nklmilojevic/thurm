@@ -3947,6 +3947,34 @@ private struct AgentMacQueuedPromptPill: View {
 
 // MARK: - Native Composer (`NSTextView` with Enter / Shift+Enter / IME / @file / /slash / Paste)
 
+struct AgentChatHandoffMenu: View {
+    let pane: PaneKey
+
+    var isAvailable: Bool {
+        SessionManager.shared.supportsAgentChat(for: pane) && AgentStreamStore.shared.isConnected(pane.host)
+    }
+
+    func sheetModel(for mode: WireHandoffMode) -> HandOffSheetModel? {
+        guard isAvailable else { return nil }
+        return HandOffSheetModel(sourcePane: pane, mode: mode)
+    }
+
+    var body: some View {
+        Menu("Hand Off") {
+            ForEach([WireHandoffMode.continue, .review], id: \.rawValue) { mode in
+                Button("\(mode.label)…") {
+                    guard let model = sheetModel(for: mode) else { return }
+                    CrossAgentHandoffCoordinator.shared.showHandOffSheet(model)
+                }
+            }
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+        .disabled(!isAvailable)
+        .help("Continue or review this chat with another agent")
+    }
+}
+
 private struct AgentMacComposerView: View {
     let pane: PaneKey
     let agentName: String
@@ -4038,6 +4066,8 @@ private struct AgentMacComposerView: View {
                     }
                     .buttonStyle(.plain)
                     .help("Attach image")
+
+                    AgentChatHandoffMenu(pane: pane)
 
                     ZStack(alignment: .topLeading) {
                         if draftState.draftText.isEmpty {
