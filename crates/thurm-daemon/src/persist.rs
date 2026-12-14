@@ -31,6 +31,10 @@ pub struct PaneSnapshot {
     pub title: String,
     /// Explicit command the pane was created with (`None` = shell).
     pub command: Option<Vec<String>>,
+    /// Started by `Request::LaunchAgentPane` direct exec: never replays raw argv via `command`
+    /// and never falls back to guessing "last conversation in directory" (`d.resume`) on restore.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub direct_launcher: bool,
     /// Kind of the agent that was in the foreground when saved.
     pub agent: Option<String>,
     /// Its session id (from hooks), for an exact resume.
@@ -48,6 +52,10 @@ pub struct PaneSnapshot {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed_scrollback: Option<SealedScrollbackHandle>,
     pub size: PaneSizeSnap,
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
 }
 
 /// Metadata handle for a persistent v2 encrypted scrollback `.seal` file.
@@ -767,6 +775,7 @@ mod tests {
                 cwd: Some("/tmp".into()),
                 title: "zsh".into(),
                 command: None,
+                direct_launcher: false,
                 agent: Some("claude".into()),
                 agent_session: Some("abc-123".into()),
                 agent_resume: Some(vec!["claude".into(), "--resume".into(), "abc-123".into()]),
@@ -913,6 +922,7 @@ mod tests {
                                 cwd: None,
                                 title: String::new(),
                                 command: None,
+                                direct_launcher: false,
                                 agent: None,
                                 agent_session: None,
                                 agent_resume: None,

@@ -224,6 +224,7 @@ impl Daemon {
                 cwd: st.info.cwd.clone(),
                 title: st.info.title.clone(),
                 command: (!st.direct_launcher).then(|| st.command.clone()).flatten(),
+                direct_launcher: st.direct_launcher,
                 agent: st.agent.state().map(|a| a.kind.clone()),
                 agent_session: st
                     .agent
@@ -648,7 +649,7 @@ impl Daemon {
                 size: st.info.size.into(),
                 title: st.info.title.clone(),
                 cwd: st.info.cwd.clone(),
-                command: st.command.clone(),
+                command: (!st.direct_launcher).then(|| st.command.clone()).flatten(),
                 hold: st.hold,
                 restored: st.info.restored,
                 exited: exited.or((!st.info.alive).then_some(st.info.exit_code)),
@@ -670,6 +671,7 @@ impl Daemon {
                 typed: st.typed,
                 osc_7577_discard: st.term.osc_7577_discard(),
                 direct_launcher: st.direct_launcher,
+                launcher_command: st.direct_launcher.then(|| st.command.clone()).flatten(),
             });
         }
         let (layout, layout_rev) = {
@@ -767,7 +769,11 @@ impl Daemon {
                     term,
                     pty,
                     info,
-                    command: p.command,
+                    command: if p.direct_launcher {
+                        p.launcher_command
+                    } else {
+                        p.command
+                    },
                     direct_launcher: p.direct_launcher,
                     shell: None,
                     hold: p.hold,
@@ -1422,6 +1428,7 @@ impl Daemon {
                                     (Some(cmd), Some(id)) => {
                                         Some(cmd.iter().map(|a| a.replace("{session}", id)).collect())
                                     }
+                                    _ if p.direct_launcher => None,
                                     _ if shared => {
                                         if d.resume.is_some()
                                             && let Some(pane) = self.pane(id)

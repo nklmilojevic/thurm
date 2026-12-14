@@ -450,9 +450,12 @@ impl Daemon {
     ///
     /// - Always `false` unless `[agents] launcher_allow_full_access = true` in `config.toml`.
     /// - Always `false` for share sessions and extensions/plugins.
-    /// - Remote callers (Tailscale, WireGuard, Iroh, SSH-forwarded peers regardless of advertised
-    ///   capabilities, mobile, or passive remote desktop UI) additionally require
-    ///   `[agents] launcher_allow_remote_full_access = true`.
+    /// - Local-only Full Access requires positive local identity: a verified local desktop app
+    ///   (`is_local_desktop_app()`) or verified local `thurm` CLI (`is_verified_local_peer() &&
+    ///   is_local_cli()`), never an SSH-forwarded peer or an unverified Unix peer.
+    /// - All other callers (Tailscale, WireGuard, Iroh, SSH-forwarded peers regardless of
+    ///   advertised capabilities or `sshd` path, mobile, passive UI, or unverified local peers)
+    ///   additionally require `[agents] launcher_allow_remote_full_access = true`.
     pub(super) fn full_access_allowed_for_client(&self, cfg: &Config, client: &Client) -> bool {
         if !cfg.agents.launcher_allow_full_access {
             return false;
@@ -460,10 +463,12 @@ impl Daemon {
         if client.is_share_or_pending() || client.plugin.lock().is_some() {
             return false;
         }
-        let is_local_owner = client.is_verified_local_peer()
-            && !self.is_trusted_ssh_peer(client)
-            && !client.mobile.load(Ordering::Relaxed)
-            && !client.passive_ui.load(Ordering::Relaxed);
+        let is_local_owner = !self.is_trusted_ssh_peer(client)
+            && (client.is_local_desktop_app()
+                || (client.is_verified_local_peer()
+                    && client.is_local_cli()
+                    && !client.mobile.load(Ordering::Relaxed)
+                    && !client.passive_ui.load(Ordering::Relaxed)));
         if is_local_owner {
             return true;
         }
@@ -773,6 +778,14 @@ mod tests {
             display: "local".into(),
             ..Default::default()
         });
+        client
+    }
+
+    fn add_local_desktop_app_client(daemon: &Daemon) -> Arc<Client> {
+        let client = add_local_client(daemon);
+        *client.peer_pid.lock() = Some(std::process::id());
+        client.ui.store(true, Ordering::Relaxed);
+        client.ext_ui.store(true, Ordering::Relaxed);
         client
     }
 
@@ -1108,13 +1121,26 @@ mod tests {
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
 
-        let local_client = add_local_client(&daemon);
+        let local_app = add_local_desktop_app_client(&daemon);
 
-        // Same-user SSH forwarded peer with NO mobile or passive_ui capabilities must STILL be
-        // classified as remote!
+        // Same-user Unix peer with NO peer_pid and no ext_ui (unverified identity) must NOT
+        // satisfy positive local identity under local-only Full Access.
+        let unverified_no_pid = add_local_client(&daemon);
+
+        // Same-user Unix peer whose peer_pid is a non-CLI, non-app executable (simulates custom
+        // Homebrew/Nix sshd, dropbear, or socat not matched by `is_trusted_ssh_peer`, with no
+        // mobile or passive capabilities) must ALSO fail closed under local-only Full Access.
+        let custom_forwarder = add_local_client(&daemon);
+        *custom_forwarder.peer_pid.lock() = Some(std::process::id());
+        assert!(!daemon.is_trusted_ssh_peer(&custom_forwarder));
+        assert!(!custom_forwarder.is_local_cli());
+        assert!(!custom_forwarder.is_local_desktop_app());
+
+        // Same-user SSH forwarded peer with NO mobile or passive_ui capabilities (and even if
+        // `ui`/`ext_ui` were set) must STILL be classified as remote!
         const SSH_PID: u32 = 424_242;
         daemon.set_test_ssh_peer_pid(SSH_PID);
-        let ssh_client = add_local_client(&daemon);
+        let ssh_client = add_local_desktop_app_client(&daemon);
         *ssh_client.peer_pid.lock() = Some(SSH_PID);
         assert!(daemon.is_trusted_ssh_peer(&ssh_client));
 
@@ -1127,41 +1153,56 @@ mod tests {
             ..Default::default()
         });
 
-        let mobile_ssh_client = add_local_client(&daemon);
+        let mobile_ssh_client = add_local_desktop_app_client(&daemon);
         mobile_ssh_client.mobile.store(true, Ordering::Relaxed);
 
-        let plugin_client = add_local_client(&daemon);
+        let passive_client = add_local_desktop_app_client(&daemon);
+        passive_client.passive_ui.store(true, Ordering::Relaxed);
+
+        let plugin_client = add_local_desktop_app_client(&daemon);
         *plugin_client.plugin.lock() = Some("my-plugin".into());
 
         // Default config: everyone denied.
         let mut cfg = Config::default();
-        assert!(!daemon.full_access_allowed_for_client(&cfg, &local_client));
+        assert!(!daemon.full_access_allowed_for_client(&cfg, &local_app));
+        assert!(!daemon.full_access_allowed_for_client(&cfg, &unverified_no_pid));
+        assert!(!daemon.full_access_allowed_for_client(&cfg, &custom_forwarder));
         assert!(!daemon.full_access_allowed_for_client(&cfg, &ssh_client));
         assert!(!daemon.full_access_allowed_for_client(&cfg, &tailnet_client));
         assert!(!daemon.full_access_allowed_for_client(&cfg, &mobile_ssh_client));
+        assert!(!daemon.full_access_allowed_for_client(&cfg, &passive_client));
         assert!(!daemon.full_access_allowed_for_client(&cfg, &plugin_client));
 
-        // Local opt-in only: local owner allowed; SSH/remote/mobile/plugin still denied.
+        // Local opt-in only: ONLY verified local desktop app allowed; unverified same-user peers,
+        // custom forwarders, SSH, tailnet, mobile, passive, and plugins all denied.
         cfg.agents.launcher_allow_full_access = true;
-        assert!(daemon.full_access_allowed_for_client(&cfg, &local_client));
+        assert!(daemon.full_access_allowed_for_client(&cfg, &local_app));
+        assert!(!daemon.full_access_allowed_for_client(&cfg, &unverified_no_pid));
+        assert!(!daemon.full_access_allowed_for_client(&cfg, &custom_forwarder));
         assert!(!daemon.full_access_allowed_for_client(&cfg, &ssh_client));
         assert!(!daemon.full_access_allowed_for_client(&cfg, &tailnet_client));
         assert!(!daemon.full_access_allowed_for_client(&cfg, &mobile_ssh_client));
+        assert!(!daemon.full_access_allowed_for_client(&cfg, &passive_client));
         assert!(!daemon.full_access_allowed_for_client(&cfg, &plugin_client));
 
         // Remote opt-in without host opt-in: still denied (must enable both).
         cfg.agents.launcher_allow_full_access = false;
         cfg.agents.launcher_allow_remote_full_access = true;
-        assert!(!daemon.full_access_allowed_for_client(&cfg, &local_client));
+        assert!(!daemon.full_access_allowed_for_client(&cfg, &local_app));
+        assert!(!daemon.full_access_allowed_for_client(&cfg, &unverified_no_pid));
+        assert!(!daemon.full_access_allowed_for_client(&cfg, &custom_forwarder));
         assert!(!daemon.full_access_allowed_for_client(&cfg, &ssh_client));
         assert!(!daemon.full_access_allowed_for_client(&cfg, &tailnet_client));
 
-        // Both enabled: local, SSH, and remote allowed; plugin still denied.
+        // Both enabled: local, unverified/custom-forwarded, SSH, and remote allowed; plugin denied.
         cfg.agents.launcher_allow_full_access = true;
-        assert!(daemon.full_access_allowed_for_client(&cfg, &local_client));
+        assert!(daemon.full_access_allowed_for_client(&cfg, &local_app));
+        assert!(daemon.full_access_allowed_for_client(&cfg, &unverified_no_pid));
+        assert!(daemon.full_access_allowed_for_client(&cfg, &custom_forwarder));
         assert!(daemon.full_access_allowed_for_client(&cfg, &ssh_client));
         assert!(daemon.full_access_allowed_for_client(&cfg, &tailnet_client));
         assert!(daemon.full_access_allowed_for_client(&cfg, &mobile_ssh_client));
+        assert!(daemon.full_access_allowed_for_client(&cfg, &passive_client));
         assert!(!daemon.full_access_allowed_for_client(&cfg, &plugin_client));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -1354,7 +1395,7 @@ mod tests {
             dir.join("state"),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
-        let local = add_local_client(&daemon);
+        let local = add_local_desktop_app_client(&daemon);
         let tool_dirs = vec![bin_dir.clone()];
 
         // 1. Oversized printable cwd (>4096 bytes) is rejected before caching or spawning.
@@ -1475,7 +1516,7 @@ mod tests {
             dir.join("state"),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
-        let local = add_local_client(&daemon);
+        let local = add_local_desktop_app_client(&daemon);
         let tool_dirs = vec![bin_dir.clone()];
 
         daemon
@@ -1551,7 +1592,7 @@ mod tests {
             dir.join("state"),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
-        let local = add_local_client(&daemon);
+        let local = add_local_desktop_app_client(&daemon);
         let tool_dirs = vec![bin_dir.clone()];
 
         let pane = daemon
@@ -1692,7 +1733,7 @@ mod tests {
             state_dir.clone(),
             Arc::new(std::sync::atomic::AtomicBool::new(false)),
         );
-        let local = add_local_client(&daemon);
+        let local = add_local_desktop_app_client(&daemon);
         let tool_dirs = vec![bin_dir.clone()];
 
         let pane_id = daemon
@@ -1720,16 +1761,32 @@ mod tests {
         assert!(marker.exists(), "initial FullAccess launch should run");
         let _ = std::fs::remove_file(&marker);
 
-        // Verify handoff preserves `direct_launcher = true`.
+        // Verify handoff omits legacy `command` (so rolling back to an older daemon cannot adopt
+        // or persist Full Access argv), while preserving `direct_launcher = true` and
+        // `launcher_command` for newer adopters.
         let handoff = daemon.handoff(-1, false, None);
         assert_eq!(handoff.panes.len(), 1);
         assert!(handoff.panes[0].direct_launcher);
+        assert!(
+            handoff.panes[0].command.is_none(),
+            "legacy PaneHandoff.command must be None for direct launcher panes: {:?}",
+            handoff.panes[0].command
+        );
+        assert!(
+            handoff.panes[0].launcher_command.is_some(),
+            "newer adopters retain launcher_command separately"
+        );
+        // Simulate an older daemon reading only legacy fields from JSON (`command` only).
+        let handoff_json = serde_json::to_value(&handoff.panes[0]).unwrap();
+        assert!(handoff_json.get("command").is_none_or(|v| v.is_null()));
 
-        // Save session snapshot and verify `PaneSnapshot.command` is `None`.
+        // Save session snapshot and verify `PaneSnapshot.command` is `None` and
+        // `direct_launcher` is `true`.
         daemon.save_session().unwrap();
         let store = crate::persist::Store::new(state_dir.clone());
         let snap = store.load().expect("snapshot saved");
         assert_eq!(snap.panes.len(), 1);
+        assert!(snap.panes[0].direct_launcher);
         assert!(
             snap.panes[0].command.is_none(),
             "direct launcher argv must not be stored in PaneSnapshot.command: {:?}",
@@ -1992,6 +2049,574 @@ mod tests {
         );
 
         let _ = daemon.close_pane(pane1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_prompt_retry_preserves_terminal_selection() {
+        use thurm_proto::{Request, SelectionOp};
+
+        let dir = temp_bin_dir("selection-retry");
+        let bin_dir = dir.join("bin");
+        let ready_file = dir.join("ready");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_claude = bin_dir.join("claude");
+        std::fs::write(
+            &fake_claude,
+            format!(
+                "#!/bin/sh\n: > '{}'\nexec head -n 1 > /dev/null\n",
+                ready_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.agents.install_hooks = false;
+        let daemon = Daemon::new(
+            cfg,
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let local = add_local_client(&daemon);
+        let tool_dirs = vec![bin_dir.clone()];
+
+        let pane_id = daemon
+            .launch_agent_pane_with_dirs(
+                &local,
+                LaunchAgentPaneParams {
+                    preset: "claude".into(),
+                    cwd: Some(dir.display().to_string()),
+                    inherit_cwd_from: None,
+                    size: PaneSize::default(),
+                    model: None,
+                    mode: AgentLaunchMode::Standard,
+                    initial_prompt: None,
+                    idempotency_key: None,
+                },
+                &tool_dirs,
+            )
+            .unwrap();
+
+        // Wait until `head` is the non-shell foreground process.
+        let wait = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < wait {
+            if ready_file.exists()
+                && let Some(p) = daemon.pane(pane_id)
+                && let Some(fg) = p.state.lock().pty.foreground_pgrp()
+                && let Some(proc_info) = crate::procinfo::process_info(fg)
+                && !crate::procinfo::is_shell(&proc_info.name)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let fg_pgrp = daemon
+            .pane(pane_id)
+            .and_then(|p| p.state.lock().pty.foreground_pgrp());
+        // Mark the agent as detected AND `Working` so `prompt.reserve(status)` rejects the retry.
+        daemon
+            .dispatch(
+                &local,
+                Request::AgentHook {
+                    pane: pane_id,
+                    agent: "claude".into(),
+                    event: "prompt-submit".into(),
+                    session_id: Some("sel-sess".into()),
+                    message: None,
+                    transcript_path: None,
+                    pgrp: fg_pgrp,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            daemon
+                .pane(pane_id)
+                .unwrap()
+                .state
+                .lock()
+                .agent
+                .state()
+                .map(|s| s.status),
+            Some(thurm_proto::AgentStatus::Working)
+        );
+
+        // Populate terminal text and establish a selection.
+        {
+            let pane = daemon.pane(pane_id).unwrap();
+            let mut st = pane.state.lock();
+            st.term.print("important selected line\r\n");
+            st.term.selection(SelectionOp::SelectAll);
+            assert!(st.term.has_selection(), "selection must exist before retry");
+        }
+
+        // Background launcher retry while agent is Working fails with busy error, and MUST NOT
+        // clear the user's terminal selection.
+        let err = daemon
+            .submit_launcher_initial_prompt(
+                pane_id,
+                "startup prompt",
+                Instant::now() + Duration::from_secs(5),
+                INITIAL_PROMPT_SUBMIT_TIMEOUT_MS,
+            )
+            .unwrap_err();
+        assert!(
+            !err.is_empty(),
+            "expected busy rejection while agent is working"
+        );
+        {
+            let pane = daemon.pane(pane_id).unwrap();
+            let st = pane.state.lock();
+            assert!(
+                st.term.has_selection(),
+                "rejected launcher prompt retry must preserve terminal selection"
+            );
+            assert!(
+                st.term.selection_text().contains("important selected line"),
+                "selection contents must remain intact"
+            );
+        }
+
+        let _ = daemon.close_pane(pane_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn startup_prompt_expiry_checked_under_pty_outbox_mutex() {
+        use thurm_proto::Request;
+
+        let dir = temp_bin_dir("outbox-expiry");
+        let bin_dir = dir.join("bin");
+        let ready_file = dir.join("ready");
+        let prompt_file = dir.join("prompt.txt");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_claude = bin_dir.join("claude");
+        std::fs::write(
+            &fake_claude,
+            format!(
+                "#!/bin/sh\n: > '{}'\nexec head -n 1 > '{}'\n",
+                ready_file.display(),
+                prompt_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.agents.install_hooks = false;
+        let daemon = Daemon::new(
+            cfg,
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let local = add_local_client(&daemon);
+        let tool_dirs = vec![bin_dir.clone()];
+
+        let pane_id = daemon
+            .launch_agent_pane_with_dirs(
+                &local,
+                LaunchAgentPaneParams {
+                    preset: "claude".into(),
+                    cwd: Some(dir.display().to_string()),
+                    inherit_cwd_from: None,
+                    size: PaneSize::default(),
+                    model: None,
+                    mode: AgentLaunchMode::Standard,
+                    initial_prompt: None,
+                    idempotency_key: None,
+                },
+                &tool_dirs,
+            )
+            .unwrap();
+
+        let wait = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < wait {
+            if ready_file.exists()
+                && let Some(p) = daemon.pane(pane_id)
+                && let Some(fg) = p.state.lock().pty.foreground_pgrp()
+                && let Some(proc_info) = crate::procinfo::process_info(fg)
+                && !crate::procinfo::is_shell(&proc_info.name)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let fg_pgrp = daemon
+            .pane(pane_id)
+            .and_then(|p| p.state.lock().pty.foreground_pgrp());
+        daemon
+            .dispatch(
+                &local,
+                Request::AgentHook {
+                    pane: pane_id,
+                    agent: "claude".into(),
+                    event: "session-start".into(),
+                    session_id: Some("exp-sess".into()),
+                    message: None,
+                    transcript_path: None,
+                    pgrp: fg_pgrp,
+                },
+            )
+            .unwrap();
+
+        // Hold `pty_outbox.mu` across the deadline so the pre-lock deadline check passes while
+        // the admission check under `pty_outbox.mu` sees expiry.
+        let pane = daemon.pane(pane_id).unwrap();
+        let outbox_guard = pane.pty_outbox.mu.lock();
+        let deadline = Instant::now() + Duration::from_millis(60);
+        let d_bg = Arc::clone(&daemon);
+        let handle = std::thread::spawn(move || {
+            d_bg.submit_launcher_initial_prompt(
+                pane_id,
+                "should-expire-under-lock",
+                deadline,
+                INITIAL_PROMPT_SUBMIT_TIMEOUT_MS,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(120));
+        drop(outbox_guard);
+
+        let outcome = handle.join().unwrap().unwrap();
+        assert_eq!(outcome, LauncherPromptOutcome::Expired);
+        assert!(
+            std::fs::read_to_string(&prompt_file)
+                .unwrap_or_default()
+                .is_empty(),
+            "expired prompt must write zero bytes"
+        );
+        // Verify prompt reservation was cleanly reset (a fresh non-expired submission succeeds).
+        assert_eq!(
+            daemon
+                .submit_launcher_initial_prompt(
+                    pane_id,
+                    "fresh-prompt",
+                    Instant::now() + Duration::from_secs(5),
+                    INITIAL_PROMPT_SUBMIT_TIMEOUT_MS,
+                )
+                .unwrap(),
+            LauncherPromptOutcome::Submitted
+        );
+
+        let _ = daemon.close_pane(pane_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn manual_agent_prompt_cancels_pending_startup_prompt_and_failed_write_does_not_latch() {
+        use thurm_proto::Request;
+
+        let dir = temp_bin_dir("manual-prompt");
+        let bin_dir = dir.join("bin");
+        let ready_file = dir.join("ready");
+        let prompt_file = dir.join("prompt.txt");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_claude = bin_dir.join("claude");
+        std::fs::write(
+            &fake_claude,
+            format!(
+                "#!/bin/sh\n: > '{}'\nexec cat > '{}'\n",
+                ready_file.display(),
+                prompt_file.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.agents.install_hooks = false;
+        let daemon = Daemon::new(
+            cfg,
+            dir.join("s.sock"),
+            dir.join("state"),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let local = add_local_client(&daemon);
+        let tool_dirs = vec![bin_dir.clone()];
+
+        let pane_id = daemon
+            .launch_agent_pane_with_dirs(
+                &local,
+                LaunchAgentPaneParams {
+                    preset: "claude".into(),
+                    cwd: Some(dir.display().to_string()),
+                    inherit_cwd_from: None,
+                    size: PaneSize::default(),
+                    model: None,
+                    mode: AgentLaunchMode::Standard,
+                    initial_prompt: None,
+                    idempotency_key: None,
+                },
+                &tool_dirs,
+            )
+            .unwrap();
+
+        let wait = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < wait {
+            if ready_file.exists()
+                && let Some(p) = daemon.pane(pane_id)
+                && let Some(fg) = p.state.lock().pty.foreground_pgrp()
+                && let Some(proc_info) = crate::procinfo::process_info(fg)
+                && !crate::procinfo::is_shell(&proc_info.name)
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        let fg_pgrp = daemon
+            .pane(pane_id)
+            .and_then(|p| p.state.lock().pty.foreground_pgrp());
+        daemon
+            .dispatch(
+                &local,
+                Request::AgentHook {
+                    pane: pane_id,
+                    agent: "claude".into(),
+                    event: "session-start".into(),
+                    session_id: Some("man-sess".into()),
+                    message: None,
+                    transcript_path: None,
+                    pgrp: fg_pgrp,
+                },
+            )
+            .unwrap();
+
+        // 1. A failed explicit `AgentPrompt` write (outbox temporarily closed) must NOT latch
+        // `user_typed` or `st.typed`.
+        {
+            let pane = daemon.pane(pane_id).unwrap();
+            pane.pty_outbox.mu.lock().closed = true;
+        }
+        assert!(
+            daemon
+                .submit_agent_prompt(pane_id, "failed-manual", 500)
+                .is_err()
+        );
+        {
+            let pane = daemon.pane(pane_id).unwrap();
+            let mut ob = pane.pty_outbox.mu.lock();
+            assert!(
+                !ob.user_typed && !ob.active_user_writer,
+                "failed manual AgentPrompt write must not latch user_typed"
+            );
+            assert!(!pane.typed_flag.load(Ordering::Acquire));
+            assert!(!pane.state.lock().typed);
+            ob.closed = false;
+        }
+
+        // 2. A successful explicit `AgentPrompt` starts and finishes a turn before the launcher
+        // retries -> the launcher prompt must be canceled (`UserTyped`) and never sent.
+        let _ticket = daemon
+            .submit_agent_prompt(pane_id, "manual-turn-prompt", 500)
+            .expect("explicit AgentPrompt should succeed");
+        // Simulate turn starting and completing (clears PromptTracker reservation back to Idle).
+        daemon
+            .dispatch(
+                &local,
+                Request::AgentHook {
+                    pane: pane_id,
+                    agent: "claude".into(),
+                    event: "prompt-submit".into(),
+                    session_id: Some("man-sess".into()),
+                    message: None,
+                    transcript_path: None,
+                    pgrp: fg_pgrp,
+                },
+            )
+            .unwrap();
+        daemon
+            .dispatch(
+                &local,
+                Request::AgentHook {
+                    pane: pane_id,
+                    agent: "claude".into(),
+                    event: "idle".into(),
+                    session_id: Some("man-sess".into()),
+                    message: None,
+                    transcript_path: None,
+                    pgrp: fg_pgrp,
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            daemon
+                .pane(pane_id)
+                .unwrap()
+                .state
+                .lock()
+                .agent
+                .state()
+                .map(|s| s.status),
+            Some(thurm_proto::AgentStatus::Idle)
+        );
+
+        assert_eq!(
+            daemon
+                .submit_launcher_initial_prompt(
+                    pane_id,
+                    "stale-startup-prompt",
+                    Instant::now() + Duration::from_secs(5),
+                    INITIAL_PROMPT_SUBMIT_TIMEOUT_MS,
+                )
+                .unwrap(),
+            LauncherPromptOutcome::UserTyped
+        );
+
+        let out_deadline = Instant::now() + Duration::from_secs(3);
+        let mut recorded = String::new();
+        while Instant::now() < out_deadline {
+            if let Ok(s) = std::fs::read_to_string(&prompt_file)
+                && s.contains("manual-turn-prompt")
+            {
+                recorded = s;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        assert!(recorded.contains("manual-turn-prompt"));
+        assert!(!recorded.contains("stale-startup-prompt"));
+
+        let _ = daemon.close_pane(pane_id);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn launcher_pane_restore_never_guesses_last_conversation_without_exact_session() {
+        let dir = temp_bin_dir("no-guess-resume");
+        let bin_dir = dir.join("bin");
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let fake_codex = bin_dir.join("codex");
+        std::fs::write(&fake_codex, "#!/bin/sh\nsleep 30\n").unwrap();
+        std::fs::set_permissions(&fake_codex, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.agents.install_hooks = false;
+        cfg.session.persist = true;
+        cfg.session.resume_programs = thurm_config::ResumeProgramsMode::Off;
+        cfg.session.resume_agents = true;
+
+        let daemon = Daemon::new(
+            cfg.clone(),
+            dir.join("s.sock"),
+            state_dir.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        let local = add_local_client(&daemon);
+        let tool_dirs = vec![bin_dir.clone()];
+
+        let pane_id = daemon
+            .launch_agent_pane_with_dirs(
+                &local,
+                LaunchAgentPaneParams {
+                    preset: "codex".into(),
+                    cwd: Some(dir.display().to_string()),
+                    inherit_cwd_from: None,
+                    size: PaneSize::default(),
+                    model: None,
+                    mode: AgentLaunchMode::Standard,
+                    initial_prompt: None,
+                    idempotency_key: None,
+                },
+                &tool_dirs,
+            )
+            .unwrap();
+
+        // Simulate a detected `codex` agent on the launcher pane with NO session_id.
+        {
+            let pane = daemon.pane(pane_id).unwrap();
+            let mut st = pane.state.lock();
+            let defs = daemon.agent_defs.read().clone();
+            let fg_pid = st.pty.foreground_pgrp().unwrap_or(1);
+            let proc_info = thurm_proto::ProcessInfo {
+                pid: fg_pid,
+                name: "codex".into(),
+                argv: vec!["codex".into()],
+            };
+            st.agent.update_without_transcript_io(
+                &defs,
+                Some(&proc_info),
+                "",
+                Duration::from_secs(10),
+                Duration::from_secs(1),
+            );
+            assert_eq!(
+                st.agent.state().map(|a| a.kind.as_str()),
+                Some("codex"),
+                "codex should be detected without a session id"
+            );
+            assert!(st.agent.session_id().is_none());
+        }
+
+        daemon.save_session().unwrap();
+        let store = crate::persist::Store::new(state_dir.clone());
+        let snap = store.load().expect("snapshot saved");
+        assert_eq!(snap.panes.len(), 1);
+        assert!(snap.panes[0].direct_launcher);
+        assert!(snap.panes[0].command.is_none());
+        assert_eq!(snap.panes[0].agent.as_deref(), Some("codex"));
+        assert!(snap.panes[0].agent_session.is_none());
+
+        let _ = daemon.close_pane(pane_id);
+        drop(daemon);
+
+        // 1. Restore with `resume_agents = true` and NO session_id: must NOT schedule `d.resume`
+        // ("last conversation in directory").
+        let daemon2 = Daemon::new(
+            cfg.clone(),
+            dir.join("s2.sock"),
+            state_dir.clone(),
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        daemon2.restore_session();
+        let restored_panes = daemon2.all_panes();
+        assert_eq!(restored_panes.len(), 1);
+        assert!(
+            restored_panes[0].state.lock().pending_input.is_none(),
+            "launcher pane without exact session_id must not guess d.resume: {:?}",
+            restored_panes[0]
+                .state
+                .lock()
+                .pending_input
+                .as_ref()
+                .map(|(_, b)| String::from_utf8_lossy(b).into_owned())
+        );
+        for p in restored_panes {
+            let _ = daemon2.close_pane(p.id);
+        }
+        drop(daemon2);
+
+        // 2. Positive control: with an exact `agent_session` ID on a `direct_launcher: true`
+        // snapshot, exact-session resume is still permitted.
+        let mut snap_exact = snap;
+        snap_exact.panes[0].agent_session = Some("exact-codex-sess-42".into());
+        store.save(&snap_exact).unwrap();
+        let daemon3 = Daemon::new(
+            cfg,
+            dir.join("s3.sock"),
+            state_dir,
+            Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        );
+        daemon3.restore_session();
+        let restored_exact = daemon3.all_panes();
+        assert_eq!(restored_exact.len(), 1);
+        let pending_exact = restored_exact[0]
+            .state
+            .lock()
+            .pending_input
+            .as_ref()
+            .map(|(_, b)| String::from_utf8_lossy(b).into_owned());
+        assert!(
+            pending_exact
+                .as_deref()
+                .is_some_and(|s| s.contains("exact-codex-sess-42")),
+            "exact session resume should still work when session_id is known: {pending_exact:?}"
+        );
+        for p in restored_exact {
+            let _ = daemon3.close_pane(p.id);
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

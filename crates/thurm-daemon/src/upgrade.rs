@@ -138,9 +138,13 @@ pub struct PaneHandoff {
     /// `StreamFilter::osc_7577_discard`): its start is not in `pending`, the rest still comes.
     #[serde(default)]
     pub osc_7577_discard: u8,
-    /// Started by `Request::LaunchAgentPane` direct exec; never saved as `PaneSnapshot.command`.
+    /// Started by `Request::LaunchAgentPane` direct exec; never saved as `PaneSnapshot.command`
+    /// and never sent in the legacy `command` field so older daemons cannot adopt or replay argv.
     #[serde(default)]
     pub direct_launcher: bool,
+    /// Direct-launcher argv preserved only for newer adopters (ignored by older daemons).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launcher_command: Option<Vec<String>>,
 }
 
 impl PaneHandoff {

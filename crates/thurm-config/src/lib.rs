@@ -99,6 +99,24 @@ pub use schema::{
     WindowMaterial,
 };
 pub use socket::TAILNET_DIAL_SOCKET;
+
+/// Process-wide gate held across non-atomic close-on-exec descriptor creation (`openpty`,
+/// fallback `pipe` + `fcntl(FD_CLOEXEC)`) and `Command::spawn` / `fork` calls so concurrent
+/// subprocesses (including login-shell PATH probes) never inherit another caller's descriptor.
+pub struct SpawnLock(std::sync::Mutex<()>);
+
+impl SpawnLock {
+    const fn new() -> Self {
+        Self(std::sync::Mutex::new(()))
+    }
+
+    pub fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.0.lock().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+/// Shared process-spawn gate used by `thurm-config` and `thurm-daemon`.
+pub static SPAWN_LOCK: SpawnLock = SpawnLock::new();
 #[cfg(unix)]
 pub use socket::{
     default_socket_dir, ensure_private_dir, peer_is_same_user, peer_may_use_daemon, peer_pid,

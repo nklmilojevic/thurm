@@ -213,7 +213,17 @@ impl Daemon {
                     if agent.permission.is_some() || st.pty.password_mode() {
                         return Err("the pane has an input request; answer it first".into());
                     }
-                    let mut bytes = st.term.paste(text);
+                    let mut bytes = if launcher_deadline.is_some() {
+                        // Background launcher retries must not clear selection or scroll the viewport.
+                        thurm_term::keys::paste(
+                            text,
+                            st.term
+                                .mode()
+                                .contains(thurm_term::TermMode::BRACKETED_PASTE),
+                        )
+                    } else {
+                        st.term.paste(text)
+                    };
                     if text.contains('\n') && !bytes.starts_with(b"\x1b[200~") {
                         return Err(
                             "the agent must enable bracketed paste for a multiline prompt".into(),
@@ -244,18 +254,25 @@ impl Daemon {
                     }
 
                     let token = st.agent.prompt.reserve(status)?;
-                    let wrote = if launcher_deadline.is_some() {
-                        match p.try_write_if_untyped(bytes) {
-                            Ok(ok) => ok,
-                            Err(()) => {
+                    if let Some(deadline) = launcher_deadline {
+                        match p.try_write_launcher_prompt(bytes, deadline) {
+                            GuardedWriteOutcome::Admitted => {}
+                            GuardedWriteOutcome::UserTyped => {
                                 st.agent.prompt.reset();
                                 return Ok(Some(InnerSubmitOutcome::UserTyped));
                             }
+                            GuardedWriteOutcome::Expired => {
+                                st.agent.prompt.reset();
+                                return Ok(Some(InnerSubmitOutcome::Expired));
+                            }
+                            GuardedWriteOutcome::Closed => {
+                                st.agent.prompt.reset();
+                                return Err("the pane input channel is closed".into());
+                            }
                         }
+                    } else if p.try_write_user_input(bytes) {
+                        st.typed = true;
                     } else {
-                        p.try_write(bytes)
-                    };
-                    if !wrote {
                         st.agent.prompt.reset();
                         return Err("the pane input channel is closed".into());
                     }

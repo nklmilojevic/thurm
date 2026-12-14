@@ -3220,15 +3220,27 @@ pub(super) struct CachedAgentStream {
     pub(super) last_used: Instant,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum GuardedWriteOutcome {
+    Admitted,
+    Closed,
+    UserTyped,
+    Expired,
+}
+
 #[derive(Default)]
 pub(super) struct PtyOutboxInner {
     pub(super) queue: VecDeque<(Vec<u8>, usize)>,
     pub(super) queued_bytes: usize,
     pub(super) writer_busy: bool,
     pub(super) closed: bool,
-    /// Latched under `mu` whenever a client submits raw or locked user input, serializing user
-    /// writes with guarded launcher initial-prompt admission (`Pane::try_write_if_untyped`).
+    /// Latched under `mu` whenever a client successfully admits user input (including explicit
+    /// `Request::AgentPrompt`), serializing user writes with guarded launcher initial-prompt
+    /// admission (`Pane::try_write_launcher_prompt`).
     pub(super) user_typed: bool,
+    /// True while a user-input direct write is in flight so a concurrent launcher prompt cannot
+    /// slip in before `user_typed` is committed on write completion.
+    pub(super) active_user_writer: bool,
 }
 
 #[derive(Default)]
@@ -3331,19 +3343,33 @@ impl Pane {
         let _ = self.try_write(data);
     }
 
-    /// Marks user input atomically under `pty_outbox.mu` before writing/enqueueing `data` so
-    /// background launcher prompt admission (`try_write_if_untyped`) cannot slip past user input.
+    /// Marks user input atomically under `pty_outbox.mu` upon successful write/enqueue of `data`
+    /// so background launcher prompt admission (`try_write_launcher_prompt`) cannot slip past user
+    /// input.
     pub(super) fn write_user_input(&self, data: Vec<u8>) {
-        if data.is_empty() {
-            return;
-        }
-        let _ = self.try_write_inner_guarded(data, true, false, |_| {}, |_, _| {});
+        let _ = self.try_write_user_input(data);
     }
 
-    /// Atomically checks that no user input has occurred under `pty_outbox.mu` before
-    /// writing/enqueueing `data`. Returns `Err(())` if user input already occurred.
-    pub(super) fn try_write_if_untyped(&self, data: Vec<u8>) -> Result<bool, ()> {
-        self.try_write_inner_guarded(data, false, true, |_| {}, |_, _| {})
+    /// Like [`Pane::try_write`], latching user input under `pty_outbox.mu` only when admission
+    /// succeeds (never on closed channel, full outbox, or direct-write error).
+    pub(super) fn try_write_user_input(&self, data: Vec<u8>) -> bool {
+        if data.is_empty() {
+            return true;
+        }
+        matches!(
+            self.try_write_inner_guarded(data, true, None, |_| {}, |_, _| {}),
+            GuardedWriteOutcome::Admitted
+        )
+    }
+
+    /// Atomically checks under `pty_outbox.mu` that no user input has occurred and `deadline` has
+    /// not elapsed before admitting `data`.
+    pub(super) fn try_write_launcher_prompt(
+        &self,
+        data: Vec<u8>,
+        deadline: Instant,
+    ) -> GuardedWriteOutcome {
+        self.try_write_inner_guarded(data, false, Some(deadline), |_| {}, |_, _| {})
     }
 
     pub(super) fn try_write(&self, data: Vec<u8>) -> bool {
@@ -3356,45 +3382,58 @@ impl Pane {
         before_requeue: impl FnOnce(usize),
         after_requeue: impl FnOnce(&PtyOutboxInner, usize),
     ) -> bool {
-        self.try_write_inner_guarded(data, false, false, before_requeue, after_requeue)
-            .unwrap_or(false)
+        matches!(
+            self.try_write_inner_guarded(data, false, None, before_requeue, after_requeue),
+            GuardedWriteOutcome::Admitted
+        )
     }
 
     fn try_write_inner_guarded(
         &self,
         data: Vec<u8>,
         mark_user_typed: bool,
-        require_untyped: bool,
+        launcher_deadline: Option<Instant>,
         before_requeue: impl FnOnce(usize),
         after_requeue: impl FnOnce(&PtyOutboxInner, usize),
-    ) -> Result<bool, ()> {
+    ) -> GuardedWriteOutcome {
         if data.is_empty() {
-            return Ok(true);
+            return GuardedWriteOutcome::Admitted;
         }
         {
             let mut ob = self.pty_outbox.mu.lock();
-            if mark_user_typed {
-                ob.user_typed = true;
-                self.typed_flag.store(true, Ordering::Release);
-            }
-            if require_untyped && (ob.user_typed || self.typed_flag.load(Ordering::Acquire)) {
-                return Err(());
+            if let Some(deadline) = launcher_deadline {
+                if ob.user_typed
+                    || ob.active_user_writer
+                    || self.typed_flag.load(Ordering::Acquire)
+                {
+                    return GuardedWriteOutcome::UserTyped;
+                }
+                if Instant::now() >= deadline {
+                    return GuardedWriteOutcome::Expired;
+                }
             }
             if ob.closed {
-                return Ok(false);
+                return GuardedWriteOutcome::Closed;
             }
             if self.pty_nonblocking && !ob.writer_busy && ob.queue.is_empty() {
                 ob.writer_busy = true;
+                if mark_user_typed {
+                    ob.active_user_writer = true;
+                }
             } else {
                 if !ob.queue.is_empty()
                     && ob.queued_bytes.saturating_add(data.len()) > MAX_PTY_OUTBOX_BYTES
                 {
-                    return Ok(false);
+                    return GuardedWriteOutcome::Closed;
+                }
+                if mark_user_typed {
+                    ob.user_typed = true;
+                    self.typed_flag.store(true, Ordering::Release);
                 }
                 ob.queued_bytes = ob.queued_bytes.saturating_add(data.len());
                 ob.queue.push_back((data, 0));
                 self.pty_outbox.cv.notify_one();
-                return Ok(true);
+                return GuardedWriteOutcome::Admitted;
             }
         }
 
@@ -3420,26 +3459,37 @@ impl Pane {
         if offset == data.len() {
             let mut ob = self.pty_outbox.mu.lock();
             ob.writer_busy = false;
+            if mark_user_typed {
+                ob.active_user_writer = false;
+                ob.user_typed = true;
+                self.typed_flag.store(true, Ordering::Release);
+            }
             if !ob.queue.is_empty() {
                 self.pty_outbox.cv.notify_one();
             }
-            return Ok(true);
+            return GuardedWriteOutcome::Admitted;
         }
         if err {
             let mut ob = self.pty_outbox.mu.lock();
             ob.writer_busy = false;
+            if mark_user_typed {
+                ob.active_user_writer = false;
+            }
             ob.closed = true;
             ob.queue.clear();
             ob.queued_bytes = 0;
             self.pty_outbox.cv.notify_all();
-            return Ok(false);
+            return GuardedWriteOutcome::Closed;
         }
         before_requeue(offset);
         let mut ob = self.pty_outbox.mu.lock();
         if ob.closed {
             ob.writer_busy = false;
+            if mark_user_typed {
+                ob.active_user_writer = false;
+            }
             self.pty_outbox.cv.notify_all();
-            return Ok(false);
+            return GuardedWriteOutcome::Closed;
         }
         let rem = data.len() - offset;
         if offset == 0
@@ -3447,17 +3497,25 @@ impl Pane {
             && ob.queued_bytes.saturating_add(rem) > MAX_PTY_OUTBOX_BYTES
         {
             ob.writer_busy = false;
+            if mark_user_typed {
+                ob.active_user_writer = false;
+            }
             if !ob.queue.is_empty() {
                 self.pty_outbox.cv.notify_one();
             }
-            return Ok(false);
+            return GuardedWriteOutcome::Closed;
+        }
+        if mark_user_typed {
+            ob.active_user_writer = false;
+            ob.user_typed = true;
+            self.typed_flag.store(true, Ordering::Release);
         }
         ob.queued_bytes = ob.queued_bytes.saturating_add(rem);
         ob.queue.push_front((data, offset));
         after_requeue(&ob, offset);
         ob.writer_busy = false;
         self.pty_outbox.cv.notify_one();
-        Ok(true)
+        GuardedWriteOutcome::Admitted
     }
 
     pub(super) fn merge_pending_meta(&self, meta: PendingInputMeta) {

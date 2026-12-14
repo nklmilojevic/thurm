@@ -65,9 +65,10 @@ fn winsize(size: PaneSize) -> libc::winsize {
 }
 
 /// Held while a PTY's descriptors are not close-on-exec yet (between `openpty` and `fcntl`),
-/// and by every other place that starts a process: a process started in that window would
-/// inherit another pane's slave, and that pane would never see EOF.
-pub static SPAWN_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+/// and by every other place that starts a process (including `thurm-config`'s login-shell PATH
+/// probe): a process started in that window would inherit another caller's descriptor and block
+/// EOF detection.
+pub use thurm_config::SPAWN_LOCK;
 
 /// Starts `cmd` under [`SPAWN_LOCK`] (held only for the start, not while it runs).
 pub fn spawn_locked(cmd: &mut Command) -> io::Result<std::process::Child> {
@@ -156,6 +157,49 @@ pub(crate) fn open_pty_pair(mut ws: Option<&mut libc::winsize>) -> io::Result<(O
             continue;
         }
         return Err(format_openpty_error(err));
+    }
+}
+
+/// Creates a close-on-exec pipe `(read, write)` atomically via `pipe2(O_CLOEXEC)` where
+/// supported, or via `pipe()` + checked `fcntl(F_SETFD, FD_CLOEXEC)` (caller must hold
+/// [`SPAWN_LOCK`] on fallback targets).
+fn make_cloexec_pipe() -> io::Result<(OwnedFd, OwnedFd)> {
+    let mut fds = [-1 as RawFd; 2];
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    ))]
+    {
+        if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        Ok((r, w))
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "freebsd",
+        target_os = "netbsd",
+        target_os = "openbsd",
+        target_os = "dragonfly",
+    )))]
+    {
+        if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+        let w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+        if unsafe { libc::fcntl(r.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(w.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok((r, w))
     }
 }
 
@@ -355,16 +399,7 @@ impl Pty {
 
         let (err_r, err_w, pid) = {
             let _guard = SPAWN_LOCK.lock();
-            let mut fds = [-1 as RawFd; 2];
-            if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
-                return Err(io::Error::last_os_error());
-            }
-            let err_r = unsafe { OwnedFd::from_raw_fd(fds[0]) };
-            let err_w = unsafe { OwnedFd::from_raw_fd(fds[1]) };
-            unsafe {
-                libc::fcntl(err_r.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-                libc::fcntl(err_w.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC);
-            }
+            let (err_r, err_w) = make_cloexec_pipe()?;
             let err_w_fd = err_w.as_raw_fd();
             let err_r_fd = err_r.as_raw_fd();
 
@@ -1725,6 +1760,13 @@ mod tests {
         .err()
         .expect("missing cwd must fail strict_cwd spawn");
         assert_eq!(err.kind(), io::ErrorKind::NotFound);
+
+        // 4. `make_cloexec_pipe` sets `FD_CLOEXEC` on both ends.
+        let (r, w) = make_cloexec_pipe().expect("make_cloexec_pipe");
+        let r_flags = unsafe { libc::fcntl(r.as_raw_fd(), libc::F_GETFD) };
+        let w_flags = unsafe { libc::fcntl(w.as_raw_fd(), libc::F_GETFD) };
+        assert_ne!(r_flags & libc::FD_CLOEXEC, 0, "read end must be CLOEXEC");
+        assert_ne!(w_flags & libc::FD_CLOEXEC, 0, "write end must be CLOEXEC");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

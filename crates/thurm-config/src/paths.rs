@@ -486,7 +486,13 @@ mod desktop_login_shell {
             .stderr(Stdio::null())
             .process_group(0);
 
-        let Ok(mut child) = cmd.spawn() else {
+        // Hold the shared process-spawn gate ONLY around `spawn()`, never while waiting for the
+        // login shell to finish.
+        let spawned = {
+            let _spawning = crate::SPAWN_LOCK.lock();
+            cmd.spawn()
+        };
+        let Ok(mut child) = spawned else {
             return Vec::new();
         };
         let pid = child.id();
@@ -1084,6 +1090,43 @@ exit 1
         let elapsed = start.elapsed();
         assert!(stalled_res.is_empty());
         assert!(elapsed < Duration::from_secs(1), "stalled probe took {elapsed:?}");
+
+        // `probe_login_shell_path_with` must acquire `SPAWN_LOCK` around `spawn()` and release it
+        // immediately so it does not hold the lock while waiting for a slow login shell.
+        let slow_sh = dir.join("slow-sh");
+        let started_marker = dir.join("slow-started");
+        std::fs::write(
+            &slow_sh,
+            format!(
+                "#!/bin/sh\n: > '{}'\nsleep 0.25\nprintf '__THURM_PATH_START__/slow/bin__THURM_PATH_END__\\n'\n",
+                started_marker.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&slow_sh, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let held = crate::SPAWN_LOCK.lock();
+        let slow_sh_bg = slow_sh.clone();
+        let probe_thread = std::thread::spawn(move || {
+            desktop_login_shell::probe_login_shell_path_with(&slow_sh_bg, Duration::from_secs(2))
+        });
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            !started_marker.exists(),
+            "login-shell probe must wait for SPAWN_LOCK before spawning"
+        );
+        drop(held);
+        let wait_deadline = Instant::now() + Duration::from_secs(2);
+        while !started_marker.exists() && Instant::now() < wait_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(started_marker.exists(), "slow shell should have started");
+        // While the slow login shell is still sleeping, `SPAWN_LOCK` must be free.
+        let reacquired = crate::SPAWN_LOCK.lock();
+        drop(reacquired);
+        assert_eq!(
+            probe_thread.join().unwrap(),
+            vec![PathBuf::from("/slow/bin")]
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
