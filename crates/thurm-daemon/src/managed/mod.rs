@@ -7,10 +7,12 @@
 //! the journal thread, including provider teardown. Disconnect only drops views.
 
 mod catalog;
+mod command;
 mod drivers;
 mod engine;
 mod storage;
 
+use command::run_command;
 use engine::Engine;
 use parking_lot::{Mutex, RwLock, RwLockWriteGuard};
 use std::path::{Path, PathBuf};

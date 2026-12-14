@@ -41,13 +41,23 @@ pub(super) fn valid_session_id(id: &str) -> bool {
     !id.is_empty() && id.len() <= 1024 && !id.chars().any(char::is_control)
 }
 
-fn select_model(p: &mut Process, session: &Value, id: &str, model: &str) -> Outcome {
+fn select_model(
+    p: &mut Process,
+    session: &Value,
+    id: &str,
+    model: &str,
+    antigravity: bool,
+) -> Outcome {
     let selector = session["configOptions"].as_array().and_then(|options| {
         options
             .iter()
             .find(|o| o["category"] == "model" && o["type"] == "select")
     });
-    if let Some(selector) = selector {
+    // Antigravity lists effort-specific IDs in models and only families in configOptions.
+    let listed = session["models"]["availableModels"]
+        .as_array()
+        .is_some_and(|ms| ms.iter().any(|entry| entry["modelId"] == model));
+    if let Some(selector) = selector.filter(|_| !antigravity || !listed) {
         let available = selector["options"].as_array().is_some_and(|options| {
             options.iter().any(|o| match o["options"].as_array() {
                 Some(group) => group.iter().any(|item| item["value"] == model),
@@ -63,10 +73,7 @@ fn select_model(p: &mut Process, session: &Value, id: &str, model: &str) -> Outc
             "session/set_config_option",
             json!({"sessionId":id,"configId":field(selector,"id")?,"value":model}),
         )?;
-    } else if session["models"]["availableModels"]
-        .as_array()
-        .is_some_and(|ms| ms.iter().any(|entry| entry["modelId"] == model))
-    {
+    } else if listed {
         request(
             p,
             3,
@@ -219,7 +226,7 @@ pub(super) fn run(p: &mut Process, input: &Value, emit: Emit<'_>) -> Outcome {
         event(emit, "native_id", id)
     }
     if let Some(m) = model(input) {
-        select_model(p, &session, id, m)?;
+        select_model(p, &session, id, m, input["provider"] == "agy")?;
     }
     request(
         p,

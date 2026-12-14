@@ -266,3 +266,32 @@ echo '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s","upda
         "invalid ACP text chunk"
     );
 }
+
+// Uses the host login and creates an empty native session. No prompt is sent.
+#[test]
+#[ignore = "requires authenticated agy and a disposable THURM_SMOKE directory"]
+fn live_agy() {
+    let cwd = PathBuf::from(env::var_os("THURM_SMOKE").expect("set THURM_SMOKE"))
+        .canonicalize()
+        .unwrap();
+    let roots = std::slice::from_ref(&cwd);
+    let (catalog, _) = discover(&json!({"provider":"agy","cwd":cwd}), roots).unwrap();
+    let model = field(&catalog["data"][0], "model").unwrap();
+    let mut params = json!({"cwd":cwd,"mcpServers":[]});
+    for method in ["session/new", "session/resume"] {
+        let mut cmd = command("agy").unwrap();
+        restrict_paths(&mut cmd, &cwd, roots).unwrap();
+        native_directory(&mut cmd, "agy", &cwd);
+        let (_tx, rx) = mpsc::channel();
+        let mut process = Process::start(&mut cmd, rx).unwrap();
+        let caps = initialize(&mut process).unwrap();
+        assert!(caps["sessionCapabilities"]["resume"].is_object());
+        request(&mut process, 2, method, params.clone()).unwrap();
+        let session = wait(&mut process, 2).unwrap();
+        if method == "session/new" {
+            params["sessionId"] = json!(field(&session, "sessionId").unwrap());
+        }
+        let id = field(&params, "sessionId").unwrap();
+        select_model(&mut process, &session, id, model, true).unwrap();
+    }
+}

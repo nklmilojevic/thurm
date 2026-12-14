@@ -404,7 +404,7 @@ echo '{"jsonrpc":"2.0","id":4,"result":{"stopReason":"end_turn"}}'
 #[test]
 fn native_process_and_sdk_use_trusted_directory() {
     let cwd = Path::new("/project with spaces");
-    for id in ["pi", "acp"] {
+    for id in ["pi", "acp", "agy"] {
         let mut cmd = Command::new("/bin/sh");
         native_directory(&mut cmd, id, cwd);
         assert_eq!(cmd.get_current_dir(), Some(cwd));
@@ -745,10 +745,16 @@ fn storage_policy_controls_resume_and_sdk_session_ids() {
                             .contains(&json!("resume_session")),
                         native
                     );
-                    assert_eq!(provider["available"], id != "acp" || native);
+                    assert_eq!(
+                        provider["available"],
+                        !matches!(id, "acp" | "agy") || native
+                    );
                     assert_eq!(policy.apply(id, &mut input()).is_ok(), native);
                     let mut start = json!({});
-                    assert_eq!(policy.apply(id, &mut start).is_ok(), id != "acp" || native);
+                    assert_eq!(
+                        policy.apply(id, &mut start).is_ok(),
+                        !matches!(id, "acp" | "agy") || native
+                    );
                 }
             }
         }
@@ -1214,7 +1220,7 @@ fn antigravity_runs_its_own_acp_command_and_resumes() {
     let cli = root.0.join("agy");
     std::fs::write(&cli,r#"#!/bin/sh
 set -eu
-test "$1" = acp
+test "$*" = "acp --sandbox --include-default-customizations=false --disable-telemetry"
 case "$*" in *--dangerously-skip-permissions*) exit 1;; esac
 test -d "$HOME/project" && test "$PWD" = "$HOME/project"
 read -r init
