@@ -157,6 +157,7 @@ impl ManagedChat {
         )
     }
 
+    #[cfg(test)]
     pub(crate) fn request(
         &self,
         state_dir: &Path,
@@ -164,6 +165,18 @@ impl ManagedChat {
         pane: Option<(u64, PathBuf)>,
         client: u64,
         local: bool,
+    ) -> Result<String, String> {
+        self.request_with(state_dir, request, pane, client, local, |_, _| Ok(()))
+    }
+
+    pub(crate) fn request_with(
+        &self,
+        state_dir: &Path,
+        request: serde_json::Value,
+        pane: Option<(u64, PathBuf)>,
+        client: u64,
+        local: bool,
+        finish: impl FnOnce(&str, &mut serde_json::Value) -> Result<(), String>,
     ) -> Result<String, String> {
         let _guard = self.admission.try_read().ok_or("managed chat upgrading")?;
         let engine = self.engine(|| self.initialize(state_dir))?;
@@ -182,7 +195,8 @@ impl ManagedChat {
                 _ => return Err("New turns are paused by the host".into()),
             }
         }
-        let reply = if request["op"] == "catalog" {
+        let op = request["op"].as_str().unwrap_or_default().to_owned();
+        let mut reply = if op == "catalog" {
             // The actor resolves the scope. Only this request worker waits on
             // the provider, and simultaneous clients cannot pile up processes.
             let _slot = self.discovery.try_lock().ok_or("catalog busy")?;
@@ -203,6 +217,8 @@ impl ManagedChat {
         } else {
             engine.request(request, pane, client, local)?
         };
+        // Keep upgrade admission through terminal creation, outside the journal actor.
+        finish(&op, &mut reply)?;
         let payload = serde_json::to_string(&reply).map_err(|e| e.to_string())?;
         if payload.len() > thurm_proto::MANAGED_CHAT_MAX_BYTES {
             return Err("managed chat response too large, request a smaller page".into());

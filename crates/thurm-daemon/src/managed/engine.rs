@@ -827,6 +827,11 @@ impl Actor {
                     "providers":super::drivers::for_storage(drivers::providers(),self.storage.persistent()),"persistent":self.storage.persistent()
                 })));
             }
+            "terminal" => {
+                return Some(field(req, "thread_id")
+                    .and_then(|id| self.journal.chat(id))
+                    .map(|chat| json!({"thread_id":chat.id})));
+            }
             "catalog" => return Some(self.catalog_scope(r)),
             "changes" | "page" | "unsubscribe" | "tasks" | "result" => {
                 return Some(self.read(req, r.client, op, owner));

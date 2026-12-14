@@ -15779,6 +15779,12 @@ fn managed_chat_is_opt_in_and_rechecks_authorization() {
             },
         )
     };
+    let terminal = |id: &str| {
+        daemon.dispatch(&client, Request::ManagedChat {
+            payload: serde_json::json!({"op":"terminal","thread_id":id}).to_string(),
+        })
+    };
+    assert!(terminal("abc").is_err());
     assert!(!hello(Some(thurm_proto::CAP_MANAGED_CHAT)));
     assert!(list().is_err());
     *client.principal.lock() = Some(thurm_proto::Principal {
@@ -15848,7 +15854,12 @@ fn managed_chat_is_opt_in_and_rechecks_authorization() {
         assert!(data["features"].as_array().unwrap().contains(&serde_json::json!(feature)));
     }
     assert_eq!(data["threads"], serde_json::json!([]));
+    assert_eq!(data["terminal_panes"], serde_json::json!({}));
+    assert!(terminal("--help").is_err());
+    assert!(terminal(&"a".repeat(32)).is_err());
+    assert!(daemon.all_panes().is_empty());
     daemon.config.write().agents.managed_remote = false;
+    assert_eq!(terminal(&"a".repeat(32)).unwrap_err(), "managed chat is unavailable");
     assert!(list().is_err());
     assert!(!hello(Some(thurm_proto::CAP_MANAGED_CHAT)));
     daemon.config.write().agents.managed_remote = true;

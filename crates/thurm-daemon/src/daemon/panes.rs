@@ -170,9 +170,14 @@ impl Daemon {
         let resume_token = (!program_resume::is_root())
             .then(program_resume::generate_token)
             .transpose()?;
-        let (spawn_command, resume_hook, title_override) = match resume_launch {
+        let (spawn_command, resume_hook, title_override) = match &resume_launch {
             RestoreLaunch::Normal => (command.clone(), None, None),
-            RestoreLaunch::Hook { exec, ticket } => (None, Some((exec, ticket)), None),
+            // Prepare the environment for an explicit command without installing
+            // interactive shell hooks. A terminal view isn't a saved agent command.
+            RestoreLaunch::ChatTerminal { cli, .. } => (
+                Some(vec![(*cli).to_owned()]), None, Some("Chat".into()),
+            ),
+            RestoreLaunch::Hook { exec, ticket } => (None, Some((*exec, *ticket)), None),
             RestoreLaunch::FirstProcess {
                 exec,
                 ticket,
@@ -183,7 +188,7 @@ impl Daemon {
                     vec![
                         exec.display().to_string(),
                         "--exec-resume".into(),
-                        ticket.to_owned(),
+                        (*ticket).to_owned(),
                         "--or-shell".into(),
                     ]
                     .into_iter()
@@ -191,10 +196,10 @@ impl Daemon {
                     .collect(),
                 ),
                 None,
-                Some(title),
+                Some(title.clone()),
             ),
         };
-        let opts = shell::spawn_options(shell::PaneLaunch {
+        let mut opts = shell::spawn_options(shell::PaneLaunch {
             id,
             command: spawn_command,
             cwd: cwd.clone(),
@@ -207,6 +212,13 @@ impl Daemon {
             resume_token: resume_token.as_deref(),
             resume_hook,
         });
+        if let RestoreLaunch::ChatTerminal { cli, thread } = resume_launch {
+            // No login shell or project startup files between the PTY and our CLI.
+            opts.program = cli.to_owned();
+            opts.args = vec!["chat".into(), "attach".into(), thread.to_owned()];
+            opts.env.retain(|(key, _)| key != thurm_proto::ENV_SOCKET);
+            opts.env.push((thurm_proto::ENV_SOCKET.into(), self.socket.display().to_string()));
+        }
         let mut term = Terminal::new(size, self.engine.read().clone());
         term.set_shell_token(Some(token));
         let restored = restore.is_some();

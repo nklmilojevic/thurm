@@ -136,12 +136,10 @@ To run agents through the daemon, switch providers or delegate a task, see the
 [managed chat setup guide](https://github.com/nklmilojevic/thurm/blob/main/docs/managed-chat.md).
 Managed chat is opt-in. Terminal chat works without that setup.
 
-For daemon-hosted conversations, see the [managed chat setup guide](https://github.com/nklmilojevic/thurm/blob/main/docs/managed-chat.md).
-It covers supported providers, remote access, handoffs and delegated tasks.
-
-**View › Show Chat** (⌘⇧M) opens the native conversation on hosts with managed
-chat enabled. Choose **Terminal agent** to see a running agent’s transcript.
-On hosts without managed chat, the shortcut opens the transcript directly.
+**View › Show Chat** (⌘⇧M) opens the running agent’s transcript in a pane
+with a supported terminal agent. Choose **New Chat** to start a separate
+daemon conversation. Use **Open in Terminal** in a daemon thread to follow it
+in a dedicated pane. Messages and decisions use the same conversation in both views.
 Press ⌘⇧M again to return to Terminal. To open agent panes in
 chat view by default, set `[agents] default_view = "chat"`. The default is
 `"terminal"`.
