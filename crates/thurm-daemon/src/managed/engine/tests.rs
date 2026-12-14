@@ -1413,3 +1413,20 @@ fn codex_access_requires_host_and_explicit_new_session() {
         assert!(actor.begin(&next, op).err().unwrap().contains("disabled"));
     }
 }
+
+#[test]
+fn full_access_preserves_standard_codex_availability_and_approval_controls() {
+    for available in [true, false] {
+        let mut list = vec![json!({"id":"codex","available":true,"capabilities":["commands"]})];
+        include_standard_codex(
+            &mut list,
+            vec![json!({
+                "id":"codex","available":available,"capabilities":["approval"]
+            })],
+        );
+        assert_eq!(list[0]["available"], available);
+        assert_eq!(list[0]["full_access_available"], true);
+        assert!(capability(&list[0], "approval").is_ok());
+        assert!(capability(&list[0], "commands").is_ok());
+    }
+}

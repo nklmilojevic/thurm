@@ -396,7 +396,8 @@ pub fn run(client: &Client, args: Args, compact: bool) -> crate::R {
     }
     let follow = matches!(args.command, Command::Page { follow: true, .. });
     let mut payload = args.command.payload()?;
-    if payload["codex_full_access"] == true {
+    // Receipt-only retries cannot launch a new turn after host revocation.
+    if args.retry.is_none() && payload["codex_full_access"] == true {
         let catalog = request(client, json!({"op":"list"}), None)?;
         if !catalog["features"].as_array().is_some_and(|features| {
             features

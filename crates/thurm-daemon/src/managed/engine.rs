@@ -845,15 +845,9 @@ impl Actor {
                 if full {
                     features.push("codex_full_access");
                 }
-                // One host catalog serves both standard and full-access threads.
-                // Keep approval controls for existing workspace-write sessions.
                 let mut available = providers(full);
-                if full
-                    && super::drivers::write_enabled()
-                    && let Some(codex) = available.iter_mut().find(|p| p["id"] == "codex")
-                    && let Some(caps) = codex["capabilities"].as_array_mut()
-                {
-                    caps.push(json!("approval"));
+                if full {
+                    include_standard_codex(&mut available, drivers::providers());
                 }
                 let mut chats: Vec<_> = self.journal.chats.values().collect();
                 chats.sort_by_key(|chat| (chat.archived, !chat.pin));
@@ -1578,6 +1572,23 @@ enum Effect {
     None,
     Run(Box<Job>),
     Control(String, Value),
+}
+
+// Legacy clients use available for standard sessions. Workspace write can
+// require a separate Codex home even when full access is available.
+fn include_standard_codex(list: &mut [Value], standard: Vec<Value>) {
+    let Some(codex) = list.iter_mut().find(|p| p["id"] == "codex") else {
+        return;
+    };
+    let standard = standard.into_iter().find(|p| p["id"] == "codex");
+    codex["full_access_available"] = json!(codex["available"] == true);
+    codex["available"] = json!(standard.as_ref().is_some_and(|p| p["available"] == true));
+    if standard.is_some_and(|p| capability(&p, "approval").is_ok())
+        && let Some(caps) = codex["capabilities"].as_array_mut()
+        && !caps.iter().any(|c| c == "approval")
+    {
+        caps.push(json!("approval"));
+    }
 }
 
 fn providers(full: bool) -> Vec<Value> {
