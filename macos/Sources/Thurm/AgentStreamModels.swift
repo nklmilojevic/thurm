@@ -2238,16 +2238,6 @@ struct TUIApprovalPrompt: Equatable, Sendable {
 
 @MainActor
 final class PaneAgentStream: ObservableObject {
-    // Keep drafts and unresolved operation IDs until this pane is cleared.
-    private var managed: ManagedChat?
-
-    func managedChat(for pane: PaneKey) -> ManagedChat {
-        if let managed, managed.pane == pane { return managed }
-        let chat = ManagedChat(pane: pane)
-        managed = chat
-        return chat
-    }
-
     enum SupportState: Equatable, Sendable {
         case unknown
         case pending

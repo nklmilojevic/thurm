@@ -271,20 +271,43 @@ final class CrossAgentHandoffCoordinator {
     private var activeSheetWindow: NSWindow?
     private weak var sheetHostWindow: NSWindow?
 
-    init(transport: Transport = .live) {
+    private let review: @MainActor (String, String) async -> Bool
+
+    init(transport: Transport = .live,
+         review: @escaping @MainActor (String, String) async -> Bool = CrossAgentHandoffCoordinator.reviewPrompt) {
+        self.review = review
         self.transport = transport
     }
 
+    private static func reviewPrompt(_ preset: String, _ prompt: String) async -> Bool {
+        guard let window = NSApp.keyWindow else { return false }
+        let alert = NSAlert()
+        alert.messageText = "Send this prompt to \(preset)?"
+        alert.informativeText = "Review the full handoff, including earlier conversation history."
+        alert.addButton(withTitle: "Send")
+        alert.addButton(withTitle: "Cancel")
+        let scroll = NSTextView.scrollableTextView()
+        scroll.frame = NSRect(x: 0, y: 0, width: 520, height: 320)
+        guard let text = scroll.documentView as? NSTextView else { return false }
+        text.isEditable = false
+        text.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        text.string = prompt
+        text.scrollRangeToVisible(NSRange(location: 0, length: 0))
+        alert.accessoryView = scroll
+        return await alert.beginSheetModal(for: window) == .alertFirstButtonReturn
+    }
+
     /// Only a gapless walk to sequence one in the same session verifies the original request.
-    static func history(pane: PaneKey, page: (UInt64?, TimeInterval) async -> AgentStreamSnapshot?) async -> AgentStreamSnapshot? {
-        let deadline = ProcessInfo.processInfo.systemUptime + 3
+    static func history(pane: PaneKey, uptime: () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+                        page: (UInt64?, TimeInterval) async -> AgentStreamSnapshot?) async -> AgentStreamSnapshot? {
+        let deadline = uptime() + 3
         var budget = 2 * 1024 * 1024
         var before: UInt64?
         var result: AgentStreamSnapshot?
         var items: [AgentItem] = []
         pages: for _ in 0..<16 {
-            let timeout = deadline - ProcessInfo.processInfo.systemUptime
-            guard timeout > 0, let snap = await page(before, timeout), snap.pane == pane.id,
+            let timeout = deadline - uptime()
+            guard timeout >= 0.001, let snap = await page(before, timeout), snap.pane == pane.id,
                   snap.supported, !snap.items.isEmpty else { break }
             if result == nil {
                 result = snap
@@ -294,7 +317,7 @@ final class CrossAgentHandoffCoordinator {
             }
             var expected = before.map { $0 - 1 } ?? snap.totalItems
             for item in snap.items.reversed() {
-                guard item.seq > 0, item.seq == expected, ProcessInfo.processInfo.systemUptime < deadline,
+                guard item.seq > 0, item.seq == expected, uptime() < deadline,
                       let bytes = try? JSONEncoder().encode(WireAgentItem(from: item)).count,
                       bytes <= budget else { break pages }
                 budget -= bytes
@@ -412,6 +435,7 @@ final class CrossAgentHandoffCoordinator {
         let targetPane: PaneKey
         do {
             bundle = try await transport.buildBundle(input)
+            guard await review(targetPreset, bundle.prompt) else { throw CancellationError() }
             targetPane = try await transport.openTargetPane(
                 pane,
                 targetPreset,
@@ -495,6 +519,8 @@ final class CrossAgentHandoffCoordinator {
                 let omitted = result.bundle.omittedSecretFiles
                 let note = omitted > 0 ? " (\(omitted) secret file(s) omitted)" : ""
                 sm.view(for: result.targetPane)?.showToast("Handed off to \(request.targetPreset)\(note)", duration: 4)
+            } catch is CancellationError {
+                sm.view(for: sourcePane)?.showToast("Handoff cancelled")
             } catch {
                 sm.view(for: sourcePane)?.showToast("Handoff failed: \(error.localizedDescription)", duration: 6)
             }
@@ -526,6 +552,8 @@ final class CrossAgentHandoffCoordinator {
                         if let result {
                             sm.view(for: result.targetPane)?.showToast("Handed off to \(request.targetPreset)", duration: 4)
                         }
+                    } catch is CancellationError {
+                        model.isSubmitting = false
                     } catch {
                         model.isSubmitting = false
                         model.errorMessage = error.localizedDescription

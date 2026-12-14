@@ -11,7 +11,10 @@ struct ManagedProvider: Decodable, Identifiable, Equatable {
 struct ManagedThread: Decodable, Identifiable, Equatable {
     let id, title, provider, status, cwd: String
     let model, parentId, taskId: String?
+    let turnId: String?
+    let resumable: Bool?
     let seq, pane: UInt64
+    var observedTurn: String? { turnId?.isEmpty == false ? turnId : nil }
     var active: Bool { status == "running" || status == "waiting" }
 }
 
@@ -45,6 +48,7 @@ struct ManagedCatalog: Decodable {
 struct ManagedPreview: Decodable {
     let previewId, content, cwd: String
     let omissions: [String]
+    let provider, model, isolation: String?
 }
 
 struct ManagedFailure: LocalizedError {
@@ -53,32 +57,44 @@ struct ManagedFailure: LocalizedError {
 }
 
 struct ManagedRequest {
-    let payload: String
+    private var body: [String: Any]
+    var payload: String { JSON.encode(body) }
+    var isMutation: Bool { body["operation_id"] != nil }
+
+    func receiptLookup() -> Self {
+        var lookup = self
+        lookup.body["receipt_only"] = true
+        return lookup
+    }
+
     var envelope: [String: [String: String]] { ["ManagedChat": ["payload": payload]] }
 
     init(_ op: String, _ fields: [String: Any] = [:]) {
         var body = fields
+        body.removeValue(forKey: "receipt_only")
         body["op"] = op
         if !["list", "page", "unsubscribe", "tasks", "result"].contains(op) {
             body["operation_id"] = UUID().uuidString
             body["issued_at_ms"] = Int64(Date().timeIntervalSince1970 * 1000)
         }
-        payload = JSON.encode(body)
+        self.body = body
     }
 
     static func unwrap(_ response: Any?) throws -> String {
+        guard response != nil else { throw DeliveryUnknown() }
         let object = response as? [String: Any]
         if let error = (object?["error"] ?? object?["Error"]) as? String {
             // The FFI flattens transport failures and daemon rejections into the same field.
-            if error.contains("did not answer in time") || error.contains("connection to thurmd lost")
-                || error.contains("answer could not be read") || error.contains("same operation ID")
-                || error.localizedCaseInsensitiveContains("timed out") {
+            if object?["error"] != nil && [
+                "thurmd did not answer in time", "the host did not answer in time",
+                "connection to thurmd lost", "the daemon's answer could not be read"
+            ].contains(error) {
                 throw DeliveryUnknown()
             }
             throw ManagedFailure(error)
         }
         guard let wrapper = object?["ManagedChat"] as? [String: Any],
-              let json = wrapper["payload"] as? String else { throw DeliveryUnknown() }
+              let json = wrapper["payload"] as? String else { throw ManagedFailure("Invalid managed chat response. Check history.") }
         return json
     }
 
@@ -86,7 +102,7 @@ struct ManagedRequest {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase
         guard let reply = try? decoder.decode(T.self, from: Data(json.utf8)) else {
-            throw DeliveryUnknown()
+            throw ManagedFailure("Invalid managed chat payload. Check history.")
         }
         return reply
     }
@@ -137,7 +153,9 @@ struct ManagedHistory {
 
     func pending(for thread: ManagedThread?) -> ManagedEvent? {
         guard let thread, thread.status == "waiting", cursor == thread.seq else { return nil }
-        return rows.last { $0.kind == "question" || $0.kind == "approval" }
+        return rows.last {
+            (thread.turnId == nil || $0.turnId == thread.turnId) && ($0.kind == "question" || $0.kind == "approval")
+        }
     }
 }
 
@@ -147,6 +165,17 @@ struct ManagedDraft: Equatable {
     var effort = ""
     var image: String?
     var filename: String?
+
+    var mention: String? {
+        let token = text.reversed().prefix { !$0.isWhitespace }.reversed()
+        guard token.first == "@", token.count < 256 else { return nil }
+        return String(token.dropFirst())
+    }
+
+    mutating func completeMention(_ query: String, path: String) {
+        guard mention == query else { return }
+        text = String(text.dropLast(query.count)) + path + " "
+    }
 
     func options(for provider: ManagedProvider) -> [String: Any] {
         var values: [String: Any] = [:]
@@ -180,6 +209,24 @@ final class ManagedChat {
     var providerId = ""
     var model = ""
     var draft = ManagedDraft()
+    private(set) var imageImport: UUID?
+
+    func cancelImageImport() { imageImport = nil }
+
+    func beginImageImport() -> UUID {
+        let token = UUID()
+        imageImport = token
+        return token
+    }
+
+    func finishImageImport(_ token: UUID, data: String?, name: String) {
+        guard token == imageImport else { return }
+        imageImport = nil
+        guard queued == nil, !busy else { return }
+        guard let data else { failure = "Choose a valid PNG or JPEG up to 2 MiB."; return }
+        draft.filename = name
+        draft.image = data
+    }
     var preview: ManagedPreview?
     var result: String?
     var visible = true {
@@ -191,7 +238,12 @@ final class ManagedChat {
         }
     }
     var refresh = UUID()
-    private(set) var queued: ManagedDraft?
+    private var followUp: (draft: ManagedDraft, turn: String)?
+    var queued: ManagedDraft? { followUp?.draft }
+    var needsHandoff: Bool {
+        guard let thread else { return false }
+        return provider?.supports("resume_session") == false || (!thread.active && thread.resumable == false)
+    }
     private var drafts: [String: ManagedDraft] = [:]
     private var draftOrder: [String] = []
     private var revision = 0
@@ -220,10 +272,13 @@ final class ManagedChat {
     }
 
     func select(_ next: ManagedThread?) {
-        guard queued == nil else { return }
+        guard queued == nil, !canRetry else { return }
         let key = thread?.id ?? ""
         let destination = next?.id ?? ""
         if key != destination {
+            history = ManagedHistory()
+            answered = nil
+            tasks = []
             draftOrder.removeAll { $0 == key || $0 == destination }
             if draft != ManagedDraft() {
                 drafts[key] = draft
@@ -232,15 +287,30 @@ final class ManagedChat {
             if draftOrder.count > 32 { drafts[draftOrder.removeFirst()] = nil }
             draft = drafts.removeValue(forKey: destination) ?? ManagedDraft()
         }
+        imageImport = nil
         thread = next
-        history = ManagedHistory()
-        answered = nil
-        tasks = []
         preview = nil
         result = nil
         discardError()
         revision &+= 1
         refresh = UUID()
+    }
+
+    var recoveredDraft: ManagedDraft?
+
+    private func returnToLibrary() {
+        restoreQueued()
+        let unsent = draft
+        draft = ManagedDraft()
+        select(nil)
+        if draft == ManagedDraft() { draft = unsent }
+        else if unsent != ManagedDraft() { recoveredDraft = unsent }
+    }
+
+    private func recoverMissingThread() {
+        returnToLibrary()
+        offline = nil
+        failure = "This conversation is no longer available on the host."
     }
 
     func poll() async {
@@ -259,6 +329,10 @@ final class ManagedChat {
                     catalog = list
                     if providerId.isEmpty { providerId = list.providers.first(where: \.available)?.id ?? "" }
                     if let thread {
+                        if !list.threads.contains(where: { $0.id == thread.id }), !busy, !canRetry {
+                            recoverMissingThread()
+                            break
+                        }
                         let children = try ManagedRequest.decode(
                             await transport(ManagedRequest("tasks", ["thread_id": thread.id])), as: Children.self)
                         guard token == refresh, !Task.isCancelled else { break }
@@ -279,14 +353,16 @@ final class ManagedChat {
                     if page.thread.status != "waiting" { answered = nil }
                     self.thread = page.thread
                     offline = nil
+                    if queued != nil && (page.reset || followUp?.turn != page.thread.observedTurn ||
+                                         thread.provider != page.thread.provider) {
+                        restoreQueued()
+                    }
                     if page.more && !page.events.isEmpty { continue }
-                    if queued != nil, !page.thread.active, !busy {
-                        if page.thread.status == "completed" && thread.active && !page.reset &&
-                            thread.provider == page.thread.provider && !canRetry && provider?.available == true {
-                            restoreQueued()
-                            send()
-                        } else {
-                            restoreQueued()
+                    if let prior = followUp?.turn, !page.thread.active, !busy {
+                        restoreQueued()
+                        if page.thread.status == "completed", history.cursor == page.thread.seq,
+                           !canRetry, provider?.available == true, !needsHandoff {
+                            send(after: prior)
                         }
                     }
                 }
@@ -295,6 +371,11 @@ final class ManagedChat {
             } catch {
                 guard token == refresh, !Task.isCancelled else { break }
                 restoreQueued()
+                if let rejection = error as? ManagedFailure, rejection.errorDescription == "unknown thread",
+                   thread != nil, version == revision, !busy, !canRetry {
+                    recoverMissingThread()
+                    break
+                }
                 offline = error.localizedDescription
                 untilRefresh = 0
             }
@@ -309,15 +390,30 @@ final class ManagedChat {
     private struct Children: Decodable { let tasks: [ManagedThread] }
     private struct Outcome: Decodable {
         let thread: ManagedThread?
-        let status, text: String?
+    }
+    private struct TaskResult: Decodable {
+        let threadId, status, text: String
+        let error: String?
+        let truncated: Bool?
+    }
+
+    private(set) var needsOutcomeCheck = false
+
+    func confirmOutcomeChecked() {
+        needsOutcomeCheck = false
+        discardError()
     }
 
     func discardError() { retryAction = nil; failure = nil }
-    func retry() { retryAction?() }
+    func retry() {
+        let action = retryAction
+        retryAction = nil
+        action?()
+    }
 
     private func perform<T: Decodable>(_ request: ManagedRequest, as type: T.Type,
                                         success: @escaping (T) -> Void) {
-        guard !busy else { return }
+        guard !busy, !canRetry, !needsOutcomeCheck || !request.isMutation else { return }
         busy = true
         discardError()
         let origin = thread?.id
@@ -330,9 +426,16 @@ final class ManagedChat {
                 revision &+= 1
                 success(response)
             } catch {
+                guard origin == thread?.id else { return }
                 failure = error.localizedDescription
-                if error is DeliveryUnknown || error is CancellationError {
-                    retryAction = { [weak self] in self?.perform(request, as: type, success: success) }
+                if error is DeliveryUnknown, request.isMutation {
+                    retryAction = { [weak self] in
+                        self?.perform(request.receiptLookup(), as: type, success: success)
+                    }
+                } else if request.isMutation, let message = (error as? ManagedFailure)?.errorDescription,
+                          message.hasPrefix("No receipt available") || message.hasPrefix("Chat request expired") {
+                    restoreQueued()
+                    needsOutcomeCheck = true
                 }
             }
         }
@@ -341,26 +444,33 @@ final class ManagedChat {
     func restoreQueued() {
         guard let queued else { return }
         draft = queued
-        self.queued = nil
+        followUp = nil
     }
 
-    func send(steer: Bool = false) {
-        guard !busy, !canRetry, queued == nil else { return }
+    func send(steer: Bool = false, observedTurn: String? = nil, after: String? = nil) {
+        guard !busy, !canRetry, !needsOutcomeCheck, queued == nil, imageImport == nil else { return }
+        if let observedTurn, observedTurn != thread?.observedTurn || thread?.active != true { return }
         if steer && (provider?.supports("steer") != true || draft.image != nil) { return }
         guard draft.text.utf8.count <= 32768 else { failure = "Message exceeds 32 KiB."; return }
         guard !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-        if thread != nil && !steer && provider?.supports("resume_session") == false {
+        if !steer && needsHandoff {
             failure = "Use Hand off → Continue to start a new session."
             return
         }
         if thread?.active == true && !steer {
-            queued = draft
+            guard let turn = thread?.observedTurn else { return }
+            followUp = (draft, turn)
             draft = ManagedDraft()
             return
         }
         guard let provider, provider.available else { return }
         let sent = draft
         var fields: [String: Any] = ["text": sent.text]
+        if steer {
+            guard let turn = thread?.observedTurn, thread?.active == true else { return }
+            fields["turn_id"] = turn
+        }
+        if let after { fields["after_turn_id"] = after }
         if !steer { fields["options"] = draft.options(for: provider) }
         if let thread { fields["thread_id"] = thread.id }
         else {
@@ -385,17 +495,31 @@ final class ManagedChat {
         }
     }
 
+    static func validAnswer(_ answer: String) -> Bool {
+        answer.utf8.count <= 4096 && !answer.utf8.contains(0) && !answer.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     func control(_ op: String, fields: [String: Any] = [:]) {
         guard let thread else { return }
         guard !canRetry else { return }
         var payload = fields
+        if op == "respond" {
+            guard let answer = fields["answer"] as? String, Self.validAnswer(answer) else { return }
+        }
+        if op == "interrupt" {
+            restoreQueued()
+            guard thread.active, let turn = thread.observedTurn else { return }
+            if let observed = fields["turn_id"] as? String, observed != turn { return }
+            payload["turn_id"] = turn
+        }
+        if op == "cancel" {
+            guard let turn = fields["turn_id"] as? String, !turn.isEmpty else { return }
+        }
         if op != "cancel" { payload["thread_id"] = thread.id }
         perform(ManagedRequest(op, payload), as: Outcome.self) { [weak self] _ in
             if op == "respond" { self?.answered = fields["decision_id"] as? String }
-            if op == "interrupt" { self?.restoreQueued() }
             if op == "delete" {
-                self?.draft = ManagedDraft()
-                self?.select(nil)
+                self?.returnToLibrary()
             }
         }
     }
@@ -410,9 +534,19 @@ final class ManagedChat {
         }
     }
 
-    func showResult(_ id: String) {
-        perform(ManagedRequest("result", ["task_id": id]), as: Outcome.self) { [weak self] in
-            self?.result = [$0.status, $0.text].compactMap { $0 }.joined(separator: "\n")
+    func showResult(_ task: ManagedThread) {
+        guard let id = task.taskId else { return }
+        result = nil
+        perform(ManagedRequest("result", ["task_id": id]), as: TaskResult.self) { [weak self] reply in
+            guard reply.threadId == task.id else {
+                self?.failure = "Result belongs to a different task."
+                return
+            }
+            var lines = ["\(task.title) · \(reply.status)"]
+            if let error = reply.error, !error.isEmpty { lines.append(error) }
+            if reply.truncated == true { lines.append("Earlier output unavailable.") }
+            if !reply.text.isEmpty { lines.append(reply.text) }
+            self?.result = lines.joined(separator: "\n")
         }
     }
 }

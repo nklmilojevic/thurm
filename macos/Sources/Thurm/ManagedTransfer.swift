@@ -7,6 +7,11 @@ struct ManagedTransfer: Identifiable {
     let mode: String
     let seq: UInt64
 
+    func refreshed(from thread: ManagedThread?) -> Self {
+        guard mode != "fork", let thread, thread.id == source.id else { return self }
+        return Self(source: thread, mode: mode, seq: thread.seq)
+    }
+
     func fields(provider: String, model: String, instruction: String, isolation: String) -> [String: Any] {
         var payload: [String: Any] = [
             "thread_id": source.id, "seq": seq, "mode": mode, "provider": provider,
@@ -22,6 +27,7 @@ struct ManagedTransferView: View {
     let chat: ManagedChat
     let transfer: ManagedTransfer
     @Environment(\.dismiss) private var dismiss
+    @State private var updated: ManagedTransfer?
     @State private var provider = ""
     @State private var model = ""
     @State private var instruction = ""
@@ -30,11 +36,22 @@ struct ManagedTransferView: View {
     @State private var committing = false
 
     var body: some View {
+        let current = updated ?? transfer
         VStack(alignment: .leading, spacing: 12) {
             Text(transfer.mode.capitalized).font(.title2.bold())
-            Text("\(transfer.source.title) · through event \(transfer.seq)").lineLimit(2)
+            Text("\(current.source.title) · through event \(current.seq)").lineLimit(2)
+            if current.refreshed(from: chat.thread).seq != current.seq {
+                Button("Use latest history") {
+                    updated = current.refreshed(from: chat.thread)
+                    chat.preview = nil
+                    chat.discardError()
+                    approved = false
+                    committing = false
+                }.disabled(chat.canRetry)
+            }
             if let preview = chat.preview {
-                Text("\(provider) · \(model.isEmpty ? "Default model" : model) · \(isolation)")
+                let destination = preview.model ?? model
+                Text("\(preview.provider ?? provider) · \(destination.isEmpty ? "Default model" : destination) · \(preview.isolation ?? isolation)")
                 Text(preview.cwd).font(.callout.monospaced()).textSelection(.enabled)
                 if !preview.omissions.isEmpty {
                     ScrollView { Text(preview.omissions.joined(separator: "\n")).textSelection(.enabled) }.frame(maxHeight: 80).foregroundStyle(.orange)
@@ -44,7 +61,7 @@ struct ManagedTransferView: View {
                     Text(verbatim: preview.content).font(.body.monospaced()).textSelection(.enabled)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }.padding(8).background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
-                if isolation == "shared" {
+                if (preview.isolation ?? isolation) == "shared" {
                     Toggle("Allow this agent to read and modify the shared checkout, including uncommitted files.", isOn: $approved)
                 }
             } else {
@@ -74,10 +91,10 @@ struct ManagedTransferView: View {
                         committing = true
                         chat.commit(preview)
                     }.buttonStyle(.borderedProminent)
-                        .disabled((isolation == "shared" && !approved) || chat.canRetry || chat.offline != nil)
+                        .disabled(((preview.isolation ?? isolation) == "shared" && !approved) || chat.canRetry || chat.offline != nil)
                 } else {
                     Button("Preview") {
-                        chat.prepare(transfer.fields(provider: provider, model: model,
+                        chat.prepare(current.fields(provider: provider, model: model,
                                                      instruction: instruction, isolation: isolation))
                     }.disabled(provider.isEmpty || instruction.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || chat.canRetry)
                 }
@@ -119,6 +136,7 @@ struct ManagedTaskTree: View {
             if let root = chat.thread {
                 if let parent = chat.catalog?.threads.first(where: { $0.id == root.parentId }) {
                     Button("Open parent · \(parent.title)") { chat.select(parent); dismiss() }
+                        .disabled(chat.canRetry || chat.queued != nil)
                 }
                 Text(root.title).font(.headline)
                 let rows = Self.descendants(root: root.id, threads: chat.tasks + (chat.catalog?.threads ?? []))
@@ -131,11 +149,11 @@ struct ManagedTaskTree: View {
                         }
                         Spacer()
                         Button("Open chat & diffs") { chat.select(child); dismiss() }
-                        if let id = child.taskId {
-                            if child.active {
+                        if child.taskId != nil {
+                            if child.active && child.observedTurn != nil {
                                 Button("Cancel task", role: .destructive) { cancelling = child }
                             }
-                            Button("Result") { chat.showResult(id) }
+                            Button("Result") { chat.showResult(child) }
                         }
                     }.padding(.leading, CGFloat(min(row.depth, 6)) * 12)
                 }.disabled(chat.canRetry).overlay {
@@ -155,7 +173,9 @@ struct ManagedTaskTree: View {
             get: { cancelling != nil }, set: { if !$0 { cancelling = nil } }
         ), presenting: cancelling) { task in
             Button("Cancel task", role: .destructive) {
-                if let id = task.taskId { chat.control("cancel", fields: ["task_id": id]) }
+                if let id = task.taskId, let turn = task.observedTurn {
+                    chat.control("cancel", fields: ["task_id": id, "turn_id": turn])
+                }
             }
             Button("Keep running", role: .cancel) {}
         }

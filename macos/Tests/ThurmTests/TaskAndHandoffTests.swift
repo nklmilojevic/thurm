@@ -851,7 +851,7 @@ final class TaskAndHandoffTests: XCTestCase {
             openTargetPane: { _, _, _, _, _ in .local(12) },
             dispatchPrompt: { _, _ in }
         )
-        let handoffCoordinator = CrossAgentHandoffCoordinator(transport: handoffTransport)
+        let handoffCoordinator = CrossAgentHandoffCoordinator(transport: handoffTransport) { _, _ in true }
         _ = try await handoffCoordinator.performHandoff(
             CrossAgentHandoffRequest(
                 sourcePane: .local(10),
@@ -945,7 +945,23 @@ final class TaskAndHandoffTests: XCTestCase {
             }
         )
 
-        let coordinator = CrossAgentHandoffCoordinator(transport: transport)
+        let declining = CrossAgentHandoffCoordinator(transport: transport) { preset, prompt in
+            XCTAssertEqual(preset, "codex")
+            XCTAssertEqual(prompt, "REVIEW PROMPT")
+            return false
+        }
+        do {
+            _ = try await declining.performHandoff(.init(sourcePane: .local(10), mode: .review,
+                                                         targetPreset: "codex", instruction: "Focus on edge cases"))
+            XCTFail("Unapproved handoff")
+        } catch is CancellationError {}
+        XCTAssertNil(capture.openedPreset)
+        XCTAssertNil(capture.dispatchedPrompt)
+        var approved: String?
+        let coordinator = CrossAgentHandoffCoordinator(transport: transport) { _, prompt in
+            approved = prompt
+            return true
+        }
         let result = try await coordinator.performHandoff(
             CrossAgentHandoffRequest(
                 sourcePane: .local(10),
@@ -955,6 +971,7 @@ final class TaskAndHandoffTests: XCTestCase {
             )
         )
 
+        XCTAssertEqual(approved, capture.dispatchedPrompt)
         XCTAssertEqual(result.targetPane, .local(11))
         XCTAssertEqual(capture.openedPreset, "codex")
         XCTAssertEqual(capture.openedCwd, "/tmp/repo")
@@ -1032,7 +1049,7 @@ final class TaskAndHandoffTests: XCTestCase {
             dispatchPrompt: { _, _ in }
         )
 
-        let coordinator = CrossAgentHandoffCoordinator(transport: transport)
+        let coordinator = CrossAgentHandoffCoordinator(transport: transport) { _, _ in true }
         let res = try await coordinator.performHandoff(
             CrossAgentHandoffRequest(
                 sourcePane: PaneKey("remote-box", 20),
@@ -1103,7 +1120,7 @@ final class TaskAndHandoffTests: XCTestCase {
             dispatchPrompt: { _, _ in XCTFail("dispatchPrompt must not run if openTargetPane fails") }
         )
 
-        let coordinator = CrossAgentHandoffCoordinator(transport: transport)
+        let coordinator = CrossAgentHandoffCoordinator(transport: transport) { _, _ in true }
         do {
             _ = try await coordinator.performHandoff(
                 CrossAgentHandoffRequest(

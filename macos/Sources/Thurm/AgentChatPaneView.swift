@@ -431,7 +431,7 @@ final class AgentChatPaneViewModel: ObservableObject {
 
     init(pane: PaneKey, permissionStore: PendingPermissionStore = .shared) {
         self.pane = pane
-        self.managed = AgentStreamStore.shared.stream(for: pane).managedChat(for: pane)
+        self.managed = AgentStreamStore.shared.managedChat(for: pane)
         self.showManaged = SessionManager.shared.supportsManagedChat(for: pane)
             && !SessionManager.shared.supportsAgentChat(for: pane)
         self.permissionState = AgentPanePermissionState(pane: pane, permissionStore: permissionStore)
@@ -444,6 +444,10 @@ final class AgentChatPaneViewModel: ObservableObject {
 
     func updateFindMatches(in displayItems: [AgentChatDisplayItem]) {
         let matches = AgentChatSearchMatcher.matchingItemIDs(query: findQuery, in: displayItems)
+        setFindMatches(matches)
+    }
+
+    func setFindMatches(_ matches: [String]) {
         findMatches = matches
         if matches.isEmpty {
             activeFindMatchIndex = 0
@@ -826,7 +830,7 @@ struct AgentChatPaneView: View {
                 .labelsHidden().pickerStyle(.segmented).padding(8)
             }
             if viewModel.showManaged {
-                ManagedChatView(chat: viewModel.managed, viewModel: viewModel, terminal: onSwitchToTerminal)
+                ManagedChatView(chat: viewModel.managed, viewModel: viewModel, terminal: onSwitchToTerminal, onFocusPane: onFocusPane)
             } else {
                 terminalChat
             }

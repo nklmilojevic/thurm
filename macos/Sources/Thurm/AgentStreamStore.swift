@@ -1246,7 +1246,23 @@ final class AgentStreamStore: ObservableObject {
         }
     }
 
+    private var managedChats: [PaneKey: ManagedChat] = [:]
+
+    func managedChat(for pane: PaneKey) -> ManagedChat {
+        if let chat = managedChats[pane] { return chat }
+        let chat = ManagedChat(pane: pane)
+        managedChats[pane] = chat
+        return chat
+    }
+
+    func discardManagedChats(for host: HostId) {
+        for pane in managedChats.keys where pane.host == host {
+            managedChats.removeValue(forKey: pane)?.visible = false
+        }
+    }
+
     func clearPane(_ pane: PaneKey) {
+        managedChats.removeValue(forKey: pane)?.visible = false
         unsubscribe(pane)
         streams.removeValue(forKey: pane)
         pendingPrompts.removeValue(forKey: pane)

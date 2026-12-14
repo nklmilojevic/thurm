@@ -31,11 +31,12 @@ struct ManagedChatView: View {
     @Bindable var chat: ManagedChat
     @ObservedObject var viewModel: AgentChatPaneViewModel
     let terminal: () -> Void
+    var onFocusPane: @MainActor () -> Void = {}
     @State private var deleting = false
     @State private var handoff: ManagedTransfer?
     @State private var taskTree = false
     @State private var importing = false
-    @State private var paths: [AgentPathSuggestion] = []
+    @State private var paths: (query: String, items: [AgentPathSuggestion])?
     @State private var follow = true
     @State private var shown = 60
     @FocusState private var composing: Bool
@@ -61,23 +62,32 @@ struct ManagedChatView: View {
                 library
             }
             ManagedErrorBar(chat: chat)
+            if chat.thread == nil, let recovered = chat.recoveredDraft {
+                Button("Swap with recovered draft") {
+                    chat.recoveredDraft = chat.draft
+                    chat.draft = recovered
+                }.disabled(chat.busy || chat.canRetry || chat.imageImport != nil)
+            }
             if let event = chat.decision, let id = event.data?.decisionId {
                 ManagedDecision(event: event) { answer in
                     chat.control("respond", fields: ["decision_id": id, "turn_id": event.turnId, "answer": answer])
-                }.id(id).disabled(chat.busy || chat.offline != nil || chat.canRetry)
+                }.id(id).disabled(chat.busy || chat.offline != nil || chat.canRetry || chat.needsOutcomeCheck)
             }
             composer
         }
         .padding(12)
         .background(.background)
         .task(id: chat.visible ? chat.refresh : nil) { await chat.poll() }
-        .onAppear { composing = true }
+        .onAppear { composing = viewModel.pane == SessionManager.shared.tab(for: chat.pane)?.content.focusedPane }
+        .onChange(of: composing) { if composing { onFocusPane() } }
+        .onChange(of: searching) { if searching { onFocusPane() } }
         .onDisappear { chat.restoreQueued() }
         .onReceive(Core.shared.connectionDidChange.filter { $0 == chat.pane.host }) { _ in
             chat.restoreQueued()
             chat.refresh = UUID()
         }
         .onChange(of: chat.providerId) {
+            chat.cancelImageImport()
             chat.draft.plan = false
             chat.draft.effort = ""
             chat.draft.image = nil
@@ -152,7 +162,7 @@ struct ManagedChatView: View {
                 ManagedDestination(providers: chat.catalog?.providers ?? [], provider: $chat.providerId, model: $chat.model)
                 if let threads = chat.catalog?.threads, !threads.isEmpty {
                     Divider()
-                    Text("Recent on this host").font(.headline)
+                    Text("Conversations on this host").font(.headline)
                     ForEach(threads) { item in
                         Button {
                             chat.select(item)
@@ -179,7 +189,9 @@ struct ManagedChatView: View {
             if viewModel.isFindVisible {
                 HStack {
                     TextField("Find in conversation", text: $viewModel.findQuery).focused($searching)
-                    Text("\(rows.count) matches").font(.caption)
+                    Text(rows.isEmpty || query.isEmpty ? "0 matches" : "\(viewModel.activeFindMatchIndex + 1) of \(rows.count)").font(.caption)
+                    Button("Previous", systemImage: "chevron.up") { viewModel.stepFind(forward: false) }.labelStyle(.iconOnly)
+                    Button("Next", systemImage: "chevron.down") { viewModel.stepFind(forward: true) }.labelStyle(.iconOnly)
                     Button("Done") { viewModel.isFindVisible = false }
                 }
             }
@@ -204,12 +216,21 @@ struct ManagedChatView: View {
                                 chat.draft.text = event.text
                                 composing = true
                             }, fork: { openTransfer("fork", event.end) })
+                            .background(!query.isEmpty && viewModel.activeFindMatchID == String(event.id) ? Color.accentColor.opacity(0.15) : Color.clear)
                         }
                         Color.clear.frame(height: 1).id("latest")
                             .onAppear { follow = true }.onDisappear { follow = false }
                     }.padding(.vertical, 8)
                 }
                 .defaultScrollAnchor(.bottom)
+                .onChange(of: query.isEmpty ? [] : rows.map { String($0.id) }, initial: true) { _, matches in
+                    viewModel.setFindMatches(matches)
+                }
+                .onChange(of: viewModel.scrollToItemRequest?.token) {
+                    if !query.isEmpty, let id = viewModel.scrollToItemRequest?.id, let seq = UInt64(id) {
+                        proxy.scrollTo(seq, anchor: .center)
+                    }
+                }
                 .onChange(of: chat.history.cursor) {
                     if follow && query.isEmpty { proxy.scrollTo("latest", anchor: .bottom) }
                 }
@@ -232,7 +253,7 @@ struct ManagedChatView: View {
                 Text([chat.draft.plan ? "Plan mode" : "", chat.draft.effort].filter { !$0.isEmpty }.joined(separator: " · "))
                     .font(.caption).foregroundStyle(.secondary)
             }
-            if chat.thread != nil && chat.provider?.supports("resume_session") == false {
+            if chat.needsHandoff {
                 Text("Use Hand off → Continue to start a new session.").font(.callout)
             }
             if let queued = chat.queued {
@@ -244,12 +265,13 @@ struct ManagedChatView: View {
             if let name = chat.draft.filename {
                 Button("Remove \(name)", systemImage: "xmark.circle") { chat.draft.image = nil; chat.draft.filename = nil }
             }
-            if !paths.isEmpty, let query = mention {
+            if let paths, !paths.items.isEmpty, paths.query == mention {
                 ScrollView(.horizontal) {
                     HStack {
-                        ForEach(paths) { suggestion in
+                        ForEach(paths.items) { suggestion in
                             Button(suggestion.path) {
-                                chat.draft.text = String(chat.draft.text.dropLast(query.count)) + suggestion.path + " "
+                                guard let query = mention, query == paths.query else { return }
+                                chat.draft.completeMention(query, path: suggestion.path)
                                 composing = true
                             }
                         }
@@ -259,18 +281,20 @@ struct ManagedChatView: View {
             TextField("Message agent…", text: $chat.draft.text, axis: .vertical)
                 .lineLimit(2...7).textFieldStyle(.plain).focused($composing).disabled(chat.queued != nil)
                 .task(id: mention) {
-                    paths = []
+                    paths = nil
                     guard let query = mention else { return }
                     try? await Task.sleep(for: .milliseconds(150))
                     guard !Task.isCancelled else { return }
                     AgentStreamStore.shared.searchPaths(pane: chat.pane, query: query) { matches in
-                        if mention == query { paths = Array(matches.prefix(8)) }
+                        if mention == query { paths = (query, Array(matches.prefix(8))) }
                     }
                 }
             HStack {
                 Menu {
                     Button("Mention file (@)") { insert("@") }
-                    Button("Use skill ($)") { insert("$") }
+                    if chat.provider?.supports("skills") == true {
+                        Button("Use skill ($)") { insert("$") }
+                    }
                     if chat.provider?.supports("commands") == true {
                         Button("Slash command (/)") { insert("/") }
                     }
@@ -289,29 +313,29 @@ struct ManagedChatView: View {
                     Label("Options", systemImage: "slider.horizontal.3")
                 }.fixedSize().disabled(chat.queued != nil)
                 Spacer(minLength: 0)
-                if chat.thread?.active == true {
+                if let thread = chat.thread, thread.active, let turn = thread.observedTurn {
                     if chat.provider?.supports("interrupt_turn") == true {
-                        Button("Stop") { chat.control("interrupt") }.disabled(chat.offline != nil)
+                        Button("Stop") { chat.control("interrupt", fields: ["turn_id": turn]) }.disabled(chat.offline != nil)
                     }
                     if chat.provider?.supports("steer") == true {
-                        Button("Steer") { chat.send(steer: true) }.disabled(!ready || chat.draft.image != nil)
+                        Button("Steer") { chat.send(steer: true, observedTurn: turn) }.disabled(!ready || chat.draft.image != nil)
                     }
                 }
-                Button(chat.thread?.active == true ? "Queue" : "Send") { chat.send() }
+                let queueing = chat.thread?.active == true
+                let prior = queueing ? chat.thread?.observedTurn : nil
+                Button(queueing ? "Queue" : "Send") { chat.send(observedTurn: prior) }
                     .buttonStyle(.borderedProminent).keyboardShortcut(.return, modifiers: .command)
-                    .disabled(!ready || (chat.thread != nil && chat.provider?.supports("resume_session") == false))
+                    .disabled(!ready || chat.needsHandoff || (queueing && prior == nil))
             }
         }
-        .disabled(chat.busy || chat.canRetry)
+        .disabled(chat.busy || chat.canRetry || chat.needsOutcomeCheck)
         .padding(10).background(.quaternary, in: RoundedRectangle(cornerRadius: 10))
     }
 
     private var mention: String? {
         if let thread = chat.thread, thread.pane != chat.pane.id ||
             thread.cwd != SessionManager.shared.panes[chat.pane]?.cwd { return nil }
-        let token = chat.draft.text.reversed().prefix { !$0.isWhitespace }.reversed()
-        guard token.first == "@", token.count < 256 else { return nil }
-        return String(token.dropFirst())
+        return chat.draft.mention
     }
 
     private func insert(_ marker: String) {
@@ -321,12 +345,12 @@ struct ManagedChatView: View {
     }
 
     private var ready: Bool {
-        chat.offline == nil && chat.queued == nil && chat.provider?.available == true && !chat.draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        chat.imageImport == nil && chat.offline == nil && chat.queued == nil && chat.provider?.available == true && !chat.draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             && (chat.draft.image == nil || chat.provider?.supports("images") == true)
     }
 
     private func attach(_ url: URL) {
-        let origin = chat.thread?.id
+        let token = chat.beginImageImport()
         Task {
             let dataURL = await Task.detached { () -> String? in
                 guard let bytes = AgentStreamStore.readRegularFileNoFollow(at: url), bytes.count <= 2 * 1024 * 1024,
@@ -334,10 +358,7 @@ struct ManagedChatView: View {
                       let valid = try? AgentMediaLoader.validateRasterPayload(bytes, declaredMime: mime) else { return nil }
                 return "data:\(valid);base64," + bytes.base64EncodedString()
             }.value
-            guard origin == chat.thread?.id else { return }
-            guard let dataURL else { chat.failure = "Choose a valid PNG or JPEG up to 2 MiB."; return }
-            chat.draft.filename = url.lastPathComponent
-            chat.draft.image = dataURL
+            chat.finishImageImport(token, data: dataURL, name: url.lastPathComponent)
         }
     }
 }
@@ -345,10 +366,15 @@ struct ManagedChatView: View {
 struct ManagedErrorBar: View {
     let chat: ManagedChat
     var body: some View {
-        if let error = chat.failure {
+        if chat.needsOutcomeCheck {
+            VStack(alignment: .leading) {
+                Text("The host could not verify the previous request. Check conversation history, the provider and the project before starting another operation.")
+                Button("I checked the previous outcome") { chat.confirmOutcomeChecked() }
+            }
+        } else if let error = chat.failure {
             HStack {
                 Text(error).foregroundStyle(.red).textSelection(.enabled)
-                if chat.canRetry { Button("Retry same request") { chat.retry() } }
+                if chat.canRetry { Button("Check receipt") { chat.retry() } }
                 Button("Dismiss") { chat.discardError() }
             }
         }
@@ -369,7 +395,8 @@ private struct ManagedDecision: View {
             } else {
                 HStack {
                     TextField("Your response", text: $reply)
-                    Button("Respond") { answer(reply) }.disabled(reply.isEmpty)
+                    if reply.utf8.count > 4096 { Text("Limit 4 KiB").foregroundStyle(.red) }
+                    Button("Respond") { answer(reply) }.disabled(!ManagedChat.validAnswer(reply))
                 }
             }
         }.padding(8).background(.tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 8))

@@ -376,6 +376,46 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertFalse(content.isChatActive(p1))
     }
 
+    func testManagedSourceFocusReconnectSelectionAndTerminalExit() throws {
+        try requireMetal()
+        let pane = PaneKey.local(9001)
+        let other = PaneKey.local(9002)
+        let manager = SessionManager.shared
+        let original = manager.managedChatCapabilityChecker
+        manager.managedChatCapabilityChecker = { _ in true }
+        defer { manager.managedChatCapabilityChecker = original }
+        manager.agentStreamCapabilityChecker = { _ in true }
+        manager.panes[pane] = try makePaneInfo(id: 9001, agentKind: "codex")
+        manager.panes[other] = try makePaneInfo(id: 9002, agentKind: nil)
+        let tab = TabItem(root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(pane), second: .leaf(other)),
+                          focused: other, zoomed: nil)
+        let wc = TerminalWindowController(tabs: [tab], selectedIndex: 0, contentSize: NSSize(width: 1000, height: 600))
+        let content = tab.content
+        defer { wc.keySequenceController.teardown(); content.detachAll(); wc.close() }
+        content.layoutPanes()
+        XCTAssertEqual(content.headerForTesting(other)?.chatToggleToolTipForTesting, "Show Managed Chat (⇧⌘M)")
+        XCTAssertEqual(content.headerForTesting(pane)?.chatToggleToolTipForTesting, "Show Chat (⇧⌘M)")
+        content.setChatActive(true, for: pane, userInitiated: true)
+        let controller = try XCTUnwrap(content.chatController(for: pane))
+        let model = controller.viewModel
+        XCTAssertTrue(content.terminalChatPanes.contains(pane))
+        model.showManaged = true
+        controller.view.layoutSubtreeIfNeeded()
+        model.managed.draft.text = "Unsent"
+        XCTAssertFalse(content.terminalChatPanes.contains(pane))
+        controller.onFocusPane()
+        XCTAssertEqual(content.focusedPane, pane)
+        model.showManaged = false
+        controller.view.layoutSubtreeIfNeeded()
+        XCTAssertTrue(content.terminalChatPanes.contains(pane))
+        manager.panes[pane] = try makePaneInfo(id: 9001, agentKind: nil)
+        content.syncAgentChatMode(for: pane, info: manager.panes[pane])
+        controller.view.layoutSubtreeIfNeeded()
+        XCTAssertTrue(model.showManaged)
+        XCTAssertTrue(content.chatController(for: pane) === controller)
+        XCTAssertEqual(model.managed.draft.text, "Unsent")
+    }
+
     func testHiddenHeadersModeShowsFloatingTerminalEscapePill() throws {
         try requireMetal()
         let p1 = PaneKey.local(9001)
