@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import Metal
 import XCTest
 @testable import Thurm
@@ -85,7 +86,10 @@ final class AgentChatPaneTests: XCTestCase {
         let pane = PaneKey("chat-test", 9001)
         let sm = SessionManager.shared
         sm.panes[.local(pane.id)] = try makePaneInfo(id: pane.id, agentKind: "claude")
-        sm.panes[pane] = try makePaneInfo(id: pane.id, agentKind: "codex")
+        var remote = try makePaneInfo(id: pane.id, agentKind: "codex")
+        remote.host = pane.host
+        remote.cwd = "/tmp/remote-project"
+        sm.panes[pane] = remote
         sm.agentStreamCapabilityChecker = { $0 == pane.host }
         AgentStreamStore.shared.isConnected = { $0 == pane.host }
         let previous = Remotes.shared.presets[pane.host]
@@ -96,12 +100,50 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertTrue(menu.isAvailable)
         for mode in [WireHandoffMode.continue, .review] {
             let model = try XCTUnwrap(menu.sheetModel(for: mode))
-            XCTAssertEqual(model.repoPath, "/tmp")
+            XCTAssertEqual(model.repoPath, "/tmp/remote-project")
             let request = try XCTUnwrap(model.buildRequest())
             XCTAssertEqual(request.sourcePane, pane)
             XCTAssertEqual(request.mode, mode)
             XCTAssertEqual(request.targetPreset, "remote-agent")
         }
+    }
+
+    func testHandoffMenuTracksReconnectAndPaneChangesWithoutRemounting() throws {
+        let pane = PaneKey("chat-test", 9001)
+        let core = Core(disconnectTransport: .init(
+            isDirectHost: { _ in false }, disconnect: { _ in },
+            disconnectAndWait: { _, _ in }, cleanupHost: { _, _ in }
+        ))
+        let client = try XCTUnwrap(OpaquePointer(bitPattern: 1))
+        core.installConnectedClientForTesting(client, host: pane.host)
+        let store = AgentStreamStore.shared
+        defer { store.clearPane(pane) }
+        store.isConnected = { core.isConnected($0) }
+        let sm = SessionManager.shared
+        sm.agentStreamCapabilityChecker = { $0 == pane.host }
+        var info = try makePaneInfo(id: pane.id, agentKind: "codex")
+        info.host = pane.host
+        sm.panes[pane] = info
+
+        let menu = AgentChatHandoffMenu(pane: pane)
+        var states: [Bool] = []
+        let subscription = menu.availability(core: core).sink { states.append($0) }
+        defer { subscription.cancel() }
+        XCTAssertEqual(states, [true])
+        core.disconnectAllAndWait()
+        store.clearHost(pane.host)
+        XCTAssertEqual(states, [true, false])
+        core.installConnectedClientForTesting(client, host: pane.host)
+        XCTAssertEqual(states, [true, false, true])
+
+        var inactive = try makePaneInfo(id: pane.id, agentKind: nil)
+        inactive.host = pane.host
+        sm.panes[pane] = inactive
+        store.notePaneInfoUpdated(inactive)
+        XCTAssertEqual(states.last, false)
+        sm.panes[pane] = info
+        store.notePaneInfoUpdated(info)
+        XCTAssertEqual(states, [true, false, true, false, true])
     }
 
     func testHandoffMenuRechecksSourceBeforeOpeningSheet() throws {

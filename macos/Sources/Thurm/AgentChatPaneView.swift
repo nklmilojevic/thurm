@@ -3950,8 +3950,23 @@ private struct AgentMacQueuedPromptPill: View {
 struct AgentChatHandoffMenu: View {
     let pane: PaneKey
 
+    @State private var enabled = false
+
     var isAvailable: Bool {
-        SessionManager.shared.supportsAgentChat(for: pane) && AgentStreamStore.shared.isConnected(pane.host)
+        AgentStreamStore.shared.isConnected(pane.host) && SessionManager.shared.supportsAgentChat(for: pane)
+    }
+
+    func availability(core: Core = .shared) -> some Publisher<Bool, Never> {
+        let hostChanges = core.connectionDidChange
+            .filter { [pane] in $0 == pane.host }
+            .map { _ in () }
+        return AgentStreamStore.shared.$paneInfoRevision
+            .map { [pane] in $0[pane] }
+            .removeDuplicates()
+            .map { _ in () }
+            .merge(with: hostChanges)
+            .map { isAvailable }
+            .removeDuplicates()
     }
 
     func sheetModel(for mode: WireHandoffMode) -> HandOffSheetModel? {
@@ -3970,7 +3985,8 @@ struct AgentChatHandoffMenu: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
-        .disabled(!isAvailable)
+        .disabled(!enabled)
+        .onReceive(availability()) { enabled = $0 }
         .help("Continue or review this chat with another agent")
     }
 }
