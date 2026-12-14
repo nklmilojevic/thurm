@@ -2,7 +2,7 @@
 
 A user starts a task on desktop, approves a command on iPhone, continues with a different agent and asks a third agent to review the changes. Each device shows the same history, pending decisions and task status. The original session remains available if the new agent fails.
 
-See the [managed chat guide](managed-chat.md) for host setup, supported controls and current limits. The delivery table records the implementation. Checkboxes below track verified acceptance criteria.
+See the [managed chat guide](managed-chat.md) for host setup, supported controls and current limits. The [T3 parity checklist](t3-parity.md) tracks the remaining native workflows. The delivery table records the implementation. Checkboxes below track verified acceptance criteria.
 
 ## Starting point
 
