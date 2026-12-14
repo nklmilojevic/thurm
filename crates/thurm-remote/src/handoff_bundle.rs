@@ -1,6 +1,5 @@
 //! Compact, secret-free cross-agent handoff prompt builder shared by CLI and macOS UI.
 
-use std::collections::HashSet;
 use std::fmt::Write;
 
 use serde::{Deserialize, Serialize};
@@ -91,10 +90,11 @@ fn truncate_utf8_at_line_or_char(s: &str, max_bytes: usize) -> (&str, bool) {
     (&s[..end], true)
 }
 
-fn truncate_chars(s: &str, max_chars: usize) -> String {
+fn truncate_chars(s: &str, max_chars: usize, truncated: &mut bool) -> String {
     let clean = sanitize_text(s);
     for (count, (idx, _)) in clean.char_indices().enumerate() {
         if count == max_chars {
+            *truncated = true;
             return format!("{}...", &clean[..idx]);
         }
     }
@@ -192,7 +192,8 @@ pub fn build_handoff_bundle(input: &HandoffBundleInput) -> HandoffBundleOutput {
 
     // 4. Agent Transcript Summary (up to 16 KiB)
     if !input.transcript_items.is_empty() {
-        let (tx_sec, tx_trunc) = format_transcript(&input.transcript_items, TRANSCRIPT_BUDGET_BYTES);
+        let (tx_sec, tx_trunc) =
+            format_transcript(&input.transcript_items, TRANSCRIPT_BUDGET_BYTES);
         truncated |= tx_trunc;
         if !tx_sec.is_empty() {
             sections.push(tx_sec);
@@ -225,20 +226,20 @@ pub fn build_handoff_bundle(input: &HandoffBundleInput) -> HandoffBundleOutput {
     }
 }
 
-fn format_transcript_item(item: &AgentItem) -> Option<String> {
+fn format_transcript_item(item: &AgentItem, truncated: &mut bool) -> Option<String> {
     match &item.kind {
         AgentItemKind::Thinking { .. } => None,
         AgentItemKind::User { text } => {
-            let clean = sanitize_text(text.trim());
-            (!clean.is_empty()).then(|| format!("User: {}", truncate_chars(&clean, 1500)))
+            let clean = truncate_chars(text.trim(), 1500, truncated);
+            (!clean.trim().is_empty()).then(|| format!("User: {clean}"))
         }
         AgentItemKind::Assistant { text } => {
-            let clean = sanitize_text(text.trim());
-            (!clean.is_empty()).then(|| format!("Assistant: {}", truncate_chars(&clean, 1500)))
+            let clean = truncate_chars(text.trim(), 1500, truncated);
+            (!clean.trim().is_empty()).then(|| format!("Assistant: {clean}"))
         }
         AgentItemKind::ToolCall { name, summary, .. } => {
-            let n = sanitize_text(name.trim());
-            let s = truncate_chars(summary.trim(), TOOL_OUTPUT_MAX_CHARS);
+            let n = truncate_chars(name.trim(), TOOL_OUTPUT_MAX_CHARS, truncated);
+            let s = truncate_chars(summary.trim(), TOOL_OUTPUT_MAX_CHARS, truncated);
             Some(format!("ToolCall[{n}]: {s}"))
         }
         AgentItemKind::ToolResult {
@@ -252,14 +253,14 @@ fn format_transcript_item(item: &AgentItem) -> Option<String> {
             }
             let label = name
                 .as_deref()
-                .map(|n| sanitize_text(n.trim()))
+                .map(|n| truncate_chars(n.trim(), TOOL_OUTPUT_MAX_CHARS, truncated))
                 .filter(|n| !n.is_empty())
                 .unwrap_or_else(|| "tool".to_owned());
-            let preview = truncate_chars(output.trim(), TOOL_OUTPUT_MAX_CHARS);
+            let preview = truncate_chars(output.trim(), TOOL_OUTPUT_MAX_CHARS, truncated);
             Some(format!("ToolError[{label}]: {preview}"))
         }
         AgentItemKind::Notice { text, is_error } => {
-            let clean = truncate_chars(text.trim(), TOOL_OUTPUT_MAX_CHARS);
+            let clean = truncate_chars(text.trim(), TOOL_OUTPUT_MAX_CHARS, truncated);
             if clean.is_empty() {
                 None
             } else if *is_error {
@@ -269,76 +270,92 @@ fn format_transcript_item(item: &AgentItem) -> Option<String> {
             }
         }
         AgentItemKind::Other { label, text } => {
-            let clean = truncate_chars(text.trim(), TOOL_OUTPUT_MAX_CHARS);
-            (!clean.is_empty()).then(|| format!("{}: {clean}", sanitize_text(label.trim())))
+            let clean = truncate_chars(text.trim(), TOOL_OUTPUT_MAX_CHARS, truncated);
+            (!clean.is_empty()).then(|| {
+                format!(
+                    "{}: {clean}",
+                    truncate_chars(label.trim(), TOOL_OUTPUT_MAX_CHARS, truncated)
+                )
+            })
         }
     }
 }
 
 fn format_transcript(items: &[AgentItem], budget: usize) -> (String, bool) {
-    let header = "## Agent Transcript Summary\n";
-    let mut first_user: Option<(usize, String)> = None;
-    let mut rendered: Vec<(usize, String)> = Vec::new();
-    for (idx, item) in items.iter().enumerate() {
-        if let Some(line) = format_transcript_item(item) {
-            if first_user.is_none() && matches!(item.kind, AgentItemKind::User { .. }) {
-                first_user = Some((idx, line.clone()));
-            }
-            rendered.push((idx, line));
-        }
-    }
-    if rendered.is_empty() {
-        return (String::new(), false);
-    }
+    const HEADER: &str = "## Agent Transcript Summary";
+    const OMITTED: &str = "\n...(earlier transcript items omitted)";
 
-    let mut used = header.len();
-    let mut selected_tail: Vec<(usize, String)> = Vec::new();
+    let first = items.iter().enumerate().find_map(|(idx, item)| {
+        let AgentItemKind::User { text } = &item.kind else {
+            return None;
+        };
+        let clean = sanitize_text(text.trim());
+        (!clean.trim().is_empty()).then(|| (idx, format!("User: {clean}")))
+    });
     let mut truncated = false;
+    let mut remaining = budget.saturating_sub(HEADER.len());
+    if let Some((_, request)) = &first {
+        let preview = request
+            .char_indices()
+            .nth("User: ".len() + 1500)
+            .map_or(request.len(), |(end, _)| end + 3);
+        let reserve = preview
+            .min(request.len())
+            .min(remaining.saturating_sub(1) / 2);
+        remaining = remaining.saturating_sub(1 + reserve);
+    }
 
-    let first_reserve = first_user
-        .as_ref()
-        .map(|(_, s)| s.len() + 2)
-        .unwrap_or(0)
-        .min(budget.saturating_sub(header.len()));
-
-    for (idx, line) in rendered.into_iter().rev() {
-        if first_user.as_ref().is_some_and(|(fi, _)| *fi == idx) {
+    let mut omitted = false;
+    let mut tail: Vec<String> = Vec::new();
+    for (idx, item) in items.iter().enumerate().rev() {
+        if first.as_ref().is_some_and(|(i, _)| *i == idx) {
             continue;
         }
-        let cost = line.len() + 2;
-        if used + first_reserve + cost > budget {
+        let Some(line) = format_transcript_item(item, &mut truncated) else {
+            continue;
+        };
+        if line.len() + 1 > remaining {
             truncated = true;
+            while remaining < OMITTED.len() {
+                let Some(oldest) = tail.pop() else { break };
+                remaining += oldest.len() + 1;
+            }
+            if remaining >= OMITTED.len() {
+                omitted = true;
+            }
             break;
         }
-        used += cost;
-        selected_tail.push((idx, line));
+        remaining -= line.len() + 1;
+        tail.push(line);
     }
-    selected_tail.reverse();
-
-    let mut out = String::from(header);
-    let mut seen_indices = HashSet::new();
-    if let Some((fi, line)) = first_user {
-        let (slice, t) = truncate_utf8_at_line_or_char(&line, budget.saturating_sub(out.len()));
-        truncated |= t;
-        out.push_str(slice);
+    if first.is_none() && tail.is_empty() && !omitted {
+        return (String::new(), truncated);
+    }
+    let mut out = String::from(HEADER);
+    if let Some((_, request)) = &first {
+        // Grow the opening preview only after protecting the recent suffix.
+        let suffix = tail.iter().map(|line| line.len() + 1).sum::<usize>()
+            + if omitted { OMITTED.len() } else { 0 };
+        let limit = budget.saturating_sub(HEADER.len() + 1 + suffix);
         out.push('\n');
-        seen_indices.insert(fi);
-    }
-    if truncated && !selected_tail.is_empty() {
-        out.push_str("...(earlier transcript items omitted)\n");
-    }
-    for (idx, line) in selected_tail {
-        if seen_indices.insert(idx) {
-            if out.len() + line.len() + 1 > budget {
-                truncated = true;
-                break;
-            }
-            out.push_str(&line);
-            out.push('\n');
+        if request.len() > limit {
+            let end = request.floor_char_boundary(limit.saturating_sub(3));
+            out.push_str(&request[..end]);
+            out.push_str("...");
+            truncated = true;
+        } else {
+            out.push_str(request);
         }
     }
-
-    (out.trim_end().to_owned(), truncated)
+    if omitted {
+        out.push_str(OMITTED);
+    }
+    for line in tail.iter().rev() {
+        out.push('\n');
+        out.push_str(line);
+    }
+    out.truncate(out.floor_char_boundary(budget));
+    (out, truncated)
 }
 
 fn status_label(s: GitFileStatus) -> &'static str {
@@ -447,6 +464,142 @@ fn format_diff(diff: &GitDiff, budget: usize) -> (String, usize, bool) {
 mod tests {
     use super::*;
     use thurm_proto::{GitDiffFile, TodoGroup, TodoItem, TodoListKey, TodoStatus};
+
+    fn item(kind: AgentItemKind) -> AgentItem {
+        AgentItem {
+            seq: 1,
+            timestamp_ms: None,
+            kind,
+        }
+    }
+
+    #[test]
+    fn transcript_omission_marker_does_not_displace_newest_turn() {
+        let items = [
+            item(AgentItemKind::User {
+                text: "original".into(),
+            }),
+            item(AgentItemKind::Thinking {
+                text: "private".into(),
+            }),
+            item(AgentItemKind::Assistant {
+                text: "old".repeat(50),
+            }),
+            item(AgentItemKind::Assistant {
+                text: "middle".repeat(8),
+            }),
+            item(AgentItemKind::User {
+                text: "follow up".into(),
+            }),
+            item(AgentItemKind::Assistant {
+                text: "latest 🦀".into(),
+            }),
+        ];
+        let expected = "## Agent Transcript Summary\nUser: original\n...(earlier transcript items omitted)\nUser: follow up\nAssistant: latest 🦀";
+        let budget = expected.len() + 26;
+        let (text, truncated) = format_transcript(&items, budget);
+        assert!(truncated);
+        assert_eq!(text, expected);
+        let (full, truncated) = format_transcript(&items, TRANSCRIPT_BUDGET_BYTES);
+        assert!(!truncated);
+        assert!(!full.contains("private"));
+        assert_eq!(format_transcript(&items, full.len()), (full.clone(), false));
+        for limit in 0..full.len() {
+            let (text, truncated) = format_transcript(&items, limit);
+            assert!(truncated);
+            assert!(text.len() <= limit);
+        }
+    }
+
+    #[test]
+    fn opening_preview_grows_only_after_recent_turns_fit() {
+        let items = [
+            item(AgentItemKind::User {
+                text: "x".repeat(8000),
+            }),
+            item(AgentItemKind::User {
+                text: "follow up".into(),
+            }),
+            item(AgentItemKind::Assistant {
+                text: "🦀".repeat(1500),
+            }),
+            item(AgentItemKind::Assistant {
+                text: "🌍".repeat(1500),
+            }),
+        ];
+        let (text, truncated) = format_transcript(&items, TRANSCRIPT_BUDGET_BYTES);
+        assert!(truncated);
+        assert_eq!(text.len(), TRANSCRIPT_BUDGET_BYTES);
+        assert!(text.contains(&"x".repeat(1501)));
+        assert!(text.ends_with(&format!(
+            "...\nUser: follow up\nAssistant: {}\nAssistant: {}",
+            "🦀".repeat(1500),
+            "🌍".repeat(1500)
+        )));
+    }
+
+    #[test]
+    fn clipping_only_a_tool_label_marks_the_bundle_truncated() {
+        let out = build_handoff_bundle(&HandoffBundleInput {
+            transcript_items: vec![
+                item(AgentItemKind::User {
+                    text: "check".into(),
+                }),
+                item(AgentItemKind::ToolCall {
+                    call_id: "1".into(),
+                    name: "x".repeat(TOOL_OUTPUT_MAX_CHARS + 1),
+                    summary: "ok".into(),
+                    detail: None,
+                    is_diff: false,
+                }),
+            ],
+            ..Default::default()
+        });
+        assert!(out.truncated);
+        assert!(out.prompt.ends_with(&format!(
+            "ToolCall[{}...]: ok",
+            "x".repeat(TOOL_OUTPUT_MAX_CHARS)
+        )));
+    }
+
+    #[test]
+    fn oversized_utf8_request_and_tool_name_leave_room_for_recent_turns() {
+        let out = build_handoff_bundle(&HandoffBundleInput {
+            transcript_items: vec![
+                item(AgentItemKind::User {
+                    text: "\x00".into(),
+                }),
+                item(AgentItemKind::User {
+                    text: format!("original\n{}", "🦀".repeat(5000)),
+                }),
+                item(AgentItemKind::Thinking {
+                    text: "private".into(),
+                }),
+                item(AgentItemKind::User {
+                    text: "follow up".into(),
+                }),
+                item(AgentItemKind::Assistant {
+                    text: "界".repeat(1500),
+                }),
+                item(AgentItemKind::ToolCall {
+                    call_id: "1".into(),
+                    name: "🦀".repeat(5000),
+                    summary: "latest".into(),
+                    detail: None,
+                    is_diff: false,
+                }),
+            ],
+            ..Default::default()
+        });
+        let (_, transcript) = out.prompt.split_once("\n\n").unwrap();
+        assert!(out.truncated);
+        assert_eq!(out.byte_len, out.prompt.len());
+        assert!(transcript.len() <= TRANSCRIPT_BUDGET_BYTES);
+        assert_eq!(transcript.matches("User: original").count(), 1);
+        assert!(transcript.contains("🦀...\nUser: follow up\nAssistant: 界"));
+        assert!(transcript.ends_with("...]: latest"));
+        assert!(!transcript.contains("private"));
+    }
 
     #[test]
     fn bundle_excludes_secrets_strips_controls_and_stays_under_budget() {
@@ -580,6 +733,10 @@ mod tests {
         assert!(!out.prompt.contains("verbose hidden reasoning"));
         assert!(out.prompt.contains("Implement auth"));
         assert!(out.prompt.contains("ToolError[cargo]:"));
-        assert!(!out.prompt.chars().any(|c| c.is_control() && c != '\n' && c != '\t'));
+        assert!(
+            !out.prompt
+                .chars()
+                .any(|c| c.is_control() && c != '\n' && c != '\t')
+        );
     }
 }
