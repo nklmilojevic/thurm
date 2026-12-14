@@ -2,7 +2,7 @@
 
 A user starts a task on desktop, approves a command on iPhone, continues with a different agent and asks a third agent to review the changes. Each device shows the same history, pending decisions and task status. The original session remains available if the new agent fails.
 
-This is a delivery plan. Checkboxes track releases, not work in progress.
+See the [managed chat guide](managed-chat.md) for host setup, supported controls and current limits. Checkboxes track released work.
 
 ## Starting point
 
