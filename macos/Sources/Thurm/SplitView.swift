@@ -1492,7 +1492,7 @@ final class TabContentView: NSView {
         setChatActive(target, for: pane, userInitiated: true)
     }
 
-    func syncAgentChatMode(for pane: PaneKey, info: PaneInfo?) {
+    func syncAgentChatMode(for pane: PaneKey, info: PaneInfo?, allowAutoActivate: Bool = true) {
         guard views[pane] != nil else { return }
         if info?.agent == nil {
             explicitTerminalPanes.remove(pane)
@@ -1503,7 +1503,8 @@ final class TabContentView: NSView {
             }
             return
         }
-        if SessionManager.shared.config.agentDefaultView == .chat,
+        if allowAutoActivate,
+           SessionManager.shared.config.agentDefaultView == .chat,
            canShowChat(pane),
            !explicitTerminalPanes.contains(pane),
            !chatPanes.contains(pane) {

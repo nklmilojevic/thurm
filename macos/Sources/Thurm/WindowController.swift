@@ -956,6 +956,15 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
     }
 
     private func syncTabMetadata(_ tab: TabItem) {
+        if window?.isVisible == true {
+            for key in tab.content.paneIds {
+                tab.content.syncAgentChatMode(
+                    for: key,
+                    info: SessionManager.shared.panes[key],
+                    allowAutoActivate: true
+                )
+            }
+        }
         tab.content.refreshHeaders()
         for (key, view) in tab.content.views {
             view.setProgress(TerminalView.shownProgress(SessionManager.shared.panes[key]))

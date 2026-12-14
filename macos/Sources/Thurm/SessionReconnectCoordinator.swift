@@ -382,16 +382,19 @@ extension SessionManager {
     }
 
     /// Reconciles local draft identity and agent chat mode with fresh post-reconnect `ListPanes`
-    /// snapshots before resubscribing chat panes.
+    /// snapshots before resubscribing chat panes. Hidden cached tabs and unselected/invisible tabs
+    /// reconcile existing Chat views without auto-activating Terminal-mode panes so reconnect does
+    /// not subscribe to or acknowledge unread background agents.
     func reconcileLocalPaneInfosAfterResync(_ infos: [PaneInfo]) {
         for info in infos where !info.key.isRemote {
             AgentStreamStore.shared.notePaneInfoUpdated(info)
             if let tab = tab(for: info.key) {
-                tab.content.syncAgentChatMode(for: info.key, info: info)
+                let isVisible = tab.isSelected && tab.windowController?.window?.isVisible == true
+                tab.content.syncAgentChatMode(for: info.key, info: info, allowAutoActivate: isVisible)
             } else {
                 for ws in workspaces where !isShown(ws) {
                     for tab in ws.cachedTabs ?? [] where tab.content.views[info.key] != nil {
-                        tab.content.syncAgentChatMode(for: info.key, info: info)
+                        tab.content.syncAgentChatMode(for: info.key, info: info, allowAutoActivate: false)
                     }
                 }
             }

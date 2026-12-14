@@ -4362,12 +4362,16 @@ extension ComposerDraftState {
         fileLoader: @escaping @Sendable (URL) -> Result<AgentPendingAttachment, AgentChatAttachmentError> = {
             AgentChatAttachmentBuilder.loadFileAttachment(at: $0)
         },
-        onError: @escaping @MainActor (String) -> Void
+        onError: @escaping @MainActor (String) -> Void,
+        onFinished: (@MainActor ([Task<Void, Never>]) -> Void)? = nil
     ) {
         let generation = draft.generation
         filePanelService.open(options: imageAttachmentOpenOptions) { [weak draft] urls in
-            guard let draft, draft.generation == generation, let urls, !urls.isEmpty else { return }
-            attach(
+            guard let draft, draft.generation == generation, let urls, !urls.isEmpty else {
+                onFinished?([])
+                return
+            }
+            let tasks = attach(
                 dataList: [],
                 urls: urls,
                 to: draft,
@@ -4375,6 +4379,7 @@ extension ComposerDraftState {
                 fileLoader: fileLoader,
                 onError: onError
             )
+            onFinished?(tasks)
         }
     }
 

@@ -563,6 +563,71 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertGreaterThan(mounted.composerDraft.generation, beforeGen)
     }
 
+    func testLocalReconnectDoesNotActivateOrAcknowledgeUnreadCachedTerminalTab() throws {
+        try requireMetal()
+        let cachedPane = PaneKey.local(9004)
+        let exitedChatPane = PaneKey.local(9005)
+        let manager = SessionManager.shared
+        let store = AgentStreamStore.shared
+
+        let savedWorkspaces = manager.workspaces
+        let cfg = AppConfig()
+        cfg.agentDefaultView = .chat
+        manager.config = cfg
+        manager.agentStreamCapabilityChecker = { _ in true }
+        store.hasCapability = { _, cap in cap == "agent-stream" }
+        store.isConnected = { _ in true }
+
+        var subscribedPanes: [PaneKey] = []
+        store.requestAsync = { obj, host, _, reply in
+            if let dict = obj as? [String: Any],
+               let payload = (dict["SubscribeAgent"] ?? dict["SubscribeAgentV2"]) as? [String: Any],
+               let id = payload["pane"] as? UInt64 {
+                subscribedPanes.append(PaneKey(host, id))
+            }
+            reply(nil)
+        }
+        store.sendOneWay = { _, _ in }
+
+        let cachedTab = TabItem(root: .leaf(cachedPane), focused: cachedPane, zoomed: nil)
+        cachedTab.unread = true
+        let exitedChatTab = TabItem(root: .leaf(exitedChatPane), focused: exitedChatPane, zoomed: nil)
+        let ws = Workspace(id: 99_904, name: "Cached Background")
+        manager.workspaces.append(ws)
+        defer {
+            ws.invalidateCachedTabs()
+            manager.workspaces = savedWorkspaces
+            store.clearPane(cachedPane)
+            store.clearPane(exitedChatPane)
+            manager.panes.removeValue(forKey: cachedPane)
+            manager.panes.removeValue(forKey: exitedChatPane)
+        }
+
+        // Seed one cached tab in Terminal mode with an unread agent, and another already in Chat
+        // mode whose agent has since exited back to a shell.
+        let unreadAgent = try makePaneInfo(id: cachedPane.id, agentKind: "claude", status: "NeedsInput", sessionId: "bg-s1")
+        let priorAgent = try makePaneInfo(id: exitedChatPane.id, agentKind: "codex", sessionId: "bg-s2")
+        manager.panes[cachedPane] = unreadAgent
+        manager.panes[exitedChatPane] = priorAgent
+        exitedChatTab.content.setChatActive(true, for: exitedChatPane, userInitiated: true)
+        subscribedPanes.removeAll()
+        ws.parkTabs([cachedTab, exitedChatTab], selected: 0)
+
+        XCTAssertFalse(cachedTab.content.isChatActive(cachedPane))
+        XCTAssertTrue(exitedChatTab.content.isChatActive(exitedChatPane))
+
+        // Reconcile after local reconnect: the cached Terminal-mode pane must stay in Terminal
+        // mode without subscribing or clearing unread, while the dead Chat view still closes.
+        let shellNow = try makePaneInfo(id: exitedChatPane.id, agentKind: nil)
+        manager.panes[exitedChatPane] = shellNow
+        manager.reconcileLocalPaneInfosAfterResync([unreadAgent, shellNow])
+
+        XCTAssertFalse(cachedTab.content.isChatActive(cachedPane))
+        XCTAssertTrue(cachedTab.unread)
+        XCTAssertFalse(subscribedPanes.contains(cachedPane))
+        XCTAssertFalse(exitedChatTab.content.isChatActive(exitedChatPane))
+    }
+
     func testStaleComposerCallbacksAreRejectedAfterSessionReset() async throws {
         @MainActor final class DeferredOpenPresenter: FilePanelPresenting {
             var pendingCompletion: (@MainActor ([URL]?) -> Void)?
@@ -579,6 +644,21 @@ final class AgentChatPaneTests: XCTestCase {
                 completion: @escaping @MainActor (URL?) -> Void
             ) {
                 completion(nil)
+            }
+        }
+
+        final class LockedCounter: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = 0
+            func increment() {
+                lock.lock()
+                value += 1
+                lock.unlock()
+            }
+            var count: Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return value
             }
         }
 
@@ -605,7 +685,22 @@ final class AgentChatPaneTests: XCTestCase {
         let presenter = DeferredOpenPresenter()
         let fileService = FilePanelService(presenter: presenter, keyWindowProvider: { nil })
         var reportedErrors: [String] = []
-        ComposerDraftState.presentImageFilePicker(for: draft, using: fileService) { reportedErrors.append($0) }
+        let pickerLoadCount = LockedCounter()
+        var stalePickerFinished = false
+        var stalePickerTasks: [Task<Void, Never>] = []
+        ComposerDraftState.presentImageFilePicker(
+            for: draft,
+            using: fileService,
+            fileLoader: { url in
+                pickerLoadCount.increment()
+                return AgentChatAttachmentBuilder.loadFileAttachment(at: url)
+            },
+            onError: { reportedErrors.append($0) },
+            onFinished: { tasks in
+                stalePickerFinished = true
+                stalePickerTasks = tasks
+            }
+        )
         XCTAssertNotNil(presenter.pendingCompletion)
 
         // Build a valid PNG fixture + invalid inputs so both .success and .failure branches execute.
@@ -688,8 +783,11 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertGreaterThan(draft.generation, startGen)
         XCTAssertTrue(draft.draftText.isEmpty)
 
-        // Complete the deferred file picker after the reset.
+        // Complete the deferred file picker after the reset and verify it never starts decoding.
         presenter.pendingCompletion?([validURL])
+        XCTAssertTrue(stalePickerFinished)
+        XCTAssertTrue(stalePickerTasks.isEmpty)
+        XCTAssertEqual(pickerLoadCount.count, 0)
 
         // Release all 6 blocked background loaders (4 attach + 2 drop) and deterministically await every completion.
         for _ in 0..<6 { releaseGate.signal() }
@@ -718,6 +816,25 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertTrue(draft.attachments.isEmpty)
         XCTAssertNil(draft.composerBannerError)
         XCTAssertTrue(reportedErrors.isEmpty)
+
+        // Current-generation file picker selection DOES invoke the loader and attach the image.
+        var currentPickerTasks: [Task<Void, Never>] = []
+        ComposerDraftState.presentImageFilePicker(
+            for: draft,
+            using: fileService,
+            fileLoader: { url in
+                pickerLoadCount.increment()
+                return AgentChatAttachmentBuilder.loadFileAttachment(at: url)
+            },
+            onError: { reportedErrors.append($0) },
+            onFinished: { currentPickerTasks = $0 }
+        )
+        presenter.pendingCompletion?([validURL])
+        XCTAssertEqual(currentPickerTasks.count, 1)
+        for task in currentPickerTasks { await task.value }
+        XCTAssertEqual(pickerLoadCount.count, 1)
+        XCTAssertEqual(draft.attachments.count, 1)
+        draft.attachments.removeAll()
 
         // Current-generation failed-send restoration still works normally.
         let currentGen = draft.generation
