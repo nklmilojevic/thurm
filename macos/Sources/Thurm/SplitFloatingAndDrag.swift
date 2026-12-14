@@ -325,9 +325,16 @@ extension TabContentView {
     /// focusing the frontmost (with `focusing`).
     func setFloatingHidden(_ hidden: Bool, focusing: Bool = true) {
         guard hidden != floatingHidden, !floating.isEmpty else { return }
+        let previouslyVisible = Set(visiblePaneIds)
         let refocus = hidden && isFloatingSurface(focusedSurface)
         floatingHidden = hidden
         layoutPanes()
+        if !hidden {
+            let newlyVisible = visiblePaneIds.filter { !previouslyVisible.contains($0) }
+            if !newlyVisible.isEmpty {
+                reconcileVisibleAgentChatModes(for: newlyVisible)
+            }
+        }
         window?.invalidateCursorRects(for: self)
         if refocus {
             if let tiledSurfaceFocus { focusSurface(tiledSurfaceFocus) }
@@ -547,6 +554,9 @@ extension TabContentView {
         if !on { floating.append(floating.remove(at: i)) }
         restack()
         layoutPanes()
+        if !on, let pane = surface.paneKey {
+            reconcileVisibleAgentChatModes(for: [pane])
+        }
         window?.invalidateCursorRects(for: self)
         if refocus, let next = shownCards.last?.surfaceKey ?? tiledSurfaceFocus { focusSurface(next) }
         SessionManager.shared.scheduleLayoutSave()

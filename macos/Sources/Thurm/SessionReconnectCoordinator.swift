@@ -325,6 +325,28 @@ extension SessionManager {
             tlog("resync: ListPanes failed")
             return
         }
+        guard applyLocalResyncPanes(infos) else {
+            sessionReady = false
+            restoreSession()
+            return
+        }
+        for c in liveControllers { c.updateTitle() }
+        currentController?.content.focusedView?.showToast("Reconnected")
+        TailscaleService.shared.refresh()
+        if let current = fetchLayoutVersioned() {
+            layoutRevision = current.rev
+        }
+        syncUiWindowState(force: true)
+        saveLayoutNow(force: true)
+        focusChanged()
+    }
+
+    /// Production local-resync sequence: updates `panes`, syncs permissions, snapshots active
+    /// local Chat panes before pruning vanished tabs (so sibling tabs promoted during removal are
+    /// not double-subscribed), reconciles fresh metadata, and resubscribes surviving terminals
+    /// and previously active Chat panes. Returns `false` when no live window remains.
+    @discardableResult
+    func applyLocalResyncPanes(_ infos: [PaneInfo], resubscribeTerminalViews: Bool = true) -> Bool {
         panes = panes.filter { $0.key.isRemote }
         for info in infos { panes[info.key] = info }
         PendingPermissionStore.shared.syncFromPanes(Array(panes.values), hostFilter: localHost)
@@ -347,34 +369,25 @@ extension SessionManager {
             ws.retainHiddenPanes { $0.isRemote || panes[$0] != nil }
         }
         reconcileLocalPaneInfosAfterResync(infos)
-        let live = liveControllers
-        if live.isEmpty {
-            sessionReady = false
-            restoreSession()
-            return
+        if liveControllers.isEmpty {
+            return false
         }
-        for t in liveTabs {
-            for view in t.content.views.values where !view.pane.isRemote {
-                view.resubscribe()
-            }
-        }
-        for ws in workspaces where !isShown(ws) {
-            for tab in ws.cachedTabs ?? [] {
-                for view in tab.content.views.values where !view.pane.isRemote {
+        if resubscribeTerminalViews {
+            for t in liveTabs {
+                for view in t.content.views.values where !view.pane.isRemote {
                     view.resubscribe()
+                }
+            }
+            for ws in workspaces where !isShown(ws) {
+                for tab in ws.cachedTabs ?? [] {
+                    for view in tab.content.views.values where !view.pane.isRemote {
+                        view.resubscribe()
+                    }
                 }
             }
         }
         resubscribeLocalChatPanes(previouslyActive: preReconcileChatPanes)
-        for c in live { c.updateTitle() }
-        currentController?.content.focusedView?.showToast("Reconnected")
-        TailscaleService.shared.refresh()
-        if let current = fetchLayoutVersioned() {
-            layoutRevision = current.rev
-        }
-        syncUiWindowState(force: true)
-        saveLayoutNow(force: true)
-        focusChanged()
+        return true
     }
 
     /// Snapshot of local panes currently in Chat mode across live and cached tabs.

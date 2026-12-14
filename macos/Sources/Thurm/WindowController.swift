@@ -1531,6 +1531,7 @@ final class TerminalWindowController: NSWindowController, NSWindowDelegate {
             pendingSidebarMatch = nil
             tabSplit?.match(pending)
         }
+        content.reconcileVisibleAgentChatModes()
         // A tab AppKit brings forward (the neighbour of one that closed) keeps the responder
         // it was left with: its sidebar, clicked to switch away, or none if never shown.
         // The terminal takes it back; the find bar's field, inside `content`, keeps it.

@@ -898,11 +898,16 @@ final class TabContentView: NSView {
 
     /// Runs a zoom change as a move: the surfaces glide from where they were to the new layout.
     private func transitionZoom(_ change: () -> Void) {
+        let previouslyVisible = Set(visiblePaneIds)
         transitionLayout {
             change()
             if let z = zoomedSurface, let view = surfaceView(for: z) {
                 addSubview(view, positioned: .below, relativeTo: chrome)
             }
+        }
+        let newlyVisible = visiblePaneIds.filter { !previouslyVisible.contains($0) }
+        if !newlyVisible.isEmpty {
+            reconcileVisibleAgentChatModes(for: newlyVisible)
         }
     }
 
@@ -1511,6 +1516,23 @@ final class TabContentView: NSView {
             setChatActive(true, for: pane, userInitiated: false)
         } else {
             refreshHeaders()
+        }
+    }
+
+    /// Reconciles Chat mode for currently visible panes (when the hosting window is visible) so
+    /// panes skipped while hidden behind a zoomed split, minimized/hidden floating card, or
+    /// inactive window apply `default_view = "chat"` once revealed while honoring explicit
+    /// Terminal overrides.
+    func reconcileVisibleAgentChatModes(for panes: [PaneKey]? = nil) {
+        guard window?.isVisible == true else { return }
+        let visible = Set(visiblePaneIds)
+        let candidates = panes ?? visiblePaneIds
+        for pane in candidates where visible.contains(pane) {
+            syncAgentChatMode(
+                for: pane,
+                info: SessionManager.shared.panes[pane],
+                allowAutoActivate: true
+            )
         }
     }
 

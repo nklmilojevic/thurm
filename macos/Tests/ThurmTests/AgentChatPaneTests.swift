@@ -679,14 +679,9 @@ final class AgentChatPaneTests: XCTestCase {
         // agents on both, with zoomedPane visible and hiddenSplitPane occluded behind the zoom.
         let visibleAgent = try makePaneInfo(id: zoomedPane.id, agentKind: "claude", sessionId: "vis-1")
         let hiddenAgent = try makePaneInfo(id: hiddenSplitPane.id, agentKind: "codex", status: "NeedsInput", sessionId: "hid-1")
-        manager.panes[zoomedPane] = visibleAgent
-        manager.panes[hiddenSplitPane] = hiddenAgent
         subscribedPanes.removeAll()
 
-        let priorChat = manager.localChatPaneIds()
-        XCTAssertTrue(priorChat.isEmpty)
-        manager.reconcileLocalPaneInfosAfterResync([visibleAgent, hiddenAgent])
-        manager.resubscribeLocalChatPanes(previouslyActive: priorChat)
+        XCTAssertTrue(manager.applyLocalResyncPanes([visibleAgent, hiddenAgent], resubscribeTerminalViews: false))
 
         // Visible pane auto-activates into Chat and subscribes exactly once (not twice).
         XCTAssertTrue(tab.content.isChatActive(zoomedPane))
@@ -695,6 +690,13 @@ final class AgentChatPaneTests: XCTestCase {
         // Pane hidden behind the zoomed split stays in Terminal mode and receives zero subscribe calls.
         XCTAssertFalse(tab.content.isChatActive(hiddenSplitPane))
         XCTAssertEqual(subscribedPanes.filter { $0 == hiddenSplitPane }.count, 0)
+
+        // Unzooming reveals hiddenSplitPane: deferred Chat mode activates and subscribes exactly
+        // once without needing another PaneInfo update.
+        tab.content.toggleZoom()
+        XCTAssertTrue(tab.content.isChatActive(hiddenSplitPane))
+        XCTAssertEqual(subscribedPanes.filter { $0 == hiddenSplitPane }.count, 1)
+        XCTAssertEqual(subscribedPanes.filter { $0 == zoomedPane }.count, 1)
     }
 
     func testSnapshotBeforePruningVanishedTabAvoidsDoubleSubscribingPromotedTab() throws {
@@ -740,18 +742,12 @@ final class AgentChatPaneTests: XCTestCase {
         }
 
         let siblingAgent = try makePaneInfo(id: promotedPane.id, agentKind: "claude", sessionId: "sib-1")
-        manager.panes.removeValue(forKey: vanishedPane)
-        manager.panes[promotedPane] = siblingAgent
         subscribedPanes.removeAll()
 
-        // Snapshot before pruning vanished tabs so a sibling tab auto-activated during tab removal
-        // is not subscribed a second time by resubscribeLocalChatPanes.
-        let priorChat = manager.localChatPaneIds()
-        XCTAssertTrue(priorChat.isEmpty)
-        store.clearPane(vanishedPane)
-        manager.removePaneFromUI(vanishedPane)
-        manager.reconcileLocalPaneInfosAfterResync([siblingAgent])
-        manager.resubscribeLocalChatPanes(previouslyActive: priorChat)
+        // Exercise the production local-resync sequence directly (snapshot -> prune vanished tabs
+        // -> reconcile -> resubscribe surviving chats) so moving the snapshot below removal breaks
+        // this test immediately.
+        XCTAssertTrue(manager.applyLocalResyncPanes([siblingAgent], resubscribeTerminalViews: false))
 
         XCTAssertTrue(siblingTab.content.isChatActive(promotedPane))
         XCTAssertEqual(subscribedPanes.filter { $0 == promotedPane }.count, 1)
