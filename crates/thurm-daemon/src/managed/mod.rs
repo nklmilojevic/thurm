@@ -150,6 +150,18 @@ impl ManagedChat {
     ) -> Result<String, String> {
         let _guard = self.admission.try_read().ok_or("managed chat upgrading")?;
         let engine = self.engine(|| self.initialize(state_dir))?;
+        // A local operator can stop admitting new work without restarting
+        // the daemon and losing an in-memory journal or interrupting turns.
+        if matches!(
+            request["op"].as_str(),
+            Some("start" | "submit" | "commit" | "delegate")
+        ) && request["receipt_only"] != true
+        {
+            match state_dir.join("managed-chat.paused").symlink_metadata() {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err("New turns are paused by the host".into()),
+            }
+        }
         let reply = engine.request(request, pane, client, local)?;
         let payload = serde_json::to_string(&reply).map_err(|e| e.to_string())?;
         if payload.len() > thurm_proto::MANAGED_CHAT_MAX_BYTES {

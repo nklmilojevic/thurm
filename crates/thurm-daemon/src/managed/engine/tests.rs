@@ -949,3 +949,45 @@ fn retry_only_recovers_an_existing_receipt_and_never_relaunches() {
     let threads = fresh.request(json!({"op":"list"}), None, 3, true).unwrap();
     assert_eq!(threads["threads"], json!([]));
 }
+
+#[test]
+fn live_pause_preserves_history_receipts_and_stop() {
+    let dir = Project::new();
+    let config = thurm_config::AgentsConfig {
+        managed_roots: vec![dir.0.clone()],
+        ..Default::default()
+    };
+    let manager = super::super::ManagedChat::new(&config);
+    let call = |req| manager.request(&dir.0, req, Some((1, dir.0.clone())), 1, true);
+    let mut start = mutation(json!({"op":"start","pane":1,"provider":"fake","text":"ask"}));
+    let original = call(start.clone()).unwrap();
+    let thread = &serde_json::from_str::<Value>(&original).unwrap()["thread"];
+    let id = &thread["id"];
+    wait(manager.engine.get().unwrap(), id, "waiting");
+    let marker = dir.0.join("managed-chat.paused");
+    std::fs::create_dir(&marker).unwrap();
+    for op in ["start", "submit", "commit", "delegate"] {
+        assert!(
+            call(mutation(json!({"op":op})))
+                .unwrap_err()
+                .contains("paused")
+        );
+    }
+    start["receipt_only"] = json!(true);
+    assert_eq!(call(start).unwrap(), original);
+    assert!(
+        call(json!({"op":"page","thread_id":id}))
+            .unwrap()
+            .contains("ask")
+    );
+    call(mutation(
+        json!({"op":"interrupt","thread_id":id,"turn_id":thread["turn_id"]}),
+    ))
+    .unwrap();
+    std::fs::remove_dir(marker).unwrap();
+    call(mutation(
+        json!({"op":"start","pane":1,"provider":"fake","text":"again"}),
+    ))
+    .unwrap();
+    manager.shutdown();
+}

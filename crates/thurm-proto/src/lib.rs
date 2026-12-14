@@ -253,7 +253,8 @@ pub const CAP_AGENT_STREAM: &str = "agent-stream";
 
 /// Hosts advertise this only when the peer may use managed chat. Clients
 /// must check it before sending a [`Request::ManagedChat`] to an older daemon.
-pub const CAP_MANAGED_CHAT: &str = "managed-chat-v1";
+/// v2 guarantees receipt-only queries never execute a missing mutation.
+pub const CAP_MANAGED_CHAT: &str = "managed-chat-v2";
 pub const MANAGED_CHAT_MAX_BYTES: usize = 4 * 1024 * 1024;
 
 /// The daemon answers [`Request::SubscribeAgentV2`], [`Request::AgentStreamPageV2`], and

@@ -15752,7 +15752,7 @@ fn managed_chat_is_opt_in_and_rechecks_authorization() {
         Arc::new(AtomicBool::new(false)),
     );
     let (client, rx) = daemon.add_client();
-    let hello = |offer: bool| {
+    let hello = |offer: Option<&str>| {
         let Response::Hello { capabilities, .. } = daemon
             .dispatch(
                 &client,
@@ -15760,7 +15760,7 @@ fn managed_chat_is_opt_in_and_rechecks_authorization() {
                     client: "chat-test".into(),
                     version: PROTOCOL_VERSION,
                     ui: false,
-                    capabilities: if offer { vec![thurm_proto::CAP_MANAGED_CHAT.into()] } else { vec![] },
+                    capabilities: offer.into_iter().map(String::from).collect(),
                 },
             )
             .unwrap()
@@ -15779,18 +15779,20 @@ fn managed_chat_is_opt_in_and_rechecks_authorization() {
             },
         )
     };
-    assert!(!hello(true));
+    assert!(!hello(Some(thurm_proto::CAP_MANAGED_CHAT)));
     assert!(list().is_err());
     *client.principal.lock() = Some(thurm_proto::Principal {
         kind: thurm_proto::PrincipalKind::WireGuard,
         ..Default::default()
     });
-    assert!(!hello(true));
+    assert!(!hello(Some(thurm_proto::CAP_MANAGED_CHAT)));
     client.principal.lock().as_mut().unwrap().node = Some("paired-key".into());
     assert!(list().is_err());
-    assert!(!hello(false));
+    assert!(!hello(None));
     assert!(list().is_err());
-    assert!(hello(true));
+    assert!(!hello(Some("managed-chat-v1")));
+    assert!(list().is_err());
+    assert!(hello(Some(thurm_proto::CAP_MANAGED_CHAT)));
     client.revoked.store(true, Ordering::Release);
     assert!(list().is_err());
     client.revoked.store(false, Ordering::Release);
@@ -15821,14 +15823,14 @@ fn managed_chat_is_opt_in_and_rechecks_authorization() {
     assert_eq!(data["threads"], serde_json::json!([]));
     daemon.config.write().agents.managed_remote = false;
     assert!(list().is_err());
-    assert!(!hello(true));
+    assert!(!hello(Some(thurm_proto::CAP_MANAGED_CHAT)));
     daemon.config.write().agents.managed_remote = true;
     client.share_pending.store(true, Ordering::Release);
-    assert!(!hello(true));
+    assert!(!hello(Some(thurm_proto::CAP_MANAGED_CHAT)));
     assert!(list().is_err());
     client.share_pending.store(false, Ordering::Release);
     client.share_authenticated.store(true, Ordering::Release);
-    assert!(!hello(true));
+    assert!(!hello(Some(thurm_proto::CAP_MANAGED_CHAT)));
     assert!(list().is_err());
     daemon.notify_shutdown();
     let _ = std::fs::remove_dir_all(root);
