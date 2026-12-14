@@ -4354,4 +4354,93 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertEqual(extremeStream.items.map(\.seq), Array(UInt64(201)...4700), "Disjoint backfill page must not create a hole")
         XCTAssertTrue(extremeStream.hasMore, "Pagination must stay available when a disjoint backfill page is skipped")
     }
+
+    func testQueuedResetWhileUnsubscribedDoesNotInvalidateSubsequentPreservedSubscription() {
+        let p1 = PaneKey.local(9001)
+        let store = AgentStreamStore.shared
+        store.clearPane(p1)
+        store.nowProvider = { 1200.0 }
+        store.deltaCoalesceInterval = 0.05
+        store.hasCapability = { _, cap in cap == "agent-stream" || cap == "agent-media" }
+        store.isConnected = { _ in true }
+
+        func makeItems(_ range: ClosedRange<UInt64>, prefix: String) -> [[String: Any]] {
+            range.map { seq in
+                [
+                    "seq": seq,
+                    "timestamp_ms": 2000 + seq,
+                    "kind": ["Assistant": ["text": "\(prefix)-\(seq)"]],
+                ] as [String: Any]
+            }
+        }
+        func makeSnapshot(range: ClosedRange<UInt64>, prefix: String, sessionId: String, hasMore: Bool) -> [String: Any] {
+            [
+                "AgentStreamV2": [
+                    "pane": p1.id,
+                    "supported": true,
+                    "agent_kind": "claude",
+                    "session_id": sessionId,
+                    "has_more": hasMore,
+                    "total_items": range.upperBound,
+                    "items": makeItems(range, prefix: prefix),
+                ]
+            ]
+        }
+
+        var subscribes = 0
+        var heldSubscribeCompletion: (@MainActor @Sendable (Any?) -> Void)?
+        store.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                subscribes += 1
+                if subscribes == 1 {
+                    completion(makeSnapshot(range: 1...20, prefix: "old", sessionId: "sess-old", hasMore: false))
+                } else {
+                    // Hold the new subscription reply until after the frame-coalesce window elapses.
+                    heldSubscribeCompletion = completion
+                }
+                return
+            }
+            completion(nil)
+        }
+
+        // 1. Load initial transcript, then switch to Terminal (unsubscribed, stream retained).
+        store.subscribe(p1, preserveHistory: false)
+        let stream = store.stream(for: p1)
+        XCTAssertEqual(stream.items.map(\.seq), Array(UInt64(1)...20))
+        store.unsubscribe(p1)
+
+        // 2. While unsubscribed, a reset delta with a shorter tail [1...2] arrives and queues behind
+        // the frame timer because the pane's stream is still retained.
+        store.applyEvent(
+            name: "AgentStreamV2",
+            payload: [
+                "pane": p1.id,
+                "supported": true,
+                "agent_kind": "claude",
+                "session_id": "sess-new",
+                "reset": true,
+                "has_more": false,
+                "total_items": 2,
+                "items": makeItems(1...2, prefix: "new"),
+            ],
+            host: p1.host
+        )
+        XCTAssertTrue(store.hasPendingDeltas(for: p1), "Reset delta should be queued behind the frame timer")
+
+        // 3. Reopen Chat before the timer fires: subscribe must drain the pending reset before
+        // allocating its generation so the pending timer cannot invalidate the new subscription.
+        store.subscribe(p1, preserveHistory: true)
+        XCTAssertFalse(store.hasPendingDeltas(for: p1), "subscribe must drain queued deltas before allocating its generation")
+        XCTAssertNotNil(heldSubscribeCompletion)
+        XCTAssertEqual(stream.sessionId, "sess-new")
+        XCTAssertEqual(stream.items.map(\.seq), [1, 2])
+
+        // 4. Let the original 0.05s frame timer window pass, then deliver the held SubscribeAgentV2
+        // snapshot containing newer turns [1...5]. It must apply cleanly (not be rejected as stale).
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        heldSubscribeCompletion?(makeSnapshot(range: 1...5, prefix: "new", sessionId: "sess-new", hasMore: false))
+        XCTAssertEqual(stream.sessionId, "sess-new")
+        XCTAssertEqual(stream.items.map(\.seq), [1, 2, 3, 4, 5])
+        XCTAssertEqual(stream.items.last?.kind, .assistant(text: "new-5"))
+    }
 }

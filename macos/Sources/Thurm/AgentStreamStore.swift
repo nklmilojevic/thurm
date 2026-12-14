@@ -737,6 +737,9 @@ final class AgentStreamStore: ObservableObject {
     func subscribe(_ pane: PaneKey, limit: UInt32 = 200, preserveHistory: Bool = false) {
         let s = stream(for: pane)
         _ = paneState(for: pane)
+        if pendingDeltas[pane] != nil {
+            flushPendingDeltas(for: pane)
+        }
         endBackfill(for: pane, clearSavedContext: !preserveHistory)
         let bridgeGen = (resumeBridgeGeneration[pane] ?? 0) &+ 1
         resumeBridgeGeneration[pane] = bridgeGen
@@ -1165,8 +1168,6 @@ final class AgentStreamStore: ObservableObject {
         guard let s = streams[pane] ?? (subscribedPanes.contains(pane) ? stream(for: pane) : nil) else { return }
         lastDeltaFlushTime[pane] = nowProvider()
         if pending.reset {
-            endBackfill(for: pane, clearSavedContext: true)
-            resumeBridgeGeneration[pane, default: 0] &+= 1
             paneStates[pane]?.resetSuppressedToolSeq()
         }
         s.applyDelta(pending)
