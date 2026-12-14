@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import QuartzCore
 
 /// Validates paths and working directories passed to `Request::NvimOpen` and Neovim spawn fallbacks,
@@ -107,7 +108,17 @@ final class SessionManager: NSObject, CoreDelegate {
     var undoCloseHostEpochs: [HostId: Int] = [:]
     var undoCloseGlobalEpoch = 0
     /// Every pane of every connected daemon (a disconnected host's keep their last state).
-    var panes: [PaneKey: PaneInfo] = [:]
+    var panes: [PaneKey: PaneInfo] = [:] {
+        didSet { paneChanges.send() }
+    }
+    private let paneChanges = PassthroughSubject<Void, Never>()
+
+    func chatSourceChanges(for pane: PaneKey) -> some Publisher<Void, Never> {
+        paneChanges.prepend(())
+            .map { [unowned self] in self.hasChatSource(for: pane) }
+            .removeDuplicates()
+            .map { _ in () }
+    }
     /// Panes whose current agent state is on the Dock badge but the user has seen.
     var seenAlerts: Set<PaneKey> = []
     private weak var lastKeyController: TerminalWindowController?
@@ -208,9 +219,12 @@ final class SessionManager: NSObject, CoreDelegate {
     var agentStreamCapabilityChecker: @MainActor (HostId) -> Bool = { Core.shared.hasCapability($0, "agent-stream") }
 
     func supportsAgentChat(for pane: PaneKey) -> Bool {
+        hasChatSource(for: pane) && agentStreamCapabilityChecker(pane.host)
+    }
+
+    private func hasChatSource(for pane: PaneKey) -> Bool {
         guard let info = panes[pane], info.alive, let agent = info.agent else { return false }
-        guard PaneAgentStream.isTranscriptCapable(agentKind: agent.kind) else { return false }
-        return agentStreamCapabilityChecker(pane.host)
+        return PaneAgentStream.isTranscriptCapable(agentKind: agent.kind)
     }
 
     private override init() {

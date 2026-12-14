@@ -146,6 +146,21 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertEqual(states, [true, false, true, false, true])
     }
 
+    func testHandoffMenuTracksLocalResyncWithoutPaneEvents() throws {
+        let pane = PaneKey.local(9001)
+        let sm = SessionManager.shared
+        sm.agentStreamCapabilityChecker = { _ in true }
+        AgentStreamStore.shared.isConnected = { _ in true }
+        sm.panes[pane] = try makePaneInfo(id: pane.id, agentKind: nil)
+        var states: [Bool] = []
+        let subscription = AgentChatHandoffMenu(pane: pane).availability().sink { states.append($0) }
+        defer { subscription.cancel() }
+        sm.panes = sm.panes.filter { $0.key.isRemote }
+        sm.panes[pane] = try makePaneInfo(id: pane.id, agentKind: "codex")
+        sm.panes = sm.panes.filter { $0.key.isRemote }
+        XCTAssertEqual(states, [false, true, false])
+    }
+
     func testHandoffMenuRechecksSourceBeforeOpeningSheet() throws {
         let pane = PaneKey.local(9001)
         let sm = SessionManager.shared

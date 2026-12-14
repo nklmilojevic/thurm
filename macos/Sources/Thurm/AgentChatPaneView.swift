@@ -3960,10 +3960,7 @@ struct AgentChatHandoffMenu: View {
         let hostChanges = core.connectionDidChange
             .filter { [pane] in $0 == pane.host }
             .map { _ in () }
-        return AgentStreamStore.shared.$paneInfoRevision
-            .map { [pane] in $0[pane] }
-            .removeDuplicates()
-            .map { _ in () }
+        return SessionManager.shared.chatSourceChanges(for: pane)
             .merge(with: hostChanges)
             .map { isAvailable }
             .removeDuplicates()
