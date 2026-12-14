@@ -273,6 +273,39 @@ struct ManagedChatView: View {
         }
     }
 
+    private var permissions: some View {
+        let standard = chat.metadata?.permission ?? "Host standard (details unavailable)"
+        let full = "Full Access · Never ask"
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                if chat.showsAccessPicker {
+                    Picker("Permissions", selection: Binding(get: { chat.codexFullAccess }, set: chat.chooseFullAccess)) {
+                        Text(standard).tag(false)
+                        Text(full).tag(true).disabled(!chat.allowsFullAccess)
+                    }
+                    .disabled(chat.busy || chat.canRetry || chat.needsOutcomeCheck)
+                } else {
+                    Text("Permissions · " + (chat.codexFullAccess ? full : standard))
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if chat.supports("catalog") {
+                    Button("Refresh host details", systemImage: "arrow.clockwise") {
+                        chat.refresh = UUID()
+                    }.labelStyle(.iconOnly).help("Refresh host details")
+                }
+            }
+            if chat.showsAccessPicker && !chat.allowsFullAccess {
+                Text("To enable Full Access, set agents.managed_codex_full_access = true on the host.")
+                    .font(.caption).textSelection(.enabled)
+            }
+            if chat.codexFullAccess {
+                Label("Commands can access files outside the project and the network without approval, including commands from authorized managed devices.",
+                      systemImage: "exclamationmark.triangle")
+                    .font(.caption).fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
     private var composer: some View {
         VStack(alignment: .leading, spacing: 6) {
             if chat.catalog != nil && chat.provider?.available != true {
@@ -295,14 +328,8 @@ struct ManagedChatView: View {
                     Button("Edit queued prompt") { chat.restoreQueued() }
                 }
             }
-            if chat.supports("catalog") {
-                HStack {
-                    Text(chat.metadata.map { "Host permissions · " + $0.permission } ?? "Host details unavailable")
-                        .font(.caption).foregroundStyle(.secondary)
-                    Button("Refresh host details", systemImage: "arrow.clockwise") {
-                        chat.refresh = UUID()
-                    }.labelStyle(.iconOnly).help("Refresh host details")
-                }
+            if chat.supports("catalog") || chat.showsAccessPicker || chat.thread?.provider == "codex" {
+                permissions
             }
             if let queue = chat.serverQueue, !queue.entries.isEmpty {
                 ManagedQueueControls(chat: chat, queue: queue).id(queue.threadId)

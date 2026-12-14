@@ -16,6 +16,7 @@ struct ManagedThread: Decodable, Identifiable, Equatable {
     let seq, pane: UInt64
     var pin, archived, unread: Bool?
     var queueCount: Int?
+    var codexFullAccess: Bool?
     var observedTurn: String? { turnId?.isEmpty == false ? turnId : nil }
     var active: Bool { status == "running" || status == "waiting" }
 }
@@ -82,6 +83,7 @@ struct ManagedRequest {
     private var body: [String: Any]
     var payload: String { JSON.encode(body) }
     var isReceiptLookup: Bool { body["receipt_only"] as? Bool == true }
+    var requestsFullAccess: Bool { body["codex_full_access"] as? Bool == true }
     var isMutation: Bool { body["operation_id"] != nil }
 
     func receiptLookup() -> Self {
@@ -360,6 +362,26 @@ final class ManagedChat {
     private let defaults: UserDefaults
     private var providerKey: String { "chat.provider.\(pane.host)" }
 
+    private var accessKey: String { "chat.codexFullAccess.\(pane.host)" }
+    private var prefersFullAccess = true
+
+    var showsAccessPicker: Bool {
+        thread == nil && provider?.id == "codex" && supports("codex_access")
+    }
+
+    var allowsFullAccess: Bool { showsAccessPicker && supports("codex_full_access") }
+
+    var codexFullAccess: Bool {
+        if let thread { return thread.provider == "codex" && thread.codexFullAccess == true }
+        return allowsFullAccess && prefersFullAccess
+    }
+
+    func chooseFullAccess(_ full: Bool) {
+        guard allowsFullAccess, !busy, !canRetry, !needsOutcomeCheck else { return }
+        prefersFullAccess = full
+        defaults.set(full, forKey: accessKey)
+    }
+
     func chooseProvider(_ id: String) {
         guard thread == nil, !busy, !canRetry,
               catalog?.providers.contains(where: { $0.id == id && $0.available }) == true else { return }
@@ -371,6 +393,7 @@ final class ManagedChat {
     func restoreProvider() {
         guard let catalog, !busy, !canRetry, imageImport == nil,
               providerId.isEmpty || (thread == nil && draft == ManagedDraft() && model.isEmpty) else { return }
+        prefersFullAccess = defaults.object(forKey: accessKey) as? Bool ?? true
         let preferred = defaults.string(forKey: providerKey)
         providerId = catalog.providers.first { $0.available && $0.id == preferred }?.id
             ?? catalog.providers.first(where: \.available)?.id ?? ""
@@ -687,6 +710,9 @@ final class ManagedChat {
             guard let self else { return }
             defer { busy = false }
             do {
+                if request.requestsFullAccess && !allowsFullAccess {
+                    throw ManagedFailure("Full Access is no longer available on this host. Check conversation history.")
+                }
                 let response = try ManagedRequest.decode(await transport(request), as: type)
                 guard origin == thread?.id else { return }
                 revision &+= 1
@@ -774,6 +800,7 @@ final class ManagedChat {
         else {
             fields["pane"] = pane.number
             fields["provider"] = provider.id
+            if codexFullAccess { fields["codex_full_access"] = true }
             if !model.isEmpty { fields["model"] = model }
         }
         let op = thread == nil ? "start" : steer ? "steer" : "submit"
