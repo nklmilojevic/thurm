@@ -263,11 +263,29 @@ final class ComposerDraftState {
     var draftText = ""
     var attachments: [AgentPendingAttachment] = []
     var composerBannerError: String? = nil
+    @ObservationIgnored private(set) var generation: UInt64 = 0
 
     func clear() {
+        generation &+= 1
         draftText = ""
         attachments = []
         composerBannerError = nil
+    }
+
+    func restoreFailedSend(
+        text: String,
+        attachments: [AgentPendingAttachment],
+        errorMessage: String,
+        expectedGeneration: UInt64
+    ) {
+        guard generation == expectedGeneration else { return }
+        composerBannerError = errorMessage
+        AgentChatDraftRestorePolicy.restore(
+            failedText: text,
+            failedAttachments: attachments,
+            intoDraft: &draftText,
+            attachments: &self.attachments
+        )
     }
 }
 
@@ -683,6 +701,7 @@ final class AgentChatPaneController: NSViewController, @preconcurrency QLPreview
         let scope = AgentStreamStore.shared.mediaScope(for: pane, media: media)
         let fetcher = AgentStreamStore.shared.mediaFetcher(for: pane)
         let paneKey = pane
+        let draftGeneration = viewModel.composerDraft.generation
         Task { @MainActor [weak self] in
             guard let self, !self.isTornDown else { return }
             do {
@@ -697,6 +716,7 @@ final class AgentChatPaneController: NSViewController, @preconcurrency QLPreview
                     self.presentQuickLookURL(tempURL, isTemporary: true)
                 }
             } catch {
+                guard self.viewModel.composerDraft.generation == draftGeneration else { return }
                 self.viewModel.composerDraft.composerBannerError = "Quick Look could not load \(media.displayTitle)."
             }
         }
@@ -1535,7 +1555,9 @@ private struct AgentChatBottomStackView: View {
                     chrome: currentChrome,
                     typography: currentTypography,
                     onSendNow: {
+                        let generation = draftState.generation
                         store.sendQueuedPromptNow(pane: pane) { result in
+                            guard draftState.generation == generation else { return }
                             if case .failure(let err) = result {
                                 draftState.composerBannerError = err.message
                             }
@@ -1575,7 +1597,9 @@ private struct AgentChatBottomStackView: View {
                 onError: ComposerDraftState.makeErrorReporter(for: draftState),
                 onSend: handleSendOrQueue,
                 onInterrupt: {
+                    let generation = draftState.generation
                     store.interruptAgent(pane: pane) { err in
+                        guard draftState.generation == generation else { return }
                         if let err { draftState.composerBannerError = err }
                     }
                 },
@@ -1635,14 +1659,14 @@ private struct AgentChatBottomStackView: View {
         draftState.draftText = ""
         draftState.attachments = []
         onScrollToBottom()
+        let generation = draftState.generation
         store.sendPrompt(pane: pane, text: text, attachments: attachments) { result in
             if case .failure(let err) = result {
-                draftState.composerBannerError = err.message
-                AgentChatDraftRestorePolicy.restore(
-                    failedText: text,
-                    failedAttachments: attachments,
-                    intoDraft: &draftState.draftText,
-                    attachments: &draftState.attachments
+                draftState.restoreFailedSend(
+                    text: text,
+                    attachments: attachments,
+                    errorMessage: err.message,
+                    expectedGeneration: generation
                 )
             }
         }
@@ -4388,8 +4412,9 @@ extension ComposerDraftState {
         using filePanelService: FilePanelService = .shared,
         onError: @escaping @MainActor (String) -> Void
     ) {
+        let generation = draft.generation
         filePanelService.open(options: imageAttachmentOpenOptions) { [weak draft] urls in
-            guard let draft, let urls, !urls.isEmpty else { return }
+            guard let draft, draft.generation == generation, let urls, !urls.isEmpty else { return }
             attach(dataList: [], urls: urls, to: draft, onError: onError)
         }
     }
@@ -4400,12 +4425,13 @@ extension ComposerDraftState {
         to draft: ComposerDraftState,
         onError: @escaping @MainActor (String) -> Void
     ) {
+        let generation = draft.generation
         for url in urls where url.isFileURL {
             Task { @MainActor [weak draft] in
                 let outcome = await Task.detached(priority: .userInitiated) {
                     AgentChatAttachmentBuilder.loadFileAttachment(at: url)
                 }.value
-                guard let draft else { return }
+                guard let draft, draft.generation == generation else { return }
                 switch outcome {
                 case .success(let item):
                     draft.attachments.append(item)
@@ -4420,7 +4446,7 @@ extension ComposerDraftState {
                 let outcome = await Task.detached(priority: .userInitiated) {
                     AgentChatAttachmentBuilder.loadMemoryAttachment(data: data, filename: filename)
                 }.value
-                guard let draft else { return }
+                guard let draft, draft.generation == generation else { return }
                 switch outcome {
                 case .success(let item):
                     draft.attachments.append(item)

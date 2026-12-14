@@ -93,6 +93,38 @@ class NotesTest(unittest.TestCase):
         self.assertEqual(len(entries), tip_notes.MAX_ENTRIES + 1)
         self.assertIn("[7 more](https://github.com/owner/thurm/compare/", entries[-1])
 
+    def test_managed_chat_removal_warning_only_appears_in_transition_tip(self):
+        # Ordinary Tip ranges do not show the managed-chat transition warning.
+        before = self.notes(self.previous)
+        self.assertNotIn("Upgrading from a managed-chat build", before)
+
+        # Transition Tip containing the revert commit (squash or PR merge) includes the export warning.
+        git(self.dir, "commit", "-q", "--allow-empty", "-m",
+            "revert(chat): remove parallel managed chat stack (#723)")
+        transition = git(self.dir, "rev-parse", "HEAD")
+        self.head = transition
+        transition_notes = self.notes(self.previous)
+        self.assertIn("Upgrading from a managed-chat build", transition_notes)
+        self.assertIn("thurm chat list", transition_notes)
+        self.assertIn("thurm --json chat page THREAD --after SEQ", transition_notes)
+        self.assertIn("https://docs.thurm.rs/agents/#upgrading-from-managed-chat", transition_notes)
+
+        # Merge-commit PR title form is also detected.
+        pr_items = [(
+            "a" * 40,
+            "Merge pull request #723 from owner/revert/managed-chat",
+            "revert(chat): remove parallel managed chat stack\n",
+        )]
+        pr_notes = tip_notes.render(REPO, transition, self.previous, pr_items)
+        self.assertIn("Upgrading from a managed-chat build", pr_notes)
+
+        # Subsequent Tips after the `tip` tag moves past the transition omit the warning.
+        git(self.dir, "commit", "-q", "--allow-empty", "-m", "feat: later change")
+        self.head = git(self.dir, "rev-parse", "HEAD")
+        after_notes = self.notes(transition)
+        self.assertNotIn("Upgrading from a managed-chat build", after_notes)
+        self.assertIn("later change", after_notes)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -441,6 +441,192 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertTrue(afterClose.composerDraft.draftText.isEmpty)
     }
 
+    func testMountedDraftRemainsTrackedAcrossHostDisconnectAndClearsOnReconnectSessionChange() throws {
+        let host: HostId = "devbox"
+        let pane = PaneKey(host, 42)
+        let manager = SessionManager.shared
+        let store = AgentStreamStore.shared
+        defer {
+            store.discardTerminalDrafts(for: host)
+            manager.panes.removeValue(forKey: pane)
+        }
+
+        func makeRemotePane(agentKind: String?, sessionId: String?) throws -> PaneInfo {
+            var json: [String: Any] = [
+                "id": pane.id,
+                "title": "Remote \(pane.id)",
+                "alive": true,
+                "cwd": "/srv/repo",
+            ]
+            if let agentKind {
+                var agent: [String: Any] = [
+                    "kind": agentKind,
+                    "name": agentKind.capitalized,
+                    "status": "Idle",
+                    "message": "Ready",
+                ]
+                if let sessionId { agent["session_id"] = sessionId }
+                json["agent"] = agent
+            }
+            return try XCTUnwrap(PaneInfo(json: json, host: host))
+        }
+
+        let initial = try makeRemotePane(agentKind: "claude", sessionId: "remote-s1")
+        manager.panes[pane] = initial
+        let mounted = AgentChatPaneViewModel(pane: pane)
+        let att = AgentPendingAttachment(filename: "screen.png", mimeType: "image/png", byteCount: 32)
+        mounted.composerDraft.draftText = "Draft before disconnect"
+        mounted.composerDraft.attachments = [att]
+        let initialGeneration = mounted.composerDraft.generation
+
+        // Transient host disconnect (clearHost) must keep tracking the mounted draft.
+        store.clearHost(host)
+        XCTAssertTrue(store.terminalComposerDraft(for: pane) === mounted.composerDraft)
+        XCTAssertEqual(mounted.composerDraft.draftText, "Draft before disconnect")
+        XCTAssertEqual(mounted.composerDraft.generation, initialGeneration)
+
+        // Same-session reconnect preserves draft text, attachments, and generation.
+        store.notePaneInfoUpdated(initial)
+        XCTAssertEqual(mounted.composerDraft.draftText, "Draft before disconnect")
+        XCTAssertEqual(mounted.composerDraft.attachments, [att])
+        XCTAssertEqual(mounted.composerDraft.generation, initialGeneration)
+
+        // Disconnect again, then reconnect into a different session on the same pane ID:
+        // the still-mounted draft must clear and bump its generation.
+        store.clearHost(host)
+        let reconnectedNewSession = try makeRemotePane(agentKind: "claude", sessionId: "remote-s2")
+        manager.panes[pane] = reconnectedNewSession
+        store.notePaneInfoUpdated(reconnectedNewSession)
+        XCTAssertTrue(mounted.composerDraft.draftText.isEmpty)
+        XCTAssertTrue(mounted.composerDraft.attachments.isEmpty)
+        XCTAssertNil(mounted.composerDraft.composerBannerError)
+        XCTAssertGreaterThan(mounted.composerDraft.generation, initialGeneration)
+
+        // Permanent host removal clears and detaches the stored draft.
+        mounted.composerDraft.draftText = "Removed host draft"
+        let beforeRemoveGen = mounted.composerDraft.generation
+        store.discardTerminalDrafts(for: host)
+        XCTAssertTrue(mounted.composerDraft.draftText.isEmpty)
+        XCTAssertGreaterThan(mounted.composerDraft.generation, beforeRemoveGen)
+        XCTAssertFalse(store.terminalComposerDraft(for: pane) === mounted.composerDraft)
+    }
+
+    func testStaleComposerCallbacksAreRejectedAfterSessionReset() async throws {
+        @MainActor final class DeferredOpenPresenter: FilePanelPresenting {
+            var pendingCompletion: (@MainActor ([URL]?) -> Void)?
+            func presentOpen(
+                options: FilePanelService.OpenOptions,
+                mode: FilePanelService.PresentationMode,
+                completion: @escaping @MainActor ([URL]?) -> Void
+            ) {
+                pendingCompletion = completion
+            }
+            func presentSave(
+                options: FilePanelService.SaveOptions,
+                mode: FilePanelService.PresentationMode,
+                completion: @escaping @MainActor (URL?) -> Void
+            ) {
+                completion(nil)
+            }
+        }
+
+        let pane = PaneKey.local(9002)
+        let manager = SessionManager.shared
+        let store = AgentStreamStore.shared
+        defer {
+            store.clearPane(pane)
+            manager.panes.removeValue(forKey: pane)
+        }
+
+        manager.panes[pane] = try makePaneInfo(id: pane.id, agentKind: "codex", sessionId: "s1")
+        let vm = AgentChatPaneViewModel(pane: pane)
+        let draft = vm.composerDraft
+        let startGen = draft.generation
+
+        // Recreating the view model on the same session preserves generation and draft.
+        draft.draftText = "Keep across toggle"
+        let toggled = AgentChatPaneViewModel(pane: pane)
+        XCTAssertTrue(toggled.composerDraft === draft)
+        XCTAssertEqual(toggled.composerDraft.generation, startGen)
+        XCTAssertEqual(toggled.composerDraft.draftText, "Keep across toggle")
+
+        // 1. Capture generation for an in-flight failed send, an open file picker, and async attach loads.
+        let presenter = DeferredOpenPresenter()
+        let fileService = FilePanelService(presenter: presenter, keyWindowProvider: { nil })
+        var reportedErrors: [String] = []
+        ComposerDraftState.presentImageFilePicker(for: draft, using: fileService) { reportedErrors.append($0) }
+        XCTAssertNotNil(presenter.pendingCompletion)
+
+        // Start async memory & file attachment loads (both valid PNGs and invalid payloads) so we
+        // verify neither `.success` attachments nor `.failure` errors leak after a session reset.
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("thurm-stale-attach-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let cs = CGColorSpaceCreateDeviceRGB()
+        let ctx = try XCTUnwrap(CGContext(
+            data: nil,
+            width: 4,
+            height: 4,
+            bitsPerComponent: 8,
+            bytesPerRow: 16,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ))
+        let cgImage = try XCTUnwrap(ctx.makeImage())
+        let rep = NSBitmapImageRep(cgImage: cgImage)
+        let validPNG = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+        let validURL = tmpDir.appendingPathComponent("valid.png")
+        try validPNG.write(to: validURL)
+
+        let missingURL = tmpDir.appendingPathComponent("missing.png")
+        ComposerDraftState.attach(
+            dataList: [validPNG, Data([0x00, 0x01, 0x02])],
+            urls: [validURL, missingURL],
+            to: draft,
+            onError: { reportedErrors.append($0) }
+        )
+
+        // Trigger a session reset before any async callback finishes.
+        let nextSession = try makePaneInfo(id: pane.id, agentKind: "codex", sessionId: "s2")
+        manager.panes[pane] = nextSession
+        store.notePaneInfoUpdated(nextSession)
+        XCTAssertGreaterThan(draft.generation, startGen)
+        XCTAssertTrue(draft.draftText.isEmpty)
+
+        // Complete the deferred picker with a valid PNG URL after the reset.
+        presenter.pendingCompletion?([validURL])
+
+        // Allow detached attach tasks to settle.
+        try await Task.sleep(for: .milliseconds(150))
+
+        // Attempt stale failed-send restoration from the previous generation.
+        let staleAtt = AgentPendingAttachment(filename: "old.png", mimeType: "image/png", byteCount: 16)
+        draft.restoreFailedSend(
+            text: "Old session message",
+            attachments: [staleAtt],
+            errorMessage: "Old session failure",
+            expectedGeneration: startGen
+        )
+
+        XCTAssertTrue(draft.draftText.isEmpty)
+        XCTAssertTrue(draft.attachments.isEmpty)
+        XCTAssertNil(draft.composerBannerError)
+        XCTAssertTrue(reportedErrors.isEmpty)
+
+        // Current-generation failed-send restoration still works normally.
+        let currentGen = draft.generation
+        draft.restoreFailedSend(
+            text: "Current session message",
+            attachments: [staleAtt],
+            errorMessage: "Current error",
+            expectedGeneration: currentGen
+        )
+        XCTAssertEqual(draft.draftText, "Current session message")
+        XCTAssertEqual(draft.attachments, [staleAtt])
+        XCTAssertEqual(draft.composerBannerError, "Current error")
+    }
+
     func testHiddenHeadersModeShowsFloatingTerminalEscapePill() throws {
         try requireMetal()
         let p1 = PaneKey.local(9001)

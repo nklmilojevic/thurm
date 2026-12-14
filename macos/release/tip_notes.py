@@ -15,6 +15,17 @@ import sys
 
 MAX_ENTRIES = 50
 MERGE_PR = re.compile(r"^Merge pull request #(\d+) from ")
+MANAGED_CHAT_REMOVAL_MARKER = "remove parallel managed chat stack"
+MANAGED_CHAT_UPGRADE_WARNING = (
+    "> **Upgrading from a managed-chat build:** Parallel managed chat (`thurm chat`, "
+    "`managed-chat/state.seal`) has been removed in favor of terminal-native agent chat. "
+    "Before replacing the app or restarting an older daemon, finish or stop active turns "
+    "and save needed transcripts privately with the old CLI (`thurm chat list` and "
+    "`thurm --json chat page THREAD --after SEQ` until `more` is `false`). "
+    "Memory-only threads disappear on restart, and terminal panes do not import managed "
+    "journals. See the [Upgrading from managed chat guide]"
+    "(https://docs.thurm.rs/agents/#upgrading-from-managed-chat)."
+)
 
 
 def commits(sha, since=None, limit=None):
@@ -44,8 +55,23 @@ def entry(repo, h, subject, body):
     return f"- {subject} ([`{h[:7]}`](https://github.com/{repo}/commit/{h}))"
 
 
+def includes_managed_chat_removal(items):
+    """True only for Tip ranges that include the managed-chat removal transition."""
+    for _, subject, body in items:
+        if MANAGED_CHAT_REMOVAL_MARKER in subject.lower():
+            return True
+        if MERGE_PR.match(subject):
+            title = next((line.strip() for line in body.splitlines() if line.strip()), "")
+            if MANAGED_CHAT_REMOVAL_MARKER in title.lower():
+                return True
+    return False
+
+
 def render(repo, sha, since, items):
     lines = [f"**Tip build** of [`{sha[:7]}`](https://github.com/{repo}/commit/{sha})", ""]
+    if includes_managed_chat_removal(items):
+        lines.append(MANAGED_CHAT_UPGRADE_WARNING)
+        lines.append("")
     entries = [entry(repo, *c) for c in items]
     if since:
         compare = f"https://github.com/{repo}/compare/{since[:7]}...{sha[:7]}"

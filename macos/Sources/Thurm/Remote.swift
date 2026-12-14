@@ -2837,6 +2837,7 @@ final class RemoteHosts: ObservableObject {
         edit(["op": "remove", "name": host]) { error in
             if error == nil {
                 AgentMediaLoader.shared.purgeHost(host)
+                AgentStreamStore.shared.discardTerminalDrafts(for: host)
                 self.reports[host] = nil
                 self.busy[host] = nil
                 if self.sheet == .details(host) { self.sheet = nil }

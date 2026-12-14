@@ -1310,7 +1310,7 @@ final class AgentStreamStore: ObservableObject {
     func clearPane(_ pane: PaneKey) {
         unsubscribe(pane)
         streams.removeValue(forKey: pane)
-        terminalDrafts.removeValue(forKey: pane)
+        terminalDrafts.removeValue(forKey: pane)?.draft.clear()
         pendingPrompts.removeValue(forKey: pane)
         queuedPrompts.removeValue(forKey: pane)
         sendingPanes.remove(pane)
@@ -1325,10 +1325,16 @@ final class AgentStreamStore: ObservableObject {
         cleanupQLTempFiles(for: pane)
     }
 
+    func discardTerminalDrafts(for host: HostId) {
+        let keys = terminalDrafts.keys.filter { $0.host == host }
+        for key in keys {
+            terminalDrafts.removeValue(forKey: key)?.draft.clear()
+        }
+    }
+
     func clearHost(_ host: HostId) {
         let keys = Set(streams.keys)
             .union(subscribedPanes)
-            .union(terminalDrafts.keys)
             .union(pendingPrompts.keys)
             .union(queuedPrompts.keys)
             .union(sendingPanes)
@@ -1340,7 +1346,6 @@ final class AgentStreamStore: ObservableObject {
         for key in keys where key.host == host {
             subscribedPanes.remove(key)
             streams.removeValue(forKey: key)
-            terminalDrafts.removeValue(forKey: key)
             pendingPrompts.removeValue(forKey: key)
             queuedPrompts.removeValue(forKey: key)
             sendingPanes.remove(key)
