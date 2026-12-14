@@ -392,6 +392,39 @@ enum AgentMediaRef: Equatable, Hashable, Sendable, Identifiable {
         }
     }
 
+    /// Resolves a `.path` media reference to a standardized absolute path when possible,
+    /// so transcript continuity checks do not mistake a changed `cwd` on the same absolute path
+    /// for a rewritten transcript.
+    nonisolated var resolvedAbsolutePathForContinuity: String? {
+        guard case .path(_, let path, let cwd, _, _) = self else { return nil }
+        if path.hasPrefix("/") {
+            return (path as NSString).standardizingPath
+        }
+        if let cwd, cwd.hasPrefix("/") {
+            return ((cwd as NSString).appendingPathComponent(path) as NSString).standardizingPath
+        }
+        return nil
+    }
+
+    /// Compares stable attachment content for transcript continuity checks.
+    /// For `.path` references resolving to the same absolute path, ignores `cwd` and the
+    /// `cwd`-derived media `id` while still checking the resolved path, `mime`, and `alt`.
+    nonisolated func isContinuityEquivalent(to other: AgentMediaRef) -> Bool {
+        switch (self, other) {
+        case let (.inline(idA, mimeA, wA, hA, lenA, altA), .inline(idB, mimeB, wB, hB, lenB, altB)):
+            return idA == idB && mimeA == mimeB && wA == wB && hA == hB && lenA == lenB && altA == altB
+        case let (.path(idA, pathA, cwdA, mimeA, altA), .path(idB, pathB, cwdB, mimeB, altB)):
+            guard mimeA == mimeB && altA == altB else { return false }
+            if let absA = resolvedAbsolutePathForContinuity,
+               let absB = other.resolvedAbsolutePathForContinuity {
+                return absA == absB
+            }
+            return idA == idB && pathA == pathB && cwdA == cwdB
+        default:
+            return false
+        }
+    }
+
     /// Deterministic version fingerprint for disk/thumbnail cache invalidation when media metadata changes.
     var versionKey: String {
         switch self {
@@ -716,6 +749,23 @@ struct AgentItem: Identifiable, Equatable, Sendable {
     var attachments: [AgentMediaRef]
 
     var id: UInt64 { seq }
+
+    /// Compares stable item content for transcript continuity verification, ignoring `cwd`-derived
+    /// media ID churn for `.path` attachments that resolve to the same absolute path.
+    nonisolated func isContinuityEquivalent(to other: AgentItem) -> Bool {
+        guard seq == other.seq,
+              timestampMs == other.timestampMs,
+              kind == other.kind,
+              attachments.count == other.attachments.count else {
+            return false
+        }
+        for (a, b) in zip(attachments, other.attachments) {
+            if !a.isContinuityEquivalent(to: b) {
+                return false
+            }
+        }
+        return true
+    }
 
     init(
         seq: UInt64,
@@ -2255,6 +2305,9 @@ final class PaneAgentStream: ObservableObject {
     }
 
     let maxItems: Int
+    /// Temporarily raises `applyDelta`'s pruning ceiling from `maxItems` to `maxItems * 3` while
+    /// a resume history backfill is in flight so live bursts do not prune past the backfill join point.
+    var retainHistoryCeilingDuringBackfill: Bool = false
 
     @Published private(set) var supportState: SupportState = .unknown
     @Published private(set) var supported: Bool? = nil
@@ -2266,6 +2319,7 @@ final class PaneAgentStream: ObservableObject {
     @Published private(set) var attachmentsBySeq: [UInt64: [AgentMediaRef]] = [:]
     @Published private(set) var hasMore = false
     @Published private(set) var totalItems: UInt64 = 0
+    @Published private(set) var liveUpdateRevision: UInt64 = 0
     @Published var isLoading = false
     @Published var isLoadingOlder = false
     @Published var error: String? = nil
@@ -2280,18 +2334,31 @@ final class PaneAgentStream: ObservableObject {
         attachmentsBySeq[seq] ?? []
     }
 
-    /// The latest in-flight tool call (if any), for the live working indicator.
-    var activeToolLabel: String? {
+    /// The latest in-flight tool call (if any) in the active turn.
+    var activeToolRun: AgentToolRun? {
         for entry in timeline.reversed() {
             if case .tool(let run) = entry, !run.completed {
-                return run.summary.isEmpty ? run.name : "\(run.name) · \(run.summary)"
+                return run
             }
             if case .user = entry { break }
         }
         return nil
     }
 
-    private static func dedupSorted(_ list: [AgentItem]) -> [AgentItem] {
+    /// The latest in-flight tool call label (if any), for the live working indicator.
+    var activeToolLabel: String? {
+        guard let run = activeToolRun else { return nil }
+        return run.summary.isEmpty ? run.name : "\(run.name) · \(run.summary)"
+    }
+
+    /// Formatted action label for the active in-flight tool call, with paths shortened relative to
+    /// `gitRoot`/`cwd`.
+    func activeToolLabel(gitRoot: String? = nil, cwd: String? = nil) -> String? {
+        guard let run = activeToolRun else { return nil }
+        return AgentChatActivityGroup.actionLabel(for: run, active: true, gitRoot: gitRoot, cwd: cwd)
+    }
+
+    nonisolated static func dedupSorted(_ list: [AgentItem]) -> [AgentItem] {
         Dictionary(list.map { ($0.seq, $0) }, uniquingKeysWith: { _, new in new })
             .values
             .sorted { $0.seq < $1.seq }
@@ -2326,20 +2393,57 @@ final class PaneAgentStream: ObservableObject {
         }
     }
 
-    func applySnapshot(_ snap: AgentStreamSnapshot, prepend: Bool) {
+    enum SnapshotApplyOutcome: Equatable, Sendable {
+        case applied(didReset: Bool)
+        case appliedNeedsHistoryBackfill(previousItems: [AgentItem], targetEarliestSeq: UInt64)
+    }
+
+    /// Checks whether `incoming` is continuous with `cached` at shared sequence numbers.
+    /// Returns `true` if at least one sequence overlaps and every shared sequence has identical
+    /// stable content (`timestampMs`, `kind`, and continuity-equivalent `attachments`), `false`
+    /// if any shared sequence disagrees (rewritten transcript), or `nil` if there is no overlap yet.
+    nonisolated static func verifiedContinuity(
+        cached: [AgentItem],
+        incoming: [AgentItem]
+    ) -> Bool? {
+        guard !cached.isEmpty, !incoming.isEmpty else { return nil }
+        let cachedBySeq = Dictionary(cached.map { ($0.seq, $0) }, uniquingKeysWith: { _, new in new })
+        var overlapCount = 0
+        for item in incoming {
+            if let existing = cachedBySeq[item.seq] {
+                overlapCount += 1
+                if !existing.isContinuityEquivalent(to: item) {
+                    return false
+                }
+            }
+        }
+        return overlapCount > 0 ? true : nil
+    }
+
+    @discardableResult
+    func applySnapshot(
+        _ snap: AgentStreamSnapshot,
+        prepend: Bool,
+        preserveHistory: Bool = false
+    ) -> SnapshotApplyOutcome {
         if isLoading { isLoading = false }
         if isLoadingOlder { isLoadingOlder = false }
         if error != nil { error = nil }
 
+        let previousItems = items
         let previousSessionId = sessionId
-        setSupportState(snap.supported ? .supported : .unsupported)
-        if agentKind != snap.agentKind { agentKind = snap.agentKind }
-        if sessionId != snap.sessionId { sessionId = snap.sessionId }
+        let previousAgentKind = agentKind
+        let prevLastSeq = items.last?.seq ?? 0
+        var didReset = false
+        var backfillRequest: (previousItems: [AgentItem], targetEarliestSeq: UInt64)? = nil
 
         var nextHasMore = snap.hasMore
         var nextItems: [AgentItem]
 
         if prepend {
+            setSupportState(snap.supported ? .supported : .unsupported)
+            if agentKind != snap.agentKind { agentKind = snap.agentKind }
+            if sessionId != snap.sessionId { sessionId = snap.sessionId }
             var bySeq: [UInt64: AgentItem] = Dictionary(
                 items.map { ($0.seq, $0) },
                 uniquingKeysWith: { _, new in new }
@@ -2354,17 +2458,44 @@ final class PaneAgentStream: ObservableObject {
         } else {
             if snap.supported {
                 let sameSession = previousSessionId == nil || snap.sessionId == nil || previousSessionId == snap.sessionId
+                let sameAgent = previousAgentKind == nil || snap.agentKind == nil || previousAgentKind == snap.agentKind
                 let sortedSnap = Self.dedupSorted(snap.items)
-                if sameSession && !items.isEmpty {
+                if sameSession && sameAgent && !items.isEmpty {
+                    let snapFirstSeq = sortedSnap.first?.seq
                     let snapLastSeq = sortedSnap.last?.seq ?? 0
-                    let trailingLive = items.filter { $0.seq > snapLastSeq }
-                    nextItems = trailingLive.isEmpty ? sortedSnap : Self.dedupSorted(sortedSnap + trailingLive)
+                    let isResetByBounds = sortedSnap.isEmpty || snap.totalItems < prevLastSeq
+                    let continuity = Self.verifiedContinuity(cached: items, incoming: sortedSnap)
+                    if isResetByBounds || continuity == false {
+                        didReset = true
+                        nextItems = sortedSnap
+                    } else {
+                        let trailingLive = items.filter { $0.seq > snapLastSeq }
+                        nextItems = trailingLive.isEmpty ? sortedSnap : Self.dedupSorted(sortedSnap + trailingLive)
+                        if preserveHistory,
+                           let cachedFirst = previousItems.first?.seq,
+                           let snapFirstSeq,
+                           cachedFirst < snapFirstSeq {
+                            if snap.hasMore && snapFirstSeq > 1 {
+                                // Publish the fresh tail immediately and never retain an unverified
+                                // cached prefix before `snapFirstSeq`; the store backfills and
+                                // verifies older pages against `previousItems`.
+                                backfillRequest = (previousItems: previousItems, targetEarliestSeq: cachedFirst)
+                            } else {
+                                didReset = true
+                            }
+                        }
+                    }
                 } else {
+                    didReset = !items.isEmpty
                     nextItems = sortedSnap
                 }
             } else {
+                didReset = !items.isEmpty
                 nextItems = Self.dedupSorted(snap.items)
             }
+            setSupportState(snap.supported ? .supported : .unsupported)
+            if agentKind != snap.agentKind { agentKind = snap.agentKind }
+            if sessionId != snap.sessionId { sessionId = snap.sessionId }
             if nextItems.count > maxItems {
                 nextItems.removeFirst(nextItems.count - maxItems)
                 nextHasMore = true
@@ -2379,7 +2510,17 @@ final class PaneAgentStream: ObservableObject {
         if items != nextItems {
             items = nextItems
             rebuildDerivedViews(from: nextItems)
+            if !prepend {
+                liveUpdateRevision &+= 1
+            }
         }
+        if let backfillRequest {
+            return .appliedNeedsHistoryBackfill(
+                previousItems: backfillRequest.previousItems,
+                targetEarliestSeq: backfillRequest.targetEarliestSeq
+            )
+        }
+        return .applied(didReset: didReset)
     }
 
     func applyDelta(_ delta: AgentStreamDelta) {
@@ -2411,8 +2552,9 @@ final class PaneAgentStream: ObservableObject {
             if !fresh.isEmpty {
                 var next = items
                 next.append(contentsOf: fresh)
-                if next.count > maxItems {
-                    next.removeFirst(next.count - maxItems)
+                let deltaCeiling = retainHistoryCeilingDuringBackfill ? (maxItems * 3) : maxItems
+                if next.count > deltaCeiling {
+                    next.removeFirst(next.count - deltaCeiling)
                     nextHasMore = true
                 }
                 items = next
@@ -2425,6 +2567,7 @@ final class PaneAgentStream: ObservableObject {
         if totalItems != nextTotal { totalItems = nextTotal }
         if itemsChanged {
             rebuildDerivedViews(from: items)
+            liveUpdateRevision &+= 1
         }
     }
 

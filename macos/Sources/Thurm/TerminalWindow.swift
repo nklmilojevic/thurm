@@ -604,6 +604,13 @@ final class TerminalWindow: NSWindow, NSToolbarDelegate {
             TitlebarDoubleClick.current.perform(on: self)
             return
         }
+        if event.type == .leftMouseDown,
+           let root = contentView?.superview,
+           let hit = root.hitTest(event.locationInWindow),
+           let chatHost = AgentChatHostView.enclosingHost(for: hit),
+           !chatHost.isHiddenOrHasHiddenAncestor {
+            chatHost.claimFocusIfNeeded(in: self)
+        }
         if event.type == .keyDown,
            (windowController as? TerminalWindowController)?.keySequenceController.handleKeyEvent(event, phase: .sendEvent) == true {
             return

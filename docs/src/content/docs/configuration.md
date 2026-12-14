@@ -199,6 +199,7 @@ configuration loads and keeps the defaults.
 | `toggle_sidebar` | View > Hide Sidebar |
 | `toggle_todo_inspector` | View > Show Todo Inspector |
 | `toggle_pane_chat` | View > Show Agent Chat |
+| `toggle_chat_terminal_drawer` | View > Show Terminal Drawer |
 | `toggle_diff_inspector` | View > Show Diff Inspector |
 | `toggle_active_pane_border` | View > Show Active Pane Border |
 | `zoom_split` | View > Zoom Split |

@@ -12,6 +12,8 @@ final class AgentChatPaneTests: XCTestCase {
     private var savedReqAsync: (@MainActor (Any, HostId, TimeInterval, @escaping @MainActor @Sendable (Any?) -> Void) -> Void)!
     private var savedSendOneWay: (@MainActor (Any, HostId) -> Void)!
     private var savedReadMediaAll: (@MainActor @Sendable (HostId, UInt64, String) async throws -> (mime: String?, data: Data))!
+    private var savedDeltaCoalesceInterval: TimeInterval = AgentStreamStore.defaultDeltaCoalesceInterval
+    private var savedNowProvider: (@MainActor () -> CFTimeInterval)!
     private var savedEditorDispatcher: (@MainActor (PaneKey, String, String) -> Void)!
     private var savedCapChecker: (@MainActor (HostId) -> Bool)!
     private var savedPanes: [PaneKey: PaneInfo] = [:]
@@ -25,6 +27,8 @@ final class AgentChatPaneTests: XCTestCase {
         savedReqAsync = AgentStreamStore.shared.requestAsync
         savedSendOneWay = AgentStreamStore.shared.sendOneWay
         savedReadMediaAll = AgentStreamStore.shared.readAgentMediaAll
+        savedDeltaCoalesceInterval = AgentStreamStore.shared.deltaCoalesceInterval
+        savedNowProvider = AgentStreamStore.shared.nowProvider
         savedEditorDispatcher = AgentMacFileMenuBuilder.editorInputDispatcher
         savedCapChecker = SessionManager.shared.agentStreamCapabilityChecker
         savedPanes = SessionManager.shared.panes
@@ -42,6 +46,8 @@ final class AgentChatPaneTests: XCTestCase {
         AgentStreamStore.shared.requestAsync = savedReqAsync
         AgentStreamStore.shared.sendOneWay = savedSendOneWay
         AgentStreamStore.shared.readAgentMediaAll = savedReadMediaAll
+        AgentStreamStore.shared.deltaCoalesceInterval = savedDeltaCoalesceInterval
+        AgentStreamStore.shared.nowProvider = savedNowProvider
         AgentMacFileMenuBuilder.editorInputDispatcher = savedEditorDispatcher
         for key in [PaneKey.local(9001), .local(9002), .local(9003)] {
             AgentStreamStore.shared.clearPane(key)
@@ -234,7 +240,7 @@ final class AgentChatPaneTests: XCTestCase {
 
     // MARK: 3. PaneHeader Toggle Visibility & State
 
-    func testPaneHeaderChatToggleVisibleOnlyForSupportedAgentWithCapability() throws {
+    func testPaneHeaderChatToggleShowsForShellAndSupportedAgentsWithCapability() throws {
         try requireMetal()
         let p1 = PaneKey.local(9001)
         let p2 = PaneKey.local(9002)
@@ -256,7 +262,7 @@ final class AgentChatPaneTests: XCTestCase {
         let header1 = try XCTUnwrap(content.headerForTesting(p1))
         let header2 = try XCTUnwrap(content.headerForTesting(p2))
 
-        XCTAssertFalse(header1.isChatToggleVisibleForTesting, "Plain shell pane must hide Chat toggle")
+        XCTAssertTrue(header1.isChatToggleVisibleForTesting, "Connected plain shell pane with CAP_AGENT_STREAM must show Chat toggle")
         XCTAssertTrue(header2.isChatToggleVisibleForTesting, "Claude + CAP_AGENT_STREAM must show Chat toggle")
         XCTAssertEqual(header2.chatToggleToolTipForTesting, "Show Agent Chat (⇧⌘M)")
 
@@ -324,11 +330,12 @@ final class AgentChatPaneTests: XCTestCase {
         XCTAssertEqual(chatCtrl.view.frame, originalFrame, "Chat host view must occupy exact terminal frame")
         XCTAssertEqual(header1.chatToggleToolTipForTesting, "Show Terminal (⇧⌘M)")
 
-        // Swap back to Terminal.
+        // Swap back to Terminal: controller is preserved and hidden rather than torn down.
         header1.clickChatToggleForTesting()
         XCTAssertFalse(content.isChatActive(p1))
         XCTAssertFalse(tv1.isHidden)
-        XCTAssertNil(content.chatController(for: p1))
+        XCTAssertIdentical(content.chatController(for: p1), chatCtrl)
+        XCTAssertTrue(chatCtrl.view.isHidden)
         XCTAssertEqual(tv1.frame, originalFrame)
     }
 
@@ -1855,5 +1862,2585 @@ final class AgentChatPaneTests: XCTestCase {
         // Pinching out decreases font size.
         hostView.handleMagnify(phase: .began, magnification: -0.25) // -2 steps -> 15pt
         XCTAssertEqual(SessionManager.shared.effectiveFontSize, 15)
+    }
+
+    // MARK: 10. Phase 1 & 2 — State Preservation, Shell Panes, Cmd+J Drawer & Streaming Coalescing
+
+    func testTogglePaneChatPreservesControllerStateAcrossSwitchesAndTearsDownOnlyOnClose() throws {
+        try requireMetal()
+        let p1 = PaneKey.local(9001)
+        let p2 = PaneKey.local(9002)
+
+        func snapshotPayload(items: [(UInt64, String)], hasMore: Bool, totalItems: UInt64, sessionId: String = "sess-1") -> [String: Any] {
+            [
+                "AgentStreamV2": [
+                    "pane": p1.id,
+                    "supported": true,
+                    "agent_kind": "claude",
+                    "session_id": sessionId,
+                    "has_more": hasMore,
+                    "total_items": totalItems,
+                    "items": items.map { seq, text in
+                        [
+                            "seq": seq,
+                            "timestamp_ms": 1000 + seq,
+                            "kind": ["Assistant": ["text": text]],
+                        ] as [String: Any]
+                    },
+                ]
+            ]
+        }
+
+        var subscribes = 0
+        var unsubscribes = 0
+        SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
+        AgentStreamStore.shared.hasCapability = { _, cap in
+            cap == "agent-stream" || cap == "agent-media"
+        }
+        AgentStreamStore.shared.isConnected = { _ in true }
+        AgentStreamStore.shared.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                subscribes += 1
+                if subscribes == 1 {
+                    completion(snapshotPayload(
+                        items: [(101, "tail-101"), (102, "tail-102"), (103, "tail-103")],
+                        hasMore: true,
+                        totalItems: 103
+                    ))
+                } else {
+                    completion(snapshotPayload(
+                        items: [(101, "tail-101"), (102, "tail-102"), (103, "tail-103"), (104, "tail-104")],
+                        hasMore: true,
+                        totalItems: 104
+                    ))
+                }
+                return
+            }
+            if let dict = obj as? [String: Any], dict["AgentStreamPageV2"] != nil {
+                completion(snapshotPayload(
+                    items: [(50, "older-50"), (51, "older-51")],
+                    hasMore: false,
+                    totalItems: 103
+                ))
+                return
+            }
+            completion(nil)
+        }
+        AgentStreamStore.shared.sendOneWay = { obj, _ in
+            if let dict = obj as? [String: Any], dict["UnsubscribeAgent"] != nil {
+                unsubscribes += 1
+            }
+        }
+        SessionManager.shared.panes[p1] = try makePaneInfo(id: 9001, agentKind: "claude")
+        SessionManager.shared.panes[p2] = try makePaneInfo(id: 9002, agentKind: nil)
+
+        let tab = TabItem(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(p1), second: .leaf(p2)),
+            focused: p1,
+            zoomed: nil
+        )
+        let wc = TerminalWindowController(tabs: [tab], selectedIndex: 0, contentSize: NSSize(width: 1000, height: 600))
+        let content = tab.content
+        content.layoutPanes()
+        defer { wc.keySequenceController.teardown(); content.detachAll(); wc.close() }
+
+        // First ⇧⌘M: enters Chat, creates controller, subscribes to recent tail.
+        content.togglePaneChat(p1)
+        let ctrl = try XCTUnwrap(content.chatController(for: p1))
+        XCTAssertTrue(content.isChatActive(p1))
+        XCTAssertFalse(ctrl.view.isHidden)
+        XCTAssertEqual(subscribes, 1)
+        XCTAssertEqual(unsubscribes, 0)
+        XCTAssertEqual(ctrl.viewModel.stream.items.map(\.seq), [101, 102, 103])
+        XCTAssertTrue(ctrl.viewModel.stream.hasMore)
+
+        // Load earlier history page before switching back to Terminal.
+        AgentStreamStore.shared.loadOlder(p1)
+        XCTAssertEqual(ctrl.viewModel.stream.items.map(\.seq), [50, 51, 101, 102, 103])
+        XCTAssertFalse(ctrl.viewModel.stream.hasMore)
+
+        // Mutate unsent composer draft and find bar state.
+        ctrl.viewModel.composerDraft.draftText = "unsent follow-up draft"
+        ctrl.showFind()
+        ctrl.viewModel.findQuery = "allocator"
+
+        // Second ⇧⌘M: returns to Terminal, preserves controller, hides view, unsubscribes.
+        content.togglePaneChat(p1)
+        XCTAssertFalse(content.isChatActive(p1))
+        XCTAssertIdentical(content.chatController(for: p1), ctrl)
+        XCTAssertTrue(ctrl.view.isHidden)
+        XCTAssertEqual(unsubscribes, 1)
+
+        // Third ⇧⌘M: returns to Chat, unhides exact same controller, resubscribes, preserves loaded history + state.
+        content.togglePaneChat(p1)
+        XCTAssertTrue(content.isChatActive(p1))
+        XCTAssertIdentical(content.chatController(for: p1), ctrl)
+        XCTAssertFalse(ctrl.view.isHidden)
+        XCTAssertEqual(subscribes, 2)
+        XCTAssertEqual(ctrl.viewModel.stream.items.map(\.seq), [50, 51, 101, 102, 103, 104])
+        XCTAssertEqual(ctrl.viewModel.stream.items[2].kind, .assistant(text: "tail-101"))
+        XCTAssertEqual(ctrl.viewModel.stream.items.last?.kind, .assistant(text: "tail-104"))
+        XCTAssertFalse(ctrl.viewModel.stream.hasMore, "Resuming same transcript must retain earlier page pagination state")
+        XCTAssertEqual(ctrl.viewModel.composerDraft.draftText, "unsent follow-up draft")
+        XCTAssertTrue(ctrl.viewModel.isFindVisible)
+        XCTAssertEqual(ctrl.viewModel.findQuery, "allocator")
+
+        // Closing the pane tears down the controller and removes its view.
+        content.remove(pane: p1)
+        XCTAssertNil(content.chatController(for: p1))
+        XCTAssertNil(ctrl.view.superview)
+        XCTAssertEqual(unsubscribes, 2)
+    }
+
+    func testResumeSnapshotReplacesHistoryOnTranscriptReset() {
+        let stream = PaneAgentStream()
+        stream.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 9001,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "sess-1",
+                items: [
+                    AgentItem(seq: 10, kind: .assistant(text: "old-10")),
+                    AgentItem(seq: 11, kind: .assistant(text: "old-11")),
+                ],
+                hasMore: false,
+                totalItems: 11
+            ),
+            prepend: false
+        )
+
+        // Transcript reset to lower totalItems (or different session) must replace rather than merge.
+        stream.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 9001,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "sess-1",
+                items: [
+                    AgentItem(seq: 1, kind: .assistant(text: "fresh-1")),
+                    AgentItem(seq: 2, kind: .assistant(text: "fresh-2")),
+                ],
+                hasMore: false,
+                totalItems: 2
+            ),
+            prepend: false,
+            preserveHistory: true
+        )
+        XCTAssertEqual(stream.items.map(\.seq), [1, 2])
+        XCTAssertEqual(stream.items.first?.kind, .assistant(text: "fresh-1"))
+    }
+
+    func testPreservedChatControllerRebindsLiveStreamAfterClearHostAndReconnect() throws {
+        try requireMetal()
+        let p1 = PaneKey.local(9001)
+        var snapshotCount = 0
+
+        SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
+        AgentStreamStore.shared.hasCapability = { _, cap in
+            cap == "agent-stream" || cap == "agent-media"
+        }
+        AgentStreamStore.shared.isConnected = { _ in true }
+        AgentStreamStore.shared.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                snapshotCount += 1
+                let label = snapshotCount == 1 ? "before-disconnect" : "after-reconnect"
+                completion([
+                    "AgentStreamV2": [
+                        "pane": p1.id,
+                        "supported": true,
+                        "agent_kind": "claude",
+                        "session_id": "sess-\(snapshotCount)",
+                        "has_more": false,
+                        "total_items": 1,
+                        "items": [[
+                            "seq": 1,
+                            "timestamp_ms": 1001,
+                            "kind": ["Assistant": ["text": label]],
+                        ]],
+                    ]
+                ])
+                return
+            }
+            completion(nil)
+        }
+        SessionManager.shared.panes[p1] = try makePaneInfo(id: 9001, agentKind: "claude")
+
+        let content = TabContentView(root: .leaf(p1), focused: p1, zoomed: nil)
+        content.frame = CGRect(x: 0, y: 0, width: 900, height: 600)
+        content.layoutPanes()
+        defer { content.detachAll() }
+
+        // Open Chat -> receives initial stream + preserves draft.
+        content.togglePaneChat(p1)
+        let ctrl = try XCTUnwrap(content.chatController(for: p1))
+        let originalStream = ctrl.viewModel.stream
+        XCTAssertEqual(originalStream.items.first?.kind, .assistant(text: "before-disconnect"))
+        ctrl.viewModel.composerDraft.draftText = "keep across reconnect"
+
+        // Switch to Terminal -> simulate host disconnect (`clearHost`).
+        content.togglePaneChat(p1)
+        AgentStreamStore.shared.clearHost(p1.host)
+        XCTAssertNil(AgentStreamStore.shared.existingStream(for: p1))
+
+        // Reopen Chat -> preserved controller must rebind to the new live stream and receive updates.
+        content.togglePaneChat(p1)
+        XCTAssertIdentical(content.chatController(for: p1), ctrl)
+        let reboundStream = AgentStreamStore.shared.stream(for: p1)
+        XCTAssertFalse(reboundStream === originalStream)
+        XCTAssertIdentical(ctrl.viewModel.stream, reboundStream)
+        XCTAssertEqual(ctrl.viewModel.stream.items.first?.kind, .assistant(text: "after-reconnect"))
+        XCTAssertEqual(ctrl.viewModel.composerDraft.draftText, "keep across reconnect")
+    }
+
+    func testPlainShellPaneCanEnterChatAndSurvivesSyncAgentChatMode() throws {
+        try requireMetal()
+        let p1 = PaneKey.local(9001)
+
+        SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
+        AgentStreamStore.shared.hasCapability = { _, cap in cap == "agent-stream" }
+        AgentStreamStore.shared.isConnected = { _ in false }
+        let shellInfo = try makePaneInfo(id: 9001, agentKind: nil)
+        SessionManager.shared.panes[p1] = shellInfo
+
+        let content = TabContentView(root: .leaf(p1), focused: p1, zoomed: nil)
+        content.frame = CGRect(x: 0, y: 0, width: 900, height: 600)
+        content.layoutPanes()
+        defer { content.detachAll() }
+
+        XCTAssertTrue(content.canShowChat(p1))
+        content.togglePaneChat(p1)
+        XCTAssertTrue(content.isChatActive(p1))
+        XCTAssertTrue(content.explicitChatPanes.contains(p1))
+        XCTAssertFalse(AgentStreamStore.shared.paneState(for: p1).hasAgent)
+
+        // Daemon pane info updates for the plain shell must NOT kick the user out of Chat.
+        content.syncAgentChatMode(for: p1, info: shellInfo)
+        XCTAssertTrue(content.isChatActive(p1))
+        XCTAssertNotNil(content.chatController(for: p1))
+
+        // Explicit toggle returns to Terminal cleanly.
+        content.togglePaneChat(p1)
+        XCTAssertFalse(content.isChatActive(p1))
+        XCTAssertFalse(content.explicitChatPanes.contains(p1))
+    }
+
+    func testShellOnlyChatPaneDisablesSubmissionAndPreservesDraftWithoutMaterializingAttachments() throws {
+        try requireMetal()
+        let p1 = PaneKey.local(9001)
+
+        var requestsSent = 0
+        var tempWrites = 0
+        SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
+        AgentStreamStore.shared.hasCapability = { _, cap in cap == "agent-stream" }
+        AgentStreamStore.shared.isConnected = { _ in true }
+        AgentStreamStore.shared.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["AgentPrompt"] != nil {
+                requestsSent += 1
+            }
+            completion(nil)
+        }
+        let savedWriteTemp = AgentStreamStore.shared.writeTempFileAsync
+        defer { AgentStreamStore.shared.writeTempFileAsync = savedWriteTemp }
+        AgentStreamStore.shared.writeTempFileAsync = { _, _, _, completion in
+            tempWrites += 1
+            completion((path: nil, error: "should not be called"))
+        }
+
+        let shellInfo = try makePaneInfo(id: 9001, agentKind: nil)
+        SessionManager.shared.panes[p1] = shellInfo
+
+        let content = TabContentView(root: .leaf(p1), focused: p1, zoomed: nil)
+        content.frame = CGRect(x: 0, y: 0, width: 900, height: 600)
+        content.layoutPanes()
+        defer { content.detachAll() }
+
+        content.togglePaneChat(p1)
+        let ctrl = try XCTUnwrap(content.chatController(for: p1))
+        let attachment = AgentPendingAttachment(
+            filename: "shot.png",
+            mimeType: "image/png",
+            imageData: Data([0x89, 0x50, 0x4E, 0x47]),
+            byteCount: 4
+        )
+        ctrl.viewModel.composerDraft.draftText = "keep this draft"
+        ctrl.viewModel.composerDraft.attachments = [attachment]
+
+        XCTAssertFalse(ctrl.viewModel.submitDraftIfAllowed(store: AgentStreamStore.shared))
+        XCTAssertEqual(requestsSent, 0)
+        XCTAssertEqual(tempWrites, 0)
+        XCTAssertNil(AgentStreamStore.shared.queuedPrompts[p1])
+        XCTAssertEqual(ctrl.viewModel.composerDraft.draftText, "keep this draft")
+        XCTAssertEqual(ctrl.viewModel.composerDraft.attachments, [attachment])
+    }
+
+    func testMainMenuIncludesCmdJTerminalDrawerShortcutAndWindowValidation() throws {
+        try requireMetal()
+        let menu = MainMenu.build()
+        defer { MainMenu.applyKeys([:], commands: [], in: menu) }
+        let drawerItem = try XCTUnwrap(MainMenu.keyedItem("j", [.command], in: menu))
+        XCTAssertEqual(drawerItem.title, "Show Terminal Drawer")
+        XCTAssertEqual(drawerItem.identifier, MainMenu.actionIdentifier("toggle_chat_terminal_drawer"))
+        XCTAssertEqual(drawerItem.action, #selector(TerminalWindowController.toggleChatTerminalDrawer(_:)))
+        XCTAssertTrue(
+            MainMenu.defaultBindings(in: menu).contains(where: { $0.action == "toggle_chat_terminal_drawer" && $0.spec == "cmd+j" }),
+            "Terminal drawer action must appear in Keyboard Shortcuts defaultBindings"
+        )
+
+        // Verify rebinding the named action moves its shortcut cleanly.
+        let warnings = MainMenu.applyKeys(["cmd+shift+j": "toggle_chat_terminal_drawer"], commands: [], in: menu)
+        XCTAssertEqual(warnings, [])
+        XCTAssertEqual(
+            MainMenu.keyedItem("j", [.command, .shift], in: menu)?.identifier,
+            MainMenu.actionIdentifier("toggle_chat_terminal_drawer")
+        )
+        MainMenu.applyKeys([:], commands: [], in: menu)
+
+        let p1 = PaneKey.local(9001)
+        SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
+        AgentStreamStore.shared.hasCapability = { _, cap in cap == "agent-stream" }
+        AgentStreamStore.shared.isConnected = { _ in false }
+        SessionManager.shared.panes[p1] = try makePaneInfo(id: 9001, agentKind: "claude")
+
+        let tab = TabItem(root: .leaf(p1), focused: p1, zoomed: nil)
+        let wc = TerminalWindowController(tabs: [tab], selectedIndex: 0, contentSize: NSSize(width: 960, height: 640))
+        defer { wc.keySequenceController.teardown(); tab.content.detachAll(); wc.close() }
+
+        // Disabled while in Terminal mode.
+        XCTAssertFalse(wc.validateMenuItem(drawerItem))
+        XCTAssertEqual(drawerItem.title, "Show Terminal Drawer")
+
+        // Enabled in Chat mode and tracks open/closed title.
+        wc.togglePaneChat(nil)
+        XCTAssertTrue(wc.validateMenuItem(drawerItem))
+        XCTAssertEqual(drawerItem.title, "Show Terminal Drawer")
+
+        wc.toggleChatTerminalDrawer(nil)
+        XCTAssertTrue(tab.content.isChatDrawerOpen(p1))
+        XCTAssertTrue(wc.validateMenuItem(drawerItem))
+        XCTAssertEqual(drawerItem.title, "Hide Terminal Drawer")
+
+        wc.toggleChatTerminalDrawer(nil)
+        XCTAssertFalse(tab.content.isChatDrawerOpen(p1))
+        XCTAssertTrue(wc.validateMenuItem(drawerItem))
+        XCTAssertEqual(drawerItem.title, "Show Terminal Drawer")
+    }
+
+    func testChatTerminalDrawerGeometryDefault65_35AndClamping() {
+        let body = CGRect(x: 10, y: 31, width: 800, height: 601)
+        let split = ChatTerminalDrawerGeometry.frames(in: body, chatRatio: ChatTerminalDrawerGeometry.defaultChatRatio)
+        XCTAssertEqual(split.chat.minY, body.minY)
+        XCTAssertEqual(split.chat.height, 390)
+        XCTAssertEqual(split.divider.minY, split.chat.maxY)
+        XCTAssertEqual(split.divider.height, ChatTerminalDrawerGeometry.dividerThickness)
+        XCTAssertEqual(split.terminal.minY, split.divider.maxY)
+        XCTAssertEqual(split.terminal.height, 210)
+        XCTAssertEqual(split.chat.height + split.divider.height + split.terminal.height, body.height)
+
+        XCTAssertEqual(ChatTerminalDrawerGeometry.clampedRatio(0.01), ChatTerminalDrawerGeometry.minChatRatio)
+        XCTAssertEqual(ChatTerminalDrawerGeometry.clampedRatio(0.99), ChatTerminalDrawerGeometry.maxChatRatio)
+        XCTAssertEqual(ChatTerminalDrawerGeometry.clampedRatio(.nan), ChatTerminalDrawerGeometry.defaultChatRatio)
+        XCTAssertEqual(ChatTerminalDrawerGeometry.clampedRatio(.infinity), ChatTerminalDrawerGeometry.defaultChatRatio)
+
+        XCTAssertEqual(
+            ChatTerminalDrawerGeometry.ratio(forPointerY: body.minY - 50, in: body),
+            ChatTerminalDrawerGeometry.minChatRatio
+        )
+        XCTAssertEqual(
+            ChatTerminalDrawerGeometry.ratio(forPointerY: body.maxY + 50, in: body),
+            ChatTerminalDrawerGeometry.maxChatRatio
+        )
+        XCTAssertEqual(
+            ChatTerminalDrawerGeometry.ratio(forPointerY: body.midY, in: body),
+            0.5,
+            accuracy: 0.002
+        )
+    }
+
+    func testCmdJBottomTerminalDrawerSplitsVerticallyClampsDragAndRestoresTerminalOnExit() throws {
+        try requireMetal()
+        let p1 = PaneKey.local(9001)
+        let p2 = PaneKey.local(9002)
+
+        SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
+        AgentStreamStore.shared.hasCapability = { _, cap in cap == "agent-stream" }
+        AgentStreamStore.shared.isConnected = { _ in false }
+        SessionManager.shared.panes[p1] = try makePaneInfo(id: 9001, agentKind: "claude")
+        SessionManager.shared.panes[p2] = try makePaneInfo(id: 9002, agentKind: nil)
+
+        let savedFontSettings = FontShaper.settings
+        FontShaper.settings = { (SessionManager.shared.config, 14) }
+        FontShaper.invalidateAll()
+        defer {
+            FontShaper.settings = savedFontSettings
+            FontShaper.invalidateAll()
+        }
+
+        let cfg = AppConfig()
+        cfg.paneHeaders = .always
+        SessionManager.shared.config = cfg
+
+        let tab = TabItem(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(p1), second: .leaf(p2)),
+            focused: p1,
+            zoomed: nil
+        )
+        let wc = TerminalWindowController(tabs: [tab], selectedIndex: 0, contentSize: NSSize(width: 1000, height: 640))
+        let win = try XCTUnwrap(wc.window)
+        win.orderFront(nil)
+        win.layoutIfNeeded()
+        let content = tab.content
+        content.focus(p1)
+        content.layoutPanes()
+        defer { wc.keySequenceController.teardown(); content.detachAll(); wc.close() }
+
+        let tv1 = try XCTUnwrap(content.views[p1])
+        let fullBodyFrame = tv1.frame
+        XCTAssertGreaterThan(fullBodyFrame.height, 200)
+
+        // Pressing ⌘J outside Chat is a no-op.
+        wc.toggleChatTerminalDrawer(nil)
+        XCTAssertFalse(content.isChatDrawerOpen(p1))
+        XCTAssertEqual(tv1.frame, fullBodyFrame)
+
+        // Enter Chat: Chat takes 100%, Terminal hidden.
+        content.togglePaneChat(p1)
+        let chatCtrl = try XCTUnwrap(content.chatController(for: p1))
+        XCTAssertEqual(chatCtrl.view.frame, fullBodyFrame)
+        XCTAssertTrue(tv1.isHidden)
+
+        // Open bottom Metal Terminal drawer via ⌘J: applies drawer frame BEFORE subscribing so PTY
+        // receives only the drawer grid size (never a premature full-height resize first).
+        tv1.assumeVisibleForTesting = true
+        defer { tv1.assumeVisibleForTesting = false }
+        var resizeCalls: [(cols: Int, rows: Int)] = []
+        tv1.resizeSenderForTesting = { _, cols, rows in
+            resizeCalls.append((cols, rows))
+        }
+        defer { tv1.resizeSenderForTesting = nil }
+
+        wc.toggleChatTerminalDrawer(nil)
+        XCTAssertTrue(content.isChatDrawerOpen(p1))
+        XCTAssertFalse(tv1.isHidden)
+        XCTAssertFalse(chatCtrl.view.isHidden)
+        let expectedDefault = ChatTerminalDrawerGeometry.frames(
+            in: fullBodyFrame,
+            chatRatio: ChatTerminalDrawerGeometry.defaultChatRatio
+        )
+        XCTAssertEqual(chatCtrl.view.frame, expectedDefault.chat)
+        XCTAssertEqual(tv1.frame, expectedDefault.terminal)
+        XCTAssertEqual(resizeCalls.count, 1, "Opening drawer must report only the drawer grid size once")
+        XCTAssertEqual(resizeCalls.first?.rows, tv1.rows)
+        XCTAssertEqual(resizeCalls.first?.cols, tv1.cols)
+        let divider = try XCTUnwrap(content.chatDrawerDividerForTesting(p1))
+        XCTAssertFalse(divider.isHidden)
+        XCTAssertEqual(divider.frame.midY, expectedDefault.divider.midY, accuracy: 0.5)
+
+        // Clamping extreme ratios keeps both surfaces bounded cleanly.
+        content.setChatDrawerRatio(0.05, for: p1)
+        XCTAssertEqual(content.chatDrawerRatio(for: p1), ChatTerminalDrawerGeometry.minChatRatio)
+        let expectedMin = ChatTerminalDrawerGeometry.frames(
+            in: fullBodyFrame,
+            chatRatio: ChatTerminalDrawerGeometry.minChatRatio
+        )
+        XCTAssertEqual(chatCtrl.view.frame, expectedMin.chat)
+        XCTAssertEqual(tv1.frame, expectedMin.terminal)
+
+        content.setChatDrawerRatio(0.95, for: p1)
+        XCTAssertEqual(content.chatDrawerRatio(for: p1), ChatTerminalDrawerGeometry.maxChatRatio)
+        content.setChatDrawerRatio(0.50, for: p1)
+        XCTAssertEqual(content.chatDrawerRatio(for: p1), 0.50)
+
+        // Exiting Chat via ⇧⌘M restores full-height Terminal and hides divider.
+        content.togglePaneChat(p1)
+        XCTAssertFalse(content.isChatActive(p1))
+        XCTAssertFalse(content.isChatDrawerOpen(p1))
+        XCTAssertFalse(tv1.isHidden)
+        XCTAssertTrue(divider.isHidden)
+        XCTAssertEqual(tv1.frame, fullBodyFrame)
+
+        // Re-entering Chat preserves drawer ratio/state.
+        content.togglePaneChat(p1)
+        XCTAssertTrue(content.isChatDrawerOpen(p1))
+        XCTAssertEqual(content.chatDrawerRatio(for: p1), 0.50)
+
+        // Off-center click on divider without motion must NOT move the divider or resize PTY.
+        let body = try XCTUnwrap(content.paneBodyFrame(for: p1))
+        let dividerMidInContent = NSPoint(x: divider.frame.midX, y: divider.frame.midY)
+        let dividerMidInSuperview = content.convert(dividerMidInContent, to: content.superview)
+        XCTAssertIdentical(content.hitTest(dividerMidInSuperview), divider, "Divider midpoint must hit-test to divider")
+
+        let offCenterPoint = content.convert(NSPoint(x: divider.frame.midX, y: divider.frame.midY + 3), to: nil)
+        let offCenterDown = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: offCenterPoint,
+            modifierFlags: [],
+            timestamp: 0,
+            windowNumber: win.windowNumber,
+            context: nil,
+            eventNumber: 1,
+            clickCount: 1,
+            pressure: 1
+        ))
+        let ratioBeforeClick = content.chatDrawerRatio(for: p1)
+        let frameBeforeClick = tv1.frame
+        let resizesBeforeClick = resizeCalls.count
+        divider.mouseDown(with: offCenterDown)
+        XCTAssertTrue(content.isInteractivelyResizing)
+        XCTAssertEqual(content.chatDrawerRatio(for: p1), ratioBeforeClick)
+        XCTAssertEqual(tv1.frame, frameBeforeClick)
+        XCTAssertEqual(resizeCalls.count, resizesBeforeClick)
+        let offCenterUp = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: offCenterPoint,
+            modifierFlags: [],
+            timestamp: 0.01,
+            windowNumber: win.windowNumber,
+            context: nil,
+            eventNumber: 2,
+            clickCount: 1,
+            pressure: 0
+        ))
+        divider.mouseUp(with: offCenterUp)
+        XCTAssertFalse(content.isInteractivelyResizing)
+
+        // Interactive divider drag from midpoint: clamps past both limits and updates Terminal grid rows.
+        let rowsBeforeDrag = tv1.rows
+        let colsBeforeDrag = tv1.cols
+        let dividerMidInWindow = content.convert(dividerMidInContent, to: nil)
+        let downEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: dividerMidInWindow,
+            modifierFlags: [],
+            timestamp: 0.02,
+            windowNumber: win.windowNumber,
+            context: nil,
+            eventNumber: 3,
+            clickCount: 1,
+            pressure: 1
+        ))
+        divider.mouseDown(with: downEvent)
+        XCTAssertTrue(content.isInteractivelyResizing)
+
+        let aboveTop = content.convert(NSPoint(x: body.midX, y: body.minY - 50), to: nil)
+        let dragTopEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDragged,
+            location: aboveTop,
+            modifierFlags: [],
+            timestamp: 0.03,
+            windowNumber: win.windowNumber,
+            context: nil,
+            eventNumber: 4,
+            clickCount: 1,
+            pressure: 1
+        ))
+        divider.mouseDragged(with: dragTopEvent)
+        XCTAssertEqual(content.chatDrawerRatio(for: p1), ChatTerminalDrawerGeometry.minChatRatio)
+
+        let belowBottom = content.convert(NSPoint(x: body.midX, y: body.maxY + 50), to: nil)
+        let dragBottomEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDragged,
+            location: belowBottom,
+            modifierFlags: [],
+            timestamp: 0.04,
+            windowNumber: win.windowNumber,
+            context: nil,
+            eventNumber: 5,
+            clickCount: 1,
+            pressure: 1
+        ))
+        divider.mouseDragged(with: dragBottomEvent)
+        XCTAssertEqual(content.chatDrawerRatio(for: p1), ChatTerminalDrawerGeometry.maxChatRatio)
+
+        let growDrawerTarget = content.convert(NSPoint(x: body.midX, y: body.minY + body.height * 0.25), to: nil)
+        let dragGrowEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDragged,
+            location: growDrawerTarget,
+            modifierFlags: [],
+            timestamp: 0.05,
+            windowNumber: win.windowNumber,
+            context: nil,
+            eventNumber: 6,
+            clickCount: 1,
+            pressure: 1
+        ))
+        divider.mouseDragged(with: dragGrowEvent)
+        XCTAssertEqual(content.chatDrawerRatio(for: p1), 0.25, accuracy: 0.02)
+
+        let upEvent = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseUp,
+            location: growDrawerTarget,
+            modifierFlags: [],
+            timestamp: 0.06,
+            windowNumber: win.windowNumber,
+            context: nil,
+            eventNumber: 7,
+            clickCount: 1,
+            pressure: 0
+        ))
+        divider.mouseUp(with: upEvent)
+        XCTAssertFalse(content.isInteractivelyResizing)
+        XCTAssertGreaterThan(tv1.rows, rowsBeforeDrag, "Growing the drawer must increase terminal grid rows")
+        XCTAssertEqual(tv1.cols, colsBeforeDrag, "Vertical drawer resize must preserve terminal grid columns")
+
+        // Real click on TerminalView moves focus from Chat -> Terminal; real window-dispatched click
+        // on a hosted control inside Chat hands focus back to Chat without swallowing the click.
+        win.makeFirstResponder(chatCtrl.preferredFirstResponder)
+        XCTAssertTrue(win.firstResponder === chatCtrl.preferredFirstResponder)
+
+        let terminalClickLoc = content.convert(NSPoint(x: tv1.frame.midX, y: tv1.frame.midY), to: nil)
+        let terminalClick = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: terminalClickLoc,
+            modifierFlags: [],
+            timestamp: 0.07,
+            windowNumber: win.windowNumber,
+            context: nil,
+            eventNumber: 8,
+            clickCount: 1,
+            pressure: 1
+        ))
+        tv1.mouseDown(with: terminalClick)
+        XCTAssertTrue(win.firstResponder === tv1, "Clicking inside drawer TerminalView must transfer first responder")
+
+        final class ConsumingChatControl: NSView {
+            var mouseDownCount = 0
+            override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+            override func mouseDown(with event: NSEvent) {
+                mouseDownCount += 1
+            }
+        }
+        let chatHost = try XCTUnwrap(chatCtrl.view as? AgentChatHostView)
+        let transcriptControl = ConsumingChatControl(frame: NSRect(x: 20, y: 20, width: 120, height: 32))
+        chatHost.addSubview(transcriptControl)
+        defer { transcriptControl.removeFromSuperview() }
+        win.layoutIfNeeded()
+
+        let controlCenterInWindow = transcriptControl.convert(
+            NSPoint(x: transcriptControl.bounds.midX, y: transcriptControl.bounds.midY),
+            to: nil
+        )
+        XCTAssertIdentical(
+            win.contentView?.superview?.hitTest(controlCenterInWindow),
+            transcriptControl,
+            "Synthetic click must hit the consuming Chat transcript control"
+        )
+        let chatControlClick = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown,
+            location: controlCenterInWindow,
+            modifierFlags: [],
+            timestamp: 0.08,
+            windowNumber: win.windowNumber,
+            context: nil,
+            eventNumber: 9,
+            clickCount: 1,
+            pressure: 1
+        ))
+        win.sendEvent(chatControlClick)
+        XCTAssertEqual(transcriptControl.mouseDownCount, 1, "Pre-dispatch focus handoff must preserve original click delivery")
+        XCTAssertTrue(
+            win.firstResponder === chatCtrl.preferredFirstResponder,
+            "Window-dispatched click on a consuming Chat control must hand focus back from Terminal drawer"
+        )
+
+        wc.toggleChatTerminalDrawer(nil)
+        XCTAssertFalse(content.isChatDrawerOpen(p1))
+        XCTAssertTrue(tv1.isHidden)
+        XCTAssertTrue(divider.isHidden)
+        XCTAssertEqual(chatCtrl.view.frame, fullBodyFrame)
+    }
+
+    func testDrawerTerminalFindBarRoutesFindNextAndFindPreviousWhileKeepingCopyModeGated() throws {
+        try requireMetal()
+        let p1 = PaneKey.local(9001)
+
+        SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
+        AgentStreamStore.shared.hasCapability = { _, cap in cap == "agent-stream" }
+        AgentStreamStore.shared.isConnected = { _ in false }
+        SessionManager.shared.panes[p1] = try makePaneInfo(id: 9001, agentKind: "claude")
+
+        let tab = TabItem(root: .leaf(p1), focused: p1, zoomed: nil)
+        let wc = TerminalWindowController(tabs: [tab], selectedIndex: 0, contentSize: NSSize(width: 960, height: 640))
+        let content = tab.content
+        content.layoutPanes()
+        defer { wc.keySequenceController.teardown(); content.detachAll(); wc.close() }
+
+        let win = try XCTUnwrap(wc.window)
+        let tv1 = try XCTUnwrap(content.views[p1])
+
+        // Enter Chat, open ⌘J drawer, and focus TerminalView.
+        wc.togglePaneChat(nil)
+        wc.toggleChatTerminalDrawer(nil)
+        let chatCtrl = try XCTUnwrap(content.chatController(for: p1))
+        win.makeFirstResponder(tv1)
+        XCTAssertTrue(win.firstResponder === tv1)
+
+        // ⌘F opens Terminal FindBar and moves first responder to its search field editor.
+        wc.showFind(nil)
+        let bar = try XCTUnwrap(content.findBar)
+        XCTAssertFalse(bar.isHidden)
+        XCTAssertFalse(chatCtrl.viewModel.isFindVisible)
+        XCTAssertTrue(content.isTerminalFindBarFocused(for: p1))
+
+        var directions: [String] = []
+        bar.searchDirectionObserverForTesting = { directions.append($0) }
+        bar.searchFieldForTesting.stringValue = "needle"
+
+        // ⌘G and ⇧⌘G must continue routing to Terminal FindBar while its search field has focus.
+        wc.findNext(nil)
+        wc.findPrevious(nil)
+        XCTAssertEqual(directions, ["Forward", "Backward"])
+        XCTAssertFalse(chatCtrl.viewModel.isFindVisible)
+
+        // Copy mode remains disabled while the FindBar search field (not TerminalView) has focus.
+        let copyItem = NSMenuItem(
+            title: "Enter Copy Mode",
+            action: #selector(TerminalWindowController.enterCopyMode(_:)),
+            keyEquivalent: ""
+        )
+        XCTAssertFalse(wc.validateMenuItem(copyItem))
+    }
+
+    func testInferredToolLivenessClearsWhenAgentReportsSettledOrBlockedStatusWithoutResult() throws {
+        let p1 = PaneKey.local(9001)
+        let store = AgentStreamStore.shared
+        let stream = store.stream(for: p1)
+        let paneState = store.paneState(for: p1)
+        var fakeNow: CFTimeInterval = 200.0
+        store.nowProvider = { fakeNow }
+        store.deltaCoalesceInterval = 0.04
+
+        // Pane starts Idle; tool call arrives over AgentStreamV2 before PaneInfo flips to Working.
+        let idleInfo = try makePaneInfo(id: 9001, agentKind: "claude", status: "Idle")
+        SessionManager.shared.panes[p1] = idleInfo
+        store.notePaneInfoUpdated(idleInfo)
+
+        let toolStart: [String: Any] = [
+            "pane": p1.id,
+            "supported": true,
+            "agent_kind": "claude",
+            "session_id": "sess-live",
+            "reset": false,
+            "has_more": false,
+            "total_items": 7,
+            "items": [[
+                "seq": 7,
+                "timestamp_ms": 2007,
+                "kind": ["ToolCall": [
+                    "call_id": "call-unmatched",
+                    "name": "Bash",
+                    "summary": "cargo test",
+                    "is_diff": false,
+                ]],
+            ]],
+        ]
+        store.applyEvent(name: "AgentStreamV2", payload: toolStart, host: p1.host)
+        let beforeSettled = AgentLiveToolState.resolve(
+            agentStatus: paneState.agentStatus,
+            activeToolRun: stream.activeToolRun,
+            suppressedThroughToolSeq: paneState.suppressedThroughToolSeq
+        )
+        XCTAssertTrue(beforeSettled.isLiveWorking, "New tool start must surface live before PaneInfo reports Working")
+        XCTAssertEqual(beforeSettled.activeToolLabel, "Running cargo test")
+
+        // Agent settles to Done without emitting a ToolResult -> inferred liveness must clear.
+        let doneInfo = try makePaneInfo(id: 9001, agentKind: "claude", status: "Done")
+        SessionManager.shared.panes[p1] = doneInfo
+        store.notePaneInfoUpdated(doneInfo)
+
+        let afterDone = AgentLiveToolState.resolve(
+            agentStatus: paneState.agentStatus,
+            activeToolRun: stream.activeToolRun,
+            suppressedThroughToolSeq: paneState.suppressedThroughToolSeq
+        )
+        XCTAssertFalse(afterDone.isLiveWorking)
+        XCTAssertNil(afterDone.activeToolLabel)
+
+        // Same for Error and NeedsInput on a subsequent tool call without result.
+        fakeNow += 0.1
+        let secondToolStart: [String: Any] = [
+            "pane": p1.id,
+            "supported": true,
+            "agent_kind": "claude",
+            "session_id": "sess-live",
+            "reset": false,
+            "has_more": false,
+            "total_items": 8,
+            "items": [[
+                "seq": 8,
+                "timestamp_ms": 2008,
+                "kind": ["ToolCall": [
+                    "call_id": "call-err",
+                    "name": "Read",
+                    "summary": "src/main.rs",
+                    "is_diff": false,
+                ]],
+            ]],
+        ]
+        store.applyEvent(name: "AgentStreamV2", payload: secondToolStart, host: p1.host)
+        XCTAssertTrue(
+            AgentLiveToolState.resolve(
+                agentStatus: paneState.agentStatus,
+                activeToolRun: stream.activeToolRun,
+                suppressedThroughToolSeq: paneState.suppressedThroughToolSeq
+            ).isLiveWorking
+        )
+
+        let errorInfo = try makePaneInfo(id: 9001, agentKind: "claude", status: "Error")
+        SessionManager.shared.panes[p1] = errorInfo
+        store.notePaneInfoUpdated(errorInfo)
+        XCTAssertFalse(
+            AgentLiveToolState.resolve(
+                agentStatus: paneState.agentStatus,
+                activeToolRun: stream.activeToolRun,
+                suppressedThroughToolSeq: paneState.suppressedThroughToolSeq
+            ).isLiveWorking
+        )
+    }
+
+    func testAgentStreamV2BurstCoalescingMergesRapidEventsAndSurfacesToolStartImmediately() {
+        let p1 = PaneKey.local(9001)
+        let store = AgentStreamStore.shared
+        let stream = store.stream(for: p1)
+        var fakeNow: CFTimeInterval = 100.0
+        store.nowProvider = { fakeNow }
+        store.deltaCoalesceInterval = 0.04
+
+        let firstFlushExp = expectation(description: "coalesced frame flush")
+        var revisionChanges = 0
+        let cancellable = stream.$liveUpdateRevision.dropFirst().sink { _ in
+            revisionChanges += 1
+            if revisionChanges == 1 {
+                firstFlushExp.fulfill()
+            }
+        }
+        defer { cancellable.cancel() }
+
+        func assistantPayload(seq: UInt64, text: String) -> [String: Any] {
+            [
+                "pane": p1.id,
+                "supported": true,
+                "agent_kind": "claude",
+                "session_id": "sess-burst",
+                "reset": false,
+                "has_more": false,
+                "total_items": seq,
+                "items": [[
+                    "seq": seq,
+                    "timestamp_ms": 1000 + seq,
+                    "kind": ["Assistant": ["text": text]],
+                ]],
+            ]
+        }
+
+        // 1. Six rapid AgentStreamV2 events in one burst coalesce into one pending batch.
+        for seq in UInt64(1)...6 {
+            store.applyEvent(name: "AgentStreamV2", payload: assistantPayload(seq: seq, text: "chunk-\(seq)"), host: p1.host)
+        }
+        XCTAssertTrue(store.hasPendingDeltas(for: p1), "Rapid burst must coalesce instead of applying every packet synchronously")
+        XCTAssertEqual(revisionChanges, 0)
+        XCTAssertTrue(stream.items.isEmpty)
+
+        // Waiting directly on the first stream revision confirms all 6 items arrive in one flush.
+        wait(for: [firstFlushExp], timeout: 1.0)
+
+        XCTAssertFalse(store.hasPendingDeltas(for: p1))
+        XCTAssertEqual(revisionChanges, 1, "All 6 rapid deltas must coalesce into one live update")
+        XCTAssertEqual(stream.items.count, 6)
+
+        // 2. Advance past one frame and emit a tool start: must surface immediately before tool completion.
+        fakeNow += 0.10
+        let toolStartPayload: [String: Any] = [
+            "pane": p1.id,
+            "supported": true,
+            "agent_kind": "claude",
+            "session_id": "sess-burst",
+            "reset": false,
+            "has_more": false,
+            "total_items": 7,
+            "items": [[
+                "seq": 7,
+                "timestamp_ms": 1007,
+                "kind": ["ToolCall": [
+                    "call_id": "call-1",
+                    "name": "Bash",
+                    "summary": "cargo test",
+                    "is_diff": false,
+                ]],
+            ]],
+        ]
+        store.applyEvent(name: "AgentStreamV2", payload: toolStartPayload, host: p1.host)
+        XCTAssertFalse(store.hasPendingDeltas(for: p1), "Leading-edge tool start must surface immediately")
+        XCTAssertEqual(revisionChanges, 2)
+        XCTAssertEqual(stream.activeToolLabel, "Bash · cargo test")
+        XCTAssertEqual(stream.activeToolLabel(gitRoot: nil, cwd: nil), "Running cargo test")
+
+        // 3. Tool result arriving within the same frame coalesces cleanly and clears activeToolLabel on flush.
+        let toolResultPayload: [String: Any] = [
+            "pane": p1.id,
+            "supported": true,
+            "agent_kind": "claude",
+            "session_id": "sess-burst",
+            "reset": false,
+            "has_more": false,
+            "total_items": 8,
+            "items": [[
+                "seq": 8,
+                "timestamp_ms": 1008,
+                "kind": ["ToolResult": [
+                    "call_id": "call-1",
+                    "name": "Bash",
+                    "output": "ok",
+                    "is_error": false,
+                    "truncated": false,
+                ]],
+            ]],
+        ]
+        store.applyEvent(name: "AgentStreamV2", payload: toolResultPayload, host: p1.host)
+        XCTAssertTrue(store.hasPendingDeltas(for: p1))
+        store.flushPendingDeltas(for: p1)
+        XCTAssertNil(stream.activeToolLabel)
+        XCTAssertEqual(stream.items.count, 8)
+    }
+
+    func testQueuedBurstWithTranscriptResetDiscardsPreResetItemsAndPreservesResetHasMore() {
+        let p1 = PaneKey.local(9001)
+        let store = AgentStreamStore.shared
+        let stream = store.stream(for: p1)
+        store.nowProvider = { 300.0 }
+        store.deltaCoalesceInterval = 0.2
+
+        var revisionChanges = 0
+        let cancellable = stream.$liveUpdateRevision.dropFirst().sink { _ in
+            revisionChanges += 1
+        }
+        defer { cancellable.cancel() }
+
+        // 1. Old-session append queued first.
+        let oldAppend: [String: Any] = [
+            "pane": p1.id,
+            "supported": true,
+            "agent_kind": "claude",
+            "session_id": "sess-old",
+            "reset": false,
+            "has_more": false,
+            "total_items": 5,
+            "items": [[
+                "seq": 5,
+                "timestamp_ms": 1005,
+                "kind": ["Assistant": ["text": "stale-old-turn"]],
+            ]],
+        ]
+        // 2. Reset to a new session with earlier history available (`has_more: true`).
+        let resetToNew: [String: Any] = [
+            "pane": p1.id,
+            "supported": true,
+            "agent_kind": "claude",
+            "session_id": "sess-new",
+            "reset": true,
+            "has_more": true,
+            "total_items": 1,
+            "items": [[
+                "seq": 1,
+                "timestamp_ms": 2001,
+                "kind": ["Assistant": ["text": "fresh-reset-1"]],
+            ]],
+        ]
+        // 3. New-session append (`has_more: false` as non-reset deltas always carry false).
+        let newAppend: [String: Any] = [
+            "pane": p1.id,
+            "supported": true,
+            "agent_kind": "claude",
+            "session_id": "sess-new",
+            "reset": false,
+            "has_more": false,
+            "total_items": 2,
+            "items": [[
+                "seq": 2,
+                "timestamp_ms": 2002,
+                "kind": ["Assistant": ["text": "fresh-append-2"]],
+            ]],
+        ]
+
+        store.applyEvent(name: "AgentStreamV2", payload: oldAppend, host: p1.host)
+        store.applyEvent(name: "AgentStreamV2", payload: resetToNew, host: p1.host)
+        store.applyEvent(name: "AgentStreamV2", payload: newAppend, host: p1.host)
+        XCTAssertTrue(store.hasPendingDeltas(for: p1))
+        XCTAssertEqual(revisionChanges, 0)
+
+        store.flushPendingDeltas(for: p1)
+        XCTAssertEqual(revisionChanges, 1)
+        XCTAssertEqual(stream.sessionId, "sess-new")
+        XCTAssertTrue(stream.hasMore, "Merging a non-reset append onto a pending reset must keep the reset's hasMore flag")
+        XCTAssertEqual(stream.items.map(\.seq), [1, 2])
+        XCTAssertEqual(stream.items.map(\.kind), [
+            .assistant(text: "fresh-reset-1"),
+            .assistant(text: "fresh-append-2"),
+        ])
+    }
+
+    func testScrollPinPolicyPreservesPinWhenAtBottomAndNeverJumpsWhenScrolledUp() {
+        var policy = AgentChatScrollPinPolicy()
+        XCTAssertTrue(policy.isPinnedToBottom)
+        XCTAssertTrue(policy.shouldScrollToBottomOnAppear())
+        XCTAssertTrue(policy.shouldAutoScrollOnStreamUpdate(isPrepend: false))
+        XCTAssertFalse(policy.shouldAutoScrollOnStreamUpdate(isPrepend: true), "Loading older turns must never jump to bottom")
+
+        // User scrolls up: rapid streaming updates and re-appear must NOT reset scroll position.
+        policy.bottomAnchorDisappeared()
+        XCTAssertFalse(policy.isPinnedToBottom)
+        XCTAssertFalse(policy.shouldAutoScrollOnStreamUpdate(isPrepend: false))
+        XCTAssertFalse(policy.shouldScrollToBottomOnAppear())
+
+        // User taps Latest or scrolls back to bottom: pin resumes cleanly.
+        policy.userRequestedScrollToBottom()
+        XCTAssertTrue(policy.isPinnedToBottom)
+        XCTAssertTrue(policy.shouldAutoScrollOnStreamUpdate(isPrepend: false))
+
+        // Jumping to a search match unpins so streaming does not yank user away from match.
+        policy.userScrolledToSearchMatch()
+        XCTAssertFalse(policy.isPinnedToBottom)
+        XCTAssertFalse(policy.shouldAutoScrollOnStreamUpdate(isPrepend: false))
+
+        policy.bottomAnchorAppeared()
+        XCTAssertTrue(policy.isPinnedToBottom)
+    }
+
+    func testOlderPagePrependDoesNotIncrementLiveUpdateRevisionWhileLiveDeltaDoes() {
+        let stream = PaneAgentStream()
+        stream.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 9001,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "sess-page",
+                items: [
+                    AgentItem(seq: 10, kind: .user(text: "recent-user")),
+                    AgentItem(seq: 11, kind: .assistant(text: "recent-reply")),
+                ],
+                hasMore: true,
+                totalItems: 11
+            ),
+            prepend: false
+        )
+        let revAfterInitial = stream.liveUpdateRevision
+
+        // Prepending older history must insert the earlier turns without bumping liveUpdateRevision.
+        stream.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 9001,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "sess-page",
+                items: [
+                    AgentItem(seq: 1, kind: .user(text: "older-user")),
+                    AgentItem(seq: 2, kind: .assistant(text: "older-reply")),
+                ],
+                hasMore: false,
+                totalItems: 11
+            ),
+            prepend: true
+        )
+        XCTAssertEqual(stream.items.map(\.seq), [1, 2, 10, 11])
+        XCTAssertEqual(stream.liveUpdateRevision, revAfterInitial)
+
+        // A subsequent live delta must increment liveUpdateRevision.
+        stream.applyDelta(
+            AgentStreamDelta(
+                pane: 9001,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "sess-page",
+                reset: false,
+                items: [AgentItem(seq: 12, kind: .assistant(text: "live-chunk"))],
+                hasMore: false,
+                totalItems: 12
+            )
+        )
+        XCTAssertEqual(stream.items.map(\.seq), [1, 2, 10, 11, 12])
+        XCTAssertEqual(stream.liveUpdateRevision, revAfterInitial + 1)
+    }
+
+    func testResumeSnapshotReplacesCacheWhenSharedSequenceContentDisagreesOnRewrittenTranscript() throws {
+        // Part A: Same sessionId & agentKind, equal-or-larger rewritten transcript overlapping cache
+        // with different content at a shared sequence must discard the obsolete prefix.
+        let stream = PaneAgentStream()
+        stream.applySnapshot(
+            AgentStreamSnapshot(
+                pane: 9001,
+                supported: true,
+                agentKind: "claude",
+                sessionId: "sess-rewrite",
+                items: (UInt64(1)...5).map { AgentItem(seq: $0, kind: .assistant(text: "orig-\($0)")) },
+                hasMore: false,
+                totalItems: 5
+            ),
+            prepend: false
+        )
+
+        let rewrittenTail = AgentStreamSnapshot(
+            pane: 9001,
+            supported: true,
+            agentKind: "claude",
+            sessionId: "sess-rewrite",
+            items: (UInt64(4)...10).map { AgentItem(seq: $0, kind: .assistant(text: "rewritten-\($0)")) },
+            hasMore: true,
+            totalItems: 10
+        )
+        let outcome = stream.applySnapshot(rewrittenTail, prepend: false, preserveHistory: true)
+        XCTAssertEqual(outcome, .applied(didReset: true))
+        XCTAssertEqual(stream.items.map(\.seq), Array(UInt64(4)...10))
+        XCTAssertEqual(stream.items.first?.kind, .assistant(text: "rewritten-4"))
+        XCTAssertTrue(stream.hasMore, "Reset to rewritten tail must not preserve obsolete prefix hasMore=false")
+
+        // Part B: Non-overlapping rewritten transcript verified via backward bridge page must also
+        // reject continuity and replace the cache with the rewritten tail.
+        let p1 = PaneKey.local(9001)
+        let store = AgentStreamStore.shared
+        store.clearPane(p1)
+        store.hasCapability = { _, cap in cap == "agent-stream" || cap == "agent-media" }
+        store.isConnected = { _ in true }
+
+        func makePayload(items: [(UInt64, String)], hasMore: Bool, totalItems: UInt64) -> [String: Any] {
+            [
+                "AgentStreamV2": [
+                    "pane": p1.id,
+                    "supported": true,
+                    "agent_kind": "claude",
+                    "session_id": "sess-rewrite-gap",
+                    "has_more": hasMore,
+                    "total_items": totalItems,
+                    "items": items.map { seq, text in
+                        [
+                            "seq": seq,
+                            "timestamp_ms": 1000 + seq,
+                            "kind": ["Assistant": ["text": text]],
+                        ] as [String: Any]
+                    },
+                ]
+            ]
+        }
+
+        var subscribeCount = 0
+        var pageRequests: [UInt64] = []
+        store.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                subscribeCount += 1
+                if subscribeCount == 1 {
+                    completion(makePayload(
+                        items: (UInt64(1)...50).map { ($0, "orig-\($0)") },
+                        hasMore: false,
+                        totalItems: 50
+                    ))
+                } else {
+                    completion(makePayload(
+                        items: (UInt64(101)...300).map { ($0, "rewritten-\($0)") },
+                        hasMore: true,
+                        totalItems: 300
+                    ))
+                }
+                return
+            }
+            if let dict = obj as? [String: Any],
+               let body = dict["AgentStreamPageV2"] as? [String: Any],
+               let before = jsonUInt64(body["before_seq"]) {
+                pageRequests.append(before)
+                completion(makePayload(
+                    items: (UInt64(1)...100).map { ($0, "rewritten-\($0)") },
+                    hasMore: false,
+                    totalItems: 300
+                ))
+                return
+            }
+            completion(nil)
+        }
+
+        store.subscribe(p1, preserveHistory: false)
+        let liveStream = store.stream(for: p1)
+        XCTAssertEqual(liveStream.items.map(\.seq), Array(UInt64(1)...50))
+
+        store.unsubscribe(p1)
+        store.subscribe(p1, preserveHistory: true)
+        XCTAssertEqual(pageRequests, [101], "Non-overlapping tail must request a verification page before keeping cached prefix")
+        XCTAssertEqual(liveStream.items.map(\.seq), Array(UInt64(101)...300))
+        XCTAssertEqual(liveStream.items.first?.kind, .assistant(text: "rewritten-101"))
+        XCTAssertTrue(liveStream.hasMore)
+    }
+
+    func testResumeSnapshotBridgesGapOver200NewItemsAndRetainsLoadedHistory() throws {
+        try requireMetal()
+        let p1 = PaneKey.local(9001)
+
+        func makePayload(items: [(UInt64, String)], hasMore: Bool, totalItems: UInt64) -> [String: Any] {
+            [
+                "AgentStreamV2": [
+                    "pane": p1.id,
+                    "supported": true,
+                    "agent_kind": "claude",
+                    "session_id": "sess-gap-250",
+                    "has_more": hasMore,
+                    "total_items": totalItems,
+                    "items": items.map { seq, text in
+                        [
+                            "seq": seq,
+                            "timestamp_ms": 1000 + seq,
+                            "kind": ["Assistant": ["text": text]],
+                        ] as [String: Any]
+                    },
+                ]
+            ]
+        }
+
+        var subscribes = 0
+        var pageBeforeSeqs: [UInt64] = []
+        SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
+        AgentStreamStore.shared.hasCapability = { _, cap in
+            cap == "agent-stream" || cap == "agent-media"
+        }
+        AgentStreamStore.shared.isConnected = { _ in true }
+        AgentStreamStore.shared.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                subscribes += 1
+                if subscribes == 1 {
+                    completion(makePayload(
+                        items: (UInt64(1)...50).map { ($0, "turn-\($0)") },
+                        hasMore: false,
+                        totalItems: 50
+                    ))
+                } else {
+                    // 250 new items arrived while in Terminal (51...300); tail returns 101...300.
+                    completion(makePayload(
+                        items: (UInt64(101)...300).map { ($0, "turn-\($0)") },
+                        hasMore: true,
+                        totalItems: 300
+                    ))
+                }
+                return
+            }
+            if let dict = obj as? [String: Any],
+               let body = dict["AgentStreamPageV2"] as? [String: Any],
+               let before = jsonUInt64(body["before_seq"]) {
+                pageBeforeSeqs.append(before)
+                if before == 101 {
+                    // First bridge page leaves a remaining gap (61...100), forcing a second page.
+                    completion(makePayload(
+                        items: (UInt64(61)...100).map { ($0, "turn-\($0)") },
+                        hasMore: true,
+                        totalItems: 300
+                    ))
+                } else if before == 61 {
+                    // Second bridge page overlaps cached prefix at 41...50 with matching content.
+                    completion(makePayload(
+                        items: (UInt64(41)...60).map { ($0, "turn-\($0)") },
+                        hasMore: true,
+                        totalItems: 300
+                    ))
+                } else if before == 41 {
+                    // Final page verifies the rest of the cached prefix back to seq 1.
+                    completion(makePayload(
+                        items: (UInt64(1)...40).map { ($0, "turn-\($0)") },
+                        hasMore: false,
+                        totalItems: 300
+                    ))
+                } else {
+                    completion(nil)
+                }
+                return
+            }
+            completion(nil)
+        }
+        SessionManager.shared.panes[p1] = try makePaneInfo(id: 9001, agentKind: "claude")
+
+        let content = TabContentView(root: .leaf(p1), focused: p1, zoomed: nil)
+        content.frame = CGRect(x: 0, y: 0, width: 900, height: 600)
+        content.layoutPanes()
+        defer { content.detachAll() }
+
+        // Enter Chat -> loads initial [1...50].
+        content.togglePaneChat(p1)
+        let ctrl = try XCTUnwrap(content.chatController(for: p1))
+        XCTAssertEqual(ctrl.viewModel.stream.items.map(\.seq), Array(UInt64(1)...50))
+        XCTAssertFalse(ctrl.viewModel.stream.hasMore)
+
+        // Switch to Terminal and back to Chat after >200 new items.
+        content.togglePaneChat(p1)
+        content.togglePaneChat(p1)
+
+        XCTAssertEqual(subscribes, 2)
+        XCTAssertEqual(pageBeforeSeqs, [101, 61, 41], "Backfill must verify and fetch contiguously back to the cached earliest seq")
+        XCTAssertEqual(ctrl.viewModel.stream.items.map(\.seq), Array(UInt64(1)...300))
+        XCTAssertFalse(ctrl.viewModel.stream.hasMore, "Merging back into cached prefix starting at seq 1 must preserve hasMore=false")
+    }
+
+    func testNonWorkingPaneInfoFlushesQueuedToolStartBeforeSuppressingLiveness() throws {
+        let p1 = PaneKey.local(9001)
+        let store = AgentStreamStore.shared
+        let stream = store.stream(for: p1)
+        let paneState = store.paneState(for: p1)
+        var fakeNow: CFTimeInterval = 500.0
+        store.nowProvider = { fakeNow }
+        store.deltaCoalesceInterval = 0.05
+
+        let workingInfo = try makePaneInfo(id: 9001, agentKind: "claude", status: "Working")
+        SessionManager.shared.panes[p1] = workingInfo
+        store.notePaneInfoUpdated(workingInfo)
+
+        // Prime lastDeltaFlushTime so the next ToolCall within deltaCoalesceInterval queues on the frame timer.
+        let initialAssistant: [String: Any] = [
+            "pane": p1.id,
+            "supported": true,
+            "agent_kind": "claude",
+            "session_id": "sess-queued-tool",
+            "reset": false,
+            "has_more": false,
+            "total_items": 9,
+            "items": [[
+                "seq": 9,
+                "timestamp_ms": 5009,
+                "kind": ["Assistant": ["text": "starting command"]],
+            ]],
+        ]
+        store.applyEvent(name: "AgentStreamV2", payload: initialAssistant, host: p1.host)
+        store.flushPendingDeltas(for: p1)
+        XCTAssertEqual(stream.items.count, 1)
+
+        // Queue a ToolCall behind the coalescing frame timer.
+        fakeNow += 0.005
+        let queuedToolStart: [String: Any] = [
+            "pane": p1.id,
+            "supported": true,
+            "agent_kind": "claude",
+            "session_id": "sess-queued-tool",
+            "reset": false,
+            "has_more": false,
+            "total_items": 10,
+            "items": [[
+                "seq": 10,
+                "timestamp_ms": 5010,
+                "kind": ["ToolCall": [
+                    "call_id": "call-queued",
+                    "name": "Bash",
+                    "summary": "cargo check",
+                    "is_diff": false,
+                ]],
+            ]],
+        ]
+        store.applyEvent(name: "AgentStreamV2", payload: queuedToolStart, host: p1.host)
+        XCTAssertTrue(store.hasPendingDeltas(for: p1), "ToolCall within coalesce window must sit in pendingDeltas behind timer")
+        XCTAssertNil(stream.activeToolRun)
+
+        // Done arrives BEFORE the frame timer fires -> must flush pending batch and suppress seq 10.
+        let doneInfo = try makePaneInfo(id: 9001, agentKind: "claude", status: "Done")
+        SessionManager.shared.panes[p1] = doneInfo
+        store.notePaneInfoUpdated(doneInfo)
+
+        XCTAssertFalse(store.hasPendingDeltas(for: p1), "Non-working pane update must flush queued deltas before suppressing")
+        XCTAssertEqual(paneState.suppressedThroughToolSeq, 10)
+        let resolvedNow = AgentLiveToolState.resolve(
+            agentStatus: paneState.agentStatus,
+            activeToolRun: stream.activeToolRun,
+            suppressedThroughToolSeq: paneState.suppressedThroughToolSeq
+        )
+        XCTAssertFalse(resolvedNow.isLiveWorking)
+        XCTAssertNil(resolvedNow.activeToolLabel)
+
+        // Let the original 0.05s frame timer window elapse: must remain settled (not live).
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        let resolvedAfterTimer = AgentLiveToolState.resolve(
+            agentStatus: paneState.agentStatus,
+            activeToolRun: stream.activeToolRun,
+            suppressedThroughToolSeq: paneState.suppressedThroughToolSeq
+        )
+        XCTAssertFalse(resolvedAfterTimer.isLiveWorking)
+        XCTAssertNil(resolvedAfterTimer.activeToolLabel)
+
+        // A subsequent newer ToolCall must remain eligible for immediate display.
+        fakeNow += 0.2
+        let laterToolStart: [String: Any] = [
+            "pane": p1.id,
+            "supported": true,
+            "agent_kind": "claude",
+            "session_id": "sess-queued-tool",
+            "reset": false,
+            "has_more": false,
+            "total_items": 11,
+            "items": [[
+                "seq": 11,
+                "timestamp_ms": 5011,
+                "kind": ["ToolCall": [
+                    "call_id": "call-next",
+                    "name": "Bash",
+                    "summary": "swift test",
+                    "is_diff": false,
+                ]],
+            ]],
+        ]
+        store.applyEvent(name: "AgentStreamV2", payload: laterToolStart, host: p1.host)
+        XCTAssertFalse(store.hasPendingDeltas(for: p1))
+        let resolvedLater = AgentLiveToolState.resolve(
+            agentStatus: paneState.agentStatus,
+            activeToolRun: stream.activeToolRun,
+            suppressedThroughToolSeq: paneState.suppressedThroughToolSeq
+        )
+        XCTAssertTrue(resolvedLater.isLiveWorking)
+        XCTAssertEqual(resolvedLater.activeToolLabel, "Running swift test")
+    }
+
+    func testSubscribeAfterClearHostRebindsLivePaneStateWhileChatRemainsMounted() throws {
+        try requireMetal()
+        let p1 = PaneKey.local(9001)
+        let store = AgentStreamStore.shared
+
+        SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
+        store.hasCapability = { _, cap in cap == "agent-stream" || cap == "agent-media" }
+        store.isConnected = { _ in true }
+        store.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                completion([
+                    "AgentStreamV2": [
+                        "pane": p1.id,
+                        "supported": true,
+                        "agent_kind": "claude",
+                        "session_id": "sess-rebind",
+                        "has_more": false,
+                        "total_items": 1,
+                        "items": [[
+                            "seq": 1,
+                            "timestamp_ms": 1001,
+                            "kind": ["Assistant": ["text": "reconnected"]],
+                        ]],
+                    ]
+                ])
+                return
+            }
+            completion(nil)
+        }
+        SessionManager.shared.panes[p1] = try makePaneInfo(id: 9001, agentKind: nil)
+
+        let content = TabContentView(root: .leaf(p1), focused: p1, zoomed: nil)
+        content.frame = CGRect(x: 0, y: 0, width: 900, height: 600)
+        content.layoutPanes()
+        defer { content.detachAll() }
+
+        // Open Chat while pane is a plain shell (no agent yet).
+        content.togglePaneChat(p1)
+        let ctrl = try XCTUnwrap(content.chatController(for: p1))
+        let oldPaneState = ctrl.viewModel.paneState
+        XCTAssertFalse(oldPaneState.hasAgent)
+
+        // Disconnect clears host state while Chat stays mounted (no toggle off/on).
+        store.clearHost(p1.host)
+
+        // Reconnect updates pane metadata and calls subscribe directly.
+        let idleAgentInfo = try makePaneInfo(id: 9001, agentKind: "claude", status: "Idle")
+        SessionManager.shared.panes[p1] = idleAgentInfo
+        store.subscribe(p1)
+
+        let reboundPaneState = store.paneState(for: p1)
+        XCTAssertFalse(reboundPaneState === oldPaneState)
+        XCTAssertIdentical(ctrl.viewModel.paneState, reboundPaneState, "subscribe must rebind evicted AgentPaneLiveState to still-mounted Chat controller")
+        XCTAssertTrue(ctrl.viewModel.paneState.hasAgent)
+        XCTAssertEqual(ctrl.viewModel.paneState.agentStatus, .idle)
+
+        // Subsequent PaneInfo updates must reach the mounted controller live.
+        let workingInfo = try makePaneInfo(id: 9001, agentKind: "claude", status: "Working")
+        SessionManager.shared.panes[p1] = workingInfo
+        store.notePaneInfoUpdated(workingInfo)
+        XCTAssertEqual(ctrl.viewModel.paneState.agentStatus, .working)
+    }
+
+    func testClosingDrawerClearsTerminalSearchForOwnerPaneEvenWhenAnotherPaneIsFocused() throws {
+        try requireMetal()
+        let p1 = PaneKey.local(9001)
+        let p2 = PaneKey.local(9002)
+
+        SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
+        AgentStreamStore.shared.hasCapability = { _, cap in cap == "agent-stream" }
+        AgentStreamStore.shared.isConnected = { _ in false }
+        SessionManager.shared.panes[p1] = try makePaneInfo(id: 9001, agentKind: "claude")
+        SessionManager.shared.panes[p2] = try makePaneInfo(id: 9002, agentKind: nil)
+
+        let tab = TabItem(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(p1), second: .leaf(p2)),
+            focused: p1,
+            zoomed: nil
+        )
+        let wc = TerminalWindowController(tabs: [tab], selectedIndex: 0, contentSize: NSSize(width: 1000, height: 640))
+        let win = try XCTUnwrap(wc.window)
+        win.orderFront(nil)
+        win.layoutIfNeeded()
+        let content = tab.content
+        content.focus(p1)
+        content.layoutPanes()
+        defer { wc.keySequenceController.teardown(); content.detachAll(); wc.close() }
+
+        let tv1 = try XCTUnwrap(content.views[p1])
+        let tv2 = try XCTUnwrap(content.views[p2])
+
+        // Enter Chat on p1, open ⌘J drawer, focus drawer terminal, and start a search.
+        wc.togglePaneChat(nil)
+        wc.toggleChatTerminalDrawer(nil)
+        let chatCtrl = try XCTUnwrap(content.chatController(for: p1))
+        win.makeFirstResponder(tv1)
+        wc.showFind(nil)
+
+        let bar = try XCTUnwrap(content.findBar)
+        var clearedPanes: [PaneKey] = []
+        bar.searchDirectionObserverForTesting = { _ in }
+        bar.clearSearchSenderForTesting = { clearedPanes.append($0) }
+        bar.searchFieldForTesting.stringValue = "needle"
+        bar.findPrevious(nil)
+        bar.handleSearchOutcome(found: false)
+        XCTAssertEqual(bar.lastQueryForTesting, "needle")
+        XCTAssertEqual(bar.statusTextForTesting, "No matches")
+        XCTAssertEqual(content.findBarOwnerPane, p1)
+        XCTAssertFalse(bar.isHidden)
+
+        // Move focus to p2, then close p1's drawer: clear request must target p1 (owner), not p2.
+        content.focus(p2)
+        XCTAssertEqual(content.focusedPane, p2)
+        XCTAssertTrue(win.firstResponder === tv2)
+
+        content.setChatDrawerOpen(false, for: p1)
+        XCTAssertEqual(clearedPanes, [p1], "Closing p1's drawer must clear daemon search on p1 even while p2 is focused")
+        XCTAssertEqual(bar.lastQueryForTesting, "")
+        XCTAssertEqual(bar.statusTextForTesting, "")
+        XCTAssertTrue(bar.isHidden)
+        XCTAssertNil(content.findBarOwnerPane)
+        XCTAssertEqual(content.focusedPane, p2)
+        XCTAssertTrue(win.firstResponder === tv2, "Closing another pane's drawer must not steal focus from p2")
+
+        // Reopening p1's drawer leaves the cleared search hidden and clean.
+        content.setChatDrawerOpen(true, for: p1)
+        XCTAssertTrue(bar.isHidden)
+        XCTAssertEqual(bar.lastQueryForTesting, "")
+
+        // Also verify closing via ⌘J while p1's FindBar is focused clears search and restores Chat focus.
+        content.focus(p1)
+        win.makeFirstResponder(tv1)
+        wc.showFind(nil)
+        bar.searchFieldForTesting.stringValue = "second"
+        bar.findNext(nil)
+        XCTAssertTrue(content.isTerminalFindBarFocused(for: p1))
+        wc.toggleChatTerminalDrawer(nil)
+        XCTAssertEqual(clearedPanes, [p1, p1])
+        XCTAssertTrue(bar.isHidden)
+        XCTAssertEqual(bar.lastQueryForTesting, "")
+        XCTAssertTrue(win.firstResponder === chatCtrl.preferredFirstResponder)
+    }
+
+    func testRewrittenPrefixIsNotRetainedEvenWhenResumedTailItemsMatch() {
+        let p1 = PaneKey.local(9001)
+        let store = AgentStreamStore.shared
+        store.clearPane(p1)
+        store.hasCapability = { _, cap in cap == "agent-stream" || cap == "agent-media" }
+        store.isConnected = { _ in true }
+
+        func makePayload(items: [(UInt64, String)], hasMore: Bool, totalItems: UInt64) -> [String: Any] {
+            [
+                "AgentStreamV2": [
+                    "pane": p1.id,
+                    "supported": true,
+                    "agent_kind": "claude",
+                    "session_id": "sess-rewrite-prefix",
+                    "has_more": hasMore,
+                    "total_items": totalItems,
+                    "items": items.map { seq, text in
+                        [
+                            "seq": seq,
+                            "timestamp_ms": 1000 + seq,
+                            "kind": ["Assistant": ["text": text]],
+                        ] as [String: Any]
+                    },
+                ]
+            ]
+        }
+
+        var subscribes = 0
+        var pageRequests: [UInt64] = []
+        store.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                subscribes += 1
+                if subscribes == 1 {
+                    // Initial tail [51...250]
+                    completion(makePayload(
+                        items: (UInt64(51)...250).map { ($0, "shared-\($0)") },
+                        hasMore: true,
+                        totalItems: 250
+                    ))
+                } else {
+                    // Resumed tail has IDENTICAL items at [51...250], while [1...50] was rewritten.
+                    completion(makePayload(
+                        items: (UInt64(51)...250).map { ($0, "shared-\($0)") },
+                        hasMore: true,
+                        totalItems: 250
+                    ))
+                }
+                return
+            }
+            if let dict = obj as? [String: Any],
+               let body = dict["AgentStreamPageV2"] as? [String: Any],
+               let before = jsonUInt64(body["before_seq"]) {
+                pageRequests.append(before)
+                if subscribes == 1 {
+                    completion(makePayload(
+                        items: (UInt64(1)...50).map { ($0, "orig-\($0)") },
+                        hasMore: false,
+                        totalItems: 250
+                    ))
+                } else {
+                    completion(makePayload(
+                        items: (UInt64(1)...50).map { ($0, "rewritten-\($0)") },
+                        hasMore: false,
+                        totalItems: 250
+                    ))
+                }
+                return
+            }
+            completion(nil)
+        }
+
+        store.subscribe(p1, preserveHistory: false)
+        store.loadOlder(p1)
+        let stream = store.stream(for: p1)
+        XCTAssertEqual(stream.items.map(\.seq), Array(UInt64(1)...250))
+        XCTAssertEqual(stream.items.first?.kind, .assistant(text: "orig-1"))
+        XCTAssertFalse(stream.hasMore)
+
+        // Switch away and resume: matching tail items must NOT cause obsolete orig-1...orig-50 to survive.
+        store.unsubscribe(p1)
+        store.subscribe(p1, preserveHistory: true)
+        XCTAssertEqual(pageRequests, [51, 51])
+        XCTAssertEqual(stream.items.map(\.seq), Array(UInt64(51)...250))
+        XCTAssertEqual(stream.items.first?.kind, .assistant(text: "shared-51"))
+        XCTAssertTrue(stream.hasMore)
+    }
+
+    func testResumedSnapshotDoesNotShowCompletedSessionAsWorkingWhenDoneArrivedBeforeSnapshot() throws {
+        let p1 = PaneKey.local(9001)
+        let store = AgentStreamStore.shared
+        store.clearPane(p1)
+        var fakeNow: CFTimeInterval = 700.0
+        store.nowProvider = { fakeNow }
+        store.deltaCoalesceInterval = 0.04
+        store.hasCapability = { _, cap in cap == "agent-stream" || cap == "agent-media" }
+        store.isConnected = { _ in true }
+
+        func assistantItem(_ seq: UInt64, _ text: String) -> [String: Any] {
+            [
+                "seq": seq,
+                "timestamp_ms": 1000 + seq,
+                "kind": ["Assistant": ["text": text]],
+            ]
+        }
+        func toolCallItem(_ seq: UInt64, callId: String, summary: String) -> [String: Any] {
+            [
+                "seq": seq,
+                "timestamp_ms": 1000 + seq,
+                "kind": ["ToolCall": [
+                    "call_id": callId,
+                    "name": "Bash",
+                    "summary": summary,
+                    "is_diff": false,
+                ]],
+            ]
+        }
+        func wrapSnapshot(items: [[String: Any]], hasMore: Bool, totalItems: UInt64) -> [String: Any] {
+            [
+                "AgentStreamV2": [
+                    "pane": p1.id,
+                    "supported": true,
+                    "agent_kind": "claude",
+                    "session_id": "sess-settled-resume",
+                    "has_more": hasMore,
+                    "total_items": totalItems,
+                    "items": items,
+                ]
+            ]
+        }
+
+        var subscribes = 0
+        store.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                subscribes += 1
+                if subscribes == 1 {
+                    completion(wrapSnapshot(
+                        items: (UInt64(1)...20).map { assistantItem($0, "turn-\($0)") },
+                        hasMore: false,
+                        totalItems: 20
+                    ))
+                } else {
+                    // Resumed tail ends in an unmatched ToolCall at seq 250 (started while in Terminal).
+                    var items = (UInt64(51)...249).map { assistantItem($0, "turn-\($0)") }
+                    items.append(toolCallItem(250, callId: "call-orphaned", summary: "cargo build"))
+                    completion(wrapSnapshot(items: items, hasMore: true, totalItems: 250))
+                }
+                return
+            }
+            if let dict = obj as? [String: Any], dict["AgentStreamPageV2"] != nil {
+                completion(wrapSnapshot(
+                    items: (UInt64(1)...50).map { assistantItem($0, "turn-\($0)") },
+                    hasMore: false,
+                    totalItems: 250
+                ))
+                return
+            }
+            completion(nil)
+        }
+
+        let workingInfo = try makePaneInfo(id: 9001, agentKind: "claude", status: "Working")
+        SessionManager.shared.panes[p1] = workingInfo
+        store.subscribe(p1, preserveHistory: false)
+        let stream = store.stream(for: p1)
+        let paneState = store.paneState(for: p1)
+        XCTAssertEqual(stream.items.count, 20)
+
+        // Switch to Terminal; agent finishes (Done) without emitting a ToolResult for seq 250.
+        store.unsubscribe(p1)
+        let doneInfo = try makePaneInfo(id: 9001, agentKind: "claude", status: "Done")
+        SessionManager.shared.panes[p1] = doneInfo
+        store.notePaneInfoUpdated(doneInfo)
+        XCTAssertEqual(paneState.suppressedThroughToolSeq, 0, "seq 250 was not yet loaded when Done arrived")
+
+        // Resume Chat: snapshot + backfill load unmatched ToolCall(seq: 250) on an already-Done pane.
+        store.subscribe(p1, preserveHistory: true)
+        XCTAssertEqual(stream.items.count, 250)
+        XCTAssertEqual(paneState.suppressedThroughToolSeq, 250)
+        let resolvedAfterResume = AgentLiveToolState.resolve(
+            agentStatus: paneState.agentStatus,
+            activeToolRun: stream.activeToolRun,
+            suppressedThroughToolSeq: paneState.suppressedThroughToolSeq
+        )
+        XCTAssertFalse(resolvedAfterResume.isLiveWorking, "Completed session must not show Working after history resumes")
+        XCTAssertNil(resolvedAfterResume.activeToolLabel)
+
+        // A genuinely newer live ToolCall(seq: 251) must still surface immediately.
+        fakeNow += 0.2
+        store.applyEvent(
+            name: "AgentStreamV2",
+            payload: [
+                "pane": p1.id,
+                "supported": true,
+                "agent_kind": "claude",
+                "session_id": "sess-settled-resume",
+                "reset": false,
+                "has_more": false,
+                "total_items": 251,
+                "items": [toolCallItem(251, callId: "call-fresh", summary: "swift test")],
+            ],
+            host: p1.host
+        )
+        let resolvedAfterNewTool = AgentLiveToolState.resolve(
+            agentStatus: paneState.agentStatus,
+            activeToolRun: stream.activeToolRun,
+            suppressedThroughToolSeq: paneState.suppressedThroughToolSeq
+        )
+        XCTAssertTrue(resolvedAfterNewTool.isLiveWorking)
+        XCTAssertEqual(resolvedAfterNewTool.activeToolLabel, "Running swift test")
+    }
+
+    func testResumeSnapshotBridges1400NewItemsGapAndRetainsFetchedPagesWhenExceedingCeiling() {
+        let p1 = PaneKey.local(9001)
+        let store = AgentStreamStore.shared
+        store.clearPane(p1)
+        store.hasCapability = { _, cap in cap == "agent-stream" || cap == "agent-media" }
+        store.isConnected = { _ in true }
+
+        func makePayload(range: ClosedRange<UInt64>, hasMore: Bool, totalItems: UInt64, sessionId: String) -> [String: Any] {
+            [
+                "AgentStreamV2": [
+                    "pane": p1.id,
+                    "supported": true,
+                    "agent_kind": "claude",
+                    "session_id": sessionId,
+                    "has_more": hasMore,
+                    "total_items": totalItems,
+                    "items": range.map { seq in
+                        [
+                            "seq": seq,
+                            "timestamp_ms": 1000 + seq,
+                            "kind": ["Assistant": ["text": "item-\(seq)"]],
+                        ] as [String: Any]
+                    },
+                ]
+            ]
+        }
+
+        // Part A: Exactly 1,400 new items arrive while in Terminal (51...1450) -> requires 9 pages of 150.
+        var subscribes = 0
+        var pageCount = 0
+        store.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                subscribes += 1
+                if subscribes == 1 {
+                    completion(makePayload(range: 1...50, hasMore: false, totalItems: 50, sessionId: "sess-1400"))
+                } else {
+                    completion(makePayload(range: 1251...1450, hasMore: true, totalItems: 1450, sessionId: "sess-1400"))
+                }
+                return
+            }
+            if let dict = obj as? [String: Any],
+               let body = dict["AgentStreamPageV2"] as? [String: Any],
+               let before = jsonUInt64(body["before_seq"]),
+               let limit = jsonUInt64(body["limit"]) {
+                pageCount += 1
+                let end = before - 1
+                let start = end >= limit ? (end - limit + 1) : 1
+                completion(makePayload(
+                    range: start...end,
+                    hasMore: start > 1,
+                    totalItems: 1450,
+                    sessionId: "sess-1400"
+                ))
+                return
+            }
+            completion(nil)
+        }
+
+        store.subscribe(p1, preserveHistory: false)
+        let stream = store.stream(for: p1)
+        XCTAssertEqual(stream.items.count, 50)
+        XCTAssertFalse(stream.hasMore)
+
+        store.unsubscribe(p1)
+        store.subscribe(p1, preserveHistory: true)
+        XCTAssertEqual(pageCount, 9, "1,400-item gap must page past the old 8-page limit to reconnect with cached history")
+        XCTAssertEqual(stream.items.count, 1450)
+        XCTAssertEqual(stream.items.first?.seq, 1)
+        XCTAssertEqual(stream.items.last?.seq, 1450)
+        XCTAssertFalse(stream.hasMore)
+
+        // Part B: 4,600 new items arrive (exceeds 4,500 history ceiling) -> retains contiguous fetched
+        // pages up to the 4,500-item ceiling instead of reverting to just the 200-item tail.
+        store.clearPane(p1)
+        subscribes = 0
+        pageCount = 0
+        let totalLarge: UInt64 = 4650
+        store.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                subscribes += 1
+                if subscribes == 1 {
+                    completion(makePayload(range: 1...50, hasMore: false, totalItems: 50, sessionId: "sess-4600"))
+                } else {
+                    completion(makePayload(range: (totalLarge - 199)...totalLarge, hasMore: true, totalItems: totalLarge, sessionId: "sess-4600"))
+                }
+                return
+            }
+            if let dict = obj as? [String: Any],
+               let body = dict["AgentStreamPageV2"] as? [String: Any],
+               let before = jsonUInt64(body["before_seq"]),
+               let limit = jsonUInt64(body["limit"]) {
+                pageCount += 1
+                let end = before - 1
+                let start = end >= limit ? (end - limit + 1) : 1
+                completion(makePayload(
+                    range: start...end,
+                    hasMore: start > 1,
+                    totalItems: totalLarge,
+                    sessionId: "sess-4600"
+                ))
+                return
+            }
+            completion(nil)
+        }
+
+        store.subscribe(p1, preserveHistory: false)
+        let largeStream = store.stream(for: p1)
+        store.unsubscribe(p1)
+        store.subscribe(p1, preserveHistory: true)
+
+        XCTAssertEqual(largeStream.items.count, largeStream.maxItems * 3)
+        XCTAssertEqual(largeStream.items.first?.seq, totalLarge - UInt64(largeStream.maxItems * 3) + 1)
+        XCTAssertEqual(largeStream.items.last?.seq, totalLarge)
+        XCTAssertTrue(largeStream.hasMore)
+    }
+
+    func testLiveToolStartSurfacesImmediatelyWhileResumeHistoryBackfillPageIsPending() throws {
+        let p1 = PaneKey.local(9001)
+        let store = AgentStreamStore.shared
+        store.clearPane(p1)
+        var fakeNow: CFTimeInterval = 900.0
+        store.nowProvider = { fakeNow }
+        store.deltaCoalesceInterval = 0.04
+        store.hasCapability = { _, cap in cap == "agent-stream" || cap == "agent-media" }
+        store.isConnected = { _ in true }
+
+        func makePayload(range: ClosedRange<UInt64>, hasMore: Bool, totalItems: UInt64) -> [String: Any] {
+            [
+                "AgentStreamV2": [
+                    "pane": p1.id,
+                    "supported": true,
+                    "agent_kind": "claude",
+                    "session_id": "sess-live-during-backfill",
+                    "has_more": hasMore,
+                    "total_items": totalItems,
+                    "items": range.map { seq in
+                        [
+                            "seq": seq,
+                            "timestamp_ms": 1000 + seq,
+                            "kind": ["Assistant": ["text": "turn-\(seq)"]],
+                        ] as [String: Any]
+                    },
+                ]
+            ]
+        }
+
+        var subscribes = 0
+        var heldPageCompletion: (@MainActor @Sendable (Any?) -> Void)?
+        store.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                subscribes += 1
+                if subscribes == 1 {
+                    completion(makePayload(range: 1...50, hasMore: false, totalItems: 50))
+                } else {
+                    completion(makePayload(range: 101...300, hasMore: true, totalItems: 300))
+                }
+                return
+            }
+            if let dict = obj as? [String: Any], dict["AgentStreamPageV2"] != nil {
+                // Hold the backfill page open to simulate an in-flight network/daemon request.
+                heldPageCompletion = completion
+                return
+            }
+            completion(nil)
+        }
+
+        let idleInfo = try makePaneInfo(id: 9001, agentKind: "claude", status: "Idle")
+        SessionManager.shared.panes[p1] = idleInfo
+        store.subscribe(p1, preserveHistory: false)
+        let stream = store.stream(for: p1)
+        let paneState = store.paneState(for: p1)
+        XCTAssertEqual(stream.items.map(\.seq), Array(UInt64(1)...50))
+
+        // Resume with a gap while holding the backfill page response.
+        store.unsubscribe(p1)
+        store.subscribe(p1, preserveHistory: true)
+        XCTAssertNotNil(heldPageCompletion, "Backfill page request must be in flight")
+        XCTAssertEqual(stream.items.map(\.seq), Array(UInt64(101)...300), "Fresh tail must be visible immediately while older pages are fetched")
+
+        // Deliver a live ToolCall while the page request is still unanswered.
+        fakeNow += 0.2
+        store.applyEvent(
+            name: "AgentStreamV2",
+            payload: [
+                "pane": p1.id,
+                "supported": true,
+                "agent_kind": "claude",
+                "session_id": "sess-live-during-backfill",
+                "reset": false,
+                "has_more": false,
+                "total_items": 301,
+                "items": [[
+                    "seq": 301,
+                    "timestamp_ms": 1301,
+                    "kind": ["ToolCall": [
+                        "call_id": "call-live-during-page",
+                        "name": "Bash",
+                        "summary": "cargo test",
+                        "is_diff": false,
+                    ]],
+                ]],
+            ],
+            host: p1.host
+        )
+        XCTAssertFalse(store.hasPendingDeltas(for: p1), "Live tool start must flush immediately while backfill page is pending")
+        XCTAssertEqual(stream.items.last?.seq, 301)
+        XCTAssertEqual(stream.activeToolRun?.seq, 301)
+        let liveBeforePageCompletes = AgentLiveToolState.resolve(
+            agentStatus: paneState.agentStatus,
+            activeToolRun: stream.activeToolRun,
+            suppressedThroughToolSeq: paneState.suppressedThroughToolSeq
+        )
+        XCTAssertTrue(liveBeforePageCompletes.isLiveWorking)
+        XCTAssertEqual(liveBeforePageCompletes.activeToolLabel, "Running cargo test")
+
+        // Release the held page: verified older items prepend without clobbering the live tool start.
+        let revBeforePrepend = stream.liveUpdateRevision
+        heldPageCompletion?(makePayload(range: 1...100, hasMore: false, totalItems: 300))
+        XCTAssertEqual(stream.items.map(\.seq), Array(UInt64(1)...301))
+        XCTAssertFalse(stream.hasMore)
+        XCTAssertEqual(stream.liveUpdateRevision, revBeforePrepend, "Prepending verified older pages must not bump liveUpdateRevision")
+        XCTAssertEqual(stream.activeToolRun?.seq, 301)
+        let liveAfterPageCompletes = AgentLiveToolState.resolve(
+            agentStatus: paneState.agentStatus,
+            activeToolRun: stream.activeToolRun,
+            suppressedThroughToolSeq: paneState.suppressedThroughToolSeq
+        )
+        XCTAssertTrue(liveAfterPageCompletes.isLiveWorking)
+        XCTAssertEqual(liveAfterPageCompletes.activeToolLabel, "Running cargo test")
+    }
+
+    func testTransferringFindBarToAnotherPaneClearsDrawerSearchBeforeSwitchingOwner() throws {
+        try requireMetal()
+        let p1 = PaneKey.local(9001)
+        let p2 = PaneKey.local(9002)
+
+        SessionManager.shared.agentStreamCapabilityChecker = { _ in true }
+        AgentStreamStore.shared.hasCapability = { _, cap in cap == "agent-stream" }
+        AgentStreamStore.shared.isConnected = { _ in false }
+        SessionManager.shared.panes[p1] = try makePaneInfo(id: 9001, agentKind: "claude")
+        SessionManager.shared.panes[p2] = try makePaneInfo(id: 9002, agentKind: nil)
+
+        let tab = TabItem(
+            root: .split(axis: .horizontal, ratio: 0.5, first: .leaf(p1), second: .leaf(p2)),
+            focused: p1,
+            zoomed: nil
+        )
+        let wc = TerminalWindowController(tabs: [tab], selectedIndex: 0, contentSize: NSSize(width: 1000, height: 640))
+        let win = try XCTUnwrap(wc.window)
+        win.orderFront(nil)
+        win.layoutIfNeeded()
+        let content = tab.content
+        content.focus(p1)
+        content.layoutPanes()
+        defer { wc.keySequenceController.teardown(); content.detachAll(); wc.close() }
+
+        let tv1 = try XCTUnwrap(content.views[p1])
+
+        // Start a search inside p1's Chat terminal drawer.
+        wc.togglePaneChat(nil)
+        wc.toggleChatTerminalDrawer(nil)
+        win.makeFirstResponder(tv1)
+        wc.showFind(nil)
+
+        let bar = try XCTUnwrap(content.findBar)
+        var clearedPanes: [PaneKey] = []
+        bar.searchDirectionObserverForTesting = { _ in }
+        bar.clearSearchSenderForTesting = { clearedPanes.append($0) }
+        bar.searchFieldForTesting.stringValue = "drawer-needle"
+        bar.findPrevious(nil)
+        bar.handleSearchOutcome(found: false)
+        XCTAssertEqual(content.findBarOwnerPane, p1)
+        XCTAssertEqual(bar.lastQueryForTesting, "drawer-needle")
+        XCTAssertEqual(bar.statusTextForTesting, "No matches")
+
+        // Focus p2 and invoke ⌘F to transfer FindBar ownership to p2 -> must clear p1's search first.
+        content.focus(p2)
+        wc.showFind(nil)
+        XCTAssertEqual(clearedPanes, [p1], "Transferring FindBar to p2 must clear p1's drawer search first")
+        XCTAssertEqual(content.findBarOwnerPane, p2)
+        XCTAssertFalse(bar.isHidden)
+        XCTAssertEqual(bar.lastQueryForTesting, "")
+        XCTAssertEqual(bar.statusTextForTesting, "")
+
+        // Closing p1's drawer afterward must leave p2's active FindBar intact.
+        content.setChatDrawerOpen(false, for: p1)
+        XCTAssertEqual(clearedPanes, [p1])
+        XCTAssertFalse(bar.isHidden)
+        XCTAssertEqual(content.findBarOwnerPane, p2)
+    }
+
+    func testVerifiedContinuityIgnoresChangedCwdOnSameAbsoluteMediaPathButDetectsPathAndInlineChanges() {
+        let absPathA = AgentMediaRef.path(
+            id: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            path: "/tmp/screens/shot.png",
+            cwd: "/workspace/old-cwd",
+            mime: "image/png",
+            alt: "screen"
+        )
+        let absPathB = AgentMediaRef.path(
+            id: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            path: "/tmp/screens/shot.png",
+            cwd: "/workspace/new-cwd",
+            mime: "image/png",
+            alt: "screen"
+        )
+        let absPathDifferent = AgentMediaRef.path(
+            id: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+            path: "/tmp/screens/other.png",
+            cwd: "/workspace/new-cwd",
+            mime: "image/png",
+            alt: "screen"
+        )
+        let relPathA = AgentMediaRef.path(
+            id: "1111111111111111111111111111111111111111111111111111111111111111",
+            path: "shot.png",
+            cwd: "/workspace/a",
+            mime: "image/png",
+            alt: "screen"
+        )
+        let relPathB = AgentMediaRef.path(
+            id: "2222222222222222222222222222222222222222222222222222222222222222",
+            path: "shot.png",
+            cwd: "/workspace/b",
+            mime: "image/png",
+            alt: "screen"
+        )
+        let inlineA = AgentMediaRef.inline(
+            id: "3333333333333333333333333333333333333333333333333333333333333333",
+            mime: "image/png",
+            width: 10,
+            height: 10,
+            byteLen: 42,
+            alt: nil
+        )
+        let inlineB = AgentMediaRef.inline(
+            id: "4444444444444444444444444444444444444444444444444444444444444444",
+            mime: "image/png",
+            width: 10,
+            height: 10,
+            byteLen: 42,
+            alt: nil
+        )
+
+        let itemA = AgentItem(seq: 10, timestampMs: 1010, kind: .assistant(text: "see image"), attachments: [absPathA])
+        let itemB = AgentItem(seq: 10, timestampMs: 1010, kind: .assistant(text: "see image"), attachments: [absPathB])
+        let itemDiffPath = AgentItem(seq: 10, timestampMs: 1010, kind: .assistant(text: "see image"), attachments: [absPathDifferent])
+        let itemRelA = AgentItem(seq: 10, timestampMs: 1010, kind: .assistant(text: "see image"), attachments: [relPathA])
+        let itemRelB = AgentItem(seq: 10, timestampMs: 1010, kind: .assistant(text: "see image"), attachments: [relPathB])
+        let itemInlineA = AgentItem(seq: 10, timestampMs: 1010, kind: .assistant(text: "see image"), attachments: [inlineA])
+        let itemInlineB = AgentItem(seq: 10, timestampMs: 1010, kind: .assistant(text: "see image"), attachments: [inlineB])
+
+        XCTAssertEqual(PaneAgentStream.verifiedContinuity(cached: [itemA], incoming: [itemB]), true)
+        XCTAssertEqual(PaneAgentStream.verifiedContinuity(cached: [itemA], incoming: [itemDiffPath]), false)
+        XCTAssertEqual(PaneAgentStream.verifiedContinuity(cached: [itemRelA], incoming: [itemRelB]), false)
+        XCTAssertEqual(PaneAgentStream.verifiedContinuity(cached: [itemInlineA], incoming: [itemInlineB]), false)
+
+        // End-to-end backfill check: reparsed page with changed cwd + derived media ID on the same
+        // absolute image path must still verify and retain the older prefix.
+        let p1 = PaneKey.local(9001)
+        let store = AgentStreamStore.shared
+        store.clearPane(p1)
+        store.hasCapability = { _, cap in cap == "agent-stream" || cap == "agent-media" }
+        store.isConnected = { _ in true }
+
+        func makePayload(range: ClosedRange<UInt64>, cwd: String, mediaID: String, hasMore: Bool, totalItems: UInt64) -> [String: Any] {
+            [
+                "AgentStreamV2": [
+                    "pane": p1.id,
+                    "supported": true,
+                    "agent_kind": "claude",
+                    "session_id": "sess-cwd-media",
+                    "has_more": hasMore,
+                    "total_items": totalItems,
+                    "items": range.map { seq -> [String: Any] in
+                        var dict: [String: Any] = [
+                            "seq": seq,
+                            "timestamp_ms": 1000 + seq,
+                            "kind": ["Assistant": ["text": "turn-\(seq)"]],
+                        ]
+                        if seq == 10 {
+                            dict["attachments"] = [[
+                                "Path": [
+                                    "id": mediaID,
+                                    "path": "/tmp/screens/shot.png",
+                                    "cwd": cwd,
+                                    "mime": "image/png",
+                                    "alt": "screen",
+                                ]
+                            ]]
+                        }
+                        return dict
+                    },
+                ]
+            ]
+        }
+
+        var subscribes = 0
+        store.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                subscribes += 1
+                if subscribes == 1 {
+                    completion(makePayload(
+                        range: 1...50,
+                        cwd: "/workspace/old-cwd",
+                        mediaID: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        hasMore: false,
+                        totalItems: 50
+                    ))
+                } else {
+                    completion(makePayload(
+                        range: 101...300,
+                        cwd: "/workspace/new-cwd",
+                        mediaID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        hasMore: true,
+                        totalItems: 300
+                    ))
+                }
+                return
+            }
+            if let dict = obj as? [String: Any], dict["AgentStreamPageV2"] != nil {
+                completion(makePayload(
+                    range: 1...100,
+                    cwd: "/workspace/new-cwd",
+                    mediaID: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                    hasMore: false,
+                    totalItems: 300
+                ))
+                return
+            }
+            completion(nil)
+        }
+
+        store.subscribe(p1, preserveHistory: false)
+        let stream = store.stream(for: p1)
+        XCTAssertEqual(stream.items.count, 50)
+
+        store.unsubscribe(p1)
+        store.subscribe(p1, preserveHistory: true)
+        XCTAssertEqual(stream.items.map(\.seq), Array(UInt64(1)...300))
+        XCTAssertFalse(stream.hasMore)
+    }
+
+    func testInterruptedHistoryBackfillResumesOnNextChatSwitchWithSameTailAndClearsOnCompletionOrReset() {
+        let p1 = PaneKey.local(9001)
+        let store = AgentStreamStore.shared
+        store.clearPane(p1)
+        store.hasCapability = { _, cap in cap == "agent-stream" || cap == "agent-media" }
+        store.isConnected = { _ in true }
+
+        func makePayload(range: ClosedRange<UInt64>, hasMore: Bool, totalItems: UInt64, prefix: String = "turn") -> [String: Any] {
+            [
+                "AgentStreamV2": [
+                    "pane": p1.id,
+                    "supported": true,
+                    "agent_kind": "claude",
+                    "session_id": "sess-interrupted",
+                    "has_more": hasMore,
+                    "total_items": totalItems,
+                    "items": range.map { seq in
+                        [
+                            "seq": seq,
+                            "timestamp_ms": 1000 + seq,
+                            "kind": ["Assistant": ["text": "\(prefix)-\(seq)"]],
+                        ] as [String: Any]
+                    },
+                ]
+            ]
+        }
+
+        var subscribes = 0
+        var heldPages: [@MainActor @Sendable (Any?) -> Void] = []
+        store.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                subscribes += 1
+                if subscribes == 1 {
+                    completion(makePayload(range: 1...50, hasMore: false, totalItems: 50))
+                } else {
+                    // Both resume switches return the exact same tail [101...300].
+                    completion(makePayload(range: 101...300, hasMore: true, totalItems: 300))
+                }
+                return
+            }
+            if let dict = obj as? [String: Any], dict["AgentStreamPageV2"] != nil {
+                heldPages.append(completion)
+                return
+            }
+            completion(nil)
+        }
+
+        // Initial load: [1...50].
+        store.subscribe(p1, preserveHistory: false)
+        let stream = store.stream(for: p1)
+        XCTAssertEqual(stream.items.map(\.seq), Array(UInt64(1)...50))
+
+        // Switch to Terminal and back: tail [101...300] replaces displayed items and starts page #1.
+        store.unsubscribe(p1)
+        store.subscribe(p1, preserveHistory: true)
+        XCTAssertEqual(heldPages.count, 1)
+        XCTAssertEqual(stream.items.map(\.seq), Array(UInt64(101)...300))
+
+        // Interrupt by switching back to Terminal while page #1 is still in flight, then return to Chat
+        // with the exact same tail [101...300]. Must restart backfill (page #2).
+        store.unsubscribe(p1)
+        store.subscribe(p1, preserveHistory: true)
+        XCTAssertEqual(heldPages.count, 2, "Next preserved Chat switch must resume interrupted backfill even with identical tail")
+
+        // Stale page #1 completing late (even with mismatched text) must be ignored by generation guard.
+        heldPages[0](makePayload(range: 1...100, hasMore: false, totalItems: 300, prefix: "stale"))
+        XCTAssertEqual(stream.items.map(\.seq), Array(UInt64(101)...300))
+
+        // Active page #2 completes: full history [1...300] is restored and saved context clears.
+        heldPages[1](makePayload(range: 1...100, hasMore: false, totalItems: 300))
+        XCTAssertEqual(stream.items.map(\.seq), Array(UInt64(1)...300))
+        XCTAssertFalse(stream.hasMore)
+
+        // Verify a live transcript reset clears any interrupted backfill context so it does not fire later.
+        store.unsubscribe(p1)
+        heldPages.removeAll()
+        var resetSubscribes = 0
+        store.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                resetSubscribes += 1
+                if resetSubscribes == 1 {
+                    completion(makePayload(range: 401...600, hasMore: true, totalItems: 600))
+                } else {
+                    completion([
+                        "AgentStreamV2": [
+                            "pane": p1.id,
+                            "supported": true,
+                            "agent_kind": "claude",
+                            "session_id": "sess-after-reset",
+                            "has_more": true,
+                            "total_items": 205,
+                            "items": (UInt64(6)...205).map { seq in
+                                [
+                                    "seq": seq,
+                                    "timestamp_ms": 2000 + seq,
+                                    "kind": ["Assistant": ["text": "new-\(seq)"]],
+                                ] as [String: Any]
+                            },
+                        ]
+                    ])
+                }
+                return
+            }
+            if let dict = obj as? [String: Any], dict["AgentStreamPageV2"] != nil {
+                heldPages.append(completion)
+                return
+            }
+            completion(nil)
+        }
+        store.subscribe(p1, preserveHistory: true)
+        XCTAssertEqual(heldPages.count, 1)
+
+        // Live reset arrives while page is held -> clears saved backfill context.
+        store.deltaCoalesceInterval = 0
+        store.applyEvent(
+            name: "AgentStreamV2",
+            payload: [
+                "pane": p1.id,
+                "supported": true,
+                "agent_kind": "claude",
+                "session_id": "sess-after-reset",
+                "reset": true,
+                "has_more": true,
+                "total_items": 205,
+                "items": (UInt64(6)...205).map { seq in
+                    [
+                        "seq": seq,
+                        "timestamp_ms": 2000 + seq,
+                        "kind": ["Assistant": ["text": "new-\(seq)"]],
+                    ] as [String: Any]
+                },
+            ],
+            host: p1.host
+        )
+        store.unsubscribe(p1)
+        store.subscribe(p1, preserveHistory: true)
+        XCTAssertEqual(heldPages.count, 1, "Transcript reset must discard prior saved backfill context")
+    }
+
+    func testLiveUpdatesExceedingMaxItemsDuringHeldBackfillKeepTranscriptContiguous() {
+        let p1 = PaneKey.local(9001)
+        let store = AgentStreamStore.shared
+        store.clearPane(p1)
+        store.deltaCoalesceInterval = 0
+        store.hasCapability = { _, cap in cap == "agent-stream" || cap == "agent-media" }
+        store.isConnected = { _ in true }
+
+        func makeItems(_ range: ClosedRange<UInt64>) -> [[String: Any]] {
+            range.map { seq in
+                [
+                    "seq": seq,
+                    "timestamp_ms": 1000 + seq,
+                    "kind": ["Assistant": ["text": "turn-\(seq)"]],
+                ] as [String: Any]
+            }
+        }
+        func makeSnapshot(range: ClosedRange<UInt64>, hasMore: Bool, totalItems: UInt64, sessionId: String) -> [String: Any] {
+            [
+                "AgentStreamV2": [
+                    "pane": p1.id,
+                    "supported": true,
+                    "agent_kind": "claude",
+                    "session_id": sessionId,
+                    "has_more": hasMore,
+                    "total_items": totalItems,
+                    "items": makeItems(range),
+                ]
+            ]
+        }
+
+        // Part A: 1,301 live appends cross maxItems (1,500) while the backfill page is held.
+        // Backfill ceiling protection retains seq 101 so the merged transcript is contiguous 1...1601.
+        var subscribes = 0
+        var heldPage: (@MainActor @Sendable (Any?) -> Void)?
+        store.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                subscribes += 1
+                if subscribes == 1 {
+                    completion(makeSnapshot(range: 1...50, hasMore: false, totalItems: 50, sessionId: "sess-live-trim"))
+                } else {
+                    completion(makeSnapshot(range: 101...300, hasMore: true, totalItems: 300, sessionId: "sess-live-trim"))
+                }
+                return
+            }
+            if let dict = obj as? [String: Any], dict["AgentStreamPageV2"] != nil {
+                heldPage = completion
+                return
+            }
+            completion(nil)
+        }
+
+        store.subscribe(p1, preserveHistory: false)
+        let stream = store.stream(for: p1)
+        store.unsubscribe(p1)
+        store.subscribe(p1, preserveHistory: true)
+        XCTAssertNotNil(heldPage)
+        XCTAssertEqual(stream.items.first?.seq, 101)
+        XCTAssertEqual(stream.items.last?.seq, 300)
+
+        // Append 1,301 live items (301...1601), crossing maxItems = 1,500.
+        store.applyEvent(
+            name: "AgentStreamV2",
+            payload: [
+                "pane": p1.id,
+                "supported": true,
+                "agent_kind": "claude",
+                "session_id": "sess-live-trim",
+                "reset": false,
+                "has_more": false,
+                "total_items": 1601,
+                "items": makeItems(301...1601),
+            ],
+            host: p1.host
+        )
+        XCTAssertEqual(stream.items.first?.seq, 101, "Live appends within history ceiling during backfill must not prune the join seq")
+        XCTAssertEqual(stream.items.last?.seq, 1601)
+
+        heldPage?(makeSnapshot(range: 1...100, hasMore: false, totalItems: 300, sessionId: "sess-live-trim"))
+        XCTAssertEqual(stream.items.map(\.seq), Array(UInt64(1)...1601), "Merged transcript must remain strictly contiguous with zero gaps")
+        XCTAssertFalse(stream.hasMore)
+
+        // Part B: Extreme live burst exceeding even maxItems * 3 (4,500) prunes past seq 101.
+        // Backfill must NOT merge a disjoint prefix or clear hasMore.
+        store.clearPane(p1)
+        subscribes = 0
+        heldPage = nil
+        store.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                subscribes += 1
+                if subscribes == 1 {
+                    completion(makeSnapshot(range: 1...50, hasMore: false, totalItems: 50, sessionId: "sess-live-extreme"))
+                } else {
+                    completion(makeSnapshot(range: 101...300, hasMore: true, totalItems: 300, sessionId: "sess-live-extreme"))
+                }
+                return
+            }
+            if let dict = obj as? [String: Any], dict["AgentStreamPageV2"] != nil {
+                heldPage = completion
+                return
+            }
+            completion(nil)
+        }
+
+        store.subscribe(p1, preserveHistory: false)
+        let extremeStream = store.stream(for: p1)
+        store.unsubscribe(p1)
+        store.subscribe(p1, preserveHistory: true)
+        XCTAssertNotNil(heldPage)
+
+        // 4,400 live items (301...4700) push total to 4,600 > 4,500 ceiling -> trims head to [201...4700].
+        store.applyEvent(
+            name: "AgentStreamV2",
+            payload: [
+                "pane": p1.id,
+                "supported": true,
+                "agent_kind": "claude",
+                "session_id": "sess-live-extreme",
+                "reset": false,
+                "has_more": false,
+                "total_items": 4700,
+                "items": makeItems(301...4700),
+            ],
+            host: p1.host
+        )
+        XCTAssertEqual(extremeStream.items.first?.seq, 201)
+        XCTAssertEqual(extremeStream.items.last?.seq, 4700)
+        XCTAssertTrue(extremeStream.hasMore)
+
+        heldPage?(makeSnapshot(range: 1...100, hasMore: false, totalItems: 300, sessionId: "sess-live-extreme"))
+        XCTAssertEqual(extremeStream.items.map(\.seq), Array(UInt64(201)...4700), "Disjoint backfill page must not create a hole")
+        XCTAssertTrue(extremeStream.hasMore, "Pagination must stay available when a disjoint backfill page is skipped")
+    }
+
+    func testQueuedResetWhileUnsubscribedDoesNotInvalidateSubsequentPreservedSubscription() {
+        let p1 = PaneKey.local(9001)
+        let store = AgentStreamStore.shared
+        store.clearPane(p1)
+        store.nowProvider = { 1200.0 }
+        store.deltaCoalesceInterval = 0.05
+        store.hasCapability = { _, cap in cap == "agent-stream" || cap == "agent-media" }
+        store.isConnected = { _ in true }
+
+        func makeItems(_ range: ClosedRange<UInt64>, prefix: String) -> [[String: Any]] {
+            range.map { seq in
+                [
+                    "seq": seq,
+                    "timestamp_ms": 2000 + seq,
+                    "kind": ["Assistant": ["text": "\(prefix)-\(seq)"]],
+                ] as [String: Any]
+            }
+        }
+        func makeSnapshot(range: ClosedRange<UInt64>, prefix: String, sessionId: String, hasMore: Bool) -> [String: Any] {
+            [
+                "AgentStreamV2": [
+                    "pane": p1.id,
+                    "supported": true,
+                    "agent_kind": "claude",
+                    "session_id": sessionId,
+                    "has_more": hasMore,
+                    "total_items": range.upperBound,
+                    "items": makeItems(range, prefix: prefix),
+                ]
+            ]
+        }
+
+        var subscribes = 0
+        var heldSubscribeCompletion: (@MainActor @Sendable (Any?) -> Void)?
+        store.requestAsync = { obj, _, _, completion in
+            if let dict = obj as? [String: Any], dict["SubscribeAgentV2"] != nil {
+                subscribes += 1
+                if subscribes == 1 {
+                    completion(makeSnapshot(range: 1...20, prefix: "old", sessionId: "sess-old", hasMore: false))
+                } else {
+                    // Hold the new subscription reply until after the frame-coalesce window elapses.
+                    heldSubscribeCompletion = completion
+                }
+                return
+            }
+            completion(nil)
+        }
+
+        // 1. Load initial transcript, then switch to Terminal (unsubscribed, stream retained).
+        store.subscribe(p1, preserveHistory: false)
+        let stream = store.stream(for: p1)
+        XCTAssertEqual(stream.items.map(\.seq), Array(UInt64(1)...20))
+        store.unsubscribe(p1)
+
+        // 2. While unsubscribed, a reset delta with a shorter tail [1...2] arrives and queues behind
+        // the frame timer because the pane's stream is still retained.
+        store.applyEvent(
+            name: "AgentStreamV2",
+            payload: [
+                "pane": p1.id,
+                "supported": true,
+                "agent_kind": "claude",
+                "session_id": "sess-new",
+                "reset": true,
+                "has_more": false,
+                "total_items": 2,
+                "items": makeItems(1...2, prefix: "new"),
+            ],
+            host: p1.host
+        )
+        XCTAssertTrue(store.hasPendingDeltas(for: p1), "Reset delta should be queued behind the frame timer")
+
+        // 3. Reopen Chat before the timer fires: subscribe must drain the pending reset before
+        // allocating its generation so the pending timer cannot invalidate the new subscription.
+        store.subscribe(p1, preserveHistory: true)
+        XCTAssertFalse(store.hasPendingDeltas(for: p1), "subscribe must drain queued deltas before allocating its generation")
+        XCTAssertNotNil(heldSubscribeCompletion)
+        XCTAssertEqual(stream.sessionId, "sess-new")
+        XCTAssertEqual(stream.items.map(\.seq), [1, 2])
+
+        // 4. Let the original 0.05s frame timer window pass, then deliver the held SubscribeAgentV2
+        // snapshot containing newer turns [1...5]. It must apply cleanly (not be rejected as stale).
+        RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+        heldSubscribeCompletion?(makeSnapshot(range: 1...5, prefix: "new", sessionId: "sess-new", hasMore: false))
+        XCTAssertEqual(stream.sessionId, "sess-new")
+        XCTAssertEqual(stream.items.map(\.seq), [1, 2, 3, 4, 5])
+        XCTAssertEqual(stream.items.last?.kind, .assistant(text: "new-5"))
     }
 }

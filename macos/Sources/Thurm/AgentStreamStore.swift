@@ -172,6 +172,36 @@ final class AgentChatThemeState {
     }
 }
 
+/// Shared live-tool liveness derivation used by both `AgentMacLiveWorkingRow` and
+/// `AgentMacActivityRailView`. Allows a newly arrived in-flight `ToolCall` to surface immediately
+/// before `PaneInfo.agent.status` flips to `.working`, while clearing inferred liveness when a
+/// newer pane status reports a settled or blocked state even without a matching `ToolResult`.
+struct AgentLiveToolState: Equatable, Sendable {
+    let isLiveWorking: Bool
+    let activeToolLabel: String?
+
+    static func resolve(
+        agentStatus: AgentStatus?,
+        activeToolRun: AgentToolRun?,
+        suppressedThroughToolSeq: UInt64,
+        gitRoot: String? = nil,
+        cwd: String? = nil
+    ) -> AgentLiveToolState {
+        let unsuppressedRun: AgentToolRun? = {
+            guard let run = activeToolRun, !run.completed, run.seq > suppressedThroughToolSeq else {
+                return nil
+            }
+            return run
+        }()
+        let isWorking = agentStatus == .working
+        let isLive = isWorking || unsuppressedRun != nil
+        let label = unsuppressedRun.map {
+            AgentChatActivityGroup.actionLabel(for: $0, active: true, gitRoot: gitRoot, cwd: cwd)
+        }
+        return AgentLiveToolState(isLiveWorking: isLive, activeToolLabel: label)
+    }
+}
+
 /// Scoped per-pane live metadata carrier observed by one `AgentChatPaneView` so background
 /// updates on other panes never invalidate this pane's SwiftUI view tree.
 @MainActor
@@ -179,6 +209,7 @@ final class AgentChatThemeState {
 final class AgentPaneLiveState {
     let pane: PaneKey
     private(set) var paneInfoRevision: UInt64 = 0
+    private(set) var hasAgent: Bool = false
     private(set) var agentStatus: AgentStatus? = nil
     private(set) var isWorking: Bool = false
     private(set) var isNeedsUnstructuredInput: Bool = false
@@ -188,6 +219,7 @@ final class AgentPaneLiveState {
     private(set) var cwd: String? = nil
     private(set) var queuedPrompt: AgentQueuedPrompt? = nil
     private(set) var isSending: Bool = false
+    private(set) var suppressedThroughToolSeq: UInt64 = 0
 
     init(
         pane: PaneKey,
@@ -202,6 +234,9 @@ final class AgentPaneLiveState {
     }
 
     func sync(info: PaneInfo?, bumpRevision: Bool) {
+        let nextHasAgent = info?.agent != nil
+        if hasAgent != nextHasAgent { hasAgent = nextHasAgent }
+
         let nextStatus = info?.agent?.status
         if agentStatus != nextStatus { agentStatus = nextStatus }
 
@@ -237,6 +272,19 @@ final class AgentPaneLiveState {
     func setIsSending(_ sending: Bool) {
         if isSending != sending {
             isSending = sending
+        }
+    }
+
+    func suppressInFlightTools(throughSeq seq: UInt64) {
+        let next = max(suppressedThroughToolSeq, seq)
+        if suppressedThroughToolSeq != next {
+            suppressedThroughToolSeq = next
+        }
+    }
+
+    func resetSuppressedToolSeq() {
+        if suppressedThroughToolSeq != 0 {
+            suppressedThroughToolSeq = 0
         }
     }
 }
@@ -427,9 +475,44 @@ final class AgentStreamStore: ObservableObject {
     let themeState = AgentChatThemeState()
     private var paneStates: [PaneKey: AgentPaneLiveState] = [:]
     private var turnSummaryCaches: [PaneKey: AgentTurnSummaryCache] = [:]
+    private final class WeakViewModelBox {
+        weak var value: AgentChatPaneViewModel?
+        init(_ value: AgentChatPaneViewModel) { self.value = value }
+    }
+    private var streamObservers: [PaneKey: [WeakViewModelBox]] = [:]
+    private struct PendingResumeBackfillContext {
+        let sessionId: String?
+        let agentKind: String?
+        let previousItems: [AgentItem]
+        let targetEarliestSeq: UInt64
+    }
     private var subscribedPanes: Set<PaneKey> = []
+    private var bridgingPanes: Set<PaneKey> = []
+    private var resumeBridgeGeneration: [PaneKey: UInt64] = [:]
+    private var pendingResumeBackfills: [PaneKey: PendingResumeBackfillContext] = [:]
+    private var pendingDeltas: [PaneKey: AgentStreamDelta] = [:]
+    private var deltaFlushTasks: [PaneKey: DispatchWorkItem] = [:]
+    private var lastDeltaFlushTime: [PaneKey: CFTimeInterval] = [:]
     private var qlTempFilesByPane: [PaneKey: Set<URL>] = [:]
     private(set) var drainInFlight: Set<PaneKey> = []
+
+    /// Page size used when backfilling/verifying earlier history during a `preserveHistory` resume.
+    nonisolated static let resumeBridgePageSize: UInt32 = 150
+
+    /// Maximum backward verification/gap-bridging pages fetched during a `preserveHistory` resume,
+    /// sized to cover the stream's full retained history ceiling (`maxItems * 3`).
+    nonisolated static func maxResumeBridgePages(
+        forHistoryCeiling historyCeiling: Int,
+        pageSize: UInt32 = resumeBridgePageSize
+    ) -> Int {
+        let step = max(1, Int(pageSize))
+        return max(1, (max(0, historyCeiling) + step - 1) / step + 2)
+    }
+
+    /// Frame-boundary coalescing interval (~60 Hz / 16.7 ms) for rapid `Event::AgentStreamV2` bursts.
+    nonisolated static let defaultDeltaCoalesceInterval: TimeInterval = 1.0 / 60.0
+    var deltaCoalesceInterval: TimeInterval = AgentStreamStore.defaultDeltaCoalesceInterval
+    var nowProvider: @MainActor () -> CFTimeInterval = { CACurrentMediaTime() }
 
     // MARK: Transport Hooks (overridable in tests)
 
@@ -464,12 +547,55 @@ final class AgentStreamStore: ObservableObject {
 
     // MARK: Streams & Subscriptions
 
+    func registerStreamObserver(_ viewModel: AgentChatPaneViewModel, for pane: PaneKey) {
+        var list = streamObservers[pane, default: []].filter { $0.value != nil && $0.value !== viewModel }
+        list.append(WeakViewModelBox(viewModel))
+        streamObservers[pane] = list
+    }
+
+    func unregisterStreamObserver(_ viewModel: AgentChatPaneViewModel, for pane: PaneKey) {
+        guard var list = streamObservers[pane] else { return }
+        list.removeAll { $0.value == nil || $0.value === viewModel }
+        if list.isEmpty {
+            streamObservers.removeValue(forKey: pane)
+        } else {
+            streamObservers[pane] = list
+        }
+    }
+
+    private func notifyStreamObservers(for pane: PaneKey, stream: PaneAgentStream) {
+        guard var list = streamObservers[pane] else { return }
+        list.removeAll { $0.value == nil }
+        for box in list {
+            box.value?.bindStream(stream)
+        }
+        if list.isEmpty {
+            streamObservers.removeValue(forKey: pane)
+        } else {
+            streamObservers[pane] = list
+        }
+    }
+
+    private func notifyPaneStateObservers(for pane: PaneKey, state: AgentPaneLiveState) {
+        guard var list = streamObservers[pane] else { return }
+        list.removeAll { $0.value == nil }
+        for box in list {
+            box.value?.bindPaneState(state)
+        }
+        if list.isEmpty {
+            streamObservers.removeValue(forKey: pane)
+        } else {
+            streamObservers[pane] = list
+        }
+    }
+
     func stream(for pane: PaneKey) -> PaneAgentStream {
         if let existing = streams[pane] {
             return existing
         }
         let created = PaneAgentStream()
         streams[pane] = created
+        notifyStreamObservers(for: pane, stream: created)
         return created
     }
 
@@ -488,6 +614,7 @@ final class AgentStreamStore: ObservableObject {
             isSending: sendingPanes.contains(pane)
         )
         paneStates[pane] = created
+        notifyPaneStateObservers(for: pane, state: created)
         return created
     }
 
@@ -518,11 +645,53 @@ final class AgentStreamStore: ObservableObject {
         themeState.bump()
     }
 
+    private func isSettledOrBlockedForSnapshot(_ pane: PaneKey) -> Bool {
+        if let status = paneStates[pane]?.agentStatus ?? SessionManager.shared.panes[pane]?.agent?.status {
+            return status != .working
+        }
+        return SessionManager.shared.panes[pane] != nil
+    }
+
+    private func reconcileSettledToolStateAfterSnapshot(
+        for pane: PaneKey,
+        stream s: PaneAgentStream,
+        maxSeq: UInt64? = nil
+    ) {
+        guard let state = paneStates[pane],
+              isSettledOrBlockedForSnapshot(pane),
+              let activeSeq = s.activeToolRun?.seq else {
+            return
+        }
+        if let maxSeq, activeSeq > maxSeq {
+            return
+        }
+        state.suppressInFlightTools(throughSeq: activeSeq)
+    }
+
     func notePaneInfoUpdated(_ info: PaneInfo) {
         let key = info.key
         updateTerminalDraftIdentity(for: key, agent: info.agent)
         paneInfoRevision[key, default: 0] &+= 1
-        paneStates[key]?.sync(info: info, bumpRevision: true)
+        if info.agent?.status != .working, pendingDeltas[key] != nil {
+            flushPendingDeltas(for: key)
+        }
+        if let state = paneStates[key] {
+            state.sync(info: info, bumpRevision: true)
+            if info.agent?.status != .working {
+                let streamActiveSeq = streams[key]?.activeToolRun?.seq
+                let pendingToolSeq = pendingDeltas[key].flatMap(Self.highestUnresolvedToolStartSeq)
+                let settleSeq: UInt64?
+                switch (streamActiveSeq, pendingToolSeq) {
+                case let (a?, b?): settleSeq = max(a, b)
+                case let (a?, nil): settleSeq = a
+                case let (nil, b?): settleSeq = b
+                case (nil, nil): settleSeq = nil
+                }
+                if let settleSeq {
+                    state.suppressInFlightTools(throughSeq: settleSeq)
+                }
+            }
+        }
         if let permId = info.agent?.permission {
             if pendingPrompts[key]?.promptId != permId {
                 pendingPrompts.removeValue(forKey: key)
@@ -537,8 +706,43 @@ final class AgentStreamStore: ObservableObject {
         }
     }
 
-    func subscribe(_ pane: PaneKey, limit: UInt32 = 200) {
+    private func endBackfill(for pane: PaneKey, clearSavedContext: Bool) {
+        bridgingPanes.remove(pane)
+        streams[pane]?.retainHistoryCeilingDuringBackfill = false
+        if clearSavedContext {
+            pendingResumeBackfills.removeValue(forKey: pane)
+        }
+    }
+
+    private func compatibleSavedBackfill(
+        for pane: PaneKey,
+        against snap: AgentStreamSnapshot,
+        sortedSnap: [AgentItem]
+    ) -> PendingResumeBackfillContext? {
+        guard let saved = pendingResumeBackfills[pane], snap.supported, !sortedSnap.isEmpty else {
+            return nil
+        }
+        let sameSession = saved.sessionId == nil || snap.sessionId == nil || saved.sessionId == snap.sessionId
+        let sameAgent = saved.agentKind == nil || snap.agentKind == nil || saved.agentKind == snap.agentKind
+        let savedLastSeq = saved.previousItems.last?.seq ?? 0
+        guard sameSession,
+              sameAgent,
+              snap.totalItems >= savedLastSeq,
+              PaneAgentStream.verifiedContinuity(cached: saved.previousItems, incoming: sortedSnap) != .some(false) else {
+            return nil
+        }
+        return saved
+    }
+
+    func subscribe(_ pane: PaneKey, limit: UInt32 = 200, preserveHistory: Bool = false) {
         let s = stream(for: pane)
+        _ = paneState(for: pane)
+        if pendingDeltas[pane] != nil {
+            flushPendingDeltas(for: pane)
+        }
+        endBackfill(for: pane, clearSavedContext: !preserveHistory)
+        let bridgeGen = (resumeBridgeGeneration[pane] ?? 0) &+ 1
+        resumeBridgeGeneration[pane] = bridgeGen
         guard isConnected(pane.host) else {
             s.markTransientError(message: "\(pane.host) is not connected")
             return
@@ -559,17 +763,84 @@ final class AgentStreamStore: ObservableObject {
                 s.isLoading = false
                 return
             }
-            guard self.subscribedPanes.contains(pane), self.connectionEpoch(pane.host) == epoch else {
+            guard self.subscribedPanes.contains(pane),
+                  self.connectionEpoch(pane.host) == epoch,
+                  self.resumeBridgeGeneration[pane] == bridgeGen else {
                 s.isLoading = false
                 return
             }
             if let snap = AgentStreamSnapshot(json: resp) {
-                s.applySnapshot(snap, prepend: false)
-                if !snap.supported, s.items.isEmpty,
-                   let info = SessionManager.shared.panes[pane],
-                   PaneAgentStream.isTranscriptCapable(agentKind: info.agent?.kind)
-                {
-                    s.markPendingTranscript()
+                let sortedSnap = PaneAgentStream.dedupSorted(snap.items)
+                let snapLastSeq = sortedSnap.last?.seq
+                let outcome = s.applySnapshot(snap, prepend: false, preserveHistory: preserveHistory)
+                switch outcome {
+                case .applied(let didReset):
+                    if didReset {
+                        self.pendingResumeBackfills.removeValue(forKey: pane)
+                        self.paneStates[pane]?.resetSuppressedToolSeq()
+                    }
+                    self.reconcileSettledToolStateAfterSnapshot(for: pane, stream: s, maxSeq: snapLastSeq)
+                    if self.pendingDeltas[pane] != nil {
+                        self.flushPendingDeltas(for: pane)
+                    }
+                    if !snap.supported, s.items.isEmpty,
+                       let info = SessionManager.shared.panes[pane],
+                       PaneAgentStream.isTranscriptCapable(agentKind: info.agent?.kind)
+                    {
+                        s.markPendingTranscript()
+                    } else if preserveHistory, !didReset,
+                              let saved = self.compatibleSavedBackfill(for: pane, against: snap, sortedSnap: sortedSnap),
+                              let snapFirstSeq = sortedSnap.first?.seq,
+                              saved.targetEarliestSeq < snapFirstSeq,
+                              snap.hasMore,
+                              snapFirstSeq > 1 {
+                        // Resume an interrupted history backfill from an earlier Chat switch even
+                        // when the displayed tail already starts at `snapFirstSeq`.
+                        self.startResumeHistoryBackfill(
+                            pane: pane,
+                            stream: s,
+                            tailSnapshot: snap,
+                            previousItems: saved.previousItems,
+                            targetEarliestSeq: saved.targetEarliestSeq,
+                            epoch: epoch,
+                            generation: bridgeGen
+                        )
+                    } else {
+                        self.pendingResumeBackfills.removeValue(forKey: pane)
+                    }
+                case .appliedNeedsHistoryBackfill(let previousItems, let targetEarliestSeq):
+                    // The fresh tail is already published to `s`; reconcile settled tool status
+                    // and flush any pending live deltas immediately, then verify and backfill older
+                    // history against `previousItems` without blocking live updates.
+                    self.reconcileSettledToolStateAfterSnapshot(for: pane, stream: s, maxSeq: snapLastSeq)
+                    if self.pendingDeltas[pane] != nil {
+                        self.flushPendingDeltas(for: pane)
+                    }
+                    let effectivePreviousItems: [AgentItem]
+                    let effectiveTargetSeq: UInt64
+                    if let saved = self.compatibleSavedBackfill(for: pane, against: snap, sortedSnap: sortedSnap),
+                       saved.targetEarliestSeq < targetEarliestSeq {
+                        effectivePreviousItems = PaneAgentStream.dedupSorted(saved.previousItems + previousItems)
+                        effectiveTargetSeq = saved.targetEarliestSeq
+                    } else {
+                        effectivePreviousItems = previousItems
+                        effectiveTargetSeq = targetEarliestSeq
+                    }
+                    self.pendingResumeBackfills[pane] = PendingResumeBackfillContext(
+                        sessionId: snap.sessionId,
+                        agentKind: snap.agentKind,
+                        previousItems: effectivePreviousItems,
+                        targetEarliestSeq: effectiveTargetSeq
+                    )
+                    self.startResumeHistoryBackfill(
+                        pane: pane,
+                        stream: s,
+                        tailSnapshot: snap,
+                        previousItems: effectivePreviousItems,
+                        targetEarliestSeq: effectiveTargetSeq,
+                        epoch: epoch,
+                        generation: bridgeGen
+                    )
                 }
             } else if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
                 s.markTransientError(message: err)
@@ -579,7 +850,217 @@ final class AgentStreamStore: ObservableObject {
         }
     }
 
+    private func startResumeHistoryBackfill(
+        pane: PaneKey,
+        stream s: PaneAgentStream,
+        tailSnapshot: AgentStreamSnapshot,
+        previousItems: [AgentItem],
+        targetEarliestSeq: UInt64,
+        epoch: Int,
+        generation: UInt64
+    ) {
+        let sortedTail = PaneAgentStream.dedupSorted(tailSnapshot.items)
+        guard let tailFirstSeq = sortedTail.first?.seq,
+              tailFirstSeq > 1,
+              tailSnapshot.hasMore,
+              isConnected(pane.host) else {
+            return
+        }
+        let tailLastSeq = sortedTail.last?.seq
+        let historyCeiling = s.maxItems * 3
+        let maxPages = Self.maxResumeBridgePages(forHistoryCeiling: historyCeiling)
+        bridgingPanes.insert(pane)
+        s.retainHistoryCeilingDuringBackfill = true
+        fetchResumeBackfillPage(
+            pane: pane,
+            stream: s,
+            tailSnapshot: tailSnapshot,
+            tailFirstSeq: tailFirstSeq,
+            tailLastSeq: tailLastSeq,
+            tailCount: sortedTail.count,
+            previousItems: previousItems,
+            targetEarliestSeq: targetEarliestSeq,
+            beforeSeq: tailFirstSeq,
+            accumulatedOlderItems: [],
+            earliestHasMore: tailSnapshot.hasMore,
+            maxTotalItems: tailSnapshot.totalItems,
+            remainingPages: maxPages,
+            epoch: epoch,
+            generation: generation
+        )
+    }
+
+    private func commitAccumulatedOlderHistory(
+        pane: PaneKey,
+        stream s: PaneAgentStream,
+        tailSnapshot: AgentStreamSnapshot,
+        tailFirstSeq: UInt64,
+        tailLastSeq: UInt64?,
+        olderItems: [AgentItem],
+        hasMore: Bool,
+        totalItems: UInt64,
+        clearSavedContext: Bool
+    ) {
+        endBackfill(for: pane, clearSavedContext: clearSavedContext)
+        guard !olderItems.isEmpty else { return }
+        if let currentEarliest = s.earliestSeq, currentEarliest > tailFirstSeq {
+            // Live updates pruned past the backfill join point (`tailFirstSeq`); do not merge a
+            // disjoint prefix or mark pagination exhausted.
+            return
+        }
+        let olderSnap = AgentStreamSnapshot(
+            pane: tailSnapshot.pane,
+            supported: tailSnapshot.supported,
+            agentKind: tailSnapshot.agentKind,
+            sessionId: tailSnapshot.sessionId,
+            items: olderItems,
+            hasMore: hasMore,
+            totalItems: totalItems
+        )
+        s.applySnapshot(olderSnap, prepend: true)
+        reconcileSettledToolStateAfterSnapshot(for: pane, stream: s, maxSeq: tailLastSeq)
+    }
+
+    private func fetchResumeBackfillPage(
+        pane: PaneKey,
+        stream s: PaneAgentStream,
+        tailSnapshot: AgentStreamSnapshot,
+        tailFirstSeq: UInt64,
+        tailLastSeq: UInt64?,
+        tailCount: Int,
+        previousItems: [AgentItem],
+        targetEarliestSeq: UInt64,
+        beforeSeq: UInt64,
+        accumulatedOlderItems: [AgentItem],
+        earliestHasMore: Bool,
+        maxTotalItems: UInt64,
+        remainingPages: Int,
+        epoch: Int,
+        generation: UInt64
+    ) {
+        guard beforeSeq > 1,
+              earliestHasMore,
+              remainingPages > 0,
+              isConnected(pane.host) else {
+            let completedNormally = beforeSeq <= 1 || !earliestHasMore || remainingPages <= 0
+            commitAccumulatedOlderHistory(
+                pane: pane,
+                stream: s,
+                tailSnapshot: tailSnapshot,
+                tailFirstSeq: tailFirstSeq,
+                tailLastSeq: tailLastSeq,
+                olderItems: accumulatedOlderItems,
+                hasMore: earliestHasMore,
+                totalItems: maxTotalItems,
+                clearSavedContext: completedNormally
+            )
+            return
+        }
+        let useV2 = hasCapability(pane.host, "agent-media")
+        let reqName = useV2 ? "AgentStreamPageV2" : "AgentStreamPage"
+        requestAsync(
+            [reqName: ["pane": pane.number, "before_seq": NSNumber(value: beforeSeq), "limit": NSNumber(value: Self.resumeBridgePageSize)]],
+            pane.host,
+            Core.mainThreadTimeout
+        ) { [weak self] resp in
+            guard let self else { return }
+            guard self.subscribedPanes.contains(pane),
+                  self.connectionEpoch(pane.host) == epoch,
+                  self.resumeBridgeGeneration[pane] == generation,
+                  self.bridgingPanes.contains(pane) else {
+                return
+            }
+            guard let page = AgentStreamSnapshot(json: resp),
+                  page.supported,
+                  !page.items.isEmpty else {
+                self.commitAccumulatedOlderHistory(
+                    pane: pane,
+                    stream: s,
+                    tailSnapshot: tailSnapshot,
+                    tailFirstSeq: tailFirstSeq,
+                    tailLastSeq: tailLastSeq,
+                    olderItems: accumulatedOlderItems,
+                    hasMore: earliestHasMore,
+                    totalItems: maxTotalItems,
+                    clearSavedContext: false
+                )
+                return
+            }
+            let sameSession = tailSnapshot.sessionId == nil || page.sessionId == nil || tailSnapshot.sessionId == page.sessionId
+            let sameAgent = tailSnapshot.agentKind == nil || page.agentKind == nil || tailSnapshot.agentKind == page.agentKind
+            guard sameSession && sameAgent else {
+                self.endBackfill(for: pane, clearSavedContext: true)
+                return
+            }
+
+            let olderPageItems = page.items.filter { $0.seq < tailFirstSeq }
+            let mergedOlder = PaneAgentStream.dedupSorted(olderPageItems + accumulatedOlderItems)
+            guard let newOldest = mergedOlder.first?.seq, newOldest < beforeSeq else {
+                self.commitAccumulatedOlderHistory(
+                    pane: pane,
+                    stream: s,
+                    tailSnapshot: tailSnapshot,
+                    tailFirstSeq: tailFirstSeq,
+                    tailLastSeq: tailLastSeq,
+                    olderItems: accumulatedOlderItems,
+                    hasMore: earliestHasMore,
+                    totalItems: maxTotalItems,
+                    clearSavedContext: false
+                )
+                return
+            }
+            let updatedTotal = max(maxTotalItems, page.totalItems)
+            let historyCeiling = s.maxItems * 3
+            let reachedTarget = newOldest <= targetEarliestSeq || !page.hasMore || newOldest <= 1
+            let reachedCeiling = mergedOlder.count + tailCount >= historyCeiling
+
+            switch PaneAgentStream.verifiedContinuity(cached: previousItems, incoming: mergedOlder) {
+            case .some(false):
+                // Cached prefix disagrees with daemon history (rewritten transcript): stop and keep
+                // the live tail already displayed without prepending obsolete cached turns.
+                self.endBackfill(for: pane, clearSavedContext: true)
+            case .some(true), .none:
+                if reachedTarget || reachedCeiling || remainingPages <= 1 {
+                    self.commitAccumulatedOlderHistory(
+                        pane: pane,
+                        stream: s,
+                        tailSnapshot: tailSnapshot,
+                        tailFirstSeq: tailFirstSeq,
+                        tailLastSeq: tailLastSeq,
+                        olderItems: mergedOlder,
+                        hasMore: page.hasMore,
+                        totalItems: updatedTotal,
+                        clearSavedContext: true
+                    )
+                } else {
+                    self.fetchResumeBackfillPage(
+                        pane: pane,
+                        stream: s,
+                        tailSnapshot: tailSnapshot,
+                        tailFirstSeq: tailFirstSeq,
+                        tailLastSeq: tailLastSeq,
+                        tailCount: tailCount,
+                        previousItems: previousItems,
+                        targetEarliestSeq: targetEarliestSeq,
+                        beforeSeq: newOldest,
+                        accumulatedOlderItems: mergedOlder,
+                        earliestHasMore: page.hasMore,
+                        maxTotalItems: updatedTotal,
+                        remainingPages: remainingPages - 1,
+                        epoch: epoch,
+                        generation: generation
+                    )
+                }
+            }
+        }
+    }
+
     func unsubscribe(_ pane: PaneKey) {
+        // Cancel any in-flight backfill request, but retain `pendingResumeBackfills[pane]` so the
+        // next preserved Chat switch can finish recovering the originally loaded history.
+        endBackfill(for: pane, clearSavedContext: false)
+        resumeBridgeGeneration[pane, default: 0] &+= 1
+        cancelPendingDeltas(for: pane)
         let wasSubscribed = subscribedPanes.remove(pane) != nil
         guard wasSubscribed, isConnected(pane.host) else { return }
         sendOneWay(["UnsubscribeAgent": ["pane": pane.number]], pane.host)
@@ -587,7 +1068,7 @@ final class AgentStreamStore: ObservableObject {
 
     func loadOlder(_ pane: PaneKey, limit: UInt32 = 150) {
         let s = stream(for: pane)
-        guard !s.isLoadingOlder, s.hasMore, let before = s.earliestSeq, before > 1 else { return }
+        guard !bridgingPanes.contains(pane), !s.isLoadingOlder, s.hasMore, let before = s.earliestSeq, before > 1 else { return }
         guard isConnected(pane.host) else { return }
         s.isLoadingOlder = true
         let useV2 = hasCapability(pane.host, "agent-media")
@@ -608,6 +1089,10 @@ final class AgentStreamStore: ObservableObject {
             }
             if let snap = AgentStreamSnapshot(json: resp) {
                 s.applySnapshot(snap, prepend: true)
+                if let saved = self.pendingResumeBackfills[pane],
+                   !s.hasMore || (s.earliestSeq ?? .max) <= saved.targetEarliestSeq {
+                    self.pendingResumeBackfills.removeValue(forKey: pane)
+                }
             } else if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
                 s.markTransientError(message: err)
             } else {
@@ -616,12 +1101,123 @@ final class AgentStreamStore: ObservableObject {
         }
     }
 
+    nonisolated static func mergeDeltas(
+        _ existing: AgentStreamDelta,
+        _ incoming: AgentStreamDelta
+    ) -> AgentStreamDelta {
+        if incoming.reset {
+            return incoming
+        }
+        return AgentStreamDelta(
+            pane: incoming.pane,
+            supported: incoming.supported,
+            agentKind: incoming.agentKind ?? existing.agentKind,
+            sessionId: incoming.sessionId ?? existing.sessionId,
+            reset: existing.reset,
+            items: existing.items + incoming.items,
+            hasMore: existing.hasMore,
+            totalItems: max(existing.totalItems, incoming.totalItems)
+        )
+    }
+
+    nonisolated static func highestUnresolvedToolStartSeq(_ delta: AgentStreamDelta) -> UInt64? {
+        var openCallSeqByID: [String: UInt64] = [:]
+        var openAnonymousSeqs: [UInt64] = []
+        for item in delta.items {
+            switch item.kind {
+            case .toolCall(let callId, _, _, _, _):
+                if callId.isEmpty {
+                    openAnonymousSeqs.append(item.seq)
+                } else {
+                    openCallSeqByID[callId] = item.seq
+                }
+            case .toolResult(let callId, _, _, _, _):
+                if callId.isEmpty {
+                    if !openAnonymousSeqs.isEmpty { openAnonymousSeqs.removeLast() }
+                } else {
+                    openCallSeqByID.removeValue(forKey: callId)
+                }
+            case .user:
+                openCallSeqByID.removeAll(keepingCapacity: true)
+                openAnonymousSeqs.removeAll(keepingCapacity: true)
+            case .assistant, .thinking, .notice, .other:
+                break
+            }
+        }
+        switch (openCallSeqByID.values.max(), openAnonymousSeqs.max()) {
+        case let (a?, b?): return max(a, b)
+        case let (a?, nil): return a
+        case let (nil, b?): return b
+        case (nil, nil): return nil
+        }
+    }
+
+    nonisolated static func containsUnresolvedToolStart(_ delta: AgentStreamDelta) -> Bool {
+        highestUnresolvedToolStartSeq(delta) != nil
+    }
+
+    func hasPendingDeltas(for pane: PaneKey) -> Bool {
+        pendingDeltas[pane] != nil
+    }
+
+    func flushPendingDeltas(for pane: PaneKey) {
+        if let work = deltaFlushTasks.removeValue(forKey: pane) {
+            work.cancel()
+        }
+        guard let pending = pendingDeltas.removeValue(forKey: pane) else { return }
+        guard let s = streams[pane] ?? (subscribedPanes.contains(pane) ? stream(for: pane) : nil) else { return }
+        lastDeltaFlushTime[pane] = nowProvider()
+        if pending.reset {
+            paneStates[pane]?.resetSuppressedToolSeq()
+        }
+        s.applyDelta(pending)
+    }
+
+    func cancelPendingDeltas(for pane: PaneKey) {
+        if let work = deltaFlushTasks.removeValue(forKey: pane) {
+            work.cancel()
+        }
+        pendingDeltas.removeValue(forKey: pane)
+    }
+
     func applyEvent(name: String, payload: Any?, host: HostId) {
         guard name == "AgentStream" || name == "AgentStreamV2" else { return }
         guard let delta = AgentStreamDelta(json: payload) else { return }
         let key = PaneKey(host, delta.pane)
-        guard let s = streams[key] ?? (subscribedPanes.contains(key) ? stream(for: key) : nil) else { return }
-        s.applyDelta(delta)
+        guard streams[key] != nil || subscribedPanes.contains(key) else { return }
+
+        if let existing = pendingDeltas[key] {
+            pendingDeltas[key] = Self.mergeDeltas(existing, delta)
+        } else {
+            pendingDeltas[key] = delta
+        }
+
+        if delta.reset {
+            // Live reset supersedes any in-flight or saved resume history backfill.
+            endBackfill(for: key, clearSavedContext: true)
+            resumeBridgeGeneration[key, default: 0] &+= 1
+        }
+
+        let interval = max(0, deltaCoalesceInterval)
+        let now = nowProvider()
+        let lastFlush = lastDeltaFlushTime[key] ?? -.infinity
+        let immediateToolStart = Self.containsUnresolvedToolStart(delta)
+            && deltaFlushTasks[key] == nil
+            && (now - lastFlush) >= interval
+
+        if interval == 0 || immediateToolStart {
+            flushPendingDeltas(for: key)
+            return
+        }
+
+        guard deltaFlushTasks[key] == nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.flushPendingDeltas(for: key)
+            }
+        }
+        deltaFlushTasks[key] = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + interval, execute: work)
     }
 
     // MARK: Permission Prompts & NeedsInput
@@ -1343,6 +1939,9 @@ final class AgentStreamStore: ObservableObject {
 
     func clearPane(_ pane: PaneKey) {
         unsubscribe(pane)
+        pendingResumeBackfills.removeValue(forKey: pane)
+        resumeBridgeGeneration.removeValue(forKey: pane)
+        lastDeltaFlushTime.removeValue(forKey: pane)
         streams.removeValue(forKey: pane)
         terminalDrafts.removeValue(forKey: pane)?.draft.clear()
         mountedDraftOwners.removeValue(forKey: pane)
@@ -1380,6 +1979,12 @@ final class AgentStreamStore: ObservableObject {
     func clearHost(_ host: HostId) {
         let keys = Set(streams.keys)
             .union(subscribedPanes)
+            .union(bridgingPanes)
+            .union(resumeBridgeGeneration.keys)
+            .union(pendingResumeBackfills.keys)
+            .union(pendingDeltas.keys)
+            .union(deltaFlushTasks.keys)
+            .union(lastDeltaFlushTime.keys)
             .union(pendingPrompts.keys)
             .union(queuedPrompts.keys)
             .union(sendingPanes)
@@ -1389,6 +1994,10 @@ final class AgentStreamStore: ObservableObject {
             .union(paneStates.keys)
             .union(turnSummaryCaches.keys)
         for key in keys where key.host == host {
+            endBackfill(for: key, clearSavedContext: true)
+            resumeBridgeGeneration.removeValue(forKey: key)
+            cancelPendingDeltas(for: key)
+            lastDeltaFlushTime.removeValue(forKey: key)
             subscribedPanes.remove(key)
             streams.removeValue(forKey: key)
             pendingPrompts.removeValue(forKey: key)
