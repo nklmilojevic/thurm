@@ -140,6 +140,8 @@ Managed chat is opt-in. Terminal chat works without that setup.
 with a supported terminal agent. Choose **New Chat** to start a separate
 daemon conversation. Use **Open in Terminal** in a daemon thread to follow it
 in a dedicated pane. Messages and decisions use the same conversation in both views.
+Anyone with interactive access to that pane can send messages, stop turns and
+answer approvals. Share it read-only with observers.
 Press ⌘⇧M again to return to Terminal. To open agent panes in
 chat view by default, set `[agents] default_view = "chat"`. The default is
 `"terminal"`.

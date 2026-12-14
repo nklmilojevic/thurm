@@ -14,7 +14,8 @@ impl Daemon {
     fn live_chat_terminals(&self) -> Vec<(String, PaneId)> {
         let candidates = {
             let mut views = self.chat_terminals.lock();
-            views.retain(|_, pane| pane.strong_count() > 0);
+            // A quarantined pane can return via Undo after a replacement opens.
+            views.retain(|(_, pane)| pane.strong_count() > 0);
             views.clone()
         };
         candidates
@@ -63,7 +64,7 @@ impl Daemon {
                 let pane = self
                     .create_pane_with_resume(
                         CreatePane {
-                            cwd: Some("/".into()),
+                            cwd: Some(reply["cwd"].as_str().ok_or("missing chat project")?.into()),
                             ..Default::default()
                         },
                         None,
@@ -76,7 +77,7 @@ impl Daemon {
                 let handle = self.pane(pane).ok_or("chat terminal exited")?;
                 self.chat_terminals
                     .lock()
-                    .insert(id.to_owned(), Arc::downgrade(&handle));
+                    .push((id.to_owned(), Arc::downgrade(&handle)));
                 pane
             };
             *reply = json!({"pane":pane});

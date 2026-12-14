@@ -4089,7 +4089,7 @@ pub struct Daemon {
     pub socket: PathBuf,
     pub(super) state_dir: PathBuf,
     managed_chat: crate::managed::ManagedChat,
-    chat_terminals: Mutex<HashMap<String, std::sync::Weak<Pane>>>,
+    chat_terminals: Mutex<Vec<(String, std::sync::Weak<Pane>)>>,
     pub(super) integration_dir: Option<PathBuf>,
     pub(super) session_dirty: AtomicBool,
     /// An OSC 7577 record was set or removed, or a pane closed: the monitor saves on its next
@@ -4492,7 +4492,7 @@ impl Daemon {
             agent_defs: RwLock::new(config.agent_defs()),
             program_defs: RwLock::new(config.program_defs()),
             managed_chat: crate::managed::ManagedChat::new(&config.agents),
-            chat_terminals: Mutex::new(HashMap::new()),
+            chat_terminals: Mutex::new(Vec::new()),
             config: RwLock::new(config),
             panes: Mutex::new(HashMap::new()),
             clients: Mutex::new(HashMap::new()),

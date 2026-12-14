@@ -93,6 +93,17 @@ def test(root):
         # another provider or feeding commands to the project's shell.
         view = str(cli("chat", "terminal", thread)["pane"])
         assert view != pane
+        def control(*args):
+            subprocess.run([bins / "thurm", *args], env=env, cwd=project, timeout=10, check=True)
+
+        control("close", "--pane", view, "--undoable=60")
+        assert cli("chat", "list")["terminal_panes"] == {}
+        replacement = str(cli("chat", "terminal", thread)["pane"])
+        assert replacement != view
+        control("undo-close")
+        assert cli("chat", "list")["terminal_panes"] == {view: thread, replacement: thread}
+        control("close", "--pane", replacement)
+        assert Path(next(p for p in cli("list") if str(p["id"]) == view)["cwd"]) == project
         assert str(cli("chat", "terminal", thread)["pane"]) == view
         catalog = cli("chat", "list")
         assert "terminal" in catalog["features"]
