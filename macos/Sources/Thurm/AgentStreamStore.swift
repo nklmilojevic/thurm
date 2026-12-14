@@ -520,6 +520,7 @@ final class AgentStreamStore: ObservableObject {
 
     func notePaneInfoUpdated(_ info: PaneInfo) {
         let key = info.key
+        managedChats[key]?.updateTerminalAgent(info.agent)
         paneInfoRevision[key, default: 0] &+= 1
         paneStates[key]?.sync(info: info, bumpRevision: true)
         if let permId = info.agent?.permission {

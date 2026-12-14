@@ -203,6 +203,103 @@ final class ManagedChatTests: XCTestCase {
         XCTAssertEqual(try ManagedRequest.unwrap(["ManagedChat": ["payload": "{}"]]), "{}")
     }
 
+    func testEntryRespectsSourceDraftNewChatAndAmbiguity() {
+        var archived = thread("old")
+        archived.archived = true
+        var list = ManagedCatalog(threads: [thread(), archived], providers: [], persistent: true)
+        XCTAssertNil(list.entryThread(pane: 7, allowSource: true))
+        list.features = ["terminal"]
+        XCTAssertNil(list.entryThread(pane: 8, allowSource: true))
+        XCTAssertEqual(list.entryThread(pane: 7, allowSource: true)?.id, "root")
+        let ambiguous = ManagedCatalog(threads: [thread(), thread("second")], providers: [],
+                                       persistent: true, features: ["terminal"])
+        XCTAssertNil(ambiguous.entryThread(pane: 7, allowSource: true))
+
+        let chat = ManagedChat(pane: .local(7))
+        XCTAssertFalse(chat.enterChat(hasAgent: true))
+        XCTAssertFalse(chat.resolveEntry(list, hasAgent: true))
+        XCTAssertTrue(chat.enterChat(hasAgent: false))
+        XCTAssertTrue(chat.resolveEntry(list, hasAgent: false))
+        XCTAssertEqual(chat.thread?.id, "root")
+        XCTAssertTrue(chat.enterChat(hasAgent: true))
+        chat.newChat()
+        XCTAssertTrue(chat.enterChat(hasAgent: false))
+        XCTAssertFalse(chat.resolveEntry(list, hasAgent: false))
+        XCTAssertNil(chat.thread)
+        XCTAssertTrue(chat.enterChat(hasAgent: true))
+
+        let drafting = ManagedChat(pane: .local(7))
+        drafting.draft.text = "New conversation"
+        XCTAssertTrue(drafting.enterChat(hasAgent: true))
+        XCTAssertFalse(drafting.resolveEntry(list, hasAgent: false))
+        XCTAssertNil(drafting.thread)
+        XCTAssertEqual(drafting.draft.text, "New conversation")
+    }
+
+    func testMappedEntryOverridesPreviousChoiceOnceAndKeepsDraftsSeparate() async {
+        let chat = ManagedChat(pane: PaneKey("test", 99)) { _ in
+            #"{"features":["terminal"],"terminal_panes":{"99":"root"},"providers":[],"persistent":true,"threads":[{"id":"root","title":"Test","pane":7,"provider":"codex","status":"running","cwd":"/tmp","seq":1}]}"#
+        }
+        chat.select(thread("previous"))
+        chat.draft.text = "Previous"
+        chat.chooseSource(managed: false)
+        XCTAssertFalse(chat.enterChat(hasAgent: true))
+        let opened = await chat.checkTerminalMapping()
+        XCTAssertTrue(opened)
+        XCTAssertEqual(chat.thread?.id, "root")
+        XCTAssertTrue(chat.draft.text.isEmpty)
+        chat.newChat()
+        let reopened = await chat.checkTerminalMapping()
+        XCTAssertFalse(reopened)
+        XCTAssertNil(chat.thread)
+        chat.select(thread("previous"))
+        XCTAssertEqual(chat.draft.text, "Previous")
+    }
+
+    func testTerminalUsesOneReadOnSameHostAndRejectsLateReplies() async throws {
+        var requests = 0
+        var pending: CheckedContinuation<String, Error>?
+        let chat = ManagedChat(pane: PaneKey("test", 7)) { request in
+            let body = try XCTUnwrap(JSON.decode(request.payload) as? [String: String])
+            if body["op"] == "list" {
+                return #"{"features":["terminal"],"providers":[],"persistent":true,"threads":[]}"#
+            }
+            XCTAssertEqual(body, ["op": "terminal", "thread_id": "root"])
+            requests += 1
+            return try await withCheckedThrowingContinuation { pending = $0 }
+        }
+        var revealed: [PaneKey] = []
+        chat.select(thread())
+        await chat.openTerminal { revealed.append($0) }
+        XCTAssertEqual(requests, 0)
+        chat.newChat()
+        let loader = Task { await chat.poll() }
+        for _ in 0..<100 where chat.catalog == nil { try await Task.sleep(for: .milliseconds(5)) }
+        loader.cancel()
+        await loader.value
+        for attempt in 1...3 {
+            chat.select(thread())
+            let opening = Task { await chat.openTerminal { revealed.append($0) } }
+            for _ in 0..<100 where pending == nil { try await Task.sleep(for: .milliseconds(5)) }
+            let reply = try XCTUnwrap(pending)
+            pending = nil
+            XCTAssertTrue(chat.openingTerminal)
+            await chat.openTerminal { _ in XCTFail("Duplicate click") }
+            XCTAssertEqual(requests, attempt)
+            if attempt == 1 {
+                chat.newChat()
+                chat.select(thread())
+            }
+            if attempt == 2 { reply.resume(throwing: DeliveryUnknown()) }
+            else { reply.resume(returning: #"{"pane":99}"#) }
+            await opening.value
+            XCTAssertFalse(chat.openingTerminal)
+            XCTAssertFalse(chat.canRetry)
+            if attempt < 3 { XCTAssertTrue(revealed.isEmpty) }
+        }
+        XCTAssertEqual(revealed, [PaneKey("test", 99)])
+    }
+
     func testDraftsAndQueueStayInTheirOwnConversation() {
         let chat = ManagedChat(pane: .local(7))
         chat.select(thread())

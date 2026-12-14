@@ -416,7 +416,7 @@ final class AgentChatPaneViewModel: ObservableObject {
     @Published private(set) var managed: ManagedChat
     private var hostRemoval: AnyCancellable?
     @Published var showManaged: Bool
-    let composerDraft = ComposerDraftState()
+    var composerDraft: ComposerDraftState { managed.terminalDraft }
     let permissionState: AgentPanePermissionState
     @Published var showsFloatingTerminalPill = false
     @Published var isDimmed = false
@@ -432,14 +432,18 @@ final class AgentChatPaneViewModel: ObservableObject {
 
     init(pane: PaneKey, permissionStore: PendingPermissionStore = .shared) {
         self.pane = pane
-        self.managed = AgentStreamStore.shared.managedChat(for: pane)
-        self.showManaged = SessionManager.shared.supportsManagedChat(for: pane)
+        let chat = AgentStreamStore.shared.managedChat(for: pane)
+        self.managed = chat
+        self.showManaged = chat.enterChat(hasAgent: SessionManager.shared.supportsAgentChat(for: pane))
+            && SessionManager.shared.supportsManagedChat(for: pane)
         self.permissionState = AgentPanePermissionState(pane: pane, permissionStore: permissionStore)
         hostRemoval = AgentStreamStore.shared.managedHostRemoved.sink { [weak self] host in
             guard let self, pane.host == host else { return }
             let replacement = AgentStreamStore.shared.managedChat(for: pane)
             replacement.visible = managed.visible
             managed = replacement
+            showManaged = replacement.enterChat(hasAgent: SessionManager.shared.supportsAgentChat(for: pane))
+                && SessionManager.shared.supportsManagedChat(for: pane)
         }
     }
 
@@ -829,24 +833,47 @@ struct AgentChatPaneView: View {
     var body: some View {
         VStack(spacing: 0) {
             if terminalAvailable && (managedAvailable || viewModel.showManaged) {
-                Picker("Chat source", selection: $viewModel.showManaged) {
-                    Text("Chat").tag(true)
-                    Text(viewModel.showManaged && viewModel.permissionState.prompt != nil
-                         ? "Review terminal request" : "Terminal agent").tag(false)
-                }
-                .labelsHidden().pickerStyle(.segmented).padding(8)
+                HStack {
+                    Picker("Chat source", selection: Binding(get: { viewModel.showManaged }, set: { managed in
+                        viewModel.managed.chooseSource(managed: managed)
+                        viewModel.showManaged = managed
+                    })) {
+                        Text("Chat").tag(true)
+                        Text(viewModel.showManaged && viewModel.permissionState.prompt != nil
+                             ? "Review terminal request" : "Terminal agent").tag(false)
+                    }
+                    .labelsHidden().pickerStyle(.segmented)
+                    if !viewModel.showManaged {
+                        Button("New Chat", systemImage: "square.and.pencil") {
+                            viewModel.managed.newChat()
+                            viewModel.showManaged = true
+                        }
+                        .disabled(viewModel.managed.busy || viewModel.managed.canRetry)
+                    }
+                }.padding(8)
             }
             if viewModel.showManaged {
                 ManagedChatView(chat: viewModel.managed, viewModel: viewModel, terminal: onSwitchToTerminal, onFocusPane: onFocusPane)
                     .id(ObjectIdentifier(viewModel.managed))
             } else {
                 terminalChat
+                    .task(id: managedAvailable && viewModel.managed.visible) {
+                        guard managedAvailable else { return }
+                        if await viewModel.managed.checkTerminalMapping() { viewModel.showManaged = true }
+                    }
             }
         }
         .onReceive(SessionManager.shared.chatSourceChanges(for: pane)
             .merge(with: Core.shared.connectionDidChange.filter { $0 == pane.host }.map { _ in () })) { _ in
             terminalAvailable = SessionManager.shared.supportsAgentChat(for: pane)
             managedAvailable = SessionManager.shared.supportsManagedChat(for: pane)
+        }
+        .onChange(of: terminalAvailable) {
+            if terminalAvailable && viewModel.showManaged && viewModel.managed.prefersTerminal {
+                viewModel.showManaged = false
+            } else if !terminalAvailable && managedAvailable && !viewModel.showManaged {
+                viewModel.showManaged = true
+            }
         }
         .onChange(of: paneState.paneInfoRevision) { _, _ in
             if viewModel.showManaged {
