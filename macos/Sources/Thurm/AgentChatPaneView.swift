@@ -576,25 +576,30 @@ final class AgentChatPaneViewModel: ObservableObject {
         return true
     }
 
-    func launchAgentFromDraft(service: AgentLauncherService = .shared) {
-        guard !paneState.hasAgent, !launcherState.isLaunching else { return }
-        guard let option = launcherState.selectedOption else {
-            let msg = AgentLauncherError.noOptionSelected.localizedDescription
+    @discardableResult
+    func launchAgentFromDraft(service: AgentLauncherService = .shared) -> Task<Void, Never>? {
+        guard !paneState.hasAgent, !launcherState.isLaunching else { return nil }
+        guard let option = launcherState.selectedOption, option.available else {
+            let msg = launcherState.selectedOption.map { AgentLauncherError.unavailablePreset($0.name).localizedDescription }
+                ?? AgentLauncherError.noOptionSelected.localizedDescription
             launcherState.errorMessage = msg
             composerDraft.composerBannerError = msg
-            return
+            return nil
         }
         let prompt = composerDraft.draftText
         let model = launcherState.selectedModel
         let mode = launcherState.selectedMode
         let workspace = launcherState.workspaceMode
+        let skipProjectHooks = launcherState.skipProjectHooks
 
+        // Consume the submitted snapshot before awaiting so text typed during launch is never cleared.
+        composerDraft.clearDraft()
         launcherState.isLaunching = true
         launcherState.errorMessage = nil
         composerDraft.composerBannerError = nil
 
         let paneKey = pane
-        Task { @MainActor [weak self] in
+        return Task { @MainActor [weak self] in
             guard let self else { return }
             do {
                 _ = try await service.launch(
@@ -603,15 +608,21 @@ final class AgentChatPaneViewModel: ObservableObject {
                     model: model,
                     mode: mode,
                     workspace: workspace,
-                    initialPrompt: prompt
+                    initialPrompt: prompt,
+                    skipProjectHooks: skipProjectHooks
                 )
                 self.launcherState.isLaunching = false
-                self.composerDraft.clearDraft()
             } catch {
                 self.launcherState.isLaunching = false
                 let message = error.localizedDescription
                 self.launcherState.errorMessage = message
                 self.composerDraft.composerBannerError = message
+                AgentChatDraftRestorePolicy.restore(
+                    failedText: prompt,
+                    failedAttachments: [],
+                    intoDraft: &self.composerDraft.draftText,
+                    attachments: &self.composerDraft.attachments
+                )
             }
         }
     }
@@ -1675,6 +1686,7 @@ private struct AgentChatBottomStackView: View {
     @State private var tailLines: String? = nil
     @State private var loadingTail = false
     @State private var submittingOptionKey: String? = nil
+    @State private var isHostConnected: Bool = true
 
     private var chrome: ChromePalette {
         _ = themeState.revision
@@ -1751,22 +1763,36 @@ private struct AgentChatBottomStackView: View {
             )
 
             VStack(spacing: 0) {
-                if !paneState.promptQueue.isEmpty {
+                let hasTray = !paneState.promptQueue.isEmpty || paneState.promptQueue.unconfirmedDeliveryMessage != nil
+                let canSendNow = isHostConnected
+                    && !paneState.isSending
+                    && paneState.hasAgent
+                    && permissionState.prompt == nil
+                    && (paneState.agentStatus == .idle || paneState.agentStatus == .done || paneState.agentStatus == .error)
+                let canResume = isHostConnected && store.canResumeQueue(for: pane)
+
+                if hasTray {
                     AgentMacQueueTrayView(
                         queue: paneState.promptQueue,
-                        isSending: paneState.isSending,
+                        canSendNow: canSendNow,
+                        canResume: canResume,
                         chrome: currentChrome,
                         typography: currentTypography,
                         onPause: {
                             store.pauseQueue(for: pane, reason: .user)
                         },
                         onResume: {
+                            guard store.isConnected(pane.host) else { return }
                             store.resumeQueue(for: pane)
                         },
                         onClear: {
                             store.clearQueuedPrompts(for: pane)
                         },
+                        onDismissUnconfirmed: {
+                            store.dismissUnconfirmedDeliveryNotice(for: pane)
+                        },
                         onSendNow: { id in
+                            guard canSendNow, store.isConnected(pane.host) else { return }
                             let generation = draftState.generation
                             store.sendQueuedPromptNow(pane: pane, id: id) { result in
                                 guard draftState.generation == generation else { return }
@@ -1776,9 +1802,14 @@ private struct AgentChatBottomStackView: View {
                             }
                         },
                         onSaveEdit: { id, newText in
-                            if !store.updateQueuedPrompt(id: id, text: newText, for: pane) {
+                            let saved = store.updateQueuedPrompt(id: id, text: newText, for: pane)
+                            if !saved {
                                 draftState.composerBannerError = "Queued prompt cannot be empty."
                             }
+                            return saved
+                        },
+                        onEditingChanged: { isEditing in
+                            store.setEditingQueuedPrompt(isEditing, for: pane)
                         },
                         onRemove: { id in
                             store.removeQueuedPrompt(id: id, for: pane)
@@ -1792,9 +1823,10 @@ private struct AgentChatBottomStackView: View {
                     isAgentAvailable: paneState.hasAgent,
                     isWorking: paneState.isWorking,
                     isSending: paneState.isSending,
-                    hasQueuedTrayDocked: !paneState.promptQueue.isEmpty,
+                    hasQueuedTrayDocked: hasTray,
                     launcherState: viewModel.launcherState,
                     chrome: currentChrome,
+                    chromeColors: chatChromeColors,
                     typography: currentTypography,
                     store: store,
                     draftState: draftState,
@@ -1809,8 +1841,21 @@ private struct AgentChatBottomStackView: View {
                         }
                     },
                     onQuickSlashCommand: { cmd in
-                        draftState.replaceDraft(text: cmd + " ")
-                        onRequestComposerFocus()
+                        if AgentChatQuickCommandPolicy.apply(
+                            command: cmd,
+                            to: draftState,
+                            confirmReplace: {
+                                let alert = NSAlert()
+                                alert.messageText = "Replace current draft with \(cmd)?"
+                                alert.informativeText = "Your unsent text and attached images will be replaced."
+                                alert.alertStyle = .warning
+                                alert.addButton(withTitle: "Replace")
+                                alert.addButton(withTitle: "Cancel")
+                                return alert.runModal() == .alertFirstButtonReturn
+                            }
+                        ) {
+                            onRequestComposerFocus()
+                        }
                     },
                     onQuickLookAttachment: { att in
                         if let url = att.localURL {
@@ -1828,7 +1873,19 @@ private struct AgentChatBottomStackView: View {
         .padding(.top, 6)
         .padding(.bottom, 12)
         .frame(maxWidth: .infinity)
+        .onAppear {
+            isHostConnected = store.isConnected(pane.host)
+        }
+        .onChange(of: pane) { _, nextPane in
+            isHostConnected = store.isConnected(nextPane.host)
+        }
+        .onReceive(Core.shared.connectionDidChange) { changedHost in
+            if changedHost == pane.host {
+                isHostConnected = store.isConnected(pane.host)
+            }
+        }
         .onChange(of: paneState.paneInfoRevision) { _, _ in
+            isHostConnected = store.isConnected(pane.host)
             permissionState.refresh(info: SessionManager.shared.panes[pane])
         }
         .task(id: needsInputTaskKey) {
@@ -2078,13 +2135,12 @@ private struct AgentMacUserTurnView: View {
             }
 
             if isHovered {
-                let resendPayload = cleanedText.isEmpty ? text : cleanedText
                 HStack(spacing: 2) {
                     hoverActionButton(symbol: "doc.on.doc", help: "Copy Prompt") {
                         PasteboardCache.shared.writeString(text)
                     }
                     hoverActionButton(symbol: "arrow.uturn.up", help: "Edit & Resend") {
-                        onResend(resendPayload)
+                        onResend(text)
                     }
                     hoverActionButton(symbol: "arrow.triangle.branch", help: "Fork Session From Here", action: onForkSession)
                 }
@@ -2104,7 +2160,6 @@ private struct AgentMacUserTurnView: View {
         }
         .onHover { isHovered = $0 }
         .contextMenu {
-            let resendPayload = cleanedText.isEmpty ? text : cleanedText
             Button("Copy Prompt") {
                 PasteboardCache.shared.writeString(text)
             }
@@ -2114,7 +2169,7 @@ private struct AgentMacUserTurnView: View {
                 }
             }
             Button("Edit & Resend") {
-                onResend(resendPayload)
+                onResend(text)
             }
             Button("Fork Session From Here", action: onForkSession)
         }
@@ -4157,18 +4212,112 @@ private struct AgentMacNeedsInputCard: View {
     }
 }
 
+/// Pure policies for quick slash command draft safety, `$skill` token matching, and send button contrast.
+enum AgentChatQuickCommandPolicy {
+    @MainActor
+    @discardableResult
+    static func apply(
+        command: String,
+        to draft: ComposerDraftState,
+        confirmReplace: () -> Bool
+    ) -> Bool {
+        let hasUnsent = !draft.draftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || !draft.attachments.isEmpty
+        if hasUnsent && !confirmReplace() {
+            return false
+        }
+        draft.replaceDraft(text: command + " ")
+        return true
+    }
+}
+
+enum AgentSkillAutocompleteMatcher: Sendable {
+    struct Match: Equatable, Sendable {
+        let replaceRange: NSRange
+        let query: String
+    }
+
+    private static func isSkillScalar(_ scalar: Unicode.Scalar) -> Bool {
+        CharacterSet.alphanumerics.contains(scalar) || scalar == "_" || scalar == "-"
+    }
+
+    nonisolated static func match(in text: String, cursorUTF16: Int) -> Match? {
+        let ns = text as NSString
+        let clampedCursor = min(max(0, cursorUTF16), ns.length)
+        let prefix = ns.substring(to: clampedCursor)
+        guard let dollarRange = prefix.range(of: "$", options: .backwards) else { return nil }
+        let afterDollar = String(prefix[dollarRange.upperBound...])
+        let validBoundary = dollarRange.lowerBound == prefix.startIndex
+            || prefix[prefix.index(before: dollarRange.lowerBound)].isWhitespace
+        guard validBoundary, !afterDollar.contains(where: \.isWhitespace) else { return nil }
+        guard afterDollar.unicodeScalars.allSatisfy(isSkillScalar) else { return nil }
+
+        let utf16Start = prefix[..<dollarRange.lowerBound].utf16.count
+        var utf16End = clampedCursor
+        let suffix = ns.substring(from: clampedCursor)
+        for scalar in suffix.unicodeScalars {
+            guard isSkillScalar(scalar) else { break }
+            utf16End += scalar.utf16.count
+        }
+        return Match(
+            replaceRange: NSRange(location: utf16Start, length: utf16End - utf16Start),
+            query: afterDollar
+        )
+    }
+}
+
+enum AgentChatComposerStyle: Sendable {
+    nonisolated static func rgba(from color: NSColor) -> ChromeRGBA {
+        let srgb = color.usingColorSpace(.sRGB) ?? color
+        return ChromeRGBA(
+            red: Double(srgb.redComponent),
+            green: Double(srgb.greenComponent),
+            blue: Double(srgb.blueComponent),
+            alpha: Double(srgb.alphaComponent)
+        )
+    }
+
+    nonisolated static func sendButtonForegroundRGBA(
+        accent: ChromeRGBA,
+        chromeColors: ChromeColors,
+        increasedContrast: Bool? = nil
+    ) -> ChromeRGBA {
+        chromeColors.readableRGBA(
+            ChromeRGBA(0xFFFFFF),
+            on: accent,
+            minimumContrast: 4.5,
+            increasedContrast: increasedContrast
+        )
+    }
+
+    nonisolated static func sendButtonForeground(
+        accent: NSColor,
+        chromeColors: ChromeColors,
+        increasedContrast: Bool? = nil
+    ) -> Color {
+        Color(chrome: sendButtonForegroundRGBA(
+            accent: rgba(from: accent),
+            chromeColors: chromeColors,
+            increasedContrast: increasedContrast
+        ))
+    }
+}
+
 /// Docked T3-style multi-item follow-up queue tray (`QueuedRunsControl` cadence) placed flush
 /// above the unified composer card.
 private struct AgentMacQueueTrayView: View {
     let queue: AgentPanePromptQueue
-    let isSending: Bool
+    let canSendNow: Bool
+    let canResume: Bool
     let chrome: ChromePalette
     let typography: AgentChatTypography
     let onPause: () -> Void
     let onResume: () -> Void
     let onClear: () -> Void
+    let onDismissUnconfirmed: () -> Void
     let onSendNow: (UUID) -> Void
-    let onSaveEdit: (UUID, String) -> Void
+    let onSaveEdit: (UUID, String) -> Bool
+    let onEditingChanged: (Bool) -> Void
     let onRemove: (UUID) -> Void
 
     @State private var editingID: UUID? = nil
@@ -4176,43 +4325,69 @@ private struct AgentMacQueueTrayView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Image(systemName: queue.isPaused ? "pause.circle.fill" : "clock")
-                    .font(.system(size: typography.caption, weight: .semibold))
-                    .foregroundStyle(Color(nsColor: queue.isPaused ? chrome.warning : chrome.accent))
-
-                Text(queue.isPaused
-                     ? (queue.pauseReason?.label ?? "Queue paused")
-                     : "\(queue.items.count) queued follow-up\(queue.items.count == 1 ? "" : "s")")
-                    .font(.system(size: typography.metadata, weight: .semibold))
-                    .foregroundStyle(Color(nsColor: queue.isPaused ? chrome.warning : chrome.contentSecondary))
-                    .lineLimit(1)
-
-                Text("\(queue.items.count)/\(AgentPanePromptQueue.maxItems)")
-                    .font(.system(size: typography.scaled(10), weight: .medium).monospacedDigit())
-                    .foregroundStyle(Color(nsColor: chrome.contentTertiary))
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 1)
-                    .background(
-                        Capsule().fill(Color(nsColor: chrome.control))
-                    )
-
-                Spacer()
-
-                Button(queue.isPaused ? "Resume" : "Pause", action: queue.isPaused ? onResume : onPause)
-                    .font(.system(size: typography.caption, weight: .semibold))
-                    .foregroundStyle(Color(nsColor: queue.isPaused ? chrome.accent : chrome.contentSecondary))
+            if let unconfirmed = queue.unconfirmedDeliveryMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "questionmark.circle.fill")
+                        .font(.system(size: typography.caption, weight: .semibold))
+                        .foregroundStyle(Color(nsColor: chrome.warning))
+                    Text(unconfirmed)
+                        .font(.system(size: typography.caption))
+                        .foregroundStyle(Color(nsColor: chrome.contentPrimary))
+                        .lineLimit(2)
+                    Spacer()
+                    Button(action: onDismissUnconfirmed) {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                    }
                     .buttonStyle(.plain)
-
-                Button("Clear", action: onClear)
-                    .font(.system(size: typography.caption, weight: .medium))
-                    .foregroundStyle(Color(nsColor: chrome.contentTertiary))
-                    .buttonStyle(.plain)
+                    .accessibilityLabel("Dismiss unconfirmed delivery notice")
+                }
             }
 
-            VStack(alignment: .leading, spacing: 4) {
-                ForEach(Array(queue.items.enumerated()), id: \.element.id) { idx, item in
-                    queuedRow(index: idx, item: item)
+            if !queue.items.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: queue.isPaused ? "pause.circle.fill" : "clock")
+                        .font(.system(size: typography.caption, weight: .semibold))
+                        .foregroundStyle(Color(nsColor: queue.isPaused ? chrome.warning : chrome.accent))
+
+                    Text(queue.isPaused
+                         ? (queue.pauseReason?.label ?? "Queue paused")
+                         : "\(queue.items.count) queued follow-up\(queue.items.count == 1 ? "" : "s")")
+                        .font(.system(size: typography.metadata, weight: .semibold))
+                        .foregroundStyle(Color(nsColor: queue.isPaused ? chrome.warning : chrome.contentSecondary))
+                        .lineLimit(1)
+
+                    Text("\(queue.items.count)/\(AgentPanePromptQueue.maxItems)")
+                        .font(.system(size: typography.scaled(10), weight: .medium).monospacedDigit())
+                        .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(
+                            Capsule().fill(Color(nsColor: chrome.control))
+                        )
+
+                    Spacer()
+
+                    let resumeDisabled = queue.isPaused && !canResume
+                    Button(queue.isPaused ? "Resume" : "Pause", action: queue.isPaused ? onResume : onPause)
+                        .font(.system(size: typography.caption, weight: .semibold))
+                        .foregroundStyle(Color(nsColor: resumeDisabled
+                            ? chrome.contentDisabled
+                            : (queue.isPaused ? chrome.accent : chrome.contentSecondary)))
+                        .buttonStyle(.plain)
+                        .disabled(resumeDisabled)
+
+                    Button("Clear", action: onClear)
+                        .font(.system(size: typography.caption, weight: .medium))
+                        .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                        .buttonStyle(.plain)
+                }
+
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(Array(queue.items.enumerated()), id: \.element.id) { idx, item in
+                        queuedRow(index: idx, item: item)
+                    }
                 }
             }
         }
@@ -4242,6 +4417,14 @@ private struct AgentMacQueueTrayView: View {
             if let currentEditing = editingID, !items.contains(where: { $0.id == currentEditing }) {
                 editingID = nil
                 editingText = ""
+                onEditingChanged(false)
+            }
+        }
+        .onDisappear {
+            if editingID != nil {
+                editingID = nil
+                editingText = ""
+                onEditingChanged(false)
             }
         }
     }
@@ -4287,6 +4470,7 @@ private struct AgentMacQueueTrayView: View {
                 Button("Cancel") {
                     editingID = nil
                     editingText = ""
+                    onEditingChanged(false)
                 }
                 .font(.system(size: typography.caption, weight: .medium))
                 .foregroundStyle(Color(nsColor: chrome.contentTertiary))
@@ -4310,11 +4494,12 @@ private struct AgentMacQueueTrayView: View {
                     onSendNow(item.id)
                 }
                 .font(.system(size: typography.caption, weight: .medium))
-                .foregroundStyle(Color(nsColor: isSending ? chrome.contentDisabled : chrome.accent))
+                .foregroundStyle(Color(nsColor: canSendNow ? chrome.accent : chrome.contentDisabled))
                 .buttonStyle(.plain)
-                .disabled(isSending)
+                .disabled(!canSendNow)
 
                 Button("Edit") {
+                    onEditingChanged(true)
                     editingID = item.id
                     editingText = item.text
                 }
@@ -4332,6 +4517,7 @@ private struct AgentMacQueueTrayView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .accessibilityLabel("Remove queued follow-up \(index + 1)")
                 .help("Remove queued follow-up")
             }
         }
@@ -4344,10 +4530,10 @@ private struct AgentMacQueueTrayView: View {
     }
 
     private func commitInlineEdit(for id: UUID) {
-        let updated = editingText
+        guard onSaveEdit(id, editingText) else { return }
         editingID = nil
         editingText = ""
-        onSaveEdit(id, updated)
+        onEditingChanged(false)
     }
 }
 
@@ -4386,6 +4572,7 @@ struct AgentChatHandoffMenu: View {
     func worktreeSheetModel() -> HandOffSheetModel? {
         guard let model = sheetModel(for: .continue) else { return nil }
         model.createNewWorktree = true
+        model.loadProjectTrustIfNeeded()
         return model
     }
 
@@ -4427,6 +4614,7 @@ private struct AgentMacComposerView: View {
     let hasQueuedTrayDocked: Bool
     @Bindable var launcherState: AgentLauncherState
     let chrome: ChromePalette
+    let chromeColors: ChromeColors
     let typography: AgentChatTypography
     let store: AgentStreamStore
     @Bindable var draftState: ComposerDraftState
@@ -4564,7 +4752,10 @@ private struct AgentMacComposerView: View {
                         typography: typography,
                         onRegisterTextView: onRegisterTextView,
                         onFocusPane: onFocusPane,
-                        onSend: onSend,
+                        onSend: {
+                            guard canSend else { return }
+                            onSend()
+                        },
                         onPasteImages: { dataList, urls in
                             attachPasted(dataList: dataList, urls: urls)
                         },
@@ -4658,7 +4849,9 @@ private struct AgentMacComposerView: View {
                     Text(sendButtonTitle)
                         .font(.system(size: typography.caption, weight: .semibold))
                 }
-                .foregroundStyle(canSend ? Color.white : Color(nsColor: chrome.contentDisabled))
+                .foregroundStyle(canSend
+                    ? AgentChatComposerStyle.sendButtonForeground(accent: chrome.accent, chromeColors: chromeColors)
+                    : Color(nsColor: chrome.contentDisabled))
                 .padding(.horizontal, 11)
                 .padding(.vertical, 5)
                 .background(
@@ -5002,19 +5195,12 @@ private struct AgentMacComposerView: View {
             return
         }
 
-        // `$skill` trigger before cursor
-        if let dollarRange = prefix.range(of: "$", options: .backwards) {
-            let afterDollar = String(prefix[dollarRange.upperBound...])
-            let validBoundary = dollarRange.lowerBound == prefix.startIndex
-                || prefix[prefix.index(before: dollarRange.lowerBound)].isWhitespace
-            if validBoundary, !afterDollar.contains(where: \.isWhitespace) {
-                let utf16Start = prefix[..<dollarRange.lowerBound].utf16.count
-                let replaceRange = NSRange(location: utf16Start, length: clampedCursor - utf16Start)
-                autocompleteMode = .skill(range: replaceRange, query: afterDollar)
-                pathSuggestions = []
-                selectedSuggestionIndex = 0
-                return
-            }
+        // `$skill` trigger before cursor (replaces the full skill token even when editing mid-word)
+        if let skillMatch = AgentSkillAutocompleteMatcher.match(in: text, cursorUTF16: clampedCursor) {
+            autocompleteMode = .skill(range: skillMatch.replaceRange, query: skillMatch.query)
+            pathSuggestions = []
+            selectedSuggestionIndex = 0
+            return
         }
 
         // `@file` mention before cursor

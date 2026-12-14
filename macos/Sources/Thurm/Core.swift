@@ -598,6 +598,7 @@ final class Core {
             cleanupHost: { host, notifyDisconnected in
                 AgentMediaLoader.shared.cancelHost(host)
                 AgentPromptQueue.shared.handleDisconnect(host: host)
+                AgentStreamStore.shared.clearHost(host)
                 SessionManager.shared.cancelPrewarmScheduling(for: host)
                 if notifyDisconnected {
                     if host == localHost {
@@ -1008,6 +1009,7 @@ final class Core {
         dirtyTracker.removeAll(host: host)
         AgentMediaLoader.shared.cancelHost(host)
         AgentPromptQueue.shared.handleDisconnect(host: host)
+        AgentStreamStore.shared.clearHost(host)
         let wasConnecting = connecting.removeValue(forKey: host) != nil
         let c = setClient(nil, for: host)
         if wasConnecting || c != nil {

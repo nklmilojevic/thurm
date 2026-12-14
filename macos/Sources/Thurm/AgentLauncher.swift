@@ -107,8 +107,8 @@ struct AgentLaunchOption: Identifiable, Equatable, Hashable, Sendable {
     }
 
     init?(json: [String: Any]) {
-        guard let preset = jsonString(json["preset"])?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !preset.isEmpty else { return nil }
+        guard let rawPreset = jsonString(json["preset"]),
+              !rawPreset.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let kind = jsonString(json["kind"])?.trimmingCharacters(in: .whitespacesAndNewlines)
         let name = jsonString(json["name"])?.trimmingCharacters(in: .whitespacesAndNewlines)
         let available = jsonBool(json["available"]) ?? true
@@ -118,9 +118,9 @@ struct AgentLaunchOption: Identifiable, Equatable, Hashable, Sendable {
         let parsedModes = rawModes.compactMap(AgentLaunchMode.init(rawValue:))
 
         self.init(
-            kind: (kind?.isEmpty == false ? kind! : preset.lowercased()),
-            name: (name?.isEmpty == false ? name! : preset),
-            preset: preset,
+            kind: (kind?.isEmpty == false ? kind! : rawPreset.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()),
+            name: (name?.isEmpty == false ? name! : rawPreset.trimmingCharacters(in: .whitespacesAndNewlines)),
+            preset: rawPreset,
             available: available,
             defaultModel: defaultModel,
             models: models,
@@ -144,18 +144,19 @@ struct AgentLaunchOption: Identifiable, Equatable, Hashable, Sendable {
             return nil
         }
         return list.compactMap { dict -> AgentLaunchOption? in
-            guard let name = jsonString(dict["name"])?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !name.isEmpty else { return nil }
+            guard let rawName = jsonString(dict["name"]),
+                  !rawName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
             let command = (dict["command"] as? [Any])?.compactMap(jsonString) ?? []
-            return fromLegacyPreset(AgentPreset(name: name, command: command))
+            return fromLegacyPreset(AgentPreset(name: rawName, command: command))
         }
     }
 
     static func fromLegacyPreset(_ preset: AgentPreset) -> AgentLaunchOption {
-        let kind = inferKind(presetName: preset.name, command: preset.command)
+        let displayName = preset.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let kind = inferKind(presetName: displayName, command: preset.command)
         return AgentLaunchOption(
             kind: kind,
-            name: preset.name,
+            name: displayName.isEmpty ? preset.name : displayName,
             preset: preset.name,
             available: true,
             defaultModel: nil,
@@ -282,6 +283,8 @@ struct AgentLaunchRequest: Equatable, Sendable {
                 "cell_height": max(1, cellHeight),
             ],
             "agent_preset": preset,
+            "env": [Any](),
+            "hold": false,
         ]
         if let cwd, !cwd.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             req["cwd"] = cwd
@@ -291,8 +294,8 @@ struct AgentLaunchRequest: Equatable, Sendable {
         }
         return [
             "CreatePaneIdempotent": [
-                "key": idempotencyKey,
-                "request": req,
+                "idempotency_key": idempotencyKey,
+                "pane": req,
             ],
         ]
     }
@@ -314,15 +317,16 @@ final class AgentLauncherPreferences: @unchecked Sendable {
     }
 
     func lastPreset(for host: HostId) -> String? {
-        let raw = defaults.string(forKey: Self.storageKey(for: host))?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        return (raw?.isEmpty == false) ? raw : nil
+        guard let raw = defaults.string(forKey: Self.storageKey(for: host)),
+              !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return nil
+        }
+        return raw
     }
 
     func setLastPreset(_ preset: String, for host: HostId) {
-        let trimmed = preset.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        defaults.set(trimmed, forKey: Self.storageKey(for: host))
+        guard !preset.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        defaults.set(preset, forKey: Self.storageKey(for: host))
     }
 
     func clearLastPreset(for host: HostId) {
@@ -330,29 +334,46 @@ final class AgentLauncherPreferences: @unchecked Sendable {
     }
 }
 
+/// Outcome of an in-chat agent launch, separating pane creation from initial-prompt delivery.
+struct AgentLaunchOutcome: Equatable, Sendable {
+    let pane: PaneKey
+    let initialPrompt: String?
+    let initialPromptError: String?
+
+    var promptDelivered: Bool {
+        initialPrompt == nil || initialPromptError == nil
+    }
+}
+
 enum AgentLauncherError: LocalizedError, Equatable, Sendable {
     case notConnected(HostId)
+    case connectionSuperseded(HostId)
     case noOptionSelected
     case unavailablePreset(String)
     case missingRepositoryPath
     case promptTooLarge
     case daemon(String)
+    case ambiguousCreateOutcome(String)
     case invalidResponse
 
     var errorDescription: String? {
         switch self {
         case .notConnected(let host):
             return "\(host) is not connected."
+        case .connectionSuperseded(let host):
+            return "Connection to \(host) changed while launching the agent."
         case .noOptionSelected:
             return "Select an agent to start."
         case .unavailablePreset(let name):
             return "\(name) is not installed on this host."
         case .missingRepositoryPath:
-            return "Cannot determine a git repository path for a new worktree."
+            return "New git worktree requires a Git repository."
         case .promptTooLarge:
             return "Initial prompt exceeds the 64 KiB launch limit."
         case .daemon(let message):
             return message
+        case .ambiguousCreateOutcome(let detail):
+            return detail
         case .invalidResponse:
             return "Daemon returned an unexpected response while launching the agent."
         }
@@ -368,6 +389,7 @@ final class AgentLauncherService {
     struct Transport: Sendable {
         var hasCapability: @MainActor @Sendable (HostId, String) -> Bool
         var isConnected: @MainActor @Sendable (HostId) -> Bool
+        var connectionEpoch: @MainActor @Sendable (HostId) -> Int
         var requestAsync: @MainActor @Sendable (
             _ object: Any,
             _ host: HostId,
@@ -377,11 +399,17 @@ final class AgentLauncherService {
         var cachedPresets: @MainActor @Sendable (HostId) -> [AgentPreset]
         var paneInfo: @MainActor @Sendable (PaneKey) -> PaneInfo?
         var gridMetrics: @MainActor @Sendable (PaneKey) -> (cols: Int, rows: Int, cellWidth: Int, cellHeight: Int)
-        var prepareWorktree: @MainActor @Sendable (_ host: HostId, _ repoPath: String, _ preset: String) async throws -> TaskRecord
+        var prepareWorktree: @MainActor @Sendable (
+            _ host: HostId,
+            _ repoPath: String,
+            _ preset: String,
+            _ noSetup: Bool
+        ) async throws -> TaskRecord
         var cleanupWorktreeTask: @MainActor @Sendable (_ taskId: String) async -> Void
         var setTaskPane: @MainActor @Sendable (_ taskId: String, _ paneId: UInt64?) async throws -> Void
         var openLaunchedPaneInChat: @MainActor @Sendable (_ sourcePane: PaneKey, _ newPane: PaneKey) -> Void
-        var dispatchFallbackPrompt: @MainActor @Sendable (_ pane: PaneKey, _ prompt: String) async throws -> Void
+        var surfacePromptErrorInDestination: @MainActor @Sendable (_ pane: PaneKey, _ unsentPrompt: String, _ errorMessage: String) -> Void
+        var dispatchInitialPrompt: @MainActor @Sendable (_ pane: PaneKey, _ prompt: String) async throws -> Void
 
         static let live = Transport(
             hasCapability: { host, cap in
@@ -389,6 +417,9 @@ final class AgentLauncherService {
             },
             isConnected: { host in
                 Core.shared.isConnected(host)
+            },
+            connectionEpoch: { host in
+                Core.shared.connectionEpoch(for: host)
             },
             requestAsync: { object, host, timeout, completion in
                 Core.shared.requestAsync(object: object, host: host, timeout: timeout, completion: completion)
@@ -407,7 +438,7 @@ final class AgentLauncherService {
                 let shaper = FontShaper.shared(scale: scale)
                 return (size.cols, size.rows, shaper?.cellWidth ?? 8, shaper?.cellHeight ?? 16)
             },
-            prepareWorktree: { host, repoPath, preset in
+            prepareWorktree: { host, repoPath, preset, noSetup in
                 try await TasksStore.shared.prepare(
                     host: host,
                     path: repoPath,
@@ -418,7 +449,7 @@ final class AgentLauncherService {
                     prompt: nil,
                     compareGroup: nil,
                     trust: false,
-                    noSetup: false
+                    noSetup: noSetup
                 )
             },
             cleanupWorktreeTask: { id in
@@ -443,7 +474,20 @@ final class AgentLauncherService {
                     newTab.content.setChatActive(true, for: newPane, userInitiated: true)
                 }
             },
-            dispatchFallbackPrompt: { pane, prompt in
+            surfacePromptErrorInDestination: { pane, unsentPrompt, errorMessage in
+                guard let tab = SessionManager.shared.tab(for: pane),
+                      let chatCtrl = tab.content.chatController(for: pane) else { return }
+                let draft = chatCtrl.viewModel.composerDraft
+                AgentChatDraftRestorePolicy.restore(
+                    failedText: unsentPrompt,
+                    failedAttachments: [],
+                    intoDraft: &draft.draftText,
+                    attachments: &draft.attachments
+                )
+                draft.composerBannerError = "Agent started, but initial prompt was not delivered: \(errorMessage)"
+                chatCtrl.focusComposer()
+            },
+            dispatchInitialPrompt: { pane, prompt in
                 try await TaskPromptDispatcher.sendWhenReady(pane: pane, text: prompt)
             }
         )
@@ -493,6 +537,12 @@ final class AgentLauncherService {
         return options.first?.preset
     }
 
+    private enum CreateReplyOutcome: Sendable {
+        case created(UInt64)
+        case definiteRejection(String)
+        case ambiguous(String)
+    }
+
     @discardableResult
     func launch(
         sourcePane: PaneKey,
@@ -501,20 +551,24 @@ final class AgentLauncherService {
         mode: AgentLaunchMode,
         workspace: AgentLaunchWorkspaceMode,
         initialPrompt: String?,
+        skipProjectHooks: Bool = false,
         idempotencyKey: String = UUID().uuidString
-    ) async throws -> PaneKey {
-        guard transport.isConnected(sourcePane.host) else {
-            throw AgentLauncherError.notConnected(sourcePane.host)
+    ) async throws -> AgentLaunchOutcome {
+        let host = sourcePane.host
+        guard transport.isConnected(host) else {
+            throw AgentLauncherError.notConnected(host)
         }
         guard option.available else {
             throw AgentLauncherError.unavailablePreset(option.name)
         }
         let rawTrimmed = initialPrompt?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        if !rawTrimmed.isEmpty, AgentLaunchRequest.sanitizeInitialPrompt(initialPrompt) == nil {
+        let sanitizedPrompt = AgentLaunchRequest.sanitizeInitialPrompt(initialPrompt)
+        if !rawTrimmed.isEmpty && sanitizedPrompt == nil {
             throw AgentLauncherError.promptTooLarge
         }
 
-        preferences.setLastPreset(option.preset, for: sourcePane.host)
+        let launchEpoch = transport.connectionEpoch(host)
+        preferences.setLastPreset(option.preset, for: host)
 
         let info = transport.paneInfo(sourcePane)
         var createdTask: TaskRecord? = nil
@@ -526,11 +580,14 @@ final class AgentLauncherService {
             explicitCwd = nil
             inheritCwdFrom = sourcePane.id
         case .newWorktree:
-            let candidate = (info?.git?.root ?? info?.cwd)?.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let repoPath = candidate, !repoPath.isEmpty else {
+            guard let rawRepoPath = info?.git?.root,
+                  !rawRepoPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
                 throw AgentLauncherError.missingRepositoryPath
             }
-            let record = try await transport.prepareWorktree(sourcePane.host, repoPath, option.preset)
+            let record = try await transport.prepareWorktree(host, rawRepoPath, option.preset, skipProjectHooks)
+            guard transport.isConnected(host), transport.connectionEpoch(host) == launchEpoch else {
+                throw AgentLauncherError.connectionSuperseded(host)
+            }
             createdTask = record
             explicitCwd = record.worktree
             inheritCwdFrom = nil
@@ -538,6 +595,8 @@ final class AgentLauncherService {
 
         let metrics = transport.gridMetrics(sourcePane)
         let safeMode = AgentLaunchRequest.clampMode(mode, allowed: option.allowedModes)
+        // Omit `initial_prompt` from `LaunchAgentPane` and dispatch through the observable client
+        // readiness path below so a startup timeout never silently drops the user's first prompt.
         let req = AgentLaunchRequest(
             preset: option.preset,
             cwd: explicitCwd,
@@ -548,56 +607,74 @@ final class AgentLauncherService {
             cellHeight: metrics.cellHeight,
             model: model,
             mode: safeMode,
-            initialPrompt: initialPrompt,
+            initialPrompt: nil,
             idempotencyKey: idempotencyKey
         )
 
-        let usesModernLauncher = transport.hasCapability(sourcePane.host, "agent-launcher")
+        let usesModernLauncher = transport.hasCapability(host, "agent-launcher")
         let wirePayload = usesModernLauncher
             ? req.encodeLaunchAgentPanePayload(allowedModes: option.allowedModes)
             : req.encodeLegacyCreatePanePayload()
 
-        let host = sourcePane.host
-        let createResult: Result<UInt64, AgentLauncherError> = await withCheckedContinuation { cont in
+        let createResult: CreateReplyOutcome = await withCheckedContinuation { cont in
             transport.requestAsync(wirePayload, host, SessionManager.directCreatePaneTimeout) { resp in
                 if let v = JSON.variant(resp),
                    v.name == "PaneCreated",
                    let payload = v.payload as? [String: Any],
                    let paneId = jsonUInt64(payload["pane"]) {
-                    cont.resume(returning: .success(paneId))
+                    cont.resume(returning: .created(paneId))
                 } else if let d = resp as? [String: Any], let err = jsonString(d["error"]) {
-                    cont.resume(returning: .failure(.daemon(err)))
+                    cont.resume(returning: .definiteRejection(err))
                 } else if resp == nil {
-                    cont.resume(returning: .failure(.notConnected(host)))
+                    cont.resume(returning: .ambiguous("Timed out waiting for \(host) to confirm agent launch; worktree preserved if created."))
                 } else {
-                    cont.resume(returning: .failure(.invalidResponse))
+                    cont.resume(returning: .ambiguous("Received an unconfirmed launch reply from \(host); worktree preserved if created."))
                 }
             }
         }
 
+        guard transport.isConnected(host), transport.connectionEpoch(host) == launchEpoch else {
+            throw AgentLauncherError.connectionSuperseded(host)
+        }
+
         let paneId: UInt64
         switch createResult {
-        case .success(let id):
+        case .created(let id):
             paneId = id
-        case .failure(let error):
+        case .definiteRejection(let message):
             if let taskId = createdTask?.id {
                 await transport.cleanupWorktreeTask(taskId)
             }
-            throw error
+            throw AgentLauncherError.daemon(message)
+        case .ambiguous(let detail):
+            // Never delete a prepared worktree on an ambiguous RPC outcome: the daemon may have
+            // created a live pane inside that workspace before the reply dropped.
+            throw AgentLauncherError.ambiguousCreateOutcome(detail)
         }
 
-        let newPane = PaneKey(sourcePane.host, paneId)
+        let newPane = PaneKey(host, paneId)
         if let taskId = createdTask?.id {
             try? await transport.setTaskPane(taskId, newPane.id)
         }
 
         transport.openLaunchedPaneInChat(sourcePane, newPane)
 
-        if !usesModernLauncher, let prompt = AgentLaunchRequest.sanitizeInitialPrompt(initialPrompt) {
-            try await transport.dispatchFallbackPrompt(newPane, prompt)
+        if let prompt = sanitizedPrompt {
+            guard transport.isConnected(host), transport.connectionEpoch(host) == launchEpoch else {
+                let errMsg = AgentLauncherError.connectionSuperseded(host).localizedDescription
+                transport.surfacePromptErrorInDestination(newPane, prompt, errMsg)
+                return AgentLaunchOutcome(pane: newPane, initialPrompt: prompt, initialPromptError: errMsg)
+            }
+            do {
+                try await transport.dispatchInitialPrompt(newPane, prompt)
+            } catch {
+                let errMsg = error.localizedDescription
+                transport.surfacePromptErrorInDestination(newPane, prompt, errMsg)
+                return AgentLaunchOutcome(pane: newPane, initialPrompt: prompt, initialPromptError: errMsg)
+            }
         }
 
-        return newPane
+        return AgentLaunchOutcome(pane: newPane, initialPrompt: sanitizedPrompt, initialPromptError: nil)
     }
 }
 
@@ -612,6 +689,7 @@ final class AgentLauncherState {
     var selectedModel: String? = nil
     var selectedMode: AgentLaunchMode = .standard
     var workspaceMode: AgentLaunchWorkspaceMode = .currentDirectory
+    var skipProjectHooks: Bool = false
     var isLaunching = false
     var errorMessage: String? = nil
 
@@ -630,7 +708,13 @@ final class AgentLauncherState {
         selectedOption?.selectableModels ?? []
     }
 
+    var showsUntrustedHooksHint: Bool {
+        guard workspaceMode == .newWorktree, let err = errorMessage?.lowercased() else { return false }
+        return err.contains("trust") || err.contains("hook") || err.contains("setup")
+    }
+
     func applyOptions(_ loaded: [AgentLaunchOption], host: HostId, preferences: AgentLauncherPreferences = .shared) {
+        let previousPreset = selectedPreset
         options = loaded
         hasLoadedOnce = true
         isLoadingOptions = false
@@ -647,7 +731,11 @@ final class AgentLauncherState {
         selectedPreset = desiredPreset
 
         if let opt = selectedOption {
-            selectedMode = AgentLaunchRequest.clampMode(selectedMode, allowed: opt.allowedModes)
+            if desiredPreset != previousPreset {
+                selectedMode = AgentLaunchRequest.clampMode(.standard, allowed: opt.allowedModes)
+            } else {
+                selectedMode = AgentLaunchRequest.clampMode(selectedMode, allowed: opt.allowedModes)
+            }
             let models = opt.selectableModels
             if let cur = selectedModel, !models.contains(cur) {
                 selectedModel = opt.defaultModel
@@ -662,10 +750,15 @@ final class AgentLauncherState {
 
     func selectPreset(_ preset: String, host: HostId, preferences: AgentLauncherPreferences = .shared) {
         guard let opt = options.first(where: { $0.preset == preset }) else { return }
+        let changed = selectedPreset != opt.preset
         selectedPreset = opt.preset
         preferences.setLastPreset(opt.preset, for: host)
         selectedModel = opt.defaultModel
-        selectedMode = AgentLaunchRequest.clampMode(selectedMode, allowed: opt.allowedModes)
+        if changed {
+            selectedMode = AgentLaunchRequest.clampMode(.standard, allowed: opt.allowedModes)
+        } else {
+            selectedMode = AgentLaunchRequest.clampMode(selectedMode, allowed: opt.allowedModes)
+        }
         errorMessage = nil
     }
 
@@ -705,8 +798,8 @@ struct AgentMacNewChatLauncherView: View {
     }
 
     private var canUseWorktree: Bool {
-        let candidate = (gitRoot ?? cwd)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        return candidate?.isEmpty == false
+        guard let root = gitRoot?.trimmingCharacters(in: .whitespacesAndNewlines) else { return false }
+        return !root.isEmpty
     }
 
     var body: some View {
@@ -916,24 +1009,59 @@ struct AgentMacNewChatLauncherView: View {
                                 .disabled(disabled)
                             }
                         }
+                        if !canUseWorktree {
+                            Text("New git worktree requires a Git repository.")
+                                .font(.system(size: typography.scaled(10.5)))
+                                .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+                        } else if launcherState.workspaceMode == .newWorktree {
+                            Toggle(isOn: $launcherState.skipProjectHooks) {
+                                Text("Skip project hooks (.thurm.toml setup)")
+                                    .font(.system(size: typography.caption))
+                                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                            }
+                            .toggleStyle(.checkbox)
+                            .controlSize(.small)
+                            .disabled(launcherState.isLaunching)
+                        }
                     }
                 }
             }
 
             if let err = launcherState.errorMessage {
-                HStack(spacing: 6) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: typography.metadata))
-                        .foregroundStyle(Color(nsColor: chrome.danger))
-                    Text(err)
-                        .font(.system(size: typography.caption))
-                        .foregroundStyle(Color(nsColor: chrome.danger))
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: typography.metadata))
+                            .foregroundStyle(Color(nsColor: chrome.danger))
+                        Text(err)
+                            .font(.system(size: typography.caption))
+                            .foregroundStyle(Color(nsColor: chrome.danger))
+                    }
+                    if launcherState.showsUntrustedHooksHint && !launcherState.skipProjectHooks {
+                        Button("Skip project hooks for this launch") {
+                            launcherState.skipProjectHooks = true
+                            launcherState.errorMessage = nil
+                        }
+                        .font(.system(size: typography.caption, weight: .semibold))
+                        .foregroundStyle(Color(nsColor: chrome.accent))
+                        .buttonStyle(.plain)
+                    }
                 }
             }
 
             Text("Type your first prompt below and press Enter to launch in a live terminal pane. Press ⌘J for the terminal drawer or ⇧⌘M to return to Terminal.")
                 .font(.system(size: typography.caption))
                 .foregroundStyle(Color(nsColor: chrome.contentTertiary))
+        }
+        .onChange(of: canUseWorktree) { _, available in
+            if !available && launcherState.workspaceMode == .newWorktree {
+                launcherState.workspaceMode = .currentDirectory
+            }
+        }
+        .onAppear {
+            if !canUseWorktree && launcherState.workspaceMode == .newWorktree {
+                launcherState.workspaceMode = .currentDirectory
+            }
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -949,17 +1077,17 @@ struct AgentMacNewChatLauncherView: View {
 }
 
 /// Simple wrapping horizontal layout for agent selector chips.
-private struct FlowChipWrap: SwiftUI.Layout {
+struct FlowChipWrap: SwiftUI.Layout {
     var spacing: CGFloat = 6
 
-    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
+    nonisolated static func measureSize(itemSizes: [CGSize], maxWidth: CGFloat, spacing: CGFloat) -> CGSize {
         var x: CGFloat = 0
         var y: CGFloat = 0
         var rowHeight: CGFloat = 0
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
+        var maxRowWidth: CGFloat = 0
+        for size in itemSizes {
             if x > 0 && x + size.width > maxWidth {
+                maxRowWidth = max(maxRowWidth, x - spacing)
                 x = 0
                 y += rowHeight + spacing
                 rowHeight = 0
@@ -967,7 +1095,16 @@ private struct FlowChipWrap: SwiftUI.Layout {
             rowHeight = max(rowHeight, size.height)
             x += size.width + spacing
         }
-        return CGSize(width: min(maxWidth, x == 0 ? 0 : x - spacing), height: y + rowHeight)
+        if x > 0 {
+            maxRowWidth = max(maxRowWidth, x - spacing)
+        }
+        return CGSize(width: min(maxWidth, maxRowWidth), height: y + rowHeight)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        let sizes = subviews.map { $0.sizeThatFits(.unspecified) }
+        return Self.measureSize(itemSizes: sizes, maxWidth: maxWidth, spacing: spacing)
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {

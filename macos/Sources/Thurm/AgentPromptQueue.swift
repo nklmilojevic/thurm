@@ -76,6 +76,10 @@ final class AgentPromptQueue: ObservableObject {
         SessionManager.shared.panes[pane]?.agent
     }
 
+    var isConnected: @MainActor (HostId) -> Bool = { host in
+        Core.shared.isConnected(host)
+    }
+
     var submitPrompt: @MainActor (
         _ pane: PaneKey,
         _ text: String,
@@ -163,7 +167,7 @@ final class AgentPromptQueue: ObservableObject {
         )
     }
 
-    func dispatchNextIfReady(for pane: PaneKey) {
+    func dispatchNextIfReady(for pane: PaneKey, allowErrorStatus: Bool = false) {
         var current = queues[pane] ?? PaneQueueState()
         guard !current.isSending,
               !current.isPaused,
@@ -171,7 +175,7 @@ final class AgentPromptQueue: ObservableObject {
               !current.queued.isEmpty else { return }
         guard let agent = agentForPane(pane),
               agent.permission == nil,
-              agent.status == .idle || agent.status == .done else {
+              agent.status == .idle || agent.status == .done || (allowErrorStatus && agent.status == .error) else {
             return
         }
         let next = current.queued.removeFirst()
@@ -194,10 +198,11 @@ final class AgentPromptQueue: ObservableObject {
     }
 
     func resumeQueue(for pane: PaneKey) {
+        guard isConnected(pane.host) else { return }
         guard var current = queues[pane], !current.queued.isEmpty else { return }
         current.isPaused = false
         queues[pane] = current
-        dispatchNextIfReady(for: pane)
+        dispatchNextIfReady(for: pane, allowErrorStatus: true)
     }
 
     func sendNextNow(for pane: PaneKey, completion: (@MainActor @Sendable (EnqueueResult) -> Void)? = nil) {
@@ -287,12 +292,12 @@ final class AgentPromptQueue: ObservableObject {
         }
 
         guard let newStatus, newPermission == nil else { return }
-        let becameReadyFromBusy = (oldStatus == .working || oldStatus == .needsInput)
+        let becameReadyFromBusy = (oldStatus == .working || oldStatus == .needsInput || oldStatus == .error)
             && (newStatus == .idle || newStatus == .done)
         let clearedPermission = oldPermission != nil
             && (newStatus == .idle || newStatus == .done)
         if becameReadyFromBusy || clearedPermission {
-            dispatchNextIfReady(for: key)
+            dispatchNextIfReady(for: key, allowErrorStatus: false)
         }
     }
 
@@ -386,6 +391,9 @@ final class AgentPromptQueue: ObservableObject {
             switch result {
             case .success:
                 state.lastSuccessAt = Date()
+                if state.queued.isEmpty {
+                    state.isPaused = false
+                }
                 if let name = self.agentForPane(pane)?.name {
                     state.lastAgentName = name
                 }

@@ -24,6 +24,20 @@ struct AgentPlanStep: Identifiable, Equatable, Sendable {
         self.groupTitle = groupTitle
         self.todoItemID = todoItemID
     }
+    var accessibilityStatusLabel: String {
+        switch status {
+        case .pending: return "Pending"
+        case .active: return "In progress"
+        case .done: return "Completed"
+        }
+    }
+}
+
+/// Preserves checklist group boundaries inside `AgentPlanCardModel`.
+struct AgentPlanGroup: Identifiable, Equatable, Sendable {
+    let id: String
+    let title: String?
+    let steps: [AgentPlanStep]
 }
 
 /// Immutable snapshot driving `AgentMacInlinePlanCardView`.
@@ -34,13 +48,26 @@ struct AgentPlanCardModel: Equatable, Sendable {
     }
 
     let title: String
-    let steps: [AgentPlanStep]
+    let groups: [AgentPlanGroup]
     let source: Source
 
+    var steps: [AgentPlanStep] { groups.flatMap(\.steps) }
     var totalCount: Int { steps.count }
     var completedCount: Int { steps.filter { $0.status == .done }.count }
     var activeStep: AgentPlanStep? { steps.first(where: { $0.status == .active }) }
     var isAllDone: Bool { totalCount > 0 && completedCount == totalCount }
+
+    init(title: String, groups: [AgentPlanGroup], source: Source) {
+        self.title = title
+        self.groups = groups
+        self.source = source
+    }
+
+    init(title: String, steps: [AgentPlanStep], source: Source) {
+        self.title = title
+        self.groups = steps.isEmpty ? [] : [AgentPlanGroup(id: "group-0", title: nil, steps: steps)]
+        self.source = source
+    }
 
     var progressFraction: Double {
         guard totalCount > 0 else { return 0 }
@@ -71,36 +98,51 @@ struct AgentPlanCardModel: Equatable, Sendable {
         streamItems: [AgentItem]
     ) -> AgentPlanCardModel? {
         if let todoList, !todoList.isEmpty {
-            var steps: [AgentPlanStep] = []
-            for group in todoList.groups {
-                let groupTitle = group.title.trimmingCharacters(in: .whitespacesAndNewlines)
-                for item in group.items {
-                    steps.append(AgentPlanStep(
+            var groups: [AgentPlanGroup] = []
+            for (groupIndex, group) in todoList.groups.enumerated() {
+                let rawTitle = group.title.trimmingCharacters(in: .whitespacesAndNewlines)
+                let normalizedTitle = rawTitle.isEmpty ? nil : rawTitle
+                let steps = group.items.map { item in
+                    AgentPlanStep(
                         id: "todo-\(item.id)",
                         text: item.text,
                         status: item.status,
-                        groupTitle: groupTitle.isEmpty ? nil : groupTitle,
+                        groupTitle: normalizedTitle,
                         todoItemID: item.id
+                    )
+                }
+                if !steps.isEmpty {
+                    groups.append(AgentPlanGroup(
+                        id: "todo-group-\(groupIndex)",
+                        title: normalizedTitle,
+                        steps: steps
                     ))
                 }
             }
-            if !steps.isEmpty {
-                let singleTitle = todoList.groups.count == 1
-                    ? todoList.groups[0].title.trimmingCharacters(in: .whitespacesAndNewlines)
-                    : ""
+            if !groups.isEmpty {
+                let singleTitle = groups.count == 1 ? (groups[0].title ?? "") : ""
                 let title = singleTitle.isEmpty ? "Plan" : singleTitle
-                return AgentPlanCardModel(title: title, steps: steps, source: .todoStore)
+                // Avoid duplicating the heading when a single group's title is already the card title.
+                let normalizedGroups: [AgentPlanGroup] = groups.count == 1 && !singleTitle.isEmpty
+                    ? [AgentPlanGroup(id: groups[0].id, title: nil, steps: groups[0].steps)]
+                    : groups
+                return AgentPlanCardModel(title: title, groups: normalizedGroups, source: .todoStore)
             }
         }
 
         if let parsed = parseLatestTranscriptPlan(in: streamItems), !parsed.isEmpty {
-            return AgentPlanCardModel(title: "Plan", steps: parsed, source: .transcriptPlan)
+            return AgentPlanCardModel(
+                title: "Plan",
+                groups: [AgentPlanGroup(id: "transcript-0", title: nil, steps: parsed)],
+                source: .transcriptPlan
+            )
         }
         return nil
     }
 
     /// Scans backward for the most recent plan/todo tool call (`TodoWrite`, `update_plan`,
     /// `write_todos`, `TaskUpdate`, etc.) and extracts checkbox or JSON plan steps.
+    /// Returns `[]` (stopping scan) when the latest plan tool explicitly cleared its array.
     nonisolated static func parseLatestTranscriptPlan(in items: [AgentItem]) -> [AgentPlanStep]? {
         for item in items.reversed() {
             switch item.kind {
@@ -111,7 +153,7 @@ struct AgentPlanCardModel: Equatable, Sendable {
                     || lowerName == "update_steps"
                 guard isPlanTool else { continue }
                 let raw = detail ?? summary
-                if let parsed = parseSteps(from: raw), !parsed.isEmpty {
+                if let parsed = parseSteps(from: raw) {
                     return parsed
                 }
             default:
@@ -128,20 +170,24 @@ struct AgentPlanCardModel: Equatable, Sendable {
         // 1. Try JSON payload (`{"todos": [...]}` / `{"steps": [...]}` / `{"plan": [...]}` / `[...]`).
         if let data = trimmed.data(using: .utf8),
            let json = try? JSONSerialization.jsonObject(with: data) {
-            let list: [[String: Any]]?
-            if let arr = json as? [[String: Any]] {
+            let list: [Any]?
+            if let arr = json as? [Any] {
                 list = arr
             } else if let dict = json as? [String: Any] {
-                list = (dict["todos"] as? [[String: Any]])
-                    ?? (dict["steps"] as? [[String: Any]])
-                    ?? (dict["plan"] as? [[String: Any]])
-                    ?? (dict["items"] as? [[String: Any]])
+                list = (dict["todos"] as? [Any])
+                    ?? (dict["steps"] as? [Any])
+                    ?? (dict["plan"] as? [Any])
+                    ?? (dict["items"] as? [Any])
             } else {
                 list = nil
             }
-            if let list, !list.isEmpty {
+            if let list {
+                if list.isEmpty {
+                    return []
+                }
+                guard let entries = list as? [[String: Any]] else { return nil }
                 var out: [AgentPlanStep] = []
-                for (idx, entry) in list.enumerated() {
+                for (idx, entry) in entries.enumerated() {
                     let text = (jsonString(entry["content"])
                         ?? jsonString(entry["title"])
                         ?? jsonString(entry["step"])
@@ -268,9 +314,20 @@ struct AgentMacInlinePlanCardView: View {
             .frame(height: 3)
 
             if isExpanded {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(model.steps) { step in
-                        stepRow(step)
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(model.groups) { group in
+                        VStack(alignment: .leading, spacing: 4) {
+                            if let groupTitle = group.title, !groupTitle.isEmpty {
+                                Text(groupTitle)
+                                    .font(.system(size: typography.metadata, weight: .semibold))
+                                    .foregroundStyle(Color(nsColor: chrome.contentSecondary))
+                                    .padding(.horizontal, 8)
+                                    .padding(.top, 2)
+                            }
+                            ForEach(group.steps) { step in
+                                stepRow(step)
+                            }
+                        }
                     }
                 }
                 .padding(.top, 2)
@@ -309,6 +366,7 @@ struct AgentMacInlinePlanCardView: View {
                 }
             }
             .font(.system(size: typography.caption, weight: .semibold))
+            .accessibilityHidden(true)
 
             Text(step.text)
                 .font(.system(size: typography.activity, weight: isActive ? .semibold : .regular))
@@ -338,8 +396,13 @@ struct AgentMacInlinePlanCardView: View {
                 rowContent
             }
             .buttonStyle(.plain)
+            .accessibilityLabel(step.text)
+            .accessibilityValue(step.accessibilityStatusLabel)
         } else {
             rowContent
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(step.text)
+                .accessibilityValue(step.accessibilityStatusLabel)
         }
     }
 }
