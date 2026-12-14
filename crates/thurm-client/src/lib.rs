@@ -1228,7 +1228,72 @@ impl Client {
             on_disconnect,
         )
     }
+}
 
+/// Opt-in handoff gate for [`Client::from_stream_timeout_with_handoff`].
+///
+/// When passed to [`Client::from_stream_timeout_with_handoff`], the reader thread pauses
+/// immediately after delivering the initial `Hello` reply (`id == 1`) and before reading any
+/// post-Hello frames. This lets callers bound and replay pre-Hello events and commit their event
+/// callbacks before live post-Hello bursts arrive.
+///
+/// Dropping this gate automatically releases the paused reader so failure, cancellation, or
+/// unwind paths can never deadlock the reader thread.
+pub struct HelloHandoffGate {
+    state: Arc<(Mutex<bool>, Condvar)>,
+}
+
+struct HelloHandoffWaiter {
+    state: Arc<(Mutex<bool>, Condvar)>,
+}
+
+impl HelloHandoffWaiter {
+    fn wait(self) {
+        let (mu, cv) = &*self.state;
+        let mut released = mu.lock();
+        while !*released {
+            cv.wait(&mut released);
+        }
+    }
+}
+
+impl HelloHandoffGate {
+    pub fn new() -> Self {
+        Self {
+            state: Arc::new((Mutex::new(false), Condvar::new())),
+        }
+    }
+
+    /// Releases the paused reader thread to continue processing post-Hello frames. Idempotent.
+    pub fn release(&self) {
+        let (mu, cv) = &*self.state;
+        let mut released = mu.lock();
+        if !*released {
+            *released = true;
+            cv.notify_all();
+        }
+    }
+
+    fn waiter(&self) -> HelloHandoffWaiter {
+        HelloHandoffWaiter {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl Default for HelloHandoffGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for HelloHandoffGate {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+impl Client {
     /// Like [`Client::from_stream`], giving the Hello at most `hello_timeout`. Whenever the
     /// Hello fails the stream is shut down, so the reader (and whatever relays the stream) ends.
     pub fn from_stream_timeout(
@@ -1237,6 +1302,31 @@ impl Client {
         ui: bool,
         extra_capabilities: &[&str],
         hello_timeout: Option<Duration>,
+        on_event: impl Fn(Event) + Send + 'static,
+        on_disconnect: impl FnOnce() + Send + 'static,
+    ) -> Result<Arc<Client>, ClientError> {
+        Self::from_stream_timeout_with_handoff(
+            stream,
+            client_name,
+            ui,
+            extra_capabilities,
+            hello_timeout,
+            None,
+            on_event,
+            on_disconnect,
+        )
+    }
+
+    /// Like [`Client::from_stream_timeout`], optionally pausing `thurm-client-reader` right after
+    /// delivering the initial `Hello` reply until `hello_handoff` is released or dropped.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_stream_timeout_with_handoff(
+        stream: UnixStream,
+        client_name: &str,
+        ui: bool,
+        extra_capabilities: &[&str],
+        hello_timeout: Option<Duration>,
+        hello_handoff: Option<&HelloHandoffGate>,
         on_event: impl Fn(Event) + Send + 'static,
         on_disconnect: impl FnOnce() + Send + 'static,
     ) -> Result<Arc<Client>, ClientError> {
@@ -1289,6 +1379,7 @@ impl Client {
             hello: Mutex::new(None),
         });
 
+        let mut handoff_waiter = hello_handoff.map(HelloHandoffGate::waiter);
         std::thread::Builder::new()
             .name("thurm-client-reader".into())
             .spawn(move || {
@@ -1326,6 +1417,11 @@ impl Client {
                             if let Some(reply) = reply {
                                 reply.deliver(id, Err(UNREADABLE_ANSWER.into()));
                             }
+                            if id == 1
+                                && let Some(waiter) = handoff_waiter.take()
+                            {
+                                waiter.wait();
+                            }
                         }
                         continue;
                     };
@@ -1334,6 +1430,11 @@ impl Client {
                             let reply = pending.lock().remove(&id);
                             if let Some(reply) = reply {
                                 reply.deliver(id, result);
+                            }
+                            if id == 1
+                                && let Some(waiter) = handoff_waiter.take()
+                            {
+                                waiter.wait();
                             }
                         }
                         ServerMessage::Event(ev) => on_event(ev),

@@ -18,7 +18,7 @@ use thurm_client::stream::StreamOpener;
 use tokio::sync::watch;
 
 use crate::ALPN;
-use crate::bridge::bridge_bidi_stream;
+use crate::bridge::{BridgeCancel, bridge_bidi_stream, bridge_bidi_stream_cancellable};
 use crate::error::IrohError;
 use crate::server::parse_optional_relay;
 use crate::types::{IrohTarget, PeerId};
@@ -81,14 +81,49 @@ fn is_endpoint_closed_connect_err(err: &ConnectError) -> bool {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PooledConnectionToken(u64);
 
+/// Opaque per-stream abort handle returned inside [`OpenedStream`].
+///
+/// Calling [`Self::abort`] immediately stops the local↔QUIC bridge tasks and resets/stops only
+/// this QUIC bidirectional stream without closing sibling streams on the same QUIC connection.
+/// Dropping this handle without calling [`Self::abort`] leaves a committed stream running.
+pub struct StreamAbortHandle {
+    cancel: Option<BridgeCancel>,
+}
+
+impl StreamAbortHandle {
+    fn new(cancel: BridgeCancel) -> Self {
+        Self {
+            cancel: Some(cancel),
+        }
+    }
+
+    /// Immediately aborts the bridged QUIC stream (resets send and stops recv) without affecting
+    /// sibling streams on the shared connection.
+    pub fn abort(mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.cancel();
+        }
+    }
+}
+
+impl std::fmt::Debug for StreamAbortHandle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StreamAbortHandle")
+            .field("armed", &self.cancel.is_some())
+            .finish()
+    }
+}
+
 /// Bidirectional stream returned by [`IrohClient::open_stream_detailed_with_cancel`] and
 /// [`IrohClient::open_stream_detailed_excluding_with_cancel`], reporting whether it reused an
-/// existing pooled QUIC connection and the opaque [`PooledConnectionToken`] of that pool entry.
+/// existing pooled QUIC connection, the opaque [`PooledConnectionToken`] of that pool entry, and
+/// a per-stream [`StreamAbortHandle`] to cancel the QUIC bridge on abandoned handshakes.
 #[derive(Debug)]
 pub struct OpenedStream {
     pub stream: UnixStream,
     pub reused_connection: bool,
     pub connection_token: PooledConnectionToken,
+    pub abort_handle: StreamAbortHandle,
 }
 
 /// Bidirectional stream opened by [`IrohClient::open_probe_stream`].
@@ -200,9 +235,10 @@ struct IrohClientInner {
     conns: Mutex<HashMap<PoolKey, PeerSlot>>,
     next_conn_token: AtomicU64,
     closed: AtomicBool,
-    /// Set when `noq`'s endpoint driver reports `EndpointStopping` or `EndpointClosed`. Kept
-    /// separate from `closed` so `shutdown_inner()` still runs once to tear down resources.
-    driver_dead: AtomicBool,
+    /// Set when `noq`'s endpoint driver exits (`driver_lost`, detected via `Endpoint::accept()` or
+    /// `QuicConnectError::EndpointStopping`). Kept separate from `closed` so `shutdown_inner()`
+    /// still runs once to tear down resources.
+    driver_dead: Arc<AtomicBool>,
     shutdown_tx: Mutex<Option<watch::Sender<bool>>>,
     shutdown_rx: watch::Receiver<bool>,
     rt: Mutex<Option<tokio::runtime::Runtime>>,
@@ -248,9 +284,29 @@ impl IrohClientInner {
     }
 
     fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Acquire)
+        if self.closed.load(Ordering::Acquire)
             || self.driver_dead.load(Ordering::Acquire)
             || self.endpoint.is_closed()
+        {
+            return true;
+        }
+        // Probe `noq`'s `Endpoint::accept()` synchronously with a noop waker: when `noq`'s
+        // `EndpointDriver` terminates (`driver_lost = true`) while `iroh::Endpoint::is_closed()`
+        // remains `false`, `Accept::poll` returns `Poll::Ready(None)` immediately, allowing
+        // same-seed reinitialization to detect and replace the dead endpoint even before a dial.
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let mut accept = std::pin::pin!(self.endpoint.accept());
+        match std::future::Future::poll(accept.as_mut(), &mut cx) {
+            std::task::Poll::Ready(None) => {
+                self.driver_dead.store(true, Ordering::Release);
+                true
+            }
+            std::task::Poll::Ready(Some(incoming)) => {
+                incoming.refuse();
+                false
+            }
+            std::task::Poll::Pending => false,
+        }
     }
 
     fn next_connection_token(&self) -> PooledConnectionToken {
@@ -369,6 +425,25 @@ impl IrohClient {
         let endpoint_id = PeerId::from_inner(endpoint.id());
         let handle = rt.handle().clone();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let driver_dead = Arc::new(AtomicBool::new(false));
+
+        // Watch `endpoint.accept()` in the background on this client-only endpoint: when `noq`'s
+        // `EndpointDriver` drops (`driver_lost = true`), `noq` wakes `accept()` waiters with
+        // `None` even though `iroh::Endpoint::is_closed()` stays `false`. Holding only `endpoint`
+        // and `driver_dead` (never `Arc<IrohClientInner>`) avoids any drop cycle.
+        let watch_ep = endpoint.clone();
+        let watch_driver_dead = Arc::clone(&driver_dead);
+        handle.spawn(async move {
+            loop {
+                match watch_ep.accept().await {
+                    Some(incoming) => incoming.refuse(),
+                    None => {
+                        watch_driver_dead.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+            }
+        });
 
         Ok(Self {
             inner: Arc::new(IrohClientInner {
@@ -378,7 +453,7 @@ impl IrohClient {
                 conns: Mutex::new(HashMap::new()),
                 next_conn_token: AtomicU64::new(1),
                 closed: AtomicBool::new(false),
-                driver_dead: AtomicBool::new(false),
+                driver_dead,
                 shutdown_tx: Mutex::new(Some(shutdown_tx)),
                 shutdown_rx,
                 rt: Mutex::new(Some(rt)),
@@ -510,12 +585,15 @@ impl IrohClient {
                                     let connection_token = entry.token;
                                     drop(guard);
                                     if let Ok((send, recv)) = existing.open_bi().await {
-                                        let stream = bridge_bidi_stream(&rt_handle, send, recv)
-                                            .map_err(IrohError::Io)?;
+                                        let (stream, cancel) = bridge_bidi_stream_cancellable(
+                                            &rt_handle, send, recv,
+                                        )
+                                        .map_err(IrohError::Io)?;
                                         return Ok(OpenedStream {
                                             stream,
                                             reused_connection: true,
                                             connection_token,
+                                            abort_handle: StreamAbortHandle::new(cancel),
                                         });
                                     }
                                     let mut g = slot.lock().await;
@@ -549,12 +627,14 @@ impl IrohClient {
                                 token: connection_token,
                                 conn,
                             });
-                            let stream =
-                                bridge_bidi_stream(&rt_handle, send, recv).map_err(IrohError::Io)?;
+                            let (stream, cancel) =
+                                bridge_bidi_stream_cancellable(&rt_handle, send, recv)
+                                    .map_err(IrohError::Io)?;
                             return Ok(OpenedStream {
                                 stream,
                                 reused_connection: false,
                                 connection_token,
+                                abort_handle: StreamAbortHandle::new(cancel),
                             });
                         }
                     } => dial,
@@ -925,5 +1005,31 @@ mod tests {
         client.shutdown();
         assert!(client.inner.closed.load(Ordering::Acquire));
         assert!(client.inner.rt.lock().is_none());
+    }
+
+    #[test]
+    fn accept_watcher_detects_endpoint_close_without_client_shutdown() {
+        let client = loopback_client_for_unit_test();
+        assert!(!client.is_closed());
+        assert!(!client.inner.closed.load(Ordering::Acquire));
+        assert!(!client.inner.driver_dead.load(Ordering::Acquire));
+
+        // Close the underlying endpoint directly without calling IrohClient::shutdown():
+        // both the synchronous accept() probe in is_closed() and the background accept() watcher
+        // must observe closure and mark driver_dead while leaving shutdown()'s once-guard false.
+        let ep = client.inner.endpoint.clone();
+        client.inner.handle.block_on(async move {
+            ep.close().await;
+        });
+        assert!(client.is_closed());
+        assert!(!client.inner.closed.load(Ordering::Acquire));
+        let deadline = Instant::now() + Duration::from_secs(1);
+        while !client.inner.driver_dead.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(client.inner.driver_dead.load(Ordering::Acquire));
+
+        client.shutdown();
+        assert!(client.inner.closed.load(Ordering::Acquire));
     }
 }

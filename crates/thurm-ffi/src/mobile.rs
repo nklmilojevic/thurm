@@ -2243,13 +2243,20 @@ pub unsafe extern "C" fn thurm_iroh_connect(
                     other => other.to_string(),
                 })?;
             let open_ms = open_started.elapsed().as_millis();
+            let mut stream_abort = Some(opened.abort_handle);
             if cancel_token.as_ref().is_some_and(|c| c.is_cancelled()) {
                 let _ = opened.stream.shutdown(std::net::Shutdown::Both);
+                if let Some(abort) = stream_abort.take() {
+                    abort.abort();
+                }
                 return Err("cancelled".to_owned());
             }
             let Some(remaining) = remaining_hello_budget(deadline, std::time::Instant::now())
             else {
                 let _ = opened.stream.shutdown(std::net::Shutdown::Both);
+                if let Some(abort) = stream_abort.take() {
+                    abort.abort();
+                }
                 // No Hello was attempted, so leave the pooled connection intact.
                 return Err(thurm_iroh::IrohError::Timeout.to_string());
             };
@@ -2323,15 +2330,17 @@ pub unsafe extern "C" fn thurm_iroh_connect(
             };
 
             let hello_started = std::time::Instant::now();
+            let handoff_gate = ::thurm_client::HelloHandoffGate::new();
             let hello_cancel_guard = cancel_token
                 .as_ref()
                 .map(|token| HelloCancelGuard::arm(&opened.stream, Arc::clone(token)));
-            let hello_res = ::thurm_client::Client::from_stream_timeout(
+            let hello_res = ::thurm_client::Client::from_stream_timeout_with_handoff(
                 opened.stream,
                 &name,
                 false,
                 REMOTE_CAPABILITIES,
                 Some(hello_timeout),
+                Some(&handoff_gate),
                 gated_ev,
                 gated_disc,
             );
@@ -2343,21 +2352,29 @@ pub unsafe extern "C" fn thurm_iroh_connect(
                 if let Ok(client) = hello_res {
                     client.force_close();
                 }
+                if let Some(abort) = stream_abort.take() {
+                    abort.abort();
+                }
+                drop(handoff_gate);
                 return Err("cancelled".to_owned());
             }
             if matches!(*phase.lock(), GatePhase::Overflowed) {
                 if let Ok(client) = hello_res {
                     client.force_close();
                 }
+                if let Some(abort) = stream_abort.take() {
+                    abort.abort();
+                }
+                drop(handoff_gate);
                 return Err("hello event backlog exceeded".to_owned());
             }
             match hello_res {
                 Ok(client) => {
-                    // Hold `shared_ev` and `shared_disc` across the `Handshaking -> Committed`
-                    // transition and `held_events` replay so live frames arriving on
-                    // `thurm-client-reader` cannot overtake held events or fire `on_disc` before
-                    // held events finish replaying. Lock order is safe because `gated_ev` and
-                    // `gated_disc` always drop `phase` before acquiring `shared_ev`/`shared_disc`.
+                    // `thurm-client-reader` is paused at `handoff_gate` right after delivering the
+                    // Hello reply and before reading any post-Hello frames. Transition
+                    // `Handshaking -> Committed` and replay only pre-Hello held events first, then
+                    // release the reader so post-Hello event bursts stream directly to `on_ev`
+                    // without ever counting against the pre-Hello backlog budget.
                     let commit_result = {
                         let ev_guard = shared_ev.lock();
                         let mut disc_guard = shared_disc.lock();
@@ -2396,12 +2413,21 @@ pub unsafe extern "C" fn thurm_iroh_connect(
                         Ok(pending) => pending,
                         Err(()) => {
                             client.force_close();
+                            if let Some(abort) = stream_abort.take() {
+                                abort.abort();
+                            }
+                            drop(handoff_gate);
                             return Err("hello event backlog exceeded".to_owned());
                         }
                     };
+                    // Release the paused reader now that `GatePhase::Committed` is active.
+                    handoff_gate.release();
                     if let Some(f) = pending_disc {
                         f();
                     }
+                    // Drop `stream_abort` without calling `abort()` so the committed QUIC bridge
+                    // remains active for the lifetime of `client`.
+                    drop(stream_abort);
                     log::debug!(
                         "thurm_iroh_connect: connected (reused={}, open_ms={open_ms}, hello_ms={hello_ms}, attempt={attempt})",
                         opened.reused_connection
@@ -2412,12 +2438,24 @@ pub unsafe extern "C" fn thurm_iroh_connect(
                     return Ok((client, Some(transport)));
                 }
                 Err(e) => {
-                    {
+                    let was_overflow = {
                         let mut guard = phase.lock();
                         if matches!(*guard, GatePhase::Overflowed) {
-                            return Err("hello event backlog exceeded".to_owned());
+                            true
+                        } else {
+                            *guard = GatePhase::Abandoned;
+                            false
                         }
-                        *guard = GatePhase::Abandoned;
+                    };
+                    // Abort the failed QUIC stream bridge (resets send and stops recv) before
+                    // detaching so a peer keeping its send half open cannot pin the old bridge
+                    // task or QUIC connection, while leaving sibling streams untouched.
+                    if let Some(abort) = stream_abort.take() {
+                        abort.abort();
+                    }
+                    drop(handoff_gate);
+                    if was_overflow {
+                        return Err("hello event backlog exceeded".to_owned());
                     }
                     let is_daemon_reply = matches!(e, ::thurm_client::ClientError::Daemon(_));
                     log::debug!(
@@ -5358,6 +5396,21 @@ mod tests {
                     Some(first_conn_id),
                     "retry must open a fresh QUIC connection instead of reusing stalled conn"
                 );
+                // Verify `stream_abort.abort()` reset/closed the stalled stream promptly even
+                // though `s2` kept its send half open (not merely timing out).
+                let _ = s2.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut probe_buf = [0u8; 1];
+                let s2_read = std::io::Read::read(&mut s2, &mut probe_buf);
+                assert!(
+                    matches!(s2_read, Ok(0))
+                        || matches!(
+                            &s2_read,
+                            Err(e)
+                                if e.kind() != std::io::ErrorKind::WouldBlock
+                                    && e.kind() != std::io::ErrorKind::TimedOut
+                        ),
+                    "stalled stream s2 must observe client reset/EOF promptly: {s2_read:?}"
+                );
                 let env = codec::read_message::<_, Envelope>(&mut s3)
                     .expect("read retry hello")
                     .expect("retry hello envelope");
@@ -5797,6 +5850,153 @@ mod tests {
         unsafe {
             crate::thurm_string_free(reply_ptr);
             crate::thurm_disconnect(c1);
+        }
+        assert_eq!(reply, "\"Ok\"");
+
+        server_thread.join().expect("server thread");
+        server.shutdown();
+        crate::iroh::reset_for_test();
+    }
+
+    #[test]
+    fn iroh_connect_allows_large_post_hello_event_burst_without_overflow() {
+        use std::ffi::{CStr, CString};
+        use std::time::Duration;
+        use thurm_proto::{Envelope, Request, Response, ServerMessage, codec};
+
+        let _guard = crate::iroh::test_serial_lock().lock();
+        crate::iroh::reset_for_test();
+
+        let client_sk = thurm_iroh::generate_secret_key();
+        let client_id = thurm_iroh::PeerId::from_inner(client_sk.public());
+        let server_sk = thurm_iroh::generate_secret_key();
+        let (server, accept_stream) = thurm_iroh::IrohServerHandle::start(
+            thurm_iroh::IrohServerConfig {
+                secret_key: server_sk,
+                relay_url: None,
+                discovery: false,
+                initial_peers: vec![thurm_iroh::PeerMeta {
+                    id: client_id,
+                    name: Some("post-hello-burst".into()),
+                    source: thurm_iroh::PeerSource::Paired,
+                }],
+                disable_relay: true,
+            },
+        )
+        .expect("start loopback iroh server");
+        let _ = crate::iroh::init_offline_for_test(client_sk).expect("init offline iroh client");
+
+        let server_id = server.endpoint_id().to_string();
+        let direct_addrs: Vec<String> = server
+            .addr()
+            .ip_addrs()
+            .map(|a| a.to_string())
+            .collect();
+
+        const POST_HELLO_BURST: u64 = 300;
+        let server_thread = std::thread::spawn(move || {
+            let mut s = accept_stream.accept().expect("accept stream");
+            let env = codec::read_message::<_, Envelope>(&mut s)
+                .expect("read hello")
+                .expect("hello envelope");
+            assert!(matches!(env.request, Request::Hello { .. }));
+            // Send 1 pre-Hello event, then Hello reply, then >256 post-Hello events immediately.
+            codec::write_message(
+                &mut s,
+                &ServerMessage::Event(thurm_proto::Event::Bell { pane: 0 }),
+            )
+            .expect("write pre-hello bell");
+            codec::write_message(
+                &mut s,
+                &ServerMessage::Response {
+                    id: env.id,
+                    result: Ok(Response::Hello {
+                        version: thurm_proto::PROTOCOL_VERSION,
+                        daemon_pid: std::process::id(),
+                        restored: false,
+                        build: "test-iroh".into(),
+                        capabilities: thurm_proto::CAPABILITIES
+                            .iter()
+                            .map(|c| (*c).to_owned())
+                            .collect(),
+                    }),
+                },
+            )
+            .expect("write hello response");
+            for i in 1..=POST_HELLO_BURST {
+                codec::write_message(
+                    &mut s,
+                    &ServerMessage::Event(thurm_proto::Event::Bell { pane: i }),
+                )
+                .expect("write post-hello bell");
+            }
+            while let Ok(Some(env)) = codec::read_message::<_, Envelope>(&mut s) {
+                if matches!(env.request, Request::Ping) {
+                    let _ = codec::write_message(
+                        &mut s,
+                        &ServerMessage::Response {
+                            id: env.id,
+                            result: Ok(Response::Ok),
+                        },
+                    );
+                }
+            }
+        });
+
+        let target = CString::new(
+            serde_json::json!({
+                "endpoint_id": server_id,
+                "timeout_ms": 5000,
+                "direct_addrs": direct_addrs,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let seen = Arc::new(parking_lot::Mutex::new(Vec::<u64>::new()));
+        unsafe extern "C" fn capture_bells(ctx: *mut c_void, json: *const c_char) {
+            let log = unsafe { &*(ctx as *const parking_lot::Mutex<Vec<u64>>) };
+            if !json.is_null() {
+                let s = unsafe { CStr::from_ptr(json) }.to_string_lossy();
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&s)
+                    && let Some(pane) = val.get("Bell").and_then(|b| b.get("pane")).and_then(|p| p.as_u64())
+                {
+                    log.lock().push(pane);
+                }
+            }
+        }
+
+        let mut err = std::ptr::null_mut();
+        let c = unsafe {
+            thurm_iroh_connect(
+                target.as_ptr(),
+                c"Thurm iOS".as_ptr(),
+                std::ptr::null(),
+                Some(capture_bells),
+                None,
+                Arc::as_ptr(&seen) as *mut c_void,
+                &mut err,
+            )
+        };
+        assert!(!c.is_null(), "post-Hello burst must not trigger handshake overflow");
+        assert!(err.is_null());
+
+        let wait_until = std::time::Instant::now() + Duration::from_secs(3);
+        while std::time::Instant::now() < wait_until {
+            if seen.lock().len() == (POST_HELLO_BURST as usize + 1) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let expected: Vec<u64> = (0..=POST_HELLO_BURST).collect();
+        assert_eq!(*seen.lock(), expected, "pre- and post-Hello events must arrive in exact order");
+
+        let reply_ptr = unsafe { crate::thurm_request_timeout(c, c"\"Ping\"".as_ptr(), 3000) };
+        assert!(!reply_ptr.is_null());
+        let reply = unsafe { CStr::from_ptr(reply_ptr) }.to_string_lossy().into_owned();
+        unsafe {
+            crate::thurm_string_free(reply_ptr);
+            crate::thurm_disconnect(c);
         }
         assert_eq!(reply, "\"Ok\"");
 
